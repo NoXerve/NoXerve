@@ -55,6 +55,7 @@ pub mod map;
 pub mod partition;
 pub mod query;
 pub mod register;
+pub mod sets;
 pub mod watch;
 pub mod zset;
 

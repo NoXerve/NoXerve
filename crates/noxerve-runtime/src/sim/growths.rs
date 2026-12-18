@@ -50,6 +50,8 @@ struct Additions {
 
 #[derive(Clone)]
 struct Group {
+    /// How many replicas a key has.
+    replicas: usize,
     seed: u64,
     world: World,
     up: Arc<Mutex<BTreeMap<u64, (Home, Worker)>>>,
@@ -76,14 +78,20 @@ impl Group {
     }
 
     async fn start(&self, machine: u64) {
+        self.start_from(machine, "data").await;
+    }
+
+    /// Starts a machine with the data directory `dir`: another one than it
+    /// had is a loss of its state.
+    async fn start_from(&self, machine: u64, dir: &str) {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let mut builder = Worker::builder("org.example.growths")
             .key(key)
             .admit_any()
             .listen(format!("quic://127.0.0.1:{machine}"))
-            .data_dir("data")
-            .replicas(ALL as usize)
+            .data_dir(dir)
+            .replicas(self.replicas)
             .register("sums")
             .driver(home.driver());
         for (other, _) in self.workers() {
@@ -113,6 +121,16 @@ impl Group {
                 return;
             }
             self.world.sleep(millis(100)).await;
+        }
+        for line in self.log.lock().unwrap().iter() {
+            eprintln!("{line}");
+        }
+        for (m, w) in self.workers() {
+            eprintln!(
+                "{m}: catching up {}, sees {:?}",
+                w.is_catching_up(),
+                w.peers()
+            );
         }
         panic!("seed {}: not whole after a minute", self.seed);
     }
@@ -348,6 +366,7 @@ fn read_of(
 fn run(seed: u64) -> (i64, usize) {
     let world = World::new(seed);
     let group = Group {
+        replicas: ALL as usize,
         seed,
         world: world.clone(),
         up: Arc::default(),
@@ -543,6 +562,7 @@ impl Group {
 fn a_seal_that_comes_late_takes_no_write_back() {
     let world = World::new(1);
     let group = Group {
+        replicas: ALL as usize,
         seed: 1,
         world: world.clone(),
         up: Arc::default(),
@@ -645,4 +665,144 @@ fn a_seal_that_comes_late_takes_no_write_back() {
         read == "read Some(Int(3))" || read.starts_with("failed"),
         "after 3 was told written: {read}"
     );
+}
+
+/// F6. Worker 3 is down while 1 and 2 first use some keys, which are
+/// placed on 1 to 3. Worker 4 joins, then 3 comes back with its state, and
+/// the keys are used while all four are up. With 2 down then, 1 and 3 are a
+/// majority of each key's set.
+#[test]
+fn a_replica_that_was_down_at_a_keys_first_use_takes_its_set() {
+    const NAMES: u8 = 16;
+    let world = World::new(1);
+    let group = Group {
+        replicas: FIRST as usize,
+        seed: 1,
+        world: world.clone(),
+        up: Arc::default(),
+        keys: Arc::default(),
+        met: Arc::default(),
+        tags: Arc::default(),
+        ends: Arc::default(),
+        log: Arc::default(),
+    };
+    let lost = world.run({
+        let (world, group) = (world.clone(), group.clone());
+        async move {
+            for machine in 1..=FIRST {
+                group.start(machine).await;
+                group.whole(machine).await;
+            }
+            group.crash(3);
+            let sums = group.one(1).register("sums").unwrap();
+            for k in 0..NAMES {
+                let (key, value) = ([k], Value::Int(7));
+                let swap = sums.compare_and_set(&key, None, Some(&value), vec![]);
+                assert!(matches!(swap.await, Ok(Swap::Done)));
+            }
+            for _ in 0..600 {
+                if group.one(1).peers().len() == 2 {
+                    break;
+                }
+                world.sleep(millis(100)).await;
+            }
+            group.start(4).await;
+            group.whole(3).await;
+            group.start(3).await;
+            group.whole(4).await;
+            for k in 0..NAMES {
+                sums.get(&[k]).await.unwrap();
+            }
+            world.sleep(millis(1_000)).await;
+            let third = group.one(3);
+            let pins: Vec<_> = (0..NAMES)
+                .map(|k| third.mesh().state.replica_of("sums", &[k]))
+                .map(|r| r.map(|r| r.set().to_vec()))
+                .collect();
+            group.befell(&format!("3 is pinned to {pins:?}"));
+            group.crash(2);
+            world.sleep(millis(1_000)).await;
+            let mut lost = Vec::new();
+            for k in 0..NAMES {
+                match sums.get(&[k]).await {
+                    Ok(found) if found.as_ref().map(|r| &r.value) == Some(&Value::Int(7)) => {}
+                    other => lost.push((k, format!("{other:?}"))),
+                }
+            }
+            lost
+        }
+    });
+    for line in group.log.lock().unwrap().iter() {
+        eprintln!("{line}");
+    }
+    assert!(lost.is_empty(), "{} of {NAMES}: {:?}", lost.len(), lost[0]);
+}
+
+/// Worker 1 writes some keys while nothing it sends reaches 2. Then 2
+/// and 3 go down, and leave the view, and 1 loses its state. It comes back to workers 4 and 5, which
+/// never held some of those keys, and then 2 comes back. One worker lost its state,
+/// so every write is still read, or the read waits for 3.
+#[test]
+fn a_worker_that_lost_its_state_asks_for_keys_that_only_workers_down_hold() {
+    const NAMES: u8 = 60;
+    let world = World::new(1);
+    let group = Group {
+        replicas: FIRST as usize,
+        seed: 1,
+        world: world.clone(),
+        up: Arc::default(),
+        keys: Arc::default(),
+        met: Arc::default(),
+        tags: Arc::default(),
+        ends: Arc::default(),
+        log: Arc::default(),
+    };
+    let lost = world.run({
+        let (world, group) = (world.clone(), group.clone());
+        async move {
+            for machine in 1..=ALL {
+                group.start(machine).await;
+                group.whole(machine).await;
+            }
+            world.stop(1, 2);
+            let sums = group.one(1).register("sums").unwrap();
+            for k in 0..NAMES {
+                let (key, value) = ([k], Value::Int(7));
+                let swap = sums.compare_and_set(&key, None, Some(&value), vec![]);
+                assert!(matches!(swap.await, Ok(Swap::Done)));
+            }
+            drop(sums);
+            for (machine, left) in [(2, 4), (3, 3)] {
+                group.crash(machine);
+                for _ in 0..600 {
+                    if group.one(4).peers().len() == left {
+                        break;
+                    }
+                    world.sleep(millis(100)).await;
+                }
+            }
+            group.befell(&format!("4 sees {:?}", group.one(4).peers()));
+            world.pass(1, 2);
+            group.crash(1);
+            group.start_from(1, "empty").await;
+            group.whole(3).await;
+            group.befell("machine 1 caught up");
+            group.start(2).await;
+            group.whole(4).await;
+            let sums = group.one(2).register("sums").unwrap();
+            let mut lost = Vec::new();
+            for k in 0..NAMES {
+                match sums.get(&[k]).await {
+                    Ok(found) if found.as_ref().map(|r| &r.value) == Some(&Value::Int(7)) => {}
+                    Err(_) => {}
+                    other => lost.push((k, format!("{other:?}"))),
+                }
+            }
+            lost
+        }
+    });
+    for line in group.log.lock().unwrap().iter() {
+        eprintln!("{line}");
+    }
+    assert!(lost.is_empty(), "{} of {NAMES}: {:?}", lost.len(), lost[0]);
 }

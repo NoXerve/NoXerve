@@ -457,8 +457,86 @@ fn a_growth_outlives_a_loss_of_state() {
     );
 }
 
+/// Replicas lose their state one after another while the set grows: each
+/// recovers before the next loses its own, with requests of either set still
+/// on their way, also to one whose worker was told only of the old set.
+#[test]
+fn growths_outlive_states_lost_one_after_another() {
+    walk(
+        "a key used by two grows to three, 4 faults, 2 losses of state",
+        two_to_three(4, 2),
+        21,
+    );
+    walk(
+        "a key used by three grows to five, 4 faults, 3 losses of state, one client killed",
+        three_to_five(4, 3),
+        22,
+    );
+}
+
+/// Three clients over a set of two that grows to three.
+fn two_to_three(faults: u8, amnesia: u8) -> RegisterModel {
+    RegisterModel {
+        old: Some(2),
+        max_number: 8,
+        ..RegisterModel::new(
+            [
+                vec![Script::Write, Script::Read],
+                vec![Script::Cas, Script::Read],
+                vec![Script::Read, Script::Write],
+            ],
+            faults,
+            amnesia,
+        )
+    }
+}
+
+/// A replica that lost its state asks which sets there were, and of those
+/// that know; it is recorded; and it begins with what they held. Each of
+/// these left out loses a completed write.
+#[test]
+fn a_recovery_needs_each_of_its_steps() {
+    for (mutant, seed) in [
+        (RegisterMutant::UnreadSet, 31),
+        (RegisterMutant::BlindRecord, 32),
+        (RegisterMutant::UnreadSeal, 33),
+        (RegisterMutant::UnrecordedRecovery, 34),
+        (RegisterMutant::EmptyStart, 35),
+    ] {
+        walks_find_any(
+            &[SAFETY[0], SAFETY[1], SAFETY[5]],
+            RegisterModel {
+                mutant,
+                ..two_to_three(3, 2)
+            },
+            seed,
+        );
+    }
+}
+
+/// The old set serves every read and write while a growth waits for enough
+/// of the new set to be ready. One that freezes the old set first holds up
+/// everyone, once a worker of the new set lost its state with it.
+#[test]
+fn a_growth_waits_for_the_new_set_before_it_freezes_the_old_one() {
+    walks_find_any(
+        &[SAFETY[4]],
+        RegisterModel {
+            mutant: RegisterMutant::UnreadyGrowth,
+            kills: true,
+            ..two_to_three(2, 1)
+        },
+        36,
+    );
+}
+
 /// Finds a counterexample to `property` in `m` by random walks.
 fn walks_find(property: &'static str, m: RegisterModel, seed: u64) {
+    walks_find_any(&[property], m, seed);
+}
+
+/// Finds a counterexample to one of `properties` in `m` by random walks.
+fn walks_find_any(properties: &[&'static str], m: RegisterModel, seed: u64) {
     let start = Instant::now();
     let c = m
         .clone()
@@ -466,18 +544,21 @@ fn walks_find(property: &'static str, m: RegisterModel, seed: u64) {
         .threads(threads())
         .target_state_count(40_000_000)
         .target_max_depth(150)
-        .finish_when(HasDiscoveries::AnyOf([property].into()))
+        .finish_when(HasDiscoveries::AnyOf(properties.iter().copied().collect()))
         .spawn_simulation(seed, UniformChooser)
         .join();
+    let found = |p: &&&'static str| c.discovery(p).is_some();
+    let found = properties.iter().find(found);
     eprintln!(
-        "{:?}, random walks: {} states, {:.1?}",
+        "{:?}, random walks: {} states, {:.1?}, against {found:?}",
         m.mutant,
         c.state_count(),
         start.elapsed()
     );
     assert!(
-        c.discovery(property).is_some(),
-        "the model does not find the planted bug"
+        found.is_some(),
+        "the model does not find the planted bug {:?}",
+        m.mutant
     );
 }
 

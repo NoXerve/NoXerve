@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_replication::register::{
-    Answer, Config, Operation, Outcome, Outgoing, RegisterClient, RegisterReplica, Reply, Request,
-    Tag,
+    Answer, Config, Operation, Outcome, Outgoing, Recovery, RegisterClient, RegisterReplica, Reply,
+    Request, Tag,
 };
 
 // ---------------------------------------------------------------------------
@@ -622,18 +622,26 @@ enum GrowEvent {
         from: u64,
         reply: Reply<u64>,
     },
+    /// The answer to a server whose replica recovers.
+    ToRecovery {
+        to: u64,
+        from: u64,
+        reply: Reply<u64>,
+    },
+    /// A server's recovery asks again those that have not answered.
+    RecoverTimer(u64),
+    /// A server may lose its state now.
+    Lose,
     /// A joiner asks a member for the sets its keys are pinned to.
     Keys {
         to: u64,
         from: u64,
     },
-    /// The member's answer: its key's pin, if any, and whether it has caught
-    /// up itself.
+    /// The member's answer: its key's pin, if any.
     KeysAnswer {
         to: u64,
         from: u64,
         pin: Pin,
-        complete: bool,
     },
     /// Server `id` joins the group.
     Join(u64),
@@ -654,12 +662,16 @@ enum GrowEvent {
     Kill(usize),
 }
 
-/// A pinned set, and whether a growth reached it.
-type Pin = (Vec<u64>, bool);
+/// A pinned set, and the set it grew from.
+type Pin = (Vec<u64>, Vec<u64>);
 
 struct Server {
     up: bool,
+    incarnation: u64,
     replica: RegisterReplica<u64>,
+    /// It lost its state, and has not learned the key's set again.
+    lost: bool,
+    recovery: Option<Recovery<u64>>,
     /// The workers it knows: register sets are placed among them.
     universe: BTreeSet<u64>,
     /// While catching up: the members still to answer, and the largest pin
@@ -686,6 +698,8 @@ struct Driver {
     op: Option<Operation<u64>>,
     idx: usize,
     grow: Option<Operation<u64>>,
+    /// The set that growth moves to.
+    to: Vec<u64>,
     /// Counts the runs, so a timer of an earlier one is ignored.
     run: u64,
     /// Moves between sets so far.
@@ -740,6 +754,11 @@ struct GrowSim {
     /// once it was.
     kill: bool,
     killed: Option<usize>,
+    /// How many more times a server loses its state, and how many did.
+    losses: usize,
+    lost: usize,
+    /// Growths given up because too few workers of the new set were ready.
+    given_up: usize,
     /// The longest growth, and the most ballots one took.
     longest: u64,
     ballots: usize,
@@ -783,6 +802,9 @@ impl GrowSim {
             servers: (1..=total as u64)
                 .map(|id| Server {
                     up: id <= first as u64,
+                    incarnation: 1,
+                    lost: false,
+                    recovery: None,
                     replica: RegisterReplica::new(1),
                     universe: if id <= first as u64 {
                         initial.clone()
@@ -820,6 +842,9 @@ impl GrowSim {
             store: (0, 0),
             kill: false,
             killed: None,
+            losses: 0,
+            lost: 0,
+            given_up: 0,
             longest: 0,
             ballots: 0,
         };
@@ -943,6 +968,7 @@ impl GrowSim {
             op: None,
             idx: self.history.len(),
             grow: None,
+            to: Vec::new(),
             run: 0,
             hops: 0,
             growing: (0, None, 0),
@@ -957,12 +983,87 @@ impl GrowSim {
         self.arm(c);
     }
 
+    /// The sets in use: those that a replica belongs to, awaits or sealed,
+    /// and those that a client runs on or grows to.
+    fn in_use(&self) -> BTreeSet<Vec<u64>> {
+        let mut sets = BTreeSet::new();
+        for s in &self.servers {
+            let d = s.replica.durable();
+            sets.insert(d.set.clone());
+            sets.extend(d.sealed.iter().map(|s| s.to.clone()));
+        }
+        for c in 0..self.clients.len() {
+            let set = self.set_of(c);
+            sets.extend(self.grown(c, &set));
+            sets.insert(set);
+            let running = self.clients[c].running.as_ref();
+            sets.extend(running.filter(|d| d.grow.is_some()).map(|d| d.to.clone()));
+        }
+        sets
+    }
+
+    /// A server loses its state, if every set in use keeps as many that
+    /// know theirs as a recovery reads, and starts again.
+    fn lose(&mut self) {
+        let sets = self.in_use();
+        let ready = |s: &Server| s.up && s.catching_up.is_none() && !s.replica.is_recovering();
+        let spared = |id: u64| {
+            sets.iter().filter(|set| set.contains(&id)).all(|set| {
+                let others = set.iter().filter(|&&w| w != id);
+                let know = others.filter(|&&w| ready(&self.servers[w as usize - 1]));
+                know.count() > (set.len() - 1) / 2
+            })
+        };
+        let able: Vec<u64> = (1..=self.servers.len() as u64)
+            .filter(|&id| ready(&self.servers[id as usize - 1]) && spared(id))
+            .collect();
+        if !able.is_empty() {
+            let id = able[self.rng.below(able.len() as u64) as usize];
+            let others = self.joined.iter().copied().filter(|&w| w != id).collect();
+            let s = &mut self.servers[id as usize - 1];
+            s.incarnation += 1;
+            s.lost = true;
+            s.replica = RegisterReplica::recovering(s.incarnation);
+            s.catching_up = Some((others, Default::default()));
+            self.losses -= 1;
+            self.lost += 1;
+            let after = self.rng.below(400);
+            self.at(after, GrowEvent::CatchUpTimer(id));
+        }
+        if self.losses > 0 {
+            let next = 50 + self.rng.below(600);
+            self.at(next, GrowEvent::Lose);
+        }
+    }
+
+    /// Server `id` goes on with the recovery of its replica.
+    fn recover(&mut self, id: u64, set: Vec<u64>, out: Outgoing<u64>) {
+        for (to, request) in out {
+            self.send(GrowEvent::ToServer {
+                to,
+                from: id,
+                set: set.clone(),
+                request,
+            });
+        }
+        let s = &mut self.servers[id as usize - 1];
+        if let Some(found) = s.recovery.as_ref().and_then(Recovery::done) {
+            s.replica.recover(&found);
+            s.recovery = None;
+        }
+    }
+
     /// Goes on on `set`: grows it if it is smaller than the client's
     /// universe allows, else runs the operation there, again if it ended in
     /// a move.
     fn proceed(&mut self, c: usize, set: Vec<u64>) {
         let to = self.grown(c, &set);
         let config = Self::config(&set);
+        self.run_on(c, set, config, to);
+    }
+
+    /// Runs the growth of `set` to `to`, or the operation on `set`.
+    fn run_on(&mut self, c: usize, set: Vec<u64>, config: Config, to: Option<Vec<u64>>) {
         let client = &mut self.clients[c];
         client.next_op += 1;
         let me = (client.id, 1);
@@ -985,7 +1086,8 @@ impl GrowSim {
             return;
         }
         let out = if let Some(to) = to {
-            let (g, out) = Operation::grow(me, config, 1, n, to);
+            let (g, out) = Operation::grow(me, config, 1, n, to.clone());
+            d.to = to;
             d.grow = Some(g);
             d.growing = (self.now, None, 0);
             if self.kill && self.killed.is_none() {
@@ -1067,6 +1169,23 @@ impl GrowSim {
         }
     }
 
+    /// Drops a growth that waits for the workers of the new set, unless a
+    /// replica sent the operation to it: the operation runs on the set as it
+    /// is, and the next one grows it.
+    fn give_up(&mut self, c: usize) {
+        let Some(d) = &mut self.clients[c].running else {
+            return;
+        };
+        let sent = d.op.as_ref().and_then(Operation::outcome);
+        let moving = matches!(sent, Some(Outcome::Moving { .. }));
+        if moving || !d.grow.as_ref().is_some_and(Operation::is_held_up) {
+            return;
+        }
+        let config = d.grow.take().expect("a growth").config().clone();
+        self.given_up += 1;
+        self.run_on(c, config.replicas().to_vec(), config, None);
+    }
+
     fn ended(&mut self, c: usize, outcome: Outcome<u64>) {
         let response = self.tick();
         if std::env::var("NOXERVE_SIM_LOG").is_ok() {
@@ -1133,17 +1252,14 @@ impl GrowSim {
         }
         s.universe.extend(set.iter().copied());
         let reply = if s.catching_up.is_some() {
-            RegisterReplica::<u64>::recovering(1).handle(from, &set, request)
+            RegisterReplica::<u64>::recovering(s.incarnation).handle(from, &set, request)
         } else {
             // A replica not pinned yet accepts only the set placement gives
             // over its own universe; the runtime library checks this before
             // it hands the request over. Growth's requests are exempt.
             let genesis = matches!(
                 request,
-                Request::Query { .. }
-                    | Request::Prepare { .. }
-                    | Request::Store { .. }
-                    | Request::Recover { .. }
+                Request::Query { .. } | Request::Prepare { .. } | Request::Store { .. }
             );
             if genesis && s.replica.set().is_empty() {
                 let agreed = placed(&self.rank, &s.universe, self.replicas.min(s.universe.len()));
@@ -1151,9 +1267,9 @@ impl GrowSim {
                     let id = request.id();
                     let reply = Reply {
                         id,
-                        incarnation: 1,
-                        recovered: Vec::new(),
-                        grown: false,
+                        incarnation: s.incarnation,
+                        recovered: s.replica.durable().recovered.clone(),
+                        from: Vec::new(),
                         answer: Answer::Pinned { set: agreed },
                     };
                     self.reply(to, from, reply);
@@ -1190,8 +1306,14 @@ impl GrowSim {
     }
 
     fn reply(&mut self, from: u64, to: u64, reply: Reply<u64>) {
-        let c = (to - CLIENT_BASE) as usize;
-        let event = GrowEvent::ToClient { to: c, from, reply };
+        let event = match to.checked_sub(CLIENT_BASE) {
+            Some(c) => GrowEvent::ToClient {
+                to: c as usize,
+                from,
+                reply,
+            },
+            None => GrowEvent::ToRecovery { to, from, reply },
+        };
         let stored = self.servers[from as usize - 1].busy;
         if stored > self.now {
             // The answer leaves once the change is stored.
@@ -1227,6 +1349,21 @@ impl GrowSim {
                 request,
             } => self.server_request(to, from, set, request),
             GrowEvent::ToClient { to, from, reply } => self.client_reply(to, from, reply),
+            GrowEvent::Lose => self.lose(),
+            GrowEvent::ToRecovery { to, from, reply } => {
+                if let Some(r) = &mut self.servers[to as usize - 1].recovery {
+                    let out = r.handle(from, reply);
+                    let set = r.set().to_vec();
+                    self.recover(to, set, out);
+                }
+            }
+            GrowEvent::RecoverTimer(id) => {
+                if let Some(r) = &self.servers[id as usize - 1].recovery {
+                    let (set, out) = (r.set().to_vec(), r.resend());
+                    self.recover(id, set, out);
+                    self.at(self.resend_after, GrowEvent::RecoverTimer(id));
+                }
+            }
             GrowEvent::Join(id) => {
                 let members: BTreeSet<u64> = self.joined.iter().copied().collect();
                 self.joined.push(id);
@@ -1269,27 +1406,20 @@ impl GrowSim {
                 if s.up {
                     // Answering a joiner, the member learns it.
                     s.universe.insert(from);
-                    let pin = (s.replica.set().to_vec(), s.replica.durable().grown);
-                    // A joiner that catches up holds no pin yet, and has
-                    // answered nothing: its empty list is complete.
-                    let complete = true;
+                    let pin = (s.replica.set().to_vec(), s.replica.durable().from.clone());
+                    // One that catches up holds no pin yet, and has answered
+                    // nothing. One that lost its state names none either:
+                    // two such do not wait for each other.
                     self.send(GrowEvent::KeysAnswer {
                         to: from,
                         from: to,
                         pin,
-                        complete,
                     });
                 }
             }
-            GrowEvent::KeysAnswer {
-                to,
-                from,
-                pin,
-                complete,
-            } => {
+            GrowEvent::KeysAnswer { to, from, pin } => {
                 let s = &mut self.servers[to as usize - 1];
                 if let Some((pending, widest)) = &mut s.catching_up
-                    && complete
                     && pending.remove(&from)
                 {
                     if pin.0.len() > widest.0.len() {
@@ -1300,9 +1430,19 @@ impl GrowSim {
                         // The key's pin, learned before the joiner answers
                         // anything. A growth that added the joiner meanwhile
                         // owes it an install; another set it only names.
-                        let (set, grown) = widest;
-                        self.awaited += usize::from(set.contains(&to));
-                        s.replica = RegisterReplica::learned(to, &set, grown, false, 1);
+                        let (set, from) = widest;
+                        // A key that nobody names was pinned nowhere: the
+                        // replica starts empty.
+                        let lost = std::mem::take(&mut s.lost) && !set.is_empty();
+                        self.awaited += usize::from(set.contains(&to) && !lost);
+                        s.replica = RegisterReplica::learned(to, &set, &from, lost, s.incarnation);
+                        if lost {
+                            let (r, out) = Recovery::start(to, &s.replica, s.incarnation);
+                            let set = r.set().to_vec();
+                            s.recovery = Some(r);
+                            self.recover(to, set, out);
+                            self.at(self.resend_after, GrowEvent::RecoverTimer(to));
+                        }
                     }
                 }
             }
@@ -1314,6 +1454,7 @@ impl GrowSim {
                     return true;
                 }
                 self.advance(client, Operation::tick);
+                self.give_up(client);
                 self.arm(client);
             }
         }
@@ -1385,9 +1526,22 @@ struct Swept {
     full: usize,
     /// Joiners that a growth added before they caught up.
     awaited: usize,
+    /// States lost, and growths given up for now.
+    lost: usize,
+    given_up: usize,
 }
 
 fn grow_sweep(first: usize, total: usize, replicas: usize, crash_one: bool) -> Swept {
+    grow_sweep_with(first, total, replicas, crash_one, 0)
+}
+
+fn grow_sweep_with(
+    first: usize,
+    total: usize,
+    replicas: usize,
+    crash_one: bool,
+    losses: usize,
+) -> Swept {
     let seeds = std::env::var("NOXERVE_SIM_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1401,6 +1555,8 @@ fn grow_sweep(first: usize, total: usize, replicas: usize, crash_one: bool) -> S
         grown: 0,
         full: 0,
         awaited: 0,
+        lost: 0,
+        given_up: 0,
     };
     for seed in start..start + seeds {
         let mut sim = GrowSim::new(seed, first, total, replicas, 3);
@@ -1410,6 +1566,11 @@ fn grow_sweep(first: usize, total: usize, replicas: usize, crash_one: bool) -> S
             let id = (first + 1 + sim.rng.below((total - first) as u64) as usize) as u64;
             let at = 2_000 + 500 * total as u64 + sim.rng.below(2_000);
             sim.at(at, GrowEvent::Crash(id));
+        }
+        if losses > 0 {
+            sim.losses = losses;
+            let at = sim.rng.below(1_500);
+            sim.at(at, GrowEvent::Lose);
         }
         sim.run(2_000_000);
         assert!(
@@ -1429,11 +1590,13 @@ fn grow_sweep(first: usize, total: usize, replicas: usize, crash_one: bool) -> S
         swept.grown += sim.grown;
         swept.full += usize::from(sim.widest == replicas.min(total));
         swept.awaited += sim.awaited;
+        swept.lost += sim.lost;
+        swept.given_up += sim.given_up;
     }
     eprintln!(
         "{first} to {total}: {} growths, {} of {} runs reached the replica count, \
-         {} joiners awaited an install",
-        swept.grown, swept.full, swept.runs, swept.awaited
+         {} joiners awaited an install, {} states were lost, {} growths given up",
+        swept.grown, swept.full, swept.runs, swept.awaited, swept.lost, swept.given_up
     );
     swept
 }
@@ -1456,6 +1619,17 @@ fn a_key_used_by_two_grows_to_five_and_stays_linearizable() {
 fn a_grown_set_survives_a_crashed_joiner() {
     grow_sweep(1, 3, 3, true);
     grow_sweep(2, 5, 5, true);
+}
+
+/// Workers lose their state one after another while the group grows, each
+/// as soon as every set in use can spare it.
+#[test]
+fn a_growing_set_survives_states_lost_one_after_another() {
+    for (first, total) in [(1, 3), (2, 5), (3, 5)] {
+        let swept = grow_sweep_with(first, total, total, false, 12);
+        assert!(swept.lost > 4 * swept.runs, "{}", swept.lost);
+        assert!(swept.grown > 0);
+    }
 }
 
 /// What a sweep of runs with slow stores saw.

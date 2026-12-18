@@ -210,9 +210,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use noxerve_placement::WorkerId;
 
 use crate::contention::{Next, Ranking, Wait};
+use crate::sets::precedes;
 use crate::{Error, Incarnation, Quorum, Stamp};
 
 pub use crate::contention::PATIENCE;
+pub use recovery::Recovery;
+
+mod recovery;
 
 /// The attempt number of an install that an operation sends to a replica
 /// that missed a growth: no phase of an operation reaches it, so the reply
@@ -266,9 +270,11 @@ pub enum Request<V> {
         /// The client's epoch.
         epoch: u64,
     },
-    /// A query from a replica that lost its state, recovering in the
-    /// incarnation `id.incarnation`: the replica asked records the
-    /// recovery before it answers.
+    /// "What do you hold of the key, and in which set?" From a replica that
+    /// lost its state, recovering in the incarnation `id.incarnation`: the
+    /// replica asked records the recovery before it answers. It answers
+    /// whatever set it belongs to: the one that recovers does not know its
+    /// own.
     Recover {
         /// Matches the reply; carries the recovering replica's incarnation.
         id: RequestId,
@@ -346,6 +352,9 @@ pub enum Request<V> {
         /// The value was read from an installed replica rather than sealed:
         /// the replica holds it as adopted, as after a recovery.
         adopted: bool,
+        /// The set the new one grew from, sorted: what a replica of the new
+        /// set that loses its state reads, if it finds nobody installed.
+        from: Vec<WorkerId>,
     },
 }
 
@@ -367,7 +376,7 @@ impl<V> Request<V> {
 /// What a replica answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer<V> {
-    /// The answer to [`Request::Query`] and [`Request::Recover`].
+    /// The answer to [`Request::Query`].
     Query {
         /// The tag the replica holds.
         tag: Tag,
@@ -379,10 +388,16 @@ pub enum Answer<V> {
         adopted: bool,
         /// The largest ballot the replica promised.
         promised: Tag,
-        /// The set a growth whose ballot is `promised` moves the key to, if
-        /// the promise is a growth's; empty otherwise. A replica that
-        /// recovers takes it with the promise.
-        moving: Vec<WorkerId>,
+    },
+    /// The answer to [`Request::Recover`]: all that the replica holds of
+    /// the key, but for the recoveries, which the reply names.
+    Record {
+        /// Whether the replica knows what it answered before: false if it
+        /// recovers itself. It then holds nothing, and counts for nothing,
+        /// but names the set it learned.
+        resolved: bool,
+        /// What it holds.
+        state: Box<RegisterDurable<V>>,
     },
     /// The answer to [`Request::Prepare`]: the replica promised the ballot.
     Promise {
@@ -425,9 +440,9 @@ pub enum Answer<V> {
         /// The set the key moves to, sorted.
         to: Vec<WorkerId>,
     },
-    /// The answer to [`Request::Freeze`], to a [`Request::Seal`] it does not
-    /// store and to [`Request::Recover`], from a replica that sealed a
-    /// growth of its set: its record of the seal.
+    /// The answer to [`Request::Freeze`], and to a [`Request::Seal`] it does
+    /// not store, from a replica that sealed a growth of its set: its record
+    /// of the seal.
     Sealed {
         /// The ballot the seal was stored under.
         ballot: Tag,
@@ -448,8 +463,7 @@ pub enum Answer<V> {
         adopted: bool,
     },
     /// The replica was added to the key's set by a growth whose install it
-    /// has not received: it holds nothing of that set yet. To a recovery,
-    /// also a replica still pinned to a smaller set answers so.
+    /// has not received: it holds nothing of that set yet.
     Awaiting,
 }
 
@@ -464,10 +478,10 @@ pub struct Reply<V> {
     /// The recoveries the replica recorded: for each replica that recovered
     /// from it, the latest incarnation it recovered in.
     pub recovered: Vec<(WorkerId, Incarnation)>,
-    /// Whether a growth reached the set the replica is pinned to: it was
-    /// installed there, or learned the set so. A set larger than an
-    /// operation's, named so, is where the key is now.
-    pub grown: bool,
+    /// The set that the one the replica is pinned to grew from, sorted;
+    /// empty for a key's first set. A set larger than an operation's, named
+    /// by a replica that a growth brought there, is where the key is now.
+    pub from: Vec<WorkerId>,
     /// The answer.
     pub answer: Answer<V>,
 }
@@ -507,17 +521,13 @@ pub struct RegisterDurable<V> {
     /// set: it was catching up when the install came. It answers every
     /// request with [`Answer::Awaiting`] until an install ends this.
     pub awaiting: bool,
-    /// The replica lost its state, and a growth of its set may have been
-    /// decided before: it may have answered on a larger set and not know it.
-    /// An install then starts a recovery on the new set.
-    pub lost: bool,
-    /// The set was reached by a growth: the replica was installed in it, or
-    /// its worker learned it so as it caught up. A
-    /// worker that catches up awaits an install only in such a set: a
-    /// first set that names it was placed with it in the universe, and
-    /// every quorum of it held, so far, a majority of replicas that answered
-    /// without it.
-    pub grown: bool,
+    /// The set that a growth made `set` from, sorted: the replica was
+    /// installed in `set`, or its worker learned it so as it caught up.
+    /// Empty for a key's first set. A worker that catches up awaits an
+    /// install only in a set that grew: a first set that names it was placed
+    /// with it in the universe, and every quorum of it held, so far, a
+    /// majority of replicas that answered without it.
+    pub from: Vec<WorkerId>,
 }
 
 /// A replica's record of a growth of its set that it sealed: what a later
@@ -568,15 +578,9 @@ impl<V> Default for RegisterDurable<V> {
             moving: Vec::new(),
             sealed: None,
             awaiting: false,
-            lost: false,
-            grown: false,
+            from: Vec::new(),
         }
     }
-}
-
-/// Whether sorted `a` is a strict subset of sorted `b`.
-pub fn is_strict_subset(a: &[WorkerId], b: &[WorkerId]) -> bool {
-    a.len() < b.len() && a.iter().all(|w| b.binary_search(w).is_ok())
 }
 
 impl<V: Clone> RegisterDurable<V> {
@@ -664,33 +668,29 @@ impl<V: Clone> RegisterReplica<V> {
     }
 
     /// The replica of worker `me`, which caught up at `incarnation` and
-    /// learned that the key is pinned to `set`, which a growth reached if
-    /// `grown`. `lost` says that the worker lost its state before this
-    /// start.
+    /// learned that the key is pinned to `set`, which grew from `from`
+    /// (empty for a first set). `lost` says that the worker lost its state
+    /// before this start.
     ///
-    /// - In a set it belongs to, a replica that lost its state recovers;
-    ///   one that never had any awaits the install if a growth added it, and
-    ///   is an empty replica of a first set otherwise.
-    /// - Outside the set it holds nothing, and names the set. One that lost
-    ///   its state may have answered on a set that a growth it did not learn
-    ///   of reached, and recovers there before it answers
-    ///   ([`RegisterDurable::lost`]).
+    /// - One that lost its state recovers, member of the set or not: it may
+    ///   have answered on a set that nobody told it of.
+    /// - One that never had any is an empty replica of a first set it
+    ///   belongs to, and awaits the install of one that grew. Outside the
+    ///   set it holds nothing, and names the set.
     pub fn learned(
         me: WorkerId,
         set: &[WorkerId],
-        grown: bool,
+        from: &[WorkerId],
         lost: bool,
         incarnation: Incarnation,
     ) -> Self {
-        let member = set.contains(&me);
         let durable = RegisterDurable {
             set: set.to_vec(),
-            grown,
-            awaiting: member && grown && !lost,
-            lost: lost && !member,
+            from: from.to_vec(),
+            awaiting: set.contains(&me) && !from.is_empty() && !lost,
             ..RegisterDurable::default()
         };
-        match member && lost {
+        match lost {
             true => Self::recovering_from(durable, incarnation),
             false => Self::from_durable(durable, incarnation),
         }
@@ -767,41 +767,42 @@ impl<V: Clone> RegisterReplica<V> {
             id,
             incarnation: self.incarnation,
             recovered: self.durable.recovered.clone(),
-            grown: self.durable.grown && !self.recovering,
+            from: match self.recovering {
+                true => Vec::new(),
+                false => self.durable.from.clone(),
+            },
             answer,
         }
     }
 
     fn answer(&mut self, from: WorkerId, set: &[WorkerId], request: Request<V>) -> Answer<V> {
+        let d = &mut self.durable;
+        if let Request::Recover { id } = &request {
+            d.record(from, id.incarnation);
+            return Answer::Record {
+                resolved: !self.recovering,
+                state: Box::new(RegisterDurable {
+                    recovered: Vec::new(),
+                    ..d.clone()
+                }),
+            };
+        }
         if self.recovering {
             return Answer::Recovering;
         }
-        let d = &mut self.durable;
         let other = !set.is_empty() && !d.set.is_empty() && d.set != set;
-        let smaller = other && is_strict_subset(&d.set, set);
         if let Request::Install {
             epoch,
             tag,
             value,
             lineage,
             adopted,
+            from: grew_from,
             ..
         } = request
         {
-            if smaller && d.lost {
-                // It may have answered on this set before it lost its state.
-                self.recovering = true;
-                return Answer::Recovering;
-            }
-            return install(d, set, epoch, tag, value, lineage, adopted);
-        }
-        // What it holds, if anything, belongs to a smaller set: of the set
-        // that recovers it holds nothing.
-        if let Request::Recover { id } = &request
-            && (d.awaiting || smaller)
-        {
-            d.record(from, id.incarnation);
-            return Answer::Awaiting;
+            let value = (tag, value, lineage, adopted);
+            return install(d, set, grew_from, epoch, value);
         }
         if d.awaiting {
             return Answer::Awaiting;
@@ -814,7 +815,7 @@ impl<V: Clone> RegisterReplica<V> {
         }
         // A growth adds replicas; nothing moves a key to the set it has.
         if let Request::Freeze { to, .. } | Request::Seal { to, .. } = &request
-            && !is_strict_subset(&d.set, to)
+            && !precedes(&d.set, to)
         {
             return Answer::Pinned { set: d.set.clone() };
         }
@@ -824,16 +825,9 @@ impl<V: Clone> RegisterReplica<V> {
             lineage: d.lineage.clone(),
             adopted: d.adopted,
             promised: d.promised,
-            moving: d.moving.clone(),
         };
         let epoch = match &request {
-            Request::Recover { id } => {
-                d.record(from, id.incarnation);
-                return match &d.sealed {
-                    Some(seal) => seal.answer(d.promised),
-                    None => query(d),
-                };
-            }
+            Request::Recover { .. } => d.epoch,
             Request::Query { epoch, .. }
             | Request::Prepare { epoch, .. }
             | Request::Store { epoch, .. }
@@ -958,18 +952,17 @@ impl<V: Clone> RegisterReplica<V> {
     }
 }
 
-/// Handles an install for the set `set`. A replica of `set`, or of a set it
-/// grew into, keeps what it holds. One that awaits the install, is pinned to
-/// a smaller set, or to none, belongs to `set` from now on, with the value
-/// given; everything of the old set ends.
+/// Handles an install for the set `set`, which grew from `from`, with the
+/// value's tag, the value, its lineage and whether it is adopted. A replica
+/// of `set`, or of a set it grew into, keeps what it holds. One that awaits
+/// the install, is pinned to a smaller set, or to none, belongs to `set`
+/// from now on, with the value given; everything of the old set ends.
 fn install<V: Clone>(
     d: &mut RegisterDurable<V>,
     set: &[WorkerId],
+    from: Vec<WorkerId>,
     epoch: u64,
-    tag: Tag,
-    value: Option<V>,
-    lineage: Vec<Tag>,
-    adopted: bool,
+    (tag, value, lineage, adopted): (Tag, Option<V>, Vec<Tag>, bool),
 ) -> Answer<V> {
     d.epoch = d.epoch.max(epoch);
     if set.is_empty() {
@@ -978,18 +971,18 @@ fn install<V: Clone>(
     if !d.awaiting && d.set == set {
         // It took the set for the key's first one, and holds nothing of it
         // that a quorum stored before the install.
-        if !d.grown {
-            d.grown = true;
+        if d.from.is_empty() && !from.is_empty() {
+            d.from = from;
             if tag > d.tag {
                 (d.tag, d.value, d.lineage, d.adopted) = (tag, value, lineage, adopted);
             }
         }
         return Answer::Stored;
     }
-    if is_strict_subset(set, &d.set) {
+    if precedes(set, &d.set) {
         return Answer::Stored;
     }
-    if !d.set.is_empty() && d.set != set && !is_strict_subset(&d.set, set) {
+    if !d.set.is_empty() && d.set != set && !precedes(&d.set, set) {
         return Answer::Pinned { set: d.set.clone() };
     }
     *d = RegisterDurable {
@@ -1000,8 +993,7 @@ fn install<V: Clone>(
         adopted,
         set: set.to_vec(),
         recovered: std::mem::take(&mut d.recovered),
-        lost: d.lost,
-        grown: true,
+        from,
         ..RegisterDurable::default()
     };
     Answer::Stored
@@ -1135,6 +1127,8 @@ enum Kind<V> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// A growth looks whether the workers of the new set are ready for it.
+    Look,
     Query,
     Prepare,
     Store,
@@ -1156,8 +1150,9 @@ struct Seen<V> {
     promised: Tag,
     /// A seal record: its ballot and new set.
     sealed: Option<(Tag, Vec<WorkerId>)>,
-    /// A growth installed the replica in the operation's set.
-    grown: bool,
+    /// The set that the operation's grew from, if a growth installed the
+    /// replica in it; empty otherwise.
+    from: Vec<WorkerId>,
 }
 
 impl<V> Seen<V> {
@@ -1170,7 +1165,7 @@ impl<V> Seen<V> {
             adopted: false,
             promised: Tag::default(),
             sealed: None,
-            grown: false,
+            from: Vec::new(),
         }
     }
 }
@@ -1240,6 +1235,10 @@ impl<V: Clone> Answers<V> {
     }
 }
 
+/// What an installed replica holds: tag, value and lineage, and the set its
+/// own grew from.
+type Installed<V> = (Tag, Option<V>, Vec<Tag>, Vec<WorkerId>);
+
 /// What the value found tells an operation of its own values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trace {
@@ -1296,8 +1295,16 @@ pub struct Operation<V> {
     /// a growth's install. Each gets one, sent again every round until it
     /// answers, once an installed replica answered.
     lagging: BTreeSet<WorkerId>,
-    /// What an installed replica of the set held, with the largest tag.
-    installed: Option<(Tag, Option<V>, Vec<Tag>)>,
+    /// What an installed replica of the set held, with the largest tag, and
+    /// the set that one grew from.
+    installed: Option<Installed<V>>,
+    /// The workers that a growth adds and that answered its look with a
+    /// state: all they answered before is known to them.
+    ready: BTreeSet<WorkerId>,
+    /// A round of looks passed without a write quorum of the new set ready.
+    held_up: bool,
+    /// The set a growth grows from, once it installs.
+    grew_from: Vec<WorkerId>,
     /// The set a growth seals: its own target, or the one of a record it
     /// adopted.
     seal_to: Vec<WorkerId>,
@@ -1311,7 +1318,8 @@ impl<V: Clone + PartialEq> Operation<V> {
         op: u64,
         kind: Kind<V>,
     ) -> (Self, Outgoing<V>) {
-        let cas = matches!(kind, Kind::Cas { .. } | Kind::Grow { .. });
+        let cas = matches!(kind, Kind::Cas { .. });
+        let grow = matches!(kind, Kind::Grow { .. });
         let (client, incarnation) = client;
         let mut this = Self {
             client,
@@ -1343,10 +1351,14 @@ impl<V: Clone + PartialEq> Operation<V> {
             refused: BTreeMap::new(),
             lagging: BTreeSet::new(),
             installed: None,
+            ready: BTreeSet::new(),
+            held_up: false,
+            grew_from: Vec::new(),
             seal_to: Vec::new(),
         };
         let out = match this.arrived() {
             true => Vec::new(),
+            false if grow => this.enter(Phase::Look),
             false if cas => this.prepare(),
             false => this.resend(),
         };
@@ -1487,11 +1499,19 @@ impl<V: Clone + PartialEq> Operation<V> {
         self.phase == Phase::Wait
     }
 
+    /// Whether a growth waits for the workers of the new set: a round of
+    /// looks passed, and too few of them know their state to hold it. It has
+    /// changed nothing yet, so the old set serves the key as before, and the
+    /// growth may be dropped.
+    pub fn is_held_up(&self) -> bool {
+        self.held_up && self.phase == Phase::Look
+    }
+
     /// Ends a growth whose set is not a strict subset of the one it moves
     /// the key to: there is nothing to move.
     fn arrived(&mut self) -> bool {
         let mine = &self.config.replicas;
-        let arrived = matches!(&self.kind, Kind::Grow { to } if !is_strict_subset(mine, to));
+        let arrived = matches!(&self.kind, Kind::Grow { to } if !precedes(mine, to));
         if arrived {
             let set = mine.clone();
             self.go(Outcome::Pinned { set });
@@ -1505,10 +1525,17 @@ impl<V: Clone + PartialEq> Operation<V> {
         let Some(request) = self.request() else {
             return Vec::new();
         };
-        self.config
-            .replicas
-            .iter()
-            .filter(|r| !self.answers.current.contains_key(r) && !self.refused.contains_key(r))
+        let to = match (&self.kind, self.phase) {
+            (Kind::Grow { to }, Phase::Look) => to,
+            _ => &self.config.replicas,
+        };
+        let answered = |r: &WorkerId| {
+            self.answers.current.contains_key(r)
+                || self.refused.contains_key(r)
+                || (self.phase == Phase::Look && self.ready.contains(r))
+        };
+        to.iter()
+            .filter(|r| !answered(r))
             .map(|&r| (r, request.clone()))
             .collect()
     }
@@ -1519,13 +1546,13 @@ impl<V: Clone + PartialEq> Operation<V> {
             Phase::Done => return None,
             // A growth looks with a freeze of the zero ballot, which no
             // replica promises: a sealed one answers with its record.
-            Phase::Wait if let Kind::Grow { to } = &self.kind => Request::Freeze {
+            Phase::Look | Phase::Wait if let Kind::Grow { to } = &self.kind => Request::Freeze {
                 id: self.id,
                 epoch: self.epoch,
                 ballot: Tag::default(),
                 to: to.clone(),
             },
-            Phase::Query | Phase::Wait => Request::Query {
+            Phase::Query | Phase::Look | Phase::Wait => Request::Query {
                 id: self.id,
                 epoch: self.epoch,
             },
@@ -1567,6 +1594,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                 value: self.store.1.clone(),
                 lineage: self.store.2.clone(),
                 adopted: false,
+                from: self.grew_from.clone(),
             },
         })
     }
@@ -1578,6 +1606,7 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// operation that replicas sent elsewhere no longer waits for those that
     /// have not answered.
     pub fn tick(&mut self) -> Outgoing<V> {
+        self.held_up = self.phase == Phase::Look;
         self.blocked(true);
         if self.phase == Phase::Done {
             return Vec::new();
@@ -1618,10 +1647,10 @@ impl<V: Clone + PartialEq> Operation<V> {
             Refusal::Pinned(set) if set.is_empty() || set == mine => return Vec::new(),
             // It was installed there, so the growth is decided, and no
             // operation completes on this set any more.
-            Refusal::Pinned(set) if grown && is_strict_subset(mine, set) => {
+            Refusal::Pinned(set) if grown && precedes(mine, set) => {
                 return self.go(Outcome::Pinned { set: set.clone() });
             }
-            Refusal::Pinned(set) if !is_strict_subset(set, mine) => {}
+            Refusal::Pinned(set) if !precedes(set, mine) => {}
             Refusal::Moving(_) => {}
             Refusal::Pinned(_) | Refusal::Awaiting => {
                 self.lagging.insert(from);
@@ -1680,11 +1709,11 @@ impl<V: Clone + PartialEq> Operation<V> {
             })
         };
         let behind = self.refused.values().all(|r| match r {
-            Refusal::Pinned(set) => is_strict_subset(set, mine),
+            Refusal::Pinned(set) => precedes(set, mine),
             Refusal::Awaiting => true,
             Refusal::Moving(_) => false,
         });
-        let outcome = if let Some(set) = named().find(|set| is_strict_subset(mine, set)) {
+        let outcome = if let Some(set) = named().find(|set| precedes(mine, set)) {
             Outcome::Pinned { set }
         } else if let Some(to) = moving {
             Outcome::Moving { to }
@@ -1706,12 +1735,13 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// Takes in what an installed replica of the set holds, and installs it
     /// on those known to lag.
     fn heard_installed(&mut self, seen: &Seen<V>) -> Outgoing<V> {
-        if !seen.grown {
+        if seen.from.is_empty() {
             return Vec::new();
         }
         let first = self.installed.is_none();
         if self.installed.as_ref().is_none_or(|(t, ..)| seen.tag > *t) {
-            self.installed = Some((seen.tag, seen.value.clone(), seen.lineage.clone()));
+            let (value, lineage) = (seen.value.clone(), seen.lineage.clone());
+            self.installed = Some((seen.tag, value, lineage, seen.from.clone()));
         }
         match first {
             true => self.installs(None),
@@ -1723,7 +1753,7 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// installed replica of the set holds. None of them has answered
     /// anything on the set, so each may start from any state of it.
     fn installs(&self, one: Option<WorkerId>) -> Outgoing<V> {
-        let Some((tag, value, lineage)) = &self.installed else {
+        let Some((tag, value, lineage, from)) = &self.installed else {
             return Vec::new();
         };
         // An attempt no phase reaches: a reply to the install never counts
@@ -1745,6 +1775,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                         value: value.clone(),
                         lineage: lineage.clone(),
                         adopted: true,
+                        from: from.clone(),
                     },
                 )
             })
@@ -1830,7 +1861,7 @@ impl<V: Clone + PartialEq> Operation<V> {
         let Ok(to) = Config::majority(self.seal_to.iter().copied()) else {
             return Vec::new();
         };
-        self.config = to;
+        self.grew_from = std::mem::replace(&mut self.config, to).replicas;
         self.waiting = None;
         self.lagging.clear();
         self.installed = None;
@@ -1877,7 +1908,7 @@ impl<V: Clone + PartialEq> Operation<V> {
         };
         if (reply.id != self.id && reply.id != repair)
             || self.phase == Phase::Done
-            || self.config.replicas.binary_search(&from).is_err()
+            || !(self.config.replicas.binary_search(&from).is_ok() || self.joins(from))
         {
             return Vec::new();
         }
@@ -1891,7 +1922,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             return Vec::new();
         }
         let quorum = self.config.quorum;
-        let of = (reply.incarnation, reply.grown);
+        let of = (reply.incarnation, reply.from);
         let out = self.answer_reply(from, of, reply.answer, quorum);
         if out.is_empty() {
             self.blocked(false);
@@ -1902,15 +1933,13 @@ impl<V: Clone + PartialEq> Operation<V> {
     fn answer_reply(
         &mut self,
         from: WorkerId,
-        (incarnation, grown): (Incarnation, bool),
+        (incarnation, grew_from): (Incarnation, Vec<WorkerId>),
         answer: Answer<V>,
         quorum: Quorum,
     ) -> Outgoing<V> {
+        let grown = !grew_from.is_empty();
         match (self.phase, answer) {
             (_, Answer::Recovering) => Vec::new(),
-            (_, Answer::Pinned { set }) => self.refuse(from, Refusal::Pinned(set), grown),
-            (_, Answer::Moving { to }) => self.refuse(from, Refusal::Moving(to), grown),
-            (_, Answer::Awaiting) => self.refuse(from, Refusal::Awaiting, grown),
             (_, Answer::Fenced { epoch }) => {
                 if epoch <= self.epoch {
                     return Vec::new();
@@ -1929,16 +1958,29 @@ impl<V: Clone + PartialEq> Operation<V> {
                     }
                 }
             }
+            // A worker that the growth adds answered from a state: what it
+            // answered before is known to it.
+            (Phase::Look, answer) if self.joins(from) => match answer {
+                Answer::Pinned { set } if grown && precedes(&self.config.replicas, &set) => {
+                    self.go(Outcome::Pinned { set })
+                }
+                _ => {
+                    self.ready.insert(from);
+                    self.look_around()
+                }
+            },
+            (_, Answer::Pinned { set }) => self.refuse(from, Refusal::Pinned(set), grown),
+            (_, Answer::Moving { to }) => self.refuse(from, Refusal::Moving(to), grown),
+            (_, Answer::Awaiting) => self.refuse(from, Refusal::Awaiting, grown),
             (Phase::Prepare | Phase::Store, Answer::Rejected { above }) => self.rejected(above),
             (
-                Phase::Query | Phase::Wait,
+                Phase::Query | Phase::Look | Phase::Wait,
                 Answer::Query {
                     tag,
                     value,
                     lineage,
                     adopted,
                     promised,
-                    ..
                 },
             ) => {
                 self.above = self.above.max(tag).max(promised);
@@ -1950,7 +1992,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     adopted,
                     promised,
                     sealed: None,
-                    grown,
+                    from: grew_from,
                 };
                 let mut out = self.heard_installed(&seen);
                 // A replica that sealed nothing answers a growth's look.
@@ -1986,7 +2028,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     adopted,
                     promised: Tag::default(),
                     sealed: None,
-                    grown,
+                    from: grew_from,
                 };
                 let mut out = self.heard_installed(&seen);
                 self.answers.current.insert(from, seen);
@@ -1996,7 +2038,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                 out
             }
             (
-                Phase::Prepare | Phase::Store | Phase::Wait,
+                Phase::Look | Phase::Prepare | Phase::Store | Phase::Wait,
                 Answer::Sealed {
                     ballot,
                     promised,
@@ -2022,11 +2064,11 @@ impl<V: Clone + PartialEq> Operation<V> {
                     adopted: false,
                     promised: promised.max(ballot),
                     sealed: Some((ballot, to)),
-                    grown,
+                    from: grew_from,
                 };
                 let mut out = self.heard_installed(&seen);
                 out.extend(match self.phase {
-                    Phase::Wait => self.looks(from, seen),
+                    Phase::Look | Phase::Wait => self.looks(from, seen),
                     Phase::Prepare if promised == self.ballot => {
                         self.answers.current.insert(from, seen);
                         match self.answers.current.len() < quorum.read() {
@@ -2069,9 +2111,47 @@ impl<V: Clone + PartialEq> Operation<V> {
         }
     }
 
+    /// Whether `from` is a worker that the growth adds, and it looks for
+    /// those now.
+    fn joins(&self, from: WorkerId) -> bool {
+        self.phase == Phase::Look
+            && self.config.replicas.binary_search(&from).is_err()
+            && matches!(&self.kind, Kind::Grow { to } if to.binary_search(&from).is_ok())
+    }
+
+    /// Bids once a write quorum of the new set is ready for it, so that the
+    /// old set freezes only for a growth that can end: a worker that lost
+    /// its state cannot hold the new set before it knows what it answered
+    /// before. A growth of the old set that was sealed on one of its
+    /// replicas is completed in any case: that one serves nothing else.
+    fn look_around(&mut self) -> Outgoing<V> {
+        let Kind::Grow { to } = &self.kind else {
+            return Vec::new();
+        };
+        let old = &self.answers.current;
+        if old.len() < self.config.quorum.read() {
+            return Vec::new();
+        }
+        let enough =
+            Quorum::majority(to.len()).is_ok_and(|q| old.len() + self.ready.len() >= q.write());
+        if !enough && old.values().all(|s| s.sealed.is_none()) {
+            return Vec::new();
+        }
+        // A round under way goes first if its proposer does, as when its
+        // ballot rejects this one's.
+        let promised = self.answers.promised();
+        match promised > self.answers.found().0 && self.yields_to(&promised) {
+            true => self.wait(promised),
+            false => self.prepare(),
+        }
+    }
+
     /// Replica `from` answered a growth's look with `seen`.
     fn looks(&mut self, from: WorkerId, seen: Seen<V>) -> Outgoing<V> {
         self.answers.current.insert(from, seen);
+        if self.phase == Phase::Look {
+            return self.look_around();
+        }
         if self.answers.current.len() < self.config.quorum.read() {
             return Vec::new();
         }
@@ -2138,7 +2218,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                 .current
                 .values()
                 .filter_map(|s| s.sealed.as_ref().map(|(b, to)| (*b, to, s)))
-                .filter(|(_, to, _)| is_strict_subset(&self.config.replicas, to))
+                .filter(|(_, to, _)| precedes(&self.config.replicas, to))
                 .max_by_key(|(b, _, _)| *b);
             if let Some((_, to, s)) = record {
                 self.seal_to = to.clone();
@@ -2384,182 +2464,14 @@ impl RegisterClient {
         self.ranked(Operation::grow(client, config, self.epoch, op, to))
     }
 
-    /// Starts the recovery of this worker's replica, which lost its state.
-    pub fn recover<V: Clone>(&mut self) -> (Recovery<V>, Outgoing<V>) {
+    /// Starts the recovery of `replica`, this worker's, which lost its
+    /// state.
+    pub fn recover<V: Clone>(
+        &mut self,
+        replica: &RegisterReplica<V>,
+    ) -> (Recovery<V>, Outgoing<V>) {
         let op = self.op();
-        Recovery::start(self.id, self.incarnation, self.config.clone(), op)
-    }
-}
-
-/// The reading that a replica that lost its state takes before it answers
-/// again: the values, promises, seals, epochs and recorded recoveries of
-/// enough other replicas that every read and write quorum includes one of
-/// them. That is `n + 1 − min(r, w)` of the others, which with majority
-/// quorums is a majority of the whole set.
-///
-/// - A replica that missed the install of the set holds nothing of it and
-///   says so ([`Answer::Awaiting`]): what it promised or sealed belongs to
-///   another set and is never taken over. Its answer counts, since it
-///   records the recovery. If nobody who answers is installed, no operation
-///   on the set counted this replica and one more, so it awaits the install
-///   itself.
-/// - A seal is taken as a copy ([`Seal::adopted`]). A growth of the set
-///   that was decided was sealed by one of the replicas read, so it is
-///   found through the copy even if that replica goes down next; and a copy
-///   does not count as a vote, so it decides nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Recovery<V> {
-    me: WorkerId,
-    config: Config,
-    id: RequestId,
-    need: usize,
-    answered: BTreeMap<WorkerId, Incarnation>,
-    found: RegisterDurable<V>,
-    pinned: Option<Vec<WorkerId>>,
-}
-
-impl<V: Clone> Recovery<V> {
-    /// Starts the recovery of the replica on worker `me`, restarted at
-    /// `incarnation`, of the register kept by `config`. `op` must differ
-    /// from the numbers of the worker's operations in that incarnation.
-    pub fn start(
-        me: WorkerId,
-        incarnation: Incarnation,
-        config: Config,
-        op: u64,
-    ) -> (Self, Outgoing<V>) {
-        let q = config.quorum();
-        let need = q.n() + 1 - q.read().min(q.write());
-        let found = RegisterDurable {
-            set: config.replicas().to_vec(),
-            awaiting: true,
-            grown: true,
-            ..RegisterDurable::default()
-        };
-        let this = Self {
-            me,
-            config,
-            id: RequestId {
-                incarnation,
-                op,
-                attempt: 0,
-            },
-            need,
-            answered: BTreeMap::new(),
-            found,
-            pinned: None,
-        };
-        let out = this.resend();
-        (this, out)
-    }
-
-    /// How many other replicas must answer.
-    pub fn need(&self) -> usize {
-        self.need
-    }
-
-    /// The replica set it recovers from.
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    /// The queries for the other replicas that have not answered.
-    pub fn resend(&self) -> Outgoing<V> {
-        if self.done().is_some() {
-            return Vec::new();
-        }
-        self.config
-            .replicas()
-            .iter()
-            .filter(|&&r| r != self.me && !self.answered.contains_key(&r))
-            .map(|&r| (r, Request::Recover { id: self.id }))
-            .collect()
-    }
-
-    /// Takes a reply from replica `from`. Replies from replicas that are
-    /// recovering too do not count.
-    pub fn handle(&mut self, from: WorkerId, reply: Reply<V>) {
-        if from == self.me
-            || reply.id != self.id
-            || self.config.replicas().binary_search(&from).is_err()
-            || self.answered.contains_key(&from)
-        {
-            return;
-        }
-        let mut held = RegisterDurable {
-            recovered: reply.recovered,
-            ..RegisterDurable::default()
-        };
-        match reply.answer {
-            Answer::Query {
-                tag,
-                value,
-                lineage,
-                adopted,
-                promised,
-                moving,
-            } => {
-                held = RegisterDurable {
-                    promised,
-                    tag,
-                    value,
-                    lineage,
-                    adopted,
-                    moving,
-                    ..held
-                };
-            }
-            Answer::Sealed {
-                ballot,
-                promised,
-                to,
-                tag,
-                value,
-                lineage,
-                ..
-            } => {
-                held.promised = promised;
-                held.moving.clone_from(&to);
-                held.sealed = Some(Seal {
-                    ballot,
-                    to,
-                    tag,
-                    value,
-                    lineage,
-                    adopted: true,
-                });
-                // The growth may be decided, and this replica may have
-                // answered on the new set.
-                self.found.lost = true;
-            }
-            Answer::Awaiting => {
-                self.answered.insert(from, reply.incarnation);
-                self.found.join(&held);
-                return;
-            }
-            Answer::Pinned { set } => {
-                self.pinned = Some(set);
-                return;
-            }
-            _ => return,
-        }
-        // One that is a replica of the set.
-        self.found.grown &= !self.found.awaiting;
-        self.found.grown |= reply.grown;
-        self.found.awaiting = false;
-        self.answered.insert(from, reply.incarnation);
-        self.found.join(&held);
-    }
-
-    /// A set another replica is pinned to, if one answered so: recover from
-    /// it instead, if it holds this worker.
-    pub fn pinned(&self) -> Option<&[WorkerId]> {
-        self.pinned.as_deref()
-    }
-
-    /// What the replica recovers, once enough replicas answered.
-    pub fn done(&self) -> Option<&RegisterDurable<V>> {
-        (self.answered.len() >= self.need).then_some(&self.found)
+        Recovery::start(self.id, replica, op)
     }
 }
 

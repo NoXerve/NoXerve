@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use super::*;
 
+mod losses;
 mod moves;
 
 /// Replicas 1, 2, 3 at incarnation 1, and whether each is up.
@@ -26,9 +27,9 @@ fn tag(sequence: u64, writer: WorkerId) -> Tag {
     }
 }
 
-/// The answer of `r` to `request`, sent with no replica set.
+/// The answer of `r` to `request`, sent for the set of [`config`].
 fn ask(r: &mut RegisterReplica<u32>, request: Request<u32>) -> Answer<u32> {
-    r.handle(99, &[], request).answer
+    r.handle(99, &[1, 2, 3], request).answer
 }
 
 fn store(r: &mut RegisterReplica<u32>, tag: Tag, value: u32) {
@@ -51,7 +52,7 @@ fn run(op: &mut Operation<u32>, mut out: Outgoing<u32>, rs: &mut Replicas) {
         let mut next = Vec::new();
         for (to, req) in out {
             if let Some((_, r, true)) = rs.iter_mut().find(|(id, _, _)| *id == to) {
-                let reply = r.handle(99, &[], req);
+                let reply = r.handle(99, &[1, 2, 3], req);
                 next.extend(op.handle(to, reply));
             }
         }
@@ -69,7 +70,7 @@ fn send(
 ) -> Outgoing<u32> {
     let mut next = Vec::new();
     for (r, req) in out.iter().filter(|(r, _)| to.contains(r)) {
-        let reply = rs[*r as usize - 1].1.handle(99, &[], req.clone());
+        let reply = rs[*r as usize - 1].1.handle(99, &[1, 2, 3], req.clone());
         next.extend(op.handle(*r, reply));
     }
     next
@@ -324,7 +325,7 @@ fn a_reply_to_an_earlier_incarnation_is_ignored() {
     // before the reply arrives.
     let (mut w, out) = RegisterClient::new(10, 0xa, config.clone(), 1).write(5);
     let stores = send(&mut w, &mut rs, &out, &[1, 2, 3]);
-    let late = rs[0].1.handle(99, &[], stores[0].1.clone());
+    let late = rs[0].1.handle(99, &[1, 2, 3], stores[0].1.clone());
     assert_eq!(late.answer, Answer::Stored);
     // Its first operation after the restart reaches its store phase and
     // takes the late reply as nothing; it needs a majority of its own.
@@ -615,7 +616,7 @@ impl Schedule {
                 .position(|(_, _, r)| matches!(r, Request::Prepare { .. }))
                 .unwrap_or(0);
             let (i, to, request) = self.pending.remove(at).unwrap();
-            let reply = rs[to as usize - 1].1.handle(99, &[], request);
+            let reply = rs[to as usize - 1].1.handle(99, &[1, 2, 3], request);
             let out = self.ops[i].handle(to, reply);
             self.pending
                 .extend(out.into_iter().map(|(to, r)| (i, to, r)));
@@ -778,13 +779,14 @@ fn a_minority_view_cannot_swap() {
 
 /// Recovers replica `i` (1-based) from the replicas in `from`.
 fn recover(rs: &mut Replicas, i: WorkerId, incarnation: Incarnation, from: &[WorkerId]) {
-    rs[i as usize - 1].1 = RegisterReplica::recovering(incarnation);
-    let (mut rec, out) = Recovery::<u32>::start(i, incarnation, config(), 1);
+    let mine = RegisterReplica::learned(i, &[1, 2, 3], &[], true, incarnation);
+    let (mut rec, out) = Recovery::<u32>::start(i, &mine, 1);
+    rs[i as usize - 1].1 = mine;
     for (to, req) in out.into_iter().filter(|(to, _)| from.contains(to)) {
-        let reply = rs[to as usize - 1].1.handle(i, &[], req);
+        let reply = rs[to as usize - 1].1.handle(i, &[1, 2, 3], req);
         rec.handle(to, reply);
     }
-    let found = rec.done().expect("recovered").clone();
+    let found = rec.done().expect("recovered");
     rs[i as usize - 1].1.recover(&found);
 }
 
@@ -919,7 +921,7 @@ fn an_answer_lost_in_a_recovery_does_not_count() {
     recover(&mut rs, 1, 2, &[2, 3]);
     assert_eq!(rs[0].1.value(), None);
     let (_, s2) = stores.iter().find(|(to, _)| *to == 2).unwrap();
-    let ack2 = rs[1].1.handle(99, &[], s2.clone());
+    let ack2 = rs[1].1.handle(99, &[1, 2, 3], s2.clone());
     assert_eq!(ack2.recovered, vec![(1, 2)]);
     assert!(w.handle(2, ack2).is_empty());
     assert_eq!(w.outcome(), None, "replica 1's lost answer must not count");
@@ -953,6 +955,13 @@ fn deliver_seals(op: &mut Operation<u32>, ws: &mut Workers, out: Outgoing<u32>, 
     });
 }
 
+/// Whether `request` is a growth's look at a worker it adds. The helpers
+/// deliver those always: the tests choose who takes part in what follows.
+fn asks_a_joiner(op: &Operation<u32>, to: WorkerId, request: &Request<u32>) -> bool {
+    let look = matches!(request, Request::Freeze { ballot, .. } if *ballot == Tag::default());
+    look && !op.config().replicas().contains(&to)
+}
+
 fn deliver_if(
     op: &mut Operation<u32>,
     ws: &mut Workers,
@@ -963,7 +972,7 @@ fn deliver_if(
         let set = op.config().replicas().to_vec();
         let mut next = Vec::new();
         for (r, req) in out {
-            if !reaches(r, &req) {
+            if !reaches(r, &req) && !asks_a_joiner(op, r, &req) {
                 continue;
             }
             if let Some(replica) = ws.get_mut(&r) {
@@ -1069,7 +1078,7 @@ fn joiners_that_await_an_install_answer_no_read() {
     assert_eq!(ws[&1].set(), [1]);
     assert!(ws[&1].durable().sealed.is_some());
     for j in 2..=4 {
-        ws.insert(j, RegisterReplica::learned(j, &five, true, false, 1));
+        ws.insert(j, RegisterReplica::learned(j, &five, &[1], false, 1));
     }
 
     let (mut r, out) = Operation::read((11, 1), Config::majority(five).unwrap(), 1, 1);
@@ -1093,7 +1102,7 @@ fn joiners_that_await_an_install_answer_no_read() {
     // The installed replicas know that a growth reached the set, which a
     // worker catching up learns from them.
     for j in 1..=4 {
-        assert!(ws[&j].durable().grown, "{j}");
+        assert_eq!(ws[&j].durable().from, [1], "{j}");
     }
 }
 
@@ -1111,7 +1120,7 @@ fn a_first_set_is_not_grown() {
     assert!(matches!(w.outcome(), Some(Outcome::Written { .. })));
     for w in [1, 2] {
         assert_eq!(ws[&w].set(), [1, 2, 3]);
-        assert!(!ws[&w].durable().grown);
+        assert!(ws[&w].durable().from.is_empty());
     }
 }
 
@@ -1185,8 +1194,8 @@ fn sealed_by_two() -> Workers {
 }
 
 /// A growth that a write quorum of the old set sealed under one ballot is
-/// decided. A later growth that meets it, whatever its own ballot and rank,
-/// installs it: it bids no further, and changes no replica of the old set.
+/// decided. A later growth that looks and finds it, whatever its rank,
+/// installs it: it bids not once, and changes no replica of the old set.
 #[test]
 fn a_decided_growth_is_installed_without_another_ballot() {
     let ranking = vec![9, 1, 2];
@@ -1207,7 +1216,7 @@ fn a_decided_growth_is_installed_without_another_ballot() {
             let reply = ws.get_mut(&to).unwrap().handle(client, &set, request);
             out.extend(g.handle(to, reply));
         }
-        assert_eq!(freezes.len(), 1, "client {client}: {freezes:?}");
+        assert!(freezes.is_empty(), "client {client}: {freezes:?}");
         assert!(matches!(g.outcome(), Some(Outcome::Grown { set }) if set == &[1, 2, 3]));
         assert_eq!(ws[&3].set(), [1, 2, 3]);
     }
@@ -1254,7 +1263,7 @@ fn a_waiting_growth_outbids_only_a_round_that_stopped() {
     let three = [1, 2, 3];
     let five = vec![1, 2, 3, 4, 5];
     let mut ws = Workers::new();
-    for w in three {
+    for w in 1..=5 {
         ws.insert(w, pinned(&three));
     }
     let ask = |ws: &mut Workers, to: WorkerId, ballot, seal| {
@@ -1313,7 +1322,7 @@ fn a_waiting_growth_outbids_only_a_round_that_stopped() {
 fn looks_answered_by_different_replicas_show_no_progress() {
     let three = [1, 2, 3];
     let mut ws = Workers::new();
-    for w in three {
+    for w in 1..=5 {
         ws.insert(w, pinned(&three));
     }
     // The first-ranked proposer froze one replica, and died.
@@ -1397,7 +1406,7 @@ fn no_growth_goes_from_a_set_to_itself() {
     let reply = RegisterReplica::from_durable(
         RegisterDurable {
             set: three.to_vec(),
-            grown: true,
+            from: vec![1, 2],
             ..RegisterDurable::default()
         },
         1,

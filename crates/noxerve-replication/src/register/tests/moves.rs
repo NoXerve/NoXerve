@@ -4,22 +4,22 @@
 
 use super::*;
 
-type Set = [WorkerId];
-type Reach<'a> = &'a dyn Fn(WorkerId, &Request<u32>) -> bool;
+pub(super) type Set = [WorkerId];
+pub(super) type Reach<'a> = &'a dyn Fn(WorkerId, &Request<u32>) -> bool;
 
-const S: [WorkerId; 3] = [1, 2, 3];
-const T: [WorkerId; 5] = [1, 2, 3, 4, 5];
+pub(super) const S: [WorkerId; 3] = [1, 2, 3];
+pub(super) const T: [WorkerId; 5] = [1, 2, 3, 4, 5];
 
-fn majority(set: &Set) -> Config {
+pub(super) fn majority(set: &Set) -> Config {
     Config::majority(set.iter().copied()).unwrap()
 }
 
-fn written(o: Option<Outcome<u32>>) -> bool {
+pub(super) fn written(o: Option<Outcome<u32>>) -> bool {
     matches!(o, Some(Outcome::Written { .. }))
 }
 
 /// The value a read returned; `None` if it did not end.
-fn read(o: Option<Outcome<u32>>) -> Option<Option<u32>> {
+pub(super) fn read(o: Option<Outcome<u32>>) -> Option<Option<u32>> {
     match o {
         Some(Outcome::Read { value, .. }) => Some(value),
         _ => None,
@@ -29,15 +29,15 @@ fn read(o: Option<Outcome<u32>>) -> Option<Option<u32>> {
 /// Workers with one replica each, and a runtime's part: an operation grows
 /// a set that is too small and follows the key, and a replica that lost
 /// its state recovers on the set a request names.
-struct Group {
-    ws: Workers,
+pub(super) struct Group {
+    pub(super) ws: Workers,
     ops: u64,
 }
 
 impl Group {
     /// The old set, each pinned to it, and the joiners `new`, which learned
     /// it as they caught up.
-    fn new(old: &Set, new: &Set) -> Self {
+    pub(super) fn new(old: &Set, new: &Set) -> Self {
         let all = old.iter().chain(new);
         Self {
             ws: all.map(|&w| (w, pinned(old))).collect(),
@@ -45,39 +45,37 @@ impl Group {
         }
     }
 
-    fn op(&mut self) -> u64 {
+    pub(super) fn op(&mut self) -> u64 {
         self.ops += 1;
         self.ops
     }
 
     fn answer(&mut self, client: WorkerId, set: &Set, to: WorkerId, r: Request<u32>) -> Reply<u32> {
         let reply = self.ws.get_mut(&to).unwrap().handle(client, set, r);
-        if self.ws[&to].is_recovering() && set.contains(&to) {
-            self.recover(to, set, &|_, _| true);
-        }
+        self.recover(to, &|_, _| true);
         reply
     }
 
-    /// Recovers the replica of `me` on `set`, or on the set it is sent to.
-    fn recover(&mut self, me: WorkerId, set: &Set, reach: Reach) {
-        let mut set = set.to_vec();
-        for _ in 0..4 {
-            let (mut r, out) = Recovery::start(me, 2, majority(&set), 1);
+    /// Recovers the replica of `me` as far as it gets while it reaches
+    /// those `reach` holds.
+    pub(super) fn recover(&mut self, me: WorkerId, reach: Reach) {
+        if !self.ws[&me].is_recovering() || self.ws[&me].set().is_empty() {
+            return;
+        }
+        let (mut r, mut out) = Recovery::start(me, &self.ws[&me], 1);
+        while !out.is_empty() {
+            let mut next = Vec::new();
             for (to, q) in out {
                 if reach(to, &q) && r.done().is_none() {
+                    let set = r.set().to_vec();
                     let reply = self.ws.get_mut(&to).unwrap().handle(me, &set, q);
-                    r.handle(to, reply);
+                    next.extend(r.handle(to, reply));
                 }
             }
-            if let Some(found) = r.done() {
-                let found = found.clone();
-                self.ws.get_mut(&me).unwrap().recover(&found);
-                return;
-            }
-            match r.pinned() {
-                Some(next) if next != set => set = next.to_vec(),
-                _ => return,
-            }
+            out = next;
+        }
+        if let Some(found) = r.done() {
+            self.ws.get_mut(&me).unwrap().recover(&found);
         }
     }
 
@@ -93,7 +91,7 @@ impl Group {
         out.sort_by_key(|(to, _)| order.iter().position(|o| o == to).unwrap_or(order.len()));
         let mut next = Vec::new();
         for (to, request) in out {
-            if reach(to, &request) {
+            if reach(to, &request) || asks_a_joiner(op, to, &request) {
                 let set = op.config().replicas().to_vec();
                 let reply = self.answer(op.client, &set, to, request);
                 next.extend(op.handle(to, reply));
@@ -123,7 +121,7 @@ impl Group {
     }
 
     /// Runs `op` until what it sends next is `what`, and returns that.
-    fn until(
+    pub(super) fn until(
         &mut self,
         op: &mut Operation<u32>,
         mut out: Outgoing<u32>,
@@ -209,18 +207,15 @@ impl Group {
     /// `named` answer: the widest a growth reached, else the first.
     fn rejoin(&mut self, me: WorkerId, named: &Set, lost: bool) {
         let pins = named.iter().map(|w| self.ws[w].durable());
-        let pins: Vec<_> = pins.map(|d| (d.grown, d.set.clone())).collect();
-        let best = pins.iter().max_by_key(|(grown, set)| (*grown, set.len()));
-        let (grown, set) = best.unwrap().clone();
-        let replica = RegisterReplica::learned(me, &set, grown, lost, 2);
+        let best = pins.max_by_key(|d| (!d.from.is_empty(), d.set.len()));
+        let best = best.unwrap();
+        let replica = RegisterReplica::learned(me, &best.set, &best.from, lost, 2);
         self.ws.insert(me, replica);
-        if lost && set.contains(&me) {
-            self.recover(me, &set, &|_, _| true);
-        }
+        self.recover(me, &|_, _| true);
     }
 }
 
-const ALL: Reach = &|_, _| true;
+pub(super) const ALL: Reach = &|_, _| true;
 
 /// The key holds 7; a write of 8 reached worker 3 alone.
 fn half_written() -> Group {
@@ -346,7 +341,7 @@ fn a_set_one_replica_sealed_completes_no_write() {
 #[test]
 fn a_recovery_takes_no_freeze_of_another_set() {
     let (two, three) = ([1, 2], [1, 2, 3]);
-    let mut g = Group::new(&two, &[]);
+    let mut g = Group::new(&two, &[3]);
     assert!(written(g.go(50, (&two, &two), Some(7), ALL, &[])));
     let (mut grow, _) = g.half_grown(10, (&two, &three), &two, &[2]);
     g.rejoin(3, &two, true);
@@ -479,7 +474,7 @@ fn an_operation_sent_to_the_new_set_takes_a_new_ballot() {
         id: *id,
         incarnation: 1,
         recovered: Vec::new(),
-        grown: true,
+        from: S.to_vec(),
         answer: Answer::Pinned { set: T.to_vec() },
     };
     assert!(cas.handle(1, reply).is_empty());

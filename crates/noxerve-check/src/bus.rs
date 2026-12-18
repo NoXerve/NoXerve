@@ -738,8 +738,8 @@ impl Bus {
         }
         let node = self.nodes.get_mut(&id).unwrap();
         if node.register_lost {
-            node.replica = RegisterReplica::recovering(boot);
-            let (rec, out) = register::Recovery::start(id, boot, register.clone(), 1);
+            node.replica = RegisterReplica::learned(id, register.replicas(), &[], true, boot);
+            let (rec, out) = register::Recovery::start(id, &node.replica, 1);
             node.register_recovery = Some(rec);
             self.log(format_args!("{id} recovers its register state"));
             for (to, req) in out {
@@ -1488,9 +1488,10 @@ impl Bus {
                     }
                 }
                 let fails = self.rrng.chance(self.p.store_fails);
+                let set = self.servers();
                 let node = self.nodes.get_mut(&to).unwrap();
                 let before = node.replica.clone();
-                let reply = node.replica.handle(from, &[], r);
+                let reply = node.replica.handle(from, &set, r);
                 // The change must be stored before the reply leaves; when
                 // that fails, the replica keeps its state and stays silent.
                 if fails && node.replica.durable() != before.durable() {
@@ -1526,8 +1527,11 @@ impl Bus {
                 let Some(rec) = node.register_recovery.as_mut() else {
                     return;
                 };
-                rec.handle(from, r);
-                let Some(found) = rec.done().cloned() else {
+                let out = rec.handle(from, r);
+                let Some(found) = rec.done() else {
+                    for (to2, req) in out {
+                        self.send(to, to2, Msg::Register(req));
+                    }
                     return;
                 };
                 node.replica.recover(&found);
