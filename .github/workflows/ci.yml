@@ -70,6 +70,14 @@ jobs:
       - run: cargo fmt --all --check --manifest-path examples/hello/Cargo.toml
       - run: cargo fmt --all --check --manifest-path examples/files/Cargo.toml
       - run: cargo fmt --all --check --manifest-path crates/noxerve-sdk/Cargo.toml
+      # The behaviours of the whole system are named in the docs; code names
+      # the mechanism instead (docs/style.md, "Where a name comes from").
+      - name: Words kept out of code
+        run: |
+          if git grep -niE 'differentiation|homeostasis|regeneration|immune.?response' -- '*.rs' '*.wit' '*.py' '*.toml' 'spec/'; then
+            echo "::error::name the mechanism instead: placement, reconciliation, recovery, eviction"
+            exit 1
+          fi
 
   check:
     name: Clippy, tests and end-to-end tests (${{ matrix.os }})

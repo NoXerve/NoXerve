@@ -470,3 +470,5 @@ impl Machine for Join {
 
 #[cfg(test)]
 pub(crate) mod model;
+#[cfg(test)]
+mod tests;

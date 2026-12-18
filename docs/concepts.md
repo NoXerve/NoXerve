@@ -59,6 +59,8 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Worker.** One process that runs one service's code as part of its group, with its own peer key, links and view ([definition](foundations.md#4-groups-workers-and-clients)).
 
+**Chimera.** All the workers on a set of nodes, each marked with the service it runs, so the groups of many services live side by side on the same nodes and share nothing else ([definition](foundations.md#4-groups-workers-and-clients)).
+
 **Program worker.** A worker whose program embeds the runtime library and answers calls with functions it registers with the library ([architecture.md](architecture.md#nodes-workers-and-hosts)).
 
 **Hosted worker.** A worker that is a service's WebAssembly component, run by a host ([architecture.md](architecture.md#nodes-workers-and-hosts)).
@@ -150,6 +152,8 @@ The README names four properties. Each is a precise guarantee with conditions, n
 ## Replica sets and quorum systems
 
 **Replica set.** The workers that keep the copies of one key's state: the first ones of its ranking ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
+
+**Stem set.** The one agreed set of workers that a group takes the first replicas of every key and the first voters of every hold from; it starts as the worker that founded the group (planned) ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
 
 **Quorum system.** The choice of which subsets of a replica set may answer for it, such that any two that must agree share a replica ([R4](foundations.md#r4-quorum-system)).
 
@@ -280,6 +284,20 @@ The README names four properties. Each is a precise guarantee with conditions, n
 **Threshold key.** A key whose secret exists only as n shares, one for each key holder, of which any k sign together and fewer than k cannot; its signatures are ordinary Ed25519 signatures, and its key record states k and n ([definition](protocol.md#810-threshold-keys)).
 
 **Evolution.** The preorder on versions of a service in which a later version accepts every call of an earlier one, gives only results its callers read, keeps its laws and reads its state; a change is same, compatible or breaking, and needs a version step to match ([definition](foundations.md#14-packages-interfaces-and-values)).
+
+## Behaviours of the whole
+
+What all the workers do together and none does alone. These four names describe the system; code, commands and messages name the mechanism instead.
+
+**Differentiation.** Workers that run the same code take different roles, each decided only by who the worker is and which workers it sees; the mechanism is placement ([definition](foundations.md#17-behaviours-of-the-whole)).
+
+**Homeostasis.** The system returns by itself to what was declared, and then changes nothing until something disturbs it; the mechanism is reconciliation ([definition](foundations.md#17-behaviours-of-the-whole)).
+
+**Reconciliation.** Each node compares the services that are declared with the workers that run, computes the same assignment as every other node, and starts or stops its own ([definition](foundations.md#17-behaviours-of-the-whole)).
+
+**Regeneration.** A replica that lost its state gets back every completed write from a quorum of the others before it answers again; the mechanism is recovery ([definition](foundations.md#17-behaviours-of-the-whole)).
+
+**Immune response.** A worker that signed two statements that contradict each other is removed on that proof, and a correct worker never is; the mechanism is eviction, which is planned beyond holds ([definition](foundations.md#17-behaviours-of-the-whole)).
 
 ## Building blocks
 

@@ -56,7 +56,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
-use crate::driver::{Deadline, DialError, Driver, Moment};
+use crate::driver::{DIAL_TICKS, Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::joining;
@@ -607,7 +607,13 @@ impl Mesh {
     ) {
         let addrs = listeners.iter().skip(1).map(|l| l.local_addr().to_string());
         *self.addrs.lock().expect("addrs lock") = addrs.collect();
-        let _ = self.listen.set(addr.clone());
+        {
+            // A link opened before now said hello as a client's: calls to
+            // a member open another.
+            let mut pool = self.pool.lock().expect("pool lock");
+            let _ = self.listen.set(addr.clone());
+            pool.retain(|_, l| l.named);
+        }
         let _ = self.complete.set(complete);
         let membership = Membership::new(
             self.me,
@@ -915,7 +921,9 @@ impl Mesh {
             opened: hop.is_some_and(|h| h.opened),
             via: hop.map(|h| h.via),
             gone: Notify::new(),
+            named: self.listen.get().is_some(),
             hello: OnceLock::new(),
+            greeted: tokio::sync::watch::Sender::new(None),
             dialed: OnceLock::new(),
             admitted: AtomicBool::new(false),
             member: AtomicBool::new(false),
@@ -937,7 +945,11 @@ impl Mesh {
             .lock()
             .expect("links lock")
             .insert(id, link.clone());
-        let _ = link.post(&Frame::Hello(self.hello()));
+        let mut hello = self.hello();
+        if !link.named {
+            hello.listen = None;
+        }
+        let _ = link.post(&Frame::Hello(hello));
 
         // On a relayed link, bulk frames wait for the direct link they
         // travel over.
@@ -1006,6 +1018,11 @@ impl Mesh {
     /// Opens a link to the worker listening at `addr`, or gives the pooled
     /// one: to a member, or to a worker of another service that a
     /// kernel-mode worker calls.
+    ///
+    /// A link is open once the peer's hello has come: what a frame carries
+    /// depends on who the peer is. The ticks a dial may take count for the
+    /// hello too, so a peer that takes the connection and stays silent is
+    /// one that did not answer.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
         let gate = self
@@ -1026,6 +1043,7 @@ impl Mesh {
         let parsed: LinkAddr = addr
             .parse()
             .map_err(|e| unavailable(format!("{addr}: {e}")))?;
+        let limit = self.driver.after(DIAL_TICKS);
         let conn = match self.driver.dial(&parsed).await {
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
                 conn.close().await;
@@ -1045,15 +1063,41 @@ impl Mesh {
                 ));
             }
         };
-        self.step_links(links::Input::Opened(addr.into()));
         let link = self.adopt(conn);
         link.dialed.set(addr.to_string()).ok();
-        self.pool
-            .lock()
-            .expect("pool lock")
-            .entry(link.worker)
-            .or_insert_with(|| link.clone());
+        if let Err(f) = self.greeted(&link, limit).await {
+            self.step_links(links::Input::Failed(addr.into()));
+            return Err(Failure::new(f.kind, format!("{addr}: {}", f.message)));
+        }
+        self.step_links(links::Input::Opened(addr.into()));
+        let mut pool = self.pool.lock().expect("pool lock");
+        if link.named || self.listen.get().is_none() {
+            pool.entry(link.worker).or_insert_with(|| link.clone());
+        }
+        drop(pool);
         Ok(link)
+    }
+
+    /// Waits until the peer of `link`, which this worker opened, has said
+    /// hello and is admitted. A link that closes first, or whose peer says
+    /// nothing until `limit`, fails, and is closed.
+    async fn greeted(&self, link: &Arc<Link>, limit: Deadline) -> Result<(), Failure> {
+        let mut greeted = link.greeted.subscribe();
+        let failure = match self
+            .driver
+            .within(limit, greeted.wait_for(Option::is_some))
+            .await
+        {
+            Ok(Ok(answer)) if *answer == Some(true) => return Ok(()),
+            Ok(_) => Failure::new(
+                FailureKind::Unavailable,
+                "the link closed before the peer was admitted",
+            ),
+            Err(_) => Failure::new(FailureKind::Timeout, "the peer did not say hello"),
+        };
+        let conn = link.conn.clone();
+        self.driver.spawn(async move { conn.close().await });
+        Err(failure)
     }
 
     fn pooled_at(&self, addr: &str) -> Option<Arc<Link>> {
@@ -1182,6 +1226,7 @@ impl Mesh {
                     digest: &self.digest,
                     admit: &self.admit,
                     credentials: self.credentials.as_ref(),
+                    named: link.named,
                 };
                 let (member, decision) = gate.decide(link.peer, link.local, &hello);
                 // The hold voters learn which lifetime of the worker runs.
@@ -1201,6 +1246,7 @@ impl Mesh {
                 if member {
                     self.pool_member(link);
                 }
+                link.greeted.send_replace(Some(true));
             }
             Frame::Refused(refused) => {
                 // The peer refused this worker. Requests waiting on the
@@ -1267,7 +1313,13 @@ impl Mesh {
                     .take()
                     .and_then(|p| <[u8; 32]>::try_from(p).ok())
                     .map(PeerId);
-                let (pedigree, root) = self.pedigree_of(link, &call);
+                let (pedigree, root) = match self.pedigree_of(link, &call) {
+                    Ok(p) => p,
+                    Err(f) => {
+                        link.reply(call.id, Err(f));
+                        return;
+                    }
+                };
                 let mesh = self.clone();
                 let link = link.clone();
                 self.driver.spawn(async move {
@@ -1434,7 +1486,16 @@ impl Mesh {
     /// in; a call from anyone else is a new root of this worker, which its
     /// connection keeps open a while after the call ends, and keeps the
     /// request id it came with.
-    fn pedigree_of(&self, link: &Arc<Link>, call: &Call) -> (Pedigree, Option<RootGuard>) {
+    ///
+    /// The two ends must agree on which it is: an effect record under a
+    /// root of this worker would end with this start, while the caller's
+    /// call goes on. So a member's call without its root, and any other
+    /// call with one, is refused before anything of it runs.
+    fn pedigree_of(
+        &self,
+        link: &Arc<Link>,
+        call: &Call,
+    ) -> Result<(Pedigree, Option<RootGuard>), Failure> {
         let request: Option<RequestId> = call
             .request
             .as_deref()
@@ -1452,15 +1513,16 @@ impl Mesh {
                 mark,
             };
             self.roots.learn(&p);
-            return (self.roots.refresh(p), None);
+            return Ok((self.roots.refresh(p), None));
+        }
+        if link.is_member() || call.root.is_some() || call.mark.is_some() {
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                "not run: a call carries its request, root and mark between two workers of one group, and only there",
+            ));
         }
         let (p, guard) = self.roots.open(request);
-        let guard = if link.is_member() {
-            guard
-        } else {
-            guard.hold_in(link.held.clone())
-        };
-        (p, Some(guard))
+        Ok((p, Some(guard.hold_in(link.held.clone()))))
     }
 
     fn refuse(&self, link: &Arc<Link>, id: u64, reason: RefusedReason, message: String) {
@@ -1470,6 +1532,7 @@ impl Mesh {
             message,
         }));
         link.admitted.store(false, Ordering::Relaxed);
+        link.greeted.send_replace(Some(false));
         let conn = link.conn.clone();
         let driver = self.driver.clone();
         self.driver.spawn(async move {
@@ -2352,7 +2415,13 @@ pub(crate) struct Link {
     pub(crate) via: Option<WorkerId>,
     /// Woken when the link closes.
     gone: Notify,
+    /// This side's hello named its listen address: it spoke as a worker,
+    /// not as a client.
+    named: bool,
     hello: OnceLock<Hello>,
+    /// `true` once the peer has said hello and is admitted, `false` once it
+    /// was refused or the link closed without.
+    greeted: tokio::sync::watch::Sender<Option<bool>>,
     dialed: OnceLock<String>,
     admitted: AtomicBool,
     member: AtomicBool,
@@ -2396,7 +2465,9 @@ impl Link {
     }
 
     /// Whether the peer is an admitted worker of the same service and
-    /// package.
+    /// package, and this side spoke as one: then both ends say so, since
+    /// each reads the same two hellos. Known once the peer's hello has
+    /// come.
     pub(crate) fn is_member(&self) -> bool {
         self.member.load(Ordering::Relaxed) && self.is_admitted()
     }
@@ -2748,6 +2819,11 @@ impl Link {
     /// The connection is gone: fail what waits, and drop the tables.
     fn shut(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.greeted.send_if_modified(|g| {
+            let none = g.is_none();
+            g.get_or_insert(false);
+            none
+        });
         self.gone.notify_waiters();
         self.pending.lock().expect("pending lock").clear();
         let exports = std::mem::take(&mut *self.exports.lock().expect("exports lock"));
@@ -3082,12 +3158,47 @@ mod tests {
         link_of_version(mesh, peer, incarnation, wire::VERSION)
     }
 
+    /// Opens a link to `mesh` from a client, and sends its hello.
+    fn link_of_client(mesh: &Arc<Mesh>) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        let peer = PeerKey::generate().unwrap().peer_id();
+        link_with(
+            mesh,
+            peer,
+            Hello {
+                version: wire::VERSION,
+                service: None,
+                digest: None,
+                listen: None,
+                incarnation: None,
+                credential: vec![],
+                detail: Detail::default(),
+            },
+        )
+    }
+
     /// The same, with a hello of envelope version `version`.
     fn link_of_version(
         mesh: &Arc<Mesh>,
         peer: PeerId,
         incarnation: u64,
         version: u32,
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        let mut hello = Mesh::hello_from(
+            "org.example.starts",
+            "",
+            "quic://127.0.0.1:9",
+            incarnation,
+            &[],
+            &Detail::default(),
+        );
+        hello.version = version;
+        link_with(mesh, peer, hello)
+    }
+
+    fn link_with(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        hello: Hello,
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let fed = Arc::new(Fed {
@@ -3114,15 +3225,6 @@ mod tests {
             }
         }
         mesh.adopt(Box::new(Shared(fed.clone())));
-        let mut hello = Mesh::hello_from(
-            "org.example.starts",
-            "",
-            "quic://127.0.0.1:9",
-            incarnation,
-            &[],
-            &Detail::default(),
-        );
-        hello.version = version;
         tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
             .unwrap();
         (fed, tx)
@@ -3212,6 +3314,130 @@ mod tests {
             assert!(!mesh.pool.lock().unwrap().contains_key(&worker_id(&peer)));
         }
         mesh.leave().await;
+    }
+
+    /// Whether a peer is a worker of the group is the same at both ends, so
+    /// a call says it once: a worker's call without its root, and a
+    /// client's with one, is refused before it runs, and opens no root of
+    /// this worker. The one that says all goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_whose_root_does_not_fit_its_sender_is_refused() {
+        let (mesh, mut jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        mesh.set_functions(vec!["n.f".into()], vec![], vec![]);
+        mesh.set_access(Access::new([], vec![noxerve_pkg::Who::Anyone]));
+        let listener = crate::serve::listen(
+            Arc::new(PeerKey::generate().unwrap()),
+            &"quic://127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let at = listener.local_addr().to_string();
+        mesh.start(vec![listener], at, vec![], None, Default::default());
+        let peer = PeerKey::generate().unwrap().peer_id();
+        let root = wire::Root {
+            worker: worker_id(&peer),
+            incarnation: 7,
+            number: 0,
+        };
+        let call = |id, request: bool, root: Option<wire::Root>, mark| {
+            Frame::Call(Call {
+                id,
+                function: "n.f".into(),
+                args: vec![],
+                callables: vec![],
+                key: None,
+                deadline_ms: 10_000,
+                idempotent: false,
+                any: false,
+                credential: None,
+                credential_ref: None,
+                caller_peer: None,
+                request: request.then(|| vec![1; 16]),
+                root,
+                mark,
+            })
+        };
+        let refused = |fed: &Arc<Fed>, id| {
+            let sent = fed.sent.lock().unwrap();
+            sent.iter().any(|f| {
+                matches!(f, Frame::Reply(r) if r.id == id
+                    && matches!(&r.result, Err(f) if f.kind == FailureKind::Unavailable
+                        && f.message.starts_with("not run")))
+            })
+        };
+        let (member, tx) = link_from(&mesh, peer, 7);
+        let lacking = [
+            call(1, true, None, None),
+            call(2, true, Some(root), None),
+            call(3, true, None, Some(0)),
+            call(4, false, Some(root), Some(0)),
+        ];
+        for frame in &lacking {
+            tx.send(wire::encode(frame).unwrap()).unwrap();
+        }
+        until("each is refused", || (1..=4).all(|id| refused(&member, id))).await;
+
+        let (client, tx) = link_of_client(&mesh);
+        tx.send(wire::encode(&call(5, true, Some(root), Some(0))).unwrap())
+            .unwrap();
+        until("the client's is refused", || refused(&client, 5)).await;
+        assert_eq!(mesh.roots.mark(), 0, "a root of this worker was opened");
+        while let Ok(job) = jobs.try_recv() {
+            assert!(!matches!(job, Job::Call { .. }), "a refused call ran");
+        }
+
+        let (_member, tx) = link_from(&mesh, peer, 7);
+        tx.send(wire::encode(&call(6, true, Some(root), Some(0))).unwrap())
+            .unwrap();
+        let ran = async {
+            loop {
+                if let Some(Job::Call { pedigree, .. }) = jobs.recv().await {
+                    return pedigree.unwrap().root.worker;
+                }
+            }
+        };
+        let ran = tokio::time::timeout(Duration::from_secs(10), ran).await;
+        assert_eq!(ran.unwrap(), worker_id(&peer));
+        mesh.leave().await;
+    }
+
+    /// A link opened before the worker listens said hello as a client's:
+    /// neither end takes it for one between members, and no call to a
+    /// member goes over it once the worker listens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_opened_before_the_worker_listens_is_a_clients() {
+        let start = async |mesh: &Arc<Mesh>| {
+            let any = "quic://127.0.0.1:0".parse().unwrap();
+            let listener = crate::serve::listen(mesh.key.clone(), &any).await.unwrap();
+            let at = listener.local_addr().to_string();
+            mesh.start(vec![listener], at.clone(), vec![], None, Default::default());
+            at
+        };
+        let (a, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        let (b, _other) = alone(Arc::new(PeerKey::generate().unwrap()));
+        let at = start(&b).await;
+        let early = a.dial(&at).await.unwrap();
+        assert!(!early.is_member());
+        let there = || {
+            let links = b.links.lock().unwrap();
+            let l = links
+                .values()
+                .find(|l| l.worker == a.me && l.hello.get().is_some());
+            l.map(|l| l.is_member())
+        };
+        until("the other end has the hello", || there().is_some()).await;
+        assert_eq!(there(), Some(false));
+        start(&a).await;
+        let late = a.dial(&at).await.unwrap();
+        assert!(!Arc::ptr_eq(&early, &late));
+        assert!(late.is_member());
+        until("the other end pools it", || {
+            let pool = b.pool.lock().unwrap();
+            pool.get(&a.me).is_some_and(|l| l.is_member())
+        })
+        .await;
+        a.leave().await;
+        b.leave().await;
     }
 
     /// A mesh that runs, but was never told who may call its functions,

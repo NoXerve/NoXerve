@@ -5,7 +5,9 @@
 //! Until it has joined there is no mesh, and the door serves its listeners:
 //! it takes in links, admits or refuses their hellos as the mesh does, and
 //! answers the workers that ask to join with `joining` and the reports of
-//! what it depends on (docs/protocol.md, section 9.7). It asks the worker's
+//! what it depends on (docs/protocol.md, section 9.7). Only they get its
+//! hello: any other link opens once the worker runs, so that nobody takes a
+//! worker that joins for one that takes calls. It asks the worker's
 //! own join addresses, several at once, and checks whoever answers the same
 //! way before it believes a report.
 //!
@@ -40,6 +42,9 @@ pub(crate) struct Gate<'a> {
     pub(crate) digest: &'a str,
     pub(crate) admit: &'a Admit,
     pub(crate) credentials: Option<&'a Credentials>,
+    /// Whether this worker's own hello on the link names its address: else
+    /// it spoke as a client.
+    pub(crate) named: bool,
 }
 
 impl Gate<'_> {
@@ -52,7 +57,8 @@ impl Gate<'_> {
         hello: &Hello,
     ) -> (bool, Decision) {
         let worker = worker_id(&peer);
-        let member = hello.service.as_deref() == Some(self.service)
+        let member = self.named
+            && hello.service.as_deref() == Some(self.service)
             && hello.digest.as_deref() == Some(self.digest)
             && hello.listen.is_some()
             && worker != self.me;
@@ -126,6 +132,7 @@ impl Config {
             digest: self.hello.digest.as_deref().unwrap_or_default(),
             admit: &self.admit,
             credentials: self.credentials.as_ref(),
+            named: true,
         }
     }
 }
@@ -507,7 +514,6 @@ impl Task {
                 stage: Stage::Hello,
             },
         );
-        self.post(link, &Frame::Hello(self.config.hello.clone()));
         self.read(link);
     }
 
@@ -596,6 +602,7 @@ impl Task {
             }
             (Stage::Admitted(true), Frame::Join(join)) => {
                 l.stage = Stage::Asked(join.id);
+                self.post(link, &Frame::Hello(self.config.hello.clone()));
                 self.step(join::Input::Asked(link));
                 // Nothing follows but the end of the link.
                 self.read(link);
