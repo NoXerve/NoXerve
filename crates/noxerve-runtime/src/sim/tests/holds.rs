@@ -53,6 +53,40 @@ fn an_attempt_is_not_told_why_an_earlier_one_was_refused() {
     assert_eq!(told, expected);
 }
 
+/// A worker crashes while it holds, and starts again. Its own voter, which
+/// granted the hold to the start that is over, counts with the others: with
+/// one more voter down, another worker still gets the hold.
+#[test]
+fn a_restarted_voter_knows_that_its_workers_last_start_is_over() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            let before = lead(1).acquire().await.unwrap();
+            // Every voter has the grant.
+            group.world.sleep(millis(500)).await;
+            group.crash(1);
+            group.start(1).await;
+            group.whole().await;
+            group.crash(3);
+            let mut told = Vec::new();
+            let after = loop {
+                match lead(2).try_acquire().await {
+                    Ok(token) => break token,
+                    Err(e) => told.push(e),
+                }
+                assert!(told.len() < 100, "seed {seed}: {told:?}");
+            };
+            assert!(after > before, "seed {seed}");
+        });
+    }
+}
+
 impl Group {
     /// Worker 2 sends worker 1 a refusal of the first round of its
     /// candidate, as a voter whose answer was held up.

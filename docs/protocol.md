@@ -710,7 +710,7 @@ A worker on a node without a name uses `machine/worker:<its worker id>`: it is a
 
 They do not keep two workers from acting at the same instant: a holder that has not yet learned of a newer epoch still acts, and only a sink's fence refuses those effects. A service whose effects must not overlap sends them to fenced sinks.
 
-**Lifetimes.** A **lifetime** is one start of a worker: its worker id and its incarnation (section 2.5). Each voter takes **verdicts** on candidates from its membership (section 9.2): `alive`, `suspect` or `dead`, and learns each candidate's current incarnation from the link it sends on (its `hello`, section 9.1). A holder's lifetime is **over** for a voter once its membership declared the holder dead, or once it has heard from the same worker in another incarnation. A suspected holder is alive.
+**Lifetimes.** A **lifetime** is one start of a worker: its worker id and its incarnation (section 2.5). Each voter takes **verdicts** on candidates from its membership (section 9.2): `alive`, `suspect` or `dead`, and learns each candidate's current incarnation from the link it sends on (its `hello`, section 9.1); its own worker's it knows from the start, so a grant it stored for an earlier start of that worker is of a lifetime that is over. A holder's lifetime is **over** for a voter once its membership declared the holder dead, or once it has heard from the same worker in another incarnation. A suspected holder is alive.
 
 **Rounds.** Requests and replies carry a round `(incarnation, seq)`: the candidate's incarnation (section 2.5) and a counter of its rounds within that incarnation, which every candidate of one start numbers on from the last.
 

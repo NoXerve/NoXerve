@@ -922,6 +922,10 @@ impl HoldRt {
         };
         let contend = options.assign == Assign::Runtime;
         let (events, _) = broadcast::channel(256);
+        let desk = Desk::new(me, store, stored);
+        // No link tells the voter of its own worker's start: a grant it
+        // stored for an earlier one is of a lifetime that is over.
+        desk.lifetime(me, incarnation);
         Ok(Arc::new_cyclic(|this| Self {
             this: this.clone(),
             name: name.to_string(),
@@ -929,7 +933,7 @@ impl HoldRt {
             me,
             incarnation,
             evidence,
-            desk: Desk::new(me, store, stored),
+            desk,
             admitted,
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
