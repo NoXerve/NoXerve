@@ -18,13 +18,18 @@
 //! A call made while the component runs a call for a caller presents that
 //! caller's credential, narrowed to calls, to the service called, and to
 //! this worker's peer ID: the component acts as its caller, never as
-//! itself, and the copy it presents is good for nothing else. A call made
-//! for no caller presents no credential.
+//! itself, and the copy it presents is good for nothing else. The copy for
+//! the service manager also allows the action `manage`, which the manager
+//! checks for its caller. A credential that cannot be narrowed is not
+//! presented, and the call is refused. A call made for no caller presents
+//! no credential.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use noxerve_credential::{Action, Credential, Restrictions, Target};
+use noxerve_credential::{
+    Action, Credential, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Restrictions, Target,
+};
 use noxerve_datatype::Value;
 use noxerve_pkg::Law;
 use noxerve_pkg::describe::{Description, Ty, TypeKind};
@@ -313,6 +318,37 @@ fn error_text(v: &Value) -> String {
     }
 }
 
+/// The copy of `credential` that the worker with peer ID `me` presents to
+/// `service` (`None`: to the service manager).
+fn narrowed(credential: &[u8], service: Option<&str>, me: [u8; 32]) -> Result<Arc<[u8]>, WitError> {
+    let refused = |why: String| {
+        WitError::Denied(format!(
+            "the caller's credential cannot be narrowed for this call: {why}"
+        ))
+    };
+    let mut narrower = Restrictions::none().peers([me]);
+    narrower = match service {
+        Some(service) => narrower
+            .actions([Action::Call])
+            .targets([Target::parse(service).map_err(|e| refused(e.to_string()))?]),
+        None => narrower.actions([Action::Call, Action::Manage]),
+    };
+    let credential = Credential::from_bytes(credential).map_err(|e| refused(e.to_string()))?;
+    if credential.blocks() >= MAX_BLOCKS {
+        return Err(refused(format!("it already has {MAX_BLOCKS} blocks")));
+    }
+    let copy = credential
+        .attenuate(&narrower)
+        .map_err(|e| refused(e.to_string()))?
+        .to_bytes();
+    if copy.len() > MAX_CREDENTIAL_SIZE {
+        return Err(refused(format!(
+            "the copy is larger than {MAX_CREDENTIAL_SIZE} bytes"
+        )));
+    }
+    Ok(copy.into())
+}
+
 impl WorkerState {
     fn kernel(&mut self) -> Result<&mut KernelState, WitError> {
         self.kernel.as_mut().ok_or_else(denied)
@@ -321,35 +357,35 @@ impl WorkerState {
     /// What a call to `service` (`None`: to the service manager) presents
     /// for the caller of the call this worker runs: the caller's
     /// credential, narrowed to calls, to that service, and to this worker's
-    /// peer ID. Nothing for a call made for no caller.
-    fn on_behalf(&mut self, service: Option<&str>) -> Option<Presenting> {
-        let caller = self.caller.clone()?;
+    /// peer ID. The copy for the service manager names no service, and also
+    /// allows the action `manage`: the manager decides which services its
+    /// caller manages. Nothing for a call made for no caller.
+    ///
+    /// A credential that cannot be narrowed (it has as many blocks as a
+    /// credential may) is refused: presented as it is, any worker that
+    /// received it could act as the caller.
+    fn on_behalf(&mut self, service: Option<&str>) -> Result<Option<Presenting>, WitError> {
+        let Some(caller) = self.caller.clone() else {
+            return Ok(None);
+        };
         let me = self.mesh.peer_id();
-        let kernel = self.kernel.as_mut()?;
+        let kernel = self.kernel()?;
         let key = (caller.id.0.clone(), service.map(str::to_owned));
         if let Some(bytes) = kernel.narrowed.get(&key) {
-            return Some(Presenting {
+            return Ok(Some(Presenting {
                 bytes: bytes.clone(),
                 peer: Some(me),
-            });
+            }));
         }
-        let mut narrower = Restrictions::none().actions([Action::Call]).peers([me.0]);
-        if let Some(target) = service.and_then(|s| Target::parse(s).ok()) {
-            narrower = narrower.targets([target]);
-        }
-        // A credential that cannot be narrowed (it has as many blocks as a
-        // credential may) goes as it is: still the caller's, never more.
-        let bytes: Arc<[u8]> = Credential::from_bytes(caller.credential())
-            .and_then(|c| c.attenuate(&narrower))
-            .map_or_else(|_| caller.credential().into(), |c| c.to_bytes().into());
+        let bytes = narrowed(caller.credential(), service, me.0)?;
         if kernel.narrowed.len() >= NARROWED {
             kernel.narrowed.clear();
         }
         kernel.narrowed.insert(key, bytes.clone());
-        Some(Presenting {
+        Ok(Some(Presenting {
             bytes,
             peer: Some(me),
-        })
+        }))
     }
 
     /// Lists the deployment's services again, from the grant's source.
@@ -483,7 +519,7 @@ impl WorkerState {
         let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
         let mesh = self.mesh.clone();
         let mut handles = Some(handles);
-        let presenting = self.on_behalf(Some(service));
+        let presenting = self.on_behalf(Some(service))?;
         let (pedigree, _root, _) = self.begin(function, &args);
         let (mut answer, mut link, sent) = send(
             &mesh,
@@ -617,7 +653,7 @@ impl WorkerState {
         }
         let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
         let mesh = self.mesh.clone();
-        let presenting = self.on_behalf(None);
+        let presenting = self.on_behalf(None)?;
         let (pedigree, _root, _) = self.begin(function, &args);
         let (answer, _, _) = send(
             &mesh,
@@ -799,7 +835,10 @@ impl dynamic::HostSession for WorkerState {
         all.extend(args);
         // The session lives on that worker only: one send, whatever the law.
         let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
-        let presenting = self.on_behalf(Some(&service));
+        let presenting = match self.on_behalf(Some(&service)) {
+            Ok(presenting) => presenting,
+            Err(e) => return Ok(Err(e)),
+        };
         let (pedigree, _root, _) = self.begin(&function, &all);
         let answer = link
             .call_any(
@@ -1433,6 +1472,71 @@ mod tests {
             "{r:?}"
         );
         notes.shutdown().await;
+    }
+
+    #[test]
+    fn a_copy_allows_its_callee_its_worker_and_nothing_else() {
+        use noxerve_credential::{
+            CallHint, Checker, Claims, IssuerKey, Policy, Principal, Request, Rule, TrustSet,
+        };
+
+        const NOTES: &str = "org.example.notes";
+        let me = [1; 32];
+        let issuer = IssuerKey::from_seed(&[8; 32]);
+        let policy = Policy::new(
+            [Action::Call, Action::Manage]
+                .map(|action| Rule {
+                    principal: Principal::Subject("root".into()),
+                    action,
+                    target: Target::parse(NOTES).unwrap(),
+                })
+                .into(),
+        );
+        let checker = Checker::new(TrustSet::new([issuer.public_key()]).at_epoch(2), policy);
+        let check = |credential: &[u8], request: Request, peer: [u8; 32]| {
+            checker
+                .check(credential, &request.with_peer(peer))
+                .map(|_| ())
+                .map_err(|refusal| refusal.name())
+        };
+        let read = || Request::call(NOTES, "notes.who", CallHint::ReadOnly);
+        let manage = || Request::manage(NOTES);
+        let root = Credential::issue(&issuer, &Claims::new("root", 2)).unwrap();
+
+        // For a service: its functions, and no management.
+        let copy = narrowed(&root.to_bytes(), Some(NOTES), me).unwrap();
+        assert_eq!(check(&copy, read(), me), Ok(()));
+        assert_eq!(check(&copy, manage(), me), Err("action"));
+        assert_eq!(check(&copy, read(), [2; 32]), Err("peer"));
+
+        // For the service manager: both, from this worker only.
+        let copy = narrowed(&root.to_bytes(), None, me).unwrap();
+        assert_eq!(check(&copy, read(), me), Ok(()));
+        assert_eq!(check(&copy, manage(), me), Ok(()));
+        assert_eq!(check(&copy, manage(), [2; 32]), Err("peer"));
+
+        // What the holder restricted to calls manages nothing.
+        let calls = root
+            .attenuate(&Restrictions::none().actions([Action::Call]))
+            .unwrap();
+        let copy = narrowed(&calls.to_bytes(), None, me).unwrap();
+        assert_eq!(check(&copy, read(), me), Ok(()));
+        assert_eq!(check(&copy, manage(), me), Err("action"));
+
+        // A credential with no room for one more block is never presented
+        // as it is: its receiver could act as the caller.
+        let mut full = root;
+        while full.blocks() < MAX_BLOCKS {
+            assert!(narrowed(&full.to_bytes(), None, me).is_ok());
+            full = full
+                .attenuate(&Restrictions::none().actions([Action::Call]))
+                .unwrap();
+        }
+        assert_eq!(check(&full.to_bytes(), read(), [2; 32]), Ok(()));
+        for service in [Some(NOTES), None] {
+            let refused = narrowed(&full.to_bytes(), service, me);
+            assert!(matches!(refused, Err(WitError::Denied(_))), "{refused:?}");
+        }
     }
 
     /// The calls a service manager got: function and arguments.
