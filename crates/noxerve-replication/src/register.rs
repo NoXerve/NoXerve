@@ -390,7 +390,9 @@ pub enum Answer<V> {
         promised: Tag,
     },
     /// The answer to [`Request::Recover`]: all that the replica holds of
-    /// the key, but for the recoveries, which the reply names.
+    /// the key, but for the recoveries, which the reply names. One that
+    /// sealed a growth leaves out the value it held before: the sealed one
+    /// is what counts.
     Record {
         /// Whether the replica knows what it answered before: false if it
         /// recovers itself. It then holds nothing, and counts for nothing,
@@ -589,6 +591,40 @@ impl<V: Clone> RegisterDurable<V> {
         match self.recovered.binary_search_by_key(&worker, |&(w, _)| w) {
             Ok(i) => self.recovered[i].1 = self.recovered[i].1.max(incarnation),
             Err(i) => self.recovered.insert(i, (worker, incarnation)),
+        }
+    }
+
+    /// What a recovery reads: all but the recoveries, which the reply
+    /// names, and, once it sealed a growth, but for the value it held
+    /// before. A replica answers with that one no more, neither an operation
+    /// nor a growth, and so a record holds one value at most.
+    fn record_for_recovery(&self) -> Self
+    where
+        V: Clone,
+    {
+        let sealed = self.sealed.is_some();
+        let (tag, value, lineage, adopted) = match sealed {
+            true => Default::default(),
+            false => (
+                self.tag,
+                self.value.clone(),
+                self.lineage.clone(),
+                self.adopted,
+            ),
+        };
+        Self {
+            tag,
+            value,
+            lineage,
+            adopted,
+            recovered: Vec::new(),
+            epoch: self.epoch,
+            promised: self.promised,
+            set: self.set.clone(),
+            moving: self.moving.clone(),
+            sealed: self.sealed.clone(),
+            awaiting: self.awaiting,
+            from: self.from.clone(),
         }
     }
 
@@ -825,10 +861,7 @@ impl<V: Clone> RegisterReplica<V> {
             d.record(from, id.incarnation);
             return Answer::Record {
                 resolved: !self.recovering,
-                state: Box::new(RegisterDurable {
-                    recovered: Vec::new(),
-                    ..d.clone()
-                }),
+                state: Box::new(d.record_for_recovery()),
             };
         }
         if self.recovering {

@@ -16,7 +16,8 @@ pub struct RegisterRecord {
     /// The largest ballot it promised; absent means none.
     #[serde(default, skip_serializing_if = "is_zero_tag")]
     pub promised: RegisterTag,
-    /// The value's tag; absent for a register never written.
+    /// The value's tag; absent for a register never written, and beside a
+    /// seal, whose value is the one that counts.
     #[serde(default, skip_serializing_if = "is_zero_tag")]
     pub tag: RegisterTag,
     /// The value.
