@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
