@@ -1,136 +1,387 @@
-//! The `join` state machine: which member a newcomer asks next, and when
-//! its join ends.
+//! The `join` state machine: whom a starting worker asks to admit it, what
+//! it answers to the workers that ask it meanwhile, and when its join ends.
 //!
-//! A join ends on an event or on a count, never on a clock: a member
-//! admits the worker; a member answers `denied`, which every member would;
-//! or every address has been settled, by a refusal (its member answered,
-//! and the others may still admit) or by [`ATTEMPTS`] attempts without an
-//! answer. The addresses are asked one at a time, in passes: an address
-//! without an answer is asked again only once every other unsettled
-//! address was. The driver bounds each attempt by [`ASK_TICKS`] ticks of
-//! the pacer, and pauses [`PAUSE_TICKS`] before each later pass.
+//! A join ends on an event, never on a clock. The worker asks several
+//! addresses at once, at most [`ASKS`] that have not answered yet, and the
+//! first admission wins. An address is **settled** once its worker refused
+//! or [`ATTEMPTS`] attempts got no answer; a settled address is still asked
+//! again, every [`PAUSE_TICKS`], as long as the join lasts. A worker that
+//! is joining itself answers `joining` at once, and admits or refuses on
+//! the same link once its own join ends: until then the address is neither
+//! settled nor counted.
+//!
+//! A joining worker **depends** on the starts behind its addresses that are
+//! not settled, and any one admission releases it. It tells whoever asks it
+//! what it depends on, in a [`Report`], and passes on the reports of the
+//! starts it depends on, followed all the way through. Its set is
+//! **closed** when every start in it has a report, and every report names
+//! only joining starts: then no admission can reach any of them, and none
+//! will. What the worker then does is its [`Founding`]. If a member of a
+//! group can still admit any worker of the set, some report in it names no
+//! starts, and nobody founds.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_machine::Machine;
 
-/// The attempts at one address without an answer after which it is given
-/// up.
+use crate::wire::{MAX_REPORTS, Report, Start};
+use crate::worker::Founding;
+
+/// The attempts at one address without an answer that settle it.
 pub(crate) const ATTEMPTS: u32 = 3;
 
-/// The ticks of the pacer an attempt waits for its answer, the dial
-/// included. A member that is joining itself answers once it is in the
-/// group.
+/// The most addresses asked at once that have not answered yet, so that
+/// silent ones cost their attempts side by side.
+pub(crate) const ASKS: usize = 8;
+
+/// The ticks of the pacer an attempt waits for its first answer, the dial
+/// included.
 pub(crate) const ASK_TICKS: u64 = 500;
 
-/// The ticks of the pacer before the addresses that did not answer are
-/// asked again.
+/// The ticks of the pacer before an address that did not admit the worker
+/// is asked again.
 pub(crate) const PAUSE_TICKS: u64 = 50;
 
-/// One input to the `join` state machine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The reports one link carried, by start.
+type Reports = BTreeMap<Start, Report>;
+
+/// One input to the `join` state machine. An address is named by its place
+/// in the caller's list.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Input {
     /// The join starts.
     Start,
     /// The pause asked for is over.
-    Paused,
-    /// The member asked admitted the worker.
-    Admitted,
-    /// The member asked refused; `denied` if every member would.
+    Paused(usize),
+    /// The worker at this address admitted this one.
+    Admitted(usize),
+    /// The worker at this address refused; `denied` if every member of its
+    /// group would.
     Refused {
+        /// The address.
+        at: usize,
         /// Whether the reason is `denied`.
         denied: bool,
     },
-    /// The member asked did not answer, for this reason.
-    Unanswered(String),
+    /// The worker at this address is joining itself.
+    Joining {
+        /// The address.
+        at: usize,
+        /// The start that answered, as its link proved and its hello said.
+        from: Start,
+        /// The reports that are new on this link.
+        reports: Vec<Report>,
+    },
+    /// The address gave no answer, or its link closed before one: why.
+    Unanswered(usize, String),
+    /// A worker asks this one to admit it, on this link.
+    Asked(u64),
+    /// The link of a worker that asked closed.
+    Gone(u64),
 }
 
 /// One output of the `join` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Output {
-    /// Ask the member at this address, by its place in the list.
+    /// Ask the worker at this address, on a new link.
     Ask(usize),
-    /// Pause [`PAUSE_TICKS`], then give [`Input::Paused`].
-    Pause,
-    /// The join is over: the member asked last admitted the worker.
-    Joined,
-    /// The join is over: a member refused, and no other admits. The last
-    /// refusal says why.
-    Refused,
-    /// The join is over: no member answered. Why, for each address.
+    /// Close the link to this address: what it sent breaks the protocol.
+    Drop(usize),
+    /// Wait [`PAUSE_TICKS`], then give [`Input::Paused`].
+    Pause(usize),
+    /// Tell the worker that asked on this link that this one is joining,
+    /// with the reports that changed.
+    Answer(u64, Vec<Report>),
+    /// The join is over: the worker at this address admitted this one.
+    Joined(usize),
+    /// The join is over: this worker starts a group.
+    Found,
+    /// The join is over: the worker at this address refused, and no other
+    /// admits.
+    Refused(usize),
+    /// The join is over: nobody can admit this worker. Why, for each
+    /// address.
     Unreachable(Vec<(usize, String)>),
 }
 
-/// One address, as the join stands with it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where the join stands with one address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum At {
+    /// To be asked, once fewer than [`ASKS`] others are.
+    Ready,
+    /// Asked, without an answer yet.
+    Asked,
+    /// Its worker is joining itself: the start that answered, and the
+    /// reports its link carried.
+    Waiting(Start, Reports),
+    /// Asked again after a pause.
+    Pausing,
+}
+
+/// One address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Address {
-    /// Its place in the list.
-    index: usize,
-    /// The attempts that got no answer.
+    at: At,
+    /// The attempts in a row that got no answer, up to the number that
+    /// settles it.
     failed: u32,
-    /// Whether its member refused.
+    /// Whether its worker refused, and has not answered otherwise since.
     refused: bool,
     /// Why the last attempt got no answer.
     why: String,
 }
 
-impl Address {
-    fn is_settled(&self) -> bool {
-        self.refused || self.failed >= ATTEMPTS
-    }
+/// How this worker joins.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Config {
+    /// This start.
+    pub(crate) me: Start,
+    /// What it does once its set is closed.
+    pub(crate) founding: Founding,
+    /// The attempts that settle an address: [`ATTEMPTS`].
+    pub(crate) attempts: u32,
+    /// The rule the machine founds by, to plant a wrong one.
+    #[cfg(test)]
+    pub(crate) rule: model::Rule,
 }
 
 /// The `join` state machine. See the module documentation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Join {
-    /// The addresses, in the order they are asked.
+    config: Config,
     addresses: Vec<Address>,
-    /// The place in `addresses` of the next to ask, or of the one asked.
-    next: usize,
-    over: bool,
+    /// The addresses to ask, in order.
+    queue: VecDeque<usize>,
+    /// This worker's own report.
+    report: Report,
+    /// The workers that asked, by link: the reports each has.
+    askers: BTreeMap<u64, Reports>,
+    /// The address that refused last.
+    refused: Option<usize>,
+    started: bool,
+    end: Option<End>,
+}
+
+/// How a join ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum End {
+    /// Admitted or founded: this worker will admit those that asked.
+    InGroup,
+    /// Refused or given up.
+    Failed,
+}
+
+/// Takes `reports` into `known`, keeping the newest of each start.
+fn merge<'a>(known: &mut Reports, reports: impl IntoIterator<Item = &'a Report>) {
+    for r in reports {
+        match known.get(&r.of) {
+            Some(old) if old.number >= r.number => {}
+            _ => {
+                known.insert(r.of, r.clone());
+            }
+        }
+    }
+}
+
+/// The starts `root` depends on, itself included, followed through the
+/// reports of `known`; and whether the set is closed: every start in it has
+/// a report that names the starts it depends on.
+fn closure(root: Start, known: &Reports) -> (BTreeSet<Start>, bool) {
+    let (mut seen, mut todo, mut closed) = (BTreeSet::from([root]), vec![root], true);
+    while let Some(start) = todo.pop() {
+        match known.get(&start).and_then(|r| r.on.as_ref()) {
+            Some(on) => todo.extend(on.iter().copied().filter(|&s| seen.insert(s))),
+            None => closed = false,
+        }
+    }
+    (seen, closed)
+}
+
+/// Forgets the reports of `known` that `root` does not depend on. Both ends
+/// of a link do so after each frame on it, so that they keep the same.
+fn forget(root: Start, known: &mut Reports) {
+    let (set, _) = closure(root, known);
+    known.retain(|start, _| set.contains(start));
 }
 
 impl Join {
-    /// A join that asks the addresses in `order`, each a place in the
-    /// caller's list.
-    pub(crate) fn new(order: Vec<usize>) -> Self {
+    /// A join through `addresses` addresses, asked in `order`.
+    pub(crate) fn new(config: Config, order: Vec<usize>) -> Self {
+        let report = Report {
+            of: config.me,
+            number: 1,
+            founds: config.founding == Founding::Found,
+            on: None,
+        };
         Self {
-            addresses: order
-                .into_iter()
-                .map(|index| Address {
-                    index,
+            config,
+            addresses: vec![
+                Address {
+                    at: At::Ready,
                     failed: 0,
                     refused: false,
                     why: String::new(),
-                })
-                .collect(),
-            next: 0,
-            over: false,
+                };
+                order.len()
+            ],
+            queue: order.into(),
+            report,
+            askers: BTreeMap::new(),
+            refused: None,
+            started: false,
+            end: None,
         }
     }
 
-    /// Asks the next unsettled address of this pass, starts another pass,
-    /// or ends.
-    fn advance(&mut self, out: &mut Vec<Output>) {
-        if let Some(ahead) = self.addresses[self.next..]
+    fn is_settled(&self, i: usize) -> bool {
+        let a = &self.addresses[i];
+        !matches!(a.at, At::Waiting(..)) && (a.refused || a.failed >= self.config.attempts)
+    }
+
+    /// Whether the address gives an answer this worker waits for.
+    fn awaits(&self, i: usize) -> bool {
+        matches!(
+            self.addresses.get(i).map(|a| &a.at),
+            Some(At::Asked | At::Waiting(..))
+        )
+    }
+
+    /// The starts that can still admit this worker, if all of them are
+    /// joining themselves; `None` while anyone else can.
+    fn on(&self) -> Option<Vec<Start>> {
+        if self.end.is_some() {
+            return None;
+        }
+        let mut on = BTreeSet::new();
+        for (i, a) in self.addresses.iter().enumerate() {
+            match &a.at {
+                At::Waiting(start, _) => {
+                    on.insert(*start);
+                }
+                _ if self.is_settled(i) => {}
+                _ => return None,
+            }
+        }
+        Some(on.into_iter().collect())
+    }
+
+    /// The newest reports of the starts this worker depends on, and its
+    /// own, with `on` in it.
+    fn known(&self, on: Option<Vec<Start>>) -> Reports {
+        let mut known = Reports::new();
+        for a in &self.addresses {
+            if let At::Waiting(_, reports) = &a.at {
+                merge(&mut known, reports.values());
+            }
+        }
+        known.insert(
+            self.config.me,
+            Report {
+                on,
+                ..self.report.clone()
+            },
+        );
+        forget(self.config.me, &mut known);
+        known
+    }
+
+    /// The address gave no admission this time: it is asked again later.
+    fn pause(&mut self, i: usize, out: &mut Vec<Output>) {
+        self.addresses[i].at = At::Pausing;
+        out.push(Output::Pause(i));
+    }
+
+    /// Asks the addresses that are next, those that are not settled first.
+    fn ask(&mut self, out: &mut Vec<Output>) {
+        let mut asked = self.addresses.iter().filter(|a| a.at == At::Asked).count();
+        while asked < ASKS && !self.queue.is_empty() {
+            let next = self
+                .queue
+                .iter()
+                .position(|&i| !self.is_settled(i))
+                .unwrap_or(0);
+            let i = self.queue.remove(next).expect("an address");
+            self.addresses[i].at = At::Asked;
+            out.push(Output::Ask(i));
+            asked += 1;
+        }
+    }
+
+    /// Ends the join if nobody can admit this worker any more.
+    fn decide(&mut self, known: &Reports, out: &mut Vec<Output>) {
+        let me = self.config.me;
+        let (set, closed) = closure(me, known);
+        #[cfg(test)]
+        let closed = self.config.rule.closed(closed, me, known);
+        if !closed {
+            return;
+        }
+        let mut founders = set
             .iter()
-            .position(|a| !a.is_settled())
-        {
-            self.next += ahead;
-            out.push(Output::Ask(self.addresses[self.next].index));
-        } else if self.addresses.iter().any(|a| !a.is_settled()) {
-            self.next = 0;
-            out.push(Output::Pause);
-        } else {
-            self.over = true;
-            out.push(if self.addresses.iter().any(|a| a.refused) {
-                Output::Refused
-            } else {
-                Output::Unreachable(
-                    self.addresses
-                        .iter()
-                        .map(|a| (a.index, a.why.clone()))
-                        .collect(),
-                )
-            });
+            .filter(|&&s| s != me && known.get(&s).is_some_and(|r| r.founds));
+        match self.config.founding {
+            // Of two founders that depend on each other, the smaller
+            // founds; one that depends on another in one direction alone
+            // waits for it.
+            Founding::Found => {
+                if founders.all(|&f| me < f && closure(f, known).0.contains(&me)) {
+                    self.end = Some(End::InGroup);
+                    out.push(Output::Found);
+                }
+            }
+            Founding::Fail => {
+                if founders.next().is_none() {
+                    self.end = Some(End::Failed);
+                    out.push(match self.refused {
+                        Some(i) => Output::Refused(i),
+                        None => Output::Unreachable(self.why()),
+                    });
+                }
+            }
+            Founding::Wait => {}
+        }
+    }
+
+    fn why(&self) -> Vec<(usize, String)> {
+        self.addresses
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let why = match &a.at {
+                    At::Waiting(start, _) => format!(
+                        "worker {} is joining itself, and nobody it waits for starts a group",
+                        start.worker
+                    ),
+                    _ => a.why.clone(),
+                };
+                (i, why)
+            })
+            .collect()
+    }
+
+    /// Sends each worker that asked the reports that changed for it.
+    fn answer(&mut self, out: &mut Vec<Output>) {
+        let on = self.on();
+        let mut known = self.known(on.clone());
+        // More than a frame carries: this worker says that anyone may
+        // still admit it, so that nobody founds by what it cannot say.
+        let on = on.filter(|_| known.len() <= MAX_REPORTS);
+        if on != self.report.on {
+            self.report.on = on;
+            self.report.number += 1;
+        }
+        known = self.known(self.report.on.clone());
+        for (&link, has) in &mut self.askers {
+            let news: Vec<Report> = known
+                .values()
+                .filter(|r| has.get(&r.of).is_none_or(|h| h.number < r.number))
+                .cloned()
+                .collect();
+            if !news.is_empty() {
+                merge(has, &news);
+                forget(self.config.me, has);
+                out.push(Output::Answer(link, news));
+            }
         }
     }
 }
@@ -140,133 +391,84 @@ impl Machine for Join {
     type Output = Output;
 
     fn step(&mut self, input: Input, out: &mut Vec<Output>) {
-        if self.over {
+        if self.end == Some(End::Failed) {
             return;
         }
         match input {
-            Input::Start | Input::Paused => {}
-            Input::Admitted => {
-                self.over = true;
-                out.push(Output::Joined);
-                return;
+            Input::Asked(link) => {
+                self.askers.insert(link, Reports::new());
             }
-            Input::Refused { denied: true } => {
-                self.over = true;
-                out.push(Output::Refused);
-                return;
+            Input::Gone(link) => {
+                self.askers.remove(&link);
             }
-            Input::Refused { denied: false } => {
-                if let Some(a) = self.addresses.get_mut(self.next) {
-                    a.refused = true;
-                    self.next += 1;
+            // Once the join is over, only those that ask matter.
+            _ if self.end.is_some() => return,
+            Input::Start => self.started = true,
+            Input::Paused(i) => {
+                if self.addresses.get(i).is_some_and(|a| a.at == At::Pausing) {
+                    self.addresses[i].at = At::Ready;
+                    self.queue.push_back(i);
                 }
             }
-            Input::Unanswered(why) => {
-                if let Some(a) = self.addresses.get_mut(self.next) {
-                    a.failed += 1;
-                    a.why = why;
-                    self.next += 1;
+            Input::Admitted(i) if self.awaits(i) => {
+                self.end = Some(End::InGroup);
+                out.push(Output::Joined(i));
+            }
+            Input::Refused { at, denied } if self.awaits(at) => {
+                self.refused = Some(at);
+                if denied {
+                    self.end = Some(End::Failed);
+                    out.push(Output::Refused(at));
+                    return;
+                }
+                self.addresses[at].refused = true;
+                self.addresses[at].why = "refused".into();
+                self.pause(at, out);
+            }
+            Input::Joining { at, from, reports } if self.awaits(at) => {
+                let a = &mut self.addresses[at];
+                let mut known = match std::mem::replace(&mut a.at, At::Asked) {
+                    At::Waiting(start, known) if start == from => known,
+                    _ => Reports::new(),
+                };
+                merge(&mut known, &reports);
+                forget(from, &mut known);
+                // It answered: whatever it lacked before, it is there.
+                a.failed = 0;
+                a.refused = false;
+                if known.contains_key(&from) && known.len() <= MAX_REPORTS {
+                    a.at = At::Waiting(from, known);
+                } else {
+                    a.failed = 1;
+                    a.why = "its reports break the protocol".into();
+                    out.push(Output::Drop(at));
+                    self.pause(at, out);
                 }
             }
+            Input::Unanswered(i, why) if self.awaits(i) => {
+                let most = self.config.attempts;
+                let a = &mut self.addresses[i];
+                a.failed = (a.failed + 1).min(most);
+                a.why = why;
+                self.pause(i, out);
+            }
+            Input::Admitted(_)
+            | Input::Refused { .. }
+            | Input::Joining { .. }
+            | Input::Unanswered(..) => {}
         }
-        self.advance(out);
+        if self.started && self.end.is_none() {
+            self.ask(out);
+            let known = self.known(self.on());
+            self.decide(&known, out);
+        }
+        if self.end != Some(End::Failed) {
+            self.answer(out);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use noxerve_machine::law;
-
-    /// Runs a join over `n` addresses whose members answer by `answer`;
-    /// the addresses asked, and the last output.
-    fn run(n: usize, mut answer: impl FnMut(usize) -> Input) -> (Vec<usize>, Output) {
-        let mut join = Join::new((0..n).collect());
-        let mut asked = Vec::new();
-        let mut input = Input::Start;
-        loop {
-            let mut out = Vec::new();
-            join.step(input, &mut out);
-            assert_eq!(out.len(), 1, "one output per input: {out:?}");
-            input = match out.remove(0) {
-                Output::Ask(i) => {
-                    asked.push(i);
-                    answer(i)
-                }
-                Output::Pause => Input::Paused,
-                end => return (asked, end),
-            };
-        }
-    }
-
-    fn unanswered() -> Input {
-        Input::Unanswered("no answer".into())
-    }
-
-    #[test]
-    fn a_join_nobody_answers_ends_after_every_address_had_its_attempts() {
-        let (asked, end) = run(2, |_| unanswered());
-        assert_eq!(asked, [0, 1, 0, 1, 0, 1]);
-        assert_eq!(
-            end,
-            Output::Unreachable(vec![(0, "no answer".into()), (1, "no answer".into())])
-        );
-        assert_eq!(
-            run(0, |_| unanswered()),
-            (vec![], Output::Unreachable(vec![]))
-        );
-    }
-
-    #[test]
-    fn a_refusal_settles_its_address_and_a_denial_the_join() {
-        let refused = Input::Refused { denied: false };
-        let (asked, end) = run(2, |i| {
-            if i == 0 {
-                refused.clone()
-            } else {
-                unanswered()
-            }
-        });
-        assert_eq!(asked, [0, 1, 1, 1]);
-        assert_eq!(end, Output::Refused);
-        let (asked, end) = run(2, |_| Input::Refused { denied: true });
-        assert_eq!((asked, end), (vec![0], Output::Refused));
-    }
-
-    #[test]
-    fn a_member_that_answers_a_later_attempt_admits() {
-        let mut left = 4;
-        let (asked, end) = run(3, |_| {
-            left -= 1;
-            if left == 0 {
-                Input::Admitted
-            } else {
-                unanswered()
-            }
-        });
-        assert_eq!((asked, end), (vec![0, 1, 2, 0], Output::Joined));
-    }
-
-    #[test]
-    fn the_join_machine_obeys_the_laws_of_state_machines() {
-        let mut x = 3u64;
-        for _ in 0..50 {
-            let inputs: Vec<Input> = (0..20)
-                .map(|_| {
-                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    match (x >> 40) % 12 {
-                        0 => Input::Start,
-                        1 => Input::Paused,
-                        2 => Input::Admitted,
-                        3 => Input::Refused { denied: true },
-                        4 | 5 => Input::Refused { denied: false },
-                        n => Input::Unanswered(n.to_string()),
-                    }
-                })
-                .collect();
-            let join = || Join::new(vec![2, 0, 1]);
-            law::determinism(join, &inputs).unwrap();
-            law::whole_state(join(), &inputs).unwrap();
-        }
-    }
-}
+pub(crate) mod model;
+#[cfg(test)]
+mod tests;

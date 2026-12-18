@@ -164,6 +164,54 @@ mod quic {
         super::oversized_frames(&a, &b, &loopback()).await;
     }
 
+    /// A released listener frees its address before it returns, with a
+    /// peer that answers and with one that fell silent, whose packets stop
+    /// in a proxy between the two.
+    #[tokio::test]
+    async fn a_released_listener_frees_its_address() {
+        let (a, b) = (
+            QuicLink::new(&key()).unwrap(),
+            QuicLink::new(&key()).unwrap(),
+        );
+        for silent in [false, true] {
+            let listener = a.listen(&loopback()).await.unwrap();
+            let LinkAddr::Quic { port, .. } = listener.local_addr() else {
+                unreachable!()
+            };
+            let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let through = LinkAddr::quic(proxy.local_addr().unwrap());
+            let passes = tokio::spawn(async move {
+                let (mut packet, mut peer) = ([0; 2048], None);
+                loop {
+                    let Ok((n, from)) = proxy.recv_from(&mut packet).await else {
+                        continue;
+                    };
+                    let to = if from.port() == port {
+                        peer.expect("the peer spoke first")
+                    } else {
+                        peer = Some(from);
+                        ([127, 0, 0, 1], port).into()
+                    };
+                    let _ = proxy.send_to(&packet[..n], to).await;
+                }
+            });
+            let (accepted, connected) =
+                within(async { tokio::join!(listener.accept(), b.connect(&through, None)) }).await;
+            let (accepted, connected) = (accepted.unwrap(), connected.unwrap());
+            if silent {
+                passes.abort();
+            }
+            drop(accepted);
+            within(listener.release()).await;
+            std::net::UdpSocket::bind(("127.0.0.1", port)).expect("the address is free");
+            if !silent {
+                // The peer heard that the link closed.
+                assert!(within(connected.recv()).await.unwrap().is_none());
+            }
+            passes.abort();
+        }
+    }
+
     #[tokio::test]
     async fn rejects_other_schemes() {
         let a = QuicLink::new(&key()).unwrap();
