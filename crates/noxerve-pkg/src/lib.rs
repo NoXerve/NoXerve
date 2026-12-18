@@ -42,7 +42,7 @@ pub use describe::Description;
 pub use law::{FunctionLaw, Law};
 pub use manifest::{
     ACCESS_DEFAULT, Capabilities, DEFAULT_WORLD, EXTENSION, Interfaces, KERNEL_WORLD, Limits,
-    MANIFEST, Manifest, Mode, Needs, Placement, Service, Workers,
+    MANIFEST, MAX_REPLICAS, Manifest, Mode, Needs, Placement, Service, Workers,
 };
 pub use state::{Assign, Faults, Hold, HoldScope, Space, State, StateKind, Storage};
 

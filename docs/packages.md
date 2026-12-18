@@ -65,7 +65,7 @@ process = false                   # spawn processes on the node (privileged)
 [workers]        # how far the service may grow; the runtime library decides how many run, and where
 min = 1          # default 1
 max = 8          # default unbounded
-replicas = 3     # replicas per replicated record, default 3
+replicas = 3     # replicas per replicated record, 1 to 64, default 3
 placement = "distributed"   # default; or "per-node"
 
 [limits]
