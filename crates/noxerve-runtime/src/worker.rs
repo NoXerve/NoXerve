@@ -1119,6 +1119,10 @@ impl WorkerBuilder {
             let files = OfStart::new(driver.platform().storage());
             StoragePath::new(Arc::new(files), d)
         });
+        if let Some(dir) = &data_dir {
+            dir.open()?;
+            dir.join("holds").open()?;
+        }
         let incarnation = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
 
         if self.listen.is_empty() {

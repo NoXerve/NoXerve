@@ -264,6 +264,7 @@ impl Replicas {
     /// before this start and finds it so has lost its state.
     pub(crate) fn open_dir(&self, dir: &StoragePath) -> std::io::Result<bool> {
         let root = dir.join("registers");
+        root.open()?;
         let mut fresh = true;
         if root.join(LOST).read()?.is_some() {
             self.amnesia.store(true, Ordering::Relaxed);
@@ -280,7 +281,7 @@ impl Replicas {
                 continue;
             }
             let dir = root.join(hex(name.as_bytes()));
-            for file in dir.list()? {
+            for file in dir.open()? {
                 let Some(key) = unhex(&file) else {
                     continue;
                 };

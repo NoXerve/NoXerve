@@ -740,7 +740,7 @@ impl BlobRt {
             pins: BTreeMap::new(),
         };
         if let Some(dir) = &pins {
-            for name in dir.list()? {
+            for name in dir.open()? {
                 let Ok(id) = name.parse::<BlobId>() else {
                     continue;
                 };
@@ -1376,20 +1376,14 @@ impl Items {
     /// The items stored under `root`.
     fn open(root: StoragePath) -> std::io::Result<Self> {
         let mut present = BTreeSet::new();
-        for dir in root.list()? {
+        for dir in root.open()? {
             if u8::from_str_radix(&dir, 16).is_err() {
                 continue;
             }
             let dir = root.join(dir);
-            for name in dir.list()? {
-                match name.parse::<BlobId>() {
-                    Ok(hash) => {
-                        present.insert(hash.0);
-                    }
-                    // A temporary file of a write that did not finish.
-                    Err(_) => {
-                        let _ = dir.join(name).remove();
-                    }
+            for name in dir.open()? {
+                if let Ok(hash) = name.parse::<BlobId>() {
+                    present.insert(hash.0);
                 }
             }
         }
