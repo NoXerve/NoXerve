@@ -1249,14 +1249,7 @@ impl HoldRt {
         let out = match st.candidate.as_mut() {
             // Ask now, as a successor does, rather than after the rank's
             // wait.
-            Some(c) if c.is_idle() => c.handle_peer(
-                self.me,
-                PeerMessage::TakeOver {
-                    token: Token::default(),
-                    certificate: None,
-                    version: 0,
-                },
-            ),
+            Some(c) if c.is_idle() => c.ask_now(),
             _ => return,
         };
         st.kick = false;
@@ -1747,9 +1740,15 @@ impl HoldRt {
                 if st.voters.is_none() && !voters.is_empty() {
                     st.voters = Some(voters);
                 }
-                if let PeerMessage::TakeOver { certificate, .. } = &message {
-                    // The hold was handed to this worker: it takes it.
-                    st.contend = true;
+                if let PeerMessage::TakeOver {
+                    token, certificate, ..
+                } = &message
+                {
+                    // The hold was handed to this worker: it takes it. One
+                    // that has had the hold since is told of an earlier
+                    // handover, and does not ask for it again.
+                    let late = (st.candidate.as_ref()).is_some_and(|c| c.has_held(*token));
+                    st.contend |= !late;
                     self.refresh(mesh, &mut st);
                     if let Some(c) = certificate
                         && st.candidate.as_ref().is_some_and(|cand| cand.certified(c))
@@ -2235,7 +2234,7 @@ fn reply_from_wire(r: wire::HoldReply) -> HoldReply {
     }
 }
 
-fn peer_to_wire(m: PeerMessage) -> HoldPeer {
+pub(crate) fn peer_to_wire(m: PeerMessage) -> HoldPeer {
     match m {
         PeerMessage::Back {
             rank,

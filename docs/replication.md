@@ -716,7 +716,7 @@ Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering 
 | Peer message | Carries | Effect |
 |---|---|---|
 | `Back` | rank, state version | the holder hands the hold over if the sender ranks earlier in the holder's view and is not behind |
-| `TakeOver` | the next epoch, the certificate of its votes if a majority voted, the former holder's state version | with a valid certificate, the successor holds the next epoch at once if it is not behind and knows no newer epoch, and releases it otherwise; without one, it asks for the hold at once |
+| `TakeOver` | the next epoch, the certificate of its votes if a majority voted, the former holder's state version | with a valid certificate, the successor holds the next epoch at once if it is not behind and knows no newer epoch, and releases it otherwise; without one, it asks for the hold at once; one that has held that epoch or a newer one since is told of an earlier handover, and does not ask again |
 
 A round is the candidate's incarnation and a counter that candidates of one start number on, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Recovering`, `Behind`, `Held`, `Stale` and `Superseded`.
 

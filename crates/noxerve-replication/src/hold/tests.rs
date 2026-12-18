@@ -1487,6 +1487,31 @@ fn an_abandoned_attempt_leaves_no_grant_behind() {
     assert!(idle.abandon().is_empty());
 }
 
+/// A member held the hold after another, and handed it on. The other's word
+/// that it may ask, sent before that, arrives now and is out of date; the
+/// word of a later holder is not.
+#[test]
+fn a_word_to_ask_that_comes_late_is_ignored() {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    w.rounds(20);
+    assert_eq!(w.holders(), [(10, token(1))]);
+    let ask = |epoch| PeerMessage::TakeOver {
+        token: token(epoch),
+        certificate: None,
+        version: 0,
+    };
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(20));
+    w.run(10, out);
+    assert_eq!(w.holders(), [(20, token(2))]);
+    let c10 = w.cands.get_mut(&10).unwrap();
+    assert!(c10.is_idle());
+    assert!(c10.has_held(token(1)) && !c10.has_held(token(2)));
+    assert!(c10.handle_peer(20, ask(1)).is_empty());
+    assert!(c10.is_idle());
+    c10.handle_peer(20, ask(3));
+    assert!(c10.is_attempting());
+}
+
 #[test]
 fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
     // 20's grant round reached voters 2 and 3 but no reply came back; it

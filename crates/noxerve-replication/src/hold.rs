@@ -448,7 +448,8 @@ pub enum PeerMessage {
     /// hold this epoch"; without one, the handover did not gather a
     /// quorum: "ask now".
     TakeOver {
-        /// The successor's epoch, or the newest token the sender knows.
+        /// The epoch after the one the sender held: the successor's, if a
+        /// quorum voted for it.
         token: Stamp,
         /// The certificate of the successor's epoch.
         certificate: Option<Certificate>,
@@ -1022,6 +1023,8 @@ pub struct HoldCandidate {
     /// voters: it is taken once enough of them answered to show no newer
     /// epoch.
     pending: Option<(Stamp, Certificate)>,
+    /// The newest epoch it has held.
+    held: Option<Stamp>,
     /// The newest token it released or gave up: a handover of this token
     /// or an older one, arriving late, is not taken.
     let_go: Option<Stamp>,
@@ -1054,6 +1057,7 @@ impl HoldCandidate {
             stray: None,
             contends: true,
             pending: None,
+            held: None,
             let_go: None,
             handed: None,
             keys: BTreeMap::new(),
@@ -1116,14 +1120,15 @@ impl HoldCandidate {
     /// Takes over what an earlier candidate of the same lifetime knew: its
     /// round numbers, so that a late reply to one of its rounds never
     /// matches one of this candidate's, the newest token it saw, the last
-    /// token it asked for, which it releases when asked to, the tokens it
-    /// let go, the voters' keys and the keys it evicted.
+    /// token it asked for, which it releases when asked to, the newest
+    /// epoch it held, the tokens it let go, the voters' keys and the keys it evicted.
     pub fn continue_from(&mut self, earlier: &HoldCandidate) {
         self.next_round = self.next_round.max(earlier.next_round);
         self.highest = self.highest.max(earlier.highest);
         self.last = self.last.max(earlier.last);
         self.stray = self.stray.max(earlier.stray);
         self.contends = earlier.contends;
+        self.held = self.held.max(earlier.held);
         self.let_go = self.let_go.max(earlier.let_go);
         self.handed = self.handed.max(earlier.handed);
         self.version = self.version.max(earlier.version);
@@ -1541,7 +1546,7 @@ impl HoldCandidate {
                     Output::Peer(
                         s.worker,
                         PeerMessage::TakeOver {
-                            token: self.highest.max(next_token(token)),
+                            token: next_token(token),
                             certificate: None,
                             version: self.version,
                         },
@@ -1857,6 +1862,7 @@ impl HoldCandidate {
         self.stray = self.stray.filter(|&s| s > token);
         self.last = self.last.max(Some(token));
         self.highest = self.highest.max(token);
+        self.held = self.held.max(Some(token));
         self.state = State::Holding {
             token,
             certificate: certificate.clone(),
@@ -2000,13 +2006,28 @@ impl HoldCandidate {
                         _ => Vec::new(),
                     };
                 }
-                if self.is_idle() {
-                    self.start_attempt()
-                } else {
-                    Vec::new()
+                if self.has_held(token) {
+                    return Vec::new();
                 }
+                self.ask_now()
             }
         }
+    }
+
+    /// Starts an attempt at once, without the rank's wait, if idle.
+    pub fn ask_now(&mut self) -> Vec<Output> {
+        if self.is_idle() {
+            self.start_attempt()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether this member has held the epoch `token` or a newer one. A
+    /// take-over of such an epoch comes from a holder before that: it
+    /// arrives late, and says nothing about what the member wants now.
+    pub fn has_held(&self, token: Stamp) -> bool {
+        self.held.is_some_and(|held| held >= token)
     }
 
     /// Takes in a token learned outside the voters' replies, with no
