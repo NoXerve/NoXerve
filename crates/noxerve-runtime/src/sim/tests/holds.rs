@@ -1,9 +1,9 @@
 //! What an attempt to acquire a hold says when it fails.
 
-use noxerve_replication::hold::{HoldReply, Instance, RoundId, SignedReply};
+use noxerve_replication::hold::{HoldReply, Instance, RoundId, SignedReply, succession};
 
 use super::*;
-use crate::hold::{HoldError, PeerSigner, Refusal, Token, reply_to_wire};
+use crate::hold::{HoldError, HoldEvent, PeerSigner, Refusal, Token, reply_to_wire};
 use crate::serve::worker_id;
 use crate::wire::{HoldFrame, HoldMessage, HoldSeal};
 
@@ -87,7 +87,69 @@ fn a_restarted_voter_knows_that_its_workers_last_start_is_over() {
     }
 }
 
+/// While every worker contends, the hold ends with the one that ranks
+/// first, and each epoch has one holder. On quick disks it moves only to
+/// workers that rank earlier. On slow ones a handover may find too few
+/// votes in time: the holder then releases, and any contender may be next.
+#[test]
+fn the_hold_ends_with_the_first_ranked_contender() {
+    for (disk, orderly) in [(millis(5), true), (millis(1_200), false)] {
+        for seed in seeds().0 {
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            let (ranks, moves) = world.run(group.contend(disk));
+            let epochs: BTreeSet<u64> = moves.iter().map(|(_, t)| t.epoch).collect();
+            assert_eq!(epochs.len(), moves.len(), "seed {seed}: {moves:?}");
+            let ranks: Vec<usize> = moves.iter().map(|(w, _)| ranks[w]).collect();
+            assert_eq!(ranks.last(), Some(&0), "seed {seed}: {ranks:?}");
+            let earlier = ranks.windows(2).all(|r| r[1] < r[0]);
+            assert!(earlier || !orderly, "seed {seed}: {ranks:?} {moves:?}");
+        }
+    }
+}
+
 impl Group {
+    /// Every worker contends for the hold, with disks that take up to
+    /// `disk`. Returns each worker's rank, and who held each epoch, in
+    /// order, until the first-ranked worker has kept the hold for a while.
+    async fn contend(self, disk: Duration) -> (BTreeMap<u64, usize>, Vec<(u64, Token)>) {
+        for machine in 1..=MACHINES {
+            self.start(machine).await;
+        }
+        self.whole().await;
+        let workers: BTreeMap<u64, Worker> = (1..=MACHINES)
+            .map(|m| (m, self.worker(m).unwrap()))
+            .collect();
+        let order = succession(workers[&1].mesh().salt(), &workers[&1].view(), b"lead");
+        let rank = |w: &Worker| order.iter().position(|&o| o == w.id()).unwrap();
+        let ranks = workers.iter().map(|(&m, w)| (m, rank(w))).collect();
+
+        self.world.slow_disks(disk);
+        let moves = Arc::new(Mutex::new(Vec::new()));
+        for (&m, worker) in &workers {
+            let hold = worker.hold("lead").unwrap();
+            let (mut news, moves) = (hold.watch(), moves.clone());
+            self.world.spawn(async move {
+                while let Ok(event) = news.recv().await {
+                    if let HoldEvent::Held(token) = event {
+                        moves.lock().unwrap().push((m, token));
+                    }
+                }
+            });
+            // The later its rank, the sooner it starts.
+            let before = MACHINES - 1 - rank(worker) as u64;
+            let starts = self.world.sleep(millis(before * 700));
+            self.world.spawn(async move {
+                starts.await;
+                let _ = hold.acquire().await;
+                std::future::pending::<()>().await;
+            });
+        }
+        self.world.sleep(Duration::from_secs(40)).await;
+        let moves = moves.lock().unwrap().clone();
+        (ranks, moves)
+    }
+
     /// Worker 2 sends worker 1 a refusal of the first round of its
     /// candidate, as a voter whose answer was held up.
     fn refuse_first_round(&self, refusal: Refusal) {
