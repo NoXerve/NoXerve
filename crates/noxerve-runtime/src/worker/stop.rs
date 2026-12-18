@@ -41,7 +41,9 @@ impl Worker {
     /// holds them all. Returns whether one does; if not, an
     /// [`Event::Fault`] says so too. From the handover of the maps on,
     /// every write and every call through a handle of this worker fails
-    /// with `unavailable`.
+    /// with `unavailable`. A worker that a later start of it passed
+    /// ([`Event::Superseded`](crate::Event::Superseded)) waits for nobody:
+    /// it hands nothing over.
     ///
     /// Once it returns, this start sends, answers and stores nothing more,
     /// whoever still has a handle on it: the program may start the worker

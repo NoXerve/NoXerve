@@ -47,8 +47,10 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+mod invoke;
 mod relay;
 
+pub use invoke::{Invoke, Target};
 pub use relay::{
     RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
 };
@@ -56,7 +58,7 @@ pub use relay::{
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -238,6 +240,11 @@ pub struct Admitted {
     /// same placement salt.
     #[serde(with = "plain_bytes")]
     pub seed: Vec<u8>,
+    /// If the member has heard of the newcomer's worker id before this
+    /// start, the newest start it knows of; 0 if it knows none. A newcomer
+    /// without state then lost what it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<noxerve_replication::Incarnation>,
 }
 
 /// A refusal, and why.
@@ -253,6 +260,10 @@ pub struct Refused {
     /// A message for people.
     #[serde(default)]
     pub message: String,
+    /// With the reason `superseded`, the newest incarnation of the sender
+    /// of the hello that the receiver knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<noxerve_replication::Incarnation>,
 }
 
 /// Why a hello or a join was refused.
@@ -265,6 +276,8 @@ pub enum RefusedReason {
     /// The receiver cannot tell the group: it is not in a group yet, or it
     /// has left.
     NotAnnounced,
+    /// The receiver knows a later start of the sender's worker id.
+    Superseded,
     /// Any other reason, and any reason this version does not know.
     #[serde(other)]
     Unknown,
@@ -275,6 +288,7 @@ impl std::fmt::Display for RefusedReason {
         f.write_str(match self {
             RefusedReason::Denied => "denied",
             RefusedReason::NotAnnounced => "not announced",
+            RefusedReason::Superseded => "superseded",
             RefusedReason::Unknown => "unknown",
         })
     }
@@ -353,35 +367,6 @@ pub struct Root {
     pub incarnation: u64,
     /// The root's number among that start's roots.
     pub number: u64,
-}
-
-/// An invocation of a callable.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Invoke {
-    /// As in [`Call::id`].
-    pub id: u64,
-    /// Which callable.
-    pub target: Target,
-    /// The argument.
-    pub args: Value,
-    /// The callables the argument refers to.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callables: Vec<Desc>,
-    /// As in [`Call::deadline_ms`].
-    pub deadline_ms: u64,
-}
-
-/// The callable an [`Invoke`] names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Target {
-    /// An entry of the receiver's export table on this connection.
-    Export(u64),
-    /// One of the receiving worker's own callables, by its local id, as
-    /// named in replicated state. Only workers of the same service may
-    /// invoke by name.
-    Named(u64),
 }
 
 /// The answer to a [`Call`] or an [`Invoke`].
@@ -1590,6 +1575,8 @@ pub(crate) const META_HEALTH: &str = "health";
 /// spaces.
 pub(crate) const META_HOLD: &str = "hold.";
 
+/// The membership metadata key of a worker's incarnation, in decimal.
+pub(crate) const META_START: &str = "start";
 /// The membership metadata key of a worker's peer ID, in its text form.
 pub(crate) const META_PEER: &str = "peer";
 /// The membership metadata key of the members that hold a direct link to
@@ -1777,11 +1764,19 @@ mod tests {
             epoch: 3,
             members: vec![1, 7],
             seed: b"lab".to_vec(),
+            earlier: Some(6),
         }));
         round_trip(Frame::Refused(Refused {
             id: 0,
             reason: RefusedReason::NotAnnounced,
             message: "not in a group".into(),
+            incarnation: None,
+        }));
+        round_trip(Frame::Refused(Refused {
+            id: 0,
+            reason: RefusedReason::Superseded,
+            message: "start 9 is known".into(),
+            incarnation: Some(9),
         }));
         round_trip(Frame::Call(Call {
             id: 3,
@@ -1846,6 +1841,13 @@ mod tests {
                 local_id: 2,
             }],
             deadline_ms: 1,
+            request: Some(vec![7; 16]),
+            root: Some(Root {
+                worker: 1,
+                incarnation: 2,
+                number: 3,
+            }),
+            mark: Some(3),
         }));
         round_trip(Frame::Release(Release {
             export: 1,

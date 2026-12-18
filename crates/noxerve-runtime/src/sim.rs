@@ -124,13 +124,15 @@ struct State {
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
     files: BTreeMap<u64, BTreeMap<PathBuf, Vec<u8>>>,
+    /// The most that work on a machine's disk takes.
+    disk: Duration,
     /// The files that are locked, by machine and path.
     locks: BTreeSet<(u64, PathBuf)>,
     /// The homes whose worker was shut down.
     silent: BTreeSet<u64>,
     /// What those did since.
     noise: Vec<String>,
-    /// The calls sent without their request, root or mark.
+    /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
     steps: Vec<Step>,
 }
@@ -187,6 +189,7 @@ impl World {
                 cuts: BTreeSet::new(),
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
+                disk: Duration::from_millis(5),
                 locks: BTreeSet::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
@@ -389,6 +392,21 @@ impl World {
         self.break_pipes(|p| p.homes.0 == home.id || p.homes.1 == home.id);
     }
 
+    /// The files that `machine` holds.
+    pub(crate) fn files(&self, machine: u64) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.lock().files.get(&machine).cloned().unwrap_or_default()
+    }
+
+    /// Gives `machine` other files, such as none, or a copy it had.
+    pub(crate) fn set_files(&self, machine: u64, files: BTreeMap<PathBuf, Vec<u8>>) {
+        self.lock().files.insert(machine, files);
+    }
+
+    /// From now on, work on a machine's disk takes up to `most`.
+    pub(crate) fn slow_disks(&self, most: Duration) {
+        self.lock().disk = most;
+    }
+
     /// Cuts machines `a` and `b` off from each other, until
     /// [`World::heal`].
     pub(crate) fn cut(&self, a: u64, b: u64) {
@@ -570,8 +588,23 @@ impl Storage for Home {
         let mut s = self.world.lock();
         s.heard(self.id, &format!("renamed {}", from.display()));
         let files = s.files.entry(self.machine).or_default();
-        let bytes = files.remove(from).ok_or(std::io::ErrorKind::NotFound)?;
-        files.insert(to.to_path_buf(), bytes);
+        // A directory is the files below it.
+        let below = |f: &PathBuf| f.starts_with(from);
+        let moved: Vec<PathBuf> = files.keys().filter(|f| below(f)).cloned().collect();
+        if moved.is_empty() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        for file in moved {
+            let Some(bytes) = files.remove(&file) else {
+                continue;
+            };
+            let below = file.strip_prefix(from).expect("a file below");
+            let to = match below.as_os_str().is_empty() {
+                true => to.to_path_buf(),
+                false => to.join(below),
+            };
+            files.insert(to, bytes);
+        }
         Ok(())
     }
 
@@ -618,7 +651,8 @@ impl Executor for Home {
     }
 
     fn block(&self, work: Box<dyn FnOnce() + Send>) {
-        let takes = Duration::from_micros(self.world.draw(5_000));
+        let most = self.world.lock().disk.as_micros() as u64;
+        let takes = Duration::from_micros(self.world.draw(most));
         let wait = self.world.sleep(takes);
         self.world.add(
             self.id,
@@ -838,11 +872,18 @@ impl Connection for End {
             let now = s.now;
             let takes = Duration::from_micros(100 + s.rng.below(10_000));
             s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
-            if let Ok(wire::Frame::Call(call)) = wire::decode(&frame)
-                && (call.request.is_none() || call.root.is_none() || call.mark.is_none())
+            let called = match wire::decode(&frame) {
+                Ok(wire::Frame::Call(c)) => Some((c.function, c.request, c.root, c.mark)),
+                Ok(wire::Frame::Invoke(i)) => {
+                    Some((format!("{:?}", i.target), i.request, i.root, i.mark))
+                }
+                _ => None,
+            };
+            if let Some((what, request, root, mark)) = called
+                && (request.is_none() || root.is_none() || mark.is_none())
             {
                 let (from, to) = s.pipes[&self.out].ends;
-                let what = format!("{now:?}: machine {from} calls {} on {to}", call.function);
+                let what = format!("{now:?}: machine {from} calls {what} on {to}");
                 s.rootless.push(what);
             }
             let what = head_of(&frame);

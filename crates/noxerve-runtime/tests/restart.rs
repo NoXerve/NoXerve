@@ -53,7 +53,9 @@ async fn a_worker_starts_again_once_its_shutdown_returned() {
     let home = tempfile::tempdir().unwrap();
     for start in 1..=5 {
         let w = worker(home.path()).start().await.unwrap();
-        assert_eq!(taken(home.path()).trim(), start.to_string());
+        // Its upper half counts the starts.
+        let taken: u64 = taken(home.path()).trim().parse().unwrap();
+        assert_eq!(taken >> 32, start);
         // A handle that is kept holds up nothing.
         let _kept = w.clone();
         w.shutdown().await;
@@ -116,7 +118,8 @@ async fn of_two_starts_at_once_one_runs() {
             "{refused:?}"
         );
         let w = runs.unwrap();
-        assert_eq!(taken(home.path()).trim(), "1");
+        let taken: u64 = taken(home.path()).trim().parse().unwrap();
+        assert_eq!(taken >> 32, 1);
         let id = w.id();
         w.shutdown().await;
         let again = worker(home.path()).start().await.unwrap();

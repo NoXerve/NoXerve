@@ -11,6 +11,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 | Observation | Where | What it means |
 |---|---|---|
 | `Joined`, `Updated`, `Left { how }`, `ViewChanged`, `ViewComplete`, `Fault` | `Worker::events()` or `on_event` | A worker entered the view, announced new addresses or detail, left (`Gone::Left`) or was declared failed (`Gone::Failed`); the view changed; the first view is complete; the worker could not do something, such as run a call that trapped or send a message that is [too large](#too-large-for-a-frame), and goes on |
+| `Superseded { incarnation }` | `Worker::events()` or `on_event` | Another start of this worker id has a later incarnation ([protocol.md, section 2.5](protocol.md#25-incarnation)), and this start has stopped. Make sure that one process runs each peer key. If no other does, the worker lost its data directory and first met workers that had not heard of its earlier starts: start it again |
 | `view_complete()` | `Worker` | Waits until the join answered, every worker it listed is seen or known gone, and the view stayed the same for one full round. Decide from the view only after it |
 | `view()`, `peers()`, `peer(worker)` | `Worker` | This worker's view, with its epoch, and what it knows of each worker: addresses, detail, node and announced health |
 | `is_degraded()` | `Worker` | This worker is the one cut off (below) |
@@ -42,6 +43,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 | `JoinError::Refused` with `not-announced` or `unknown`, last of all | Every address refused for a reason of its own: a worker that has left, or another reason | Give addresses of workers that are in the group |
 | `JoinError::Unreachable`, listing each address and its error | No address answered, or those that did are joining themselves and none of them starts a group | Set one worker of the group to `Founding::Found`; check the addresses, the advertised address of the workers dialed, and the links between them |
 | `start` does not return | A worker set to `Founding::Wait`, or one that waits for a worker that a member may still admit, has not been admitted yet | Check that its addresses lead to a running member, or to the worker that starts the group |
+| `Event::Superseded { incarnation }` | A later start of this worker runs or ran elsewhere: two processes with one peer key, or one whose directory was copied. This one has stopped | Find the other process. Keep one of the two; if it is this one, start it again: it goes on without the state it had, and recovers it from the others |
 | no `ViewComplete` for long after joining | A worker listed in the join answer is neither seen nor known gone yet | Wait: gossip, or a full-list exchange, completes it |
 
 ## A worker lost
@@ -56,7 +58,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 **Slow is not lost.** A worker that is paused, overloaded or slowed, up to eight times slower than the others in simulation, is not declared dead: its probes end inconclusive, so it accuses nobody, and it refutes a suspicion of itself with a higher incarnation. A worker that is wrongly declared dead refutes the verdict when it next hears it, and comes back into every view.
 
-**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
+**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. Use the directory as the last start left it, not an older copy such as a restored backup: what the worker promised since is not in it. If the group knows a later start than the directory does, the worker moves the old state to `passed/` there and starts as a worker that lost its state, which recovers from the others; delete `passed/` once you have no use for it. If only workers that are down know the later start, nobody can tell that the copy is old. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
 
 ```mermaid
 flowchart TD
