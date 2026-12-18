@@ -35,6 +35,7 @@
 
 mod gossip;
 pub(crate) mod leave;
+pub(crate) mod post;
 pub(crate) mod relay;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -86,7 +87,7 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const ROUND: Duration = view::ROUND;
 
 /// The largest frame the mesh sends.
-const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
+pub(crate) const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
 
 /// The most bytes a link's bulk queue holds; a large item beyond it is
 /// refused, and its asker goes to another source.
@@ -193,6 +194,7 @@ pub(crate) struct Mesh {
     /// Who may call each function.
     access: OnceLock<Access>,
     events: Events,
+    pub(crate) oversized: Arc<post::Oversized>,
     tasks: Mutex<Vec<crate::driver::Task>>,
     /// The driver: the pacer, and the interfaces through which the worker
     /// acts on the process.
@@ -278,6 +280,7 @@ impl Mesh {
             admit: config.admit,
             credentials: config.credentials,
             access: OnceLock::new(),
+            oversized: post::Oversized::new(config.events.clone()),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
             driver: config.driver.clone(),
@@ -909,6 +912,7 @@ impl Mesh {
             presented: Mutex::default(),
             sent: Mutex::default(),
             closed: AtomicBool::new(false),
+            oversized: self.oversized.clone(),
             counts: self.jobs.clone(),
             held: KeptRoots::new(self.roots.clone()),
         });
@@ -1114,6 +1118,7 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                 }
                 view::Output::Gone(id) => {
+                    self.oversized.gone(id);
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
@@ -1552,6 +1557,8 @@ impl Mesh {
         for other in earlier {
             self.driver.spawn(async move { other.conn.close().await });
         }
+        let fits = self.list_fits(link.worker);
+        fits.map_err(|why| (RefusedReason::Unknown, why))?;
         let view = self.view();
         Ok(Admitted {
             id: 0,
@@ -2367,6 +2374,7 @@ pub(crate) struct Link {
     /// The numbers this side gave the credentials it presented.
     sent: Mutex<Sent>,
     closed: AtomicBool,
+    oversized: Arc<post::Oversized>,
     counts: Counts,
     /// The roots of a client's calls that this connection keeps open.
     held: Arc<KeptRoots>,
@@ -2428,74 +2436,6 @@ impl Link {
         }
     }
 
-    /// Queues a frame. Fails if it is too large or the link is closed.
-    pub(crate) fn post(&self, frame: &Frame) -> Result<(), Failure> {
-        self.post_then(frame, None)
-    }
-
-    /// Queues a frame, and calls `written` once the connection has taken
-    /// it. `written` is dropped, uncalled, if the link closes first.
-    pub(crate) fn post_then(&self, frame: &Frame, written: Option<Written>) -> Result<(), Failure> {
-        let bytes = wire::encode(frame)?;
-        if bytes.len() > MAX_FRAME {
-            return Err(Failure::new(
-                FailureKind::Failed,
-                format!(
-                    "the message takes {} bytes; a frame holds {MAX_FRAME}",
-                    bytes.len()
-                ),
-            ));
-        }
-        let size = bytes.len();
-        self.queues.main.fetch_add(size, Ordering::Relaxed);
-        self.out.send(Outgoing { bytes, written }).map_err(|_| {
-            self.queues.main.fetch_sub(size, Ordering::Relaxed);
-            Failure::new(FailureKind::Unavailable, "the link closed")
-        })
-    }
-
-    /// Queues the frames of one large item on the bulk queue. They go out
-    /// in order, one at a time, whenever no other frame waits, so that the
-    /// item does not hold up calls on the link. They are dropped, unsent,
-    /// if the first cannot go out by `start_by`. Fails if a frame is too
-    /// large, the bulk queue is full or the link is closed.
-    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Deadline) -> Result<(), Failure> {
-        let mut pieces = VecDeque::with_capacity(frames.len());
-        let mut bytes = 0;
-        for frame in frames {
-            let encoded = wire::encode(frame)?;
-            if encoded.len() > MAX_FRAME {
-                return Err(Failure::new(
-                    FailureKind::Failed,
-                    format!(
-                        "a piece takes {} bytes; a frame holds {MAX_FRAME}",
-                        encoded.len()
-                    ),
-                ));
-            }
-            bytes += encoded.len();
-            pieces.push_back(encoded);
-        }
-        let queued = self.queues.bulk.fetch_add(bytes, Ordering::Relaxed);
-        if queued + bytes > MAX_BULK {
-            self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(Failure::new(
-                FailureKind::Unavailable,
-                "the link's bulk queue is full",
-            ));
-        }
-        self.bulk
-            .send(Bulk {
-                pieces,
-                start_by,
-                bytes,
-            })
-            .map_err(|_| {
-                self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
-                Failure::new(FailureKind::Unavailable, "the link closed")
-            })
-    }
-
     fn resolve(self: &Arc<Self>, desc: &Desc) -> Result<Handle, Failure> {
         match *desc {
             Desc::Lent {
@@ -2533,17 +2473,6 @@ impl Link {
             .into_iter()
             .map(|h| exports.export(self, h))
             .collect()
-    }
-
-    /// Answers request `id`.
-    fn reply(self: &Arc<Self>, id: u64, answer: Answer) {
-        let result = answer.map(|(value, handles)| Returned {
-            value,
-            callables: self.export_all(handles),
-        });
-        if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
-            let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
-        }
     }
 
     async fn request(

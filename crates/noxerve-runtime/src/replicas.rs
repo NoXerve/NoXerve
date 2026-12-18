@@ -68,6 +68,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{Deadline, Driver};
 use crate::hold::hex;
+use crate::mesh::post::entry_fits;
 use crate::mesh::{Link, Mesh, leave};
 use crate::storage::StoragePath;
 use crate::watch::Watches;
@@ -637,6 +638,7 @@ impl Replicas {
     ) -> Result<Option<Stored>, Failure> {
         match self.kind(name) {
             Some(StateKind::Map) => {
+                entry_fits(name, key.len())?;
                 let replicas = self.replica_set(mesh, name, key);
                 if !replicas.contains(&self.me) {
                     self.read_remote(mesh, name, key, &replicas).await;
@@ -694,12 +696,14 @@ impl Replicas {
     ) -> Result<(), Failure> {
         match self.kind(name) {
             Some(StateKind::Map) => {
+                let value = value.map(|v| wire::to_cbor(&v));
+                entry_fits(name, key.len() + value.as_ref().map_or(0, Vec::len))?;
                 let message = {
                     let mut maps = self.maps.lock().expect("maps lock");
                     mesh.takes_writes()?;
                     let replica = maps.get_mut(name).ok_or_else(|| undeclared(name))?;
-                    match &value {
-                        Some(v) => replica.put(key.clone(), wire::to_cbor(v)),
+                    match value {
+                        Some(v) => replica.put(key.clone(), v),
                         None => replica.remove(key.clone()),
                     }
                 };
@@ -859,6 +863,11 @@ impl Replicas {
         key: &[u8],
         operation: RegisterOp,
     ) -> Result<Outcome<Vec<u8>>, Failure> {
+        let value = match &operation {
+            RegisterOp::Write(v) | RegisterOp::Cas { new: v, .. } => v.len(),
+            RegisterOp::Read => 0,
+        };
+        entry_fits(name, key.len() + value)?;
         let deadline = mesh.driver.deadline(STATE_DEADLINE);
         for _ in 0..=PINNED_RUNS {
             let set = self.register_set(mesh, name, key);
@@ -1495,11 +1504,12 @@ impl Replicas {
                     maps.get_mut(&name)
                         .and_then(|m| m.handle(MapMessage::Digest(digest_from_bytes(&digest))))
                 };
-                if let Some(MapMessage::Repair { delta, digest }) = reply {
-                    answer(StateMessage::MapRepair {
+                match reply {
+                    Some(MapMessage::Repair { delta, digest }) => answer(StateMessage::MapRepair {
                         delta: to_entries(&delta),
                         digest: digest_to_bytes(&digest),
-                    });
+                    }),
+                    _ => mesh.oversized.holds_map(&name, link.worker),
                 }
             }
             StateMessage::MapRepair { delta, digest } => {
@@ -1517,8 +1527,11 @@ impl Replicas {
                     }
                 };
                 self.notify(mesh, &name, &changed);
-                if let Some(MapMessage::Delta(delta)) = reply {
-                    answer(StateMessage::MapDelta(to_entries(&delta)));
+                match reply {
+                    Some(MapMessage::Delta(delta)) => {
+                        answer(StateMessage::MapDelta(to_entries(&delta)));
+                    }
+                    _ => mesh.oversized.holds_map(&name, link.worker),
                 }
             }
             StateMessage::MapHandOver { id } => {

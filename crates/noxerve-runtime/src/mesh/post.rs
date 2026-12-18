@@ -1,0 +1,368 @@
+//! Queueing frames on a link, and what comes of a frame that is too large.
+//!
+//! A frame holds at most [`MAX_FRAME`] bytes, and a message goes out in one
+//! frame. None is dropped in silence:
+//!
+//! * What a program writes is measured first ([`entry_fits`]): an entry
+//!   that a frame could not carry to another worker is refused, and
+//!   changes nothing.
+//! * A call, an invocation or an answer that is too large fails at its
+//!   caller.
+//! * Nobody waits for any other message: the runtime library sends it on
+//!   its own, and again every few rounds. The program of the worker that
+//!   cannot send it hears of it as a fault ([`Oversized`]), once until a
+//!   message of the same cause fits.
+
+use noxerve_membership::Message;
+
+use super::*;
+use crate::wire::{BlobMessage, HoldMessage, StateMessage};
+
+/// What a frame keeps free for all that goes with one entry of a program:
+/// names, tags, the digest of a map, the lineage of a register value, the
+/// workers of a replica set.
+const ROOM: usize = 4 << 10;
+
+/// The most bytes a key and its value take together, the value as it is
+/// stored.
+pub(crate) const MOST: usize = MAX_FRAME - ROOM;
+
+/// What kept a message from going out.
+pub(crate) fn too_large(what: &str, bytes: usize) -> String {
+    format!("too large: {what}, {bytes} bytes; a frame holds {MAX_FRAME}")
+}
+
+/// Whether a frame can carry an entry of `bytes` bytes, key and value, of
+/// the state object `name` to every worker that keeps it.
+pub(crate) fn entry_fits(name: &str, bytes: usize) -> Result<(), Failure> {
+    if name.len() + bytes <= MOST {
+        return Ok(());
+    }
+    Err(Failure::new(
+        FailureKind::Invalid,
+        too_large(
+            &format!("[state.{name}]: the entry with its key"),
+            name.len() + bytes + ROOM,
+        ),
+    ))
+}
+
+/// What a message is about.
+struct About {
+    /// What a person calls it.
+    what: String,
+    /// Which one, of those called the same for one worker.
+    which: Vec<u8>,
+    /// What its failure, or its going out, means.
+    tells: Tells,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tells {
+    /// A caller waits for it, and gets the failure of its sending.
+    Caller,
+    /// The program hears that it does not fit. That it fits ends the
+    /// cause.
+    Program,
+    /// As `Program`, but that it fits says nothing: it holds a part of
+    /// what the cause is about, such as one write.
+    Part,
+}
+
+fn about(frame: &Frame) -> About {
+    use Tells::{Caller, Part, Program};
+    let (what, which, tells) = match frame {
+        Frame::Hello(_) => ("this worker's hello".into(), vec![], Program),
+        Frame::Join(_) | Frame::Joining(_) | Frame::Admitted(_) | Frame::Refused(_) => {
+            ("a message of a join".into(), vec![], Program)
+        }
+        Frame::Membership(Message::Sync { .. }) => ("the list of members".into(), vec![], Program),
+        Frame::Membership(m) => (
+            format!("the membership message {}", m.kind()),
+            vec![],
+            Program,
+        ),
+        Frame::Call(c) => (format!("the call of {}", c.function), vec![], Caller),
+        Frame::Invoke(_) => ("the call of a callable".into(), vec![], Caller),
+        Frame::Reply(_) => ("the answer".into(), vec![], Caller),
+        Frame::Release(_) => ("the release of a callable".into(), vec![], Program),
+        Frame::State(StateFrame { name, message }) => {
+            let entries = || format!("the entries of [state.{name}]");
+            let watched = || format!("the entries for a watch of [state.{name}]");
+            match message {
+                StateMessage::MapDelta(_) => (entries(), vec![], Part),
+                StateMessage::MapRepair { .. } => (entries(), vec![], Program),
+                StateMessage::WatchBatch { id, synced, .. } => (
+                    watched(),
+                    id.to_be_bytes().to_vec(),
+                    if *synced { Program } else { Part },
+                ),
+                StateMessage::MapGet { key, .. }
+                | StateMessage::RegisterRequest { key, .. }
+                | StateMessage::RegisterReply { key, .. }
+                | StateMessage::EpochRequest { key, .. }
+                | StateMessage::EpochReply { key, .. } => (
+                    format!("a message about a key of [state.{name}]"),
+                    key.clone(),
+                    Program,
+                ),
+                StateMessage::MapGot { entry, .. } => (
+                    format!("a message about a key of [state.{name}]"),
+                    entry.as_ref().map(|e| e.key.clone()).unwrap_or_default(),
+                    Program,
+                ),
+                StateMessage::RegisterKeysAnswer { .. } => (
+                    format!("the list of keys of [state.{name}]"),
+                    vec![],
+                    Program,
+                ),
+                StateMessage::WatchOpen { id, .. } | StateMessage::WatchClose { id } => (
+                    format!("a message about a watch of [state.{name}]"),
+                    id.to_be_bytes().to_vec(),
+                    Program,
+                ),
+                StateMessage::MapDigest(_)
+                | StateMessage::MapHandOver { .. }
+                | StateMessage::MapHeld { .. }
+                | StateMessage::MapLeaving { .. }
+                | StateMessage::RegisterKeys { .. } => {
+                    (format!("a message about [state.{name}]"), vec![], Program)
+                }
+            }
+        }
+        Frame::Hold(HoldFrame { name, message, .. }) => {
+            let what = match message {
+                HoldMessage::Request { .. } => "a request for a vote",
+                HoldMessage::Reply { .. } | HoldMessage::Voters(_) => "a voter's answer",
+                HoldMessage::Peer { .. } => "a candidate's message",
+                HoldMessage::Holder { .. } => "the holder's announcement",
+                HoldMessage::Proof(_) => "the proof against a voter",
+            };
+            (format!("{what} about the hold {name}"), vec![], Program)
+        }
+        Frame::Blob(BlobFrame { name, message }) => {
+            let what = match message {
+                BlobMessage::Pin { .. } | BlobMessage::Unpin { .. } => "a request to keep a blob",
+                BlobMessage::Pinned { .. } | BlobMessage::Unpinned { .. } => "a replica's answer",
+                BlobMessage::Get { .. } => "a request for a blob",
+                BlobMessage::Item { .. } | BlobMessage::Missing(_) => "a piece of a blob",
+            };
+            (format!("{what} of [state.{name}]"), vec![], Program)
+        }
+        Frame::LocalHold(_) | Frame::LocalHoldReply(_) | Frame::LocalHoldEvent(_) => {
+            ("a message about a lent hold".into(), vec![], Program)
+        }
+        Frame::RelayOpen(_)
+        | Frame::RelayOpened(_)
+        | Frame::RelayRefused(_)
+        | Frame::RelayData(_)
+        | Frame::RelayCredit(_)
+        | Frame::RelayClose(_) => ("a frame of a relayed stream".into(), vec![], Program),
+        Frame::EffectWait(_) | Frame::EffectDone(_) => {
+            ("a message about an effect".into(), vec![], Program)
+        }
+    };
+    About { what, which, tells }
+}
+
+/// The messages that did not fit a frame and that no caller waits for, by
+/// cause: what they are about.
+pub(crate) struct Oversized {
+    events: Events,
+    /// Whether any cause stands, so that a frame that fits costs one look.
+    stands: AtomicBool,
+    /// By cause, the workers that did not get one, and which. `None` once
+    /// the worker has left.
+    causes: Mutex<Option<Causes>>,
+}
+
+type Causes = BTreeMap<String, BTreeSet<(WorkerId, Vec<u8>)>>;
+
+impl Oversized {
+    pub(super) fn new(events: Events) -> Arc<Self> {
+        Arc::new(Self {
+            events,
+            stands: AtomicBool::new(false),
+            causes: Mutex::new(Some(Causes::new())),
+        })
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Causes) -> bool) -> bool {
+        let mut causes = self.causes.lock().expect("causes lock");
+        let Some(causes) = causes.as_mut() else {
+            return false;
+        };
+        let told = change(causes);
+        self.stands.store(!causes.is_empty(), Ordering::Relaxed);
+        told
+    }
+
+    /// A message that is `what` and takes `bytes` bytes cannot go to worker
+    /// `to`: tells the program, with what follows from it, unless the cause
+    /// stands already.
+    pub(crate) fn refused(&self, what: &str, to: WorkerId, which: Vec<u8>, bytes: usize, so: &str) {
+        let new = self.change(|causes| {
+            let new = !causes.contains_key(what);
+            causes
+                .entry(what.to_string())
+                .or_default()
+                .insert((to, which));
+            new
+        });
+        if new {
+            let why = too_large(what, bytes);
+            self.events.emit(Event::Fault(format!("{why}; {so}")));
+        }
+    }
+
+    /// Worker `to` can get, or has, all that `what` is about.
+    pub(crate) fn fits(&self, what: &str, to: WorkerId, which: &[u8]) {
+        if !self.stands.load(Ordering::Relaxed) {
+            return;
+        }
+        self.change(|causes| {
+            if let Some(workers) = causes.get_mut(what) {
+                // The list of members is the same for every worker.
+                workers.retain(|(w, k)| what != LIST && (*w != to || k != which));
+                if workers.is_empty() {
+                    causes.remove(what);
+                }
+            }
+            false
+        });
+    }
+
+    /// Worker `to` has every entry of the map `name` that this worker has.
+    pub(crate) fn holds_map(&self, name: &str, to: WorkerId) {
+        if self.stands.load(Ordering::Relaxed) {
+            self.fits(&format!("the entries of [state.{name}]"), to, &[]);
+        }
+    }
+
+    /// Worker `id` left the view: nothing goes to it any more.
+    pub(super) fn gone(&self, id: WorkerId) {
+        self.change(|causes| {
+            causes.retain(|_, workers| {
+                workers.retain(|(w, _)| *w != id);
+                !workers.is_empty()
+            });
+            false
+        });
+    }
+
+    /// The worker has left: what it cannot send any more is no fault.
+    pub(super) fn close(&self) {
+        *self.causes.lock().expect("causes lock") = None;
+        self.stands.store(false, Ordering::Relaxed);
+    }
+}
+
+/// What the list of members is called.
+const LIST: &str = "the list of members";
+
+impl Mesh {
+    /// Whether a frame can carry the list of members to the newcomer
+    /// `to`, with a record for it. If not, says why, also to the program.
+    pub(super) fn list_fits(&self, to: WorkerId) -> Result<(), String> {
+        let Some((list, members)) = self.with_membership(|m| (m.list(), m.len() + 1)) else {
+            return Ok(());
+        };
+        let Ok(bytes) = wire::encode(&Frame::Membership(list)) else {
+            return Ok(());
+        };
+        let bytes = bytes.len() + bytes.len() / members;
+        if bytes <= MAX_FRAME {
+            return Ok(());
+        }
+        let so = format!("worker {to} cannot join");
+        self.oversized.refused(LIST, to, Vec::new(), bytes, &so);
+        Err(too_large(LIST, bytes))
+    }
+}
+
+impl Link {
+    /// Queues a frame. Fails if it is too large or the link is closed. A
+    /// frame too large that nobody waits for is a fault too.
+    pub(crate) fn post(&self, frame: &Frame) -> Result<(), Failure> {
+        self.post_then(frame, None)
+    }
+
+    /// Queues a frame, and calls `written` once the connection has taken
+    /// it. `written` is dropped, uncalled, if the link closes first.
+    pub(crate) fn post_then(&self, frame: &Frame, written: Option<Written>) -> Result<(), Failure> {
+        let bytes = wire::encode(frame)?;
+        let size = bytes.len();
+        if size > MAX_FRAME {
+            let about = about(frame);
+            if about.tells != Tells::Caller {
+                let so = format!("worker {} does not get it", self.worker);
+                (self.oversized).refused(&about.what, self.worker, about.which, size, &so);
+            }
+            return Err(Failure::new(
+                FailureKind::Failed,
+                too_large(&about.what, size),
+            ));
+        }
+        if self.oversized.stands.load(Ordering::Relaxed) {
+            let about = about(frame);
+            if about.tells == Tells::Program {
+                (self.oversized).fits(&about.what, self.worker, &about.which);
+            }
+        }
+        self.queues.main.fetch_add(size, Ordering::Relaxed);
+        self.out.send(Outgoing { bytes, written }).map_err(|_| {
+            self.queues.main.fetch_sub(size, Ordering::Relaxed);
+            Failure::new(FailureKind::Unavailable, "the link closed")
+        })
+    }
+
+    /// Queues the frames of one large item on the bulk queue. They go out
+    /// in order, one at a time, whenever no other frame waits, so that the
+    /// item does not hold up calls on the link. They are dropped, unsent,
+    /// if the first cannot go out by `start_by`. Fails if a frame is too
+    /// large, the bulk queue is full or the link is closed.
+    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Deadline) -> Result<(), Failure> {
+        let mut pieces = VecDeque::with_capacity(frames.len());
+        let mut bytes = 0;
+        for frame in frames {
+            let encoded = wire::encode(frame)?;
+            if encoded.len() > MAX_FRAME {
+                return Err(Failure::new(
+                    FailureKind::Failed,
+                    too_large(&about(frame).what, encoded.len()),
+                ));
+            }
+            bytes += encoded.len();
+            pieces.push_back(encoded);
+        }
+        let queued = self.queues.bulk.fetch_add(bytes, Ordering::Relaxed);
+        if queued + bytes > MAX_BULK {
+            self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                "the link's bulk queue is full",
+            ));
+        }
+        self.bulk
+            .send(Bulk {
+                pieces,
+                start_by,
+                bytes,
+            })
+            .map_err(|_| {
+                self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+                Failure::new(FailureKind::Unavailable, "the link closed")
+            })
+    }
+
+    /// Answers request `id`.
+    pub(super) fn reply(self: &Arc<Self>, id: u64, answer: Answer) {
+        let result = answer.map(|(value, handles)| Returned {
+            value,
+            callables: self.export_all(handles),
+        });
+        if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
+            let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
+        }
+    }
+}

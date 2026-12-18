@@ -131,6 +131,7 @@ impl Mesh {
         let links: Vec<_> = {
             let links = self.links.lock().expect("links lock");
             self.over.store(true, Ordering::Relaxed);
+            self.oversized.close();
             links.values().cloned().collect()
         };
         let closing: Vec<_> = (links.iter().cloned())

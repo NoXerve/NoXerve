@@ -367,6 +367,7 @@ pub(crate) fn view_of(
     prefix: &[u8],
     from: Option<Cursor>,
 ) -> Result<MapWatch, Failure> {
+    crate::mesh::post::entry_fits(name, prefix.len())?;
     match from {
         None => Ok(MapWatch::new(prefix.to_vec())),
         Some(c) if c.name == name && c.prefix == prefix => Ok(MapWatch::resume(c.prefix, &c.view)),

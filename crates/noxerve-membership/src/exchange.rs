@@ -420,6 +420,16 @@ impl Membership {
         all
     }
 
+    /// The message that gives this member's whole list, as a newcomer gets
+    /// it in answer to its `Join`.
+    pub fn list(&self) -> Message {
+        Message::Sync {
+            heartbeat: self.round,
+            members: self.full_state(),
+            reply: false,
+        }
+    }
+
     pub(super) fn send(&mut self, to: WorkerId, message: Message) {
         let addr = self.members.get(&to).map(|r| r.addr.clone());
         self.out.messages.push(Outgoing {
