@@ -44,5 +44,11 @@ debug = false
 [profile.dev.package.noxerve-check]
 opt-level = 3
 
+[profile.dev.package.noxerve-replication]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
 [profile.dev.package.stateright]
 opt-level = 3
