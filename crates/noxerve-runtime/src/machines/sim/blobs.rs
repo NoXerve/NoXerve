@@ -444,7 +444,15 @@ impl Bus {
                 }
             }
             3..=5 => {
+                let pinned = self.pins(id, n);
                 self.unpin_blob(id, n);
+                // The program pins it again at once, while messages about
+                // the pin that ended are still under way.
+                if pinned && self.workers[&id].up && self.blobs.rng.chance(500) {
+                    let after = 1 + self.blobs.rng.below(100);
+                    let at = self.start(id);
+                    self.at(after, BusEvent::Blob(Event::Pin(at, n, true)));
+                }
             }
             6..=7 => {
                 let manifest = self.blob_manifest(id, blob(n));
@@ -820,6 +828,11 @@ fn a_pin_told_stored_keeps_its_blob_whole_on_its_replica_set() {
                 assert!(
                     bus.blobs.whole(w, n),
                     "seed {seed}: blob {n}, pinned by {id} ({told:?}), is not whole on {w}"
+                );
+                let mut pinners = bus.files(w).store().pinners(blob(n));
+                assert!(
+                    pinners.any(|p| p.worker == id),
+                    "seed {seed}: {w} does not keep the pin of blob {n} by {id} ({told:?})"
                 );
             }
         }
