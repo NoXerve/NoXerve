@@ -40,7 +40,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::driver::{BoxFuture, Driver, Executor, Link, Platform, Task};
 use crate::serve::ServeError;
 use crate::starts::Starts;
-use crate::storage::Storage;
+use crate::storage::{Lock, Storage};
 use crate::wire;
 
 /// How long a cut link lasts before it breaks.
@@ -124,6 +124,8 @@ struct State {
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
     files: BTreeMap<u64, BTreeMap<PathBuf, Vec<u8>>>,
+    /// The files that are locked, by machine and path.
+    locks: BTreeSet<(u64, PathBuf)>,
     /// The homes whose worker was shut down.
     silent: BTreeSet<u64>,
     /// What those did since.
@@ -156,8 +158,6 @@ impl State {
 struct Shared {
     /// The instant the world's clock counts from.
     epoch: Instant,
-    /// The workers that run, on every machine: each has a key of its own.
-    starts: Arc<Starts>,
     state: Mutex<State>,
 }
 
@@ -174,7 +174,6 @@ impl World {
     pub(crate) fn new(seed: u64) -> Self {
         World(Arc::new(Shared {
             epoch: Instant::now(),
-            starts: Arc::default(),
             state: Mutex::new(State {
                 rng: Rng(seed),
                 now: Duration::ZERO,
@@ -188,6 +187,7 @@ impl World {
                 cuts: BTreeSet::new(),
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
+                locks: BTreeSet::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
                 rootless: Vec::new(),
@@ -361,6 +361,7 @@ impl World {
             id,
             machine,
             peer: key.peer_id(),
+            starts: Arc::default(),
         }
     }
 
@@ -490,6 +491,8 @@ pub(crate) struct Home {
     id: u64,
     machine: u64,
     peer: PeerId,
+    /// The workers that run in this process.
+    starts: Arc<Starts>,
 }
 
 impl Home {
@@ -527,7 +530,7 @@ impl Platform for Home {
     }
 
     fn starts(&self) -> Arc<Starts> {
-        self.world.0.starts.clone()
+        self.starts.clone()
     }
 
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()> {
@@ -582,6 +585,30 @@ impl Storage for Home {
             })
             .collect();
         Ok(names.into_iter().collect())
+    }
+
+    fn lock(&self, path: &Path) -> std::io::Result<Option<Lock>> {
+        let file = (self.machine, path.to_path_buf());
+        let new = self.world.lock().locks.insert(file.clone());
+        Ok(new.then(|| -> Lock {
+            Box::new(Locked {
+                world: self.world.clone(),
+                file,
+            })
+        }))
+    }
+}
+
+/// A locked file. The lock ends with the task that keeps it, and so when
+/// its process crashes.
+struct Locked {
+    world: World,
+    file: (u64, PathBuf),
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.world.lock().locks.remove(&self.file);
     }
 }
 

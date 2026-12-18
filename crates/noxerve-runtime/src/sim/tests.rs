@@ -10,6 +10,7 @@ use crate::worker::{Functions, Swap};
 use crate::{BlobId, FailureKind, Reply, Value, Worker, WorkerId};
 
 mod gone;
+mod twice;
 
 const SERVICE: &str = "org.example.world";
 
