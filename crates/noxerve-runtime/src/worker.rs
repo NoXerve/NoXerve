@@ -64,7 +64,7 @@
 //! admission decision again on every link a peer opens to it, so the
 //! decision is local to each member and needs no agreement.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -79,7 +79,6 @@ use noxerve_pkg::{Law, Manifest, StateKind, Who};
 use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::{View, WorkerId};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
 use wasmtime::component::Component;
 
 use crate::blob::{Blob, BlobOptions, BlobRt};
@@ -94,6 +93,7 @@ use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
+use crate::storage::StoragePath;
 use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
 
@@ -717,6 +717,8 @@ pub struct WorkerBuilder {
     relay_limits: RelayLimits,
     on_event: Option<OnEvent>,
     handler: Option<Handler>,
+    /// The driver to run on, if not this system's: for simulated ones.
+    driver: Option<Arc<crate::driver::Driver>>,
 }
 
 impl WorkerBuilder {
@@ -981,6 +983,13 @@ impl WorkerBuilder {
         self
     }
 
+    /// Runs the worker on `driver`, whose links prove its peer key.
+    #[cfg(test)]
+    pub(crate) fn driver(mut self, driver: Arc<crate::driver::Driver>) -> Self {
+        self.driver = Some(driver);
+        self
+    }
+
     /// Starts the worker: listens, joins (or starts a group), and serves
     /// calls until [`Worker::shutdown`].
     pub async fn start(mut self) -> Result<Worker, WorkerError> {
@@ -1115,18 +1124,25 @@ impl WorkerBuilder {
             (None, None) => PeerKey::generate()?,
         };
         let key = Arc::new(key);
-        let driver = crate::driver::Driver::os(key.clone());
-        let incarnation = crate::incarnation::take(self.data_dir.as_deref())?;
+        let driver = self
+            .driver
+            .take()
+            .unwrap_or_else(|| crate::driver::Driver::os(key.clone()));
+        let data_dir = self
+            .data_dir
+            .take()
+            .map(|d| StoragePath::new(driver.platform().storage(), d));
+        let incarnation = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
 
         if self.listen.is_empty() {
             self.listen.push("quic://127.0.0.1:0".into());
         }
-        let listeners = joining::listen(&key, &self.listen).await?;
+        let listeners = joining::listen(&driver, &self.listen).await?;
         let addr = member_address(&listeners[0].local_addr(), self.advertise.as_deref());
         let member_addr = match addr {
             Ok(addr) => addr,
             Err(e) => {
-                joining::release(listeners).await;
+                joining::release(&driver, listeners).await;
                 return Err(e);
             }
         };
@@ -1175,7 +1191,7 @@ impl WorkerBuilder {
                 admit,
                 key,
                 driver,
-                incarnation,
+                (incarnation, data_dir),
                 member_addr,
             )
             .await;
@@ -1194,7 +1210,7 @@ impl WorkerBuilder {
         admit: Admit,
         key: Arc<PeerKey>,
         driver: Arc<crate::driver::Driver>,
-        incarnation: u64,
+        (incarnation, data_dir): (u64, Option<StoragePath>),
         member_addr: String,
     ) -> Result<Worker, WorkerError> {
         // Join through a member before starting: it admits this worker and
@@ -1220,7 +1236,7 @@ impl WorkerBuilder {
                 &name,
                 options,
                 (me, incarnation),
-                self.data_dir.as_deref(),
+                data_dir.as_ref(),
                 listed.clone(),
             )?;
             holds.insert(name, rt);
@@ -1229,12 +1245,13 @@ impl WorkerBuilder {
         let mut blobs = BTreeMap::new();
         let place = crate::blob::Place {
             me,
+            incarnation,
             service: &self.service,
             seed: &seed,
             replicas: self.replicas.max(1),
         };
         for (name, options) in std::mem::take(&mut self.blobs) {
-            let (rt, machine) = BlobRt::new(&name, options, &place, self.data_dir.as_deref())?;
+            let (rt, machine) = BlobRt::new(&name, options, &place, data_dir.as_ref())?;
             blobs.insert(name, (Arc::new(rt), machine));
         }
 
@@ -1279,7 +1296,7 @@ impl WorkerBuilder {
         });
         // A member before this start whose register state is gone (no data
         // directory, or one that holds none) has lost its state.
-        let fresh = match &self.data_dir {
+        let fresh = match &data_dir {
             Some(dir) => mesh.state.open_dir(dir)?,
             None => true,
         };
@@ -1295,16 +1312,18 @@ impl WorkerBuilder {
         let inner = Arc::new(Inner {
             mesh: mesh.clone(),
             events,
-            native: Mutex::new(HashMap::new()),
+            native: Mutex::new(BTreeMap::new()),
             next_local: AtomicU64::new(0),
             is_native: matches!(handler, Handler::Native(_)),
             admitted,
             complete: complete.clone(),
             stop: Mutex::new(Some(stop)),
-            task: Mutex::new(None),
+            served: Mutex::new(None),
         });
         let worker = Worker { inner };
-        let task = match handler {
+        let (ended, served) = oneshot::channel::<()>();
+        *worker.inner.served.lock().expect("served lock") = Some(served);
+        match handler {
             Handler::Native(functions) => {
                 let laws: Vec<(String, Law)> = functions
                     .map
@@ -1328,7 +1347,13 @@ impl WorkerBuilder {
                     .collect();
                 mesh.set_functions(functions.map.keys().cloned().collect(), keyed, Vec::new());
                 mesh.set_access(functions.access_lists());
-                tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
+                worker.mesh().driver.spawn({
+                    let worker = worker.clone();
+                    async move {
+                        run_native(worker, functions, inbox, stopped).await;
+                        drop(ended);
+                    }
+                });
             }
             Handler::Wasm(w) => {
                 let config = HostedConfig {
@@ -1348,13 +1373,13 @@ impl WorkerBuilder {
                 mesh.set_access(hosted.access());
                 let events = worker.inner.events.clone();
                 let host = w.host;
-                tokio::spawn(async move {
+                worker.mesh().driver.spawn(async move {
                     run_wasm(hosted, events, stopped).await;
                     drop(host);
-                })
+                    drop(ended);
+                });
             }
-        };
-        *worker.inner.task.lock().expect("task lock") = Some(task);
+        }
         // The mesh serves from here on, and answers those that asked.
         let (listeners, links) = door.close().await;
         mesh.start(listeners, member_addr, seeds, listed, complete);
@@ -1430,13 +1455,14 @@ struct Inner {
     mesh: Arc<Mesh>,
     events: Events,
     /// A native worker's callables, by local id.
-    native: Mutex<HashMap<u64, Function>>,
+    native: Mutex<BTreeMap<u64, Function>>,
     next_local: AtomicU64,
     is_native: bool,
     admitted: Option<Admitted>,
     complete: Arc<watch::Sender<bool>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    /// Resolves once the worker no longer serves.
+    served: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 /// A running worker of a service, embedded in a program. Cloning it gives
@@ -1486,6 +1512,7 @@ impl Worker {
             relay_limits: RelayLimits::default(),
             on_event: None,
             handler: None,
+            driver: None,
         }
     }
 
@@ -1858,9 +1885,9 @@ impl Worker {
         if let Some(stop) = stop {
             let _ = stop.send(());
         }
-        let task = self.inner.task.lock().expect("task lock").take();
-        if let Some(task) = task {
-            let _ = task.await;
+        let served = self.inner.served.lock().expect("served lock").take();
+        if let Some(served) = served {
+            let _ = served.await;
         }
         self.inner.native.lock().expect("native lock").clear();
     }
@@ -2081,7 +2108,7 @@ async fn run_native(
     mut inbox: mpsc::UnboundedReceiver<Job>,
     mut stopped: oneshot::Receiver<()>,
 ) {
-    let mut counts: HashMap<u64, i64> = HashMap::new();
+    let mut counts: BTreeMap<u64, i64> = BTreeMap::new();
     loop {
         let job = tokio::select! {
             biased;
@@ -2158,7 +2185,7 @@ async fn run_native(
             local,
             caller,
         };
-        tokio::spawn(async move {
+        worker.mesh().driver.spawn(async move {
             // The calls the function makes are children of this one.
             let answer: Answer = match pedigree {
                 Some(p) => crate::pedigree::CURRENT.scope(p, f(request)).await,
@@ -2192,6 +2219,8 @@ async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Rece
 }
 
 #[cfg(all(test, unix))]
+// The tests act as programs do: they start tasks and wait on the clock.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::wire::Frame;

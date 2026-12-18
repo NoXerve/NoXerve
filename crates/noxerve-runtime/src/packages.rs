@@ -39,6 +39,8 @@ use noxerve_pkg::signing::{
     from_hex,
 };
 
+use crate::storage::{Files, Storage};
+
 const PACKAGE: &str = "package.nox";
 const SIGNATURE: &str = "package.nox.sig";
 const REVOCATIONS: &str = "revocations";
@@ -203,7 +205,7 @@ impl PackageStore {
         signature: Option<&[u8]>,
     ) -> Result<(Installed, bool), StoreError> {
         if let Some(signature) = signature {
-            crate::blob::write_file(&self.root.join(digest).join(SIGNATURE), signature)?;
+            Files.write(&self.root.join(digest).join(SIGNATURE), signature)?;
         }
         Ok((self.get(digest)?, false))
     }
@@ -394,7 +396,7 @@ impl PackageStore {
             .root
             .join(REVOCATIONS)
             .join(format!("{:020}.{LIST_EXTENSION}", list.list.epoch));
-        crate::blob::write_file(&path, list.to_bytes())?;
+        Files.write(&path, list.to_bytes())?;
         let mut revoked = Vec::new();
         for (installed, signature) in self.load_all()? {
             let digest = &installed.digest;

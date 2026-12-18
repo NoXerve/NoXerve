@@ -7,55 +7,60 @@
 //! directory, it is a random 64-bit number from the operating system.
 
 use std::io::{Error, ErrorKind};
-use std::path::Path;
 
 use noxerve_replication::Incarnation;
+
+use crate::driver::Platform;
+use crate::storage::StoragePath;
 
 /// The file under the data directory that holds the last incarnation taken.
 const FILE: &str = "incarnation";
 
 /// Takes this start's incarnation.
-pub(crate) fn take(data_dir: Option<&Path>) -> std::io::Result<Incarnation> {
+pub(crate) fn take(
+    platform: &dyn Platform,
+    data_dir: Option<&StoragePath>,
+) -> std::io::Result<Incarnation> {
     let Some(dir) = data_dir else {
-        return random();
+        return random(platform);
     };
-    let path = dir.join(FILE);
-    let last = match std::fs::read_to_string(&path) {
-        Ok(text) => text.trim().parse::<u64>().map_err(|_| {
-            Error::new(
-                ErrorKind::InvalidData,
-                format!("{}: not an incarnation", path.display()),
-            )
-        })?,
-        Err(e) if e.kind() == ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
+    let file = dir.join(FILE);
+    let invalid = |what| {
+        let path = file.path().display();
+        Error::new(ErrorKind::InvalidData, format!("{path}: {what}"))
     };
-    let next = last.checked_add(1).ok_or_else(|| {
-        Error::new(
-            ErrorKind::InvalidData,
-            format!("{}: no incarnation is left", path.display()),
-        )
-    })?;
-    crate::hold::write_atomic(&path, format!("{next}\n").as_bytes())?;
+    let last = match file.read()? {
+        Some(text) => std::str::from_utf8(&text)
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .ok_or_else(|| invalid("not an incarnation"))?,
+        None => 0,
+    };
+    let next = last
+        .checked_add(1)
+        .ok_or_else(|| invalid("no incarnation is left"))?;
+    file.write(format!("{next}\n").as_bytes())?;
     Ok(next)
 }
 
 /// A random incarnation, from the operating system's secure generator.
-fn random() -> std::io::Result<Incarnation> {
-    use crate::driver::Platform;
+fn random(platform: &dyn Platform) -> std::io::Result<Incarnation> {
     let mut bytes = [0; 8];
-    crate::driver::OsPlatform.random(&mut bytes)?;
+    platform.random(&mut bytes)?;
     Ok(u64::from_be_bytes(bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::OsPlatform;
 
     #[test]
     fn each_start_takes_one_more_than_the_last() {
         let dir = tempfile::tempdir().unwrap();
-        let taken: Vec<_> = (0..3).map(|_| take(Some(dir.path())).unwrap()).collect();
+        let taken: Vec<_> = (0..3)
+            .map(|_| take(&OsPlatform, Some(&StoragePath::files(dir.path()))).unwrap())
+            .collect();
         assert_eq!(taken, [1, 2, 3]);
         let stored = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
         assert_eq!(stored.trim(), "3");
@@ -66,13 +71,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), "three").unwrap();
         assert_eq!(
-            take(Some(dir.path())).unwrap_err().kind(),
+            take(&OsPlatform, Some(&StoragePath::files(dir.path())))
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidData
         );
     }
 
     #[test]
     fn without_a_directory_starts_differ() {
-        assert_ne!(take(None).unwrap(), take(None).unwrap());
+        assert_ne!(
+            take(&OsPlatform, None).unwrap(),
+            take(&OsPlatform, None).unwrap()
+        );
     }
 }

@@ -13,18 +13,17 @@
 //! with the frames they have carried, so that it answers those that wait. A
 //! start that fails closes them all and frees its addresses.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use noxerve_net::{Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey};
+use noxerve_net::{Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId};
 use noxerve_placement::WorkerId;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::credentials::Credentials;
-use crate::driver::{DialError, Driver};
+use crate::driver::{DialError, Driver, Running};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
@@ -141,8 +140,9 @@ type Kept = (Vec<Box<dyn Listener>>, Vec<Box<dyn Connection>>);
 /// The door of one starting worker. Dropped, it closes its links and stops
 /// listening.
 pub(crate) struct Door {
+    driver: Arc<Driver>,
     stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<Kept>>,
+    task: Option<Running<Kept>>,
     outcome: Option<oneshot::Receiver<Outcome>>,
 }
 
@@ -151,8 +151,10 @@ impl Door {
     pub(crate) fn open(config: Config, listeners: Vec<Box<dyn Listener>>) -> Self {
         let (stop, stopped) = oneshot::channel();
         let (outcome, ended) = oneshot::channel();
-        let task = tokio::spawn(Task::new(config, outcome).run(listeners, stopped));
+        let driver = config.driver.clone();
+        let task = driver.run(Task::new(config, outcome).run(listeners, stopped));
         Self {
+            driver,
             stop: Some(stop),
             task: Some(task),
             outcome: Some(ended),
@@ -169,7 +171,7 @@ impl Door {
     pub(crate) async fn close(&mut self) -> Kept {
         drop(self.stop.take());
         match self.task.take() {
-            Some(task) => task.await.unwrap_or_default(),
+            Some(task) => task.join().await.unwrap_or_default(),
             None => Kept::default(),
         }
     }
@@ -178,35 +180,25 @@ impl Door {
     pub(crate) async fn release(&mut self) {
         let (listeners, links) = self.close().await;
         drop(links);
-        release(listeners).await;
-    }
-}
-
-impl Drop for Door {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
+        release(&self.driver, listeners).await;
     }
 }
 
 /// Listens on `addrs`, all or none.
 pub(crate) async fn listen(
-    key: &Arc<PeerKey>,
+    driver: &Arc<Driver>,
     addrs: &[String],
 ) -> Result<Vec<Box<dyn Listener>>, WorkerError> {
     let mut listeners = Vec::new();
     for addr in addrs {
         let listener = match addr.parse::<LinkAddr>() {
-            Ok(parsed) => crate::serve::listen(key.clone(), &parsed)
-                .await
-                .map_err(WorkerError::from),
+            Ok(parsed) => driver.listen(&parsed).await.map_err(WorkerError::from),
             Err(e) => Err(WorkerError::Invalid(format!("{addr}: {e}"))),
         };
         match listener {
             Ok(l) => listeners.push(l),
             Err(e) => {
-                release(listeners).await;
+                release(driver, listeners).await;
                 return Err(e);
             }
         }
@@ -215,12 +207,14 @@ pub(crate) async fn listen(
 }
 
 /// Stops listening, and returns once the addresses are free.
-pub(crate) async fn release(listeners: Vec<Box<dyn Listener>>) {
-    let mut released: JoinSet<()> = listeners
+pub(crate) async fn release(driver: &Arc<Driver>, listeners: Vec<Box<dyn Listener>>) {
+    let released: Vec<Running<()>> = listeners
         .into_iter()
-        .map(|l| async move { l.release().await })
+        .map(|l| driver.run(async move { l.release().await }))
         .collect();
-    while released.join_next().await.is_some() {}
+    for listener in released {
+        listener.join().await;
+    }
 }
 
 /// What a worker asked answered.
@@ -263,6 +257,10 @@ struct Taken {
     /// The frames it carried.
     seen: VecDeque<Bytes>,
     out: mpsc::Sender<Bytes>,
+    /// Sends what `out` gives, and ends after it.
+    writer: Running<()>,
+    /// Reads the next frame, if one is wanted.
+    reader: Option<Running<()>>,
     stage: Stage,
 }
 
@@ -272,15 +270,15 @@ struct Task {
     join: Join,
     events: mpsc::UnboundedSender<Event>,
     happened: mpsc::UnboundedReceiver<Event>,
-    /// Every request, pause, read and write under way; dropped, all stop.
-    running: JoinSet<()>,
     /// The requests under way, by address, each with its number.
-    asks: HashMap<usize, (u64, AbortHandle)>,
+    asks: BTreeMap<usize, (u64, Running<()>)>,
+    /// The pauses under way, by address.
+    pauses: BTreeMap<usize, Running<()>>,
     links: BTreeMap<u64, Taken>,
     /// The number of the next request or link.
     next: u64,
     admitted: Option<Admitted>,
-    refusals: HashMap<usize, (RefusedReason, String)>,
+    refusals: BTreeMap<usize, (RefusedReason, String)>,
     outcome: Option<oneshot::Sender<Outcome>>,
 }
 
@@ -311,12 +309,12 @@ impl Task {
             join,
             events,
             happened,
-            running: JoinSet::new(),
-            asks: HashMap::new(),
+            asks: BTreeMap::new(),
+            pauses: BTreeMap::new(),
             links: BTreeMap::new(),
             next: 0,
             admitted: None,
-            refusals: HashMap::new(),
+            refusals: BTreeMap::new(),
             outcome: Some(outcome),
         }
     }
@@ -329,8 +327,8 @@ impl Task {
         self.step(join::Input::Start);
         let mut open = vec![true; listeners.len()];
         loop {
-            while self.running.try_join_next().is_some() {}
             tokio::select! {
+                biased;
                 _ = &mut stopped => break,
                 Some(event) = self.happened.recv() => self.take(event),
                 (i, accepted) = accept(&listeners, &open) => match accepted {
@@ -340,8 +338,15 @@ impl Task {
                 },
             }
         }
-        // A frame that was read is in `happened` or still in its link.
-        self.running.shutdown().await;
+        self.asks.clear();
+        self.pauses.clear();
+        // Then a frame that was read is in `happened`, and any other still
+        // in its link.
+        for link in self.links.values_mut() {
+            if let Some(reader) = link.reader.take() {
+                reader.stop().await;
+            }
+        }
         while let Ok(event) = self.happened.try_recv() {
             match event {
                 Event::Frame(link, bytes) => {
@@ -361,6 +366,7 @@ impl Task {
                 Box::new(Replayed {
                     conn: l.conn,
                     seen: Mutex::new(l.seen),
+                    unsent: tokio::sync::Mutex::new(Some(l.writer)),
                 }) as Box<dyn Connection>
             })
             .collect();
@@ -399,7 +405,10 @@ impl Task {
                 };
                 self.step(input);
             }
-            Event::Paused(at) => self.step(join::Input::Paused(at)),
+            Event::Paused(at) => {
+                self.pauses.remove(&at);
+                self.step(join::Input::Paused(at));
+            }
             Event::Frame(link, bytes) => self.frame(link, bytes),
             Event::Closed(link) => self.hang_up(link),
         }
@@ -415,7 +424,7 @@ impl Task {
                 join::Output::Ask(at) => {
                     let (number, events) = (self.number(), self.events.clone());
                     let config = self.config.clone();
-                    let ask = self.running.spawn(async move {
+                    let ask = self.config.driver.run(async move {
                         ask(&config, &config.addrs[at], |answer| {
                             let _ = events.send(Event::Answer(at, number, answer));
                         })
@@ -424,16 +433,15 @@ impl Task {
                     self.asks.insert(at, (number, ask));
                 }
                 join::Output::Drop(at) => {
-                    if let Some((_, ask)) = self.asks.remove(&at) {
-                        ask.abort();
-                    }
+                    self.asks.remove(&at);
                 }
                 join::Output::Pause(at) => {
                     let (driver, events) = (self.config.driver.clone(), self.events.clone());
-                    self.running.spawn(async move {
+                    let pause = self.config.driver.run(async move {
                         driver.until(driver.after(PAUSE_TICKS)).await;
                         let _ = events.send(Event::Paused(at));
                     });
+                    self.pauses.insert(at, pause);
                 }
                 join::Output::Answer(link, reports) => {
                     if let Some(Stage::Asked(id)) = self.links.get(&link).map(|l| &l.stage) {
@@ -467,9 +475,8 @@ impl Task {
 
     /// The join is over: nothing is asked any more.
     fn end(&mut self, outcome: Outcome) {
-        for (_, (_, ask)) in self.asks.drain() {
-            ask.abort();
-        }
+        self.asks.clear();
+        self.pauses.clear();
         if let Some(tx) = self.outcome.take() {
             let _ = tx.send(outcome);
         }
@@ -481,10 +488,10 @@ impl Task {
         let conn: Arc<dyn Connection> = Arc::from(conn);
         let (out, mut outbox) = mpsc::channel::<Bytes>(UNREAD);
         let link = self.number();
-        let writer = conn.clone();
-        self.running.spawn(async move {
+        let sends = conn.clone();
+        let writer = self.config.driver.run(async move {
             while let Some(bytes) = outbox.recv().await {
-                if writer.send(bytes).await.is_err() {
+                if sends.send(bytes).await.is_err() {
                     break;
                 }
             }
@@ -495,6 +502,8 @@ impl Task {
                 conn,
                 seen: VecDeque::new(),
                 out,
+                writer,
+                reader: None,
                 stage: Stage::Hello,
             },
         );
@@ -505,16 +514,16 @@ impl Task {
     /// Reads the next frame of a link: one at a time, so that what waits
     /// for the mesh waits in the link.
     fn read(&mut self, link: u64) {
-        let Some(conn) = self.links.get(&link).map(|l| l.conn.clone()) else {
+        let Some(l) = self.links.get_mut(&link) else {
             return;
         };
-        let events = self.events.clone();
-        self.running.spawn(async move {
+        let (conn, events) = (l.conn.clone(), self.events.clone());
+        l.reader = Some(self.config.driver.run(async move {
             let _ = events.send(match conn.recv().await {
                 Ok(Some(bytes)) => Event::Frame(link, bytes),
                 _ => Event::Closed(link),
             });
-        });
+        }));
     }
 
     fn post(&mut self, link: u64, frame: &Frame) {
@@ -546,10 +555,12 @@ impl Task {
             reason,
             message,
         });
-        tokio::spawn(async move {
-            if let Ok(bytes) = wire::encode(&refused) {
-                let _ = l.conn.send(bytes).await;
-            }
+        if let Ok(bytes) = wire::encode(&refused) {
+            let _ = l.out.try_send(bytes);
+        }
+        self.config.driver.spawn(async move {
+            drop(l.out);
+            l.writer.join().await;
             l.conn.close().await;
         });
     }
@@ -719,6 +730,8 @@ async fn next_answer(
 struct Replayed {
     conn: Arc<dyn Connection>,
     seen: Mutex<VecDeque<Bytes>>,
+    /// The door's writer, until it has sent what the door gave it.
+    unsent: tokio::sync::Mutex<Option<Running<()>>>,
 }
 
 #[async_trait]
@@ -728,6 +741,12 @@ impl Connection for Replayed {
     }
 
     async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
+        let mut unsent = self.unsent.lock().await;
+        if let Some(writer) = unsent.as_mut() {
+            writer.ended().await;
+            *unsent = None;
+        }
+        drop(unsent);
         self.conn.send(frame).await
     }
 

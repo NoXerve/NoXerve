@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use noxerve_placement::WorkerId;
 use noxerve_replication::blob::{
     BlobConfig, BlobEvent, BlobId, BlobMessage, BlobOutput, BlobStore, Hash, Holder, Manifest,
-    MemoryStorage, Storage,
+    MemoryStorage, PinNumber, Storage,
 };
 
 /// SplitMix64: small, deterministic, good enough for a simulation.
@@ -219,19 +219,36 @@ impl Sim {
             match o {
                 BlobOutput::Send(to, msg) => self.send(from, to, msg),
                 BlobOutput::Event(BlobEvent::Corrupt { .. }) => self.corrupt_events += 1,
-                BlobOutput::Event(BlobEvent::Pinned { by, blob, holder }) => self.confirm(
+                BlobOutput::Event(BlobEvent::Pinned {
+                    by,
+                    blob,
+                    holder,
+                    number,
+                }) => self.confirm(
                     from,
                     by,
                     &BlobMessage::Pin {
                         blob,
                         manifest: None,
                         holder,
+                        number,
                         sources: vec![],
                     },
                 ),
-                BlobOutput::Event(BlobEvent::Unpinned { by, blob, holder }) => {
-                    self.confirm(from, by, &BlobMessage::Unpin { blob, holder })
-                }
+                BlobOutput::Event(BlobEvent::Unpinned {
+                    by,
+                    blob,
+                    holder,
+                    number,
+                }) => self.confirm(
+                    from,
+                    by,
+                    &BlobMessage::Unpin {
+                        blob,
+                        holder,
+                        number,
+                    },
+                ),
                 BlobOutput::Event(BlobEvent::Complete(_)) => {}
             }
         }
@@ -240,7 +257,7 @@ impl Sim {
     fn confirm(&mut self, holder_at: WorkerId, by: WorkerId, what: &BlobMessage) {
         let key = |m: &BlobMessage| match m {
             BlobMessage::Pin { blob, holder, .. } => (0, *blob, holder.clone()),
-            BlobMessage::Unpin { blob, holder } => (1, *blob, holder.clone()),
+            BlobMessage::Unpin { blob, holder, .. } => (1, *blob, holder.clone()),
             _ => unreachable!(),
         };
         for p in &mut self.pending {
@@ -390,6 +407,7 @@ fn run(p: Params, seed: u64) -> Outcome {
                 blob: id,
                 manifest: with_manifest.then_some(manifest),
                 holder: holder.clone(),
+                number: PinNumber::default(),
                 sources: ids,
             },
         );
@@ -426,6 +444,7 @@ fn run(p: Params, seed: u64) -> Outcome {
             BlobMessage::Unpin {
                 blob: *id,
                 holder: holder.clone(),
+                number: PinNumber::default(),
             },
         );
     }
@@ -498,6 +517,7 @@ fn a_blob_survives_with_one_source_left() {
                 blob: m.id(),
                 manifest: None,
                 holder: b"h".to_vec(),
+                number: PinNumber::default(),
                 sources: ids.clone(),
             },
         );

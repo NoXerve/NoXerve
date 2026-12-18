@@ -65,7 +65,7 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
-use crate::Error;
+use crate::{Error, Incarnation};
 
 /// The chunk size: 1 MiB. Also the largest chunk size a manifest may use.
 pub const CHUNK_SIZE: u32 = 1 << 20;
@@ -78,6 +78,43 @@ pub type Hash = [u8; 32];
 
 /// Names whoever pins a blob. Opaque to the store.
 pub type Holder = Vec<u8>;
+
+/// Numbers the pins that one worker makes for one holder of one blob: the
+/// worker's incarnation, and a count that only rises within it. A pin keeps
+/// its number until it is unpinned, and the next one has a larger count.
+///
+/// A replica and the worker that pins may have two links between them, so
+/// messages may overtake each other. The number says which pin a message is
+/// about. Numbers of two incarnations have no order: an incarnation may be
+/// random.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PinNumber {
+    /// The incarnation of the worker that pins.
+    pub incarnation: Incarnation,
+    /// Rises with every pin of the incarnation.
+    pub count: u64,
+}
+
+impl PinNumber {
+    /// Whether this number is `other`, or a later one of the same
+    /// incarnation.
+    pub fn covers(self, other: Self) -> bool {
+        self.incarnation == other.incarnation && self.count >= other.count
+    }
+}
+
+/// Who pins a blob on a store: a worker, for one of its holders, under a
+/// number. Two workers that pin for holders of the same name are two
+/// pinners.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pinner {
+    /// The worker that pins.
+    pub worker: WorkerId,
+    /// Its holder.
+    pub holder: Holder,
+    /// The pin's number.
+    pub number: PinNumber,
+}
 
 /// A blob's address: the BLAKE3 hash of its manifest, derived with the
 /// context `"noxerve 2026 blob manifest"`.
@@ -348,8 +385,8 @@ impl Default for BlobConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlobMessage {
     /// From a holder: "keep this blob for me". Carries the manifest if the
-    /// holder has it, and the sources to pull from. Answered with
-    /// [`Pinned`](Self::Pinned).
+    /// holder has it, and the sources to pull from. The pinner is the
+    /// sender, for `holder`. Answered with [`Pinned`](Self::Pinned).
     Pin {
         /// The blob.
         blob: BlobId,
@@ -357,30 +394,40 @@ pub enum BlobMessage {
         manifest: Option<Manifest>,
         /// The holder.
         holder: Holder,
+        /// The pin's number.
+        number: PinNumber,
         /// Where to pull the blob from: its replica set, and the writer.
         sources: Vec<WorkerId>,
     },
-    /// From a holder: "I no longer need this blob". Answered with
-    /// [`Unpinned`](Self::Unpinned).
+    /// From a holder: "I no longer need this blob". Ends the pin with this
+    /// number and those before it. Answered with
+    /// [`Unpinned`](Self::Unpinned), or with [`Pinned`](Self::Pinned) if
+    /// another pin of the holder stays.
     Unpin {
         /// The blob.
         blob: BlobId,
         /// The holder.
         holder: Holder,
+        /// The number of the pin that ends.
+        number: PinNumber,
     },
-    /// The answer to a [`Pin`](Self::Pin).
+    /// The replica pins the blob for the holder.
     Pinned {
         /// The blob.
         blob: BlobId,
         /// The holder.
         holder: Holder,
+        /// The number of the pin it keeps.
+        number: PinNumber,
     },
-    /// The answer to an [`Unpin`](Self::Unpin).
+    /// The replica does not pin the blob for the holder.
     Unpinned {
         /// The blob.
         blob: BlobId,
         /// The holder.
         holder: Holder,
+        /// The number of the [`Unpin`](Self::Unpin) it answers.
+        number: PinNumber,
     },
     /// "Send me the item stored under this hash": a manifest under its
     /// blob's id, or a chunk. Answered with [`Item`](Self::Item) or
@@ -417,6 +464,8 @@ pub enum BlobEvent {
         blob: BlobId,
         /// The holder.
         holder: Holder,
+        /// The pin's number.
+        number: PinNumber,
     },
     /// A replica confirmed an unpin.
     Unpinned {
@@ -426,6 +475,8 @@ pub enum BlobEvent {
         blob: BlobId,
         /// The holder.
         holder: Holder,
+        /// The pin's number.
+        number: PinNumber,
     },
 }
 
@@ -493,7 +544,8 @@ pub enum ItemState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Blob {
     manifest: Option<Manifest>,
-    holders: BTreeSet<Holder>,
+    /// Who pins it: a worker and its holder, with the pin's number.
+    holders: BTreeMap<(WorkerId, Holder), PinNumber>,
     /// The store's tick at which the last holder unpinned it.
     idle_since: Option<u64>,
     sources: BTreeSet<WorkerId>,
@@ -579,6 +631,10 @@ pub struct BlobStore<S> {
     /// Collected blobs, whose last `scanned` chunks are yet to be removed
     /// from the uses, from the end.
     leaving: BTreeMap<BlobId, Blob>,
+    /// The pins of other workers' holders that ended within the last
+    /// `grace_ticks` ticks: the number, and the tick. A pin that comes late,
+    /// over another link than its unpin, finds that it ended.
+    ended: BTreeMap<(BlobId, WorkerId, Holder), (PinNumber, u64)>,
     /// Which blobs, kept or leaving, use an item as a chunk, and the first
     /// position of each, as far as they are scanned.
     uses: BTreeSet<(Hash, BlobId, usize)>,
@@ -613,6 +669,7 @@ impl<S: Storage> BlobStore<S> {
             storage,
             blobs: BTreeMap::new(),
             leaving: BTreeMap::new(),
+            ended: BTreeMap::new(),
             uses: BTreeSet::new(),
             scans: BTreeSet::new(),
             pulling: BTreeSet::new(),
@@ -709,14 +766,31 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// Pins `blob` for `holder`, and pulls whatever of it is missing from
-    /// `sources`. The manifest, if given, must hash to `blob`; without it,
-    /// the manifest is pulled first.
+    /// Pins `blob` for `holder`, a holder of this worker, and pulls whatever
+    /// of it is missing from `sources`. The manifest, if given, must hash to
+    /// `blob`; without it, the manifest is pulled first.
     pub fn pin(
         &mut self,
         blob: BlobId,
         manifest: Option<Manifest>,
         holder: &[u8],
+        sources: &[WorkerId],
+    ) -> Result<(), Error> {
+        let pinner = Pinner {
+            worker: self.id,
+            holder: holder.to_vec(),
+            number: PinNumber::default(),
+        };
+        self.pin_for(pinner, blob, manifest, sources)
+    }
+
+    /// [`pin`](Self::pin) for any worker's holder. A pin of the same holder
+    /// with a later number of the same incarnation stays.
+    pub fn pin_for(
+        &mut self,
+        pinner: Pinner,
+        blob: BlobId,
+        manifest: Option<Manifest>,
         sources: &[WorkerId],
     ) -> Result<(), Error> {
         if manifest.as_ref().is_some_and(|m| m.id() != blob) {
@@ -727,7 +801,15 @@ impl<S: Storage> BlobStore<S> {
             self.blobs.insert(blob, back);
         }
         let b = self.blobs.entry(blob).or_default();
-        b.holders.insert(holder.to_vec());
+        let Pinner {
+            worker,
+            holder,
+            number,
+        } = pinner;
+        let held = b.holders.entry((worker, holder)).or_insert(number);
+        if !held.covers(number) {
+            *held = number;
+        }
         b.idle_since = None;
         b.sources
             .extend(sources.iter().copied().filter(|&s| s != self.id));
@@ -754,14 +836,28 @@ impl<S: Storage> BlobStore<S> {
         Ok(())
     }
 
-    /// Unpins `blob` for `holder`. Returns whether the holder had pinned
-    /// it. Once nobody pins the blob, it is collected after the grace
-    /// period.
+    /// Unpins `blob` for `holder`, a holder of this worker. Returns whether
+    /// the holder had pinned it. Once nobody pins the blob, it is collected
+    /// after the grace period.
     pub fn unpin(&mut self, blob: BlobId, holder: &[u8]) -> bool {
+        self.unpin_for(blob, (self.id, holder.to_vec()), |_| true)
+    }
+
+    /// Unpins `blob` for a worker's holder if its number is one that `ends`
+    /// picks. Returns whether it was pinned and is not any more.
+    fn unpin_for(
+        &mut self,
+        blob: BlobId,
+        key: (WorkerId, Holder),
+        ends: impl FnOnce(PinNumber) -> bool,
+    ) -> bool {
         let Some(b) = self.blobs.get_mut(&blob) else {
             return false;
         };
-        let had = b.holders.remove(holder);
+        let had = b.holders.get(&key).is_some_and(|&n| ends(n));
+        if had {
+            b.holders.remove(&key);
+        }
         if had && b.holders.is_empty() {
             b.idle_since = Some(self.ticks);
             self.update(blob);
@@ -781,12 +877,47 @@ impl<S: Storage> BlobStore<S> {
         self.blobs.get(&blob).is_some_and(|b| !b.holders.is_empty())
     }
 
-    /// The holders pinning `blob` here.
+    /// The holders pinning `blob` here, of any worker.
     pub fn holders(&self, blob: BlobId) -> impl Iterator<Item = &[u8]> {
         self.blobs
             .get(&blob)
             .into_iter()
-            .flat_map(|b| b.holders.iter().map(Vec::as_slice))
+            .flat_map(|b| b.holders.keys().map(|(_, h)| h.as_slice()))
+    }
+
+    /// What this store answers worker `to` about its holder's pin, asked
+    /// under `number`: the pin it keeps, or that it keeps none.
+    fn says(&self, to: WorkerId, blob: BlobId, holder: Holder, number: PinNumber) -> BlobOutput {
+        let held = self.blobs.get(&blob);
+        let key = (to, holder);
+        let held = held.and_then(|b| b.holders.get(&key).copied());
+        let (_, holder) = key;
+        let answer = match held {
+            Some(number) => BlobMessage::Pinned {
+                blob,
+                holder,
+                number,
+            },
+            None => BlobMessage::Unpinned {
+                blob,
+                holder,
+                number,
+            },
+        };
+        BlobOutput::Send(to, answer)
+    }
+
+    /// Who pins `blob` here.
+    pub fn pinners(&self, blob: BlobId) -> impl Iterator<Item = Pinner> + '_ {
+        let holders = self.blobs.get(&blob).map(|b| &b.holders);
+        holders
+            .into_iter()
+            .flatten()
+            .map(|((worker, holder), &number)| Pinner {
+                worker: *worker,
+                holder: holder.clone(),
+                number,
+            })
     }
 
     /// The blobs this store keeps, pinned or within their grace period.
@@ -983,31 +1114,56 @@ impl<S: Storage> BlobStore<S> {
                 blob,
                 manifest,
                 holder,
+                number,
                 sources,
             } => {
-                if self.pin(blob, manifest, &holder, &sources).is_ok() {
-                    out.push(BlobOutput::Send(from, BlobMessage::Pinned { blob, holder }));
+                let pinner = Pinner {
+                    worker: from,
+                    holder: holder.clone(),
+                    number,
+                };
+                let ended = self.ended.get(&(blob, from, holder.clone()));
+                let late = ended.is_some_and(|(n, _)| n.covers(number));
+                if late || self.pin_for(pinner, blob, manifest, &sources).is_ok() {
+                    out.push(self.says(from, blob, holder, number));
                 }
             }
-            BlobMessage::Unpin { blob, holder } => {
-                self.unpin(blob, &holder);
-                out.push(BlobOutput::Send(
-                    from,
-                    BlobMessage::Unpinned { blob, holder },
-                ));
+            BlobMessage::Unpin {
+                blob,
+                holder,
+                number,
+            } => {
+                self.unpin_for(blob, (from, holder.clone()), |n| number.covers(n));
+                let end = (number, self.ticks);
+                let ended = self.ended.entry((blob, from, holder.clone()));
+                let ended = ended.or_insert(end);
+                if !ended.0.covers(number) {
+                    *ended = end;
+                }
+                out.push(self.says(from, blob, holder, number));
             }
-            BlobMessage::Pinned { blob, holder } => {
+            BlobMessage::Pinned {
+                blob,
+                holder,
+                number,
+            } => {
                 out.push(BlobOutput::Event(BlobEvent::Pinned {
                     by: from,
                     blob,
                     holder,
+                    number,
                 }));
             }
-            BlobMessage::Unpinned { blob, holder } => {
+            BlobMessage::Unpinned {
+                blob,
+                holder,
+                number,
+            } => {
                 out.push(BlobOutput::Event(BlobEvent::Unpinned {
                     by: from,
                     blob,
                     holder,
+                    number,
                 }));
             }
             BlobMessage::Get(hash) => {
@@ -1053,6 +1209,8 @@ impl<S: Storage> BlobStore<S> {
     /// anything it uses.
     pub fn collect(&mut self) -> Vec<BlobId> {
         let (now, grace) = (self.ticks, self.config.grace_ticks);
+        self.ended
+            .retain(|_, (_, at)| now < at.saturating_add(grace));
         let gone: Vec<BlobId> = self
             .blobs
             .iter()
@@ -1603,6 +1761,7 @@ mod tests {
                 blob: id,
                 manifest: None,
                 holder: b"w".to_vec(),
+                number: PinNumber::default(),
                 sources: vec![1, 2],
             },
         );
@@ -1613,10 +1772,56 @@ mod tests {
             BlobEvent::Pinned {
                 by: 2,
                 blob: id,
-                holder: b"w".to_vec()
+                holder: b"w".to_vec(),
+                number: PinNumber::default(),
             }
         )));
         assert_eq!(stores[&2].read(id), Some(d));
+    }
+
+    /// A message about an earlier pin changes nothing of a later one, two
+    /// workers' holders of one name do not meet, and every answer says what
+    /// the replica keeps.
+    #[test]
+    fn a_pin_ends_only_under_its_own_number() {
+        let id = BlobId([7; 32]);
+        let number = |incarnation, count| PinNumber { incarnation, count };
+        let pin = |number| BlobMessage::Pin {
+            blob: id,
+            manifest: None,
+            holder: b"h".to_vec(),
+            number,
+            sources: vec![1],
+        };
+        let unpin = |number| BlobMessage::Unpin {
+            blob: id,
+            holder: b"h".to_vec(),
+            number,
+        };
+        let mut s = store(3);
+        let mut tell = |from, message| {
+            let answer = s.handle(from, message).into_iter().find_map(|o| match o {
+                BlobOutput::Send(_, BlobMessage::Pinned { number, .. }) => Some((true, number)),
+                BlobOutput::Send(_, BlobMessage::Unpinned { number, .. }) => Some((false, number)),
+                _ => None,
+            });
+            (answer.expect("an answer"), s.pinners(id).count())
+        };
+        assert_eq!(tell(1, pin(number(5, 1))), ((true, number(5, 1)), 1));
+        assert_eq!(tell(1, pin(number(5, 2))), ((true, number(5, 2)), 1));
+        // Late messages of the first pin.
+        assert_eq!(tell(1, unpin(number(5, 1))), ((true, number(5, 2)), 1));
+        assert_eq!(tell(1, pin(number(5, 1))), ((true, number(5, 2)), 1));
+        // The same name on another worker.
+        assert_eq!(tell(2, pin(number(9, 1))), ((true, number(9, 1)), 2));
+        assert_eq!(tell(1, unpin(number(5, 2))), ((false, number(5, 2)), 1));
+        assert_eq!(tell(1, pin(number(5, 2))), ((false, number(5, 2)), 1));
+        // Another incarnation's number ends nothing, and its pin counts,
+        // unless it ended before it came.
+        assert_eq!(tell(2, unpin(number(8, 4))), ((true, number(9, 1)), 1));
+        assert_eq!(tell(2, pin(number(8, 4))), ((true, number(9, 1)), 1));
+        assert_eq!(tell(2, pin(number(8, 5))), ((true, number(8, 5)), 1));
+        assert_eq!(tell(2, unpin(number(8, 5))), ((false, number(8, 5)), 0));
     }
 
     #[test]

@@ -24,7 +24,7 @@
 //! presented, and the call is refused. A call made for no caller presents
 //! no credential.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use noxerve_credential::{
@@ -61,10 +61,10 @@ pub(crate) struct KernelState {
     /// The deployment's services, as the source last listed them.
     entries: Option<Vec<ServiceEntry>>,
     /// Service descriptions, by package digest.
-    descriptions: HashMap<String, Arc<Description>>,
+    descriptions: BTreeMap<String, Arc<Description>>,
     /// The callers' credentials, narrowed for one service (or for the
     /// service manager, `None`): by credential id and service.
-    narrowed: HashMap<Narrowed, Arc<[u8]>>,
+    narrowed: BTreeMap<Narrowed, Arc<[u8]>>,
 }
 
 /// A caller's credential id, and the service its copy is narrowed to.
@@ -75,8 +75,8 @@ impl KernelState {
         KernelState {
             source: grant.source,
             entries: None,
-            descriptions: HashMap::new(),
-            narrowed: HashMap::new(),
+            descriptions: BTreeMap::new(),
+            narrowed: BTreeMap::new(),
         }
     }
 }

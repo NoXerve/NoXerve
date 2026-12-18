@@ -1,6 +1,6 @@
 # NoXerve protocol, version 0 (draft)
 
-Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, and section 14, caller credentials, are version 0 and provisional: they describe the reference implementation and will change. Sections marked "to be specified" are reserved.
+Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, and section 14, caller credentials, are version 0 and provisional: they describe the reference implementation and will change. Version 0 is the version of this document, the protocol as specified; the **envelope version** in a hello (section 9.1) is a separate number, which rises with every change that two builds of section 9 must not mix, also while the document stays at version 0. Sections marked "to be specified" are reserved.
 
 ## 1. Introduction
 
@@ -872,17 +872,17 @@ A chunk list with a `chunk_size` outside the range, or another number of hashes,
 
 | Message | Fields | Answer |
 |---|---|---|
-| `pin` | blob id, chunk list (optional), pinner, sources | `pinned`, unless the chunk list's blob id is not the blob id given |
-| `unpin` | blob id, pinner | `unpinned` |
-| `pinned` | blob id, pinner | none |
-| `unpinned` | blob id, pinner | none |
+| `pin` | blob id, chunk list (optional), pinner, pin number, sources | `pinned` or `unpinned`; none if the chunk list's blob id is not the blob id given |
+| `unpin` | blob id, pinner, pin number | `unpinned` or `pinned` |
+| `pinned` | blob id, pinner, pin number | none |
+| `unpinned` | blob id, pinner, pin number | none |
 | `get` | hash, deadline | the item as `item` pieces if the replica stores an item under the hash and can start sending it before the deadline, else `missing` |
 | `item` | hash, offset, size, bytes: one piece of the item | none |
 | `missing` | hash | none |
 
-A pinner (the field `holder` on the wire) is an opaque byte string, naming whatever references the blob; sources is a list of workers, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a pinner resends them until it gets the answer.
+A pinner (the field `holder` on the wire) is an opaque byte string, naming whatever references the blob on the worker that pins: two workers that pin under one name are two pinners. A **pin number** is the pair (incarnation, count) of the worker that pins: its incarnation (section 2.5), and a count that rises with every new pin within it. A number **covers** another if both have one incarnation and its count is at least the other's; numbers of two incarnations have no order. Sources is a list of workers, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a pinner resends them until it gets the answer for its number.
 
-**Pins.** A replica keeps, per blob, its set of pinners and its sources. A blob with at least one pinner is **pinned**. A replica fetches the chunk list of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last pinner unpins a blob, the replica notes the time. After a grace period with no pinner, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
+**Pins.** A replica keeps, per blob, its set of pinners, each with the number of its pin, and its sources. Two workers may have more than one link, so a message about a pin can overtake another, and the number says which pin a message is about. A `pin` takes effect unless the replica holds a pin of the pinner whose number covers it, or ended one whose number covers it within the last grace period. An `unpin` ends the pinner's pin if its number covers the pin's, and no other. Either way the replica answers with what it holds for the pinner afterwards: `pinned` with the number of the pin it holds, or `unpinned` with the number it was asked about. A blob with at least one pinner is **pinned**. A replica fetches the chunk list of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last pinner unpins a blob, the replica notes the time. After a grace period with no pinner, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
 
 **Fetching.** A replica asks for an item with `get`, from one source at a time, and SHOULD limit its requests in flight, in all and per source. A request unanswered within a timeout, counted from the request or from the last piece of the answer that arrived, counts as a failure of the source; the item MAY then be asked of another source. A replica SHOULD back off from a source after a failure, doubling the back-off with every failure in a row, and SHOULD prefer sources it has not yet asked for the item, then those with fewer failures in a row. After `missing`, or an item that fails its check, it SHOULD NOT ask that source for that item again for a while. A replica answers `get` from what it stores, whether or not it pins the blob. Before it sends an item, it SHOULD check it against its hash, and it MUST NOT send one that fails: it drops it, answers `missing` and fetches the item again if a blob it pins uses it.
 
@@ -1313,7 +1313,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 0 |
+| `version` | unsigned integer | the envelope version: 2. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -1321,7 +1321,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 | `incarnation` | unsigned integer, optional | the sending worker's incarnation (section 2.5); absent for a client |
 
-On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
+On receiving a hello with another `version` than its own, the receiver MUST answer with a `refused` frame of reason `unknown`, close the link, and take nothing else from that peer: an answer's fields and what they allow, such as which pin an `unpin` ends (section 9.5), hold only between peers of one version. Otherwise it decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hello has the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -1654,19 +1654,19 @@ k = min(state.<name>.replicas, or else [workers] replicas, number of workers in 
 
 | `message` | Fields | Answer |
 |---|---|---|
-| `{"pin": {...}}` | `blob`: the blob id; `manifest`: the chunk list's bytes, absent if the sender leaves it out; `holder`: bytes; `sources`: an array of worker ids | `pinned` |
-| `{"unpin": {...}}` | `blob`, `holder` | `unpinned` |
-| `{"pinned": {...}}` | `blob`, `holder` | none |
-| `{"unpinned": {...}}` | `blob`, `holder` | none |
+| `{"pin": {...}}` | `blob`: the blob id; `manifest`: the chunk list's bytes, absent if the sender leaves it out; `holder`: bytes; `number`: a map of `incarnation` and `count`, unsigned integers; `sources`: an array of worker ids | `pinned` or `unpinned` |
+| `{"unpin": {...}}` | `blob`, `holder`, `number` | `unpinned` or `pinned` |
+| `{"pinned": {...}}` | `blob`, `holder`, `number` | none |
+| `{"unpinned": {...}}` | `blob`, `holder`, `number` | none |
 | `{"get": {...}}` | `hash`; `deadline-ms`: how long the asker waits for the first piece | `item` pieces, or `missing` |
 | `{"item": {...}}` | `hash`; `offset`, `size`: unsigned integers; `data`: the piece's bytes | none |
 | `{"missing": hash}` | | none |
 
 Blob ids and hashes are 32-byte byte strings; a message with another length is ignored. Answers go back over the link the request came in on.
 
-1. A writer stores every chunk and the chunk list, then pins the blob for its pinner on itself and on every worker of the replica set, with `sources` the replica set and itself. It SHOULD include the chunk list when it is at most 256 KiB; a replica fetches a chunk list left out with `get`, under the blob id.
-2. A worker that pins a blob for a pinner keeps the pin on the current replica set: it sends `pin` to each worker of the set that has not answered `pinned` since the view last changed, when the view changes and every 10 ticks of its blob store in the reference implementation (a tick every 100 ms). When the pinner unpins, it sends `unpin` to every worker it sent the pin to, until each answers `unpinned`.
-3. A worker with a data directory MUST store a blob's pinners before it answers `pinned` or `unpinned`, and every item it stores, and reads them back when it starts.
+1. A writer stores every chunk and the chunk list, then pins the blob for its pinner on itself and on every worker of the replica set, with `sources` the replica set and itself. It SHOULD include the chunk list when it is at most 256 KiB; a replica fetches a chunk list left out with `get`, under the blob id. A write whose blob is not whole when it ends, because a chunk was found damaged meanwhile, fails, and unpins only if no other write or pin of the same pinner relies on the pin: the worker decides both in one step.
+2. A worker that pins a blob for a pinner keeps the pin on the current replica set: it sends `pin` to each worker of the set that has not answered `pinned` with the pin's number since the view last changed, when the view changes and every 10 ticks of its blob store in the reference implementation (a tick every 100 ms). When the pinner unpins, it sends `unpin`, with the last number it sent there, to every worker it sent the pin to, until each answers `unpinned` with that number. A pinner that pins the blob again takes a new number, and answers about an earlier one count for nothing. A worker that receives `pinned` for a pin it does not know, such as one it ended, answers with one `unpin` with that number, and keeps nothing about it.
+3. A worker with a data directory MUST store a blob's pinners and their numbers before it answers `pinned` or `unpinned`, and every item it stores, and reads them back when it starts.
 4. A worker SHOULD send `item` pieces only when no other frame waits to go out on the link, so that a large item does not hold up calls and other messages. The reference implementation queues the pieces of items apart from other frames and sends one piece at a time between them; it answers `missing` rather than queue more than 32 MiB of pieces on one link, and on a relayed link (section 9.8) it holds pieces back while its direct link to the first relay has more than 256 KiB queued.
 5. A worker adds the workers of each blob's current replica set to the blob's sources. A worker that reads a blob it does not keep pins it on itself for the length of the read, with the first `k + 2` workers of the same ranking as sources, and keeps what it fetched for the grace period after.
 
@@ -1813,7 +1813,7 @@ A worker believes a report only once it has admitted the sender's hello, as a wo
 | `wait` | keeps asking until it is admitted or denied, or the program drops the start |
 | `found` | starts a group, with the listeners it has, and answers `admitted` to those that wait for it; of several such workers that depend on each other, only the one with the smallest start (worker id, then incarnation) does, and one that depends on another that does not depend on it waits for that one |
 
-At most one worker of a group SHOULD be set to `found`. With two, one group starts as long as one of them depends on the other; if neither does, since neither's addresses lead to the other, each starts a group of its own, and the groups do not merge. A crash of a worker between the two can have the same effect: one of them finds its address silent, while the other still goes by the reports from before. A worker set to `wait` or `fail` is admitted only by workers its own addresses lead to: it learns no address from those that ask it. A worker given no address starts a group.
+At most one worker of a group SHOULD be set to `found`. With two, one group starts as long as one of them depends on the other; if neither does, since neither's addresses lead to the other, each starts a group of its own, and the groups do not merge. A crash of a worker between the two can have the same effect: one of them finds its address silent, while the other still goes by the reports from before. A worker set to `wait` or `fail` is admitted only by workers its own addresses lead to: it learns no address from those that ask it. A worker given no address starts a group. These rules decide which group a worker is in, and nothing about the first set of a key or a hold, which follows from the views of the workers that use it first (section 13, item 26).
 
 A worker that was admitted, but has not received its group's list of workers yet, answers `joining` with a report of its own that has no `on`, and `admitted` once the list has come. A start that fails closes its links and releases the addresses it listens on before it reports the failure.
 
@@ -2025,14 +2025,14 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 0 in the hello | the frames of section 9 |
+| Envelope | `version` 2 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:
 
 1. A change to the bytes of a link's handshake, header or framing MUST come with a new ALPN ID or header, and for the Unix link new labels. A side MUST refuse an ALPN ID or header it does not know; it MUST NOT guess.
 2. A link MAY offer several ALPN IDs to let peers of different versions meet; the connection then follows the version TLS negotiated.
-3. A frame names its kind by the single key of its CBOR map (section 9.1). In version 0, a frame that does not decode ends the connection; a worker that receives a hello with another version takes no part in membership or state with that peer.
+3. A frame names its kind by the single key of its CBOR map (section 9.1). A frame that does not decode ends the connection, and so does a hello with another version. A change to a frame's fields, or to what an answer lets its receiver do, MUST raise the envelope version.
 4. Any change to the salt or score functions of section 6 changes almost every placement, so it MUST come with a new salt context string, and all workers that place work together MUST use the same one.
 5. NoxDataType receivers refuse unknown kind names (section 5.4), so a new kind MUST NOT be sent to a peer that has not shown it understands it. Peers will show it with a higher envelope version in their hello (section 9.1).
 6. Manifest readers refuse unknown keys (section 8.4), so a manifest that uses a new key is readable only by implementations that know it. New keys MUST be optional, with defaults that behave as a runtime that does not know the key.
@@ -2101,7 +2101,7 @@ The points below describe what the code does today where its behaviour looks acc
 14. **Manifest versions.** The manifest has no format version. `service.version` is checked as a semantic version only when a package is checked against its previous version (section 8.11), and an interface's version only by the WIT reader.
 15. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
 16. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
-17. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
+17. **Envelope.** The frames of section 9 have one version number, in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
 18. **Local admission.** Each worker decides admission on its own (section 9.7). Workers whose decisions differ about one peer cannot all reach it: a worker that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the workers of a group decide alike.
 19. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
 20. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).

@@ -66,18 +66,22 @@
 //! See [`worker`] and [`client`] for more.
 
 #![forbid(unsafe_code)]
-// The drivers own the clock and pace their loops; the state machines
-// (`machines`) and the decision modules (`pedigree`, `hold`, `lend`) deny
-// clocks and OS randomness again (clippy.toml).
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+// Clocks, OS randomness and tasks outside the driver's executor are denied
+// (clippy.toml). The modules below that allow them act on the process
+// themselves: the driver, the engine and its storage spaces, and the local
+// client library, which runs in the program's process.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod blob;
 mod callables;
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub mod client;
 pub mod credentials;
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod driver;
 mod effects;
 pub mod hold;
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub mod host;
 mod incarnation;
 mod joining;
@@ -91,7 +95,12 @@ pub mod packages;
 mod pedigree;
 mod replicas;
 mod serve;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod sim;
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub mod spaces;
+mod storage;
 mod values;
 pub mod watch;
 pub mod wire;

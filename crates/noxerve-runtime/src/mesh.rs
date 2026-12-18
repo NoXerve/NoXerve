@@ -35,10 +35,10 @@
 
 pub(crate) mod relay;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use noxerve_datatype::Value;
@@ -56,7 +56,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
-use crate::driver::{Deadline, DialError, Driver};
+use crate::driver::{Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::joining;
@@ -194,7 +194,7 @@ pub(crate) struct Mesh {
     /// acts on the process.
     pub(crate) driver: Arc<Driver>,
     replicas: usize,
-    started: Instant,
+    started: Moment,
     listen: OnceLock<String>,
     /// The view as the `view` state machine last gave it.
     view: RwLock<View>,
@@ -205,9 +205,9 @@ pub(crate) struct Mesh {
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,
-    pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
-    links: Mutex<HashMap<u64, Arc<Link>>>,
-    dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
+    links: Mutex<BTreeMap<u64, Arc<Link>>>,
+    dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 
     next_link: AtomicU64,
     jobs: Counts,
@@ -216,10 +216,10 @@ pub(crate) struct Mesh {
     description: OnceLock<Value>,
     /// The law of each function, and its effect key if it names one, by
     /// every name a call may use.
-    laws: OnceLock<HashMap<String, (Law, Option<EffectKey>)>>,
+    laws: OnceLock<BTreeMap<String, (Law, Option<EffectKey>)>>,
     /// Functions that take or return a session, by every name a call may
     /// use: they run on the worker the client is connected to.
-    pinned: OnceLock<HashSet<String>>,
+    pinned: OnceLock<BTreeSet<String>>,
     pub(crate) state: Replicas,
     pub(crate) holds: BTreeMap<String, Arc<HoldRt>>,
     pub(crate) blobs: BTreeMap<String, Arc<BlobRt>>,
@@ -274,7 +274,7 @@ impl Mesh {
             tasks: Mutex::new(Vec::new()),
             driver: config.driver.clone(),
             replicas: config.replicas.max(1),
-            started: config.driver.platform().now(),
+            started: config.driver.moment(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
             core: Mutex::new(machines::Core::new(
@@ -283,9 +283,9 @@ impl Mesh {
             )),
             complete: OnceLock::new(),
             in_group: Notify::new(),
-            pool: Mutex::new(HashMap::new()),
-            links: Mutex::new(HashMap::new()),
-            dials: Mutex::new(HashMap::new()),
+            pool: Mutex::new(BTreeMap::new()),
+            links: Mutex::new(BTreeMap::new()),
+            dials: Mutex::new(BTreeMap::new()),
 
             next_link: AtomicU64::new(0),
             jobs,
@@ -448,10 +448,7 @@ impl Mesh {
     }
 
     fn now(&self) -> Duration {
-        self.driver
-            .platform()
-            .now()
-            .saturating_duration_since(self.started)
+        self.driver.since(self.started)
     }
 
     fn hello(&self) -> Hello {
@@ -530,7 +527,7 @@ impl Mesh {
     /// metadata reflects. Runs in a task, so the caller may hold locks.
     pub(crate) fn publish_meta(self: &Arc<Self>) {
         let mesh = self.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             let meta = mesh.meta();
             mesh.step_view(view::Input::SetMeta(meta));
         });
@@ -630,7 +627,7 @@ impl Mesh {
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
                         Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
-                            tokio::spawn(async move { conn.close().await });
+                            m.driver.spawn(async move { conn.close().await });
                         }
                         Ok(conn) => {
                             m.adopt(conn);
@@ -878,12 +875,17 @@ impl Mesh {
             .values()
             .cloned()
             .collect();
-        let mut closing = tokio::task::JoinSet::new();
-        for link in links {
-            closing.spawn(async move { link.conn.close().await });
-        }
+        let closing: Vec<_> = links
+            .into_iter()
+            .map(|link| self.driver.run(async move { link.conn.close().await }))
+            .collect();
         let closed = self.driver.deadline(Duration::from_secs(3));
-        let _ = self.driver.within(closed, closing.join_all()).await;
+        let all = async {
+            for link in closing {
+                link.join().await;
+            }
+        };
+        let _ = self.driver.within(closed, all).await;
     }
 
     /// Takes in a new connection: hello first, then frames until it closes.
@@ -922,7 +924,7 @@ impl Mesh {
             queues: queues.clone(),
             conn: conn.clone(),
             next_request: AtomicU64::new(0),
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(BTreeMap::new()),
             exports: Mutex::new(Exports::default()),
             imports: Mutex::new(Imports::default()),
             presented: Mutex::default(),
@@ -951,7 +953,7 @@ impl Mesh {
                 })
             }) as Pressure
         });
-        tokio::spawn(write_loop(
+        self.driver.spawn(write_loop(
             self.driver.clone(),
             conn.clone(),
             outbox,
@@ -961,7 +963,7 @@ impl Mesh {
         ));
         let mesh = Arc::downgrade(self);
         let reader = link.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             while let Ok(Some(bytes)) = reader.conn.recv().await {
                 let Some(m) = mesh.upgrade() else { break };
                 match wire::decode(&bytes) {
@@ -1089,7 +1091,7 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
-                        tokio::spawn(async move { link.conn.close().await });
+                        self.driver.spawn(async move { link.conn.close().await });
                     }
                 }
                 view::Output::Event(e) => self.events.emit(e),
@@ -1125,7 +1127,7 @@ impl Mesh {
             }
             (None, Some(id), None) => {
                 let mesh = self.clone();
-                tokio::spawn(async move {
+                self.driver.spawn(async move {
                     if let Ok(link) = mesh.member_link(id).await {
                         let _ = link.post(&frame);
                     }
@@ -1146,7 +1148,7 @@ impl Mesh {
                     return;
                 }
                 let mesh = self.clone();
-                tokio::spawn(async move {
+                self.driver.spawn(async move {
                     match mesh.dial(&addr).await {
                         Ok(link) if to.is_none_or(|id| id == link.worker) => {
                             let _ = link.post(&frame);
@@ -1206,13 +1208,13 @@ impl Mesh {
                 let _ = refused;
                 link.shut();
                 let conn = link.conn.clone();
-                tokio::spawn(async move { conn.close().await });
+                self.driver.spawn(async move { conn.close().await });
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => {
                 let mesh = self.clone();
                 let link = link.clone();
-                tokio::spawn(async move {
+                self.driver.spawn(async move {
                     let frame = match mesh.answer_join(&link, join.id).await {
                         Ok(mut admitted) => {
                             admitted.id = join.id;
@@ -1268,7 +1270,7 @@ impl Mesh {
                 let (pedigree, root) = self.pedigree_of(link, &call);
                 let mesh = self.clone();
                 let link = link.clone();
-                tokio::spawn(async move {
+                self.driver.spawn(async move {
                     let deadline = mesh
                         .driver
                         .deadline(Duration::from_millis(call.deadline_ms));
@@ -1308,7 +1310,7 @@ impl Mesh {
                 };
                 let mesh = self.clone();
                 let link = link.clone();
-                tokio::spawn(async move {
+                self.driver.spawn(async move {
                     let deadline = mesh
                         .driver
                         .deadline(Duration::from_millis(invoke.deadline_ms));
@@ -1386,7 +1388,7 @@ impl Mesh {
             Frame::LocalHold(request) => {
                 let mesh = self.clone();
                 let link = link.clone();
-                tokio::spawn(async move {
+                self.driver.spawn(async move {
                     let result = mesh.local_hold(&link, &request).await;
                     let _ = link.post(&Frame::LocalHoldReply(LocalHoldReply {
                         id: request.id,
@@ -1470,7 +1472,7 @@ impl Mesh {
         link.admitted.store(false, Ordering::Relaxed);
         let conn = link.conn.clone();
         let driver = self.driver.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             // Let the refusal go out first.
             driver.platform().sleep(Duration::from_millis(200)).await;
             conn.close().await;
@@ -1528,6 +1530,7 @@ impl Mesh {
                 _ => {}
             }
             tokio::select! {
+                biased;
                 () = woken => {}
                 () = link.gone() => {
                     return Err((
@@ -1556,7 +1559,7 @@ impl Mesh {
             .cloned()
             .collect();
         for other in earlier {
-            tokio::spawn(async move { other.conn.close().await });
+            self.driver.spawn(async move { other.conn.close().await });
         }
         let view = self.view();
         Ok(Admitted {
@@ -1898,7 +1901,7 @@ impl Mesh {
         repeat: bool,
     ) -> Answer {
         self.step_calls(calls::Input::Began(target));
-        let started = self.driver.platform().now();
+        let started = self.driver.moment();
         let answer = if target == self.me {
             self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
                 .await
@@ -1917,11 +1920,7 @@ impl Mesh {
             .await
         };
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let took = self
-            .driver
-            .platform()
-            .now()
-            .saturating_duration_since(started);
+        let took = self.driver.since(started);
         self.step_calls(calls::Input::Ended {
             worker: target,
             clock: self.now(),
@@ -2031,7 +2030,7 @@ impl Mesh {
         }
         let deadline = self.driver.deadline(CALL_DEADLINE);
         self.step_calls(calls::Input::Began(target));
-        let started = self.driver.platform().now();
+        let started = self.driver.moment();
         let repeat = self.may_repeat(function);
         let presenting = caller.map(Caller::presenting);
         let answer = self
@@ -2047,11 +2046,7 @@ impl Mesh {
             )
             .await;
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let took = self
-            .driver
-            .platform()
-            .now()
-            .saturating_duration_since(started);
+        let took = self.driver.since(started);
         self.step_calls(calls::Input::Ended {
             worker: target,
             clock: self.now(),
@@ -2079,26 +2074,22 @@ impl Mesh {
             .copied()
             .filter(|&w| w != self.me)
             .collect();
-        let mut calls = tokio::task::JoinSet::new();
-        for (i, &w) in others.iter().enumerate() {
+        let mut calls = Vec::with_capacity(others.len());
+        for &w in &others {
             let mesh = self.clone();
             let function = function.to_string();
             let args = args.clone();
             let handles: Vec<Handle> = handles.iter().map(Handle::duplicate).collect();
             let caller = caller.clone();
-            calls.spawn(async move {
-                let answer = mesh
-                    .peer_call(w, &function, args, handles, caller.as_deref(), pedigree)
-                    .await;
-                (i, answer)
-            });
+            calls.push(self.driver.run(async move {
+                mesh.peer_call(w, &function, args, handles, caller.as_deref(), pedigree)
+                    .await
+            }));
         }
         drop(handles);
-        let mut answers: Vec<Option<Answer>> = others.iter().map(|_| None).collect();
-        while let Some(done) = calls.join_next().await {
-            if let Ok((i, answer)) = done {
-                answers[i] = Some(answer);
-            }
+        let mut answers: Vec<Option<Answer>> = Vec::with_capacity(others.len());
+        for call in calls {
+            answers.push(call.join().await);
         }
         others
             .into_iter()
@@ -2156,7 +2147,7 @@ impl Mesh {
     /// Sends a state frame to worker `to` of this service.
     pub(crate) fn send_state(self: &Arc<Self>, to: WorkerId, frame: StateFrame) {
         let mesh = self.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             if let Ok(link) = mesh.member_link(to).await {
                 let _ = link.post(&Frame::State(frame));
             }
@@ -2166,7 +2157,7 @@ impl Mesh {
     /// Sends `frame` to worker `to` of this service, if a link takes it.
     pub(crate) fn send_frame(self: &Arc<Self>, to: WorkerId, frame: Frame) {
         let mesh = self.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             if let Ok(link) = mesh.member_link(to).await {
                 let _ = link.post(&frame);
             }
@@ -2182,7 +2173,7 @@ impl Mesh {
         failed: Box<dyn FnOnce() + Send>,
     ) {
         let mesh = self.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             let posted = match mesh.member_link(to).await {
                 Ok(link) => link.post(&Frame::State(frame)).is_ok(),
                 Err(_) => false,
@@ -2207,7 +2198,7 @@ impl Mesh {
             return;
         }
         let mesh = self.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             if let Ok(link) = mesh.member_link(to).await {
                 let _ = link.post(&Frame::Hold(frame));
             }
@@ -2239,7 +2230,7 @@ impl Mesh {
             return;
         }
         let mesh = self.clone();
-        tokio::spawn(async move {
+        self.driver.spawn(async move {
             let posted = match mesh.member_link(to).await {
                 Ok(link) => link.post(&Frame::Blob(frame)).is_ok(),
                 Err(_) => false,
@@ -2371,7 +2362,7 @@ pub(crate) struct Link {
     queues: Arc<Queues>,
     conn: Arc<dyn Connection>,
     next_request: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    pending: Mutex<BTreeMap<u64, oneshot::Sender<Answer>>>,
     pub(crate) exports: Mutex<Exports>,
     pub(crate) imports: Mutex<Imports>,
     /// The credentials the peer presented on this link, by number.
@@ -2876,6 +2867,8 @@ fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {
 }
 
 #[cfg(test)]
+// The tests act as programs do: they start tasks and wait on the clock.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::client::{Client, Options};
@@ -3086,6 +3079,16 @@ mod tests {
         peer: PeerId,
         incarnation: u64,
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        link_of_version(mesh, peer, incarnation, wire::VERSION)
+    }
+
+    /// The same, with a hello of envelope version `version`.
+    fn link_of_version(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        incarnation: u64,
+        version: u32,
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let fed = Arc::new(Fed {
             peer,
@@ -3111,7 +3114,7 @@ mod tests {
             }
         }
         mesh.adopt(Box::new(Shared(fed.clone())));
-        let hello = Mesh::hello_from(
+        let mut hello = Mesh::hello_from(
             "org.example.starts",
             "",
             "quic://127.0.0.1:9",
@@ -3119,6 +3122,7 @@ mod tests {
             &[],
             &Detail::default(),
         );
+        hello.version = version;
         tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
             .unwrap();
         (fed, tx)
@@ -3172,6 +3176,41 @@ mod tests {
         })
         .await;
         assert!(!third.closed.load(Ordering::Relaxed));
+        mesh.leave().await;
+    }
+
+    /// A worker of another envelope version, older or newer, is refused at
+    /// its hello: its join is not answered, and it never becomes a member,
+    /// so no answer of its replicas is ever read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_of_another_version_is_refused() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        let listener = crate::serve::listen(
+            Arc::new(PeerKey::generate().unwrap()),
+            &"quic://127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let at = listener.local_addr().to_string();
+        mesh.start(vec![listener], at, vec![], None, Default::default());
+        for version in [wire::VERSION - 1, wire::VERSION + 1] {
+            let peer = PeerKey::generate().unwrap().peer_id();
+            let (link, tx) = link_of_version(&mesh, peer, 7, version);
+            tx.send(wire::encode(&Frame::Join(wire::Join { id: 5 })).unwrap())
+                .unwrap();
+            until("the link closes", || link.closed.load(Ordering::Relaxed)).await;
+            let sent = link.sent.lock().unwrap();
+            assert!(
+                sent.iter()
+                    .any(|f| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Unknown)),
+                "{sent:?}"
+            );
+            assert!(
+                !sent.iter().any(|f| matches!(f, Frame::Admitted(_))),
+                "{sent:?}"
+            );
+            assert!(!mesh.pool.lock().unwrap().contains_key(&worker_id(&peer)));
+        }
         mesh.leave().await;
     }
 

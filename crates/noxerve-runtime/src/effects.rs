@@ -19,8 +19,6 @@
 //! caller's deadline: it reads nothing on a timer, and no record expires
 //! with time.
 
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -399,6 +397,7 @@ impl Driving {
                     );
                 }
                 tokio::select! {
+                    biased;
                     () = woken => {}
                     () = mesh.driver.until(self.deadline) => {}
                 }
@@ -431,7 +430,7 @@ pub(crate) fn sweep(mesh: &Arc<Mesh>) {
         return;
     }
     let mesh = mesh.clone();
-    tokio::spawn(async move {
+    mesh.driver.clone().spawn(async move {
         let keys: Vec<Vec<u8>> = mesh
             .effects
             .touched

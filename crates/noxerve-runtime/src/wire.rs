@@ -47,8 +47,10 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
-/// The version this runtime speaks, sent in [`Hello`].
-pub const VERSION: u32 = 0;
+/// The version this runtime speaks, sent in [`Hello`]. Peers of two
+/// versions refuse each other before any other frame: raise it with every
+/// change of a frame's fields, or of what an answer lets its receiver do.
+pub const VERSION: u32 = 2;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -1184,6 +1186,35 @@ pub struct BlobFrame {
     pub message: BlobMessage,
 }
 
+/// The number of a pin (protocol.md, section 9.5): which pin of a worker for
+/// one holder a message is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PinNumber {
+    /// The incarnation of the worker that pins.
+    pub incarnation: u64,
+    /// Rises with every pin of the incarnation.
+    pub count: u64,
+}
+
+impl From<PinNumber> for noxerve_replication::blob::PinNumber {
+    fn from(n: PinNumber) -> Self {
+        Self {
+            incarnation: n.incarnation,
+            count: n.count,
+        }
+    }
+}
+
+impl From<noxerve_replication::blob::PinNumber> for PinNumber {
+    fn from(n: noxerve_replication::blob::PinNumber) -> Self {
+        Self {
+            incarnation: n.incarnation,
+            count: n.count,
+        }
+    }
+}
+
 /// The messages of a `blob` object (protocol.md, sections 7.7 and 9.5).
 /// Hashes and blob ids are 32-byte byte strings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1201,11 +1232,15 @@ pub enum BlobMessage {
         /// Whoever references the blob.
         #[serde(with = "plain_bytes")]
         holder: Vec<u8>,
+        /// The pin's number.
+        number: PinNumber,
         /// The members to pull the blob from.
         sources: Vec<WorkerId>,
     },
-    /// From a holder to a replica: "I no longer need this blob". Answered
-    /// with [`BlobMessage::Unpinned`].
+    /// From a holder to a replica: "I no longer need this blob". Ends the
+    /// pin with this number and those before it. Answered with
+    /// [`BlobMessage::Unpinned`], or with [`BlobMessage::Pinned`] if another
+    /// pin of the holder stays.
     Unpin {
         /// The blob id.
         #[serde(with = "plain_bytes")]
@@ -1213,8 +1248,10 @@ pub enum BlobMessage {
         /// The holder.
         #[serde(with = "plain_bytes")]
         holder: Vec<u8>,
+        /// The number of the pin that ends.
+        number: PinNumber,
     },
-    /// The answer to a [`BlobMessage::Pin`].
+    /// The replica pins the blob for the holder.
     Pinned {
         /// The blob id.
         #[serde(with = "plain_bytes")]
@@ -1222,8 +1259,10 @@ pub enum BlobMessage {
         /// The holder.
         #[serde(with = "plain_bytes")]
         holder: Vec<u8>,
+        /// The number of the pin it keeps.
+        number: PinNumber,
     },
-    /// The answer to a [`BlobMessage::Unpin`].
+    /// The replica does not pin the blob for the holder.
     Unpinned {
         /// The blob id.
         #[serde(with = "plain_bytes")]
@@ -1231,6 +1270,8 @@ pub enum BlobMessage {
         /// The holder.
         #[serde(with = "plain_bytes")]
         holder: Vec<u8>,
+        /// The number of the [`BlobMessage::Unpin`] it answers.
+        number: PinNumber,
     },
     /// "Send me the item stored under this hash": a manifest under its
     /// blob id, or a chunk under its own hash. Answered with
@@ -2411,12 +2452,23 @@ mod tests {
             out
         };
         let id = vec![0xb; 32];
+        let number = PinNumber {
+            incarnation: 5,
+            count: 2,
+        };
+        let numbered = || {
+            Cbor::Map(vec![
+                (text("incarnation"), 5.into()),
+                (text("count"), 2.into()),
+            ])
+        };
         let cases = [
             (
                 BlobMessage::Pin {
                     blob: id.clone(),
                     manifest: Some(vec![1, 2]),
                     holder: b"h".to_vec(),
+                    number,
                     sources: vec![3, 4],
                 },
                 kind(
@@ -2425,6 +2477,7 @@ mod tests {
                         ("blob", bytes(&id)),
                         ("manifest", bytes(&[1, 2])),
                         ("holder", bytes(b"h")),
+                        ("number", numbered()),
                         ("sources", Cbor::Array(vec![3.into(), 4.into()])),
                     ]),
                 ),
@@ -2434,6 +2487,7 @@ mod tests {
                     blob: id.clone(),
                     manifest: None,
                     holder: vec![],
+                    number,
                     sources: vec![],
                 },
                 kind(
@@ -2441,6 +2495,7 @@ mod tests {
                     fields(vec![
                         ("blob", bytes(&id)),
                         ("holder", bytes(&[])),
+                        ("number", numbered()),
                         ("sources", Cbor::Array(vec![])),
                     ]),
                 ),
@@ -2449,10 +2504,15 @@ mod tests {
                 BlobMessage::Unpinned {
                     blob: id.clone(),
                     holder: b"h".to_vec(),
+                    number,
                 },
                 kind(
                     "unpinned",
-                    fields(vec![("blob", bytes(&id)), ("holder", bytes(b"h"))]),
+                    fields(vec![
+                        ("blob", bytes(&id)),
+                        ("holder", bytes(b"h")),
+                        ("number", numbered()),
+                    ]),
                 ),
             ),
             (

@@ -1,0 +1,617 @@
+//! Groups of whole workers in a world: joins, calls, state and blobs under
+//! cut links and crashes, each run a function of its seed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::*;
+use crate::worker::{Functions, Swap};
+use crate::{BlobId, FailureKind, Founding, Reply, Value, Worker, WorkerId};
+
+const SERVICE: &str = "org.example.world";
+
+/// The machines of a group.
+const MACHINES: u64 = 4;
+
+fn millis(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// What the programs did, as someone outside the group saw it.
+#[derive(Default)]
+struct Ledger {
+    /// Additions begun, and those that were told done.
+    begun: u64,
+    done: u64,
+    /// Calls that were answered, and calls that failed.
+    answered: u64,
+    failed: u64,
+    /// The runs of the keyed function, by key.
+    runs: BTreeMap<String, u64>,
+    /// The keys of the map whose write was told done, but for those that
+    /// only a worker that crashed held.
+    written: BTreeSet<Vec<u8>>,
+    /// The blobs whose write was told done, with their bytes.
+    blobs: BTreeMap<BlobId, Vec<u8>>,
+    /// Register writes told done that another worker then read.
+    read: u64,
+    /// Workers shut down, not crashed.
+    stopped: u64,
+}
+
+/// What befalls the group while its programs run, besides cut links and
+/// crashes.
+#[derive(Clone, Copy, Default)]
+struct Plan {
+    /// Workers are shut down too, while programs keep their handles.
+    stops: bool,
+}
+
+/// A group of workers, one per machine.
+#[derive(Clone)]
+struct Group {
+    seed: u64,
+    world: World,
+    up: Arc<Mutex<BTreeMap<u64, (Home, Worker)>>>,
+    ledger: Arc<Mutex<Ledger>>,
+}
+
+impl Group {
+    /// Starts the worker of `machine`, which joins through the others.
+    async fn start(&self, machine: u64) {
+        let key = World::key(machine);
+        let home = self.world.home(machine, &key);
+        let ledger = self.ledger.clone();
+        let functions = Functions::new()
+            .add("w.echo", |req| async move {
+                Ok(Reply::new(req.arg(0)?.clone()))
+            })
+            .add_keyed("w.once", 0, move |req| {
+                let ledger = ledger.clone();
+                async move {
+                    let key = req.text(0)?.to_string();
+                    *ledger.lock().unwrap().runs.entry(key).or_default() += 1;
+                    Ok(Reply::new(Value::Int(1)))
+                }
+            });
+        let mut builder = Worker::builder(SERVICE)
+            .key(key)
+            .admit_any()
+            .listen(format!("quic://127.0.0.1:{machine}"))
+            .data_dir("data")
+            .register("sum")
+            .register("marks")
+            .map("notes")
+            .blob("files")
+            .functions(functions)
+            .driver(home.driver());
+        if machine != 1 || self.up.lock().unwrap().len() > 1 {
+            for other in (1..=MACHINES).filter(|&m| m != machine) {
+                if self.up.lock().unwrap().contains_key(&other) {
+                    builder = builder.join(format!("quic://127.0.0.1:{other}"));
+                }
+            }
+        }
+        match builder.start().await {
+            Ok(worker) => {
+                let peers = worker.peers();
+                let id = worker.id();
+                self.befell(&format!(
+                    "machine {machine} has joined as {id}, sees {peers:?}"
+                ));
+                self.up.lock().unwrap().insert(machine, (home, worker));
+            }
+            Err(e) => panic!("worker {machine} did not start: {e}"),
+        }
+    }
+
+    /// Notes what befell the group; a failing test prints it.
+    fn befell(&self, what: &str) {
+        eprintln!("seed {}, {:?}: {what}", self.seed, self.world.now());
+    }
+
+    fn worker(&self, machine: u64) -> Option<Worker> {
+        let up = self.up.lock().unwrap();
+        up.get(&machine).map(|(_, w)| w.clone())
+    }
+
+    /// The process of `machine` ends at once.
+    fn crash(&self, machine: u64) {
+        let gone = self.up.lock().unwrap().remove(&machine);
+        if let Some((home, worker)) = gone {
+            self.befell(&format!("machine {machine} crashes"));
+            self.write_off(&worker);
+            self.world.crash(&home);
+            drop(worker);
+        }
+    }
+
+    /// A note that only `gone`, which crashes, holds goes with it: that its
+    /// write was told done says that the worker that took it holds it. Any
+    /// other note stays while one of its holders lives.
+    fn write_off(&self, gone: &Worker) {
+        let holds = |w: &Worker, key: &[u8]| w.mesh().state.holds_entry("notes", key);
+        let up: Vec<Worker> = {
+            let up = self.up.lock().unwrap();
+            up.values().map(|(_, w)| w.clone()).collect()
+        };
+        let mut ledger = self.ledger.lock().unwrap();
+        let before = ledger.written.len();
+        ledger
+            .written
+            .retain(|key| !holds(gone, key) || up.iter().any(|w| holds(w, key)));
+        let lost = before - ledger.written.len();
+        if lost > 0 {
+            drop(ledger);
+            self.befell(&format!("{lost} notes were on that worker alone"));
+        }
+    }
+
+    /// The worker of `machine` is shut down; its process goes on, and its
+    /// program keeps using the handle it has.
+    async fn stop(&self, machine: u64) {
+        let gone = self.up.lock().unwrap().remove(&machine);
+        if let Some((home, worker)) = gone {
+            self.befell(&format!("machine {machine} shuts down"));
+            worker.shutdown().await;
+            self.befell(&format!("machine {machine} has shut down"));
+            self.world.silence(&home);
+            self.ledger.lock().unwrap().stopped += 1;
+        }
+    }
+
+    /// Runs the program of `machine` until `end`, as part of its process.
+    fn program(&self, machine: u64, end: Duration) {
+        let Some(worker) = self.worker(machine) else {
+            return;
+        };
+        let group = self.clone();
+        let driver = worker.mesh().driver.clone();
+        driver.spawn(async move {
+            while group.world.now() < end {
+                let wait = millis(20 + group.world.draw(300));
+                group.world.sleep(wait).await;
+                let name = format!("{machine} at {:?}", group.world.now());
+                match group.world.draw(6) {
+                    0 => group.add(&worker).await,
+                    1 => group.call(&worker).await,
+                    2 => group.once(&worker, name).await,
+                    3 => group.note(&worker, name).await,
+                    4 => group.mark(&worker, name).await,
+                    _ => group.file(&worker).await,
+                }
+            }
+        });
+    }
+
+    /// What the register `sum` holds, as `worker` reads it: no addition
+    /// told done before the read is missing from it.
+    async fn sum(&self, worker: &Worker) -> Option<i64> {
+        let done = self.ledger.lock().unwrap().done;
+        let found = worker.register("sum").unwrap().get(b"n").await.ok()?;
+        let found = match found.map(|r| r.value) {
+            Some(Value::Int(n)) => n,
+            _ => 0,
+        };
+        assert!(
+            found >= i64::try_from(done).unwrap(),
+            "seed {}, {:?}: worker {} read {found} after {done} additions were told done",
+            self.seed,
+            self.world.now(),
+            worker.id(),
+        );
+        Some(found)
+    }
+
+    /// Adds one to the register.
+    async fn add(&self, worker: &Worker) {
+        let Some(found) = self.sum(worker).await else {
+            return;
+        };
+        let next = found + 1;
+        let found = (found > 0).then_some(Value::Int(found));
+        let sum = worker.register("sum").unwrap();
+        self.ledger.lock().unwrap().begun += 1;
+        let next = Value::Int(next);
+        let swap = sum.compare_and_set(b"n", found.as_ref(), Some(&next), vec![]);
+        match swap.await {
+            Ok(Swap::Done) => self.ledger.lock().unwrap().done += 1,
+            Ok(Swap::Found(_)) => self.ledger.lock().unwrap().begun -= 1,
+            Err(_) => {}
+        }
+    }
+
+    async fn call(&self, worker: &Worker) {
+        let peers = worker.peers();
+        let to = peers[self.world.draw(peers.len() as u64) as usize];
+        let given = Value::Int(self.world.draw(1_000) as i64);
+        match worker.call(to, "w.echo", vec![given.clone()], vec![]).await {
+            Ok(reply) => {
+                assert_eq!(reply.value, given);
+                self.ledger.lock().unwrap().answered += 1;
+            }
+            Err(f) => {
+                assert_ne!(f.kind, FailureKind::NotFound, "{f:?}");
+                self.ledger.lock().unwrap().failed += 1;
+            }
+        }
+    }
+
+    /// Calls the keyed function twice at once with the key `order`.
+    async fn once(&self, worker: &Worker, order: String) {
+        let args = vec![Value::Text(order.clone())];
+        let key = order.as_bytes();
+        let one = worker.call_key(key, "w.once", args.clone(), vec![]);
+        let two = worker.call_key(key, "w.once", args, vec![]);
+        let _ = tokio::join!(one, two);
+    }
+
+    async fn note(&self, worker: &Worker, key: String) {
+        let notes = worker.map("notes").unwrap();
+        let value = Value::Text(key.clone());
+        if notes.put(key.as_bytes(), &value, vec![]).await.is_ok() {
+            self.ledger.lock().unwrap().written.insert(key.into_bytes());
+        }
+    }
+
+    /// Writes a register key nobody has used, and once that is told done,
+    /// reads it on some worker.
+    async fn mark(&self, worker: &Worker, key: String) {
+        let value = Value::Text(key.clone());
+        let marks = worker.register("marks").unwrap();
+        if marks.put(key.as_bytes(), &value, vec![]).await.is_err() {
+            return;
+        }
+        let Some(reader) = self.worker(1 + self.world.draw(MACHINES)) else {
+            return;
+        };
+        let marks = reader.register("marks").unwrap();
+        if let Ok(found) = marks.get(key.as_bytes()).await {
+            assert_eq!(
+                found.map(|r| r.value),
+                Some(value),
+                "seed {}, {:?}: worker {} read the mark of {key}, which worker {} was told done",
+                self.seed,
+                self.world.now(),
+                reader.id(),
+                worker.id(),
+            );
+            self.ledger.lock().unwrap().read += 1;
+        }
+    }
+
+    async fn file(&self, worker: &Worker) {
+        let mut bytes = vec![0; 1 + self.world.draw(3_000) as usize];
+        bytes[0] = self.world.draw(250) as u8;
+        let files = worker.blob("files").unwrap();
+        if let Ok(id) = files.put(&bytes).await {
+            self.ledger.lock().unwrap().blobs.insert(id, bytes);
+        }
+    }
+}
+
+/// What one run ends with.
+struct Ended {
+    steps: Vec<Step>,
+    ledger: Ledger,
+    sum: i64,
+    /// What workers did after they were shut down.
+    noise: Vec<String>,
+}
+
+/// One run: the group starts, its programs run while links are cut and
+/// workers crash or stop, the faults end, and the group is whole again.
+fn run(seed: u64, plan: Plan) -> Ended {
+    let world = World::new(seed);
+    let group = Group {
+        seed,
+        world: world.clone(),
+        up: Arc::default(),
+        ledger: Arc::default(),
+    };
+    let sum = world.run({
+        let group = group.clone();
+        async move {
+            let world = group.world.clone();
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            // Until workers agree on the first replica set of a key (roadmap,
+            // "Zero time, replica sets"): while a group grows, two of them
+            // may compute sets for a key nobody has used yet whose majorities
+            // do not meet. This wait goes once they do.
+            group.whole().await;
+            let end = world.now() + millis(30_000);
+            for machine in 1..=MACHINES {
+                group.program(machine, end);
+            }
+            while world.now() < end {
+                world.sleep(millis(500 + world.draw(4_000))).await;
+                let a = 1 + world.draw(MACHINES);
+                let b = 1 + (a + world.draw(MACHINES - 1)) % MACHINES;
+                if world.draw(3) == 0 {
+                    if plan.stops && world.draw(2) == 0 {
+                        group.stop(a).await;
+                    } else {
+                        group.crash(a);
+                    }
+                    world.sleep(millis(world.draw(6_000))).await;
+                    group.start(a).await;
+                    group.program(a, end);
+                } else {
+                    group.befell(&format!("machines {a} and {b} are cut off"));
+                    world.cut(a, b);
+                    world.sleep(millis(world.draw(6_000))).await;
+                    world.heal(a, b);
+                    group.befell(&format!("machines {a} and {b} reach each other"));
+                }
+            }
+            group.settled().await
+        }
+    });
+    let ledger = std::mem::take(&mut *group.ledger.lock().unwrap());
+    Ended {
+        steps: world.steps(),
+        noise: world.noise(),
+        ledger,
+        sum,
+    }
+}
+
+impl Group {
+    /// Waits until `ready` holds, for at most a minute of the world.
+    async fn until(&self, what: &str, ready: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if ready() {
+                return;
+            }
+            self.world.sleep(millis(100)).await;
+        }
+        panic!("after a minute without faults, not yet: {what}");
+    }
+
+    /// Waits until every worker sees every other.
+    async fn whole(&self) {
+        let workers: Vec<Worker> = (1..=MACHINES).filter_map(|m| self.worker(m)).collect();
+        let mut ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
+        ids.sort_unstable();
+        let whole = || workers.iter().all(|w| w.peers() == ids);
+        self.until("every worker sees every other", whole).await;
+    }
+
+    /// The group once the faults are over: every worker sees every other,
+    /// the map is the same everywhere, every blob told stored is read
+    /// everywhere, and the register is read the same by all. Gives what it
+    /// holds.
+    async fn settled(&self) -> i64 {
+        let workers: Vec<Worker> = (1..=MACHINES)
+            .map(|m| self.worker(m).expect("a worker"))
+            .collect();
+        self.whole().await;
+        // The calls the programs still wait for end.
+        self.world.sleep(millis(35_000)).await;
+
+        let written = self.ledger.lock().unwrap().written.clone();
+        for w in &workers {
+            let notes = w.map("notes").unwrap();
+            let mut missing = written.clone();
+            for _ in 0..600 {
+                let keys = notes.keys(b"", None, 100_000).await.unwrap().keys;
+                missing = written
+                    .difference(&keys.into_iter().collect())
+                    .cloned()
+                    .collect();
+                if missing.is_empty() {
+                    break;
+                }
+                self.world.sleep(millis(100)).await;
+            }
+            for key in &missing {
+                let mut on = Vec::new();
+                for w in &workers {
+                    let found = w.map("notes").unwrap().get(key).await.unwrap();
+                    on.push((w.id(), found.is_some()));
+                }
+                self.befell(&format!("{:?}: {on:?}", String::from_utf8_lossy(key)));
+            }
+            assert_eq!(missing, BTreeSet::new(), "notes missing on {}", w.id());
+        }
+
+        let blobs = self.ledger.lock().unwrap().blobs.clone();
+        for w in &workers {
+            let files = w.blob("files").unwrap();
+            for (id, bytes) in &blobs {
+                let read = files.get(*id).await;
+                let mut reader = read.unwrap_or_else(|f| panic!("blob {id}: {f:?}"));
+                let mut got = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut got)
+                    .await
+                    .unwrap();
+                assert_eq!(&got, bytes);
+            }
+        }
+
+        let mut sums = BTreeSet::new();
+        for w in &workers {
+            sums.insert(self.sum(w).await.expect("a read without faults"));
+        }
+        assert_eq!(sums.len(), 1, "{sums:?}");
+        sums.pop_first().expect("a sum")
+    }
+}
+
+/// The first step at which two runs differ, with the steps before it.
+fn assert_same(a: &[Step], b: &[Step]) {
+    let differs = a.iter().zip(b).position(|(a, b)| a != b);
+    if let Some(i) = differs {
+        let from = i.saturating_sub(10);
+        panic!(
+            "the runs differ at step {i}: {:?}\n{:?}",
+            &a[from..=i],
+            &b[from..=i]
+        );
+    }
+    assert_eq!(a.len(), b.len());
+}
+
+/// The seeds a test runs, and whether they are its own: from
+/// `NOXERVE_SIM_FIRST` (0 by default), as many as `NOXERVE_SIM_SEEDS` says,
+/// or 6.
+fn seeds() -> (std::ops::Range<u64>, bool) {
+    let number = |name| std::env::var(name).ok().and_then(|n| n.parse().ok());
+    let (first, count) = (number("NOXERVE_SIM_FIRST"), number("NOXERVE_SIM_SEEDS"));
+    let start = first.unwrap_or(0);
+    let range = start..start + count.unwrap_or(6);
+    (range, first.is_none() && count.is_none())
+}
+
+#[test]
+fn a_run_is_a_function_of_its_seed() {
+    let plan = Plan::default();
+    let (a, b) = (run(1, plan), run(1, plan));
+    assert_same(&a.steps, &b.steps);
+    assert_eq!(a.sum, b.sum);
+    assert_ne!(a.steps, run(2, plan).steps);
+}
+
+/// What every run ends with: the register holds the additions told done and
+/// perhaps some that failed, and no keyed function ran twice.
+fn check(seed: u64, ledger: &Ledger, sum: i64) {
+    let sum = u64::try_from(sum).unwrap();
+    assert!(
+        (ledger.done..=ledger.begun).contains(&sum),
+        "seed {seed}: the register holds {sum}, after {} additions of {}",
+        ledger.done,
+        ledger.begun
+    );
+    for (key, runs) in &ledger.runs {
+        assert_eq!(*runs, 1, "seed {seed}: {key} ran {runs} times");
+    }
+}
+
+#[test]
+fn a_group_keeps_its_promises_through_cuts_and_crashes() {
+    let (mut done, mut answered, mut failed, mut blobs, mut once, mut read) = (0, 0, 0, 0, 0, 0);
+    let (seeds, usual) = seeds();
+    for seed in seeds {
+        let Ended { ledger, sum, .. } = run(seed, Plan::default());
+        check(seed, &ledger, sum);
+        done += ledger.done;
+        answered += ledger.answered;
+        failed += ledger.failed;
+        blobs += ledger.blobs.len();
+        once += ledger.runs.len();
+        read += ledger.read;
+    }
+    if !usual {
+        return;
+    }
+    // The runs met what they are for.
+    assert!(done > 50, "{done} additions");
+    assert!(answered > 50, "{answered} calls answered");
+    assert!(failed > 0, "no call failed");
+    assert!(blobs > 50, "{blobs} blobs");
+    assert!(once > 50, "{once} keys");
+    assert!(read > 50, "{read} marks read");
+}
+
+/// A worker that was shut down does nothing more, though its process goes
+/// on and a program keeps using its handle, and its machine's next worker
+/// is heard in its place.
+#[test]
+#[ignore = "a handle kept after `shutdown` still opens links: the change that pins one first set ends that"]
+fn a_worker_that_was_shut_down_is_silent() {
+    let mut stopped = 0;
+    let (seeds, usual) = seeds();
+    for seed in seeds {
+        let Ended {
+            ledger, sum, noise, ..
+        } = run(seed, Plan { stops: true });
+        let some = &noise[..noise.len().min(5)];
+        assert!(
+            noise.is_empty(),
+            "seed {seed}: {} times: {some:#?}",
+            noise.len()
+        );
+        check(seed, &ledger, sum);
+        stopped += ledger.stopped;
+    }
+    assert!(!usual || stopped > 5, "{stopped} workers were shut down");
+}
+
+/// A worker that has started: its id, the workers it sees, and whether it
+/// founded the group.
+type Seen = (WorkerId, Vec<WorkerId>, bool);
+
+/// Workers of `machines` machines start at about the same time, each with
+/// the addresses of all, and the first may found. Gives what each sees once
+/// all have started, and the steps.
+fn start_together(seed: u64, machines: u64) -> (Vec<Seen>, Vec<Step>) {
+    let world = World::new(seed);
+    let seen = world.run({
+        let world = world.clone();
+        async move {
+            let started = Arc::new(Mutex::new(Vec::new()));
+            for machine in 1..=machines {
+                let key = World::key(machine);
+                let home = world.home(machine, &key);
+                let mut builder = Worker::builder(SERVICE)
+                    .key(key)
+                    .admit_any()
+                    .listen(format!("quic://127.0.0.1:{machine}"))
+                    .founding(match machine {
+                        1 => Founding::Found,
+                        _ => Founding::Wait,
+                    })
+                    .driver(home.driver());
+                for other in 1..=machines {
+                    builder = builder.join(format!("quic://127.0.0.1:{other}"));
+                }
+                let wait = millis(world.draw(3_000));
+                let (world, started) = (world.clone(), started.clone());
+                home.driver().spawn(async move {
+                    world.sleep(wait).await;
+                    let worker = builder.start().await.expect("a start");
+                    started.lock().unwrap().push(worker);
+                    // The process goes on.
+                    std::future::pending::<()>().await;
+                    drop(home);
+                });
+            }
+            let count = usize::try_from(machines).unwrap();
+            for _ in 0..1_200 {
+                let workers = started.lock().unwrap().clone();
+                if workers.len() == count && workers.iter().all(|w| w.peers().len() == count) {
+                    break;
+                }
+                world.sleep(millis(100)).await;
+            }
+            let workers = started.lock().unwrap().clone();
+            let saw = |w: &Worker| (w.id(), w.peers(), w.admitted().is_none());
+            workers.iter().map(saw).collect::<Vec<_>>()
+        }
+    });
+    (seen, world.steps())
+}
+
+/// Workers that start together, whatever the order and the delays, form
+/// one group, founded by the one that may.
+#[test]
+fn workers_that_start_together_form_one_group() {
+    let founder = crate::serve::worker_id(&World::key(1).peer_id());
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        for machines in [3, 5] {
+            let (seen, steps) = start_together(seed, machines);
+            let mut ids: Vec<WorkerId> = seen.iter().map(|(id, _, _)| *id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids.len() as u64, machines, "seed {seed}: {seen:?}");
+            for (id, sees, founded) in &seen {
+                assert_eq!(*sees, ids, "seed {seed}: what {id} sees");
+                assert_eq!(*founded, *id == founder, "seed {seed}: {id}");
+            }
+            assert_same(&steps, &start_together(seed, machines).1);
+        }
+    }
+}

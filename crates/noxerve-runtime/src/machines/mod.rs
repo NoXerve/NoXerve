@@ -4,8 +4,6 @@
 //! them inputs and carries out their outputs; nothing here reads a clock,
 //! spawns a task, takes a lock or draws from the operating system.
 
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-
 pub(crate) mod blobs;
 pub(crate) mod calls;
 pub(crate) mod effects;
