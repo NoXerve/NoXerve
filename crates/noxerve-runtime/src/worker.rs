@@ -66,7 +66,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,7 +78,7 @@ use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::{Law, Manifest, StateKind, Who};
 use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::{View, WorkerId};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{OnceCell, broadcast, mpsc, oneshot, watch};
 use wasmtime::component::Component;
 
 use crate::blob::{Blob, BlobOptions, BlobRt};
@@ -86,17 +86,21 @@ use crate::callables::{CallableRef, Handle, Route};
 use crate::credentials::{Access, Caller, Credentials};
 use crate::effects::EffectKey;
 use crate::hold::{Hold, HoldOptions, HoldRt};
-use crate::host::{Host, HostError, Hosted, HostedConfig};
+use crate::host::{Host, Hosted, HostedConfig};
 use crate::joining::{self, Door};
 use crate::lend::Lending;
 use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
-use crate::starts::{Claim, Kept};
+use crate::starts::{self, Claim, Kept};
 use crate::storage::{OfStart, StoragePath};
 use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
+
+mod error;
+
+pub use error::WorkerError;
 
 /// Facts about a worker for people and programs, such as its name. The
 /// group gossips them; every member sees them in [`PeerInfo::detail`].
@@ -275,44 +279,6 @@ pub enum Founding {
     Wait,
     /// It starts a group of its own.
     Found,
-}
-
-/// What can go wrong while starting a worker.
-#[derive(Debug, thiserror::Error)]
-pub enum WorkerError {
-    /// A file could not be read or written.
-    #[error("{0}")]
-    Io(#[from] std::io::Error),
-    /// The peer key could not be loaded or created.
-    #[error("{0}")]
-    Key(#[from] noxerve_net::KeyError),
-    /// A link failed.
-    #[error("{0}")]
-    Link(#[from] noxerve_net::LinkError),
-    /// The WebAssembly worker could not be loaded or started.
-    #[error("{0}")]
-    Host(#[from] HostError),
-    /// An earlier start of this worker, with the same peer key, still runs
-    /// in this process: [`Worker::shutdown`] ends it.
-    #[error("worker {0} still runs in this process: shut it down before it starts again")]
-    Running(WorkerId),
-    /// The worker could not join.
-    #[error("{0}")]
-    Join(#[from] JoinError),
-    /// The configuration cannot work.
-    #[error("{0}")]
-    Invalid(String),
-}
-
-impl From<serve::ServeError> for WorkerError {
-    fn from(e: serve::ServeError) -> Self {
-        match e {
-            serve::ServeError::Io(e) => WorkerError::Io(e),
-            serve::ServeError::Key(e) => WorkerError::Key(e),
-            serve::ServeError::Link(e) => WorkerError::Link(e),
-            serve::ServeError::Invalid(e) => WorkerError::Invalid(e),
-        }
-    }
 }
 
 /// A callable handle: a function value that can be passed in arguments
@@ -733,9 +699,14 @@ impl WorkerBuilder {
         self
     }
 
-    /// Loads the peer key from `path`, or creates it there. Without a key
-    /// or key file, the worker gets a new key, and so a new worker id, each
-    /// time it starts.
+    /// Loads the peer key from `path`, or creates it there if there is no
+    /// file or an empty one. Without a key or key file, the worker gets a
+    /// new key, and so a new worker id, each time it starts.
+    ///
+    /// While the worker runs, no other starts with this file, in this
+    /// process or another ([`WorkerError::Locked`]); the same holds for the
+    /// [data directory](Self::data_dir). Both must be on a file system that
+    /// has locks.
     pub fn key_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.key_file = Some(path.into());
         self
@@ -1123,22 +1094,27 @@ impl WorkerBuilder {
                 .check()
                 .map_err(|e| WorkerError::Invalid(format!("blob {name}: {e}")))?;
         }
-        let key = match (self.key.take(), &self.key_file) {
-            (Some(key), _) => key,
-            (None, Some(path)) => load_or_create_key(path)?,
-            (None, None) => PeerKey::generate()?,
+        let platform = match &self.driver {
+            Some(driver) => driver.shared_platform(),
+            None => Arc::new(crate::driver::OsPlatform),
         };
+        let (key, key_lock) = match (self.key.take(), &self.key_file) {
+            (Some(key), _) => (key, None),
+            (None, Some(path)) => {
+                let (key, lock) = starts::key_in(&*platform, path)?;
+                (key, Some(lock))
+            }
+            (None, None) => (PeerKey::generate()?, None),
+        };
+        // Until the worker runs, the claim stays here: a start that fails
+        // gives it up once its listeners are closed.
+        let claim = Claim::new(&*platform, &key, key_lock, self.data_dir.as_deref())?;
+        let mut claim = Some(claim);
         let key = Arc::new(key);
         let driver = self
             .driver
             .take()
             .unwrap_or_else(|| crate::driver::Driver::os(key.clone()));
-        // Until it runs, the claim stays here: a start that fails gives it up
-        // once its listeners are closed.
-        let mut claim = driver.platform().starts().claim(key.peer_id());
-        if claim.is_none() {
-            return Err(WorkerError::Running(serve::worker_id(&key.peer_id())));
-        }
         let data_dir = self.data_dir.take().map(|d| {
             let files = OfStart::new(driver.platform().storage());
             StoragePath::new(Arc::new(files), d)
@@ -1332,6 +1308,7 @@ impl WorkerBuilder {
             stop: Mutex::new(Some(stop)),
             served: Mutex::new(None),
             claim: claim.keep(&mesh.driver),
+            ended: OnceCell::new(),
         });
         let worker = Worker { inner };
         let (ended, served) = oneshot::channel::<()>();
@@ -1403,20 +1380,6 @@ impl WorkerBuilder {
     }
 }
 
-/// Loads the peer key at `path`, or creates it there, readable by this
-/// account only.
-fn load_or_create_key(path: &Path) -> Result<PeerKey, WorkerError> {
-    if path.exists() {
-        return Ok(PeerKey::load(path)?);
-    }
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let key = PeerKey::generate()?;
-    key.save(path)?;
-    Ok(key)
-}
-
 /// The member address of a worker whose first listener is bound to
 /// `bound`: `advertise` if given (with a port of 0 replaced by the bound
 /// port), else `bound`, which others must be able to dial.
@@ -1477,6 +1440,8 @@ struct Inner {
     /// Resolves once the worker no longer serves.
     served: Mutex<Option<oneshot::Receiver<()>>>,
     claim: Kept,
+    /// Set once a shutdown is done.
+    ended: OnceCell<()>,
 }
 
 /// A running worker of a service, embedded in a program. Cloning it gives
@@ -1900,7 +1865,14 @@ impl Worker {
     /// Nothing else ends a worker while its async runtime runs: one whose
     /// handles are all dropped still serves its group, and starting it
     /// again in this process fails with [`WorkerError::Running`].
+    ///
+    /// Shut down through several handles at once, the worker ends once, and
+    /// each call returns when it has.
     pub async fn shutdown(self) {
+        self.inner.ended.get_or_init(|| self.end()).await;
+    }
+
+    async fn end(&self) {
         self.mesh().leave().await;
         let stop = self.inner.stop.lock().expect("stop lock").take();
         if let Some(stop) = stop {
