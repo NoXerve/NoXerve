@@ -359,7 +359,7 @@ A behaviour of the whole is a law about all the workers of a group or a chimera 
 
 **Unfolding.** A replica that lost its state answers nothing until it has read a quorum, and then holds the newest of what the quorum holds. The mechanism is recovery from a quorum (section 15, crash-recovery with amnesia).
 
-**Law.** For every completed write w, w ≤ ⊔_{q ∈ A} x_q, since A meets the write quorum of w: a regenerated replica never answers with less than was completed. It holds while fewer than a quorum of the replicas are without their state at once. Tests: `epoch_recovery_reads_a_quorum_first`, `a_replica_that_lost_its_state_recovers_before_answering`. That a hold's voter recovers this way whenever it lost its state is planned ([hardening list](security.md#hardening-list)).
+**Law.** For every completed write w, w ≤ ⊔_{q ∈ A} x_q, since A meets the write quorum of w: a regenerated replica never answers with less than was completed. It holds while fewer than a quorum of the replicas are without their state at once. Tests: `epoch_recovery_reads_a_quorum_first`, `a_replica_that_lost_its_state_recovers_before_answering`, `a_voter_that_lost_its_state_recovers_from_the_others`.
 
 **Definition.** Let T be the trust set and Π the set of proofs (section 15). The **immune response** is the map Π × 𝒫(T) → 𝒫(T) that sends a proof π signed by the key κ, and a trust set, to the trust set without κ.
 
