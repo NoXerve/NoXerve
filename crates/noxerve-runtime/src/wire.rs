@@ -46,8 +46,10 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
-/// The version this runtime speaks, sent in [`Hello`].
-pub const VERSION: u32 = 0;
+/// The version this runtime speaks, sent in [`Hello`]. Peers of two
+/// versions refuse each other before any other frame: raise it with every
+/// change of a frame's fields, or of what an answer lets its receiver do.
+pub const VERSION: u32 = 1;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -901,6 +903,8 @@ pub enum RegisterAnswer {
     Sealed {
         /// The ballot the seal was stored under.
         ballot: RegisterTag,
+        /// The largest ballot of a growth of the old set it promised.
+        promised: RegisterTag,
         /// The set the key moved to, sorted.
         to: Vec<WorkerId>,
         /// The value's tag.

@@ -113,6 +113,17 @@ impl<B: Ord + Copy> Wait<B> {
         Next::Wait
     }
 
+    /// The ballot of the round it waits for.
+    pub(crate) fn ballot(&self) -> B {
+        self.ballot
+    }
+
+    /// A poll showed that the round moved on: those before it no longer
+    /// count.
+    pub(crate) fn moved(&mut self) {
+        self.polls = 0;
+    }
+
     /// One round of the caller's loop has passed: once a poll was answered
     /// unresolved, poll again, and after [`PATIENCE`] such polls bid;
     /// until then, send the current poll again.

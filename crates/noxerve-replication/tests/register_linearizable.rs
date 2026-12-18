@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_replication::register::{
-    Config, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request,
+    Answer, Config, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request, Tag,
 };
 
 // ---------------------------------------------------------------------------
@@ -649,6 +649,8 @@ enum GrowEvent {
     },
     Start(usize),
     Crash(u64),
+    /// A client that runs a growth is gone for good.
+    Kill(usize),
 }
 
 struct Server {
@@ -659,6 +661,9 @@ struct Server {
     /// While catching up: the members still to answer, and the largest pin
     /// they listed.
     catching_up: Option<(BTreeSet<u64>, Vec<u64>)>,
+    /// When the store it is busy with ends: it decides one request at a
+    /// time, and answers once the change is stored.
+    busy: u64,
 }
 
 /// An operation of the history, before it starts.
@@ -681,6 +686,9 @@ struct Driver {
     run: u64,
     /// Moves between sets so far.
     hops: usize,
+    /// When the growth began, the largest ballot it froze with, and how
+    /// many ballots it took.
+    growing: (u64, Option<Tag>, usize),
 }
 
 struct GrowClient {
@@ -721,6 +729,19 @@ struct GrowSim {
     skip_catch_up: bool,
     /// Joiners that a growth added before they caught up.
     awaited: usize,
+    /// How long a replica takes to store a change: from, and how much more
+    /// at most.
+    store: (u64, u64),
+    /// The bug this guards against: a replica that sealed a growth rejects
+    /// a freeze or a seal it does not take without showing its record.
+    hide_seals: bool,
+    /// One client is killed at some step of a growth it runs; the client,
+    /// once it was.
+    kill: bool,
+    killed: Option<usize>,
+    /// The longest growth, and the most ballots one took.
+    longest: u64,
+    ballots: usize,
 }
 
 /// A request, shown short in a log.
@@ -768,6 +789,7 @@ impl GrowSim {
                         BTreeSet::new()
                     },
                     catching_up: None,
+                    busy: 0,
                 })
                 .collect(),
             rank,
@@ -794,6 +816,12 @@ impl GrowSim {
             widest: 0,
             skip_catch_up: false,
             awaited: 0,
+            store: (0, 0),
+            hide_seals: false,
+            kill: false,
+            killed: None,
+            longest: 0,
+            ballots: 0,
         };
         // One client uses the key first, alone; the others start after it.
         sim.at(0, GrowEvent::Start(0));
@@ -860,6 +888,15 @@ impl GrowSim {
     fn send_out(&mut self, c: usize, set: &[u64], out: Vec<(u64, Request<u64>)>) {
         let from = self.clients[c].id;
         for (to, request) in out {
+            if let Request::Freeze { ballot, .. } = &request
+                && *ballot > Tag::default()
+                && let Some(d) = &mut self.clients[c].running
+                && Some(*ballot) > d.growing.1
+            {
+                d.growing.1 = Some(*ballot);
+                d.growing.2 += 1;
+                self.ballots = self.ballots.max(d.growing.2);
+            }
             self.send(GrowEvent::ToServer {
                 to,
                 from,
@@ -908,6 +945,7 @@ impl GrowSim {
             grow: None,
             run: 0,
             hops: 0,
+            growing: (0, None, 0),
         });
         self.history.push(HistOp {
             invoke,
@@ -949,6 +987,12 @@ impl GrowSim {
         let out = if let Some(to) = to {
             let (g, out) = Operation::grow(me, config, 1, n, to);
             d.grow = Some(g);
+            d.growing = (self.now, None, 0);
+            if self.kill && self.killed.is_none() {
+                let at = self.now + self.rng.below(1_500);
+                self.seq += 1;
+                self.queue.insert((at, self.seq), GrowEvent::Kill(c));
+            }
             out
         } else if let Some(op) = &mut d.op {
             op.retarget(config, 1)
@@ -1001,11 +1045,16 @@ impl GrowSim {
         let set = running.config().replicas().to_vec();
         let out = running.handle(from, reply);
         let outcome = running.outcome().cloned();
-        self.send_out(c, &set, out);
+        // A growth that installs does so on the set it grew to.
+        let now = running.config().replicas().to_vec();
+        self.send_out(c, &now, out);
         match outcome {
             None => {}
             Some(o @ (Outcome::Pinned { .. } | Outcome::Moving { .. } | Outcome::Grown { .. })) => {
-                self.clients[c].running.as_mut().expect("running").grow = None;
+                let d = self.clients[c].running.as_mut().expect("running");
+                if d.grow.take().is_some() {
+                    self.longest = self.longest.max(self.now - d.growing.0);
+                }
                 self.moved(c, o, set);
             }
             Some(outcome) => self.ended(c, outcome),
@@ -1065,6 +1114,17 @@ impl GrowSim {
         if !s.up {
             return;
         }
+        if s.busy > self.now {
+            let delay = s.busy - self.now;
+            let again = GrowEvent::ToServer {
+                to,
+                from,
+                set,
+                request,
+            };
+            self.at(delay, again);
+            return;
+        }
         s.universe.extend(set.iter().copied());
         let reply = if s.catching_up.is_some() {
             RegisterReplica::<u64>::recovering(1).handle(from, &set, request)
@@ -1088,7 +1148,7 @@ impl GrowSim {
                         incarnation: 1,
                         recovered: Vec::new(),
                         sealed_from: Vec::new(),
-                        answer: noxerve_replication::register::Answer::Pinned { set: agreed },
+                        answer: Answer::Pinned { set: agreed },
                     };
                     self.reply(to, from, reply);
                     return;
@@ -1097,7 +1157,37 @@ impl GrowSim {
             let s = &mut self.servers[to as usize - 1];
             let before = s.replica.durable().clone();
             let shown = format!("{request:?}");
-            let reply = s.replica.handle(from, &set, request);
+            let asked = match &request {
+                Request::Freeze { ballot, .. } => Some(*ballot),
+                _ => None,
+            };
+            let mut reply = s.replica.handle(from, &set, request);
+            if self.hide_seals
+                && let Answer::Sealed {
+                    ballot,
+                    promised,
+                    tag,
+                    ..
+                } = reply.answer
+                && Some(promised) != asked
+            {
+                let above = promised.max(ballot);
+                reply.answer = if asked == Some(Tag::default()) {
+                    Answer::Query {
+                        tag,
+                        value: None,
+                        lineage: Vec::new(),
+                        adopted: false,
+                        promised: above,
+                        moving: Vec::new(),
+                    }
+                } else {
+                    Answer::Rejected { above }
+                };
+            }
+            if self.store.0 > 0 && s.replica.durable() != &before {
+                s.busy = self.now + self.store.0 + self.rng.below(self.store.1 + 1);
+            }
             if std::env::var("NOXERVE_SIM_LOG").is_ok() && s.replica.durable() != &before {
                 let d = s.replica.durable();
                 eprintln!(
@@ -1122,7 +1212,15 @@ impl GrowSim {
 
     fn reply(&mut self, from: u64, to: u64, reply: Reply<u64>) {
         let c = (to - CLIENT_BASE) as usize;
-        self.send(GrowEvent::ToClient { to: c, from, reply });
+        let event = GrowEvent::ToClient { to: c, from, reply };
+        let stored = self.servers[from as usize - 1].busy;
+        if stored > self.now {
+            // The answer leaves once the change is stored.
+            let delay = stored - self.now + 1 + self.rng.below(self.max_delay);
+            self.at(delay, event);
+            return;
+        }
+        self.send(event);
     }
 
     fn step(&mut self) -> bool {
@@ -1133,6 +1231,16 @@ impl GrowSim {
         match event {
             GrowEvent::Start(c) => self.start(c),
             GrowEvent::Crash(id) => self.servers[id as usize - 1].up = false,
+            GrowEvent::Kill(c) => {
+                let client = &mut self.clients[c];
+                if self.killed.is_none()
+                    && client.running.as_ref().is_some_and(|d| d.grow.is_some())
+                {
+                    client.running = None;
+                    client.left = 0;
+                    self.killed = Some(c);
+                }
+            }
             GrowEvent::ToServer {
                 to,
                 from,
@@ -1258,6 +1366,14 @@ impl GrowSim {
         self.history.len() == self.clients.len() * 8 && self.ended == self.history.len()
     }
 
+    /// Whether every client that was not killed completed all it had to run.
+    fn survivors_done(&self) -> bool {
+        self.clients
+            .iter()
+            .all(|c| c.left == 0 && c.running.is_none())
+            && self.ended + usize::from(self.killed.is_some()) == self.history.len()
+    }
+
     /// Where every member stands, for a failure's message.
     fn dump(&self) -> String {
         let mut text = format!("rank {:?}, joined {:?}\n", self.rank, self.joined);
@@ -1378,6 +1494,72 @@ fn a_key_used_by_two_grows_to_five_and_stays_linearizable() {
 fn a_grown_set_survives_a_crashed_joiner() {
     grow_sweep(1, 3, 3, true);
     grow_sweep(2, 5, 5, true);
+}
+
+/// What a sweep of runs with slow stores saw.
+#[derive(Debug, Default)]
+struct Slow {
+    /// Runs with an operation that never completed.
+    stuck: usize,
+    /// Runs in which a client was killed during a growth.
+    killed: usize,
+    /// The longest growth, in ms, and the most ballots one took.
+    longest: u64,
+    ballots: usize,
+}
+
+/// A group whose replicas take 100 to 500 ms to store a change, in the
+/// runtime library's times: a link delivers within 5 ms, and a client ticks
+/// every 300 ms.
+fn slow_stores(first: usize, total: usize, clients: usize, set: impl Fn(&mut GrowSim)) -> Slow {
+    let mut seen = Slow::default();
+    for seed in 0..200 {
+        let mut sim = GrowSim::new(seed, first, total, total, clients);
+        sim.loss = 0;
+        sim.max_delay = 5;
+        sim.resend_after = 300;
+        sim.store = (100, 400);
+        set(&mut sim);
+        sim.run(300_000);
+        assert!(linearizable(&sim.history), "seed {seed}");
+        if !sim.survivors_done() {
+            if seen.stuck == 0 {
+                eprintln!("seed {seed} is stuck:\n{}", sim.dump());
+            }
+            seen.stuck += 1;
+        }
+        seen.killed += usize::from(sim.killed.is_some());
+        seen.longest = seen.longest.max(sim.longest);
+        seen.ballots = seen.ballots.max(sim.ballots);
+    }
+    eprintln!("{first} to {total}, {clients} clients: {seen:?}");
+    seen
+}
+
+/// Growths that several clients run at once end, also when every store is
+/// slow, and when the client that runs one of them is gone for good at any
+/// step of it.
+#[test]
+fn growths_at_once_end_with_slow_stores() {
+    for (first, total) in [(1, 3), (2, 3), (3, 5)] {
+        for clients in [2, 3] {
+            let seen = slow_stores(first, total, clients, |_| {});
+            assert_eq!(seen.stuck, 0);
+            // The deadline of an operation in the runtime library.
+            assert!(seen.longest < 5_000, "{seen:?}");
+            let seen = slow_stores(first, total, clients, |s| s.kill = true);
+            assert_eq!(seen.stuck, 0);
+            assert!(seen.killed > 50, "{seen:?}");
+        }
+    }
+}
+
+/// The bug this guards against: replicas that hide their seal from a growth
+/// it passed keep growths bidding past that deadline.
+#[test]
+fn hidden_seals_keep_growths_bidding() {
+    let seen = slow_stores(2, 3, 3, |s| s.hide_seals = true);
+    assert!(seen.longest > 5_000, "{seen:?}");
 }
 
 /// Without the catch-up, a joiner accepts the set placement gives over the

@@ -1142,3 +1142,182 @@ fn a_growth_completes_a_seal_left_halfway() {
         Some(Outcome::Read { value: Some(7), .. })
     ));
 }
+
+/// The set of two, frozen and sealed by a growth that then says nothing.
+fn sealed_by_two() -> Workers {
+    let two = || Config::majority([1, 2]).unwrap();
+    let mut ws = Workers::new();
+    for w in [1, 2] {
+        ws.insert(w, pinned(&[1, 2]));
+    }
+    ws.insert(3, pinned(&[1, 2]));
+    let (mut g, out) = Operation::grow((1, 1), two(), 1, 1, vec![1, 2, 3]);
+    deliver(&mut g, &mut ws, out, &[1, 2]);
+    for w in [1, 2] {
+        assert_eq!(ws[&w].set(), [1, 2, 3]);
+    }
+    ws
+}
+
+/// A growth that a write quorum of the old set sealed under one ballot is
+/// decided. A later growth that meets it, whatever its own ballot and rank,
+/// installs it: it bids no further, and changes no replica of the old set.
+#[test]
+fn a_decided_growth_is_installed_without_another_ballot() {
+    let ranking = vec![9, 1, 2];
+    for client in [9, 2] {
+        let mut ws = sealed_by_two();
+        let mut freezes = Vec::new();
+        let two = Config::majority([1, 2]).unwrap();
+        let (mut g, mut out) = Operation::grow((client, 1), two, 1, 1, vec![1, 2, 3]);
+        g.set_ranking(ranking.clone());
+        while let Some((to, request)) = out.pop() {
+            if let Request::Freeze { ballot, .. } = &request
+                && *ballot > Tag::default()
+                && !freezes.contains(ballot)
+            {
+                freezes.push(*ballot);
+            }
+            let set = g.config().replicas().to_vec();
+            let reply = ws.get_mut(&to).unwrap().handle(client, &set, request);
+            out.extend(g.handle(to, reply));
+        }
+        assert_eq!(freezes.len(), 1, "client {client}: {freezes:?}");
+        assert!(matches!(g.outcome(), Some(Outcome::Grown { set }) if set == &[1, 2, 3]));
+        assert_eq!(ws[&3].set(), [1, 2, 3]);
+    }
+}
+
+/// A seal sent again is acknowledged again, also after a freeze with a
+/// larger ballot: the replica holds it.
+#[test]
+fn a_seal_sent_again_is_stored() {
+    let mut ws = sealed_by_two();
+    let r = ws.get_mut(&1).unwrap();
+    let seal = r.durable().sealed.clone().unwrap();
+    let higher = tag(seal.ballot.stamp.sequence + 5, 9);
+    let id = RequestId::default();
+    let freeze = Request::Freeze {
+        id,
+        epoch: 1,
+        ballot: higher,
+        to: vec![1, 2, 3],
+    };
+    match r.handle(9, &[1, 2], freeze).answer {
+        Answer::Sealed {
+            ballot, promised, ..
+        } => assert_eq!((ballot, promised), (seal.ballot, higher)),
+        other => panic!("{other:?}"),
+    }
+    let again = Request::Seal {
+        id,
+        epoch: 1,
+        ballot: seal.ballot,
+        to: seal.to,
+        tag: seal.tag,
+        value: seal.value,
+        lineage: seal.lineage,
+    };
+    assert_eq!(r.handle(1, &[1, 2], again).answer, Answer::Stored);
+}
+
+/// A growth that waits looks at the old set, which promises it nothing, and
+/// counts only the looks that show no change: a round whose stores are slow
+/// is not outbid while it moves on, and one that stopped is.
+#[test]
+fn a_waiting_growth_outbids_only_a_round_that_stopped() {
+    let three = [1, 2, 3];
+    let five = vec![1, 2, 3, 4, 5];
+    let mut ws = Workers::new();
+    for w in three {
+        ws.insert(w, pinned(&three));
+    }
+    let ask = |ws: &mut Workers, to: WorkerId, ballot, seal| {
+        let id = RequestId::default();
+        let request = if seal {
+            Request::Seal {
+                id,
+                epoch: 1,
+                ballot,
+                to: vec![1, 2, 3, 4, 5],
+                tag: Tag::default(),
+                value: None,
+                lineage: Vec::new(),
+            }
+        } else {
+            Request::Freeze {
+                id,
+                epoch: 1,
+                ballot,
+                to: vec![1, 2, 3, 4, 5],
+            }
+        };
+        ws.get_mut(&to).unwrap().handle(1, &three, request)
+    };
+    let first = tag(9, 1);
+    ask(&mut ws, 1, first, false);
+    ask(&mut ws, 2, first, false);
+    let (mut g, out) = Operation::grow((2, 1), Config::majority(three).unwrap(), 1, 1, five);
+    g.set_ranking(vec![1, 2]);
+    deliver(&mut g, &mut ws, out, &[1, 2]);
+    assert!(g.is_waiting());
+    let look = |g: &mut Operation<u32>, ws: &mut Workers, rounds: u32| {
+        for _ in 0..rounds {
+            let out = g.tick();
+            deliver(g, ws, out, &[1, 2]);
+        }
+    };
+    // The first-ranked round seals on one replica, slowly: the wait starts
+    // over.
+    look(&mut g, &mut ws, crate::contention::PATIENCE - 2);
+    assert!(g.is_waiting());
+    ask(&mut ws, 1, first, true);
+    look(&mut g, &mut ws, crate::contention::PATIENCE);
+    assert!(g.is_waiting());
+    assert_eq!(ws[&2].promised(), first, "a look changes nothing");
+    // It stops there: the waiting growth bids, and completes its move.
+    look(&mut g, &mut ws, 1);
+    assert!(!g.is_waiting());
+    assert!(ws[&2].promised() > first);
+    assert_eq!(ws[&2].set(), [1, 2, 3, 4, 5]);
+}
+
+/// Looks answered by other replicas than the look before, or by more of
+/// them, show no change of the round: each replica is compared with what it
+/// showed itself. The wait for a proposer that died ends all the same.
+#[test]
+fn looks_answered_by_different_replicas_show_no_progress() {
+    let three = [1, 2, 3];
+    let mut ws = Workers::new();
+    for w in three {
+        ws.insert(w, pinned(&three));
+    }
+    // The first-ranked proposer froze one replica, and died.
+    let dead = tag(9, 1);
+    let freeze = Request::Freeze {
+        id: RequestId::default(),
+        epoch: 1,
+        ballot: dead,
+        to: vec![1, 2, 3, 4, 5],
+    };
+    ws.get_mut(&2).unwrap().handle(1, &three, freeze);
+    let (mut g, out) = Operation::grow(
+        (2, 1),
+        Config::majority(three).unwrap(),
+        1,
+        1,
+        vec![1, 2, 3, 4, 5],
+    );
+    g.set_ranking(vec![1, 2]);
+    deliver(&mut g, &mut ws, out, &[1, 2, 3]);
+    assert!(g.is_waiting());
+    let answering: [&[WorkerId]; 3] = [&[1, 2], &[1, 2, 3], &[2, 3]];
+    let mut looks = 0;
+    while g.is_waiting() {
+        let out = g.tick();
+        deliver(&mut g, &mut ws, out, answering[looks % 3]);
+        looks += 1;
+        assert!(looks <= crate::contention::PATIENCE as usize + 1);
+    }
+    assert!(ws[&2].promised() > dead);
+}

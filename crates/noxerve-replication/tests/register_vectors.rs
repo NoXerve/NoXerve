@@ -235,12 +235,14 @@ fn answer_json(a: &Answer<Vec<u8>>) -> Json {
         Answer::Moving { to } => json!({ "moving": { "to": to } }),
         Answer::Sealed {
             ballot,
+            promised,
             to,
             tag,
             value,
             lineage,
         } => json!({ "sealed": {
-            "ballot": tag_json(*ballot), "to": to, "tag": tag_json(*tag),
+            "ballot": tag_json(*ballot), "promised": tag_json(*promised), "to": to,
+            "tag": tag_json(*tag),
             "value": value_json(value.as_ref()), "lineage": lineage_json(lineage)
         } }),
     }

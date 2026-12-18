@@ -182,7 +182,7 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] Checks that the workers of a group decide admission alike and run each hold with the same parameters (items 18 and 28)
 - [ ] Bounded memory in the `SinkFence`, and floors of workers that never return collected (item 36)
 - [ ] The deterministic core finished: `calls`, `replicas`, `holds`, `blobs`, `effects` and the rest of `links` as state machines under the driver's single loop and its four interfaces, with the time lint over the whole core, so that link dials, join answers and draining count ticks
-- [ ] Protocol version 1 on the wire: a negotiated frame size, strict canonical decoding of NoxDataType, an envelope with versions that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)
+- [ ] Protocol version 1, the first stable wire format (not the envelope version in the hello, which only keeps builds that differ apart): a negotiated frame size, strict canonical decoding of NoxDataType, an envelope whose version is negotiated and that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)
 - [ ] The whole peer ID checked on relayed links, not 63 bits of it (item 30)
 - [ ] `quic://` link addresses without DNS names (item 16)
 - [ ] Bounds on the evaluation of credentials fixed by the protocol (item 24)

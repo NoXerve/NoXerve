@@ -26,6 +26,8 @@
 //!   key over all three. A client told of a set smaller than three grows
 //!   it ([`Operation::grow`]) to all three first, and then runs its
 //!   operation on, as the same operation ([`Operation::retarget`]).
+//!   With [`RegisterModel::pair`], replicas 1 and 2 used the key and only
+//!   replica 3 joined: the set of two grows, whose seals can be split.
 //! - **Network.** The requests in flight are a set: any of them can be
 //!   handled next, so every order is explored. A replica's reply reaches
 //!   its sender in the same step, which keeps the state space small: a
@@ -72,6 +74,12 @@
 //!   state;
 //! - always: a replica that lost its state answers only `Recovering` until
 //!   it recovered;
+//! - always: once a growth is **decided** (a write quorum of the old set
+//!   sealed under one ballot), a growth raises its ballot at most once
+//!   more, on answers it had before;
+//! - always: when a client is killed at any step of a growth it runs
+//!   ([`RegisterModel::kills`]), the others end what they run, with nothing
+//!   but the answers of the replicas and their own loops' ticks;
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
@@ -81,7 +89,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use noxerve_placement::WorkerId;
 use noxerve_replication::register::{
     Answer, Config, Operation, Outcome, Outgoing, Recovery, RegisterClient, RegisterDurable,
-    RegisterReplica, Request,
+    RegisterReplica, Request, Tag,
 };
 use stateright::{Model, Property};
 
@@ -118,6 +126,13 @@ pub enum RegisterMutant {
     /// The history holds one write, called when the first run starts and
     /// returned when the copy ends.
     CopiedWrite,
+    /// A replica that sealed a growth rejects a freeze or a seal it does
+    /// not take without showing its record, so growths outbid each other
+    /// after the decision.
+    HiddenSeal,
+    /// A replica answers each look of a growth that waits as if its promise
+    /// had just moved, so the wait for a growth whose owner died never ends.
+    RestlessLook,
 }
 
 /// Feeds the `Debug` form of `value` to `state`: a hash for the protocol's
@@ -216,6 +231,10 @@ struct Running {
     op: Operation<Value>,
     /// A growth the operation waits for.
     grow: Option<Operation<Value>>,
+    /// The largest ballot that growth has frozen with, and how often it
+    /// raised it once the growth was decided.
+    ballot: Tag,
+    raised: u8,
     /// Whether it runs a write a second time ([`RegisterMutant::CopiedWrite`]).
     copy: bool,
 }
@@ -274,9 +293,52 @@ pub struct World {
     regressed: bool,
     answered_while_recovering: bool,
     recovered: bool,
+    outbid: bool,
+    /// A growth's owner was killed, and whether the others then never end.
+    killed: bool,
+    stuck: bool,
+    /// The looks answered so far, counted only for
+    /// [`RegisterMutant::RestlessLook`].
+    looks: u64,
 }
 
 impl World {
+    /// Whether a growth of `from` is decided: a write quorum of it sealed
+    /// under one ballot.
+    fn decided(&self, from: &[WorkerId]) -> bool {
+        let ballots: Vec<Tag> = self
+            .replicas
+            .iter()
+            .filter_map(|r| r.replica.durable().sealed.as_ref())
+            .filter(|s| s.from == from)
+            .map(|s| s.ballot)
+            .collect();
+        ballots
+            .iter()
+            .any(|b| 2 * ballots.iter().filter(|x| *x == b).count() > from.len())
+    }
+
+    /// Notes the ballots that client `c`'s growth freezes `set` with.
+    fn freezes(&mut self, c: usize, set: &[WorkerId], out: &Outgoing<Value>) {
+        let decided = self.decided(set);
+        let Some(run) = &mut self.clients[c].running else {
+            return;
+        };
+        for (_, request) in out {
+            if let Request::Freeze { ballot, .. } = request
+                && *ballot > run.ballot
+            {
+                if run.ballot > Tag::default() && decided {
+                    run.raised += 1;
+                }
+                run.ballot = *ballot;
+            }
+        }
+        if run.raised > 1 {
+            self.outbid = true;
+        }
+    }
+
     fn insert(&mut self, e: Envelope) {
         let k = key(&e);
         if !self.net.iter().any(|(x, y)| *x == k && *y == e) {
@@ -325,7 +387,15 @@ pub enum Action {
     Restart(WorkerId),
     /// A replica restarts without its state.
     Forget(WorkerId),
+    /// A client that runs a growth is gone for good
+    /// ([`RegisterModel::kills`]).
+    Kill(WorkerId),
 }
+
+/// The rounds within which every client ends what it runs once messages
+/// arrive: a few rounds of waiting for each of the others, and the phases
+/// of a growth and of an operation after it.
+const ROUNDS_TO_END: usize = 60;
 
 /// The model's bounds.
 #[derive(Clone, Debug)]
@@ -351,6 +421,12 @@ pub struct RegisterModel {
     /// Replica 1 used the key alone and replicas 2 and 3 joined since; the
     /// first client runs on replica 1 alone.
     pub joined: bool,
+    /// Replicas 1 and 2 used the key and replica 3 joined since; the first
+    /// client runs on replicas 1 and 2 alone.
+    pub pair: bool,
+    /// One client may be killed for good, at any step of a growth it runs;
+    /// the others must then end what they run.
+    pub kills: bool,
 }
 
 const REPLICAS: [WorkerId; 3] = [1, 2, 3];
@@ -370,6 +446,8 @@ impl RegisterModel {
             mutant: RegisterMutant::None,
             copies: false,
             joined: false,
+            pair: false,
+            kills: false,
         }
     }
 
@@ -438,6 +516,10 @@ impl RegisterModel {
             .map(|r| r.grow.as_ref().unwrap_or(&r.op).id());
         w.net.retain(|(_, e)| match e.request {
             Request::Query { id: q, .. } if e.from == id => Some(q) == current,
+            // A growth's look: a freeze of the zero ballot.
+            Request::Freeze { id: q, ballot, .. } if e.from == id && ballot == Tag::default() => {
+                Some(q) == current
+            }
             _ => true,
         });
     }
@@ -473,7 +555,41 @@ impl RegisterModel {
         let node = &mut w.replicas[r];
         let before = node.replica.promised();
         let recovering = node.replica.is_recovering();
-        let reply = node.replica.handle(e.from, &set, e.request);
+        let asked = match &e.request {
+            Request::Freeze { ballot, .. } => Some(*ballot),
+            _ => None,
+        };
+        let mut reply = node.replica.handle(e.from, &set, e.request);
+        if self.mutant == RegisterMutant::RestlessLook
+            && asked == Some(Tag::default())
+            && let Answer::Query { promised, .. } = &mut reply.answer
+        {
+            w.looks += 1;
+            promised.stamp.sequence += w.looks;
+        }
+        if self.mutant == RegisterMutant::HiddenSeal
+            && let Answer::Sealed {
+                ballot,
+                promised,
+                tag,
+                ..
+            } = reply.answer
+            && Some(promised) != asked
+        {
+            let above = promised.max(ballot);
+            reply.answer = if asked == Some(Tag::default()) {
+                Answer::Query {
+                    tag,
+                    value: None,
+                    lineage: Vec::new(),
+                    adopted: false,
+                    promised: above,
+                    moving: Vec::new(),
+                }
+            } else {
+                Answer::Rejected { above }
+            };
+        }
         if node.replica.promised() < before {
             w.regressed = true;
         }
@@ -492,9 +608,12 @@ impl RegisterModel {
             match active.outcome().cloned() {
                 None => {
                     let set = active.config().replicas().to_vec();
+                    w.freezes(c, &set, &out);
                     Self::send(w, e.from, &set, out);
                 }
-                Some(Outcome::Pinned { set }) if !self.joined => Self::repin(w, c, set),
+                Some(Outcome::Pinned { set }) if !self.joined && !self.pair => {
+                    Self::repin(w, c, set)
+                }
                 Some(
                     moved @ (Outcome::Pinned { .. }
                     | Outcome::Moving { .. }
@@ -557,6 +676,9 @@ impl RegisterModel {
         let (set, out) = if set.len() < REPLICAS.len() {
             let (grow, out) = node.client.grow(REPLICAS.to_vec());
             run.grow = Some(grow);
+            run.ballot = Tag::default();
+            run.raised = 0;
+            w.freezes(c, &set, &out);
             (set, out)
         } else {
             run.grow = None;
@@ -646,6 +768,7 @@ impl Model for RegisterModel {
                 .map(|&r| ReplicaNode {
                     incarnation: 1,
                     replica: match (self.joined, r, self.mutant) {
+                        _ if self.pair => RegisterReplica::from_durable(pinned(&[1, 2]), 1),
                         (false, _, _) => RegisterReplica::from_durable(pinned(&REPLICAS), 1),
                         (true, 1, _) => RegisterReplica::from_durable(pinned(&[1]), 1),
                         (true, _, RegisterMutant::UnlearnedPin) => RegisterReplica::new(1),
@@ -660,6 +783,8 @@ impl Model for RegisterModel {
                 .map(|(c, &id)| {
                     let config = if self.shrunk == Some(c) || (self.joined && c == 0) {
                         Config::majority([REPLICAS[0]]).expect("one replica")
+                    } else if self.pair && c == 0 {
+                        Config::majority([1, 2]).expect("two replicas")
                     } else {
                         Self::config()
                     };
@@ -683,6 +808,10 @@ impl Model for RegisterModel {
             regressed: false,
             answered_while_recovering: false,
             recovered: false,
+            outbid: false,
+            killed: false,
+            stuck: false,
+            looks: 0,
         }]
     }
 
@@ -698,6 +827,9 @@ impl Model for RegisterModel {
             }
             if node.running.is_some() && w.waits_on_nothing(id) {
                 actions.push(Action::Tick(id));
+            }
+            if self.kills && !w.killed && node.running.as_ref().is_some_and(|r| r.grow.is_some()) {
+                actions.push(Action::Kill(id));
             }
         }
         for (r, node) in w.replicas.iter().enumerate() {
@@ -781,6 +913,8 @@ impl Model for RegisterModel {
                     kind,
                     op,
                     grow: None,
+                    ballot: Tag::default(),
+                    raised: 0,
                     copy: false,
                 });
                 Self::send(&mut w, id, &set, out);
@@ -821,6 +955,8 @@ impl Model for RegisterModel {
                     kind,
                     op,
                     grow: None,
+                    ballot: Tag::default(),
+                    raised: 0,
                     copy: true,
                 });
                 Self::send(&mut w, id, &set, out);
@@ -867,12 +1003,20 @@ impl Model for RegisterModel {
                     let active = run.grow.as_mut().unwrap_or(&mut run.op);
                     let out = active.tick();
                     let set = active.config().replicas().to_vec();
+                    w.freezes(c, &set, &out);
                     Self::send(&mut w, id, &set, out);
                     Self::prune(&mut w, c);
                 } else {
                     let out = w.replicas[Self::replica(id)?].recovery.as_ref()?.resend();
                     Self::send(&mut w, id, &REPLICAS, out);
                 }
+            }
+            Action::Kill(id) => {
+                let c = Self::client(id)?;
+                w.clients[c].running = None;
+                w.clients[c].next = self.scripts[c].len();
+                w.killed = true;
+                w.stuck = !self.ends(w.clone());
             }
             Action::Restart(id) => {
                 w.faults -= 1;
@@ -921,6 +1065,10 @@ impl Model for RegisterModel {
                 "a replica without its state answers nothing",
                 |_, w: &World| !w.answered_while_recovering,
             ),
+            Property::always("a decided growth is not outbid", |_, w: &World| !w.outbid),
+            Property::always("no growth waits for a dead one for ever", |_, w: &World| {
+                !w.stuck
+            }),
             Property::sometimes("every operation completes", |m: &Self, w: &World| {
                 w.history.len() == m.scripts.iter().map(Vec::len).sum::<usize>()
                     && w.history.iter().all(|c| c.op.ret.is_some())
@@ -955,6 +1103,34 @@ impl Model for RegisterModel {
 }
 
 impl RegisterModel {
+    /// Whether every client still alive ends what it runs, and what it has
+    /// left to run, if from now on every message arrives: round by round,
+    /// the messages on their way, then a tick of each client that waits for
+    /// no message.
+    fn ends(&self, mut w: World) -> bool {
+        for _ in 0..ROUNDS_TO_END {
+            let mut actions = Vec::new();
+            self.actions(&w, &mut actions);
+            actions
+                .retain(|a| matches!(a, Action::Start(_) | Action::Deliver(_) | Action::Tick(_)));
+            if actions.is_empty() {
+                return w.clients.iter().all(|c| c.running.is_none());
+            }
+            for action in actions {
+                // A message an earlier one of this round made stale is gone.
+                if let Action::Deliver(e) = &action
+                    && !w.net.iter().any(|(_, x)| x == e)
+                {
+                    continue;
+                }
+                if let Some(next) = self.next_state(&w, action) {
+                    w = next;
+                }
+            }
+        }
+        false
+    }
+
     /// A one-line description of a state, for counterexamples: each
     /// replica's incarnation, then its tag (sequence, writer), value and
     /// promise; each operation, with what it returned.

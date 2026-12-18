@@ -409,11 +409,15 @@ pub enum Answer<V> {
         /// The set the key moves to, sorted.
         to: Vec<WorkerId>,
     },
-    /// The answer to [`Request::Freeze`] from a replica that sealed a growth
-    /// of the request's set: its record of the seal.
+    /// The answer to [`Request::Freeze`], and to a [`Request::Seal`] it does
+    /// not store, from a replica that sealed a growth of the request's set:
+    /// its record of the seal.
     Sealed {
         /// The ballot the seal was stored under.
         ballot: Tag,
+        /// The largest ballot of a growth of the old set it promised: a
+        /// freeze's own ballot if it promised that one.
+        promised: Tag,
         /// The set the key moved to, sorted.
         to: Vec<WorkerId>,
         /// The value sealed, its tag and lineage.
@@ -511,6 +515,20 @@ pub struct Seal<V> {
     pub value: Option<V>,
     /// The value's lineage.
     pub lineage: Vec<Tag>,
+}
+
+impl<V: Clone> Seal<V> {
+    /// The record, as a replica answers a growth of the old set with it.
+    fn answer(&self) -> Answer<V> {
+        Answer::Sealed {
+            ballot: self.ballot,
+            promised: self.promised,
+            to: self.to.clone(),
+            tag: self.tag,
+            value: self.value.clone(),
+            lineage: self.lineage.clone(),
+        }
+    }
 }
 
 impl<V> Default for RegisterDurable<V> {
@@ -740,20 +758,17 @@ impl<V: Clone> RegisterReplica<V> {
             // growth of it from its record.
             if let Some(seal) = d.sealed.as_mut().filter(|s| s.from == set) {
                 match request {
+                    // It shows the record whatever the ballot: the growth
+                    // may be decided, and then needs no ballot.
                     Request::Freeze { ballot, .. } => {
                         if ballot > seal.ballot && ballot >= seal.promised {
                             seal.promised = ballot;
-                            return Answer::Sealed {
-                                ballot: seal.ballot,
-                                to: seal.to.clone(),
-                                tag: seal.tag,
-                                value: seal.value.clone(),
-                                lineage: seal.lineage.clone(),
-                            };
                         }
-                        return Answer::Rejected {
-                            above: seal.promised.max(seal.ballot),
-                        };
+                        return seal.answer();
+                    }
+                    // The seal it stored, sent again.
+                    Request::Seal { ballot, .. } if ballot == seal.ballot => {
+                        return Answer::Stored;
                     }
                     Request::Seal {
                         ballot,
@@ -764,9 +779,7 @@ impl<V: Clone> RegisterReplica<V> {
                         ..
                     } => {
                         if ballot < seal.promised || ballot < seal.ballot {
-                            return Answer::Rejected {
-                                above: seal.promised.max(seal.ballot),
-                            };
+                            return seal.answer();
                         }
                         if seal.to == to && seal.tag == tag {
                             // The same move, completed by a later growth:
@@ -855,6 +868,8 @@ impl<V: Clone> RegisterReplica<V> {
                 }
                 Answer::Stored
             }
+            // A growth's look: it reads, and promises nothing.
+            Request::Freeze { ballot, .. } if ballot == Tag::default() => query(d),
             // A growth's promise is a prepare's, and also freezes.
             Request::Freeze { ballot, to, .. } if ballot > d.tag && ballot >= d.promised => {
                 d.promised = ballot;
@@ -1128,6 +1143,9 @@ enum Refusal {
 struct Answers<V> {
     recovered: BTreeMap<WorkerId, Incarnation>,
     current: BTreeMap<WorkerId, Seen<V>>,
+    /// For a growth, in any phase: the ballot each replica of the old set
+    /// last sealed under, with the incarnation that said so.
+    seals: BTreeMap<WorkerId, (Incarnation, Tag)>,
 }
 
 impl<V: Clone> Answers<V> {
@@ -1141,6 +1159,8 @@ impl<V: Clone> Answers<V> {
         let recovered = &self.recovered;
         self.current
             .retain(|w, s| recovered.get(w).is_none_or(|r| s.incarnation >= *r));
+        self.seals
+            .retain(|w, (inc, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
         recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
     }
 
@@ -1217,6 +1237,9 @@ pub struct Operation<V> {
     ranking: Ranking,
     /// The round of a higher-ranked proposer it waits for.
     waiting: Option<Wait<Tag>>,
+    /// What a growth's looks last showed of each replica of the old set: its
+    /// promise, and the ballot it sealed under.
+    looked: BTreeMap<WorkerId, (Tag, Option<Tag>)>,
     outcome: Option<Outcome<V>>,
     /// The replicas that refused the current phase, and why.
     refused: BTreeMap<WorkerId, Refusal>,
@@ -1258,6 +1281,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             answers: Answers {
                 recovered: BTreeMap::new(),
                 current: BTreeMap::new(),
+                seals: BTreeMap::new(),
             },
             above: Tag::default(),
             ballot: Tag::default(),
@@ -1268,6 +1292,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             store: (Tag::default(), None, Vec::new()),
             ranking: Ranking::default(),
             waiting: None,
+            looked: BTreeMap::new(),
             outcome: None,
             refused: BTreeMap::new(),
             lagging: BTreeSet::new(),
@@ -1412,6 +1437,14 @@ impl<V: Clone + PartialEq> Operation<V> {
     pub fn resend(&self) -> Outgoing<V> {
         let request = match self.phase {
             Phase::Done => return Vec::new(),
+            // A growth looks with a freeze of the zero ballot, which no
+            // replica promises: a sealed one answers with its record.
+            Phase::Wait if let Kind::Grow { to } = &self.kind => Request::Freeze {
+                id: self.id,
+                epoch: self.epoch,
+                ballot: Tag::default(),
+                to: to.clone(),
+            },
             Phase::Query | Phase::Wait => Request::Query {
                 id: self.id,
                 epoch: self.epoch,
@@ -1503,14 +1536,6 @@ impl<V: Clone + PartialEq> Operation<V> {
             }
             if is_strict_subset(set, &self.config.replicas) {
                 self.lagging.insert(from);
-            }
-            // A growth that waits for another one's round learns that a
-            // replica sealed: it goes on, and its freeze finds the record.
-            if self.phase == Phase::Wait
-                && matches!(self.kind, Kind::Grow { .. })
-                && is_strict_subset(&self.config.replicas, set)
-            {
-                return self.prepare();
             }
         }
         self.refused.insert(from, refusal);
@@ -1657,11 +1682,66 @@ impl<V: Clone + PartialEq> Operation<V> {
     fn rejected(&mut self, above: Tag) -> Outgoing<V> {
         self.above = self.above.max(above);
         if self.yields_to(&above) {
-            self.waiting = Some(Wait::new(above));
-            self.id.attempt += 1;
-            return self.enter(Phase::Wait);
+            return self.wait(above);
         }
         self.prepare()
+    }
+
+    /// Waits for the round of `ballot`.
+    fn wait(&mut self, ballot: Tag) -> Outgoing<V> {
+        self.waiting = Some(Wait::new(ballot));
+        self.looked.clear();
+        self.id.attempt += 1;
+        self.enter(Phase::Wait)
+    }
+
+    /// Takes in that replica `from` sealed under `ballot`. Returns whether
+    /// the growth is decided: a write quorum of the old set sealed under
+    /// that ballot, so every later round could only choose the same move.
+    fn seals(&mut self, from: WorkerId, incarnation: Incarnation, ballot: Tag) -> bool {
+        let seals = &mut self.answers.seals;
+        seals.insert(from, (incarnation, ballot));
+        let same = seals.values().filter(|(_, b)| *b == ballot).count();
+        same >= self.config.quorum.write()
+    }
+
+    /// The growth is decided: nothing completes on the old set any more.
+    /// Installs what it sealed on the new set.
+    fn install(&mut self) -> Outgoing<V> {
+        let Ok(to) = Config::majority(self.seal_to.iter().copied()) else {
+            return Vec::new();
+        };
+        self.from = std::mem::replace(&mut self.config, to).replicas;
+        self.waiting = None;
+        self.id.attempt += 1;
+        self.enter(Phase::Install)
+    }
+
+    /// A read quorum of the old set answered a growth's look, and shows no
+    /// decision. Bids if the round it waits for stored its value, or is no
+    /// round of a proposer that goes first; else goes on waiting, and
+    /// counts the look only if it showed no change.
+    fn undecided(&mut self, mut w: Wait<Tag>) -> Outgoing<V> {
+        let current = self.answers.current.values();
+        let stored = current.map(|s| s.tag).max().unwrap_or_default();
+        let promised = self.answers.promised();
+        let next = w.polled(stored, promised, |b| self.yields_to(b));
+        if next == Next::Bid || !self.yields_to(&w.ballot()) {
+            return self.prepare();
+        }
+        // Each replica is compared with itself only: which of them answered
+        // a look says nothing about the round.
+        let mut moved = false;
+        for (&replica, seen) in &self.answers.current {
+            let state = (seen.promised, seen.sealed.as_ref().map(|(b, _)| *b));
+            let before = self.looked.insert(replica, state);
+            moved |= before.is_some_and(|b| b != state);
+        }
+        if moved {
+            w.moved();
+        }
+        self.waiting = Some(w);
+        Vec::new()
     }
 
     /// Handles a reply from replica `from`. Returns the requests to send
@@ -1725,6 +1805,18 @@ impl<V: Clone + PartialEq> Operation<V> {
                 }
             }
             (Phase::Prepare | Phase::Store, Answer::Rejected { above }) => self.rejected(above),
+            // A replica that sealed nothing answers a growth's look.
+            (Phase::Wait, Answer::Query { tag, promised, .. })
+                if matches!(self.kind, Kind::Grow { .. }) =>
+            {
+                self.above = self.above.max(tag).max(promised);
+                let seen = Seen {
+                    tag,
+                    promised,
+                    ..Seen::stored(incarnation)
+                };
+                self.looks(from, seen)
+            }
             (
                 Phase::Query | Phase::Wait,
                 Answer::Query {
@@ -1782,45 +1874,56 @@ impl<V: Clone + PartialEq> Operation<V> {
                 self.decide()
             }
             (
-                Phase::Prepare,
+                Phase::Prepare | Phase::Store | Phase::Wait,
                 Answer::Sealed {
                     ballot,
+                    promised,
                     to,
                     tag,
                     value,
                     lineage,
                 },
             ) if matches!(self.kind, Kind::Grow { .. }) => {
-                self.above = self.above.max(tag).max(ballot);
+                self.above = self.above.max(tag).max(ballot).max(promised);
+                if self.seals(from, incarnation, ballot) {
+                    self.seal_to = to;
+                    self.store = (tag, value, lineage);
+                    return self.install();
+                }
                 let seen = Seen {
                     incarnation,
                     tag,
                     value,
                     lineage,
                     adopted: false,
-                    promised: Tag::default(),
+                    promised: promised.max(ballot),
                     sealed: Some((ballot, to)),
                 };
-                self.answers.current.insert(from, seen);
-                if self.answers.current.len() < quorum.read() {
-                    return Vec::new();
+                match self.phase {
+                    Phase::Wait => self.looks(from, seen),
+                    Phase::Prepare if promised == self.ballot => {
+                        self.answers.current.insert(from, seen);
+                        if self.answers.current.len() < quorum.read() {
+                            return Vec::new();
+                        }
+                        self.decide()
+                    }
+                    // Another round passed this one: it looks at the whole
+                    // old set before it bids, as that round may have decided
+                    // the growth.
+                    _ => self.wait(promised.max(ballot)),
                 }
-                self.decide()
             }
             (Phase::Store, Answer::Stored) => {
                 self.answers.current.insert(from, Seen::stored(incarnation));
+                if matches!(self.kind, Kind::Grow { .. }) {
+                    return match self.seals(from, incarnation, self.ballot) {
+                        true => self.install(),
+                        false => Vec::new(),
+                    };
+                }
                 if self.answers.current.len() < quorum.write() {
                     return Vec::new();
-                }
-                if matches!(self.kind, Kind::Grow { .. }) {
-                    // A write quorum of the old set is sealed: nothing
-                    // completes on it any more. Install on the new set.
-                    let Ok(to) = Config::majority(self.seal_to.iter().copied()) else {
-                        return Vec::new();
-                    };
-                    self.from = std::mem::replace(&mut self.config, to).replicas;
-                    self.id.attempt += 1;
-                    return self.enter(Phase::Install);
                 }
                 self.finish();
                 Vec::new()
@@ -1833,6 +1936,18 @@ impl<V: Clone + PartialEq> Operation<V> {
                 Vec::new()
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// Replica `from` answered a growth's look with `seen`.
+    fn looks(&mut self, from: WorkerId, seen: Seen<V>) -> Outgoing<V> {
+        self.answers.current.insert(from, seen);
+        if self.answers.current.len() < self.config.quorum.read() {
+            return Vec::new();
+        }
+        match self.waiting {
+            Some(w) => self.undecided(w),
+            None => self.prepare(),
         }
     }
 

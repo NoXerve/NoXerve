@@ -452,6 +452,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         sealed_from: vec![10],
                         answer: RegisterAnswer::Sealed {
                             ballot: tag(4, 3, 20),
+                            promised: tag(4, 5, 30),
                             to: vec![10, 20, 30],
                             tag: tag(4, 2, 10),
                             value: Some(vec![1, 2]),

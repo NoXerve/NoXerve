@@ -192,6 +192,9 @@ pub(crate) struct Replicas {
     pins: Mutex<HashMap<RegisterKey, Vec<WorkerId>>>,
     /// Per register key, the turn of its one decision at a time.
     turns: Mutex<HashMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// The turn of each key's growths from this worker: one runs at a time,
+    /// and the operations that need it wait for what it gives.
+    growths: Mutex<HashMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
     /// The keys whose register replica is recovering.
     restoring: Mutex<HashSet<(String, Vec<u8>)>>,
     /// The watches this worker serves and runs.
@@ -327,6 +330,7 @@ impl Replicas {
             storing: Mutex::new(()),
             pins: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
+            growths: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
             watches: Watches::default(),
         }
@@ -1030,11 +1034,36 @@ impl Replicas {
         let client = (self.me, self.incarnation);
         let mut set = self.register_set(mesh, name, key);
         let mut op: Option<Operation<Vec<u8>>> = None;
+        // Where a growth under way moves the key, as a replica said.
+        let mut moving: Option<Vec<WorkerId>> = None;
         for _ in 0..=MOVES {
+            let to = self.growth(mesh, name, key, &set).or(moving.take());
+            let turn = to.as_ref().map(|_| {
+                let mut growths = self.growths.lock().expect("growths lock");
+                growths.entry(k.clone()).or_default().clone()
+            });
+            let _growing = match &turn {
+                None => None,
+                Some(turn) => {
+                    let Ok(growing) = mesh.driver.within(deadline, turn.lock()).await else {
+                        return Err(Failure::new(
+                            FailureKind::Timeout,
+                            format!("a growth of the replicas of [state.{name}] did not end"),
+                        ));
+                    };
+                    // Another operation's growth moved the key meanwhile.
+                    let now = self.register_set(mesh, name, key);
+                    if now != set {
+                        set = now;
+                        continue;
+                    }
+                    Some(growing)
+                }
+            };
             let config = Self::config_of(name, &set)?;
             let epoch = self.fence(mesh, name, key, &config, deadline).await?;
             let ranking = self.ranking(mesh, name, key, &set);
-            let (running, out) = if let Some(to) = self.growth(mesh, name, key, &set) {
+            let (running, out) = if let Some(to) = to {
                 let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
                 let (mut grow, out) = Operation::grow(client, config, epoch, op_no, to);
                 grow.set_ranking(ranking);
@@ -1068,6 +1097,9 @@ impl Replicas {
             running.set_ranking(self.ranking(mesh, name, key, &set));
             match self.drive(mesh, name, key, running, out, deadline).await? {
                 outcome @ (Outcome::Pinned { .. } | Outcome::Moving { .. }) => {
+                    if let Outcome::Moving { to } = &outcome {
+                        moving = Some(to.clone());
+                    }
                     set = self.moved(mesh, &k, outcome, &set);
                 }
                 Outcome::Conflict => {
@@ -2298,12 +2330,14 @@ fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
             Answer::Moving { to } => RegisterAnswer::Moving { to },
             Answer::Sealed {
                 ballot,
+                promised,
                 to,
                 tag,
                 value,
                 lineage: l,
             } => RegisterAnswer::Sealed {
                 ballot: tag_to_wire(ballot),
+                promised: tag_to_wire(promised),
                 to,
                 tag: tag_to_wire(tag),
                 value,
@@ -2362,12 +2396,14 @@ fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
             RegisterAnswer::Moving { to } => Answer::Moving { to },
             RegisterAnswer::Sealed {
                 ballot,
+                promised,
                 to,
                 tag,
                 value,
                 lineage: l,
             } => Answer::Sealed {
                 ballot: tag_from_wire(ballot),
+                promised: tag_from_wire(promised),
                 to,
                 tag: tag_from_wire(tag),
                 value,
@@ -2666,6 +2702,74 @@ mod tests {
         );
         let promised = open(2).registers.lock().unwrap()[&k].register.promised();
         assert_eq!(promised, ballot(5));
+    }
+
+    /// Operations of one worker that all need a key's set to grow run one
+    /// growth: the others wait for the set it gives, so the worker freezes
+    /// the old set once, and never again after the seal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_runs_one_growth_of_a_key_at_a_time() {
+        let build = || {
+            crate::Worker::builder("org.example.growth")
+                .admit_any()
+                .register("r")
+        };
+        let first = build().start().await.unwrap();
+        let one = noxerve_datatype::Value::Int(1);
+        first
+            .register("r")
+            .unwrap()
+            .compare_and_set(b"k", None, Some(&one), vec![])
+            .await
+            .unwrap();
+        let mut joined = Vec::new();
+        for _ in 0..2 {
+            let w = build()
+                .join(first.addrs()[0].clone())
+                .start()
+                .await
+                .unwrap();
+            w.view_complete().await;
+            while w.is_catching_up() {
+                tokio::task::yield_now().await;
+            }
+            joined.push(w);
+        }
+        let second = &joined[0];
+        while second.peers().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+        let register = Arc::new(second.register("r").unwrap());
+        let writes = (0..8).map(|i| {
+            let register = register.clone();
+            tokio::spawn(async move {
+                let value = noxerve_datatype::Value::Int(i);
+                let swap = register.compare_and_set(b"k", None, Some(&value), vec![]);
+                swap.await.unwrap();
+            })
+        });
+        for write in writes.collect::<Vec<_>>() {
+            write.await.unwrap();
+        }
+        let k = ("r".to_string(), b"k".to_vec());
+        let mesh = first.mesh();
+        let held = mesh.state.registers.lock().unwrap()[&k]
+            .register
+            .durable()
+            .clone();
+        let seal = held.sealed.expect("the key's set grew");
+        assert_eq!(seal.from, [first.id()]);
+        assert_eq!(seal.ballot.writer, second.id());
+        assert_eq!(seal.promised, seal.ballot, "frozen again after the seal");
+        assert_eq!(
+            seal.ballot.stamp.sequence,
+            seal.tag.stamp.sequence + 1,
+            "frozen more than once before the seal"
+        );
+        for w in joined {
+            w.shutdown().await;
+        }
+        first.shutdown().await;
     }
 
     #[test]

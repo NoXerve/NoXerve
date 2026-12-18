@@ -59,10 +59,12 @@ fn trace(m: &RegisterModel, path: Path<World, Action>) -> String {
     out
 }
 
-const SAFETY: [&str; 3] = [
+const SAFETY: [&str; 5] = [
     "the history is linearizable",
     "no replica's promise goes down",
     "a replica without its state answers nothing",
+    "a decided growth is not outbid",
+    "no growth waits for a dead one for ever",
 ];
 
 fn failures(m: &RegisterModel, c: &impl Checker<RegisterModel>) {
@@ -276,8 +278,92 @@ fn a_key_used_alone_grows_linearizably() {
     );
 }
 
+/// A key that replicas 1 and 2 used, with replica 3 joined since: its set
+/// grows from two, so a growth's seals reach one replica before the other,
+/// and a rival can freeze between them. Once both sealed under one ballot,
+/// no growth outbids the decision.
+#[test]
+fn a_key_used_by_two_grows_once() {
+    check(
+        "a key used by two, a write on them and a read over three",
+        RegisterModel {
+            pair: true,
+            max_number: 3,
+            ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], 0, 0)
+        },
+        &["every operation completes"],
+    );
+}
+
+/// A growth whose owner is killed, at every step it can be at: the other
+/// growths, which may wait for it, all end.
+#[test]
+fn a_growth_ends_when_the_owner_of_another_dies() {
+    check(
+        "a key used by two, two reads over three, one killed at any step",
+        RegisterModel {
+            pair: true,
+            kills: true,
+            max_number: 3,
+            ..RegisterModel::new([vec![Script::Read], vec![Script::Read]], 0, 0)
+        },
+        &["every operation completes"],
+    );
+}
+
+/// A wait that every look extends never ends once the owner is dead.
+#[test]
+fn a_wait_must_not_be_extended_for_ever() {
+    finds(
+        SAFETY[4],
+        RegisterModel {
+            pair: true,
+            kills: true,
+            mutant: RegisterMutant::RestlessLook,
+            max_number: 6,
+            ..RegisterModel::new([vec![Script::Read], vec![Script::Read]], 0, 0)
+        },
+    );
+}
+
+/// Replicas that hide their seal from a growth whose ballot is too low let
+/// growths outbid each other although the move is decided.
+#[test]
+fn a_sealed_replica_must_show_its_record() {
+    finds(
+        SAFETY[3],
+        RegisterModel {
+            pair: true,
+            mutant: RegisterMutant::HiddenSeal,
+            max_number: 6,
+            ..RegisterModel::new(
+                [vec![Script::Write], vec![Script::Read], vec![Script::Read]],
+                0,
+                0,
+            )
+        },
+    );
+}
+
 #[test]
 fn random_runs_of_growth_are_linearizable() {
+    walk(
+        "a key used by two, three clients, writes, compare-and-sets and reads, 3 faults",
+        RegisterModel {
+            pair: true,
+            max_number: 8,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Write, Script::Read],
+                    vec![Script::Cas, Script::Read],
+                    vec![Script::Read, Script::Write],
+                ],
+                3,
+                0,
+            )
+        },
+        5,
+    );
     walk(
         "a key used alone, three clients, writes, compare-and-sets and reads, 3 faults",
         RegisterModel {
@@ -311,17 +397,22 @@ fn a_joiner_must_learn_the_pin_first() {
 
 /// Finds a counterexample to linearizability in `m`.
 fn finds_a_bug(m: RegisterModel) {
+    finds(SAFETY[0], m);
+}
+
+/// Finds a counterexample to `property` in `m`.
+fn finds(property: &'static str, m: RegisterModel) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
     let c = m
         .clone()
         .checker()
         .threads(threads())
-        .finish_when(HasDiscoveries::AnyOf([SAFETY[0]].into()))
+        .finish_when(HasDiscoveries::AnyOf([property].into()))
         .spawn_bfs()
         .join();
     let path = c
-        .discovery(SAFETY[0])
+        .discovery(property)
         .expect("the model finds the planted bug");
     eprintln!(
         "{:?}, {} states, {:.1?}:\n{}",
@@ -401,4 +492,47 @@ fn a_failed_store_must_keep_the_old_state() {
         mutant: RegisterMutant::ForgottenPromise,
         ..RegisterModel::new([vec![Script::Write, Script::Read], vec![Script::Cas]], 1, 0)
     });
+}
+
+#[test]
+fn tmp_sizes() {
+    let pair = |scripts: [Vec<Script>; 2], max_number, kills| RegisterModel {
+        pair: true,
+        kills,
+        max_number,
+        ..RegisterModel::new(scripts, 0, 0)
+    };
+    for (name, m) in [
+        (
+            "read read 1",
+            pair([vec![Script::Read], vec![Script::Read]], 1, true),
+        ),
+        (
+            "read read 2",
+            pair([vec![Script::Read], vec![Script::Read]], 2, true),
+        ),
+        (
+            "write read 2",
+            pair([vec![Script::Write], vec![Script::Read]], 2, true),
+        ),
+        (
+            "read read 3",
+            pair([vec![Script::Read], vec![Script::Read]], 3, true),
+        ),
+    ] {
+        let at = Instant::now();
+        let c = m
+            .checker()
+            .threads(4)
+            .target_state_count(6_000_000)
+            .spawn_bfs()
+            .join();
+        eprintln!(
+            "SIZE {name}: {} states, {:?}, done {}, found {:?}",
+            c.unique_state_count(),
+            at.elapsed(),
+            c.is_done(),
+            c.discoveries().keys().collect::<Vec<_>>()
+        );
+    }
 }
