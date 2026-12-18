@@ -24,7 +24,11 @@ use noxerve_placement::WorkerId;
 
 use super::pins::{Input, Object, Output, PinnedSet, Pins};
 
+/// How many workers take part, unless a group is there already.
 const N: WorkerId = 3;
+
+/// How many replicas an object declares.
+const REPLICAS: usize = 3;
 
 /// What a run may do besides, and the bugs planted in it.
 #[derive(Clone, Copy, Default)]
@@ -44,6 +48,19 @@ struct Rules {
     /// None joins before every worker that caught up is in the view of
     /// every other one that did.
     all_in_view: bool,
+    /// The links between workers 1 and 4 and workers 2 and 3 are cut once,
+    /// at any step from the join of worker 4 on, and mended at any later
+    /// one, or never.
+    cut: bool,
+}
+
+/// The links between workers 1 and 4 and workers 2 and 3.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Links {
+    #[default]
+    Whole,
+    Cut,
+    Mended,
 }
 
 /// A member's answer to a question of a worker that catches up.
@@ -77,6 +94,9 @@ struct World {
     net: BTreeSet<(WorkerId, WorkerId, Answer)>,
     /// How often workers went down.
     downs: u8,
+    /// How many workers take part.
+    workers: WorkerId,
+    links: Links,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +125,8 @@ enum Step {
         member: WorkerId,
     },
     Down(WorkerId),
+    Cut,
+    Mend,
     /// A worker that went down starts again, and joins through `by`, or is
     /// alone if that is itself.
     Back {
@@ -117,22 +139,45 @@ fn object() -> Object {
     Object::Hold("h".into())
 }
 
-/// The first one of one or two workers in the order `rank`, or all three.
-fn placed(rank: [WorkerId; 3], base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
-    if base.len() == 3 {
-        return base.iter().copied().collect();
-    }
-    rank.iter()
-        .copied()
-        .filter(|w| base.contains(w))
-        .take(1)
-        .collect()
+/// The first one of one or two workers in the order `rank`, or the first
+/// three of more.
+fn placed(rank: &[WorkerId], base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
+    let k = if base.len() < REPLICAS { 1 } else { REPLICAS };
+    assert!(rank.len() == N as usize || k == REPLICAS, "{base:?}");
+    let first = rank.iter().copied().filter(|w| base.contains(w)).take(k);
+    first.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 impl World {
     fn new() -> Self {
-        let mut w = World::default();
+        let mut w = World {
+            workers: N,
+            ..World::default()
+        };
         w.start(1, 1, vec![]);
+        w
+    }
+
+    /// Workers 1, 2 and 3 caught up, all in view of each other, and used
+    /// nothing yet; worker 4 takes part besides.
+    fn group_of_three(links: Links) -> Self {
+        let mut w = World {
+            workers: 4,
+            links,
+            ..World::default()
+        };
+        for id in [3, 2, 1] {
+            w.start(1, 1, vec![]);
+            let mut node = w.up.remove(&1).expect("started");
+            node.pins = Pins::new(id, 1);
+            node.pins.restore([1, 2, 3], false);
+            node.by = id;
+            w.up.insert(id, node);
+        }
+        for id in 1..=3 {
+            w.input(id, Input::View(vec![1, 2, 3]));
+            w.input(id, Input::Complete);
+        }
         w
     }
 
@@ -187,6 +232,12 @@ impl World {
         }
     }
 
+    /// Whether the links between `a` and `b` hold.
+    fn reach(&self, a: WorkerId, b: WorkerId) -> bool {
+        let side = |w| w == 1 || w == 4;
+        self.links != Links::Cut || side(a) == side(b)
+    }
+
     fn views(&self, at: WorkerId, who: WorkerId) -> bool {
         self.up[&at].pins.sees(who)
     }
@@ -203,12 +254,17 @@ impl World {
 
     fn steps(&self, rules: Rules) -> Vec<Step> {
         let mut steps = Vec::new();
-        for id in 2..=N {
+        match self.links {
+            Links::Whole if rules.cut && self.up.contains_key(&4) => steps.push(Step::Cut),
+            Links::Cut if rules.cut => steps.push(Step::Mend),
+            _ => {}
+        }
+        for id in 2..=self.workers {
             if self.up.contains_key(&id) || !self.may_join(id, rules) {
                 continue;
             }
             for (&by, n) in &self.up {
-                if !n.down && n.complete {
+                if !n.down && n.complete && self.reach(id, by) {
                     steps.push(Step::Join { id, by });
                 }
             }
@@ -234,13 +290,21 @@ impl World {
                 if who == id {
                     continue;
                 }
+                if !self.reach(id, who) {
+                    if self.views(id, who) {
+                        steps.push(Step::Leave { at: id, who });
+                    }
+                    continue;
+                }
                 let told = self
                     .up
                     .iter()
                     .any(|(&v, _)| v != who && self.views(id, v) && self.views(v, who));
                 let joins = other.by == id;
                 let answered = n.by == who && self.views(who, id);
-                if !other.down && !self.views(id, who) && (joins || answered || told) {
+                // Workers cut off from each other meet again.
+                let met = self.links == Links::Mended && n.pins.universe().contains(&who);
+                if !other.down && !self.views(id, who) && (joins || answered || told || met) {
                     steps.push(Step::Enter { at: id, who });
                 }
                 if other.down && self.views(id, who) {
@@ -261,6 +325,7 @@ impl World {
                     Some((set, granted)) => {
                         for &m in set {
                             if !granted.contains(&m)
+                                && self.reach(id, m)
                                 && self
                                     .up
                                     .get(&m)
@@ -283,7 +348,7 @@ impl World {
         steps
     }
 
-    fn take(&self, step: Step, rank: [WorkerId; 3], rules: Rules) -> World {
+    fn take(&self, step: Step, rank: &'static [WorkerId], rules: Rules) -> World {
         let mut w = self.clone();
         match step {
             Step::Join { id, by } => {
@@ -375,6 +440,8 @@ impl World {
                     n.asking = None;
                 }
             }
+            Step::Cut => w.links = Links::Cut,
+            Step::Mend => w.links = Links::Mended,
             Step::Down(id) => {
                 w.node(id).down = true;
                 w.downs += 1;
@@ -413,11 +480,11 @@ impl World {
 
     /// The world without what no later step reads, so that worlds that
     /// differ only in it are visited once.
-    fn reduced(mut self) -> World {
+    fn reduced(mut self, rules: Rules) -> World {
         let up = &self.up;
         self.net
             .retain(|(from, to, _)| !up[to].down && up[to].pins.asks(*from));
-        let done = up.len() == N as usize
+        let done = up.len() == self.workers as usize
             && up.values().all(|n| match n.down {
                 true => !n.pins.is_catching_up(),
                 false => n.pins.is_settled(),
@@ -428,6 +495,12 @@ impl World {
             .filter(|(id, n)| n.complete && self.views(n.by, **id) && self.views(**id, n.by))
             .map(|(&id, _)| id)
             .collect();
+        // From here on the links only keep workers from granting: a world
+        // in which they are mended has every step of one in which they are
+        // cut, or may be.
+        if done && rules.cut {
+            self.links = Links::Mended;
+        }
         for (id, n) in &mut self.up {
             n.pins.forget_catch_up();
             if met.contains(id) {
@@ -467,9 +540,12 @@ struct Seen {
     by: BTreeMap<u64, u32>,
     /// The world before, and which of its steps led here.
     first: Vec<(u32, u32)>,
+    /// Every world before, unless the links are cut: then no test asks
+    /// which worlds are stuck.
     before: Vec<Vec<u32>>,
-    rank: [WorkerId; 3],
+    rank: &'static [WorkerId],
     rules: Rules,
+    start: World,
 }
 
 impl Seen {
@@ -482,30 +558,36 @@ impl Seen {
             picks.push(pick);
             i = before;
         }
-        let mut world = World::new();
+        let mut world = self.start.clone();
         let mut way = Vec::new();
         for pick in picks.into_iter().rev() {
             let step = world.steps(self.rules).swap_remove(pick as usize);
-            world = world.take(step.clone(), self.rank, self.rules).reduced();
+            world = world
+                .take(step.clone(), self.rank, self.rules)
+                .reduced(self.rules);
             way.push(step);
         }
         way
     }
 }
 
-fn search(rank: [WorkerId; 3], rules: Rules) -> Found {
+fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
+    search_from(World::new(), rank, rules)
+}
+
+fn search_from(first: World, rank: &'static [WorkerId], rules: Rules) -> Found {
     let print = |w: &World| {
         let mut h = DefaultHasher::new();
         w.hash(&mut h);
         h.finish()
     };
-    let first = World::new();
     let mut seen = Seen {
         by: BTreeMap::from([(print(&first), 0)]),
         first: vec![(0, 0)],
         before: vec![Vec::new()],
         rank,
         rules,
+        start: first.clone(),
     };
     let mut queue = VecDeque::from([first]);
     let mut done: Vec<u32> = Vec::new();
@@ -517,27 +599,32 @@ fn search(rank: [WorkerId; 3], rules: Rules) -> Found {
             found.split = Some(seen.way(at));
             return found;
         }
-        if w.up.len() == N as usize && w.up.values().all(|n| n.used.is_some()) {
+        if w.up.len() == w.workers as usize && w.up.values().all(|n| n.used.is_some()) {
             done.push(at);
         }
         for (pick, step) in (0..).zip(w.steps(rules)) {
-            let next = w.take(step, rank, rules).reduced();
+            let next = w.take(step, rank, rules).reduced(rules);
             let to = match seen.by.entry(print(&next)) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
                     let to = seen.first.len() as u32;
                     e.insert(to);
                     seen.first.push((at, pick));
-                    seen.before.push(Vec::new());
+                    seen.before.extend((!rules.cut).then(Vec::new));
                     queue.push_back(next);
                     to
                 }
             };
-            seen.before[to as usize].push(at);
+            if !rules.cut {
+                seen.before[to as usize].push(at);
+            }
         }
         at += 1;
     }
     found.all_used = !done.is_empty();
+    if rules.cut {
+        return found;
+    }
     let mut ends = vec![false; seen.first.len()];
     while let Some(w) = done.pop() {
         if !std::mem::replace(&mut ends[w as usize], true) {
@@ -557,9 +644,9 @@ fn downs() -> u8 {
 
 /// Whom placement ranks first, second and third. Workers 2 and 3 do the
 /// same steps, so their places are not exchanged.
-const RANKS: [[WorkerId; 3]; 3] = [[1, 2, 3], [2, 1, 3], [2, 3, 1]];
+const RANKS: [&[WorkerId]; 3] = [&[1, 2, 3], &[2, 1, 3], &[2, 3, 1]];
 
-fn one_set_in_every_order(rank: [WorkerId; 3]) {
+fn one_set_in_every_order(rank: &'static [WorkerId]) {
     let found = search(rank, Rules::default());
     assert!(found.split.is_none(), "two sets: {:#?}", found.split);
     assert!(found.stuck.is_none(), "stuck: {:#?}", found.stuck);
@@ -570,7 +657,7 @@ fn one_set_in_every_order(rank: [WorkerId; 3]) {
 /// object on one set. A joiner ranks first here, and the founder second.
 #[test]
 fn one_set_in_every_order_if_a_joiner_ranks_first() {
-    one_set_in_every_order([2, 1, 3]);
+    one_set_in_every_order(&[2, 1, 3]);
 }
 
 /// The same for every other placement. Runs with the nightly protocol
@@ -578,8 +665,8 @@ fn one_set_in_every_order_if_a_joiner_ranks_first() {
 #[test]
 #[ignore = "hundreds of thousands of states each"]
 fn one_set_in_every_order_if_the_founder_ranks_first_or_last() {
-    one_set_in_every_order([1, 2, 3]);
-    one_set_in_every_order([2, 3, 1]);
+    one_set_in_every_order(&[1, 2, 3]);
+    one_set_in_every_order(&[2, 3, 1]);
 }
 
 /// A planted bug: a worker that answers without adding the asker to its
@@ -590,7 +677,7 @@ fn a_worker_that_forgets_its_asker_is_found() {
         forget_asker: true,
         ..Rules::default()
     };
-    assert!(search([2, 1, 3], rules).split.is_some());
+    assert!(search(&[2, 1, 3], rules).split.is_some());
 }
 
 /// A planted bug: joiners that do not hear of each other.
@@ -600,7 +687,7 @@ fn joiners_that_do_not_hear_of_each_other_are_found() {
         name_nobody: true,
         ..Rules::default()
     };
-    assert!(search([2, 1, 3], rules).split.is_some());
+    assert!(search(&[2, 1, 3], rules).split.is_some());
 }
 
 /// What stays open (protocol.md, section 13, item 26): a worker uses the
@@ -612,7 +699,7 @@ fn a_worker_that_joins_while_the_only_pinner_is_down_is_the_gap_left() {
         downs: 1,
         ..Rules::default()
     };
-    let way = search([2, 1, 3], rules).split.expect("the gap");
+    let way = search(&[2, 1, 3], rules).split.expect("the gap");
     assert!(way.iter().any(|s| matches!(s, Step::Down(2))), "{way:#?}");
 }
 
@@ -627,7 +714,7 @@ fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
         one_at_a_time: true,
         ..Rules::default()
     };
-    let way = search([2, 1, 3], rules).split.expect("the gap");
+    let way = search(&[2, 1, 3], rules).split.expect("the gap");
     let back = way.iter().position(|s| matches!(s, Step::Back { .. }));
     let join = way.iter().rposition(|s| matches!(s, Step::Join { .. }));
     assert!(back.is_some() && back < join, "{way:#?}");
@@ -652,5 +739,48 @@ fn no_worker_down_splits_a_set_if_none_joins_meanwhile() {
         let found = search(rank, rules);
         eprintln!("{rank:?}: {} states", found.states);
         assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
+    }
+}
+
+/// Three workers do not close the gap. Workers 2 and 3 are cut off, and
+/// worker 4 joins through worker 1, which no longer has them in view: 1
+/// and 4 are a quorum of the set placed over all four, and 2 and 3 one of
+/// the set placed over the three they know of.
+#[test]
+fn a_worker_that_joins_the_smaller_side_of_a_cut_splits_a_set() {
+    let first = World::group_of_three(Links::Cut);
+    let found = search_from(first, &[1, 4, 2, 3], Rules::default());
+    let way = found.split.expect("the gap");
+    let leaves = way
+        .iter()
+        .filter(|s| matches!(s, Step::Leave { at: 1, .. }));
+    assert_eq!(leaves.count(), 2, "{way:#?}");
+}
+
+/// The rule closes it: if every worker had every other one in view as the
+/// fourth joined, all use one set, wherever placement ranks whom, also when
+/// the links are cut at any step, for good or until any later step.
+///
+/// The search starts cuts at the join: before it, the three only change
+/// their views, and at the join the views are whole. And two of the 24
+/// orders of placement stand for all. The set placed over three workers is
+/// all of them, and over four it leaves out the last one, so orders with
+/// the same worker last give the same steps. With worker 4 last, both sets
+/// are the same one; and workers 2 and 3 do the same steps, so either
+/// stands for both. Runs with the nightly protocol checks.
+#[test]
+#[ignore = "millions of states"]
+fn a_cut_splits_no_set_if_all_were_in_view_as_the_fourth_joined() {
+    const RANKS: [&[WorkerId]; 2] = [&[4, 2, 3, 1], &[4, 1, 2, 3]];
+    for rank in RANKS {
+        let rules = Rules {
+            cut: true,
+            all_in_view: true,
+            ..Rules::default()
+        };
+        let found = search_from(World::group_of_three(Links::Whole), rank, rules);
+        eprintln!("{rank:?}: {} states", found.states);
+        assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
+        assert!(found.all_used, "{rank:?}");
     }
 }

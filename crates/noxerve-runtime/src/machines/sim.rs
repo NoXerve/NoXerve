@@ -228,8 +228,7 @@ struct Worker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plant {
     None,
-    /// Workers go down while others catch up, and others join meanwhile,
-    /// in a group of fewer than three.
+    /// Workers go down while others catch up, and others join meanwhile.
     BreakRule,
     /// Joiners do not catch up.
     SkipCatchUp,
@@ -468,14 +467,11 @@ impl Bus {
         self.at(after, Event::EnterGroup { id, by, start });
     }
 
-    /// Whether fewer than three workers have caught up: until then, the
-    /// group keeps the rule of docs/runbook.md, "Growing the group": no
-    /// worker goes down while another catches up, and none joins while one
-    /// is down.
-    fn is_forming(&self) -> bool {
-        !self.calling
-            && self.plant != Plant::BreakRule
-            && self.workers.values().filter(|w| !w.catching_up).count() < 3
+    /// Whether the group keeps the rule of docs/runbook.md, "Growing the
+    /// group": no worker goes down while another catches up, and none joins
+    /// while one is down.
+    fn keeps_rule(&self) -> bool {
+        !self.calling && self.plant != Plant::BreakRule
     }
 
     /// Whether the rule lets worker `id`, which has not caught up, join now:
@@ -486,7 +482,7 @@ impl Bus {
             let caught_up = |(w, x): &(&WorkerId, &Worker)| **w != id && !x.catching_up;
             self.workers.iter().filter(caught_up)
         };
-        !self.is_forming()
+        !self.keeps_rule()
             || others().all(|(w, x)| x.up && others().all(|(_, by)| by.pins().view().contains(w)))
     }
 
@@ -1243,7 +1239,7 @@ impl Bus {
                     .workers
                     .iter()
                     .any(|(&w, x)| w != id && started(x) && x.catching_up);
-                if self.is_forming() && another_joins {
+                if self.keeps_rule() && another_joins {
                     return;
                 }
                 let w = self.workers.get_mut(&id).expect("a worker");
@@ -1525,9 +1521,8 @@ fn a_group_that_grows_pins_one_set() {
     }
 }
 
-/// The same with joiners that crash and restart. Until three workers have
-/// caught up, none goes down while another catches up, and none joins while
-/// one is down.
+/// The same with joiners that crash and restart. No worker goes down while
+/// another catches up, and none joins while one is down.
 #[test]
 fn a_group_that_grows_through_crashes_pins_one_set() {
     for n in [2, 3, 5] {
