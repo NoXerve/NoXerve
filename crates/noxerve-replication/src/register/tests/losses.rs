@@ -287,7 +287,7 @@ fn a_set_goes_on_while_its_growth_waits_for_the_new_one() {
         assert!(grow.is_held_up());
         for w in old {
             let d = l.g.ws[w].durable();
-            assert!(!d.moving && d.sealed.is_none() && d.set == *old);
+            assert!(d.moving.is_empty() && d.sealed.is_none() && d.set == *old);
         }
     }
 }
