@@ -492,6 +492,8 @@ impl Membership {
         r.beat_at = r.incarnation;
         self.progress += 1;
         self.last_fresh = round;
+        self.last_heard = Some(from);
+        self.unanswered = 0;
         // The target of a running probe made progress: it is alive, whether
         // or not its ack arrives.
         if !ack {

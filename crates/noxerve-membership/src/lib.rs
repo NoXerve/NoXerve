@@ -74,9 +74,12 @@
 //!   itself raise it, answered probes lower it. Each point makes the member
 //!   probe one round less often and wait one round longer for answers, so a
 //!   member that is slow itself waits more before it concludes anything.
-//!   A member that hears no fresh heartbeat at all for `degraded_rounds`
-//!   rounds is **degraded** ([`Membership::is_degraded`]): it is the one
-//!   cut off.
+//!   A member whose own probes go unanswered `degraded_probes` times in a
+//!   row, by the targets and by every helper, is **degraded**
+//!   ([`Membership::is_degraded`]): it is the one cut off. A probe during
+//!   which nobody was heard also asks the member heard last, besides the
+//!   helpers, so that a member with few live peers among many lost ones
+//!   finds one of them.
 //! - **Clusters.** A member's metadata can name its node's cluster
 //!   ([`CLUSTER_KEY`]). Members probe mostly inside their own cluster and send a
 //!   fixed share of probes to other clusters, take helpers from the target's
@@ -231,6 +234,11 @@ pub struct Membership {
     progress: u64,
     /// The round of the latest fresh heartbeat.
     last_fresh: u64,
+    /// The member that sent the last fresh heartbeat.
+    last_heard: Option<WorkerId>,
+    /// How many of this member's own probes in a row ended without an
+    /// answer from anybody: no ack, no nack, and no fresh heartbeat.
+    unanswered: u32,
     /// Probes running, by sequence number.
     probes: BTreeMap<u64, Probe>,
     /// Probes that ended after their direct phase, by sequence number: the
@@ -320,6 +328,8 @@ impl Membership {
             round: 0,
             progress: 0,
             last_fresh: 0,
+            last_heard: None,
+            unanswered: 0,
             probes: BTreeMap::new(),
             ended: BTreeMap::new(),
             next_probe: 0,
@@ -421,14 +431,13 @@ impl Membership {
         self.health
     }
 
-    /// Whether this member is degraded: others are in its view, but it
-    /// heard no fresh heartbeat from any of them for `degraded_rounds`
-    /// rounds. A degraded member is the one cut off, or the only one left
+    /// Whether this member is degraded: others are in its view, but
+    /// `degraded_probes` of its own probes in a row went unanswered, by the
+    /// target and by every helper, with no fresh heartbeat from anybody
+    /// since. A degraded member is the one cut off, or the only one left
     /// running; it accuses nobody, since its probes stay inconclusive.
     pub fn is_degraded(&self) -> bool {
-        !self.left
-            && self.in_view > 0
-            && self.round.saturating_sub(self.last_fresh) >= u64::from(self.config.degraded_rounds)
+        !self.left && self.in_view > 0 && self.unanswered >= self.config.degraded_probes
     }
 
     /// How many rounds a direct probe of a member of `cluster` (`None`: a

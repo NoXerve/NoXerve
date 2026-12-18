@@ -1577,10 +1577,10 @@ impl Worker {
         self.mesh().view()
     }
 
-    /// Whether this worker is cut off: others are in its view, but it has
-    /// heard no fresh heartbeat from any of them for a few of its own
-    /// membership rounds (five by default; protocol.md, section 9.2). A worker cut off alone accuses nobody,
-    /// so it keeps its view, while the others may declare it dead; once
+    /// Whether this worker is cut off: others are in its view, but its own
+    /// last probes went unanswered, by their targets and by every helper
+    /// (three in a row by default; protocol.md, section 9.2). A worker cut
+    /// off alone accuses nobody, so it keeps its view, while the others may declare it dead; once
     /// its links work again, it rejoins them. Placement still computes
     /// over its view, so work that must not run twice on both sides of a
     /// partition should check this, or use state that needs a majority.

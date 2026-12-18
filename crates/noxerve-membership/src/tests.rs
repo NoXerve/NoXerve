@@ -592,14 +592,79 @@ fn the_first_accuser_tells_the_observers_who_probe_out_of_turn() {
 
 #[test]
 fn an_isolated_member_is_degraded_until_it_hears_progress() {
-    let mut m = with_members([2, 3]);
-    let rounds = u64::from(m.config().degraded_rounds);
-    drive(&mut m, rounds - 1, |_, _| vec![]);
+    // Its first three probes end in the rounds 5, 6 and 7.
+    let mut m = with_members([2, 3, 4]);
+    drive(&mut m, 6, |_, _| vec![]);
     assert!(!m.is_degraded());
     m.tick();
     assert!(m.is_degraded());
     m.receive(2, gossip(1, vec![]));
     assert!(!m.is_degraded());
+}
+
+#[test]
+fn a_member_that_one_helper_answers_is_not_degraded() {
+    let mut m = with_members([2, 3, 4]);
+    for _ in 0..100 {
+        drive(&mut m, 1, |round, o| match o.message {
+            Message::PingReq { seq, .. } if o.to == Some(3) => vec![(3, nack(round, seq))],
+            _ => vec![],
+        });
+        assert!(!m.is_degraded(), "round {}", m.round());
+    }
+}
+
+#[test]
+fn a_probe_during_which_nobody_was_heard_asks_the_member_heard_last() {
+    let mut m = with_members(2..=40);
+    m.tick();
+    m.receive(9, gossip(1, vec![]));
+    let mut asked = 0;
+    for _ in 0..8 {
+        let helpers: Vec<_> = m
+            .tick()
+            .messages
+            .into_iter()
+            .filter(|o| matches!(o.message, Message::PingReq { .. }))
+            .map(|o| o.to)
+            .collect();
+        if helpers.contains(&Some(9)) {
+            asked += 1;
+        }
+        // Besides the three helpers, unless it is one of them.
+        if helpers.len() > 3 {
+            assert_eq!(helpers[3..], [Some(9)]);
+        }
+    }
+    assert!(asked >= 3, "{asked} probes asked member 9");
+}
+
+#[test]
+fn the_member_heard_last_proves_nobody_silent() {
+    let mut m = with_members(2..=40);
+    m.tick();
+    m.receive(9, gossip(1, vec![]));
+    let (mut asked, mut beat) = (0, 1);
+    for _ in 0..60 {
+        let mut probes: BTreeMap<u64, Vec<WorkerId>> = BTreeMap::new();
+        for o in m.tick().messages {
+            if let Message::PingReq { seq, .. } = o.message {
+                probes.entry(seq).or_default().push(o.to.unwrap());
+            }
+        }
+        // One helper nacks, one too few for a miss, and so does member 9.
+        for (seq, to) in probes {
+            if to.len() == 4 && to[3] == 9 {
+                asked += 1;
+                for from in [to[0], 9] {
+                    beat += 1;
+                    m.receive(from, nack(beat, seq));
+                }
+                assert!(m.suspects.is_empty(), "round {}", m.round());
+            }
+        }
+    }
+    assert!(asked >= 3, "{asked} probes asked member 9 as well");
 }
 
 #[test]

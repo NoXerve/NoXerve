@@ -124,7 +124,7 @@ impl Membership {
     /// The direct phase of probe `seq` ended without an ack: asks helpers
     /// to probe the target, or, with nobody to ask, counts a direct miss.
     fn escalate(&mut self, seq: u64) {
-        let Some(target) = self.probes.get(&seq).map(|p| p.target) else {
+        let Some((target, sent)) = self.probes.get(&seq).map(|p| (p.target, p.sent)) else {
             return;
         };
         let addr = self.members.get(&target).map(|r| r.addr.clone());
@@ -134,9 +134,27 @@ impl Membership {
         };
         let k = self.config.indirect_checks;
         let helpers = self.pick_helpers(k, self.config.controls, target);
+        // Nobody was heard since the ping: either this member is cut off,
+        // or many others are gone. The one heard last can tell, and is asked
+        // besides the helpers. It may find the target alive, but as it is
+        // not drawn at random, its nack does not count against the target.
+        let mut besides = None;
+        if self.last_fresh < sent
+            && let Some(last) = self.last_heard
+            && last != target
+            && !helpers.contains(&last)
+            && self
+                .members
+                .get(&last)
+                .is_some_and(|r| r.status == Status::Alive)
+        {
+            besides = Some(last);
+        }
         if helpers.is_empty() {
             // Nobody to compare with: own rounds only.
-            self.probes.remove(&seq);
+            if let Some(p) = self.probes.remove(&seq) {
+                self.count_unanswered(p.sent);
+            }
             let misses = self.alone.entry(target).or_default();
             *misses += 1;
             if *misses >= self.config.alone_misses {
@@ -146,7 +164,7 @@ impl Membership {
             return;
         }
         let mut vouching = BTreeSet::new();
-        for &helper in &helpers {
+        for &helper in helpers.iter().chain(&besides) {
             let gossip = self.gossip(Some(helper));
             self.send(
                 helper,
@@ -158,7 +176,7 @@ impl Membership {
                     gossip,
                 },
             );
-            if self.vouches(helper) {
+            if besides != Some(helper) && self.vouches(helper) {
                 vouching.insert(helper);
             }
         }
@@ -193,6 +211,7 @@ impl Membership {
         let Some(p) = self.end_probe(seq) else {
             return;
         };
+        self.count_unanswered(p.sent);
         let missing = p.indirect.map_or(0, |ind| {
             ind.vouching
                 .iter()
@@ -206,6 +225,14 @@ impl Membership {
             && !self.urgent.contains(&p.target)
         {
             self.urgent.push_back(p.target);
+        }
+    }
+
+    /// A probe sent in round `sent` ended without an ack: nobody answered it
+    /// unless a fresh heartbeat came since, such as one helper's nack.
+    fn count_unanswered(&mut self, sent: u64) {
+        if self.last_fresh < sent {
+            self.unanswered = self.unanswered.saturating_add(1);
         }
     }
 

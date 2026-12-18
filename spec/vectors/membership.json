@@ -1012,7 +1012,7 @@
         {
           "rounds": 1,
           "then": {
-            "degraded": false,
+            "degraded": true,
             "events": [
               {
                 "suspected": 2
@@ -1185,10 +1185,10 @@
         3,
         4
       ],
-      "name": "a member that hears no fresh heartbeat for five rounds is degraded, and accuses nobody",
+      "name": "a member whose first three probes nobody answers, neither target nor helper, is degraded, and accuses nobody",
       "steps": [
         {
-          "rounds": 4,
+          "rounds": 6,
           "then": {
             "degraded": false,
             "events": [],
@@ -1400,7 +1400,7 @@
   "config": {
     "alone_misses": 3,
     "confirmations": 3,
-    "degraded_rounds": 5,
+    "degraded_probes": 3,
     "suspicion_rounds_8": 4,
     "suspicion_rounds_8_unconfirmed": 24,
     "tombstone_heartbeats": 240,
