@@ -30,7 +30,7 @@
 //!   accused the same incarnation. It turns into a **dead** verdict once a
 //!   member has run `F'` rounds, each with a fresh heartbeat from another
 //!   member, while it stood, and the fresh heartbeats came from at least
-//!   `Q` members: `F'` scales with `log10 n` and falls as confirmations
+//!   `Q` members (fewer in a small view): `F'` scales with `log10 n` and falls as confirmations
 //!   come in. At most one fresh heartbeat counts per round, so a member
 //!   that hears many messages decides no sooner than one that hears few.
 //!   An unconfirmed suspect is declared dead only after two probes of the
@@ -86,6 +86,12 @@
 //!   of two), a member falls back to its own rounds: a target that missed
 //!   `alone_misses` direct probes in a row is suspected, and a suspicion
 //!   counts the member's own rounds as progress.
+//! - **Who decides.** In a view of 3 to 7 members, the fresh heartbeats
+//!   that a verdict needs come from a majority, this member included; in a
+//!   larger one, `Q` members besides this one are enough. So a majority that
+//!   is left gives its verdict on all the others, however many are lost at
+//!   the same moment. Fewer cannot know whether the others crashed or are
+//!   cut off from them, and wait.
 //!
 //! The state machine is **sans-IO** and reads no clock. The caller drives it
 //! with [`Membership::tick`] and [`Membership::receive`], and sends the

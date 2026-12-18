@@ -488,6 +488,24 @@ fn cases() -> Vec<Case> {
             ],
         },
         Case {
+            name: "two of five are lost at once: the two others that are left are witnesses enough",
+            members: vec![2, 3, 4, 5],
+            steps: vec![
+                msg(
+                    3,
+                    0,
+                    vec![accuse(2, 0, 3), accuse(2, 0, 4), accuse(2, 0, ME)],
+                ),
+                msg(
+                    4,
+                    0,
+                    vec![accuse(5, 0, 3), accuse(5, 0, 4), accuse(5, 0, ME)],
+                ),
+                beat_rounds(&[3], c.suspicion_rounds(5)),
+                beat_rounds(&[3, 4], 1),
+            ],
+        },
+        Case {
             name: "a member that hears no fresh heartbeat for five rounds is degraded, and accuses nobody",
             members: vec![2, 3, 4],
             steps: vec![Step::Rounds(4), Step::Rounds(1), Step::Rounds(40)],

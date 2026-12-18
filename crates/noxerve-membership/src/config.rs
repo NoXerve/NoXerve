@@ -54,7 +54,8 @@ pub struct Config {
     pub suspicion_max_mult: u32,
     /// The fresh heartbeats counted toward a verdict must come from at least
     /// this many distinct members other than the suspect (`Q`). Fewer are
-    /// needed in views too small to provide them. Default 3.
+    /// needed in small views, where a majority is enough: see
+    /// [`witnesses_in`](Self::witnesses_in). Default 3.
     pub witnesses: usize,
     /// Each member sends a rumor at most
     /// `retransmit_mult × ceil(log10(n + 1))` times.
@@ -194,11 +195,14 @@ impl Config {
     }
 
     /// The distinct members whose fresh heartbeats a verdict needs, in a
-    /// view of `n` members: `witnesses`, or everyone but this member and
-    /// the suspect in a smaller view. 0 means that this member's own
-    /// rounds count instead.
+    /// view of `n` members: `witnesses`, but never more than half of the
+    /// view, nor than everyone but this member and the suspect. In a small
+    /// view they are a majority together with this member. So the members
+    /// that are left decide if they are a majority, however many are lost at
+    /// the same moment, and a member or a few that are cut off decide
+    /// nothing. 0 means that this member's own rounds count instead.
     pub fn witnesses_in(&self, n: usize) -> usize {
-        self.witnesses.min(n.saturating_sub(2))
+        self.witnesses.min(n / 2).min(n.saturating_sub(2))
     }
 
     /// How often each member sends one rumor, in a view of `n` members.
