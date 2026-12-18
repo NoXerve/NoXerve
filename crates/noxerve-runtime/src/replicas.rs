@@ -359,7 +359,14 @@ impl Replicas {
         Ok(())
     }
 
-    /// The kind of the object declared as `name`.
+    /// Ends this start's writes to the data directory, once those under way
+    /// are done. Called on a blocking thread.
+    pub(crate) fn close(&self) {
+        if let Some(dir) = self.dir.get() {
+            dir.close();
+        }
+    }
+
     /// Whether this worker lost its state and has not caught up yet.
     pub(crate) fn is_amnesic(&self) -> bool {
         self.amnesia.load(Ordering::Relaxed)
@@ -2138,6 +2145,50 @@ mod tests {
         );
         again.open_dir(&dir).unwrap();
         assert_eq!(promise(&again), ballot(5));
+    }
+
+    /// Once the worker has left, its replicas write nothing: a later start
+    /// loads what it wrote last.
+    #[tokio::test]
+    async fn a_replica_of_a_worker_that_has_left_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |incarnation| {
+            let r = Replicas::new(
+                1,
+                incarnation,
+                BTreeMap::from([("r".to_string(), StateKind::Register)]),
+            );
+            let files = crate::storage::OfStart::new(Arc::new(crate::storage::Files));
+            r.open_dir(&StoragePath::new(Arc::new(files), dir.path()))
+                .unwrap();
+            r
+        };
+        let k = ("r".to_string(), b"key".to_vec());
+        let ballot = |sequence| register::Tag {
+            stamp: Stamp { epoch: 1, sequence },
+            writer: 2,
+            ..register::Tag::default()
+        };
+        let prepare = |sequence| Request::Prepare {
+            id: RequestId::default(),
+            epoch: 1,
+            ballot: ballot(sequence),
+        };
+        let driver = Driver::os(Arc::new(noxerve_net::PeerKey::generate().unwrap()));
+        let replicas = open(1);
+        replicas
+            .decide(&driver, &k, 2, &[1, 2, 3], prepare(5))
+            .await
+            .unwrap();
+        replicas.close();
+        assert!(
+            replicas
+                .decide(&driver, &k, 2, &[1, 2, 3], prepare(9))
+                .await
+                .is_err()
+        );
+        let promised = open(2).registers.lock().unwrap()[&k].register.promised();
+        assert_eq!(promised, ballot(5));
     }
 
     #[test]

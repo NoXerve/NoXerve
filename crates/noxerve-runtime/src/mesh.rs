@@ -33,6 +33,7 @@
 //! A member that this worker cannot link to directly is reached through
 //! other members: see [`relay`].
 
+pub(crate) mod leave;
 pub(crate) mod relay;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -206,6 +207,9 @@ pub(crate) struct Mesh {
     in_group: Notify,
     pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
+    /// Set, under the `links` lock, once this worker has left: from then on
+    /// it takes no link and no frame.
+    over: AtomicBool,
     dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 
     next_link: AtomicU64,
@@ -284,6 +288,7 @@ impl Mesh {
             in_group: Notify::new(),
             pool: Mutex::new(BTreeMap::new()),
             links: Mutex::new(BTreeMap::new()),
+            over: AtomicBool::new(false),
             dials: Mutex::new(BTreeMap::new()),
 
             next_link: AtomicU64::new(0),
@@ -544,8 +549,12 @@ impl Mesh {
         .unwrap_or_default()
     }
 
-    /// Reports a fault to the program.
+    /// Reports a fault to the program; what a worker that has left could
+    /// not do is none.
     pub(crate) fn fault(&self, message: String) {
+        if self.is_over() {
+            return;
+        }
         self.events.emit(Event::Fault(message));
     }
 
@@ -849,50 +858,6 @@ impl Mesh {
         queue(outputs);
     }
 
-    /// Leaves the group, tells a few members, stops listening and closes
-    /// every link.
-    pub async fn leave(self: &Arc<Self>) {
-        // Assigned holds move to their next candidate, and other holds this
-        // worker has are released, while the holds' rounds still run.
-        for hold in self.holds.values() {
-            hold.hand_off(self).await;
-        }
-        self.driver.stop();
-        for task in self.tasks.lock().expect("tasks lock").drain(..) {
-            task.abort();
-        }
-        for hold in self.holds.values() {
-            hold.stop();
-        }
-        let running = self.core.lock().expect("core lock").view.is_some();
-        self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
-        if running {
-            // Let the announcements go out.
-            self.driver
-                .platform()
-                .sleep(Duration::from_millis(200))
-                .await;
-        }
-        let links: Vec<_> = self
-            .links
-            .lock()
-            .expect("links lock")
-            .values()
-            .cloned()
-            .collect();
-        let closing: Vec<_> = links
-            .into_iter()
-            .map(|link| self.driver.run(async move { link.conn.close().await }))
-            .collect();
-        let closed = self.driver.deadline(Duration::from_secs(3));
-        let all = async {
-            for link in closing {
-                link.join().await;
-            }
-        };
-        let _ = self.driver.within(closed, all).await;
-    }
-
     /// Takes in a new connection: hello first, then frames until it closes.
     fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
         self.adopt_with(conn, None)
@@ -940,10 +905,16 @@ impl Mesh {
             counts: self.jobs.clone(),
             held: KeptRoots::new(self.roots.clone()),
         });
-        self.links
-            .lock()
-            .expect("links lock")
-            .insert(id, link.clone());
+        {
+            let mut links = self.links.lock().expect("links lock");
+            if self.is_over() {
+                drop(links);
+                link.shut();
+                self.driver.spawn(async move { conn.close().await });
+                return link;
+            }
+            links.insert(id, link.clone());
+        }
         let mut hello = self.hello();
         if !link.named {
             hello.listen = None;
@@ -976,7 +947,9 @@ impl Mesh {
         let reader = link.clone();
         self.driver.spawn(async move {
             while let Ok(Some(bytes)) = reader.conn.recv().await {
-                let Some(m) = mesh.upgrade() else { break };
+                let Some(m) = mesh.upgrade().filter(|m| !m.is_over()) else {
+                    break;
+                };
                 match wire::decode(&bytes) {
                     Ok(frame) => m.dispatch(&reader, frame),
                     Err(_) => break,
@@ -1032,6 +1005,8 @@ impl Mesh {
             .or_default()
             .clone();
         let _turn = gate.lock().await;
+        // It may have left while it waited for its turn.
+        self.may_dial()?;
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
