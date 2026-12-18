@@ -82,13 +82,14 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("never: {what}");
 }
 
-/// The next event of `news` that `pick` takes.
+/// The next event of `news` that `pick` takes, within 20 s in all.
 async fn next<T>(
     news: &mut tokio::sync::broadcast::Receiver<HoldEvent>,
     mut pick: impl FnMut(HoldEvent) -> Option<T>,
 ) -> T {
+    let limit = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        match tokio::time::timeout(Duration::from_secs(20), news.recv()).await {
+        match tokio::time::timeout_at(limit, news.recv()).await {
             Ok(Ok(e)) => {
                 if let Some(t) = pick(e) {
                     return t;
@@ -687,8 +688,9 @@ impl Journal {
         what: &str,
         mut pick: impl FnMut(HoldEvent) -> Option<T>,
     ) -> T {
+        let limit = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            match tokio::time::timeout(Duration::from_secs(20), news.recv()).await {
+            match tokio::time::timeout_at(limit, news.recv()).await {
                 Ok(Ok(e)) => {
                     if let Some(t) = pick(e) {
                         return t;
