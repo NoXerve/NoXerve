@@ -49,15 +49,18 @@
 //! # }
 //! ```
 //!
-//! Joining follows these steps. The worker listens first. Then it tries the
-//! join addresses one at a time, in random order, so that newcomers spread
-//! over the members; an address that does not answer is skipped. The member
-//! that answers runs its program's admission decision on the newcomer's
-//! credential and detail, and either admits it, with what it needs to start
-//! ([`Admitted`]: its worker id, the member's view and the group's placement
-//! seed), or refuses it with a reason ([`JoinError::Refused`]). An admitted
-//! newcomer then joins the group's gossip membership through that member,
-//! and the others learn about it from gossip. Every member runs its own
+//! Joining follows these steps. The worker listens first, and answers those
+//! that ask it from then on. It asks several of its join addresses at once,
+//! in random order, so that newcomers spread over the members, and the first
+//! admission wins. The member that answers runs its program's admission
+//! decision on the newcomer's credential and detail, and either admits it,
+//! with what it needs to start ([`Admitted`]: its worker id, the member's
+//! view and the group's placement seed), or refuses it with a reason
+//! ([`JoinError::Refused`]). A worker that is joining itself says so, and
+//! the newcomer waits for its answer; when nobody can admit any of them,
+//! each does what its [`Founding`] says. An admitted newcomer then joins the
+//! group's gossip membership through that member, and the others learn about
+//! it from gossip. Every member runs its own
 //! admission decision again on every link a peer opens to it, so the
 //! decision is local to each member and needs no agreement.
 
@@ -237,7 +240,7 @@ pub enum Event {
 /// Why a worker could not join a group.
 #[derive(Debug, thiserror::Error)]
 pub enum JoinError {
-    /// A member answered and refused.
+    /// A member answered and refused, and no other admits the worker.
     #[error("{addr} refused the join ({reason}): {message}")]
     Refused {
         /// The member's address.
@@ -247,10 +250,12 @@ pub enum JoinError {
         /// Its message.
         message: String,
     },
-    /// No member answered.
+    /// Nobody can admit the worker: no address answered, or those that did
+    /// lead to workers that are joining themselves, none of which starts a
+    /// group.
     #[error("no member answered: {}", .tried.iter().map(|(a, e)| format!("{a}: {e}")).collect::<Vec<_>>().join("; "))]
     Unreachable {
-        /// Each address tried, and what went wrong.
+        /// Each address, and why it did not admit the worker.
         tried: Vec<(String, String)>,
     },
 }
