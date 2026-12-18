@@ -39,6 +39,8 @@ struct Rules {
     forget_asker: bool,
     /// An answer names no other worker, and waits for no newcomer.
     name_nobody: bool,
+    /// A worker leaves out a set that it is not in, whoever is in its view.
+    leave_out: bool,
     /// How often workers go down, in all: any worker, at any step.
     downs: u8,
     /// A worker that went down may start again, with the state it stored,
@@ -194,6 +196,24 @@ impl World {
             w.input(id, Input::View(vec![1, 2, 3]));
             w.input(id, Input::Complete);
         }
+        w
+    }
+
+    /// Worker 1 used the object on itself alone and is down; worker 2 is
+    /// in its group and knows of that. Workers 3 and 4 take part besides.
+    fn pinner_down() -> Self {
+        let mut w = Self::group_of_three(Links::Whole);
+        w.up.remove(&3);
+        for id in [1, 2] {
+            let n = w.node(id);
+            n.pins = Pins::new(id, 1);
+            n.pins.restore([1, 2], false);
+            n.pinned = Some(vec![1]);
+            n.used = Some(vec![1]);
+            w.input(id, Input::View(vec![1, 2]));
+            w.input(id, Input::Complete);
+        }
+        w.node(1).down = true;
         w
     }
 
@@ -388,7 +408,7 @@ impl World {
                     pinned: n.pinned.is_some(),
                     ..PinnedSet::first(n.pinned.clone().or(learned).unwrap_or_default())
                 };
-                let in_view = |v| v != from && n.pins.sees(v);
+                let in_view = |v| rules.leave_out || (v != from && n.pins.sees(v));
                 let out = !all && leaves_out(to, &set.set, &[], in_view);
                 let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);
                 let answer = match rules.name_nobody {
@@ -741,6 +761,24 @@ fn joiners_that_do_not_hear_of_each_other_are_found() {
         ..Rules::default()
     };
     assert!(search(&[2, 1, 3], rules).split.is_some());
+}
+
+/// Workers that join learn a set from a worker outside it, if the only one
+/// in it is down: that one names it, since its answer gives nobody who
+/// does. A planted bug: it leaves the set out all the same.
+#[test]
+fn a_set_whose_workers_are_down_is_named_by_another() {
+    let of = |leave_out| {
+        let rules = Rules {
+            leave_out,
+            ..Rules::default()
+        };
+        search_from(World::pinner_down(), &[2, 3, 4, 1], rules)
+    };
+    let found = of(false);
+    assert!(found.split.is_none(), "{:#?}", found.split);
+    assert!(found.states > 1_000, "{}", found.states);
+    assert!(of(true).split.is_some());
 }
 
 /// What stays open (protocol.md, section 13, item 26): a worker uses the

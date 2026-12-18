@@ -248,8 +248,6 @@ struct Worker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plant {
     None,
-    /// A worker leaves a set out that it is not in, whoever is in its view.
-    LeaveOut,
     /// Workers go down while others catch up, and others join meanwhile.
     BreakRule,
     /// Joiners do not catch up.
@@ -1213,7 +1211,7 @@ impl Bus {
                     ..pins::PinnedSet::first(w.chosen.clone().or(learned).unwrap_or_default())
                 };
                 let (p, none) = (w.pins(), digest([]));
-                let in_view = |v| self.plant == Plant::LeaveOut || (v != from && p.sees(v));
+                let in_view = |v| v != from && p.sees(v);
                 let out = !all && pins::leaves_out(to, &set.set, &[], in_view);
                 let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);
                 let (knows, complete) = match self.plant {
@@ -1631,14 +1629,6 @@ fn a_group_that_breaks_the_rule_for_crashes_pins_two_sets() {
 #[test]
 fn joiners_that_skip_the_catch_up_place_sets_of_their_own() {
     assert!(!grown(0..40, 3, false, Plant::SkipCatchUp).is_empty());
-}
-
-/// One that leaves a set out though its answer does not say who else names
-/// it keeps it from a joiner.
-#[test]
-fn a_worker_that_leaves_out_what_nobody_else_names_splits_a_set() {
-    let wrong = [false, true].map(|crashes| grown(0..60, 5, crashes, Plant::LeaveOut));
-    assert!(wrong.iter().any(|w| !w.is_empty()), "{wrong:?}");
 }
 
 /// A worker that answers without adding the asker to its universe later
