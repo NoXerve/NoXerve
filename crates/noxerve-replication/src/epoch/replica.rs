@@ -70,6 +70,18 @@ impl EpochReplica {
         }
     }
 
+    /// Records that `worker` lost its state and started again at
+    /// `incarnation`. Store the state before the next reply.
+    pub fn record(&mut self, worker: WorkerId, incarnation: Incarnation) {
+        self.durable.record(worker, incarnation);
+    }
+
+    /// Forgets the recoveries of the workers that `keep` refuses, those of
+    /// no set that this replica may answer for.
+    pub fn limit_recoveries(&mut self, keep: impl Fn(WorkerId) -> bool) {
+        self.durable.recovered.retain(|(w, _)| keep(*w));
+    }
+
     /// A replica restarted, at `incarnation`, with the state it stored.
     pub fn from_durable(durable: EpochDurable, incarnation: Incarnation) -> Self {
         Self {

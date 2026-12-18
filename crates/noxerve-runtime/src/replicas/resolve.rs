@@ -110,6 +110,7 @@ impl Replicas {
                 }
             })
             .await;
+            self.answer_waiting(mesh, Some(k));
         }
         let set = {
             let registers = self.registers.lock().expect("registers lock");

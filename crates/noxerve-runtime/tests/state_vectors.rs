@@ -663,11 +663,13 @@ fn frames() -> Vec<(&'static str, Frame)> {
                             key: b"k".to_vec(),
                             set: vec![10],
                             from: Vec::new(),
+                            sealed: vec![10, 20, 30],
                         },
                         wire::KeyPin {
                             key: b"n".to_vec(),
                             set: vec![10, 20, 30],
                             from: vec![10],
+                            sealed: Vec::new(),
                         },
                     ],
                     complete: true,

@@ -115,6 +115,12 @@ impl StoragePath {
         Self::new(self.storage.clone(), self.path.join(name))
     }
 
+    /// The directory the path is in.
+    pub(crate) fn parent(&self) -> Self {
+        let parent = self.path.parent().unwrap_or(Path::new(""));
+        Self::new(self.storage.clone(), parent)
+    }
+
     /// The path whose last name has `suffix` added.
     pub(crate) fn with_suffix(&self, suffix: &str) -> Self {
         let mut name = self.path.file_name().unwrap_or_default().to_os_string();

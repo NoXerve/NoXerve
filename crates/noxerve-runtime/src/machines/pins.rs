@@ -207,6 +207,10 @@ pub(crate) struct PinnedSet {
     /// Whether the worker that named it is pinned to it. One that is not
     /// learned it of another, and counts in no quorum of it.
     pub(crate) pinned: bool,
+    /// The set that a growth of it seals, sorted; empty if the worker that
+    /// named it sealed none, and for a hold, whose voters recover whatever
+    /// was named.
+    pub(crate) sealed: Vec<WorkerId>,
 }
 
 /// What a catch-up learned of a register key.
@@ -218,10 +222,15 @@ pub(crate) struct Learned {
     /// of a worker that lost its state needs them, to tell which of them it
     /// was on (`noxerve_replication::sets`).
     pub(crate) rivals: Vec<Vec<WorkerId>>,
+    /// This worker lost its state and may have held a replica of the key:
+    /// someone named a set that holds it, or somebody is not heard yet. A
+    /// growth installs a set only once a quorum of the one before sealed it,
+    /// so with everyone heard, a set that held this worker was named.
+    pub(crate) lost: bool,
 }
 
 impl Learned {
-    fn new(pin: PinnedSet, named: &[NamedSet]) -> Self {
+    fn new(pin: PinnedSet, named: &[NamedSet], lost: bool) -> Self {
         let first = |p: &&PinnedSet| !pin.is_grown() && !p.is_grown() && p.set != pin.set;
         let rivals: BTreeSet<_> = (named.iter().map(|(_, p)| p).filter(first))
             .map(|p| p.set.clone())
@@ -229,6 +238,7 @@ impl Learned {
             .collect();
         Self {
             rivals: rivals.into_iter().collect(),
+            lost,
             pin,
         }
     }
@@ -240,12 +250,17 @@ impl PinnedSet {
         !self.from.is_empty()
     }
 
+    /// Whether `worker` is in it, or in the set that a growth of it seals.
+    pub(crate) fn holds(&self, worker: WorkerId) -> bool {
+        self.set.contains(&worker) || self.sealed.contains(&worker)
+    }
+
     /// A set no growth reached, named by a worker pinned to it.
     pub(crate) fn first(set: Vec<WorkerId>) -> Self {
         Self {
             set,
-            from: Vec::new(),
             pinned: true,
+            ..Self::default()
         }
     }
 }
@@ -541,7 +556,11 @@ impl Pins {
         let sets = c
             .listed
             .iter()
-            .filter_map(|(k, named)| Some((k.clone(), Learned::new(self.set_of(named)?, named))))
+            .filter_map(|(k, named)| {
+                let held = named.iter().any(|(_, p)| p.holds(self.me));
+                let lost = self.lost && (held || !self.unheard.is_empty());
+                Some((k.clone(), Learned::new(self.set_of(named)?, named, lost)))
+            })
             .collect();
         out.push(Output::Learned(sets));
     }
@@ -1148,7 +1167,7 @@ mod tests {
         );
         let learned = BTreeMap::from([(
             ("r".to_string(), b"k".to_vec()),
-            Learned::new(grown(vec![2, 3]), &[]),
+            Learned::new(grown(vec![2, 3]), &[], false),
         )]);
         assert_eq!(
             trace,
@@ -1234,6 +1253,7 @@ mod tests {
                                 set,
                                 from: vec![1; next(2) as usize],
                                 pinned: next(2) == 1,
+                                sealed: vec![1; next(2) as usize],
                             },
                         )],
                         universe: vec![next(6) + 1],

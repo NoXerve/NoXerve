@@ -9,6 +9,7 @@ use super::*;
 use crate::worker::{Functions, Swap};
 use crate::{BlobId, FailureKind, Reply, Value, Worker, WorkerId};
 
+mod first_sets;
 mod gone;
 mod passed;
 mod starts;

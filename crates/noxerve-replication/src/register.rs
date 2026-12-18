@@ -759,6 +759,21 @@ impl<V: Clone> RegisterReplica<V> {
         self.durable.record(worker, incarnation);
     }
 
+    /// Forgets the recoveries of the workers that `keep` refuses: those of
+    /// no set that this replica may answer for. A quorum of a set counts its
+    /// members' answers alone, so no other recovery matters to it, and what
+    /// a key keeps is bounded by its sets and not by the group.
+    pub fn limit_recoveries(&mut self, keep: impl Fn(WorkerId) -> bool) {
+        self.durable.recovered.retain(|(w, _)| keep(*w));
+    }
+
+    /// The members of every set that this replica may answer for as it is.
+    pub fn workers(&self) -> impl Iterator<Item = WorkerId> {
+        let d = &self.durable;
+        let sealed = d.sealed.iter().flat_map(|s| &s.to);
+        (d.set.iter().chain(&d.from).chain(&d.moving).chain(sealed)).copied()
+    }
+
     /// Raises the replica's epoch to `epoch`, so that requests of older
     /// epochs are fenced. Store the state before the next reply.
     pub fn raise_epoch(&mut self, epoch: u64) {
@@ -1330,7 +1345,10 @@ pub struct Operation<V> {
     /// The workers that a growth adds and that answered its look with a
     /// state: all they answered before is known to them.
     ready: BTreeSet<WorkerId>,
-    /// A round of looks passed without a write quorum of the new set ready.
+    /// Those of them that answered that they do not know their state yet.
+    unready: BTreeSet<WorkerId>,
+    /// A round of looks passed without a write quorum of the new set ready,
+    /// or enough of them said that they are not.
     held_up: bool,
     /// The set a growth grows from, once it installs.
     grew_from: Vec<WorkerId>,
@@ -1381,6 +1399,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             lagging: BTreeSet::new(),
             installed: None,
             ready: BTreeSet::new(),
+            unready: BTreeSet::new(),
             held_up: false,
             grew_from: Vec::new(),
             seal_to: Vec::new(),
@@ -1968,6 +1987,15 @@ impl<V: Clone + PartialEq> Operation<V> {
     ) -> Outgoing<V> {
         let grown = !grew_from.is_empty();
         match (self.phase, answer) {
+            (Phase::Look, Answer::Recovering) if self.joins(from) => {
+                self.unready.insert(from);
+                if let Kind::Grow { to } = &self.kind {
+                    let able = to.len() - self.unready.len();
+                    let enough = Quorum::majority(to.len()).is_ok_and(|q| able >= q.write());
+                    self.held_up |= !enough;
+                }
+                Vec::new()
+            }
             (_, Answer::Recovering) => Vec::new(),
             (_, Answer::Fenced { epoch }) => {
                 if epoch <= self.epoch {
@@ -1995,6 +2023,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                 }
                 _ => {
                     self.ready.insert(from);
+                    self.unready.remove(&from);
                     self.look_around()
                 }
             },

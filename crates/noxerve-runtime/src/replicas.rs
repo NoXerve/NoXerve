@@ -93,6 +93,7 @@ use crate::wire::{
 
 mod growth;
 mod resolve;
+mod undeclared;
 
 /// How often each worker starts anti-entropy for its maps.
 pub const ANTI_ENTROPY: Duration = Duration::from_secs(2);
@@ -214,11 +215,17 @@ pub(crate) struct Replicas {
     /// The growths this worker runs now, and the most it ran at a time.
     #[cfg(test)]
     growing: [AtomicU64; 2],
+    /// The requests that replicas without their state could not answer yet,
+    /// by key: the last of each worker that asked.
+    waiting: Mutex<BTreeMap<RegisterKey, Asked>>,
     /// The keys that are being resolved now.
     restoring: Mutex<BTreeSet<(String, Vec<u8>)>>,
     /// The watches this worker serves and runs.
     pub(crate) watches: Watches,
 }
+
+/// The last request of each worker that asked, and the set it named.
+type Asked = BTreeMap<WorkerId, (Vec<WorkerId>, Request<Vec<u8>>)>;
 
 /// What a start found for the `pins` state machine, until it is handed
 /// over ([`Replicas::take_restored`]).
@@ -345,6 +352,7 @@ impl Replicas {
             storing: Mutex::new(()),
             pins: Mutex::new(BTreeMap::new()),
             turns: Mutex::new(BTreeMap::new()),
+            waiting: Mutex::default(),
             restoring: Mutex::new(BTreeSet::new()),
             growths: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
@@ -524,6 +532,20 @@ impl Replicas {
         losses.get(&self.me).copied()
     }
 
+    /// Those of `workers` known to have lost their state.
+    fn losses_of<'a>(
+        &self,
+        workers: impl Iterator<Item = &'a WorkerId>,
+    ) -> Vec<(WorkerId, Incarnation)> {
+        let losses = self.losses.lock().expect("losses lock");
+        if losses.is_empty() {
+            return Vec::new();
+        }
+        workers
+            .filter_map(|w| Some((*w, *losses.get(w)?)))
+            .collect()
+    }
+
     /// The workers known to have lost their state.
     fn losses(&self) -> Vec<Recovered> {
         named_losses(&self.losses.lock().expect("losses lock"))
@@ -683,6 +705,10 @@ impl Replicas {
                     if Replicas::take_listed(&mesh, listed).await {
                         mesh.step_pins(pins::Input::Stored);
                         mesh.state.resolve_all(&mesh);
+                        mesh.state.answer_waiting(&mesh, None);
+                        for hold in mesh.holds.values() {
+                            hold.answer_waiting(&mesh);
+                        }
                     }
                 });
             }
@@ -691,12 +717,17 @@ impl Replicas {
                 mesh.driver.clone().spawn(async move {
                     let stored = match &object {
                         Object::Register(name) => {
-                            let of = |(key, pin)| {
-                                let rivals = Vec::new();
-                                ((name.clone(), key), pins::Learned { pin, rivals })
+                            let others = mesh.pins(|p| p.unheard().iter().any(|w| *w != from));
+                            let of = |(key, pin): (_, pins::PinnedSet)| {
+                                let learned = pins::Learned {
+                                    lost: others || pin.holds(mesh.state.me),
+                                    rivals: Vec::new(),
+                                    pin,
+                                };
+                                ((name.clone(), key), learned)
                             };
                             let pins = pins.into_iter().map(of).collect();
-                            Replicas::store_pins(&mesh, &pins, true).await
+                            Replicas::store_pins(&mesh, &pins).await
                         }
                         Object::Hold(name) => match mesh.holds.get(name) {
                             Some(hold) if hold.lost_pin() => hold.learned(&mesh).await,
@@ -751,9 +782,9 @@ impl Replicas {
     /// none of their own before the catch-up ends.
     /// For each key listed, [`Pins::set_of`] gives the set it is pinned to:
     ///
-    /// * if this worker lost its state, the replica recovers, member of the
-    ///   set or not: it may have counted in a quorum of this set, or of one
-    ///   that grew from it and that nobody named;
+    /// * if this worker lost its state and may have held the key
+    ///   ([`pins::Learned::lost`]), the replica recovers: it may have counted
+    ///   in a quorum of this set, or of one that grew from it;
     /// * if the set holds this worker otherwise, and grew, the growth added
     ///   this worker while it caught up, and its install did not arrive: the
     ///   replica awaits it;
@@ -785,7 +816,7 @@ impl Replicas {
     /// not caught up, and a later start catches up again.
     async fn take_listed(mesh: &Arc<Mesh>, listed: BTreeMap<RegisterKey, pins::Learned>) -> bool {
         let this = &mesh.state;
-        if !Self::store_pins(mesh, &listed, this.is_amnesic()).await {
+        if !Self::store_pins(mesh, &listed).await {
             return false;
         }
         // Each hold's voter takes the set the workers named before it
@@ -812,15 +843,11 @@ impl Replicas {
     }
 
     /// Stores a replica for each key `listed` that has none yet, pinned to
-    /// the set named, as [`Replicas::catch_up`] says; `lost` if this worker
-    /// lost its state. Returns whether all of it is stored.
-    async fn store_pins(
-        mesh: &Arc<Mesh>,
-        listed: &BTreeMap<RegisterKey, pins::Learned>,
-        lost: bool,
-    ) -> bool {
+    /// the set named, as [`Replicas::catch_up`] says. Returns whether all of
+    /// it is stored.
+    async fn store_pins(mesh: &Arc<Mesh>, listed: &BTreeMap<RegisterKey, pins::Learned>) -> bool {
         let this = &mesh.state;
-        for (k, pins::Learned { pin, rivals }) in listed {
+        for (k, pins::Learned { pin, rivals, lost }) in listed {
             this.learn(mesh, &pin.set);
             let turn = this.turn(k);
             let _turn = turn.lock().await;
@@ -844,14 +871,15 @@ impl Replicas {
             }
             // The key's epoch counter replica may have answered while
             // this worker caught up: it keeps what it holds.
-            let counter = held.map(|r| r.counter).unwrap_or_else(|| match lost {
+            let mut counter = held.map(|r| r.counter).unwrap_or_else(|| match lost {
                 true => EpochReplica::recovering(this.incarnation),
                 false => this.key_replicas(k).counter,
             });
             let mut register =
-                RegisterReplica::learned(this.me, &pin.set, &pin.from, lost, this.incarnation);
-            for r in this.losses() {
-                register.record(r.worker, r.incarnation);
+                RegisterReplica::learned(this.me, &pin.set, &pin.from, *lost, this.incarnation);
+            for (w, i) in this.losses_of(pin.set.iter().chain(rivals.iter().flatten())) {
+                register.record(w, i);
+                counter.record(w, i);
             }
             for set in rivals {
                 register.name(set);
@@ -1456,6 +1484,82 @@ impl Replicas {
         }
     }
 
+    /// Serves a request, as [`serve`](Self::serve) does, and gives the frame
+    /// to answer with. One that a replica without its state cannot answer
+    /// yet, and that only asks, is kept, and answered again as soon as it
+    /// can be ([`answer_waiting`](Self::answer_waiting)): whoever asked does
+    /// not have to find that out by asking.
+    async fn answer(
+        &self,
+        mesh: &Arc<Mesh>,
+        k: &RegisterKey,
+        from: WorkerId,
+        set: &[WorkerId],
+        request: Request<Vec<u8>>,
+    ) -> Option<StateFrame> {
+        let asks = match &request {
+            Request::Recover { .. } => true,
+            Request::Freeze { ballot, .. } => *ballot == register::Tag::default(),
+            _ => false,
+        };
+        // Kept before the state is read, so that a recovery that ends in
+        // between answers it.
+        if asks {
+            let mut waiting = self.waiting.lock().expect("waiting lock");
+            let of = waiting.entry(k.clone()).or_default();
+            of.insert(from, (set.to_vec(), request.clone()));
+        }
+        let reply = self.serve(mesh, &k.0, &k.1, from, set, request).await?;
+        let unknown = matches!(
+            reply.answer,
+            Answer::Recovering
+                | Answer::Record {
+                    resolved: false,
+                    ..
+                }
+        );
+        if asks && !unknown {
+            let mut waiting = self.waiting.lock().expect("waiting lock");
+            if let Some(of) = waiting.get_mut(k) {
+                of.remove(&from);
+                if of.is_empty() {
+                    waiting.remove(k);
+                }
+            }
+        }
+        Some(StateFrame {
+            name: k.0.clone(),
+            message: StateMessage::RegisterReply {
+                key: k.1.clone(),
+                reply: reply_to_wire(reply),
+            },
+        })
+    }
+
+    /// Answers those that asked the replica of `k`, or of every key, for
+    /// what it did not know then. Called when that may have changed; a
+    /// message that is lost is made up for by the one who asked.
+    pub(crate) fn answer_waiting(&self, mesh: &Arc<Mesh>, k: Option<&RegisterKey>) {
+        let waiting: Vec<_> = {
+            let mut waiting = self.waiting.lock().expect("waiting lock");
+            match k {
+                Some(k) => waiting.remove_entry(k).into_iter().collect(),
+                None => std::mem::take(&mut *waiting).into_iter().collect(),
+            }
+        };
+        for (k, asked) in waiting {
+            for (from, (set, request)) in asked {
+                let (mesh, k) = (mesh.clone(), k.clone());
+                mesh.driver.clone().spawn(async move {
+                    let this = &mesh.state;
+                    if let Some(reply) = this.answer(&mesh, &k, from, &set, request).await {
+                        mesh.send_state(from, reply);
+                    }
+                });
+            }
+        }
+    }
+
     /// Serves a request from `from`, which names the replica set `set`, to
     /// this worker's replica of `key` of `name`. The replica decides on a
     /// copy of its state, which [`Replicas::commit`] stores before it puts
@@ -1485,6 +1589,19 @@ impl Replicas {
         if let Some(refused) = self.refused(mesh, &k, set, &request) {
             self.confirm(mesh, &k, set);
             return Some(refused);
+        }
+        // A worker outside the key's sets that recovers is recorded with the
+        // worker, not with each key.
+        if let Request::Recover { id } = &request {
+            let of = Recovered {
+                worker: from,
+                incarnation: id.incarnation,
+            };
+            let known = self.losses_of([from].iter());
+            let known = known.first().is_some_and(|(_, i)| *i >= id.incarnation);
+            if !known && !self.record_losses(mesh, &[of]).await {
+                return None;
+            }
         }
         let turn = self.turn(&k);
         let _turn = turn.lock().await;
@@ -1584,32 +1701,43 @@ impl Replicas {
     ) -> std::io::Result<Reply<Vec<u8>>> {
         let before = self.key_replicas(k);
         let mut next = before.clone();
+        // A replica keeps the recoveries of the workers of its sets, and
+        // learns those of a set that is new to it from what its worker
+        // knows. Requests that bring none skip this.
+        let to: Option<&[WorkerId]> = match &request {
+            Request::Freeze { to, .. } | Request::Seal { to, .. } => Some(to),
+            Request::Install { .. } | Request::Recover { .. } => Some(&[]),
+            _ => next.register.set().is_empty().then_some(&[]),
+        };
+        if let Some(to) = to {
+            let mut of: BTreeSet<WorkerId> = next.register.workers().collect();
+            of.extend(set.iter().chain(to));
+            for (w, i) in self.losses_of(of.iter()) {
+                next.register.record(w, i);
+                next.counter.record(w, i);
+            }
+            next.register.limit_recoveries(|w| of.contains(&w));
+            next.counter.limit_recoveries(|w| of.contains(&w));
+        }
+        let reads = matches!(request, Request::Recover { .. });
         let reply = next.register.handle(from, set, request);
+        if reads {
+            let of: BTreeSet<WorkerId> = next.register.workers().collect();
+            next.register.limit_recoveries(|w| of.contains(&w));
+        }
         if next.register != before.register {
             self.put_key(driver, k, next).await?;
         }
         Ok(reply)
     }
 
-    /// The replicas of `k` on this worker: before the key's first use, empty
-    /// ones that know which workers lost their state. The caller holds the key's turn, if it changes them.
+    /// The replicas of `k` on this worker, empty ones before the key's first
+    /// use. The caller holds the key's turn, if it changes them.
     fn key_replicas(&self, k: &RegisterKey) -> KeyReplicas {
         let registers = self.registers.lock().expect("registers lock");
-        registers.get(k).cloned().unwrap_or_else(|| {
-            let losses = self.losses.lock().expect("losses lock");
-            let recovered: Vec<_> = losses.iter().map(|(w, i)| (*w, *i)).collect();
-            let register = RegisterDurable {
-                recovered: recovered.clone(),
-                ..RegisterDurable::default()
-            };
-            let counter = EpochDurable {
-                recovered,
-                ..EpochDurable::default()
-            };
-            KeyReplicas {
-                register: RegisterReplica::from_durable(register, self.incarnation),
-                counter: EpochReplica::from_durable(counter, self.incarnation),
-            }
+        registers.get(k).cloned().unwrap_or_else(|| KeyReplicas {
+            register: RegisterReplica::new(self.incarnation),
+            counter: EpochReplica::new(self.incarnation),
         })
     }
 
@@ -1668,7 +1796,14 @@ impl Replicas {
         let _turn = turn.lock().await;
         let before = self.key_replicas(&k);
         let mut next = before.clone();
-        let reply = next.counter.handle(from, request);
+        let mut reply = next.counter.handle(from, request);
+        if next.register.set().is_empty() {
+            // It does not know the key's set, which the request does not
+            // name: it names every loss its worker knows of.
+            reply.recovered = (self.losses().iter())
+                .map(|r| (r.worker, r.incarnation))
+                .collect();
+        }
         if next.counter.is_recovering() {
             self.resolve(mesh, &k);
             return Some(reply);
@@ -1838,6 +1973,12 @@ impl Replicas {
         name: String,
         message: StateMessage,
     ) {
+        if let StateMessage::RegisterKeys { id, lost } = &message
+            && self.kind(&name) != Some(StateKind::Register)
+        {
+            let object = Object::Register(name);
+            return Self::list_undeclared(mesh, link, object, *id, *lost);
+        }
         if self.kind(&name).is_none() {
             return;
         }
@@ -1933,15 +2074,9 @@ impl Replicas {
                 let (mesh, link) = (mesh.clone(), link.clone());
                 mesh.driver.clone().spawn(async move {
                     let this = &mesh.state;
-                    let from = link.worker;
-                    if let Some(reply) = this.serve(&mesh, &name, &key, from, &set, request).await {
-                        let _ = link.post(&Frame::State(StateFrame {
-                            name,
-                            message: StateMessage::RegisterReply {
-                                key,
-                                reply: reply_to_wire(reply),
-                            },
-                        }));
+                    let (k, from) = ((name, key), link.worker);
+                    if let Some(reply) = this.answer(&mesh, &k, from, &set, request).await {
+                        let _ = link.post(&Frame::State(reply));
                     }
                 });
             }
@@ -1995,6 +2130,8 @@ impl Replicas {
                             key: key.clone(),
                             set: r.register.set().to_vec(),
                             from: r.register.durable().from.clone(),
+                            sealed: (r.register.durable().sealed.as_ref())
+                                .map_or_else(Vec::new, |s| s.to.clone()),
                         })
                         .collect();
                     // A worker that lost its state may have held pins it
@@ -2032,6 +2169,7 @@ impl Replicas {
                 let placed = |p: &wire::KeyPin| {
                     !p.set.is_empty()
                         && ascending(&p.set)
+                        && ascending(&p.sealed)
                         && ascending(&p.from)
                         && (p.from.is_empty() || precedes(&p.from, &p.set))
                 };
@@ -2049,6 +2187,7 @@ impl Replicas {
                                 p.key,
                                 pins::PinnedSet {
                                     from: p.from,
+                                    sealed: p.sealed,
                                     ..pins::PinnedSet::first(p.set)
                                 },
                             )

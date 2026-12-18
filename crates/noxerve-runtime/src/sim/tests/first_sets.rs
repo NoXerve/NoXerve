@@ -1,0 +1,99 @@
+//! A key with two first sets: a replica that missed the key's first
+//! requests is pinned alone to another, wider set once a worker has joined.
+//! A worker of both sets that lost its state must recover on the one whose
+//! quorum holds the value.
+
+use super::*;
+
+/// The replicas of a key, if the group has as many workers.
+const REPLICAS: usize = 5;
+
+impl Group {
+    /// Starts the worker of `machine`, which joins through the others.
+    async fn start_wide(&self, machine: u64) -> Worker {
+        let key = World::key(machine);
+        let home = self.world.home(machine, &key);
+        let mut builder = Worker::builder(SERVICE)
+            .key(key)
+            .admit_any()
+            .listen(format!("quic://127.0.0.1:{machine}"))
+            .data_dir("data")
+            .replicas(REPLICAS)
+            .register("marks")
+            .driver(home.driver());
+        let up: Vec<u64> = self.up.lock().unwrap().keys().copied().collect();
+        for other in up {
+            builder = builder.join(format!("quic://127.0.0.1:{other}"));
+        }
+        let worker = builder.start().await.expect("a start");
+        let up = (home, worker.clone());
+        self.up.lock().unwrap().insert(machine, up);
+        worker
+    }
+
+    async fn two_first_sets(self) {
+        let world = &self.world;
+        let marks = |w: &Worker| w.register("marks").unwrap();
+        let set = |w: &Worker| {
+            let replica = w.mesh().state.replica_of("marks", b"k");
+            replica.map_or_else(Vec::new, |r| r.set().to_vec())
+        };
+        for machine in 1..=3 {
+            self.start_wide(machine).await;
+        }
+        self.see(&[1, 2, 3], 3).await;
+        self.know_the_pins(&[1, 2, 3]).await;
+        let (one, two) = (self.worker(1).unwrap(), self.worker(2).unwrap());
+
+        // Workers 1 and 3 hold the value, which worker 2 misses.
+        world.cut(1, 2);
+        world.cut(2, 3);
+        marks(&one)
+            .put(b"k", &Value::Int(1), vec![])
+            .await
+            .expect("a majority of three");
+        let first = set(&one);
+        assert_eq!(first.len(), 3);
+
+        // Worker 2 sees worker 4, and takes the key to the four of them.
+        self.start_wide(4).await;
+        self.until("worker 2 sees worker 4", || two.peers().len() == 4)
+            .await;
+        world.cut(2, 4);
+        let _ = marks(&two).get(b"k").await;
+        assert_eq!(set(&two).len(), 4, "seed {}", self.seed);
+
+        self.crash(3);
+        world.set_files(3, BTreeMap::new());
+        world.heal(1, 2);
+        world.heal(2, 3);
+        world.heal(2, 4);
+        let third = self.start_wide(3).await;
+        self.see(&[1, 2, 3, 4], 4).await;
+        self.know_the_pins(&[1, 2, 3, 4]).await;
+        third.restored().await;
+        assert_eq!(set(&third), first, "seed {}", self.seed);
+        for machine in [1, 3, 4, 2] {
+            let read = marks(&self.worker(machine).unwrap()).get(b"k").await;
+            let read = read.expect("a read").map(|r| r.value);
+            let of = format!("seed {}: machine {machine}", self.seed);
+            assert_eq!(read, Some(Value::Int(1)), "{of}");
+        }
+    }
+
+    /// Waits until each of `machines` has caught up.
+    async fn know_the_pins(&self, machines: &[u64]) {
+        let knows = |m: &u64| self.worker(*m).is_some_and(|w| !w.is_catching_up());
+        self.until("they have caught up", || machines.iter().all(knows))
+            .await;
+    }
+}
+
+#[test]
+fn a_worker_that_lost_its_state_recovers_on_the_first_set_in_use() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let group = Group::new(seed);
+        group.world.clone().run(group.two_first_sets());
+    }
+}
