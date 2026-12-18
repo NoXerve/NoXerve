@@ -1,0 +1,253 @@
+//! The stable storage of a worker: whole files under its data directory.
+//!
+//! A worker keeps what must outlive its process (its incarnation, its hold
+//! voters and register replicas, its blobs and their pins) as files that it
+//! reads when it starts and replaces whole while it runs. [`Storage`] is
+//! that much of a file system, and no more, so that a simulation can give a
+//! worker storage of its own; the driver's platform says which one a worker
+//! has ([`crate::driver::Platform::storage`]).
+
+use std::collections::BTreeSet;
+use std::io::{ErrorKind, Result, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+/// Files by path. See the module documentation.
+pub(crate) trait Storage: Send + Sync + 'static {
+    /// What the file at `path` holds; `None` if there is none.
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>>;
+    /// Writes `bytes` to `path`, with the directories above it. Once this
+    /// returns, the file outlives a crash; a crash before that leaves the
+    /// old contents or the new ones.
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
+    /// Removes the file at `path`, if there is one.
+    fn remove(&self, path: &Path) -> Result<()>;
+    /// Moves the file at `from` to `to`, with the directories above it.
+    fn rename(&self, from: &Path, to: &Path) -> Result<()>;
+    /// The names in the directory `path`, in ascending order; none if there
+    /// is no such directory. A write that a crash cut off may have left a
+    /// file whose name ends in `.tmp`.
+    fn list(&self, path: &Path) -> Result<Vec<String>>;
+    /// Waits for the changes under way, and lets no other begin.
+    fn close(&self) {}
+}
+
+/// The storage of one start of a worker: once the worker has left its
+/// group, it changes no file any more ([`Storage::close`]), so that a later
+/// start loads what this one wrote last.
+pub(crate) struct OfStart {
+    files: Arc<dyn Storage>,
+    over: RwLock<bool>,
+}
+
+impl OfStart {
+    pub(crate) fn new(files: Arc<dyn Storage>) -> Self {
+        Self {
+            files,
+            over: RwLock::new(false),
+        }
+    }
+
+    /// Makes a change, unless the start is over.
+    fn change(&self, change: impl FnOnce(&dyn Storage) -> Result<()>) -> Result<()> {
+        let over = self.over.read().expect("storage lock");
+        if *over {
+            return Err(std::io::Error::other("this worker has left its group"));
+        }
+        change(&*self.files)
+    }
+}
+
+impl Storage for OfStart {
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.files.read(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.change(|files| files.write(path, bytes))
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        self.change(|files| files.remove(path))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.change(|files| files.rename(from, to))
+    }
+
+    fn list(&self, path: &Path) -> Result<Vec<String>> {
+        self.files.list(path)
+    }
+
+    fn close(&self) {
+        *self.over.write().expect("storage lock") = true;
+    }
+}
+
+/// A path in a storage: a worker's data directory, or a file or directory
+/// below it.
+#[derive(Clone)]
+pub(crate) struct StoragePath {
+    storage: Arc<dyn Storage>,
+    path: PathBuf,
+}
+
+impl StoragePath {
+    pub(crate) fn new(storage: Arc<dyn Storage>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            storage,
+            path: path.into(),
+        }
+    }
+
+    /// A path of this system's files.
+    #[cfg(test)]
+    pub(crate) fn files(path: impl Into<PathBuf>) -> Self {
+        Self::new(Arc::new(Files), path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn join(&self, name: impl AsRef<Path>) -> Self {
+        Self::new(self.storage.clone(), self.path.join(name))
+    }
+
+    /// The path whose last name has `suffix` added.
+    pub(crate) fn with_suffix(&self, suffix: &str) -> Self {
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        Self::new(self.storage.clone(), self.path.with_file_name(name))
+    }
+
+    pub(crate) fn read(&self) -> Result<Option<Vec<u8>>> {
+        self.storage.read(&self.path)
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.storage.write(&self.path, bytes)
+    }
+
+    pub(crate) fn remove(&self) -> Result<()> {
+        self.storage.remove(&self.path)
+    }
+
+    pub(crate) fn rename(&self, to: &Self) -> Result<()> {
+        self.storage.rename(&self.path, &to.path)
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<String>> {
+        self.storage.list(&self.path)
+    }
+
+    /// [`Storage::close`], for the whole storage the path is in.
+    pub(crate) fn close(&self) {
+        self.storage.close();
+    }
+}
+
+/// The files of this operating system.
+pub(crate) struct Files;
+
+/// `result`, with "there is none" as `None`.
+fn found<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl Storage for Files {
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        found(std::fs::read(path))
+    }
+
+    /// Through a temporary file of its own, synced and renamed, so that two
+    /// writes of the same file do not meet.
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(
+            ".{}.{}-{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("item"),
+            std::process::id(),
+            crate::serve::next_temp()
+        ));
+        let written = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
+        sync_dir(dir)
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        found(std::fs::remove_file(path)).map(|_| ())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        let dir = to.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        std::fs::rename(from, to)?;
+        sync_dir(dir)
+    }
+
+    fn list(&self, path: &Path) -> Result<Vec<String>> {
+        let Some(entries) = found(std::fs::read_dir(path))? else {
+            return Ok(Vec::new());
+        };
+        // The system gives them in no order of its own choosing.
+        let mut names = BTreeSet::new();
+        for entry in entries {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.insert(name);
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+}
+
+/// Makes a rename in `dir` durable.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Windows cannot open a directory to sync it; its rename replaces the
+/// file in one step.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_replaces_the_whole_file_and_leaves_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StoragePath::files(dir.path());
+        let file = root.join("a/b");
+        assert_eq!(file.read().unwrap(), None);
+        assert_eq!(root.join("a").list().unwrap(), Vec::<String>::new());
+        file.remove().unwrap();
+        file.write(b"a longer one").unwrap();
+        file.write(b"two").unwrap();
+        assert_eq!(file.read().unwrap(), Some(b"two".to_vec()));
+        assert_eq!(root.join("a").list().unwrap(), ["b"]);
+        let other = root.join("c/d");
+        file.rename(&other).unwrap();
+        assert_eq!(file.read().unwrap(), None);
+        assert_eq!(other.read().unwrap(), Some(b"two".to_vec()));
+        other.remove().unwrap();
+        assert_eq!(other.read().unwrap(), None);
+    }
+}

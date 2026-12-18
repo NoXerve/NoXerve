@@ -5,14 +5,17 @@
 //! machine last gave them. While faults last, a write of either may fail,
 //! a worker may crash between two outputs of one step, a stored item may be
 //! damaged, an item may be damaged on its way, and a link may break, which
-//! loses what is in flight on it. A link keeps the order of its messages.
+//! loses what is in flight on it. A link keeps the order of its messages,
+//! but two workers may have a second link, over which a message about a pin
+//! comes late or early.
 //!
 //! One step of a worker looks at a few chunks only, how few differs from
 //! seed to seed, so that the scan and the removal of a blob take many steps
 //! with other inputs, and crashes, between them.
 //!
 //! The programs put, pin, unpin and read a few blobs, some of which share
-//! chunks. The bus remembers every pin a worker was told is stored, and
+//! chunks. A program may write one blob twice at once, and pin or unpin it
+//! meanwhile. The programs of all workers pin for holders of one name. The bus remembers every pin a worker was told is stored, and
 //! every unpin, so that a test can compare the storage with them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,7 +24,7 @@ use std::sync::OnceLock;
 use noxerve_machine::Machine;
 use noxerve_placement::{GroupSalt, View, WorkerId, place};
 use noxerve_replication::blob::{
-    BlobConfig, BlobId, BlobMessage, Checked, Hash, ItemState, Manifest,
+    BlobConfig, BlobId, BlobMessage, Checked, Hash, ItemState, Manifest, PinNumber,
 };
 
 use super::{Bus, Event as BusEvent, Input as CoreInput, Rng};
@@ -65,6 +68,11 @@ pub(super) enum Event {
     /// A program's write of a blob stores its chunk with this number, or,
     /// after the last, pins the blob.
     Write(Start, u8, usize),
+    /// A program's write with this number, which pinned its blob, is over.
+    /// Last: whether the pin was stored.
+    Over(Start, u8, u64, bool),
+    /// A program pins a blob, or unpins it.
+    Pin(Start, u8, bool),
     /// A worker goes on with its scans.
     Continue(Start),
     /// A worker goes on with a collection.
@@ -95,10 +103,16 @@ pub(super) struct Field {
     disks: BTreeMap<WorkerId, Disk>,
     /// What each program was told of its pins.
     told: BTreeMap<(WorkerId, u8), Told>,
-    /// The writes under way on each worker, whose chunks no pin uses yet.
+    /// The writes under way on each worker.
     writing: BTreeMap<WorkerId, usize>,
+    /// The writes that pin a blob for a program and are not over.
+    pinning: BTreeMap<(WorkerId, u8), BTreeSet<u64>>,
+    /// The number of the last such write.
+    writes: u64,
     /// The workers on which a collection is under way: a write waits.
     collecting: BTreeSet<WorkerId>,
+    /// The starts of workers so far.
+    starts: u64,
     /// The most chunks one step of a worker looks at.
     step: usize,
     /// The blobs whose pins a worker's storage failed to take.
@@ -107,6 +121,8 @@ pub(super) struct Field {
     links: BTreeMap<(WorkerId, WorkerId), (u64, u64)>,
     /// Whether the step being carried out failed to store something.
     failed: bool,
+    /// Whether the last write to end left its blob whole.
+    whole: bool,
     /// Reads that ended with the whole blob, and those that did not though
     /// the faults were over and a pin was told stored.
     read: usize,
@@ -130,9 +146,8 @@ fn blob(n: u8) -> BlobId {
     content(n).0.id()
 }
 
-fn holder(id: WorkerId) -> Vec<u8> {
-    format!("worker {id}").into_bytes()
-}
+/// The holder each program pins for: one name on every worker.
+const HOLDER: &[u8] = b"program";
 
 impl Field {
     pub(super) fn new(seed: u64, n: u64) -> Self {
@@ -141,11 +156,15 @@ impl Field {
             disks: (1..=n).map(|id| (id, Disk::default())).collect(),
             told: BTreeMap::new(),
             writing: BTreeMap::new(),
+            pinning: BTreeMap::new(),
+            writes: 0,
             collecting: BTreeSet::new(),
+            starts: 0,
             step: 1 + (seed % 8) as usize,
             unsaved: BTreeSet::new(),
             links: BTreeMap::new(),
             failed: false,
+            whole: false,
             read: 0,
             unread: Vec::new(),
             seen: BTreeMap::new(),
@@ -158,7 +177,7 @@ impl Field {
 
     /// A start of worker `id`, from its storage.
     pub(super) fn open(&mut self, id: WorkerId) -> Blobs {
-        let disk = self.disks.get_mut(&id).expect("a disk");
+        let disk = self.disks.entry(id).or_default();
         let manifest = |id: &BlobId| Manifest::decode(disk.items.get(&id.0)?).ok();
         let restored = Restored {
             items: disk.items.keys().copied().collect(),
@@ -170,6 +189,11 @@ impl Field {
         };
         let settings = Settings {
             me: id,
+            // Larger at each start of the worker.
+            incarnation: {
+                self.starts += 1;
+                self.starts
+            },
             salt: GroupSalt::derive(GROUP),
             domain: DOMAIN.to_vec(),
             replicas: REPLICAS,
@@ -197,6 +221,12 @@ impl Field {
             }
         }
         self.writing.remove(&id);
+        // What a write had pinned stays pinned, and nobody was told.
+        for n in 0..BLOBS {
+            if self.pinning.remove(&(id, n)).is_some() {
+                self.told.entry((id, n)).or_insert(Told::Unsure);
+            }
+        }
         self.collecting.remove(&id);
         self.unsaved.retain(|(w, _)| *w != id);
     }
@@ -265,7 +295,15 @@ impl Bus {
             self.blobs_input(from, Input::Unreachable(vec![to]));
             return;
         }
-        if let Some((after, life)) = self.on_link(from, to) {
+        let pins = crate::blob::about(&message).is_some();
+        let path = if pins && self.blob_chance(150) {
+            self.blobs.saw("a message took a second link");
+            let life = self.blobs.links.entry((from, to)).or_default().0;
+            Some((1 + self.blobs.rng.below(400), life))
+        } else {
+            self.on_link(from, to)
+        };
+        if let Some((after, life)) = path {
             let event = Event::Deliver(from, to, life, message);
             self.at(after, BusEvent::Blob(event));
         }
@@ -318,6 +356,7 @@ impl Bus {
                     let event = Event::Arrived(self.start(id), from, hash, pieces.concat());
                     self.at(after, BusEvent::Blob(event));
                 }
+                Output::WriteOver(_, whole) => self.blobs.whole = whole,
                 Output::Corrupt(_) => self.blobs.saw("a corrupt item came"),
                 Output::Changed => {}
                 Output::Continue => {
@@ -376,6 +415,20 @@ impl Bus {
                     *self.blobs.writing.entry(id).or_default() += 1;
                     let at = self.start(id);
                     self.blob_event(Event::Write(at, n, 0));
+                    // The program writes it again meanwhile, or pins or
+                    // unpins it.
+                    let after = 1 + self.blobs.rng.below(200);
+                    match self.blobs.rng.below(4) {
+                        0 => {
+                            *self.blobs.writing.entry(id).or_default() += 1;
+                            self.at(after, BusEvent::Blob(Event::Write(at, n, 0)));
+                        }
+                        1 => {
+                            let pin = self.blobs.rng.chance(700);
+                            self.at(after, BusEvent::Blob(Event::Pin(at, n, pin)));
+                        }
+                        _ => {}
+                    }
                 }
             }
             2 => {
@@ -391,7 +444,15 @@ impl Bus {
                 }
             }
             3..=5 => {
+                let pinned = self.pins_blob(id, n);
                 self.unpin_blob(id, n);
+                // The program pins it again at once, while messages about
+                // the pin that ended are still under way.
+                if pinned && self.workers[&id].up && self.blobs.rng.chance(500) {
+                    let after = 1 + self.blobs.rng.below(100);
+                    let at = self.start(id);
+                    self.at(after, BusEvent::Blob(Event::Pin(at, n, true)));
+                }
             }
             6..=7 => {
                 let manifest = self.blob_manifest(id, blob(n));
@@ -409,7 +470,7 @@ impl Bus {
         let pin = Input::Pin {
             blob: blob(n),
             manifest,
-            holder: holder(id),
+            holder: HOLDER.to_vec(),
         };
         if self.blobs_stored(id, pin) {
             self.blobs.told.insert((id, n), Told::Pinned);
@@ -419,15 +480,16 @@ impl Bus {
     /// Unpins blob `n` for worker `id`'s program, and tells it so.
     fn unpin_blob(&mut self, id: WorkerId, n: u8) {
         self.blobs.told.insert((id, n), Told::Unsure);
-        if self.blobs_stored(id, Input::Unpin(blob(n), holder(id))) {
+        let unpinned = self.blobs_stored(id, Input::Unpin(blob(n), HOLDER.to_vec()));
+        if unpinned {
             self.blobs.told.remove(&(id, n));
         }
     }
 
     /// Whether worker `id` keeps blob `n` for its program.
-    fn pins(&self, id: WorkerId, n: u8) -> bool {
-        let mut holders = self.files(id).store().holders(blob(n));
-        holders.any(|h| h == holder(id))
+    fn pins_blob(&self, id: WorkerId, n: u8) -> bool {
+        let mut pinners = self.files(id).store().pinners(blob(n));
+        pinners.any(|p| p.worker == id && p.holder == HOLDER)
     }
 
     /// Stores chunk `k` of a program's write of blob `n`; after the last,
@@ -452,21 +514,74 @@ impl Bus {
         }
         disk.items.insert(manifest.id().0, manifest.encode());
         self.blobs_input(id, Input::Stored(manifest.id().0));
-        let pinned = self.pins(id, n);
-        self.pin_blob(id, n, Some(manifest));
+        self.blobs.writes += 1;
+        let write = self.blobs.writes;
+        let writes = self.blobs.pinning.entry((id, n)).or_default();
+        writes.insert(write);
+        if writes.len() > 1 {
+            self.blobs.saw("two writes of a blob pinned it at once");
+        }
+        let written = Input::Written {
+            write,
+            manifest,
+            holder: HOLDER.to_vec(),
+        };
+        let stored = self.blobs_stored(id, written);
+        if self.workers[&id].up {
+            let after = 1 + self.blobs.rng.below(60);
+            self.at(after, BusEvent::Blob(Event::Over(at, n, write, stored)));
+        }
+    }
+
+    /// A program's write is over, once every chunk of the blob was looked
+    /// at.
+    fn end_write(&mut self, at: Start, n: u8, write: u64, stored: bool) {
+        let id = at.0;
+        // A chunk stored by the write is found damaged by a read.
+        if self.blob_chance(150) {
+            let hash = content(n).0.chunks()[0];
+            let disk = self.blobs.disks.get_mut(&id).expect("a disk");
+            if let Some(bytes) = disk.items.get_mut(&hash) {
+                bytes[0] ^= 1;
+                self.blobs.saw("a stored item was damaged");
+                self.check(id, &hash);
+            }
+        }
         while self.workers[&id].up && self.files(id).is_busy() {
             self.blobs_input(id, Input::Continue);
         }
         if !self.workers[&id].up {
             return;
         }
-        if !self.files(id).store().is_settled(blob(n)) {
-            // A chunk was found damaged since it was stored: the write
-            // failed, and leaves no pin behind that was not there.
-            self.blobs.saw("a chunk was lost before its pin");
-            self.blobs.told.insert((id, n), Told::Unsure);
-            if !pinned {
-                self.unpin_blob(id, n);
+        let before = self.pins_blob(id, n);
+        let over = Input::WriteOver {
+            write,
+            blob: blob(n),
+            holder: HOLDER.to_vec(),
+            stored,
+        };
+        let saved = self.blobs_stored(id, over);
+        if !self.workers[&id].up {
+            return;
+        }
+        let others = {
+            let writes = self.blobs.pinning.entry((id, n)).or_default();
+            writes.remove(&write);
+            !writes.is_empty()
+        };
+        assert!(before, "the write kept its blob pinned");
+        if self.blobs.whole {
+            self.blobs.told.insert((id, n), Told::Pinned);
+        } else {
+            // The write failed, and is not why the blob stays pinned.
+            self.blobs.saw("a write failed");
+            if others {
+                self.blobs.saw("a write failed during another of the blob");
+            } else if self.blobs.told.get(&(id, n)) == Some(&Told::Pinned) {
+                self.blobs
+                    .saw("a write failed after its program pinned the blob");
+            } else if !saved {
+                self.blobs.told.insert((id, n), Told::Unsure);
             }
         }
         if let Some(writes) = self.blobs.writing.get_mut(&id) {
@@ -551,11 +666,13 @@ impl Bus {
                         blob,
                         manifest,
                         holder,
+                        number,
                         sources,
                     } => BlobMessage::Pin {
                         blob,
                         manifest: manifest.or_else(|| self.blob_manifest(to, blob)),
                         holder,
+                        number,
                         sources,
                     },
                     message => message,
@@ -592,6 +709,19 @@ impl Bus {
             Event::Write(at, n, k) => {
                 if self.live(at) {
                     self.write_blob(at, n, k);
+                }
+            }
+            Event::Over(at, n, write, stored) => {
+                if self.live(at) {
+                    self.end_write(at, n, write, stored);
+                }
+            }
+            Event::Pin(at, n, pin) => {
+                if self.live(at) && pin {
+                    let manifest = self.blob_manifest(at.0, blob(n));
+                    self.pin_blob(at.0, n, manifest);
+                } else if self.live(at) {
+                    self.unpin_blob(at.0, n);
                 }
             }
             Event::Continue(at) => {
@@ -683,7 +813,7 @@ fn a_pin_told_stored_keeps_its_blob_whole_on_its_replica_set() {
     for (seed, bus) in runs().iter().enumerate() {
         for (&(id, n), &told) in &bus.blobs.told {
             let machine = bus.files(id);
-            let pinned = bus.pins(id, n);
+            let pinned = bus.pins_blob(id, n);
             if told == Told::Pinned {
                 pins += 1;
                 assert!(pinned, "seed {seed}: worker {id} lost its pin of {n}");
@@ -699,10 +829,24 @@ fn a_pin_told_stored_keeps_its_blob_whole_on_its_replica_set() {
                     bus.blobs.whole(w, n),
                     "seed {seed}: blob {n}, pinned by {id} ({told:?}), is not whole on {w}"
                 );
+                let mut pinners = bus.files(w).store().pinners(blob(n));
+                assert!(
+                    pinners.any(|p| p.worker == id),
+                    "seed {seed}: {w} does not keep the pin of blob {n} by {id} ({told:?})"
+                );
             }
         }
     }
     assert!(pins > 50, "{pins} pins");
+    // What no program was told it pins, none pins.
+    for (seed, bus) in runs().iter().enumerate() {
+        for &id in bus.workers.keys() {
+            for n in 0..BLOBS {
+                let pinned = bus.pins_blob(id, n) && !bus.blobs.told.contains_key(&(id, n));
+                assert!(!pinned, "seed {seed}: worker {id} pins {n}, untold");
+            }
+        }
+    }
 }
 
 #[test]
@@ -711,7 +855,7 @@ fn a_blob_nobody_pins_leaves_no_item_and_no_pin_behind() {
     for (seed, bus) in runs().iter().enumerate() {
         for n in 0..BLOBS {
             let ids = bus.workers.keys().copied();
-            let pinners: Vec<WorkerId> = ids.filter(|id| bus.pins(*id, n)).collect();
+            let pinners: Vec<WorkerId> = ids.filter(|id| bus.pins_blob(*id, n)).collect();
             for (id, disk) in &bus.blobs.disks {
                 if pinners.is_empty() {
                     gone += 1;
@@ -721,12 +865,11 @@ fn a_blob_nobody_pins_leaves_no_item_and_no_pin_behind() {
                         disk.pins.get(&blob(n))
                     );
                 }
-                for h in disk.pins.get(&blob(n)).iter().flat_map(|p| &p.holders) {
-                    let by: Vec<_> = pinners.iter().map(|w| holder(*w)).collect();
+                for p in disk.pins.get(&blob(n)).iter().flat_map(|p| &p.pinners) {
                     assert!(
-                        by.contains(h),
-                        "seed {seed}: worker {id} pins blob {n} for {}, which does not",
-                        String::from_utf8_lossy(h)
+                        pinners.contains(&p.worker),
+                        "seed {seed}: worker {id} pins blob {n} for worker {}, which does not",
+                        p.worker
                     );
                 }
             }
@@ -778,7 +921,11 @@ fn the_bus_meets_every_fault_of_blobs() {
         "a write to storage failed",
         "a stored item was damaged",
         "a damaged item was found",
-        "a chunk was lost before its pin",
+        "a message took a second link",
+        "two writes of a blob pinned it at once",
+        "a write failed",
+        "a write failed during another of the blob",
+        "a write failed after its program pinned the blob",
         "a scan took another step",
         "a removal took another step",
     ] {
@@ -888,12 +1035,35 @@ impl Alone {
                 self.disk().items.insert(hash, bytes);
                 self.inputs.push_back(Input::Checked(2, hash, item));
             }
-            Output::Send(2, BlobMessage::Pin { blob, holder, .. }) => {
-                let pinned = BlobMessage::Pinned { blob, holder };
+            Output::Send(
+                2,
+                BlobMessage::Pin {
+                    blob,
+                    holder,
+                    number,
+                    ..
+                },
+            ) => {
+                let pinned = BlobMessage::Pinned {
+                    blob,
+                    holder,
+                    number,
+                };
                 self.inputs.push_back(Input::Receive(2, pinned));
             }
-            Output::Send(2, BlobMessage::Unpin { blob, holder }) => {
-                let unpinned = BlobMessage::Unpinned { blob, holder };
+            Output::Send(
+                2,
+                BlobMessage::Unpin {
+                    blob,
+                    holder,
+                    number,
+                },
+            ) => {
+                let unpinned = BlobMessage::Unpinned {
+                    blob,
+                    holder,
+                    number,
+                };
                 self.inputs.push_back(Input::Receive(2, unpinned));
             }
             Output::Collect if !self.collecting => {
@@ -929,10 +1099,28 @@ impl Alone {
         self.program(&pin(BLOBS - 1));
         self.program(&pin(BLOBS - 2));
         self.rounds(GRACE);
-        let pulled = self.disk().clone();
+        let pulled = self.kept();
         self.program(&Input::Unpin(blob(BLOBS - 1), b"a".to_vec()));
         self.rounds(3 * GRACE);
-        [pulled, self.disk().clone()]
+        [pulled, self.kept()]
+    }
+
+    /// The storage, without the numbers of the pins: a start after a crash
+    /// numbers its pins anew.
+    fn kept(&mut self) -> Disk {
+        let mut disk = self.disk().clone();
+        for pins in disk.pins.values_mut() {
+            for p in &mut pins.pinners {
+                p.number = PinNumber::default();
+            }
+            for m in &mut pins.mine {
+                m.number = PinNumber::default();
+                for (_, number) in &mut m.sent {
+                    *number = PinNumber::default();
+                }
+            }
+        }
+        disk
     }
 }
 

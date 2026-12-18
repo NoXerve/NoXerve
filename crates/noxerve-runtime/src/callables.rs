@@ -15,7 +15,7 @@
 //! worker holds that came from the runtime library). When none is left, the
 //! worker's `callables.drop` runs.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use noxerve_placement::WorkerId;
@@ -194,7 +194,7 @@ enum Exported {
     Proxy(Arc<ImportRef>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ExportKey {
     Own(u64),
     Proxy(usize, u64),
@@ -211,8 +211,8 @@ struct Export {
 #[derive(Debug, Default)]
 pub(crate) struct Exports {
     next: u64,
-    entries: HashMap<u64, Export>,
-    index: HashMap<ExportKey, u64>,
+    entries: BTreeMap<u64, Export>,
+    index: BTreeMap<ExportKey, u64>,
 }
 
 /// What an export entry leads to, for an invocation.
@@ -330,7 +330,7 @@ fn no_export(export: u64) -> Failure {
 /// The callables this side borrowed on one connection.
 #[derive(Debug, Default)]
 pub(crate) struct Imports {
-    entries: HashMap<u64, Import>,
+    entries: BTreeMap<u64, Import>,
 }
 
 #[derive(Debug)]

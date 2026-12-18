@@ -150,13 +150,9 @@
 //! [`WorkerBuilder::node`]: crate::WorkerBuilder::node
 //! [`Worker::hold`]: crate::Worker::hold
 
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-
 mod desk;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Write;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -183,6 +179,7 @@ use tokio::sync::{Notify, broadcast};
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
 use crate::machines::pins::Pins;
 use crate::mesh::{Link, Mesh};
+use crate::storage::StoragePath;
 use crate::wire::{
     self, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldMessage, HoldMoveCertificate,
     HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldMoveState, HoldPeer, HoldProof, HoldRecovery,
@@ -793,7 +790,7 @@ pub(crate) struct HoldRt {
     incarnation: Incarnation,
     /// Where proofs against voters are kept, if the worker has a data
     /// directory.
-    evidence: Option<std::path::PathBuf>,
+    evidence: Option<StoragePath>,
     /// The voter.
     desk: Desk,
     state: Mutex<RtState>,
@@ -927,24 +924,19 @@ enum Answer {
 /// The file whose presence says that the voter whose state is in `file`
 /// stored a state once: it is written, synced, before the first state, so
 /// that a voter whose state is gone later is not taken for a new one.
-pub(crate) fn voted_marker(file: &Path) -> std::path::PathBuf {
-    let mut name = file.file_name().unwrap_or_default().to_os_string();
-    name.push(".voted");
-    file.with_file_name(name)
+pub(crate) fn voted_marker(file: &StoragePath) -> StoragePath {
+    file.with_suffix(".voted")
 }
 
 /// Where the voter of hold `name` keeps its state in `data_dir`. A data
 /// directory that keeps it in the older place, `leases/`, has it moved
 /// first, so that the voter never starts from nothing while its state
 /// exists.
-fn voter_file(data_dir: &Path, name: &str) -> Result<std::path::PathBuf, WorkerError> {
+fn voter_file(data_dir: &StoragePath, name: &str) -> std::io::Result<StoragePath> {
     let file = data_dir.join("holds").join(hex(name.as_bytes()));
     let older = data_dir.join("leases").join(hex(name.as_bytes()));
-    if !file.exists() && older.exists() {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::rename(&older, &file)?;
+    if file.read()?.is_none() && older.read()?.is_some() {
+        older.rename(&file)?;
     }
     Ok(file)
 }
@@ -953,7 +945,7 @@ fn voter_file(data_dir: &Path, name: &str) -> Result<std::path::PathBuf, WorkerE
 /// that is pinned to `voters` and granted epoch `epoch`.
 #[cfg(test)]
 pub(crate) fn store_voter(
-    data_dir: &Path,
+    data_dir: &StoragePath,
     name: &str,
     me: WorkerId,
     voters: &[WorkerId],
@@ -972,8 +964,8 @@ pub(crate) fn store_voter(
         recovered: Vec::new(),
     };
     let file = voter_file(data_dir, name).unwrap();
-    write_atomic(&voted_marker(&file), &[]).unwrap();
-    write_atomic(&file, &wire::to_cbor(&stored)).unwrap();
+    voted_marker(&file).write(&[]).unwrap();
+    file.write(&wire::to_cbor(&stored)).unwrap();
 }
 
 impl HoldRt {
@@ -983,32 +975,34 @@ impl HoldRt {
         name: &str,
         options: HoldOptions,
         (me, incarnation): (WorkerId, Incarnation),
-        data_dir: Option<&Path>,
+        data_dir: Option<&StoragePath>,
     ) -> Result<Arc<Self>, WorkerError> {
         let file = data_dir.map(|d| voter_file(d, name)).transpose()?;
         // The voter stored a state once: its file is gone, or not its own,
         // and it lost its state.
-        let voted = file.as_ref().is_some_and(|f| voted_marker(f).exists());
+        let voted = match &file {
+            Some(f) => voted_marker(f).read()?.is_some(),
+            None => false,
+        };
         let stored = match &file {
             None => None,
-            Some(path) => match std::fs::read(path) {
-                Ok(bytes) => {
+            Some(file) => match file.read()? {
+                Some(bytes) => {
                     let stored: Stored = wire::from_cbor(&bytes).map_err(|f| {
-                        WorkerError::Invalid(format!("{}: {}", path.display(), f.message))
+                        WorkerError::Invalid(format!("{}: {}", file.path().display(), f.message))
                     })?;
                     let loaded = stored.loaded().ok_or_else(|| {
-                        WorkerError::Invalid(format!("{}: a malformed move", path.display()))
+                        WorkerError::Invalid(format!("{}: a malformed move", file.path().display()))
                     })?;
                     // Another worker's state: not this voter's.
                     (stored.worker == me).then_some(loaded)
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
+                None => None,
             },
         };
         let lost = voted && stored.is_none();
         let pinned = stored.as_ref().and_then(|l| l.pinned.clone());
-        let store = file.map(|f| Arc::new(FileStore::new(f)) as Arc<dyn VoterStore>);
+        let store = file.map(|f| Arc::new(FileStore::new(f, voted)) as Arc<dyn VoterStore>);
         let evidence = data_dir.map(|d| d.join("evidence"));
         let evicted = match &evidence {
             Some(dir) => load_evidence(dir)?,
@@ -1150,12 +1144,6 @@ impl HoldRt {
         drop(st);
         self.changed.notify_waiters();
         self.ticked.notify_waiters();
-    }
-
-    /// Ends the voter's writes to the data directory, once those under way
-    /// are done. Called on a blocking thread.
-    pub(crate) fn close(&self) {
-        self.desk.close();
     }
 
     /// Takes in a membership event: the voter's verdicts on other workers'
@@ -1518,13 +1506,13 @@ impl HoldRt {
     pub(crate) async fn learned(&self, mesh: &Mesh) -> bool {
         // A voter that lost its state keeps knowing it once the worker's
         // data directory no longer says so, which is after this.
-        if !self.desk.keep_lost().await {
+        if !self.desk.keep_lost(&mesh.driver).await {
             return false;
         }
         let Some(set) = self.listed(mesh) else {
             return true;
         };
-        if !self.desk.pin(set.clone()).await {
+        if !self.desk.pin(&mesh.driver, set.clone()).await {
             return false;
         }
         let mut st = self.lock();
@@ -1702,9 +1690,13 @@ impl HoldRt {
         let (Some(rt), mesh, link) = (self.this.upgrade(), mesh.clone(), link.clone()) else {
             return;
         };
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let incarnation = link_incarnation(&link);
-            let answer = match rt.desk.answer_recovery(link.worker, incarnation).await {
+            let answer = match rt
+                .desk
+                .answer_recovery(&mesh.driver, link.worker, incarnation)
+                .await
+            {
                 Ok(Some(a)) => a,
                 Ok(None) => return,
                 Err(e) => {
@@ -1746,10 +1738,13 @@ impl HoldRt {
         let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) else {
             return;
         };
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let set = recovered.set.clone();
             let moves = recovered.moving.moves.clone();
-            let stored = rt.desk.recovered(recovered, rt.incarnation).await;
+            let stored = rt
+                .desk
+                .recovered(&mesh.driver, recovered, rt.incarnation)
+                .await;
             if !stored {
                 fault(
                     &mesh,
@@ -1777,7 +1772,7 @@ impl HoldRt {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let Some(answer) = rt.answer(&mesh, rt.me, &voters, &request).await else {
                 return;
             };
@@ -1888,9 +1883,9 @@ impl HoldRt {
                 instance: proof.instance.as_bytes().to_vec(),
                 proof: wire.clone(),
             };
-            let path = dir.join(hex(&key));
+            let file = dir.join(hex(&key));
             let bytes = wire::to_cbor(&record);
-            tokio::task::spawn_blocking(move || write_atomic(&path, &bytes));
+            drop(mesh.driver.block(move || file.write(&bytes)));
         }
         for w in self.scoped(mesh).members() {
             if *w != self.me {
@@ -2009,7 +2004,11 @@ impl HoldRt {
         if self.desk.is_lost() && self.desk.pinned().is_none() && agreed == Some(voters) {
             self.recovery_round(mesh, &mut self.lock(), Some(voters.to_vec()));
         }
-        match self.desk.vote(from, voters, request, agreed).await {
+        match self
+            .desk
+            .vote(&mesh.driver, from, voters, request, agreed)
+            .await
+        {
             Decision::Reply { reply, pinned } => {
                 let reply = SignedReply::sign(
                     reply,
@@ -2077,7 +2076,7 @@ impl HoldRt {
                 let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) else {
                     return;
                 };
-                tokio::spawn(async move {
+                mesh.driver.clone().spawn(async move {
                     // A first set checked without the asker in the base is
                     // named: its store ends before the pin is read.
                     drop(rt.firsts.write().await);
@@ -2139,7 +2138,7 @@ impl HoldRt {
                 else {
                     return;
                 };
-                tokio::spawn(async move {
+                mesh.driver.clone().spawn(async move {
                     let answer = match rt.answer(&mesh, from, &voters, &request).await {
                         Some(Answer::Reply(signed)) => HoldMessage::Reply {
                             reply: reply_to_wire(signed.reply),
@@ -2472,7 +2471,7 @@ impl HoldRt {
         let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) else {
             return;
         };
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let instance = rt.instance(&mesh);
             let Ok(config) = rt.options.config(vec![rt.me], instance.clone()) else {
                 return;
@@ -2481,7 +2480,7 @@ impl HoldRt {
             let me = rt.me;
             let decided = rt
                 .desk
-                .step_move(|voter, set| {
+                .step_move(&mesh.driver, |voter, set| {
                     let signer = PeerSigner(&key);
                     let cx = MoveContext {
                         me,
@@ -2660,7 +2659,9 @@ impl HoldRt {
 /// never runs under the hold's lock.
 fn fault(mesh: &Arc<Mesh>, message: String) {
     let mesh = mesh.clone();
-    tokio::spawn(async move { mesh.fault(message) });
+    mesh.driver
+        .clone()
+        .spawn(async move { mesh.fault(message) });
 }
 
 /// Records a refusal from a voter during an attempt.
@@ -2689,19 +2690,17 @@ fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
 
 /// The keys that the proofs kept in `dir` show lied. A record that does not
 /// hold is not trusted.
-fn load_evidence(dir: &Path) -> Result<BTreeSet<VoterKey>, WorkerError> {
+fn load_evidence(dir: &StoragePath) -> std::io::Result<BTreeSet<VoterKey>> {
     let mut keys = BTreeSet::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
-        Err(e) => return Err(e.into()),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some() {
+    for name in dir.list()? {
+        // A write that a crash cut off.
+        if name.contains('.') {
             continue;
         }
-        let Ok(record) = wire::from_cbor::<Evidence>(&std::fs::read(&path)?) else {
+        let Some(bytes) = dir.join(name).read()? else {
+            continue;
+        };
+        let Ok(record) = wire::from_cbor::<Evidence>(&bytes) else {
             continue;
         };
         if let Some(proof) = proof_from_wire(Instance::from_bytes(record.instance), record.proof)
@@ -2711,61 +2710,6 @@ fn load_evidence(dir: &Path) -> Result<BTreeSet<VoterKey>, WorkerError> {
         }
     }
     Ok(keys)
-}
-
-/// Writes `bytes` to `path` so that a crash leaves either the old or the
-/// new contents.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    sync_dir(dir)
-}
-
-/// The writes of one start of a worker to its data directory.
-#[derive(Default)]
-pub(crate) struct Writes {
-    closed: std::sync::RwLock<bool>,
-}
-
-impl Writes {
-    /// [`write_atomic`], unless the writes are closed.
-    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        self.go(|| write_atomic(path, bytes))
-    }
-
-    /// Runs `write`, unless the writes are closed.
-    pub(crate) fn go(&self, write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
-        let closed = self.closed.read().expect("writes lock");
-        if *closed {
-            return Err(std::io::Error::other("this worker has left its group"));
-        }
-        write()
-    }
-
-    /// Waits for the writes under way, and lets no other begin.
-    pub(crate) fn close(&self) {
-        *self.closed.write().expect("writes lock") = true;
-    }
-}
-
-/// Makes a rename in `dir` durable.
-#[cfg(unix)]
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
-/// Windows cannot open a directory to sync it; its rename replaces the
-/// file in one step.
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -3410,16 +3354,6 @@ mod tests {
                 .check()
                 .is_ok()
         );
-    }
-
-    #[test]
-    fn stored_state_is_replaced_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("holds").join("6c");
-        write_atomic(&path, b"one").unwrap();
-        write_atomic(&path, b"two").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        assert!(!path.with_extension("tmp").exists());
     }
 
     #[test]

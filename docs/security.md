@@ -122,6 +122,8 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 | No signal that a worker with amnesia has caught up | An operator cannot tell when another replica may lose its state without breaking the bound ([runbook](runbook.md#amnesia-recovery)) | Hardening: a signal of catching up |
 | Fences are not everywhere | `register` state and `log` compaction do not refuse an older hold epoch yet, so a former holder's writes still reach them | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, fences everywhere |
 | Admission and hold parameters may differ between workers | Workers that decide differently about one peer, or run one hold with different parameters, are not detected (items 18 and 28) | Hardening: checks that workers decide alike |
+| A stored `blob` item is checked only when it is read, sent or written again | Damage on a replica's disk that nobody reads goes unseen, and the blob is lost if its other copies go first | Hardening: stored items read back |
+| A worker that lost its state no longer knows the `blob`s it pinned, and a replica does not ask about a pin again | Such a pin, or one whose last `unpin` was lost after the worker forgot it, stays on its replica with the blob for good | Hardening: bounded memory |
 | A `SinkFence` keeps every effect id; effect records keep floors of workers that never return | Memory grows without bound (item 36) | Hardening: bounded memory |
 
 ### Zero time
@@ -130,7 +132,6 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 |---|---|---|
 | Timers still bound some waits outside the state machines: link dials, the join answer (5 seconds), the deadline a call carries on the wire, `drain(grace)`, and the host's 10 seconds for a component's calls | A pause or a slow clock ends such a wait early or late. None of them decides an epoch, a tag or a verdict; each can fail an operation that would have succeeded | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, calls; Hardening: the deterministic core |
 | `blob` collection waits a grace period counted in ticks | Whether a blob that no pinner pins on a worker is still there depends on how many ticks passed, not on any count of pins or reads | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, blob collection by pin version |
-| The time lint covers the crates that decide and the core's modules, not the rest of `noxerve-runtime` | Code there can read the clock or iterate in the operating system's random order without CI noticing | Hardening: the deterministic core |
 
 ### Trust, credentials and packages
 
@@ -184,7 +185,7 @@ The [design principles](README.md#design-principles) each name their enforcer. T
 | 8. Build an ecosystem | Installing by declaration does not exist | [M3](roadmap.md#m3-declarative-install): `deployment.toml` |
 | 9. Light enough for small computers | Nothing runs on a small node in CI | [M5](roadmap.md#m5-data-and-executables): platforms |
 | 10. One worker per process | The runtime library runs several workers in one process, as its own tests do | Hardening: one worker per process |
-| 12. Platform independence | The driver's four interfaces are planned; no build without an operating system is checked, and none is planned | Hardening: the deterministic core |
+| 12. Platform independence | The driver's interfaces run whole workers on tokio and in a simulation; the engine is not yet behind one, and no build without an operating system is checked | Hardening: the deterministic core |
 | 13. Use published mechanisms | Review only, against the [decision checklist](decisions.md#the-decision-checklist) | none: a method, not a property |
 | 15. A protocol and a library, no program | Nothing checks that the workspace builds no program of NoXerve's own | Hardening: a CI check |
 | Minimal coordination ([foundations.md](foundations.md#the-principle-stated-formally), clause 4) | Checked for queries by the label laws of R13; elsewhere by review, against question 2 of the [decision checklist](decisions.md#the-decision-checklist) | none: review |

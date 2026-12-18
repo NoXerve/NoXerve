@@ -4,8 +4,6 @@
 //! them inputs and carries out their outputs; nothing here reads a clock,
 //! spawns a task, takes a lock or draws from the operating system.
 
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-
 pub(crate) mod blobs;
 pub(crate) mod calls;
 pub(crate) mod effects;
@@ -87,13 +85,17 @@ pub(crate) enum Output {
 
 impl Core {
     /// The core of a worker before it starts: no view yet.
-    pub(crate) fn new(calls: calls::Calls, blobs: BTreeMap<String, blobs::Blobs>) -> Self {
+    pub(crate) fn new(
+        calls: calls::Calls,
+        blobs: BTreeMap<String, blobs::Blobs>,
+        pins: Option<pins::Pins>,
+    ) -> Self {
         Self {
             links: links::LinksMachine::default(),
             view: None,
             calls,
             effects: effects::Effects::default(),
-            pins: None,
+            pins,
             blobs,
             blob_round: pacer::Every::pace(blobs::ROUND),
         }

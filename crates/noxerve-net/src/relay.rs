@@ -24,12 +24,14 @@
 //! into records; the session cuts the records into chunks of at most
 //! [`MAX_CHUNK`] bytes for the carrier.
 //!
+//! The session keeps no time: how long a handshake may take is the
+//! caller's to decide, who ends it by dropping it, and with it the carrier.
+//!
 //! There is no session resumption and no early data: every relayed
 //! connection runs a full handshake with fresh ephemeral keys.
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
@@ -52,9 +54,6 @@ pub const RELAY_HEADER: [u8; 4] = *b"NXR1";
 
 /// The largest chunk of session bytes the session hands its carrier.
 pub const MAX_CHUNK: usize = 64 * 1024;
-
-/// How long the handshake, including the stream headers, may take.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What carries a session's bytes between its two ends: chunks of bytes,
 /// delivered whole and in order, or not at all.
@@ -246,11 +245,7 @@ impl RelaySession {
             inbox.plain.advance(RELAY_HEADER.len());
             Ok(peer)
         };
-        let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
-            Ok(result) => result,
-            Err(_) => Err(LinkError::Handshake("timed out".into())),
-        };
-        match result {
+        match attempt.await {
             Ok(peer) => Ok(Box::new(RelayedConnection {
                 peer,
                 max_frame_size: self.max_frame_size,

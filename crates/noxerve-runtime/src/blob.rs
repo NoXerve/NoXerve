@@ -86,9 +86,7 @@
 //! [`WorkerBuilder::data_dir`]: crate::WorkerBuilder::data_dir
 //! [`Worker::blob`]: crate::Worker::blob
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -97,18 +95,21 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use noxerve_placement::{GroupSalt, WorkerId};
+use noxerve_replication::Incarnation;
 use noxerve_replication::blob::{
-    BlobConfig, BlobId, BlobMessage, CHUNK_SIZE, Checked, Hash, ItemState, Manifest, chunk_hash,
+    BlobConfig, BlobId, BlobMessage, CHUNK_SIZE, Checked, Hash, ItemState, Manifest, Pinner,
+    chunk_hash,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use crate::driver::Deadline;
-use crate::hold::{Writes, hex};
+use crate::hold::hex;
 use crate::machines::blobs::{
     Blobs, Input, MAX_ITEM, MyPin, Output, Pins, READ_HOLDER, ROUND, Restored, Settings,
 };
 use crate::mesh::{Link, Mesh};
+use crate::storage::StoragePath;
 use crate::wire::{self, BlobFrame, Failure, FailureKind, Frame};
 
 /// The largest piece of an item in one frame: 64 KiB.
@@ -266,13 +267,12 @@ impl Blob {
             buf.truncate(n);
             size += n as u64;
             let items = self.rt.items.clone();
-            let hash = tokio::task::spawn_blocking(move || {
+            let write = move || {
                 let hash = chunk_hash(&buf);
                 items.rewrite(&hash, &buf).map(|()| hash)
-            })
-            .await
-            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
-            .map_err(storage_failure)?;
+            };
+            let written = self.mesh.driver.block(write).await.flatten();
+            let hash = written.map_err(storage_failure)?;
             self.rt.step(&self.mesh, Input::Stored(hash));
             hashes.push(hash);
             if (hashes.len() as u64).saturating_mul(32) > (MAX_ITEM - 12) as u64 {
@@ -290,27 +290,18 @@ impl Blob {
         let id = manifest.id();
         let items = self.rt.items.clone();
         let bytes = manifest.encode();
-        tokio::task::spawn_blocking(move || items.rewrite(&id.0, &bytes))
-            .await
-            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
-            .map_err(storage_failure)?;
+        let write = move || items.rewrite(&id.0, &bytes);
+        let written = self.mesh.driver.block(write).await.flatten();
+        written.map_err(storage_failure)?;
         self.rt.step(&self.mesh, Input::Stored(id.0));
-        let holder = &self.rt.holder;
-        let pinned = self
-            .rt
-            .ask(&self.mesh, |b| b.store().holders(id).any(|h| h == holder));
-        self.rt
-            .pin_mine(&self.mesh, id, Some(manifest), &self.rt.holder)?;
+        let mut write = Writing::start(&self.mesh, &self.rt, manifest)?;
         while self.rt.ask(&self.mesh, Blobs::is_busy) {
             self.rt.step(&self.mesh, Input::Continue);
             tokio::task::yield_now().await;
         }
-        if !self.has(id) {
+        if !write.over(true) {
             // A read found a chunk damaged since it was stored, and dropped
-            // it. A failed write leaves no pin behind that was not there.
-            if !pinned {
-                self.rt.unpin_mine(&self.mesh, id, &self.rt.holder)?;
-            }
+            // it.
             return Err(Failure::new(
                 FailureKind::Failed,
                 format!("blob storage: a chunk of blob {id} was damaged as it was written"),
@@ -329,7 +320,7 @@ impl Blob {
         let manifest = read.manifest().await?;
         let (tx, rx) = mpsc::channel(2);
         let size = manifest.size();
-        tokio::spawn(read.feed(manifest, tx));
+        self.mesh.driver.spawn(read.feed(manifest, tx));
         Ok(BlobReader {
             size,
             rx,
@@ -349,7 +340,7 @@ impl Blob {
 
     /// Pins blob `id` for this worker: on its replica set, and here.
     pub fn pin(&self, id: BlobId) -> Result<(), Failure> {
-        self.rt.pin_mine(&self.mesh, id, None, &self.rt.holder)
+        self.rt.pin_mine(&self.mesh, id, &self.rt.holder)
     }
 
     /// Pins blob `id` for `holder`, which names whatever references it:
@@ -362,7 +353,7 @@ impl Blob {
                 "that holder name is used by the runtime library",
             ));
         }
-        self.rt.pin_mine(&self.mesh, id, None, holder)
+        self.rt.pin_mine(&self.mesh, id, holder)
     }
 
     /// Unpins blob `id` for this worker, everywhere this worker pinned it.
@@ -448,6 +439,68 @@ impl AsyncRead for BlobReader {
         let piece = self.current.split_to(n);
         buf.put_slice(&piece);
         Poll::Ready(Ok(()))
+    }
+}
+
+/// A write whose items are all stored: the pin it made, until it is over.
+/// Dropped, it fails, and takes back that pin.
+struct Writing {
+    mesh: Arc<Mesh>,
+    rt: Arc<BlobRt>,
+    id: BlobId,
+    write: u64,
+    over: bool,
+}
+
+impl Writing {
+    /// Pins the blob for the write, here and on its replica set.
+    fn start(mesh: &Arc<Mesh>, rt: &Arc<BlobRt>, manifest: Manifest) -> Result<Self, Failure> {
+        let mut write = Self {
+            mesh: mesh.clone(),
+            rt: rt.clone(),
+            id: manifest.id(),
+            write: rt.writes.fetch_add(1, Ordering::Relaxed),
+            over: false,
+        };
+        let written = Input::Written {
+            write: write.write,
+            manifest,
+            holder: rt.holder.clone(),
+        };
+        match rt.step_stored(mesh, written) {
+            Ok(()) => Ok(write),
+            Err(e) => {
+                write.over(false);
+                Err(e)
+            }
+        }
+    }
+
+    /// Ends the write, and returns whether it left the blob whole and
+    /// pinned. `stored`: whether its pin was stored.
+    fn over(&mut self, stored: bool) -> bool {
+        self.over = true;
+        let over = Input::WriteOver {
+            write: self.write,
+            blob: self.id,
+            holder: self.rt.holder.clone(),
+            stored,
+        };
+        let unpinned = self.rt.step_stored(&self.mesh, over);
+        if let Err(f) = unpinned {
+            // The pins are written again at the next repair.
+            self.mesh.fault(f.message);
+        }
+        let mut ended = self.rt.ended.lock().expect("ended writes lock");
+        ended.remove(&self.write).unwrap_or(false)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if !self.over {
+            self.over(false);
+        }
     }
 }
 
@@ -545,6 +598,8 @@ struct Batch {
 pub(crate) struct Place<'a> {
     /// This worker.
     pub(crate) me: WorkerId,
+    /// Its incarnation.
+    pub(crate) incarnation: Incarnation,
     /// The service.
     pub(crate) service: &'a str,
     /// The group's seed.
@@ -562,10 +617,7 @@ pub(crate) struct BlobRt {
     holder: Vec<u8>,
     items: Items,
     /// Where the pins live, with a data directory.
-    pins: Option<PathBuf>,
-    /// This start's writes of items and pins, closed when the worker
-    /// leaves.
-    writes: Arc<Writes>,
+    pins: Option<StoragePath>,
     /// What the state machine gave and nobody carried out yet, in the order
     /// of its steps.
     queue: Mutex<VecDeque<Batch>>,
@@ -581,6 +633,11 @@ pub(crate) struct BlobRt {
     /// Writes hold it shared, collection exclusive, so that a collection
     /// never removes a chunk a write stored and has not pinned yet.
     collecting: tokio::sync::RwLock<()>,
+    /// The number of the next write.
+    writes: AtomicU64,
+    /// The writes that are over and not told yet: whether each left its
+    /// blob whole and pinned.
+    ended: Mutex<BTreeMap<u64, bool>>,
     corrupt: AtomicU64,
 }
 
@@ -588,8 +645,10 @@ pub(crate) struct BlobRt {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct PinRecord {
-    /// The holders that pin it on this worker.
-    holders: Vec<serde_bytes_vec::Bytes>,
+    /// The other workers' holders that pin it on this worker. In a record
+    /// without them, their workers pin it here again as the view changes.
+    #[serde(default)]
+    pinners: Vec<PinnerRecord>,
     sources: Vec<WorkerId>,
     /// This worker's own pins.
     #[serde(default)]
@@ -598,56 +657,65 @@ struct PinRecord {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct MineRecord {
-    holder: serde_bytes_vec::Bytes,
-    unpinning: bool,
-    sent: Vec<WorkerId>,
+struct PinnerRecord {
+    worker: WorkerId,
+    #[serde(with = "crate::wire::plain_bytes")]
+    holder: Vec<u8>,
+    number: wire::PinNumber,
 }
 
-/// Byte strings in CBOR records.
-mod serde_bytes_vec {
-    /// A byte string.
-    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    #[serde(transparent)]
-    pub(super) struct Bytes(#[serde(with = "crate::wire::plain_bytes")] pub(super) Vec<u8>);
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MineRecord {
+    #[serde(with = "crate::wire::plain_bytes")]
+    holder: Vec<u8>,
+    #[serde(default)]
+    number: wire::PinNumber,
+    unpinning: bool,
+    #[serde(default)]
+    pinned_on: Vec<(WorkerId, wire::PinNumber)>,
 }
 
 impl From<PinRecord> for Pins {
     fn from(record: PinRecord) -> Self {
-        Self {
-            holders: record.holders.into_iter().map(|h| h.0).collect(),
-            sources: record.sources,
-            mine: record
-                .mine
-                .into_iter()
-                .map(|m| MyPin {
-                    holder: m.holder.0,
-                    unpinning: m.unpinning,
-                    sent: m.sent,
-                })
+        let pinner = |p: PinnerRecord| Pinner {
+            worker: p.worker,
+            holder: p.holder,
+            number: p.number.into(),
+        };
+        let mine = |m: MineRecord| MyPin {
+            holder: m.holder,
+            number: m.number.into(),
+            unpinning: m.unpinning,
+            sent: (m.pinned_on.into_iter())
+                .map(|(w, n)| (w, n.into()))
                 .collect(),
+        };
+        Self {
+            pinners: record.pinners.into_iter().map(pinner).collect(),
+            sources: record.sources,
+            mine: record.mine.into_iter().map(mine).collect(),
         }
     }
 }
 
 impl From<Pins> for PinRecord {
     fn from(pins: Pins) -> Self {
+        let pinner = |p: Pinner| PinnerRecord {
+            worker: p.worker,
+            holder: p.holder,
+            number: p.number.into(),
+        };
+        let mine = |m: MyPin| MineRecord {
+            holder: m.holder,
+            number: m.number.into(),
+            unpinning: m.unpinning,
+            pinned_on: (m.sent.into_iter()).map(|(w, n)| (w, n.into())).collect(),
+        };
         Self {
-            holders: pins
-                .holders
-                .into_iter()
-                .map(serde_bytes_vec::Bytes)
-                .collect(),
+            pinners: pins.pinners.into_iter().map(pinner).collect(),
             sources: pins.sources,
-            mine: pins
-                .mine
-                .into_iter()
-                .map(|m| MineRecord {
-                    holder: serde_bytes_vec::Bytes(m.holder),
-                    unpinning: m.unpinning,
-                    sent: m.sent,
-                })
-                .collect(),
+            mine: pins.mine.into_iter().map(mine).collect(),
         }
     }
 }
@@ -659,12 +727,11 @@ impl BlobRt {
         name: &str,
         options: BlobOptions,
         place: &Place<'_>,
-        data_dir: Option<&Path>,
+        data_dir: Option<&StoragePath>,
     ) -> std::io::Result<(Self, Blobs)> {
         let root = data_dir.map(|d| d.join("blobs").join(hex(name.as_bytes())));
-        let writes = Arc::new(Writes::default());
         let items = match &root {
-            Some(root) => Items::open(&root.join("items"), writes.clone())?,
+            Some(root) => Items::open(root.join("items"))?,
             None => Items::memory(),
         };
         let pins = root.as_ref().map(|r| r.join("pins"));
@@ -673,17 +740,13 @@ impl BlobRt {
             pins: BTreeMap::new(),
         };
         if let Some(dir) = &pins {
-            std::fs::create_dir_all(dir)?;
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let Some(id) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.parse::<BlobId>().ok())
-                else {
+            for name in dir.list()? {
+                let Ok(id) = name.parse::<BlobId>() else {
                     continue;
                 };
-                let bytes = std::fs::read(entry.path())?;
+                let Some(bytes) = dir.join(name).read()? else {
+                    continue;
+                };
                 let record: PinRecord = wire::from_cbor(&bytes)
                     .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
                 restored
@@ -693,6 +756,7 @@ impl BlobRt {
         }
         let settings = Settings {
             me: place.me,
+            incarnation: place.incarnation,
             salt: GroupSalt::derive(place.seed),
             domain: format!("{}/state/{name}", place.service).into_bytes(),
             replicas: options.replicas.unwrap_or(place.replicas),
@@ -710,8 +774,9 @@ impl BlobRt {
             holder: format!("worker {}", place.me).into_bytes(),
             items,
             pins,
-            writes,
             queue: Mutex::default(),
+            writes: AtomicU64::new(0),
+            ended: Mutex::default(),
             carrying: Mutex::default(),
             unreachable: Arc::default(),
             changed: watch::channel(0).0,
@@ -793,7 +858,7 @@ impl BlobRt {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             while rt.ask(&mesh, Blobs::is_busy) {
                 rt.step(&mesh, Input::Continue);
                 tokio::task::yield_now().await;
@@ -808,7 +873,7 @@ impl BlobRt {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let Ok(_alone) = rt.collecting.try_write() else {
                 return;
             };
@@ -855,6 +920,11 @@ impl BlobRt {
                             unsaved.remove(&id);
                         }
                         Some((id, written, Input::Unsaved(id)))
+                    }
+                    Output::WriteOver(write, whole) => {
+                        let mut ended = self.ended.lock().expect("ended writes lock");
+                        ended.insert(write, whole);
+                        None
                     }
                     Output::Send(to, message) => {
                         if about(&message).is_none_or(|id| !unsaved.contains(&id)) {
@@ -909,16 +979,9 @@ impl BlobRt {
         self.items.manifest(id)
     }
 
-    /// Pins `id` for `holder` here and on the replica set. `written` is the
-    /// manifest of a blob just stored here.
-    fn pin_mine(
-        &self,
-        mesh: &Arc<Mesh>,
-        id: BlobId,
-        written: Option<Manifest>,
-        holder: &[u8],
-    ) -> Result<(), Failure> {
-        let manifest = written.or_else(|| self.stored_manifest(mesh, id));
+    /// Pins `id` for `holder` here and on the replica set.
+    fn pin_mine(&self, mesh: &Arc<Mesh>, id: BlobId, holder: &[u8]) -> Result<(), Failure> {
+        let manifest = self.stored_manifest(mesh, id);
         self.step_stored(
             mesh,
             Input::Pin {
@@ -940,33 +1003,23 @@ impl BlobRt {
             return Ok(());
         };
         let path = dir.join(id.to_string());
-        self.writes.go(|| match pins {
-            Some(pins) => write_file(&path, &wire::to_cbor(&PinRecord::from(pins))),
-            None => match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        })
-    }
-
-    /// Ends this start's writes to the data directory, once those under way
-    /// are done. Called on a blocking thread.
-    pub(crate) fn close(&self) {
-        self.writes.close();
+        match pins {
+            Some(pins) => path.write(&wire::to_cbor(&PinRecord::from(pins))),
+            None => path.remove(),
+        }
     }
 
     /// Reads chunk `hash` from storage and checks it. A damaged one is
     /// dropped, so that it is fetched again, and `None` comes back.
     async fn read_checked(&self, mesh: &Arc<Mesh>, hash: Hash) -> Result<Option<Bytes>, Failure> {
         let items = self.items.clone();
-        let read = tokio::task::spawn_blocking(move || {
+        let read = move || {
             items
                 .read(&hash)
                 .map(|b| b.map(|b| (chunk_hash(&b) == hash, b)))
-        })
-        .await
-        .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
-        .map_err(storage_failure)?;
+        };
+        let read = mesh.driver.block(read).await.flatten();
+        let read = read.map_err(storage_failure)?;
         match read {
             Some((true, bytes)) => Ok(Some(bytes)),
             Some((false, _)) => {
@@ -1043,24 +1096,41 @@ impl BlobRt {
                 blob,
                 manifest,
                 holder,
+                number,
                 sources,
             } => wire::BlobMessage::Pin {
                 blob: blob.0.to_vec(),
                 manifest: manifest.map(|m| m.encode()),
                 holder,
+                number: number.into(),
                 sources,
             },
-            BlobMessage::Unpin { blob, holder } => wire::BlobMessage::Unpin {
+            BlobMessage::Unpin {
+                blob,
+                holder,
+                number,
+            } => wire::BlobMessage::Unpin {
                 blob: blob.0.to_vec(),
                 holder,
+                number: number.into(),
             },
-            BlobMessage::Pinned { blob, holder } => wire::BlobMessage::Pinned {
+            BlobMessage::Pinned {
+                blob,
+                holder,
+                number,
+            } => wire::BlobMessage::Pinned {
                 blob: blob.0.to_vec(),
                 holder,
+                number: number.into(),
             },
-            BlobMessage::Unpinned { blob, holder } => wire::BlobMessage::Unpinned {
+            BlobMessage::Unpinned {
+                blob,
+                holder,
+                number,
+            } => wire::BlobMessage::Unpinned {
                 blob: blob.0.to_vec(),
                 holder,
+                number: number.into(),
             },
             BlobMessage::Get(hash) => wire::BlobMessage::Get {
                 hash: hash.to_vec(),
@@ -1085,10 +1155,12 @@ impl BlobRt {
             wire::BlobMessage::Get { hash, deadline_ms } => {
                 if let Some(hash) = hash32(&hash) {
                     let deadline = mesh.driver.deadline(Duration::from_millis(deadline_ms));
-                    tokio::spawn(
-                        self.clone()
-                            .serve(mesh.clone(), link.clone(), hash, deadline),
-                    );
+                    mesh.driver.spawn(self.clone().serve(
+                        mesh.clone(),
+                        link.clone(),
+                        hash,
+                        deadline,
+                    ));
                 }
                 return;
             }
@@ -1114,6 +1186,7 @@ impl BlobRt {
                 blob,
                 manifest,
                 holder,
+                number,
                 sources,
             } => {
                 let Some(blob) = hash32(&blob).map(BlobId) else {
@@ -1128,27 +1201,43 @@ impl BlobRt {
                     blob,
                     manifest,
                     holder,
+                    number: number.into(),
                     sources,
                 }
             }
-            wire::BlobMessage::Unpin { blob, holder } => match hash32(&blob) {
+            wire::BlobMessage::Unpin {
+                blob,
+                holder,
+                number,
+            } => match hash32(&blob) {
                 Some(blob) => BlobMessage::Unpin {
                     blob: BlobId(blob),
                     holder,
+                    number: number.into(),
                 },
                 None => return,
             },
-            wire::BlobMessage::Pinned { blob, holder } => match hash32(&blob) {
+            wire::BlobMessage::Pinned {
+                blob,
+                holder,
+                number,
+            } => match hash32(&blob) {
                 Some(blob) => BlobMessage::Pinned {
                     blob: BlobId(blob),
                     holder,
+                    number: number.into(),
                 },
                 None => return,
             },
-            wire::BlobMessage::Unpinned { blob, holder } => match hash32(&blob) {
+            wire::BlobMessage::Unpinned {
+                blob,
+                holder,
+                number,
+            } => match hash32(&blob) {
                 Some(blob) => BlobMessage::Unpinned {
                     blob: BlobId(blob),
                     holder,
+                    number: number.into(),
                 },
                 None => return,
             },
@@ -1176,7 +1265,7 @@ impl BlobRt {
         deadline: Deadline,
     ) {
         let items = self.items.clone();
-        let read = tokio::task::spawn_blocking(move || items.read(&hash)).await;
+        let read = mesh.driver.block(move || items.read(&hash)).await;
         let bytes = match read {
             Ok(Ok(Some(bytes))) => Some(bytes),
             Ok(Err(e)) => {
@@ -1233,17 +1322,17 @@ impl BlobRt {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let items = rt.items.clone();
-            let checked = tokio::task::spawn_blocking(move || {
+            let check = move || {
                 let bytes = pieces.concat();
                 let item = Checked::of(&hash, &bytes);
                 if item != Checked::Corrupt {
                     items.write(&hash, &bytes)?;
                 }
                 Ok::<_, std::io::Error>(item)
-            })
-            .await;
+            };
+            let checked = mesh.driver.block(check).await;
             match checked {
                 Ok(Ok(item)) => rt.step(&mesh, Input::Checked(from, hash, item)),
                 Ok(Err(e)) => {
@@ -1272,49 +1361,45 @@ pub(crate) fn about(message: &BlobMessage) -> Option<BlobId> {
 pub(crate) struct Items(Arc<ItemsInner>);
 
 enum ItemsInner {
-    Memory(Mutex<HashMap<Hash, Bytes>>),
+    Memory(Mutex<BTreeMap<Hash, Bytes>>),
     Disk {
-        root: PathBuf,
-        present: Mutex<HashSet<Hash>>,
-        writes: Arc<Writes>,
+        root: StoragePath,
+        present: Mutex<BTreeSet<Hash>>,
     },
 }
 
 impl Items {
     fn memory() -> Self {
-        Self(Arc::new(ItemsInner::Memory(Mutex::new(HashMap::new()))))
+        Self(Arc::new(ItemsInner::Memory(Mutex::new(BTreeMap::new()))))
     }
 
-    /// The items stored under `root`, changed through `writes` alone.
-    fn open(root: &Path, writes: Arc<Writes>) -> std::io::Result<Self> {
-        std::fs::create_dir_all(root)?;
-        let mut present = HashSet::new();
-        for dir in std::fs::read_dir(root)? {
-            let dir = dir?;
-            if !dir.file_type()?.is_dir() {
+    /// The items stored under `root`.
+    fn open(root: StoragePath) -> std::io::Result<Self> {
+        let mut present = BTreeSet::new();
+        for dir in root.list()? {
+            if u8::from_str_radix(&dir, 16).is_err() {
                 continue;
             }
-            for file in std::fs::read_dir(dir.path())? {
-                let file = file?;
-                match file.file_name().to_str().map(str::parse::<BlobId>) {
-                    Some(Ok(hash)) => {
+            let dir = root.join(dir);
+            for name in dir.list()? {
+                match name.parse::<BlobId>() {
+                    Ok(hash) => {
                         present.insert(hash.0);
                     }
                     // A temporary file of a write that did not finish.
-                    _ => {
-                        let _ = std::fs::remove_file(file.path());
+                    Err(_) => {
+                        let _ = dir.join(name).remove();
                     }
                 }
             }
         }
         Ok(Self(Arc::new(ItemsInner::Disk {
-            root: root.to_path_buf(),
+            root,
             present: Mutex::new(present),
-            writes,
         })))
     }
 
-    fn path(root: &Path, hash: &Hash) -> PathBuf {
+    fn path(root: &StoragePath, hash: &Hash) -> StoragePath {
         root.join(format!("{:02x}", hash[0]))
             .join(BlobId(*hash).to_string())
     }
@@ -1333,14 +1418,11 @@ impl Items {
                 if !present.lock().expect("items lock").contains(hash) {
                     return Ok(None);
                 }
-                match std::fs::read(Self::path(root, hash)) {
-                    Ok(bytes) => Ok(Some(Bytes::from(bytes))),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        present.lock().expect("items lock").remove(hash);
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
+                let bytes = Self::path(root, hash).read()?;
+                if bytes.is_none() {
+                    present.lock().expect("items lock").remove(hash);
                 }
+                Ok(bytes.map(Bytes::from))
             }
         }
     }
@@ -1357,12 +1439,8 @@ impl Items {
                     .expect("items lock")
                     .insert(*hash, Bytes::copy_from_slice(bytes));
             }
-            ItemsInner::Disk {
-                root,
-                present,
-                writes,
-            } => {
-                writes.go(|| write_file(&Self::path(root, hash), bytes))?;
+            ItemsInner::Disk { root, present } => {
+                Self::path(root, hash).write(bytes)?;
                 present.lock().expect("items lock").insert(*hash);
             }
         }
@@ -1405,43 +1483,12 @@ impl Items {
             ItemsInner::Memory(items) => {
                 items.lock().expect("items lock").remove(hash);
             }
-            ItemsInner::Disk {
-                root,
-                present,
-                writes,
-            } => {
-                let _ = writes.go(|| {
-                    present.lock().expect("items lock").remove(hash);
-                    std::fs::remove_file(Self::path(root, hash))
-                });
+            ItemsInner::Disk { root, present } => {
+                present.lock().expect("items lock").remove(hash);
+                let _ = Self::path(root, hash).remove();
             }
         }
     }
-}
-
-/// Writes `bytes` to `path` through a temporary file of its own, synced
-/// and renamed, so that a crash leaves the old contents or the new ones,
-/// and two writes of the same file do not meet.
-pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.{}-{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("item"),
-        std::process::id(),
-        crate::serve::next_temp()
-    ));
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written?;
-    crate::hold::sync_dir(dir)
 }
 
 fn hash32(bytes: &[u8]) -> Option<Hash> {
@@ -1483,25 +1530,18 @@ mod tests {
     #[test]
     fn items_on_disk_survive_and_temporary_files_do_not() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("items");
-        let writes = Arc::new(Writes::default());
-        let items = Items::open(&root, writes.clone()).unwrap();
+        let root = StoragePath::files(dir.path()).join("items");
+        let items = Items::open(root.clone()).unwrap();
         let hash = chunk_hash(b"hello");
         items.write(&hash, b"hello").unwrap();
         assert!(items.has(&hash));
         let stray = root.join(format!("{:02x}", hash[0])).join(".x.tmp");
-        std::fs::write(&stray, b"half").unwrap();
-        // The items of a start that has left, which a later one uses.
-        writes.close();
-        let late = chunk_hash(b"late");
-        assert!(items.write(&late, b"late").is_err());
-        items.delete(&hash);
-        let again = Items::open(&root, Arc::default()).unwrap();
-        assert!(!again.has(&late));
+        std::fs::write(stray.path(), b"half").unwrap();
+        let again = Items::open(root.clone()).unwrap();
         assert_eq!(again.read(&hash).unwrap().unwrap().as_ref(), b"hello");
         assert_eq!(again.hashes(), vec![hash]);
-        assert!(!stray.exists());
-        std::fs::write(Items::path(&root, &hash), b"hellp").unwrap();
+        assert!(!stray.path().exists());
+        Items::path(&root, &hash).write(b"hellp").unwrap();
         again.rewrite(&hash, b"hello").unwrap();
         assert_eq!(again.read(&hash).unwrap().unwrap().as_ref(), b"hello");
         again.delete(&hash);

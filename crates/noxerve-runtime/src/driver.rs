@@ -6,8 +6,9 @@
 //! give, through four interfaces, so that the same core runs on an
 //! operating system and in a simulation:
 //!
-//! - [`Platform`]: the clock the pacer reads, and the randomness for keys.
-//! - [`Link`]: opening links by address.
+//! - [`Platform`]: the clock the pacer reads, the stable storage, and the
+//!   randomness for keys.
+//! - [`Link`]: listening on addresses, and opening links by address.
 //! - [`Engine`]: running the calls of a hosted component.
 //! - [`Executor`]: running tasks.
 //!
@@ -23,10 +24,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use noxerve_net::{Connection, LinkAddr, LinkError, PeerKey, QuicLink};
-use tokio::sync::watch;
+use noxerve_net::{Connection, LinkAddr, LinkError, Listener, PeerKey, QuicLink};
+use tokio::sync::{oneshot, watch};
 
 use crate::machines::pacer::{self, PACE};
+use crate::serve::ServeError;
+use crate::storage::{Files, Storage};
 
 /// A future the driver's interfaces give.
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -35,7 +38,8 @@ pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// fails (3 s at the pace).
 pub(crate) const DIAL_TICKS: u64 = 300;
 
-/// The clock the pacer reads, and the randomness for keys.
+/// The clock the pacer reads, the stable storage, and the randomness for
+/// keys.
 pub(crate) trait Platform: Send + Sync + 'static {
     /// The clock: only the pacer, and the driver's measures of how long a
     /// call took, read it.
@@ -48,13 +52,21 @@ pub(crate) trait Platform: Send + Sync + 'static {
     fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()> {
         self.sleep_until(self.now() + wait)
     }
+    /// Where the files of the worker's data directory are.
+    fn storage(&self) -> Arc<dyn Storage>;
     /// Fills `bytes` with randomness, for keys and incarnations the core
     /// does not have yet.
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()>;
 }
 
-/// Opening links by address.
+/// Listening on addresses, and opening links by address.
 pub(crate) trait Link: Send + Sync + 'static {
+    /// Listens on `addr`.
+    fn listen<'a>(
+        &'a self,
+        addr: &'a LinkAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn Listener>, ServeError>>;
+
     /// Opens a link to `addr`, however long that takes: the driver bounds
     /// it by [`DIAL_TICKS`].
     fn connect<'a>(
@@ -77,6 +89,11 @@ pub(crate) trait Engine: Send + Sync + 'static {
 pub(crate) struct Task(Box<dyn Fn() + Send + Sync>);
 
 impl Task {
+    /// A task that `stop` stops.
+    pub(crate) fn new(stop: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Box::new(stop))
+    }
+
     /// Stops the task.
     pub(crate) fn abort(&self) {
         (self.0)();
@@ -87,9 +104,13 @@ impl Task {
 pub(crate) trait Executor: Send + Sync + 'static {
     /// Runs `task` until it ends or is aborted.
     fn spawn(&self, task: BoxFuture<'static, ()>) -> Task;
+    /// Runs `work`, which blocks its thread (file reads and writes, long
+    /// hashing), where that holds up no task.
+    fn block(&self, work: Box<dyn FnOnce() + Send>);
 }
 
-/// The operating system's clock and randomness, through tokio's clock.
+/// The operating system's files, randomness and clock, through tokio's
+/// clock.
 pub(crate) struct OsPlatform;
 
 impl Platform for OsPlatform {
@@ -99,6 +120,10 @@ impl Platform for OsPlatform {
 
     fn sleep_until(&self, at: Instant) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep_until(at.into()))
+    }
+
+    fn storage(&self) -> Arc<dyn Storage> {
+        Arc::new(Files)
     }
 
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()> {
@@ -127,6 +152,13 @@ impl OsLinks {
 }
 
 impl Link for OsLinks {
+    fn listen<'a>(
+        &'a self,
+        addr: &'a LinkAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn Listener>, ServeError>> {
+        Box::pin(crate::serve::listen(self.key.clone(), addr))
+    }
+
     fn connect<'a>(
         &'a self,
         addr: &'a LinkAddr,
@@ -168,9 +200,37 @@ pub(crate) struct Tokio;
 impl Executor for Tokio {
     fn spawn(&self, task: BoxFuture<'static, ()>) -> Task {
         let handle = tokio::spawn(task).abort_handle();
-        Task(Box::new(move || handle.abort()))
+        Task::new(move || handle.abort())
+    }
+
+    fn block(&self, work: Box<dyn FnOnce() + Send>) {
+        tokio::task::spawn_blocking(work);
     }
 }
+
+/// A task whose result someone waits for. Dropped before it ends, it stops.
+pub(crate) struct Running<T> {
+    task: Task,
+    result: oneshot::Receiver<T>,
+}
+
+impl<T> Running<T> {
+    /// What the task gave; `None` if it panicked.
+    pub(crate) async fn join(mut self) -> Option<T> {
+        (&mut self.result).await.ok()
+    }
+}
+
+impl<T> Drop for Running<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// When something began, for a measure of how long it took
+/// ([`Driver::since`]), such as the load that calls give a worker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Moment(Instant);
 
 /// The tick of the pacer at which a wait ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -253,12 +313,56 @@ impl Driver {
         self.executor.spawn(Box::pin(task))
     }
 
+    /// Runs `task` on the executor, for the caller to wait for its result.
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        task: impl Future<Output = T> + Send + 'static,
+    ) -> Running<T> {
+        let (done, result) = oneshot::channel();
+        let task = self.spawn(async move {
+            let _ = done.send(task.await);
+        });
+        Running { task, result }
+    }
+
+    /// Runs `work`, which blocks its thread, and waits for its result. It
+    /// begins at once, and runs to its end also if nobody waits. Fails if
+    /// it panicked.
+    pub(crate) fn block<T, F>(
+        &self,
+        work: F,
+    ) -> impl Future<Output = std::io::Result<T>> + Send + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (done, result) = oneshot::channel();
+        self.executor.block(Box::new(move || {
+            let _ = done.send(work());
+        }));
+        async move {
+            result
+                .await
+                .map_err(|_| std::io::Error::other("a task on the storage panicked"))
+        }
+    }
+
     /// Hands the pacer's ticks to `on_tick` from now on, and runs the
     /// pacer if it does not run yet. Before, its ticks only count, so that
     /// the waits of a program that calls from its start end.
     pub(crate) fn drive(self: &Arc<Self>, on_tick: impl FnMut() -> bool + Send + 'static) {
         *self.on_tick.lock().expect("pacer lock") = Some(Box::new(on_tick));
         self.pace();
+    }
+
+    /// This moment.
+    pub(crate) fn moment(&self) -> Moment {
+        Moment(self.platform.now())
+    }
+
+    /// How long ago `moment` was.
+    pub(crate) fn since(&self, moment: Moment) -> Duration {
+        self.platform.now().saturating_duration_since(moment.0)
     }
 
     /// The worker leaves: every wait for ticks ends, and reports it.
@@ -377,9 +481,15 @@ impl Driver {
         f: F,
     ) -> Result<F::Output, Elapsed> {
         tokio::select! {
+            biased;
             out = f => Ok(out),
             () = self.until(deadline) => Err(Elapsed),
         }
+    }
+
+    /// Listens on `addr` through the [`Link`] interface.
+    pub(crate) async fn listen(&self, addr: &LinkAddr) -> Result<Box<dyn Listener>, ServeError> {
+        self.links.listen(addr).await
     }
 
     /// Opens a link to `addr` through the [`Link`] interface, within

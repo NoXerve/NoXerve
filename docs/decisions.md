@@ -17,13 +17,14 @@ A change that adds or alters a mechanism (a frame, a state kind, an interface, a
 
 ### The time lint
 
-The crates whose code decides (`noxerve-machine`, `noxerve-membership`, `noxerve-placement` and `noxerve-replication`), and the runtime library's state machines and decision modules (`machines`, `pedigree`, `hold` and `lend` in `noxerve-runtime`), deny through clippy's `disallowed_methods` and `disallowed_types`, configured in each crate's `clippy.toml`:
+The crates whose code decides (`noxerve-machine`, `noxerve-membership`, `noxerve-placement` and `noxerve-replication`), and the runtime library (`noxerve-runtime`), deny through clippy's `disallowed_methods` and `disallowed_types`, configured in each crate's `clippy.toml`:
 
 - the clock: `Instant`, `SystemTime`, and their `now` and `elapsed`;
 - waiting: `std::thread::sleep`;
-- the operating system's randomness, and the hash maps whose iteration order it decides: `RandomState`, `HashMap`, `HashSet`.
+- the operating system's randomness, and the hash maps whose iteration order it decides: `RandomState`, `HashMap`, `HashSet`;
+- in the runtime library, also tasks and threads started past the driver's executor: `tokio::spawn`, `spawn_blocking`, `JoinSet`, `std::thread::spawn`, and tokio's own clock.
 
-CI runs clippy with `-D warnings` on Linux, macOS and Windows, so a change that uses any of them in those places does not merge. The rest of `noxerve-runtime` is the driver, which owns the clock and the operating system; how much of it still decides by timers is in the [hardening list](security.md#hardening-list).
+CI runs clippy with `-D warnings` on Linux, macOS and Windows, so a change that uses any of them in those places does not merge. `src/lib.rs` of `noxerve-runtime` names the modules that may use them, because they act on the process themselves: the driver, the engine and its storage spaces, and the local client library, which runs in the program's process. Which waits are still bounded by time is in the [hardening list](security.md#hardening-list).
 
 ### Writing a decision down
 

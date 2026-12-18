@@ -19,7 +19,9 @@ use noxerve_replication::hold::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::driver::Driver;
 use crate::hold::Token;
+use crate::storage::StoragePath;
 use crate::wire;
 
 /// Where a voter's durable state goes.
@@ -27,9 +29,6 @@ pub(crate) trait VoterStore: Send + Sync + 'static {
     /// Writes `bytes` so that a crash leaves either the old or the new
     /// contents. Called on a blocking thread.
     fn write(&self, bytes: &[u8]) -> std::io::Result<()>;
-
-    /// Waits for the writes under way, and lets no other begin.
-    fn close(&self) {}
 }
 
 /// A voter's state in a file of the worker's data directory. Before the
@@ -37,18 +36,15 @@ pub(crate) trait VoterStore: Send + Sync + 'static {
 /// ([`crate::hold::voted_marker`]): a later start that finds the marker
 /// but not the state knows the voter lost it.
 pub(crate) struct FileStore {
-    file: std::path::PathBuf,
+    file: StoragePath,
     marked: std::sync::atomic::AtomicBool,
-    writes: crate::hold::Writes,
 }
 
 impl FileStore {
-    pub(crate) fn new(file: std::path::PathBuf) -> Self {
-        let marked = crate::hold::voted_marker(&file).exists();
+    pub(crate) fn new(file: StoragePath, marked: bool) -> Self {
         Self {
             file,
             marked: std::sync::atomic::AtomicBool::new(marked),
-            writes: crate::hold::Writes::default(),
         }
     }
 }
@@ -57,15 +53,10 @@ impl VoterStore for FileStore {
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
         use std::sync::atomic::Ordering;
         if !self.marked.load(Ordering::Acquire) {
-            self.writes
-                .write(&crate::hold::voted_marker(&self.file), &[])?;
+            crate::hold::voted_marker(&self.file).write(&[])?;
             self.marked.store(true, Ordering::Release);
         }
-        self.writes.write(&self.file, bytes)
-    }
-
-    fn close(&self) {
-        self.writes.close();
+        self.file.write(bytes)
     }
 }
 
@@ -227,13 +218,6 @@ pub(crate) struct Desk {
 }
 
 impl Desk {
-    /// Ends the voter's writes, once those under way are done.
-    pub(crate) fn close(&self) {
-        if let Some(store) = &self.store {
-            store.close();
-        }
-    }
-
     /// A voter on worker `me` with the state it stored, if any, storing to
     /// `store`; without a store, the voter answers every request with
     /// `recovering`.
@@ -328,6 +312,7 @@ impl Desk {
     /// give: it has no storage, or recovers itself.
     pub(crate) async fn answer_recovery(
         &self,
+        driver: &Driver,
         from: WorkerId,
         incarnation: Incarnation,
     ) -> Result<Option<RecoveryAnswer>, std::io::Error> {
@@ -356,11 +341,7 @@ impl Desk {
         };
         if let Some((bytes, next)) = bytes {
             let store = store.clone();
-            match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
-            }
+            driver.block(move || store.write(&bytes)).await.flatten()?;
             self.lock().recorded = next;
         }
         let st = self.lock();
@@ -376,7 +357,12 @@ impl Desk {
     /// `incarnation`: stored with the recoveries the voters it read
     /// recorded and its own, and only then does it vote again. Returns
     /// whether that is stored.
-    pub(crate) async fn recovered(&self, recovered: Recovered, incarnation: Incarnation) -> bool {
+    pub(crate) async fn recovered(
+        &self,
+        driver: &Driver,
+        recovered: Recovered,
+        incarnation: Incarnation,
+    ) -> bool {
         let Some(store) = &self.store else {
             return false;
         };
@@ -401,10 +387,12 @@ impl Desk {
             .recovered(&recorded),
         );
         let store = store.clone();
-        if !matches!(
-            tokio::task::spawn_blocking(move || store.write(&bytes)).await,
-            Ok(Ok(()))
-        ) {
+        if driver
+            .block(move || store.write(&bytes))
+            .await
+            .flatten()
+            .is_err()
+        {
             return false;
         }
         let mut st = self.lock();
@@ -419,7 +407,7 @@ impl Desk {
     /// Stores that the voter lost its state, if it did, so that a later
     /// start, whose data directory no longer says the worker lost it,
     /// keeps answering `recovering`. Returns whether that is stored.
-    pub(crate) async fn keep_lost(&self) -> bool {
+    pub(crate) async fn keep_lost(&self, driver: &Driver) -> bool {
         let Some(store) = &self.store else {
             return true;
         };
@@ -437,10 +425,11 @@ impl Desk {
             )
         };
         let store = store.clone();
-        matches!(
-            tokio::task::spawn_blocking(move || store.write(&bytes)).await,
-            Ok(Ok(()))
-        )
+        driver
+            .block(move || store.write(&bytes))
+            .await
+            .flatten()
+            .is_ok()
     }
 
     /// The voter set the voter is pinned to.
@@ -466,7 +455,7 @@ impl Desk {
     /// Pins the voter, if it is not pinned yet, to `set`, which other
     /// workers named as this one caught up: a voter set chosen before this
     /// worker joined, or that it lost. Returns whether the pin is stored.
-    pub(crate) async fn pin(&self, set: Vec<WorkerId>) -> bool {
+    pub(crate) async fn pin(&self, driver: &Driver, set: Vec<WorkerId>) -> bool {
         let Some(store) = &self.store else {
             return true;
         };
@@ -484,8 +473,8 @@ impl Desk {
             )
         };
         let store = store.clone();
-        match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
-            Ok(Ok(())) => {
+        match driver.block(move || store.write(&bytes)).await.flatten() {
+            Ok(()) => {
                 self.lock().pinned = Some(set);
                 true
             }
@@ -500,6 +489,7 @@ impl Desk {
     /// pinned yet answers `recovering`.
     pub(crate) async fn vote(
         &self,
+        driver: &Driver,
         from: WorkerId,
         voters: &[WorkerId],
         request: &HoldRequest,
@@ -550,10 +540,9 @@ impl Desk {
                 self.bytes(&st, durable, pinned, &st.voter.moving().clone())
             };
             let store = store.clone();
-            match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Decision::Failed(e),
-                Err(e) => return Decision::Failed(std::io::Error::other(e.to_string())),
+            let write = move || store.write(&bytes);
+            if let Err(e) = driver.block(write).await.flatten() {
+                return Decision::Failed(e);
             }
             let mut st = self.lock();
             st.voter.stored(durable);
@@ -575,6 +564,7 @@ impl Desk {
     /// when the voter takes no part in moves.
     pub(crate) async fn step_move(
         &self,
+        driver: &Driver,
         decide: impl FnOnce(&HoldVoter, &[WorkerId]) -> MoveVote,
     ) -> Result<Option<(MoveReply, Option<Vec<WorkerId>>)>, std::io::Error> {
         let Some(store) = &self.store else {
@@ -601,11 +591,7 @@ impl Desk {
             let pinned = vote.pin.clone().or(pinned);
             let bytes = self.bytes(&self.lock(), durable, pinned, &moving);
             let store = store.clone();
-            match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
-            }
+            driver.block(move || store.write(&bytes)).await.flatten()?;
             let mut st = self.lock();
             if let Some(d) = vote.store {
                 st.voter.stored(d);
@@ -620,6 +606,8 @@ impl Desk {
 }
 
 #[cfg(test)]
+// The tests act as programs do: they start tasks and wait on the clock.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use std::sync::mpsc;
 
@@ -662,6 +650,10 @@ mod tests {
         }
     }
 
+    fn os() -> Arc<Driver> {
+        Driver::os(Arc::new(noxerve_net::PeerKey::generate().unwrap()))
+    }
+
     fn hook(fail: bool) -> (Arc<Hook>, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered, entered_rx) = mpsc::channel();
         let (go_tx, go) = mpsc::channel();
@@ -679,14 +671,14 @@ mod tests {
         let (store, _entered, _go) = hook(true);
         let desk = Desk::new(7, Some(store.clone()), None);
         for _ in 0..2 {
-            let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
+            let d = desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await;
             assert!(matches!(d, Decision::Failed(_)), "{d:?}");
             assert_eq!(desk.durable(), VoterDurable::default());
             assert_eq!(desk.pinned(), None);
         }
         // Another candidate is not refused for a grant that was never
         // stored.
-        let d = desk.vote(20, &[7], &grant(1, 1), Some(&[7])).await;
+        let d = desk.vote(&os(), 20, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(matches!(d, Decision::Failed(_)));
     }
 
@@ -696,7 +688,7 @@ mod tests {
         let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
         let first = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await }
+            async move { desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await }
         });
         // The write is under way, on another thread.
         while entered.try_recv().is_err() {
@@ -709,7 +701,7 @@ mod tests {
         // A rival's request waits for its turn.
         let second = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(20, &[7], &grant(1, 1), Some(&[7])).await }
+            async move { desk.vote(&os(), 20, &[7], &grant(1, 1), Some(&[7])).await }
         });
         for _ in 0..100 {
             tokio::task::yield_now().await;
@@ -742,7 +734,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_voter_without_storage_answers_recovering() {
         let desk = Desk::new(7, None, None);
-        let Decision::Reply { reply, pinned } = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await
+        let Decision::Reply { reply, pinned } =
+            desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await
         else {
             panic!()
         };
@@ -766,7 +759,7 @@ mod tests {
                 ..Loaded::default()
             }),
         );
-        let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
+        let d = desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
     }
 
@@ -821,7 +814,7 @@ mod tests {
             chain: chain.clone(),
         };
         let (reply, pin) = desk
-            .step_move(|voter, set| {
+            .step_move(&os(), |voter, set| {
                 let cx = MoveContext {
                     me: 7,
                     instance: &instance,
@@ -841,10 +834,10 @@ mod tests {
         assert_eq!(desk.durable().highest, held);
         assert_eq!(desk.moves(), chain);
         // A request for the old set gets the moves.
-        let d = desk.vote(10, &from, &grant(1, 5), None).await;
+        let d = desk.vote(&os(), 10, &from, &grant(1, 5), None).await;
         assert!(matches!(&d, Decision::Moved(c) if *c == chain), "{d:?}");
         // One for the new set is voted on, though the worker catches up.
-        let d = desk.vote(10, &to, &grant(1, 5), None).await;
+        let d = desk.vote(&os(), 10, &to, &grant(1, 5), None).await;
         assert!(
             matches!(
                 d,
@@ -870,10 +863,10 @@ mod tests {
         let desk = Desk::new(7, Some(kept.clone()), None);
         desk.lose();
         assert!(desk.is_lost());
-        assert!(desk.keep_lost().await);
-        assert!(desk.pin(vec![5, 7, 9]).await);
+        assert!(desk.keep_lost(&os()).await);
+        assert!(desk.pin(&os(), vec![5, 7, 9]).await);
         for agreed in [None, Some(&[5, 7, 9][..])] {
-            let d = desk.vote(10, &[5, 7, 9], &grant(1, 1), agreed).await;
+            let d = desk.vote(&os(), 10, &[5, 7, 9], &grant(1, 1), agreed).await;
             assert!(
                 matches!(
                     d,
@@ -890,7 +883,9 @@ mod tests {
         }
         assert_eq!(desk.durable(), VoterDurable::default());
         let moved = desk
-            .step_move(|_, _| panic!("a voter that lost its state decides no move"))
+            .step_move(&os(), |_, _| {
+                panic!("a voter that lost its state decides no move")
+            })
             .await
             .unwrap();
         assert_eq!(moved, None);
@@ -924,10 +919,10 @@ mod tests {
         let kept = Arc::new(Kept::default());
         let other = Desk::new(5, Some(kept.clone()), None);
         let d = other
-            .vote(10, &[5, 7, 9], &grant(1, 4), Some(&[5, 7, 9]))
+            .vote(&os(), 10, &[5, 7, 9], &grant(1, 4), Some(&[5, 7, 9]))
             .await;
         assert!(matches!(d, Decision::Reply { .. }), "{d:?}");
-        let answer = other.answer_recovery(7, 3).await.unwrap().unwrap();
+        let answer = other.answer_recovery(&os(), 7, 3).await.unwrap().unwrap();
         let stored: Stored = wire::from_cbor(kept.0.lock().unwrap().last().unwrap()).unwrap();
         assert_eq!(stored.recovered, [(7, 3)]);
         assert_eq!(answer.recorded, [(7, 3)]);
@@ -937,7 +932,7 @@ mod tests {
 
         let lost = Desk::new(7, Some(Arc::new(Kept::default())), None);
         lost.lose();
-        assert_eq!(lost.answer_recovery(9, 2).await.unwrap(), None);
+        assert_eq!(lost.answer_recovery(&os(), 9, 2).await.unwrap(), None);
         let recovered = Recovered {
             durable: VoterDurable {
                 released: true,
@@ -947,12 +942,12 @@ mod tests {
             set: answer.set,
             recorded: answer.recorded,
         };
-        assert!(lost.recovered(recovered, 3).await);
+        assert!(lost.recovered(&os(), recovered, 3).await);
         assert!(!lost.is_lost());
         assert_eq!(lost.pinned(), Some(vec![5, 7, 9]));
         assert_eq!(lost.recorded(), [(7, 3)]);
         // Epoch 4 is never granted again; epoch 5 is.
-        let d = lost.vote(11, &[5, 7, 9], &grant(1, 4), None).await;
+        let d = lost.vote(&os(), 11, &[5, 7, 9], &grant(1, 4), None).await;
         assert!(
             matches!(
                 d,
@@ -963,7 +958,7 @@ mod tests {
             ),
             "{d:?}"
         );
-        let d = lost.vote(11, &[5, 7, 9], &grant(1, 5), None).await;
+        let d = lost.vote(&os(), 11, &[5, 7, 9], &grant(1, 5), None).await;
         assert!(
             matches!(
                 d,
@@ -979,7 +974,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_voter_answers_recovering_while_its_worker_catches_up() {
         let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
-        let Decision::Reply { reply, pinned } = desk.vote(10, &[7], &grant(1, 1), None).await
+        let Decision::Reply { reply, pinned } =
+            desk.vote(&os(), 10, &[7], &grant(1, 1), None).await
         else {
             panic!()
         };
@@ -998,10 +994,14 @@ mod tests {
     async fn an_unpinned_voter_votes_only_for_the_set_placement_gives() {
         let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
         let agreed = [5, 7, 9];
-        let d = desk.vote(10, &[7], &grant(1, 1), Some(&agreed)).await;
+        let d = desk
+            .vote(&os(), 10, &[7], &grant(1, 1), Some(&agreed))
+            .await;
         assert!(matches!(d, Decision::Disagree), "{d:?}");
         assert_eq!(desk.pinned(), None);
-        let d = desk.vote(10, &agreed, &grant(1, 1), Some(&agreed)).await;
+        let d = desk
+            .vote(&os(), 10, &agreed, &grant(1, 1), Some(&agreed))
+            .await;
         assert!(
             matches!(&d, Decision::Reply { pinned: Some(p), .. } if *p == agreed),
             "{d:?}"
@@ -1013,17 +1013,17 @@ mod tests {
     async fn a_voter_pinned_as_its_worker_caught_up_names_that_set() {
         let store = Arc::new(Kept::default());
         let desk = Desk::new(7, Some(store.clone()), None);
-        assert!(desk.pin(vec![1]).await);
+        assert!(desk.pin(&os(), vec![1]).await);
         let stored: Stored = wire::from_cbor(&store.0.lock().unwrap()[0]).unwrap();
         assert_eq!(stored.voters, Some(vec![1]));
         // A voter set the worker learned is a pin: placement no longer
         // counts, and a later pin changes nothing.
-        let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
+        let d = desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(
             matches!(&d, Decision::Voters(set) if *set == vec![1]),
             "{d:?}"
         );
-        assert!(desk.pin(vec![7]).await);
+        assert!(desk.pin(&os(), vec![7]).await);
         assert_eq!(desk.pinned(), Some(vec![1]));
     }
 

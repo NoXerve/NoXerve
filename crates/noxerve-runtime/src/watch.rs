@@ -17,7 +17,7 @@
 //! serve it, so a watch resumes from another replica, or after a restart
 //! of the program that kept the cursor, without loss.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -159,8 +159,8 @@ struct Served {
 /// The watches a worker serves and those it runs.
 #[derive(Default)]
 pub(crate) struct Watches {
-    served: Mutex<HashMap<(WorkerId, u64), Served>>,
-    inboxes: Mutex<HashMap<u64, mpsc::UnboundedSender<Incoming>>>,
+    served: Mutex<BTreeMap<(WorkerId, u64), Served>>,
+    inboxes: Mutex<BTreeMap<u64, mpsc::UnboundedSender<Incoming>>>,
     next: AtomicU64,
 }
 
@@ -291,7 +291,7 @@ impl Watch {
         let view = Arc::new(Mutex::new(view));
         let serving = Arc::new(Mutex::new(None));
         let (out, batches) = mpsc::unbounded_channel();
-        tokio::spawn(run(
+        mesh.driver.spawn(run(
             Arc::downgrade(mesh),
             Task {
                 id,
@@ -454,12 +454,11 @@ async fn run(
     // Replicas the digest could not be sent to, for the next resync.
     let unreachable: Arc<Mutex<Vec<WorkerId>>> = Arc::default();
     loop {
+        // A resync is due once a period, entries may come at any rate: the
+        // resync goes first.
         let got = tokio::select! {
+            biased;
             () = out.closed() => break,
-            got = inbox.recv() => match got {
-                Some(got) => got,
-                None => break,
-            },
             ticked = async {
                 while *pacer.borrow_and_update() < due {
                     pacer.changed().await?;
@@ -515,6 +514,10 @@ async fn run(
                     None => continue,
                 }
             }
+            got = inbox.recv() => match got {
+                Some(got) => got,
+                None => break,
+            },
         };
         // Any replica's entries are part of the map; only the serving
         // replica's answers count as synced.

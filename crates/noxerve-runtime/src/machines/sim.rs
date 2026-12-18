@@ -295,9 +295,9 @@ fn core(id: WorkerId, incarnation: u64, files: Blobs) -> Core {
     let mut core = Core::new(
         super::calls::Calls::new(DrawKey::derive(b"core bus"), Default::default()),
         BTreeMap::from([(blobs::NAME.to_string(), files)]),
+        Some(Pins::new(id, incarnation)),
     );
     core.view = Some(ViewMachine::new(membership, None));
-    core.pins = Some(Pins::new(id, incarnation));
     core
 }
 

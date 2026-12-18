@@ -59,8 +59,7 @@
 //! change to its copy, it passes the entries that strictly changed it on
 //! to the watches whose prefix they fall under.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -79,10 +78,11 @@ use noxerve_replication::watch::MapBatch;
 use noxerve_replication::{Incarnation, Stamp};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::driver::Deadline;
+use crate::driver::{Deadline, Driver};
 use crate::hold::hex;
 use crate::machines::pins::{self, Object, Pins};
 use crate::mesh::{Link, Mesh};
+use crate::storage::StoragePath;
 use crate::watch::Watches;
 use crate::wire::{
     self, EpochAnswer, EpochValue, Failure, FailureKind, Frame, MapEntry, Recovered,
@@ -125,10 +125,6 @@ type EpochReplies = mpsc::UnboundedSender<(WorkerId, epoch::EpochReply)>;
 /// growth came from to complete it.
 const MOVES: usize = 8;
 
-/// Writes a file whole, durably: [`crate::hold::write_atomic`], or a
-/// test's stand-in.
-type Writer = Arc<dyn Fn(&Path, &[u8]) -> std::io::Result<()> + Send + Sync>;
-
 /// A register key's replicas on this worker: the register and its epoch
 /// counter.
 #[derive(Clone)]
@@ -146,7 +142,7 @@ type Fence = (Vec<WorkerId>, u64);
 type RegisterKey = (String, Vec<u8>);
 
 /// The register replicas this worker holds, by object name and key.
-type Registers = HashMap<(String, Vec<u8>), KeyReplicas>;
+type Registers = BTreeMap<(String, Vec<u8>), KeyReplicas>;
 
 /// The replicas of one worker. See the module documentation.
 pub(crate) struct Replicas {
@@ -158,14 +154,14 @@ pub(crate) struct Replicas {
     kinds: BTreeMap<String, StateKind>,
     maps: Mutex<BTreeMap<String, MapReplica>>,
     registers: Mutex<Registers>,
-    operations: Mutex<HashMap<u64, RegisterReplies>>,
+    operations: Mutex<BTreeMap<u64, RegisterReplies>>,
     /// Epoch counter operations and recoveries in flight, by number.
-    epoch_ops: Mutex<HashMap<u64, EpochReplies>>,
-    reads: Mutex<HashMap<u64, oneshot::Sender<Option<MapEntry>>>>,
+    epoch_ops: Mutex<BTreeMap<u64, EpochReplies>>,
+    reads: Mutex<BTreeMap<u64, oneshot::Sender<Option<MapEntry>>>>,
     next: AtomicU64,
     /// Per register key: the replica set this worker's last operation on it
     /// completed on, and the largest epoch number it knows.
-    fences: Mutex<HashMap<(String, Vec<u8>), Fence>>,
+    fences: Mutex<BTreeMap<(String, Vec<u8>), Fence>>,
     /// One increment at a time: an epoch's maker must not run two.
     increments: tokio::sync::Mutex<()>,
     /// This worker lost the state of its counter replicas: each one
@@ -175,13 +171,9 @@ pub(crate) struct Replicas {
     /// stored; a listing waits for those under way.
     firsts: tokio::sync::RwLock<()>,
     /// The keys whose counter replica is recovering.
-    recovering: Mutex<HashSet<(String, Vec<u8>)>>,
+    recovering: Mutex<BTreeSet<(String, Vec<u8>)>>,
     /// Where register replicas keep their state, if anywhere.
-    dir: OnceLock<PathBuf>,
-    /// How state is written.
-    writer: Writer,
-    /// This start's writes, closed when the worker leaves.
-    writes: Arc<crate::hold::Writes>,
+    dir: OnceLock<StoragePath>,
     /// The `pins` state machine: the universe, the catch-up, and whether
     /// a first set may be chosen.
     restored: Mutex<Restored>,
@@ -189,14 +181,14 @@ pub(crate) struct Replicas {
     storing: Mutex<()>,
     /// The sets replicas named for register keys, for this worker's
     /// operations.
-    pins: Mutex<HashMap<RegisterKey, Vec<WorkerId>>>,
+    pins: Mutex<BTreeMap<RegisterKey, Vec<WorkerId>>>,
     /// Per register key, the turn of its one decision at a time.
-    turns: Mutex<HashMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
+    turns: Mutex<BTreeMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
     /// The turn of each key's growths from this worker: one runs at a time,
     /// and the operations that need it wait for what it gives.
-    growths: Mutex<HashMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
+    growths: Mutex<BTreeMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
     /// The keys whose register replica is recovering.
-    restoring: Mutex<HashSet<(String, Vec<u8>)>>,
+    restoring: Mutex<BTreeSet<(String, Vec<u8>)>>,
     /// The watches this worker serves and runs.
     pub(crate) watches: Watches,
 }
@@ -313,25 +305,23 @@ impl Replicas {
             incarnation,
             kinds,
             maps: Mutex::new(maps),
-            registers: Mutex::new(HashMap::new()),
-            operations: Mutex::new(HashMap::new()),
-            epoch_ops: Mutex::new(HashMap::new()),
-            reads: Mutex::new(HashMap::new()),
+            registers: Mutex::new(BTreeMap::new()),
+            operations: Mutex::new(BTreeMap::new()),
+            epoch_ops: Mutex::new(BTreeMap::new()),
+            reads: Mutex::new(BTreeMap::new()),
             next: AtomicU64::new(0),
-            fences: Mutex::new(HashMap::new()),
+            fences: Mutex::new(BTreeMap::new()),
             increments: tokio::sync::Mutex::new(()),
             amnesia: AtomicBool::new(false),
             firsts: tokio::sync::RwLock::new(()),
-            recovering: Mutex::new(HashSet::new()),
+            recovering: Mutex::new(BTreeSet::new()),
             dir: OnceLock::new(),
-            writer: Arc::new(|path: &Path, bytes: &[u8]| crate::hold::write_atomic(path, bytes)),
-            writes: Arc::default(),
             restored: Mutex::new(Restored::default()),
             storing: Mutex::new(()),
-            pins: Mutex::new(HashMap::new()),
-            turns: Mutex::new(HashMap::new()),
-            growths: Mutex::new(HashMap::new()),
-            restoring: Mutex::new(HashSet::new()),
+            pins: Mutex::new(BTreeMap::new()),
+            turns: Mutex::new(BTreeMap::new()),
+            restoring: Mutex::new(BTreeSet::new()),
+            growths: Mutex::new(BTreeMap::new()),
             watches: Watches::default(),
         }
     }
@@ -340,16 +330,16 @@ impl Replicas {
     /// what an earlier run of this worker stored there. Returns whether
     /// `dir` held no state of a run before: a worker that was a member
     /// before this start and finds it so has lost its state.
-    pub(crate) fn open_dir(&self, dir: &Path) -> std::io::Result<bool> {
+    pub(crate) fn open_dir(&self, dir: &StoragePath) -> std::io::Result<bool> {
         let root = dir.join("registers");
         let mut fresh = true;
-        let lost = root.join(LOST).exists();
+        let lost = root.join(LOST).read()?.is_some();
         if lost {
             self.amnesia.store(true, Ordering::Relaxed);
         }
-        let catching_up = lost || root.join(CATCHING_UP).exists();
+        let catching_up = lost || root.join(CATCHING_UP).read()?.is_some();
         let mut known: Vec<WorkerId> = Vec::new();
-        if let Ok(bytes) = std::fs::read(root.join(UNIVERSE)) {
+        if let Some(bytes) = root.join(UNIVERSE).read()? {
             known = wire::from_cbor(&bytes)
                 .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
             fresh = false;
@@ -363,16 +353,14 @@ impl Replicas {
             if *kind != StateKind::Register {
                 continue;
             }
-            let Ok(entries) = std::fs::read_dir(root.join(hex(name.as_bytes()))) else {
-                continue;
-            };
-            for entry in entries {
-                let entry = entry?;
-                let file = entry.file_name();
-                let Some(key) = file.to_str().and_then(unhex) else {
+            let dir = root.join(hex(name.as_bytes()));
+            for file in dir.list()? {
+                let Some(key) = unhex(&file) else {
                     continue;
                 };
-                let bytes = std::fs::read(entry.path())?;
+                let Some(bytes) = dir.join(file).read()? else {
+                    continue;
+                };
                 let d: DurableRegister = wire::from_cbor(&bytes)
                     .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
                 let counter = EpochDurable {
@@ -434,8 +422,7 @@ impl Replicas {
         // A start that finds no state catches up first, even if it stops
         // before it has and starts again.
         if fresh {
-            std::fs::create_dir_all(&root)?;
-            (self.writer)(&root.join(CATCHING_UP), &[])?;
+            root.join(CATCHING_UP).write(&[])?;
         }
         // The universe file marks the directory as used from now on, so a
         // later start tells a directory that lost its state from this one.
@@ -448,7 +435,7 @@ impl Replicas {
         known.push(self.me);
         known.sort_unstable();
         known.dedup();
-        (self.writer)(&root.join(UNIVERSE), &wire::to_cbor(&known))?;
+        root.join(UNIVERSE).write(&wire::to_cbor(&known))?;
         let _ = self.dir.set(root);
         Ok(fresh)
     }
@@ -460,7 +447,7 @@ impl Replicas {
         self.amnesia.store(true, Ordering::Relaxed);
         // Kept, so that a key first seen after a later start recovers too.
         if let Some(root) = self.dir.get() {
-            (self.writer)(&root.join(LOST), &[])?;
+            root.join(LOST).write(&[])?;
         }
         Ok(())
     }
@@ -470,7 +457,7 @@ impl Replicas {
     pub(crate) fn started_empty(&self) -> std::io::Result<()> {
         self.restored.lock().expect("restored lock").catching_up = true;
         if let Some(root) = self.dir.get() {
-            (self.writer)(&root.join(CATCHING_UP), &[])?;
+            root.join(CATCHING_UP).write(&[])?;
         }
         Ok(())
     }
@@ -523,9 +510,7 @@ impl Replicas {
                 let _one = self.storing.lock().expect("storing lock");
                 let known = mesh.pins(Pins::universe);
                 if let Some(root) = self.dir.get()
-                    && let Err(e) = self
-                        .writes
-                        .go(|| (self.writer)(&root.join(UNIVERSE), &wire::to_cbor(&known)))
+                    && let Err(e) = root.join(UNIVERSE).write(&wire::to_cbor(&known))
                 {
                     mesh.fault(format!("cannot store the workers seen: {e}"));
                 }
@@ -549,7 +534,7 @@ impl Replicas {
             },
             pins::Output::Learned(listed) => {
                 let mesh = mesh.clone();
-                tokio::spawn(async move {
+                mesh.driver.clone().spawn(async move {
                     if Replicas::take_listed(&mesh, listed).await {
                         mesh.step_pins(pins::Input::Stored);
                     }
@@ -708,10 +693,8 @@ impl Replicas {
             }
         }
         if let Some(root) = this.dir.get() {
-            let _ = this.writes.go(|| {
-                let _ = std::fs::remove_file(root.join(LOST));
-                std::fs::remove_file(root.join(CATCHING_UP))
-            });
+            let _ = root.join(LOST).remove();
+            let _ = root.join(CATCHING_UP).remove();
         }
         true
     }
@@ -719,7 +702,9 @@ impl Replicas {
     /// Ends this start's writes to the data directory, once those under way
     /// are done. Called on a blocking thread.
     pub(crate) fn close(&self) {
-        self.writes.close();
+        if let Some(dir) = self.dir.get() {
+            dir.close();
+        }
     }
 
     pub(crate) fn kind(&self, name: &str) -> Option<StateKind> {
@@ -856,6 +841,14 @@ impl Replicas {
             }
             _ => Err(undeclared(name)),
         }
+    }
+
+    /// Whether this worker's own copy of the map `name` has an entry for
+    /// `key`.
+    #[cfg(test)]
+    pub(crate) fn holds_entry(&self, name: &str, key: &[u8]) -> bool {
+        let maps = self.maps.lock().expect("maps lock");
+        maps.get(name).is_some_and(|m| m.get(key).is_some())
     }
 
     /// Writes `value` (or, with `None`, removes) `key` of `name`.
@@ -1214,7 +1207,7 @@ impl Replicas {
                         key.to_vec(),
                         set.to_vec(),
                     );
-                    tokio::spawn(async move {
+                    mesh.driver.clone().spawn(async move {
                         let this = &mesh.state;
                         if let Some(reply) =
                             this.serve(&mesh, &name, &key, this.me, &set, request).await
@@ -1243,6 +1236,7 @@ impl Replicas {
                 break Ok(outcome.clone());
             }
             tokio::select! {
+                biased;
                 reply = replies.recv() => match reply {
                     Some((from, reply)) => {
                         let out = op.handle(from, reply);
@@ -1352,7 +1346,7 @@ impl Replicas {
                 }
             }
         }
-        match self.decide(&k, from, set, request).await {
+        match self.decide(&mesh.driver, &k, from, set, request).await {
             Ok(reply) => Some(reply),
             Err(e) => {
                 mesh.fault(format!("cannot store register [state.{name}]: {e}"));
@@ -1368,6 +1362,7 @@ impl Replicas {
     /// The caller holds the key's turn.
     async fn decide(
         &self,
+        driver: &Driver,
         k: &(String, Vec<u8>),
         from: WorkerId,
         set: &[WorkerId],
@@ -1383,7 +1378,7 @@ impl Replicas {
             }
             (reply, next)
         };
-        self.put_key(k, next).await?;
+        self.put_key(driver, k, next).await?;
         Ok(reply)
     }
 
@@ -1417,7 +1412,7 @@ impl Replicas {
     /// stored, the replicas keep their old state. The caller holds the
     /// key's turn.
     async fn commit(&self, mesh: &Mesh, k: &(String, Vec<u8>), next: KeyReplicas) -> bool {
-        match self.put_key(k, next).await {
+        match self.put_key(&mesh.driver, k, next).await {
             Ok(()) => true,
             Err(e) => {
                 mesh.fault(format!("cannot store register [state.{}]: {e}", k.0));
@@ -1427,14 +1422,16 @@ impl Replicas {
     }
 
     /// [`Replicas::commit`], without the fault.
-    async fn put_key(&self, k: &(String, Vec<u8>), next: KeyReplicas) -> std::io::Result<()> {
+    async fn put_key(
+        &self,
+        driver: &Driver,
+        k: &(String, Vec<u8>),
+        next: KeyReplicas,
+    ) -> std::io::Result<()> {
         if let Some(root) = self.dir.get() {
-            let path = root.join(hex(k.0.as_bytes())).join(hex(&k.1));
+            let file = root.join(hex(k.0.as_bytes())).join(hex(&k.1));
             let bytes = wire::to_cbor(&durable_of(&next));
-            let (writer, writes) = (self.writer.clone(), self.writes.clone());
-            tokio::task::spawn_blocking(move || writes.go(|| writer(&path, &bytes)))
-                .await
-                .map_err(std::io::Error::other)??;
+            driver.block(move || file.write(&bytes)).await??;
         }
         self.registers
             .lock()
@@ -1494,7 +1491,7 @@ impl Replicas {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let this = &mesh.state;
             let (name, key) = (&k.0, &k.1);
             let op_no = this.next.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1515,6 +1512,7 @@ impl Replicas {
                     break found.clone();
                 }
                 tokio::select! {
+                    biased;
                     reply = replies.recv() => match reply {
                         Some((from, reply)) => recovery.handle(from, reply),
                         None => return,
@@ -1559,7 +1557,7 @@ impl Replicas {
             set.to_vec()
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let this = &mesh.state;
             let (name, key) = (&k.0, &k.1);
             let found = loop {
@@ -1601,6 +1599,7 @@ impl Replicas {
                         break Err(pinned.to_vec());
                     }
                     tokio::select! {
+                        biased;
                         reply = replies.recv() => match reply {
                             Some((from, reply)) => recovery.handle(from, reply),
                             None => return,
@@ -1649,7 +1648,7 @@ impl Replicas {
     ) {
         if to == self.me {
             let (mesh, name, key) = (mesh.clone(), name.to_string(), key.to_vec());
-            tokio::spawn(async move {
+            mesh.driver.clone().spawn(async move {
                 let this = &mesh.state;
                 if let Some(reply) = this.serve_epoch(&mesh, &name, &key, this.me, request).await {
                     this.route_epoch_reply(this.me, reply);
@@ -1762,6 +1761,7 @@ impl Replicas {
                 break Ok(e);
             }
             tokio::select! {
+                biased;
                 reply = replies.recv() => match reply {
                     Some((from, reply)) => send(op.handle(from, reply)),
                     None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
@@ -1879,7 +1879,7 @@ impl Replicas {
             }
             StateMessage::RegisterRequest { key, set, request } => {
                 let (mesh, link) = (mesh.clone(), link.clone());
-                tokio::spawn(async move {
+                mesh.driver.clone().spawn(async move {
                     let this = &mesh.state;
                     let request = request_from_wire(request);
                     let from = link.worker;
@@ -1896,7 +1896,7 @@ impl Replicas {
             }
             StateMessage::EpochRequest { key, request } => {
                 let (mesh, link) = (mesh.clone(), link.clone());
-                tokio::spawn(async move {
+                mesh.driver.clone().spawn(async move {
                     let this = &mesh.state;
                     let request = epoch_request_from_wire(request);
                     let from = link.worker;
@@ -1920,7 +1920,7 @@ impl Replicas {
                 // is one the asker learns of as any other worker does.
                 mesh.step_pins(pins::Input::Asked(link.worker));
                 let (mesh, link) = (mesh.clone(), link.clone());
-                tokio::spawn(async move {
+                mesh.driver.clone().spawn(async move {
                     let this = &mesh.state;
                     // A first set checked without the asker in view is
                     // listed: its store ends before the pins are read.
@@ -2596,29 +2596,46 @@ pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn a_failed_store_keeps_the_promise_and_sends_no_reply() {
+        use std::path::Path;
         use std::sync::atomic::AtomicBool;
 
-        let dir = std::env::temp_dir().join(format!(
-            "noxerve-register-store-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let kinds = BTreeMap::from([("r".to_string(), StateKind::Register)]);
-        let mut replicas = Replicas::new(1, 1, kinds);
-        let fail = Arc::new(AtomicBool::new(false));
-        let failing = fail.clone();
-        replicas.writer = Arc::new(move |path: &Path, bytes: &[u8]| {
-            if failing.load(Ordering::Relaxed) {
-                return Err(std::io::Error::other("disk full"));
+        use crate::storage::{Files, Storage};
+
+        /// A storage whose writes can be made to fail.
+        struct Failing(AtomicBool);
+
+        impl Storage for Failing {
+            fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+                Files.read(path)
             }
-            crate::hold::write_atomic(path, bytes)
-        });
+            fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+                if self.0.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                Files.write(path, bytes)
+            }
+            fn remove(&self, path: &Path) -> std::io::Result<()> {
+                Files.remove(path)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                Files.rename(from, to)
+            }
+            fn list(&self, path: &Path) -> std::io::Result<Vec<String>> {
+                Files.list(path)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let kinds = BTreeMap::from([("r".to_string(), StateKind::Register)]);
+        let replicas = Replicas::new(1, 1, kinds);
+        let failing = Arc::new(Failing(AtomicBool::new(false)));
+        let dir = StoragePath::new(failing.clone(), temp.path());
         replicas.open_dir(&dir).unwrap();
         let k = ("r".to_string(), b"key".to_vec());
         let ballot = |sequence| register::Tag {
@@ -2632,14 +2649,23 @@ mod tests {
             epoch: 1,
             ballot: ballot(sequence),
         };
+        let driver = Driver::os(Arc::new(noxerve_net::PeerKey::generate().unwrap()));
         let set = [1, 2, 3];
-        let promised = replicas.decide(&k, 2, &set, prepare(5)).await.unwrap();
+        let promised = replicas
+            .decide(&driver, &k, 2, &set, prepare(5))
+            .await
+            .unwrap();
         assert!(matches!(promised.answer, Answer::Promise { .. }));
         // The next promise cannot be stored: no reply, and the replica
         // keeps the promise it made.
-        fail.store(true, Ordering::Relaxed);
-        assert!(replicas.decide(&k, 2, &set, prepare(9)).await.is_err());
-        fail.store(false, Ordering::Relaxed);
+        failing.0.store(true, Ordering::Relaxed);
+        assert!(
+            replicas
+                .decide(&driver, &k, 2, &set, prepare(9))
+                .await
+                .is_err()
+        );
+        failing.0.store(false, Ordering::Relaxed);
         let promise = |r: &Replicas| r.registers.lock().unwrap()[&k].register.promised();
         assert_eq!(promise(&replicas), ballot(5));
         // A store below that promise is still refused.
@@ -2650,7 +2676,7 @@ mod tests {
             value: Some(vec![7]),
             lineage: vec![ballot(3)],
         };
-        let refused = replicas.decide(&k, 2, &set, store).await.unwrap();
+        let refused = replicas.decide(&driver, &k, 2, &set, store).await.unwrap();
         assert_eq!(refused.answer, Answer::Rejected { above: ballot(5) });
         // And a restart finds the promise on disk.
         let again = Replicas::new(
@@ -2660,7 +2686,6 @@ mod tests {
         );
         again.open_dir(&dir).unwrap();
         assert_eq!(promise(&again), ballot(5));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Once the worker has left, its replicas write nothing: a later start
@@ -2674,7 +2699,9 @@ mod tests {
                 incarnation,
                 BTreeMap::from([("r".to_string(), StateKind::Register)]),
             );
-            r.open_dir(dir.path()).unwrap();
+            let files = crate::storage::OfStart::new(Arc::new(crate::storage::Files));
+            r.open_dir(&StoragePath::new(Arc::new(files), dir.path()))
+                .unwrap();
             r
         };
         let k = ("r".to_string(), b"key".to_vec());
@@ -2688,15 +2715,16 @@ mod tests {
             epoch: 1,
             ballot: ballot(sequence),
         };
+        let driver = Driver::os(Arc::new(noxerve_net::PeerKey::generate().unwrap()));
         let replicas = open(1);
         replicas
-            .decide(&k, 2, &[1, 2, 3], prepare(5))
+            .decide(&driver, &k, 2, &[1, 2, 3], prepare(5))
             .await
             .unwrap();
         replicas.close();
         assert!(
             replicas
-                .decide(&k, 2, &[1, 2, 3], prepare(9))
+                .decide(&driver, &k, 2, &[1, 2, 3], prepare(9))
                 .await
                 .is_err()
         );
@@ -2741,7 +2769,7 @@ mod tests {
             let open = || {
                 let kinds = BTreeMap::from([("r".to_string(), StateKind::Register)]);
                 let r = Replicas::new(me, 1, kinds);
-                r.open_dir(&home(i)).unwrap();
+                r.open_dir(&StoragePath::files(home(i))).unwrap();
                 r
             };
             // A start after the one that caught up.
@@ -2751,12 +2779,13 @@ mod tests {
             // Each worker is pinned to the set without the next one, so no
             // set has a majority.
             let set = without_next(i);
-            crate::hold::store_voter(&home(i), "h", me, &set, 7);
+            crate::hold::store_voter(&StoragePath::files(home(i)), "h", me, &set, 7);
             let query = Request::Query {
                 id: RequestId::default(),
                 epoch: 1,
             };
-            r.decide(&split, me, &set, query).await.unwrap();
+            let driver = Driver::os(Arc::new(noxerve_net::PeerKey::generate().unwrap()));
+            r.decide(&driver, &split, me, &set, query).await.unwrap();
         }
         let start = async || {
             let mut workers: Vec<crate::Worker> = Vec::new();
@@ -2801,9 +2830,9 @@ mod tests {
         for i in 0..N {
             let root = home(i).join("registers");
             std::fs::remove_file(root.join(hex(b"r")).join(hex(&split.1))).unwrap();
-            let voter = home(i).join("holds").join(hex(b"h"));
-            std::fs::remove_file(crate::hold::voted_marker(&voter)).unwrap();
-            std::fs::remove_file(voter).unwrap();
+            let voter = StoragePath::files(home(i)).join("holds").join(hex(b"h"));
+            crate::hold::voted_marker(&voter).remove().unwrap();
+            voter.remove().unwrap();
         }
         let workers = start().await;
         let token = workers[0].hold("h").unwrap().acquire().await.unwrap();
