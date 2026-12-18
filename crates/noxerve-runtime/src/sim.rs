@@ -124,6 +124,8 @@ struct State {
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
     files: BTreeMap<u64, BTreeMap<PathBuf, Vec<u8>>>,
+    /// The most that work on a machine's disk takes.
+    disk: Duration,
     /// The files that are locked, by machine and path.
     locks: BTreeSet<(u64, PathBuf)>,
     /// The homes whose worker was shut down.
@@ -187,6 +189,7 @@ impl World {
                 cuts: BTreeSet::new(),
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
+                disk: Duration::from_millis(5),
                 locks: BTreeSet::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
@@ -387,6 +390,11 @@ impl World {
         s.listeners.retain(|_, l| l.home != home.id);
         drop(s);
         self.break_pipes(|p| p.homes.0 == home.id || p.homes.1 == home.id);
+    }
+
+    /// From now on, work on a machine's disk takes up to `most`.
+    pub(crate) fn slow_disks(&self, most: Duration) {
+        self.lock().disk = most;
     }
 
     /// Cuts machines `a` and `b` off from each other, until
@@ -618,7 +626,8 @@ impl Executor for Home {
     }
 
     fn block(&self, work: Box<dyn FnOnce() + Send>) {
-        let takes = Duration::from_micros(self.world.draw(5_000));
+        let most = self.world.lock().disk.as_micros() as u64;
+        let takes = Duration::from_micros(self.world.draw(most));
         let wait = self.world.sleep(takes);
         self.world.add(
             self.id,

@@ -734,7 +734,7 @@ const PROBE_ROUNDS: u64 = 10;
 const KNOWN_EPOCHS: usize = 16;
 
 /// Signs a voter's answers with the worker's peer key.
-struct PeerSigner<'a>(&'a PeerKey);
+pub(crate) struct PeerSigner<'a>(pub(crate) &'a PeerKey);
 
 impl Signer for PeerSigner<'_> {
     fn key(&self) -> VoterKey {
@@ -808,8 +808,9 @@ struct RtState {
     stopped: bool,
     /// The holder another worker announced, with the newest epoch.
     holder: Option<(WorkerId, Token)>,
-    /// The refusals the current attempt got.
-    refusals: Vec<Refusal>,
+    /// The refusals the current attempt got, each with the newest token its
+    /// voter has granted.
+    refusals: Vec<(Refusal, Token)>,
     attempting: bool,
     failures: u64,
     last_failure: Option<Refusal>,
@@ -922,6 +923,10 @@ impl HoldRt {
         };
         let contend = options.assign == Assign::Runtime;
         let (events, _) = broadcast::channel(256);
+        let desk = Desk::new(me, store, stored);
+        // No link tells the voter of its own worker's start: a grant it
+        // stored for an earlier one is of a lifetime that is over.
+        desk.lifetime(me, incarnation);
         Ok(Arc::new_cyclic(|this| Self {
             this: this.clone(),
             name: name.to_string(),
@@ -929,7 +934,7 @@ impl HoldRt {
             me,
             incarnation,
             evidence,
-            desk: Desk::new(me, store, stored),
+            desk,
             admitted,
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
@@ -1471,9 +1476,6 @@ impl HoldRt {
     }
 
     fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: SignedReply) {
-        if st.attempting {
-            note_refusal(st, &reply.reply);
-        }
         match st.candidate.as_mut() {
             Some(c) => {
                 let out = c.handle(from, reply);
@@ -1622,6 +1624,7 @@ impl HoldRt {
                 self.remember(mesh, st, certificate);
             }
             MachineEvent::NotHandedOver { .. } => st.not_handed += 1,
+            MachineEvent::Refused { refusal, highest } => st.refusals.push((refusal, highest)),
         }
     }
 
@@ -1917,19 +1920,10 @@ fn fault(mesh: &Arc<Mesh>, message: String) {
         .spawn(async move { mesh.fault(message) });
 }
 
-/// Records a refusal from a voter during an attempt.
-fn note_refusal(st: &mut RtState, reply: &HoldReply) {
-    match *reply {
-        HoldReply::PreVote {
-            refusal: Some(r), ..
-        }
-        | HoldReply::Refused { refusal: r, .. } => st.refusals.push(r),
-        _ => {}
-    }
-}
-
-/// The refusal that says most about why an attempt failed.
-fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
+/// The refusal that says most about why an attempt failed. Of those that
+/// name a holder, that is the one with the newest token: a voter that has not
+/// stored a release yet still names the holder before.
+fn most_telling(refusals: &[(Refusal, Token)]) -> Option<Refusal> {
     let order = |r: &Refusal| match r {
         Refusal::Held { .. } => 0,
         Refusal::Recovering => 1,
@@ -1937,7 +1931,10 @@ fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
         Refusal::Stale => 3,
         Refusal::Superseded => 4,
     };
-    refusals.iter().min_by_key(|r| order(r)).copied()
+    let best = refusals
+        .iter()
+        .min_by_key(|(r, highest)| (order(r), std::cmp::Reverse(*highest)));
+    best.map(|(r, _)| *r)
 }
 
 /// The keys that the proofs kept in `dir` show lied. A record that does not
@@ -2350,6 +2347,21 @@ mod tests {
                 .check()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_failed_attempt_names_the_newest_holder() {
+        let held = |holder| Refusal::Held { holder };
+        let at = |epoch| Token { epoch, sequence: 0 };
+        let told = [
+            (Refusal::Recovering, at(0)),
+            (held(1), at(4)),
+            (held(2), at(5)),
+            (held(1), at(4)),
+        ];
+        assert_eq!(most_telling(&told), Some(held(2)));
+        assert_eq!(most_telling(&told[..1]), Some(Refusal::Recovering));
+        assert_eq!(most_telling(&[]), None);
     }
 
     #[test]
