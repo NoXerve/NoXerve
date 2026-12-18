@@ -32,7 +32,6 @@ use super::view::{self, ViewMachine};
 use super::{Core, Input, Output, links};
 use crate::pedigree::Known;
 use crate::wire::{Failure, FailureKind, Stored};
-use crate::worker::Health;
 
 mod blobs;
 
@@ -762,7 +761,7 @@ impl Bus {
         let repeat = self.rng.chance(500);
         let now = w.ticks;
         let input = calls::Input::Route {
-            how: How::Key(ranked.into_iter().map(|m| (m, Health::Serving)).collect()),
+            how: How::Key(ranked),
             repeat,
             deadline: now + CALL_TICKS,
             now,
@@ -1460,7 +1459,7 @@ impl Bus {
                 id: call,
                 failure,
                 now,
-                candidates: None,
+                own: None,
             }),
         );
     }

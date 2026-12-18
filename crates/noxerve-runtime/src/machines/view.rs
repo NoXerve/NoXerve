@@ -28,7 +28,8 @@ use noxerve_membership::{Event as MemberEvent, Input as MemberInput, Membership,
 use noxerve_placement::{View, WorkerId};
 
 use super::pacer::{Every, PACE};
-use crate::worker::{Event, Gone, PeerInfo};
+use crate::wire::META_HEALTH;
+use crate::worker::{Event, Gone, Health, PeerInfo};
 
 /// The time between two membership rounds.
 pub(crate) const ROUND: std::time::Duration = std::time::Duration::from_secs(1);
@@ -138,6 +139,20 @@ impl ViewMachine {
     /// The membership state machine, to read from.
     pub(crate) fn membership(&self) -> &Membership {
         &self.membership
+    }
+
+    /// The other members of the view that do not serve as usual, by id.
+    pub(crate) fn unwell(&self) -> Vec<(WorkerId, Health)> {
+        (self.membership.members())
+            .filter(|m| m.status.in_view())
+            .map(|m| {
+                (
+                    m.id,
+                    Health::of_meta(m.meta.get(META_HEALTH).map(String::as_str)),
+                )
+            })
+            .filter(|&(_, health)| health != Health::Serving)
+            .collect()
     }
 
     /// What the group knows about worker `id`.

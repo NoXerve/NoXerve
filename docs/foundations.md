@@ -1072,11 +1072,13 @@ Performance is checked by counting, never by timing. A count is the same on ever
 
   | Benchmark | Instructions |
   |---|---|
-  | `place` 3 replicas of 100 / 1,000 / 10,000 workers | 158,477 / 1,746,183 / 19,196,347 |
-  | the full ranking of 1,000 workers | 1,756,153 |
-  | `place_on` 3 of 1,000 nodes, weighted, with needs | 3,322,689 |
-  | bounded loads over a ranking of 1,000 | 18,427 |
-  | one broadcast tree over 1,000 workers, fan-out 8 | 746,214 |
+  | `place` 3 replicas of 3 / 100 / 1,000 / 3,000 / 10,000 workers | 2,708 / 67,413 / 659,433 / 1,973,532 / 6,572,672 |
+  | where a call with a key goes, in a group of 3 / 100 / 1,000 / 3,000 | 3,687 / 74,197 / 698,406 / 2,086,910 |
+  | where a call without a key goes, in a group of 3 / 100 / 1,000 / 3,000 | 4,870 / 5,132 / 5,296 / 5,356 |
+  | the full ranking of 1,000 workers | 1,128,561 |
+  | `place_on` 3 of 1,000 nodes, weighted, with needs | 2,678,433 |
+  | bounded loads over a ranking of 1,000 | 18,562 |
+  | one broadcast tree over 1,000 workers, fan-out 8 | 751,419 |
   | NoxDataType encode / decode of a record with 1 KiB of bytes | 88,044 / 273,715 |
   | `map` merge of a delta of 2,000 entries into 10,000 | 25,975,467 |
   | `map` delta between two replicas of 10,000 entries that differ in 100, exactly / from a digest | 19,274,829 / 34,338,944 |

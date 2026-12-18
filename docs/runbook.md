@@ -10,7 +10,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 | Observation | Where | What it means |
 |---|---|---|
-| `Joined`, `Updated`, `Left { how }`, `ViewChanged`, `ViewComplete`, `Fault` | `Worker::events()` or `on_event` | A worker entered the view, announced new addresses or detail, left (`Gone::Left`) or was declared failed (`Gone::Failed`); the view changed; the first view is complete; a hosted component trapped in a call and keeps serving |
+| `Joined`, `Updated`, `Left { how }`, `ViewChanged`, `ViewComplete`, `Fault` | `Worker::events()` or `on_event` | A worker entered the view, announced new addresses or detail, left (`Gone::Left`) or was declared failed (`Gone::Failed`); the view changed; the first view is complete; the worker could not do something, such as run a call that trapped or send a message that is [too large](#too-large-for-a-frame), and goes on |
 | `Superseded { incarnation }` | `Worker::events()` or `on_event` | Another start of this worker id has a later incarnation ([protocol.md, section 2.5](protocol.md#25-incarnation)), and this start has stopped. Make sure that one process runs each peer key. If no other does, the worker lost its data directory and first met workers that had not heard of its earlier starts: start it again |
 | `view_complete()` | `Worker` | Waits until the join answered, every worker it listed is seen or known gone, and the view stayed the same for one full round. Decide from the view only after it |
 | `view()`, `peers()`, `peer(worker)` | `Worker` | This worker's view, with its epoch, and what it knows of each worker: addresses, detail, node and announced health |
@@ -39,7 +39,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 | The program sees | Meaning | What to do |
 |---|---|---|
-| `JoinError::Refused` with reason `denied` | The admission decision refused the newcomer, or it runs another service or package. The newcomer tries no other address | Check its credential, its detail, its service id and its package digest against the group's |
+| `JoinError::Refused` with reason `denied` | The admission decision refused the newcomer, it runs another service, package or envelope version, or the group has no room for it. The newcomer tries no other address, and starts no group of its own | Check its credential, its detail, its service id, its package digest and the version of NoXerve it is built with against the group's. If the message says `too large: the list of members`, see [below](#too-large-for-a-frame) |
 | `JoinError::Refused` with `not-announced` or `unknown`, last of all | Every address refused for a reason of its own: a worker that has left, or another reason | Give addresses of workers that are in the group |
 | `JoinError::Unreachable`, listing each address and its error | No address answered, or those that did are joining themselves and none of them starts a group | Set one worker of the group to `Founding::Found`; check the addresses, the advertised address of the workers dialed, and the links between them |
 | `start` does not return | A worker set to `Founding::Wait`, or one that waits for a worker that a member may still admit, has not been admitted yet | Check that its addresses lead to a running member, or to the worker that starts the group |
@@ -117,6 +117,25 @@ A worker that restarts with its peer key but without its durable state (no data 
 
 **What a failure looks like.** Operations on keys whose set includes the worker take longer, since its replies count only once it has recovered; a key whose set has a majority of replicas recovering at once fails with `timeout` until enough of them have read the others.
 
+## Too large for a frame
+
+Every message between workers goes out in one frame, of at most 1 MiB (1,048,576 bytes). One that is larger is not sent. Whoever waits for it gets an error, and the program of the worker that could not send it gets a `Fault` otherwise. Both name what was too large, its size and the limit: `too large: the entries of [state.notes], 1619597 bytes; a frame holds 1048576; worker 7 does not get it`.
+
+A fault comes once for each cause, however often the worker tries again and however many workers do not get the message. The cause ends when the message fits or is no longer needed, or when the last worker that did not get it has left the view; if it comes back after that, so does the fault.
+
+| The program sees | Meaning | What to do |
+|---|---|---|
+| `Fault`: `the entries of [state.<name>]` | The other worker lacks more of this `map` than a frame holds: it is new, or was cut off for long. Its copy stays incomplete, and reads of it there may find nothing for a key that exists. Writes still reach it one by one | Keep the map small, or split it into several; put large values in a `blob` and their ids in the map. Removed keys still take their key and a tag |
+| `Fault`: `the list of members`, and `JoinError::Refused` with `denied` at a newcomer | The records of all members take more than a frame holds. Nobody can join, and members no longer exchange full lists, so a view that gossip left incomplete is not repaired | Announce less: shorten the detail that workers give, or use fewer workers in the group. At 470 bytes a record, the list is full at about 2,200 members |
+| `Fault`: `the list of workers seen` | A worker that catches up asks whom the others have seen, and the list is too large. Until it has it, it does not count in quorums | At up to 56 bytes a worker, the list is full once the group has seen about 18,000 workers, each of which lost its state. Start workers with their data directories, so that each stays one worker; otherwise found the group anew |
+| `Fault`: `the entries for a watch of [state.<name>]` | A watcher does not get what it lacks of the map at once. It waits, or goes on with what it has | Watch a longer prefix, or keep the map smaller |
+| `Fault`: `the records of calls with an effect key` | The outcomes kept together in one slot are too large. The last one waits until older ones are collected, and copies of its call wait with it | Return less from functions with an effect key |
+| `Fault` naming anything else | A name, an address, a credential or a detail that the program gave is very long | Shorten it |
+| a write, a read or a watch fails with `invalid`: `[state.<name>]: the entry with its key` | The key and the value take too much together: no frame could carry them to the other replicas. The most is 1,044,480 bytes, and for a `register` 88 less for each replica that its keys are declared to have. Nothing was changed | Store the value as a `blob` |
+| a call fails with `failed`: `the call of <function>` or `the answer` | The arguments or the result take more than a frame. With `the answer`, the function ran. `members` fails so in a very large group | Pass a blob id, or a callable that gives the result in parts |
+
+In a group of three workers with short records, only the maps and the values a program writes come near the limit. The list of members grows with the group.
+
 ## Growing the group
 
 **Adding workers.** A newcomer takes the keys it now ranks first for, a full copy of every `map`, and the `blob`s whose replica sets now include it. Calls by key and by load start reaching it at once.
@@ -164,7 +183,7 @@ How to recognise it, once every worker is up and `peers()` lists all of them on 
 - To move a worker to another node, stop it and start it there with the same peer key file and data directory: it keeps its worker id and every place it holds.
 - Retire, for good, fewer workers than half of `[workers] replicas` (one, with the default of three) over the life of the group, since any key's set may include each of them. Each further retirement can stop keys whose sets it meets.
 
-**What grows without bound.** A worker's universe, the workers it has seen, only grows. Every worker keeps a full copy of every `map`, so a map's size is bounded by one worker's memory ([protocol.md, section 13](protocol.md#13-open-questions), item 21). A `SinkFence` keeps every effect id it has taken (planned: bounded). An effect record's slot keeps a floor for every worker whose calls used it, also after that worker has left for good (item 36). Records of dead and left workers are bounded: tombstones are kept for 240 fresh heartbeats, lost workers for 3,600 rounds.
+**What grows without bound.** A worker's universe, the workers it has seen, only grows. Every worker keeps a full copy of every `map`, so a map's size is bounded by one worker's memory, and by what a frame holds if a newcomer is to get it ([above](#too-large-for-a-frame)) ([protocol.md, section 13](protocol.md#13-open-questions), item 21). A `SinkFence` keeps every effect id it has taken (planned: bounded). An effect record's slot keeps a floor for every worker whose calls used it, also after that worker has left for good (item 36). Records of dead and left workers are bounded: tombstones are kept for 240 fresh heartbeats, lost workers for 3,600 rounds.
 
 ## Updating
 
