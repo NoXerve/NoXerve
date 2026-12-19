@@ -39,6 +39,8 @@ struct Group {
     links: Vec<(usize, usize, Carried)>,
     crashed: BTreeSet<usize>,
     sent: Vec<u64>,
+    /// Per worker, the writes it sent.
+    writes_sent: Vec<u64>,
     frames: u64,
     /// Bytes of writes that their writers made, for one copy each.
     written: u64,
@@ -57,6 +59,7 @@ impl Group {
             links: Vec::new(),
             crashed: BTreeSet::new(),
             sent: vec![0; n],
+            writes_sent: vec![0; n],
             frames: 0,
             written: 0,
             behind: 0,
@@ -65,7 +68,10 @@ impl Group {
 
     fn send(&mut self, from: usize, to: u64, carried: Carried) {
         let weight = match &carried {
-            Carried::Writes(writes) => writes.iter().map(Spread::weight).sum(),
+            Carried::Writes(writes) => {
+                self.writes_sent[from] += writes.len() as u64;
+                writes.iter().map(Spread::weight).sum()
+            }
             Carried::Compared(message) => message.weight(),
         };
         self.frames += 1;
@@ -216,15 +222,22 @@ fn a_busy_writer_and_busy_groups_spread_evenly() {
             let (bytes, busiest) = report(what, &group, crossings);
             assert_eq!(group.behind(), 0);
             assert!(bytes <= 2.0, "{bytes}");
-            // A lone writer sends two copies where the mean is n - 1 copies
-            // for n workers, and no tree but a chain asks less of it. Its
-            // writes share frames less often than those of the others do.
-            let most = if one {
-                1.1 * 2.0 * n as f64 / (n - 1) as f64
+            // A lone writer sends two copies of each write, where the mean is
+            // n - 1 copies for n workers, and no tree but a chain asks less.
+            // In bytes it is more: each of its writes takes another tree, so
+            // its frames hold one write each, and others' hold more.
+            let copies = &group.writes_sent;
+            let mean = copies.iter().sum::<u64>() as f64 / n as f64;
+            let most = *copies.iter().max().unwrap() as f64 / mean;
+            println!("  busiest {most:.2} times the mean in copies");
+            let limit = if one {
+                2.0 * n as f64 / (n - 1) as f64
             } else {
                 1.5
             };
-            assert!(busiest <= most, "{busiest}");
+            assert!(most <= limit + 1e-9, "{most}");
+            // Its frames hold a write of 109 bytes and 30 bytes around it.
+            assert!(busiest <= 1.15 * limit, "{busiest}");
         }
     }
 }
