@@ -72,7 +72,6 @@ fn way(action: &Action) -> Option<(WorkerId, WorkerId)> {
     match action {
         Action::Start(i, _) => Some((RUNNERS + *i as WorkerId, 0)),
         Action::Tick(id) => Some((*id, *id)),
-        Action::Hear(id, _) => Some((0, *id)),
         Action::Deliver(e) => Some((e.from, e.to)),
         _ => None,
     }
@@ -86,7 +85,10 @@ fn kind(action: &Action) -> u8 {
         Action::LoseReply(_) => 3,
         Action::Forget(..) => 4,
         Action::Kill(_) => 5,
-        Action::Start(..) | Action::Tick(_) | Action::Hear(..) | Action::Deliver(_) => 0,
+        // Late news, as a fault: mostly a worker hears of new deciders as it
+        // runs, from those it asks.
+        Action::Hear(..) => 6,
+        Action::Start(..) | Action::Tick(_) | Action::Deliver(_) => 0,
     }
 }
 

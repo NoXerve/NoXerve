@@ -55,28 +55,6 @@ pub(super) fn handle(mutant: PartsMutant, decider: &mut Decider, e: &Envelope) -
             }
             Some(reply)
         }
-        PartsMutant::EarlierLifetime | PartsMutant::VoidPermission => {
-            let mut request = request;
-            if let Ask::Open { since, by } = &mut request.ask {
-                let closed = decider.held().and_then(|h| h.closed);
-                match mutant {
-                    PartsMutant::VoidPermission => by.clear(),
-                    _ => *since = closed.unwrap_or(*since),
-                }
-            }
-            Some(decider.handle(e.from, request))
-        }
-        PartsMutant::StaleClose if matches!(request.ask, Ask::Close(_)) => {
-            let before = decider.held().and_then(|h| h.closed);
-            let mut reply = decider.handle(e.from, request);
-            if let (Some(before), Answer::Closed { since }) = (before, &mut reply.answer) {
-                *since = before;
-                let held = decider.held().cloned().unwrap_or_default();
-                let closed = Some(before);
-                *decider = with(decider, Held { closed, ..held });
-            }
-            Some(reply)
-        }
         PartsMutant::ForgetsHandOver if matches!(request.ask, Ask::HandOver { .. }) => {
             Some(decider.clone().handle(e.from, request))
         }
@@ -142,20 +120,14 @@ fn drop_minority(w: &World, deciders: &Deciders, table: &mut Table) {
 /// What a recovery hears: the reply; and, if it counts itself, an answer in
 /// the name of another decider, as if its own empty state were one; or, if
 /// one that knows of no hand-over, or is installed among others, is enough,
-/// the reply as that of each. One that keeps old answers hears of no loss.
+/// the reply as that of each.
 pub(super) fn read(
     mutant: PartsMutant,
     me: WorkerId,
     e: &Envelope,
-    mut reply: Reply,
+    reply: Reply,
 ) -> Vec<(WorkerId, Reply)> {
     let mut all = Vec::new();
-    if mutant == PartsMutant::OldAnswer {
-        if reply.answer == Answer::Recovering {
-            return all;
-        }
-        reply.recovered.clear();
-    }
     if let (PartsMutant::ForgetsOnOneWord, Answer::State(Place::Held(h))) = (mutant, &reply.answer)
         && !h.deciders.holds(me)
     {

@@ -12,6 +12,20 @@ impl PartsModel {
         self.progress_every > 0 && h.finish().is_multiple_of(self.progress_every)
     }
 
+    /// The numbers of the deciders that one may start from.
+    fn views(&self, w: &World) -> impl Iterator<Item = u64> {
+        let newest = self.newest(w).number;
+        let all = w.sets.keys().copied();
+        all.filter(move |&n| self.old_views || n == 0 || n == newest)
+    }
+
+    /// The numbers of the deciders that one may hear of.
+    fn heard(&self, w: &World) -> impl Iterator<Item = u64> {
+        let newest = self.newest(w).number;
+        let all = w.sets.keys().copied();
+        all.filter(move |&n| self.old_views || n == newest)
+    }
+
     /// Takes out what a worker would do exactly as another one, its twin,
     /// with a smaller name.
     fn leave_to_twins(&self, w: &World, actions: &mut Vec<Action>) {
@@ -38,7 +52,7 @@ impl Model for PartsModel {
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
         for (i, run) in w.runs[..self.tasks.len()].iter().enumerate() {
             match run {
-                Run::Idle => actions.extend(w.sets.keys().map(|&n| Action::Start(i, n))),
+                Run::Idle => actions.extend(self.views(w).map(|n| Action::Start(i, n))),
                 Run::Moving { .. } | Run::Deciding { .. } if w.kills > 0 => {
                     actions.push(Action::Kill(i));
                 }
@@ -53,7 +67,7 @@ impl Model for PartsModel {
         }
         for id in 1..=self.workers {
             let n = id as usize - 1;
-            let later = w.sets.keys().map(|&number| Self::numbered(w, number));
+            let later = self.heard(w).map(|number| Self::numbered(w, number));
             let later = later.filter(|d| self.would_hear(w, n, d));
             actions.extend(later.map(|d| Action::Hear(id, d.number)));
         }
@@ -71,7 +85,7 @@ impl Model for PartsModel {
                 // One that never decided for the part has nothing to lose.
                 let knows = *node.decider.place() != Place::None;
                 if knows && !node.decider.is_recovering() && self.bears(w, id) {
-                    actions.extend(w.sets.keys().map(|&n| Action::Forget(id, n)));
+                    actions.extend(self.views(w).map(|n| Action::Forget(id, n)));
                 }
             }
         }
@@ -123,11 +137,18 @@ impl Model for PartsModel {
     }
 
     fn within_boundary(&self, w: &World) -> bool {
+        // A mover can go round for ever while an install is in flight, and
+        // nobody stores its ballots.
+        let begun = w.net.iter().all(|(_, e)| match &e.request.ask {
+            Ask::Freeze { ballot } | Ask::Prepare { ballot, .. } => ballot.round <= self.max_round,
+            _ => true,
+        });
         let held = w.nodes.iter().filter_map(|n| n.decider.held());
-        held.into_iter().all(|h| {
-            let names = h.table.0.values().map(|e| e.promised.round);
-            names.chain([h.promised.round]).all(|r| r <= self.max_round)
-        })
+        begun
+            && held.into_iter().all(|h| {
+                let names = h.table.0.values().map(|e| e.promised.round);
+                names.chain([h.promised.round]).all(|r| r <= self.max_round)
+            })
     }
 
     fn properties(&self) -> Vec<Property<Self>> {

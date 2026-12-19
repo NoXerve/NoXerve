@@ -57,9 +57,9 @@ struct Seen {
 /// One operation on a name: a state machine that takes replies and returns
 /// requests.
 ///
-/// A majority that is frozen by a move decides nothing: the operation is
-/// then [blocked](Self::is_blocked), and goes on once somebody completes the
-/// move ([`Move::complete`](super::Move::complete)), as a mover may be gone.
+/// Deciders frozen by a move decide nothing. Where the rest are no majority,
+/// or don't answer as one, the operation is [blocked](Self::is_blocked), and
+/// goes on once somebody completes the move ([`Move::complete`](super::Move::complete)), as a mover may be gone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Decision {
     me: (WorkerId, Incarnation),
@@ -71,6 +71,9 @@ pub struct Decision {
     heard: Heard<Seen>,
     /// Those that said the part is moving.
     moving: BTreeSet<WorkerId>,
+    /// Whether a round of the caller's loop has passed in this phase while
+    /// the part was moving.
+    waited: bool,
     /// The deciders that one which missed its install is still one of, and
     /// whether a round of the caller's loop has passed since.
     older: Option<(Deciders, bool)>,
@@ -143,6 +146,7 @@ impl Decision {
             phase: Phase::Look,
             heard: Heard::default(),
             moving: BTreeSet::new(),
+            waited: false,
             older: None,
             above: Ballot::default(),
             ballot: Ballot::default(),
@@ -178,10 +182,12 @@ impl Decision {
         &self.deciders
     }
 
-    /// Whether so many deciders are frozen that the rest is no majority.
+    /// Whether so many deciders are frozen that the rest is no majority; or
+    /// some are, and no majority of the rest answered for a round: one that
+    /// is down may be missing on both sides.
     pub fn is_blocked(&self) -> bool {
-        self.phase != Phase::Done
-            && self.deciders.members.len() - self.moving.len() < self.deciders.majority()
+        let rest = self.deciders.members.len() - self.moving.len();
+        self.phase != Phase::Done && (self.waited || rest < self.deciders.majority())
     }
 
     /// The deciders from which the part did not finish its move to those
@@ -258,6 +264,7 @@ impl Decision {
         if let Some((_, waited)) = &mut self.older {
             *waited = true;
         }
+        self.waited = !self.moving.is_empty();
         let next = match (self.phase, &mut self.waiting) {
             (Phase::Wait, Some(w)) => w.tick(),
             _ => Next::Wait,
@@ -284,6 +291,7 @@ impl Decision {
     fn enter(&mut self, phase: Phase) -> Outgoing {
         self.phase = phase;
         self.older = None;
+        self.waited = false;
         self.heard.clear();
         self.resend()
     }

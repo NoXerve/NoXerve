@@ -143,7 +143,7 @@ impl PartsModel {
     /// Runs `w` on without faults: every message arrives, everybody takes
     /// rounds, and a worker that missed an install hears of it. `cut` is cut
     /// off. Returns whether all that is under way ends.
-    fn runs_on(&self, w: &mut World, cut: Option<WorkerId>) -> bool {
+    pub(super) fn runs_on(&self, w: &mut World, cut: Option<WorkerId>) -> bool {
         for round in 0..SETTLES {
             while let Some((_, e)) = w.net.first().cloned() {
                 w.net.remove(0);
@@ -152,8 +152,13 @@ impl PartsModel {
                 }
             }
             let under_way = |r: &Run| matches!(r, Run::Moving { .. } | Run::Deciding { .. });
-            let reading =
-                |n: usize| cut != Some(n as WorkerId + 1) && w.nodes[n].recovery.is_some();
+            let reading = |n: usize| {
+                let Node {
+                    decider, recovery, ..
+                } = &w.nodes[n];
+                let waits = |r: &Recovery| decider.is_recovering() || !r.finds_nobody();
+                cut != Some(n as WorkerId + 1) && recovery.as_ref().is_some_and(waits)
+            };
             let reads = (0..w.nodes.len()).any(reading);
             if round > 0 && !reads && !w.runs.iter().any(under_way) {
                 return true;
@@ -161,6 +166,8 @@ impl PartsModel {
             let newest = self.newest(w);
             for n in 0..w.nodes.len() {
                 self.hear(w, n, &newest);
+                let present = w.present.clone();
+                self.hear(w, n, &present);
             }
             let runners = RUNNERS..=RUNNERS + self.tasks.len() as WorkerId;
             for id in (1..=self.workers).chain(runners) {

@@ -798,3 +798,32 @@ fn the_only_decider_without_its_state_is_unavailable() {
     let (r, out) = Recovery::lost((1, 2), 50, at(0, &[1]));
     assert!(out.is_empty() && r.is_unavailable());
 }
+
+/// A mover froze one of three deciders and is gone, and another is down. The
+/// third still votes, but there is no majority of either kind until the move
+/// is completed.
+#[test]
+fn one_frozen_and_one_down_block_until_the_move_is_completed() {
+    let (mut net, d) = (Net::new(4, &[1, 2, 3]), at(0, &[1, 2, 3]));
+    let plan = Plan {
+        to: vec![1, 2, 4],
+        must: true,
+    };
+    let (mut gone, out) = Move::start((70, 1), net.op(), d.clone(), plan);
+    let out = run_until(&mut net, &mut gone, out, |a| {
+        matches!(a, Ask::Freeze { .. })
+    });
+    let (_, freeze) = out.iter().find(|(w, _)| *w == 1).expect("asked");
+    net.deciders.get_mut(&1).unwrap().handle(70, freeze.clone());
+    net.cut.insert(3);
+    let mut p = net.propose(&d, &[5]);
+    assert!(!p.is_blocked(), "3 may still answer");
+    net.run(p.tick(), |w, reply| p.handle(w, reply));
+    assert!(p.is_blocked());
+    let op = net.op();
+    let (mut m, out) = Move::complete(ME, op, d);
+    net.run(out, |w, reply| m.handle(w, reply));
+    let next = m.done().expect("1 and 2 are a majority").clone();
+    net.run(p.retarget(&next), |w, reply| p.handle(w, reply));
+    assert_eq!(p.outcome().cloned(), first(&[5]));
+}

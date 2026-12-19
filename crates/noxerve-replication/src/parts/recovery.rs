@@ -26,6 +26,10 @@ use crate::register::RequestId;
 /// of the deciders is installed, as any other: before, the move may depend on
 /// what it holds.
 ///
+/// It may have heard of deciders of whom it was the only one installed: from
+/// itself, before. When enough of them answer that they are not, it reads
+/// those before them.
+///
 /// A worker that **missed an install** never voted among the new deciders,
 /// so it may start from what any one of them holds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +42,8 @@ pub struct Recovery {
     /// The deciders of a seal that name the worker, and who of them
     /// answered that it was not installed there.
     next: Option<(Deciders, Heard<Place>)>,
+    /// The number of deciders of whom enough others were not installed.
+    nobody: Option<u64>,
     found: Option<Durable>,
 }
 
@@ -71,9 +77,10 @@ impl Recovery {
             deciders,
             answered: Heard::default(),
             next: None,
+            nobody: None,
             found: None,
         };
-        let out = this.resend();
+        let out = this.ask(false);
         (this, out)
     }
 
@@ -87,9 +94,16 @@ impl Recovery {
         &self.deciders
     }
 
-    /// The requests for those that have not answered, and for those that
-    /// were not installed when they did: they may be by now.
+    /// The requests to send again after a round of the caller's loop, to all:
+    /// a message may be lost, and one that answered may be installed
+    /// elsewhere by now.
     pub fn resend(&self) -> Outgoing {
+        self.ask(true)
+    }
+
+    /// The requests for those that have not answered, or were not installed
+    /// when they did; or for `all`.
+    fn ask(&self, all: bool) -> Outgoing {
         if self.found.is_some() {
             return Vec::new();
         }
@@ -110,21 +124,47 @@ impl Recovery {
             place.is_some_and(|d| d.number >= deciders.number)
         };
         (deciders.members.iter())
-            .filter(|&w| *w != self.me && !told(w))
+            .filter(|&w| *w != self.me && (all || !told(w)))
             .map(|&w| (w, request.clone()))
             .collect()
     }
 
-    /// Reads `deciders` instead, if they came after those it reads.
+    /// Whether enough of the deciders answered that they are not installed.
+    /// A worker that lost its state then needs the deciders before them
+    /// ([`retarget`](Self::retarget)), unless one of these named them. One
+    /// that missed an install may stop: it is asked again if the move to
+    /// them is completed.
+    pub fn finds_nobody(&self) -> bool {
+        self.found.is_none() && self.nobody == Some(self.deciders.number)
+    }
+
+    /// Whether [`retarget`](Self::retarget) to `deciders` does anything.
+    pub fn takes(&self, deciders: &Deciders) -> bool {
+        let later = deciders.number > self.deciders.number;
+        let earlier = deciders.number < self.deciders.number;
+        self.found.is_none()
+            && (later && self.nobody != Some(deciders.number)
+                || earlier && self.lost && self.finds_nobody())
+    }
+
+    /// Reads `deciders` instead, if they came after those it reads; or
+    /// before them, if it [finds nobody](Self::finds_nobody) there.
     pub fn retarget(&mut self, deciders: &Deciders) -> Outgoing {
-        if self.found.is_some() || deciders.number <= self.deciders.number {
-            return Vec::new();
+        match self.takes(deciders) {
+            true => self.read(deciders),
+            false => Vec::new(),
+        }
+    }
+
+    fn read(&mut self, deciders: &Deciders) -> Outgoing {
+        if self.nobody == Some(deciders.number) {
+            self.nobody = None;
         }
         self.deciders = deciders.clone();
         self.answered.clear();
         self.next = None;
         self.id.attempt += 1;
-        self.resend()
+        self.ask(false)
     }
 
     /// Takes a reply from worker `from`. Returns the requests to send next.
@@ -148,14 +188,14 @@ impl Recovery {
             // What it read first is void: it starts from there again.
             self.next = None;
             self.id.attempt += 1;
-            return self.resend();
+            return self.ask(false);
         }
         let out = match reply.answer {
             Answer::State(place) if stands => self.take(from, reply.incarnation, place),
             _ => Vec::new(),
         };
         match out.is_empty() && after != before {
-            true => self.resend(),
+            true => self.ask(false),
             false => out,
         }
     }
@@ -166,7 +206,13 @@ impl Recovery {
             && d.number > self.deciders.number
         {
             let d = d.clone();
-            return self.retarget(&d);
+            self.read(&d);
+            // What it answered is its state under that number too.
+            let out = self.take(from, incarnation, place);
+            return match out.is_empty() {
+                true => self.ask(false),
+                false => out,
+            };
         }
         if let Some((to, answered)) = &mut self.next {
             if to.holds(from) {
@@ -214,7 +260,16 @@ impl Recovery {
         let number = self.deciders.number;
         let all = self.installed();
         if all.is_empty() {
-            return Vec::new();
+            if self.answered.count() < self.deciders.others_to_read() {
+                return Vec::new();
+            }
+            self.nobody = Some(number);
+            let before = self.answered.answers().filter_map(Place::deciders);
+            let before = before.max_by_key(|d| d.number).cloned();
+            return match before.filter(|_| self.lost) {
+                Some(d) => self.read(&d),
+                None => Vec::new(),
+            };
         }
         if !self.lost {
             return self.finish(&all);
@@ -244,7 +299,7 @@ impl Recovery {
                 answered.clear();
                 self.next = Some((to, answered));
                 self.id.attempt += 1;
-                self.resend()
+                self.ask(false)
             }
             _ => self.finish(&all),
         }

@@ -37,8 +37,8 @@
 //!   [`PartsModel::any_loss`] everybody may, and only progress is given up.
 //! - **Kills.** A user or mover is gone for good at any step
 //!   ([`PartsModel::kills`]). What it sent stays in flight.
-//! - **Bound.** Rounds can refuse each other: runs stop where a ballot
-//!   passes [`PartsModel::max_round`].
+//! - **Bound.** Rounds can refuse each other: runs stop where a ballot,
+//!   stored or in flight, passes [`PartsModel::max_round`].
 //!
 //! # Properties
 //!
@@ -115,12 +115,6 @@ pub enum PartsMutant {
     /// A single next decider opens at once, before a majority of the
     /// deciders stored that it has the part.
     OpensEarly,
-    /// It takes a permission to open that was given for an earlier
-    /// incarnation of its own.
-    EarlierLifetime,
-    /// It takes a permission from a decider that lost its state since, and
-    /// so what it had stored.
-    VoidPermission,
     /// It takes the word of one of three deciders that it was never open.
     LoneUnaware,
     /// A decider does not keep that it handed the part over.
@@ -131,12 +125,6 @@ pub enum PartsMutant {
     /// A worker that missed an install does not say which deciders it is
     /// still one of.
     SilentBehind,
-    /// A worker that recovers keeps the answer of one that lost its state
-    /// since.
-    OldAnswer,
-    /// A single next decider that has its lost state back goes on in the
-    /// lifetime that the others take for lost.
-    StaleClose,
     /// A decider keeps the first set it voted for, whatever is proposed
     /// later, and tells nobody: no second decision, but no first either.
     StickyVote,
@@ -342,6 +330,10 @@ pub struct PartsModel {
     /// Of workers that play the same part so far, only one takes the next
     /// step: what the others would do is the same with the names swapped.
     pub twins: bool,
+    /// Users, movers and recoveries start from the deciders of any number so
+    /// far, and workers hear of any later ones. Otherwise only from the first
+    /// and the newest, and they hear of the newest.
+    pub old_views: bool,
     /// Progress is checked on one state in so many; 0 for none.
     pub progress_every: u64,
     /// The planted bug.
@@ -374,6 +366,7 @@ impl PartsModel {
             max_round: 2,
             any_loss: false,
             twins: false,
+            old_views: true,
             progress_every: 0,
             mutant: PartsMutant::None,
         }
@@ -624,7 +617,9 @@ impl PartsModel {
     fn catch_up(&self, w: &mut World, n: usize, deciders: &Deciders) {
         let node = &mut w.nodes[n];
         let me = n as WorkerId + 1;
-        if !deciders.holds(me) || node.decider.is_recovering() {
+        let place = node.decider.place().deciders();
+        let behind = place.is_none_or(|d| d.number < deciders.number);
+        if !behind || !deciders.holds(me) || node.decider.is_recovering() {
             return;
         }
         let out = match &mut node.recovery {
@@ -643,8 +638,6 @@ impl PartsModel {
     /// Hands a reply to the recovery of the worker that asked.
     fn recover(&self, w: &mut World, e: &Envelope, reply: Reply) {
         let Some(n) = self.node(e.from) else { return };
-        let records = w.nodes.iter().map(|n| n.decider.durable());
-        let recorded = records.flat_map(|d| d.recovered.clone()).collect();
         let node = &mut w.nodes[n];
         let Some(recovery) = &mut node.recovery else {
             return;
@@ -654,10 +647,7 @@ impl PartsModel {
         for (from, reply) in plant::read(self.mutant, me, e, reply) {
             out.extend(recovery.handle(from, reply));
         }
-        if let Some(mut found) = recovery.done().cloned() {
-            if self.mutant == PartsMutant::OldAnswer {
-                found.recovered = recorded;
-            }
+        if let Some(found) = recovery.done().cloned() {
             let lost = node.decider.is_recovering();
             node.decider.recover(found);
             node.recovery = None;
@@ -772,12 +762,11 @@ impl PartsModel {
     /// Whether worker `n` would do anything on hearing of `deciders`.
     fn would_hear(&self, w: &World, n: usize, deciders: &Deciders) -> bool {
         let node = &w.nodes[n];
-        let known = match &node.recovery {
-            Some(r) => Some(r.deciders()),
-            None => node.decider.place().deciders(),
-        };
-        let takes = node.decider.is_recovering() || deciders.holds(n as WorkerId + 1);
-        takes && known.is_none_or(|d| d.number < deciders.number)
+        if let Some(r) = &node.recovery {
+            return r.takes(deciders);
+        }
+        let place = node.decider.place().deciders();
+        deciders.holds(n as WorkerId + 1) && place.is_none_or(|d| d.number < deciders.number)
     }
 
     /// Worker `n` hears of `deciders`.
@@ -785,12 +774,12 @@ impl PartsModel {
         if !self.would_hear(w, n, deciders) {
             return;
         }
-        if !w.nodes[n].decider.is_recovering() {
-            return self.catch_up(w, n, deciders);
-        }
-        if let Some(r) = &mut w.nodes[n].recovery {
-            let out = r.retarget(deciders);
-            w.send(n as WorkerId + 1, out);
+        match &mut w.nodes[n].recovery {
+            Some(r) => {
+                let out = r.retarget(deciders);
+                w.send(n as WorkerId + 1, out);
+            }
+            None => self.catch_up(w, n, deciders),
         }
     }
 

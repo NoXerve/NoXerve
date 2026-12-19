@@ -309,7 +309,9 @@ pub enum Answer {
     Moving,
     /// The part moved on to these deciders.
     Moved(Deciders),
-    /// It missed the install of the deciders that the request names.
+    /// It missed the install of the deciders that the request names; or, to
+    /// [`Ask::HandOver`], the next decider lost its state since, and the
+    /// move has to be completed again.
     Behind {
         /// The earlier ones it is still one of, if any. If no majority of
         /// those named is installed, the move from these to them is not
