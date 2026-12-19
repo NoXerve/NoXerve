@@ -1884,6 +1884,7 @@ dependencies = [
 name = "noxerve-bench"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "gungraun",
  "noxerve-datatype",
  "noxerve-placement",
@@ -1897,6 +1898,7 @@ name = "noxerve-check"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-machine",
  "noxerve-placement",
  "noxerve-replication",
  "stateright",
