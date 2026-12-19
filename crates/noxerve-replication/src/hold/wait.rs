@@ -8,8 +8,10 @@
 //! worker ids, the group's salt and the hold's name alone, so every voter
 //! ranks the same waiters alike, whatever its view and whatever it learns
 //! late. The member named waits for nothing more: it asks for the grant,
-//! and the voter names nobody else until it holds, withdraws, its link
-//! closes, or it asks again.
+//! and the voter names nobody worse until it holds, withdraws, its link
+//! closes, or it asks again. A better-ranked member that asks is named at
+//! once: so the voters that a member reaches all come to name the best
+//! one, and a split of the first answers resolves.
 
 use std::collections::BTreeMap;
 
@@ -55,6 +57,11 @@ impl HoldVoter {
     pub fn with_ranking(mut self, salt: GroupSalt, name: &[u8]) -> Self {
         self.waiting.ranking = Some((salt, name.to_vec()));
         self
+    }
+
+    /// Whether `a` ranks before `b` in the order of the waiters.
+    pub(super) fn ranks_before(&self, a: WorkerId, b: WorkerId) -> bool {
+        self.waiting.best(vec![a, b]) == a
     }
 
     /// The member the voter named last: it said yes to it, and says yes to

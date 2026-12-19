@@ -52,18 +52,9 @@ fn a_voter_names_the_best_ranked_waiter_once_it_can_grant() {
         assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
         // Nobody else until the one named holds, goes or asks again.
         assert_eq!(v.due(), None);
-        let late = ask(&mut v, &[40]);
-        assert!(matches!(
-            late[0],
-            HoldReply::PreVote {
-                refusal: Some(Refusal::Held { holder }),
-                ..
-            } if holder == order[0]
-        ));
         v.withdraw(order[0]);
         let (next, _) = v.due().unwrap();
-        let rest = succession(&salt, &View::new(0, [order[1], order[2], 40]), b"lead");
-        assert_eq!(next, rest[0]);
+        assert_eq!(next, order[1]);
     }
 }
 
@@ -101,4 +92,30 @@ fn the_member_named_holds_and_the_others_wait_on() {
     assert!(matches!(again[0], HoldReply::PreVote { refusal: None, .. }));
     assert_eq!(v.named(), Some(10));
     assert_eq!(v.due(), None);
+}
+
+/// A member that ranks before the one named is named at once; one that
+/// ranks after waits.
+#[test]
+fn a_better_ranked_member_is_named_at_once() {
+    let salt = GroupSalt::derive(b"test");
+    let order = succession(&salt, &View::new(0, [10, 20, 30]), b"lead");
+    let mut v = HoldVoter::new().with_ranking(salt, b"lead");
+    let first = ask(&mut v, &[order[1]]);
+    assert!(matches!(first[0], HoldReply::PreVote { refusal: None, .. }));
+    let worse = ask(&mut v, &[order[2]]);
+    assert!(matches!(
+        worse[0],
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Held { holder }),
+            ..
+        } if holder == order[1]
+    ));
+    let better = ask(&mut v, &[order[0]]);
+    assert!(matches!(
+        better[0],
+        HoldReply::PreVote { refusal: None, .. }
+    ));
+    assert_eq!(v.named(), Some(order[0]));
+    assert_eq!(v.waiting().collect::<Vec<_>>(), vec![order[2]]);
 }

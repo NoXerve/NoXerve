@@ -778,8 +778,10 @@ impl HoldVoter {
         let d = self.durable;
         match *request {
             HoldRequest::PreVote { round, version } => {
-                // A voter that named another member waits for it first.
-                let named = self.named().filter(|&n| n != from);
+                // A voter that named a better-ranked member waits for it.
+                let named = self
+                    .named()
+                    .filter(|&n| n != from && self.ranks_before(n, from));
                 let refusal = match self.check(from, version) {
                     Ok(()) => named.map(|holder| Refusal::Held { holder }),
                     Err(r) => Some(r),
