@@ -201,7 +201,6 @@ struct Node {
 
 /// How far a user or mover is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[expect(clippy::large_enum_variant, reason = "there are a few per state")]
 enum Run {
     Idle,
     /// Finds or decides the set, and completes a move that stands in the
@@ -212,7 +211,13 @@ enum Run {
         call: usize,
         ops: u64,
     },
-    Moving(Move),
+    /// Moves the part, and completes the move before it if that stands in
+    /// the way.
+    Moving {
+        op: Move,
+        help: Option<Move>,
+        ops: u64,
+    },
     Over,
     Killed,
 }
@@ -434,7 +439,12 @@ impl PartsModel {
             Task::Move(change) => match change.of(&from.members) {
                 Some(plan) => {
                     let (op, out) = Move::start(me, 1, from, plan);
-                    (Run::Moving(op), out)
+                    let run = Run::Moving {
+                        op,
+                        help: None,
+                        ops: 1,
+                    };
+                    (run, out)
                 }
                 None => (Run::Over, Vec::new()),
             },
@@ -477,11 +487,26 @@ impl PartsModel {
         let id = RUNNERS + i as WorkerId;
         let mut out = Vec::new();
         let mut ended = None;
+        let mut over = false;
+        let complete = |ops: &mut u64, from: &Deciders, out: &mut Outgoing| {
+            *ops += 1;
+            let (mover, more) = Move::complete((id, 1), *ops, from.clone());
+            out.extend(more);
+            Some(mover)
+        };
         match &mut w.runs[i] {
-            Run::Moving(op) => {
-                if op.done().is_some() || op.is_refused() {
-                    w.runs[i] = Run::Over;
+            Run::Moving { op, help, ops } => {
+                if help.as_ref().is_some_and(|h| h.done().is_some()) {
+                    w.marks.helped = true;
+                    *help = None;
+                    out.extend(op.goes_on());
                 }
+                match op.unfinished().cloned() {
+                    Some(from) if help.is_none() => *help = complete(ops, &from, &mut out),
+                    Some(_) => {}
+                    None => *help = None,
+                }
+                over = op.done().is_some() || op.is_refused();
             }
             Run::Deciding {
                 op,
@@ -494,19 +519,23 @@ impl PartsModel {
                     *help = None;
                     out.extend(op.retarget(&to));
                 }
-                if op.is_blocked() && help.is_none() {
-                    *ops += 1;
-                    let (mover, more) = Move::complete((id, 1), *ops, op.deciders().clone());
-                    *help = Some(mover);
-                    out.extend(more);
-                } else if !op.is_blocked() {
-                    *help = None;
+                let from = match op.is_blocked() {
+                    true => Some(op.deciders().clone()),
+                    false => op.unfinished().cloned(),
+                };
+                match from {
+                    Some(from) if help.is_none() => *help = complete(ops, &from, &mut out),
+                    Some(_) => {}
+                    None => *help = None,
                 }
                 ended = op.outcome().cloned().map(|o| (o, *call));
             }
             _ => {}
         }
         w.send(id, out);
+        if over {
+            w.runs[i] = Run::Over;
+        }
         if let Some((outcome, call)) = ended {
             w.runs[i] = Run::Over;
             if i < self.tasks.len() {
@@ -554,7 +583,7 @@ impl PartsModel {
         };
         w.answered_lost |= was_lost && reply.answer != Answer::Recovering;
         self.notice(w, n);
-        if reply.answer == Answer::Behind {
+        if matches!(reply.answer, Answer::Behind { .. }) {
             self.catch_up(w, n, &e.request.deciders);
         }
         if reply_lost {
@@ -624,7 +653,11 @@ impl PartsModel {
         let mut first = None;
         let mut never = false;
         match &mut w.runs[i] {
-            Run::Moving(op) => out.extend(plant::moves(op, e, reply, twice)),
+            Run::Moving { op, help, .. } => {
+                let of_help = |h: &&mut Move| h.id().op == reply.id.op;
+                let mover = help.as_mut().filter(of_help).unwrap_or(op);
+                out.extend(plant::moves(mover, e, reply, twice));
+            }
             Run::Deciding { op, help, .. } => {
                 if let Some(mover) = help
                     && mover.id().op == reply.id.op
@@ -720,8 +753,8 @@ impl PartsModel {
             w.send(id, out);
         } else if let Some(i) = self.runner(id) {
             let out = match &mut w.runs[i] {
-                Run::Moving(op) => op.tick(),
-                Run::Deciding { help: Some(h), .. } => h.tick(),
+                Run::Moving { help: Some(h), .. } | Run::Deciding { help: Some(h), .. } => h.tick(),
+                Run::Moving { op, .. } => op.tick(),
                 Run::Deciding { op, .. } => op.tick(),
                 _ => Vec::new(),
             };
@@ -803,7 +836,9 @@ impl World {
     fn is_awaited(&self, e: &Envelope) -> bool {
         let run = usize::try_from(e.from - RUNNERS).ok();
         match run.and_then(|i| self.runs.get(i)) {
-            Some(Run::Moving(op)) => op.id() == e.request.id,
+            Some(Run::Moving { op, help, .. }) => {
+                op.id() == e.request.id || help.as_ref().is_some_and(|h| h.id() == e.request.id)
+            }
             Some(Run::Deciding { op, help, .. }) => {
                 op.id() == e.request.id || help.as_ref().is_some_and(|h| h.id() == e.request.id)
             }
@@ -840,7 +875,7 @@ impl World {
     /// Whether `id` runs something that its loop drives.
     fn is_busy(&self, id: WorkerId) -> bool {
         match id.checked_sub(RUNNERS).map(usize::try_from) {
-            Some(Ok(i)) => matches!(self.runs[i], Run::Moving(_) | Run::Deciding { .. }),
+            Some(Ok(i)) => matches!(self.runs[i], Run::Moving { .. } | Run::Deciding { .. }),
             _ => usize::try_from(id - 1).is_ok_and(|n| self.nodes[n].recovery.is_some()),
         }
     }

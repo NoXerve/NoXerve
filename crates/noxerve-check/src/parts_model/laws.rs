@@ -116,7 +116,7 @@ impl PartsModel {
         let moves = |m: &Move| m.is_open() || both(m.resend());
         let unheard = |r: &Run| match r {
             Run::Idle | Run::Over | Run::Killed => true,
-            Run::Moving(op) => moves(op),
+            Run::Moving { op, help, .. } => moves(op) && help.as_ref().is_none_or(moves),
             Run::Deciding { op, help, .. } => both(op.resend()) && help.as_ref().is_none_or(moves),
         };
         let sent = |to: WorkerId| {
@@ -151,7 +151,7 @@ impl PartsModel {
                     self.deliver(w, e, false);
                 }
             }
-            let under_way = |r: &Run| matches!(r, Run::Moving(_) | Run::Deciding { .. });
+            let under_way = |r: &Run| matches!(r, Run::Moving { .. } | Run::Deciding { .. });
             let reading =
                 |n: usize| cut != Some(n as WorkerId + 1) && w.nodes[n].recovery.is_some();
             let reads = (0..w.nodes.len()).any(reading);
@@ -176,9 +176,11 @@ impl PartsModel {
     }
 
     /// Whether all that is under way in `w` ends, once no fault happens any
-    /// more.
+    /// more; or the part [waits for good](Self::waits_for_good), since a
+    /// hand-over in flight came before the recovery that would refuse it.
     pub fn settles(&self, w: &World) -> bool {
-        self.runs_on(&mut w.clone(), None)
+        let mut w = w.clone();
+        self.runs_on(&mut w, None) || self.waits_for_good(&w)
     }
 
     /// Whether the part can still be installed and open: with every user

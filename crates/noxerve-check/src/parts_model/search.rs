@@ -46,7 +46,7 @@ impl Model for PartsModel {
         for (i, run) in w.runs[..self.tasks.len()].iter().enumerate() {
             match run {
                 Run::Idle => actions.extend(choices().into_iter().map(|n| Action::Start(i, n))),
-                Run::Moving(_) | Run::Deciding { .. } if w.kills > 0 => {
+                Run::Moving { .. } | Run::Deciding { .. } if w.kills > 0 => {
                     actions.push(Action::Kill(i));
                 }
                 _ => {}
