@@ -23,6 +23,10 @@ use stateright::{Checker, HasDiscoveries, Model, Path};
 /// One exhaustive check at a time: each can take gigabytes.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+/// The most states of an exhaustive check: more don't fit the memory of a
+/// CI runner, and a check that was cut off says nothing.
+const MOST_STATES: usize = 60_000_000;
+
 const LINEAR: &str = "the name's history is linearizable";
 const PROGRESS: &str = "everything under way can end";
 
@@ -76,7 +80,8 @@ fn failures(m: &PartsModel, c: &impl Checker<PartsModel>) {
 fn check(what: &str, m: &PartsModel, reached: &[&'static str]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
+    let c = m.clone().checker().threads(threads());
+    let c = c.target_state_count(MOST_STATES).spawn_dfs().join();
     eprintln!(
         "parts model, {what}: {} states ({} unique), depth {}, {:.1?}",
         c.state_count(),
@@ -88,6 +93,7 @@ fn check(what: &str, m: &PartsModel, reached: &[&'static str]) {
     for name in reached {
         assert!(c.discovery(name).is_some(), "{what}, never: {name}");
     }
+    assert!(c.state_count() < MOST_STATES, "{what}: more states than that");
 }
 
 /// Explores `m` by random walks from a fixed seed: no law fails.
