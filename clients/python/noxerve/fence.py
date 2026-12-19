@@ -92,6 +92,9 @@ class SinkFence:
 #: The context that opens the bytes a voter signs for a vote.
 VOTE_CONTEXT = b"noxerve hold vote\0"
 
+#: The context that opens the bytes a voter signs to seal a move.
+MOVE_CONTEXT = b"noxerve hold move\0"
+
 
 def _lp(data: bytes) -> bytes:
     return len(data).to_bytes(4, "big") + data
@@ -125,6 +128,129 @@ class Seal:
     signature: bytes
 
 
+def _u64s(*numbers: int) -> bytes:
+    return b"".join(n.to_bytes(8, "big") for n in numbers)
+
+
+def _owner(key: bytes) -> int:
+    """The worker whose key `key` is."""
+    from .keys import peer_id, worker_id
+
+    return worker_id(peer_id(key))
+
+
+def _token_from_wire(item: dict) -> Token:
+    return Token(int(item["epoch"]), int(item["sequence"]))
+
+
+@dataclass(frozen=True)
+class Tenure:
+    """An epoch, and the lifetime it was granted to."""
+
+    token: Token
+    worker: int
+    incarnation: int
+
+    @classmethod
+    def from_wire(cls, item: dict) -> Tenure:
+        holder = item["holder"]
+        return cls(_token_from_wire(item["token"]), int(holder["worker"]), int(holder["incarnation"]))
+
+
+@dataclass(frozen=True)
+class MoveSeal:
+    """One voter's signed word that the voters moved: what it says of its
+    newest epoch, and of those that may be held besides."""
+
+    key: bytes
+    trust: int
+    #: The voter's newest epoch, and the lifetime it granted it to, if it did.
+    highest: Token
+    holder: tuple[int, int] | None
+    #: Whether that holder released it.
+    released: bool
+    open: tuple[Tenure, ...]
+    signature: bytes
+
+    @classmethod
+    def from_wire(cls, item: dict) -> MoveSeal:
+        holder = item.get("holder")
+        return cls(
+            bytes(item["key"]),
+            int(item.get("trust", 0)),
+            _token_from_wire(item["highest"]),
+            (int(holder["worker"]), int(holder["incarnation"])) if holder is not None else None,
+            bool(item.get("released", False)),
+            tuple(Tenure.from_wire(t) for t in item.get("open", ())),
+            bytes(item["signature"]),
+        )
+
+
+@dataclass(frozen=True)
+class MoveCertificate:
+    """The proof that the voters of a hold moved from one set of workers to
+    another: the seals of a majority of the old set."""
+
+    #: The ballot: the mover's attempt, and the mover.
+    ballot: tuple[int, int]
+    #: The old and the new set, as worker ids in ascending order.
+    old: tuple[int, ...]
+    new: tuple[int, ...]
+    seals: tuple[MoveSeal, ...]
+
+    @classmethod
+    def from_wire(cls, item: dict) -> MoveCertificate:
+        """A move as a worker sends it: a map of ``ballot``, ``from``,
+        ``to`` and ``seals`` (protocol.md, section 9.5)."""
+        return cls(
+            (int(item["ballot"]["round"]), int(item["ballot"]["mover"])),
+            tuple(int(w) for w in item["from"]),
+            tuple(int(w) for w in item["to"]),
+            tuple(MoveSeal.from_wire(s) for s in item["seals"]),
+        )
+
+    @property
+    def floor(self) -> Token:
+        """The newest epoch of the seals: the old set granted none newer."""
+        return max((s.highest for s in self.seals), default=Token(0, 0))
+
+    def verify(self, instance: bytes) -> None:
+        """Checks the seals: each by a worker of the old set, each worker
+        once, each signature valid, and a majority of the old set. Raises
+        :class:`Uncertified` with the reason otherwise."""
+        from .keys import verify
+
+        seen: set[int] = set()
+        for s in self.seals:
+            owner = _owner(s.key)
+            if owner not in self.old:
+                raise Uncertified("not-a-voter")
+            if owner in seen:
+                raise Uncertified("repeated")
+            seen.add(owner)
+            if not verify(s.key, move_message(instance, self, s), s.signature):
+                raise Uncertified("bad-signature")
+        if len(seen) < _majority(self.old):
+            raise Uncertified("too-few")
+
+
+def move_message(instance: bytes, move: MoveCertificate, seal: MoveSeal) -> bytes:
+    """The bytes a voter signs to seal `move` with what `seal` says."""
+    kept = 0 if seal.holder is None else 2 if seal.released else 1
+    out = MOVE_CONTEXT + _lp(instance) + _u64s(seal.trust, *move.ballot)
+    out += _u64s(len(move.old), *move.old) + _u64s(len(move.new), *move.new)
+    out += _u64s(seal.highest.epoch, seal.highest.sequence)
+    out += bytes([kept]) + _u64s(*(seal.holder or (0, 0)))
+    out += _u64s(len(seal.open))
+    for t in seal.open:
+        out += _u64s(t.token.epoch, t.token.sequence, t.worker, t.incarnation)
+    return out
+
+
+def _majority(workers) -> int:
+    return len(workers) // 2 + 1
+
+
 @dataclass(frozen=True)
 class Certificate:
     """The certificate of a grant: the signed votes of a majority of the
@@ -136,6 +262,9 @@ class Certificate:
     worker: int
     incarnation: int
     votes: tuple[Seal, ...]
+    #: The moves that brought the hold to the voters that voted, oldest
+    #: first; empty if they are its first ones.
+    moves: tuple[MoveCertificate, ...] = ()
 
     @classmethod
     def from_wire(cls, item: dict) -> Certificate:
@@ -143,13 +272,14 @@ class Certificate:
         ``holder`` and ``votes`` (protocol.md, section 9.5)."""
         holder = item["holder"]
         return cls(
-            Token(int(item["token"]["epoch"]), int(item["token"]["sequence"])),
+            _token_from_wire(item["token"]),
             int(holder["worker"]),
             int(holder["incarnation"]),
             tuple(
                 Seal(bytes(v["key"]), int(v.get("trust", 0)), bytes(v["signature"]))
                 for v in item["votes"]
             ),
+            tuple(MoveCertificate.from_wire(m) for m in item.get("moves", ())),
         )
 
     def verify(self, voters: VoterSet) -> None:
@@ -157,20 +287,34 @@ class Certificate:
         key, each key once, each signature valid under the strict rules,
         and at least a majority of the voters. Raises :class:`Uncertified`
         with the reason otherwise."""
+        self._verify(voters.instance, lambda key: key in voters.keys, voters.quorum)
+
+    def _verify(self, instance: bytes, is_voter, quorum: int) -> None:
         from .keys import verify
 
         seen: set[bytes] = set()
         for v in self.votes:
-            if v.key not in voters.keys:
+            if not is_voter(v.key):
                 raise Uncertified("not-a-voter")
             if v.key in seen:
                 raise Uncertified("repeated")
             seen.add(v.key)
-            message = vote_message(voters.instance, v.trust, self.token, self.worker, self.incarnation)
+            message = vote_message(instance, v.trust, self.token, self.worker, self.incarnation)
             if not verify(v.key, message, v.signature):
                 raise Uncertified("bad-signature")
-        if len(seen) < voters.quorum:
+        if len(seen) < quorum:
             raise Uncertified("too-few")
+
+    def verify_along(self, instance: bytes, moves: tuple[MoveCertificate, ...]) -> None:
+        """Checks the certificate for a hold that `moves` brought to the set
+        the last of them ends at: a majority of that set, or of one before
+        it for an epoch up to the floor of the move from there, since a
+        majority of that set sealed the move and granted no newer one."""
+        owners = {_owner(v.key) for v in self.votes}
+        sets = [m.old for m in moves if self.token <= m.floor] + [moves[-1].new]
+        signed = (s for s in sets if len(owners) >= _majority(s) and owners <= set(s))
+        voters = next(signed, sets[-1])
+        self._verify(instance, lambda key: _owner(key) in voters, _majority(voters))
 
 
 @dataclass(frozen=True)
@@ -188,7 +332,7 @@ class VoterSet:
     @property
     def quorum(self) -> int:
         """A majority of the voters."""
-        return len(self.keys) // 2 + 1
+        return _majority(self.keys)
 
 
 class Uncertified(SinkRefusal):
@@ -213,7 +357,8 @@ class Equivocation(SinkRefusal):
 class Fence:
     """The receiving side of a holder's effects, for a sink that checks
     certificates: a :class:`SinkFence` that takes an epoch only with a valid
-    certificate from a majority of the voters it pinned.
+    certificate from a majority of the voters it pinned, or of the set the
+    hold moved to from them (:meth:`moved`).
 
     A :class:`SinkFence` trusts any token it is shown, so a member that
     lies can fence the real holder out with an epoch nobody granted; this
@@ -223,6 +368,7 @@ class Fence:
 
     def __init__(self, voters: VoterSet):
         self.voters = voters
+        self._moves: tuple[MoveCertificate, ...] = ()
         self._sink = SinkFence()
         self._certificate: Certificate | None = None
         #: The keys of voters it found signing two grants of one epoch.
@@ -236,7 +382,37 @@ class Fence:
     def __len__(self) -> int:
         return len(self._sink)
 
+    @property
+    def workers(self) -> tuple[int, ...]:
+        """The workers whose certificates the fence takes, in ascending
+        order: those of the pinned keys, or the set the hold moved to."""
+        if self._moves:
+            return self._moves[-1].new
+        return tuple(sorted({_owner(k) for k in self.voters.keys}))
+
+    def moved(self, moves: tuple[MoveCertificate, ...]) -> None:
+        """Takes the moves of `moves` that start at the fence's set, each
+        signed by a majority of the set before it. From then on it takes
+        certificates of the set the last one ends at, and of one before it
+        only for epochs up to the floor of the move from there. They raise no
+        epoch. Moves that end at the fence's set change nothing; those that
+        do not pass through it raise :class:`Uncertified`. A certificate
+        brings its moves with it."""
+        at = self.workers
+        if not moves or moves[-1].new == at:
+            return
+        first = next((i for i, m in enumerate(moves) if m.old == at), None)
+        if first is None:
+            raise Uncertified("not-a-voter")
+        for m in moves[first:]:
+            if m.old != at:
+                raise Uncertified("not-a-voter")
+            m.verify(self.voters.instance)
+            at = m.new
+        self._moves += tuple(moves[first:])
+
     def _check(self, token: Token, certificate: Certificate) -> None:
+        self.moved(certificate.moves)
         if certificate.token != token:
             raise Uncertified("other-epoch")
         newest = self._sink.newest
@@ -246,7 +422,10 @@ class Fence:
         holder = (certificate.worker, certificate.incarnation)
         if c is not None and c.token == token and (c.worker, c.incarnation) == holder:
             return
-        certificate.verify(self.voters)
+        if self._moves:
+            certificate.verify_along(self.voters.instance, self._moves)
+        else:
+            certificate.verify(self.voters)
         if c is not None and c.token == token:
             mine = {v.key for v in c.votes}
             liars = sorted(v.key for v in certificate.votes if v.key in mine)

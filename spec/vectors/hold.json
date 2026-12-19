@@ -1,5 +1,5 @@
 {
-  "about": "Signed statements of a hold, certificates, proofs and a sink's fence (docs/protocol.md, section 7.5). `keys`: Ed25519 keys from fixed seeds, with the worker id each names (section 2.4); voters 1 to 3 are the hold's, 8 and 9 are not. `instances`: the bytes that name a hold's instance in every statement. `statements`: votes and other answers of a voter, with the bytes signed and the signature; every vote and answer here is by the instance `org.example.jobs`/`scheduler`/`group` and trust epoch 0. `certificates`: certificates of that instance, each with its result when checked against the voters 1 to 3 (quorum 2): `ok`, `not-a-voter`, `repeated`, `bad-signature` or `too-few`. `proofs`: pairs of votes, whether each proves its key lied, and the key. `fence`: raises and effects on a sink's fence that pinned the voters 1 to 3, in order, each with its epoch, its certificate and the fence's answer.",
+  "about": "Signed statements of a hold, certificates, proofs and a sink's fence (docs/protocol.md, section 7.5). `keys`: Ed25519 keys from fixed seeds, with the worker id each names (section 2.4); voters 1 to 3 are the hold's, 8 and 9 are not. `instances`: the bytes that name a hold's instance in every statement. `statements`: votes and other answers of a voter, with the bytes signed and the signature; every vote and answer here is by the instance `org.example.jobs`/`scheduler`/`group` and trust epoch 0. `certificates`: certificates of that instance, each with its result when checked against the voters 1 to 3 (quorum 2): `ok`, `not-a-voter`, `repeated`, `bad-signature` or `too-few`. `proofs`: pairs of votes, whether each proves its key lied, and the key. `fence`: raises and effects on a sink's fence that pinned the voters 1 to 3, in order, each with its epoch, its certificate and the fence's answer. `moves`: moves of the hold from the voters 1 to 3 to those and 8 and 9, with the bytes each seal signs, the floor and the result when checked. `moved-fence`: as `fence`, while the first of `moves` is made; `moves` of a certificate are those that come with it, absent if none.",
   "certificates": [
     {
       "certificate": {
@@ -523,6 +523,803 @@
       "worker": 1140577341217022502
     }
   ],
+  "moved-fence": [
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 66
+        },
+        "token": {
+          "epoch": 3,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "74b960b1927fa5c44542036c64edae192d121e095e46a7fc3c75064c7d29ee08a5d32f140d3180a2655945af13eeadc425dccfc41146da90461706dcfbf7a40b",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "4783e23baccd979a7e5f9bf23a27341a1c6ec8e6cf260f0ab8879030234cf2b619185df49299cfc9defecf018b26ed34e4ad9fb42b4bc899b271a0b86f896d0e",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 3,
+        "sequence": 0
+      },
+      "id": "a",
+      "op": "accept",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 2,
+          "worker": 77
+        },
+        "token": {
+          "epoch": 5,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+            "signature": "24f1da0d4420181320b87969ccc9c48853d14b5676ef1b9cdc4477231a92eec24b67fedfb823e53a1b8182d8a931f791888a0a46363ad6dd191edc3ae210a000",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "trust": 0
+          },
+          {
+            "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+            "signature": "ab8f644fbe5b7ac3bdfffe88929b413720934448f819a63bd72922a75e5712e4b5b7a300848e68d7ee7c02accdedad5ca38a7785bb0405429f60d578864a7d0a",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "id": "b",
+      "op": "accept",
+      "result": {
+        "uncertified": "not-a-voter"
+      }
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 2,
+          "worker": 77
+        },
+        "moves": [
+          {
+            "ballot": {
+              "mover": 1140577341217022502,
+              "round": 2
+            },
+            "from": [
+              1140577341217022502,
+              5877207896475198498
+            ],
+            "seals": [
+              {
+                "highest": {
+                  "epoch": 4,
+                  "sequence": 0
+                },
+                "holder": {
+                  "incarnation": 1,
+                  "worker": 66
+                },
+                "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+                "open": [],
+                "released": false,
+                "signature": "f506b8a0d6d63da274a7c01e38d9c2ca03bff4c969140052379b5d0c2cea6db6c0e3ed85c07f93b220c5a361f977b20f88a50d20e0da8116e461631b4dfac205",
+                "trust": 0
+              },
+              {
+                "highest": {
+                  "epoch": 4,
+                  "sequence": 0
+                },
+                "holder": {
+                  "incarnation": 1,
+                  "worker": 66
+                },
+                "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+                "open": [],
+                "released": false,
+                "signature": "a7ad2a50b0868098083393a1e25c1764afa5cfcaa4f7cd2adc15517287097971170a8a02931a7f43fbeb9ce986e3241456da3f1f83b01ce820ede964e24cec05",
+                "trust": 0
+              }
+            ],
+            "to": [
+              240409158976788607,
+              1140577341217022502,
+              5877207896475198498
+            ]
+          }
+        ],
+        "token": {
+          "epoch": 5,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+            "signature": "24f1da0d4420181320b87969ccc9c48853d14b5676ef1b9cdc4477231a92eec24b67fedfb823e53a1b8182d8a931f791888a0a46363ad6dd191edc3ae210a000",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "trust": 0
+          },
+          {
+            "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+            "signature": "ab8f644fbe5b7ac3bdfffe88929b413720934448f819a63bd72922a75e5712e4b5b7a300848e68d7ee7c02accdedad5ca38a7785bb0405429f60d578864a7d0a",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "id": "b",
+      "op": "accept",
+      "result": {
+        "uncertified": "not-a-voter"
+      }
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 2,
+          "worker": 77
+        },
+        "moves": [
+          {
+            "ballot": {
+              "mover": 240409158976788607,
+              "round": 2
+            },
+            "from": [
+              240409158976788607,
+              2033390002129529913,
+              2228483232503938217
+            ],
+            "seals": [
+              {
+                "highest": {
+                  "epoch": 4,
+                  "sequence": 0
+                },
+                "holder": {
+                  "incarnation": 1,
+                  "worker": 66
+                },
+                "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+                "open": [],
+                "released": false,
+                "signature": "231ffdc9e5fdce46546d5ba40d73b46431f444a8b6b5db6a0b7999e015c6c89a0afd4c7c0b32ea2d1a9f546685b529c451e4e7371d7eb40e4825ba394ee29c08",
+                "trust": 0
+              },
+              {
+                "highest": {
+                  "epoch": 4,
+                  "sequence": 0
+                },
+                "holder": {
+                  "incarnation": 1,
+                  "worker": 66
+                },
+                "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+                "open": [],
+                "released": false,
+                "signature": "97633e6936116a5582bcbb27744edc37aa3659e7f238d940e8fd150dd927607d3b044f6b3c70596e50118b423e8f57a77296e86f7a574c37d20a1de6a513080c",
+                "trust": 0
+              }
+            ],
+            "to": [
+              240409158976788607,
+              1140577341217022502,
+              2033390002129529913,
+              2228483232503938217,
+              5877207896475198498
+            ]
+          }
+        ],
+        "token": {
+          "epoch": 6,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+            "signature": "883f37fc1518144a01d00c9abcb53285db68fffdd5d26b84c5e2f99c7dd033a451f6ddb8811b3c61c7d14e187b030fcd6500b34c7f7bedcfd96c91c96b78640d",
+            "trust": 0
+          },
+          {
+            "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+            "signature": "fd7c1b252a0a38e70efa4ddfa82b36fa413c43f010d3283fa0b03b9f7265b415cf7438fe0fe719a744969534e9e8060b8ae3e3b25bcc1c53348dd75edc2bc609",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 6,
+        "sequence": 0
+      },
+      "id": "c",
+      "op": "accept",
+      "result": {
+        "uncertified": "too-few"
+      }
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 66
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8e4e8c61548ad730b28205c73c54576c7b005f78a9b473a673f5365d4b5c5b6f7a7f0c464b960e008588703747c077b1a23b26f204102e4618f88f6861442809",
+            "trust": 0
+          },
+          {
+            "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+            "signature": "ca55e38313766ad3afd2824c2ca20ca71118f27fa61c374fc1ae9b0ae931ea1179b65b8c077c6a7ec66dbeb1bd98e628b6c88d90a54d03bdeeb98cb517d69803",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "id": "d",
+      "op": "accept",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 2,
+          "worker": 77
+        },
+        "token": {
+          "epoch": 5,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "5cbd7aa3e9f107599589e6c9e5525bea488dbf8e73aeb244fbbe7c12432e3573d4723555f91443eb853c1ac4e9e741f8d31296910310b49a55694d2763e2330c",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "id": "e",
+      "op": "accept",
+      "result": {
+        "uncertified": "too-few"
+      }
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 2,
+          "worker": 77
+        },
+        "moves": [
+          {
+            "ballot": {
+              "mover": 240409158976788607,
+              "round": 2
+            },
+            "from": [
+              240409158976788607,
+              2033390002129529913,
+              2228483232503938217
+            ],
+            "seals": [
+              {
+                "highest": {
+                  "epoch": 4,
+                  "sequence": 0
+                },
+                "holder": {
+                  "incarnation": 1,
+                  "worker": 66
+                },
+                "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+                "open": [],
+                "released": false,
+                "signature": "231ffdc9e5fdce46546d5ba40d73b46431f444a8b6b5db6a0b7999e015c6c89a0afd4c7c0b32ea2d1a9f546685b529c451e4e7371d7eb40e4825ba394ee29c08",
+                "trust": 0
+              },
+              {
+                "highest": {
+                  "epoch": 4,
+                  "sequence": 0
+                },
+                "holder": {
+                  "incarnation": 1,
+                  "worker": 66
+                },
+                "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+                "open": [],
+                "released": false,
+                "signature": "97633e6936116a5582bcbb27744edc37aa3659e7f238d940e8fd150dd927607d3b044f6b3c70596e50118b423e8f57a77296e86f7a574c37d20a1de6a513080c",
+                "trust": 0
+              }
+            ],
+            "to": [
+              240409158976788607,
+              1140577341217022502,
+              2033390002129529913,
+              2228483232503938217,
+              5877207896475198498
+            ]
+          }
+        ],
+        "token": {
+          "epoch": 5,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+            "signature": "24f1da0d4420181320b87969ccc9c48853d14b5676ef1b9cdc4477231a92eec24b67fedfb823e53a1b8182d8a931f791888a0a46363ad6dd191edc3ae210a000",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "trust": 0
+          },
+          {
+            "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+            "signature": "ab8f644fbe5b7ac3bdfffe88929b413720934448f819a63bd72922a75e5712e4b5b7a300848e68d7ee7c02accdedad5ca38a7785bb0405429f60d578864a7d0a",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "id": "e",
+      "op": "accept",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 66
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8e4e8c61548ad730b28205c73c54576c7b005f78a9b473a673f5365d4b5c5b6f7a7f0c464b960e008588703747c077b1a23b26f204102e4618f88f6861442809",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "21d4e973fab0aa269b2ab765356e109b72412d38e4ded2bd83b0f2482c3d1cb2b861057736313a7753915984b1d78d0c7a1c9d9a7e432e25fb58516609ae2501",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "id": "f",
+      "op": "accept",
+      "result": {
+        "stale": {
+          "epoch": 5,
+          "sequence": 0
+        }
+      }
+    }
+  ],
+  "moves": [
+    {
+      "floor": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "messages": [
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000001000000000000004200000000000000010000000000000000",
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000001000000000000004200000000000000010000000000000000"
+      ],
+      "move": {
+        "ballot": {
+          "mover": 240409158976788607,
+          "round": 2
+        },
+        "from": [
+          240409158976788607,
+          2033390002129529913,
+          2228483232503938217
+        ],
+        "seals": [
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "open": [],
+            "released": false,
+            "signature": "231ffdc9e5fdce46546d5ba40d73b46431f444a8b6b5db6a0b7999e015c6c89a0afd4c7c0b32ea2d1a9f546685b529c451e4e7371d7eb40e4825ba394ee29c08",
+            "trust": 0
+          },
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "open": [],
+            "released": false,
+            "signature": "97633e6936116a5582bcbb27744edc37aa3659e7f238d940e8fd150dd927607d3b044f6b3c70596e50118b423e8f57a77296e86f7a574c37d20a1de6a513080c",
+            "trust": 0
+          }
+        ],
+        "to": [
+          240409158976788607,
+          1140577341217022502,
+          2033390002129529913,
+          2228483232503938217,
+          5877207896475198498
+        ]
+      },
+      "name": "two of three voters granted epoch 4",
+      "result": "ok"
+    },
+    {
+      "floor": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "messages": [
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000002000000000000004200000000000000010000000000000000",
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c86642200000000000000050000000000000000000000000000000000000000000000000000000000000000010000000000000004000000000000000000000000000000420000000000000001"
+      ],
+      "move": {
+        "ballot": {
+          "mover": 240409158976788607,
+          "round": 2
+        },
+        "from": [
+          240409158976788607,
+          2033390002129529913,
+          2228483232503938217
+        ],
+        "seals": [
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "open": [],
+            "released": true,
+            "signature": "25693a6d9a5a27a7271cc892a87e42db74770c72c64289e7c07410f6d900a7e5ba7f95ce1b2f8109da983021033e8dcba6589e720d45fcd1a59e5ddf8dd6c901",
+            "trust": 0
+          },
+          {
+            "highest": {
+              "epoch": 5,
+              "sequence": 0
+            },
+            "holder": null,
+            "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+            "open": [
+              {
+                "holder": {
+                  "incarnation": 1,
+                  "worker": 66
+                },
+                "token": {
+                  "epoch": 4,
+                  "sequence": 0
+                }
+              }
+            ],
+            "released": true,
+            "signature": "66164e8d28729a13bf13b62f390cc853d38e9ea42e3e71c7cf8ad6de80a373961ee385bb963c50898ddab34283aa65108eef837cbac77f97c9e7a84fc4b8f703",
+            "trust": 0
+          }
+        ],
+        "to": [
+          240409158976788607,
+          1140577341217022502,
+          2033390002129529913,
+          2228483232503938217,
+          5877207896475198498
+        ]
+      },
+      "name": "one voter's epoch was released, another granted none and names one that may be held",
+      "result": "ok"
+    },
+    {
+      "floor": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "messages": [
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000001000000000000004200000000000000010000000000000000",
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000005000000000000000001000000000000004d00000000000000020000000000000000"
+      ],
+      "move": {
+        "ballot": {
+          "mover": 240409158976788607,
+          "round": 2
+        },
+        "from": [
+          240409158976788607,
+          2033390002129529913,
+          2228483232503938217
+        ],
+        "seals": [
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "open": [],
+            "released": false,
+            "signature": "231ffdc9e5fdce46546d5ba40d73b46431f444a8b6b5db6a0b7999e015c6c89a0afd4c7c0b32ea2d1a9f546685b529c451e4e7371d7eb40e4825ba394ee29c08",
+            "trust": 0
+          },
+          {
+            "highest": {
+              "epoch": 5,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 2,
+              "worker": 77
+            },
+            "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+            "open": [],
+            "released": false,
+            "signature": "90fd1bacdf306c3e3b1754a8bfd9d6ff314445a998ba5746e5e7cd874bf76801495694a0eafe3c1d3ac6fafcacc18b02251f084e4ccbcc9d832bb3d1da2f1a0c",
+            "trust": 0
+          }
+        ],
+        "to": [
+          240409158976788607,
+          1140577341217022502,
+          2033390002129529913,
+          2228483232503938217,
+          5877207896475198498
+        ]
+      },
+      "name": "two voters that granted one epoch each, the later one the floor",
+      "result": "ok"
+    },
+    {
+      "floor": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "messages": [
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000001000000000000004200000000000000010000000000000000"
+      ],
+      "move": {
+        "ballot": {
+          "mover": 240409158976788607,
+          "round": 2
+        },
+        "from": [
+          240409158976788607,
+          2033390002129529913,
+          2228483232503938217
+        ],
+        "seals": [
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "open": [],
+            "released": false,
+            "signature": "231ffdc9e5fdce46546d5ba40d73b46431f444a8b6b5db6a0b7999e015c6c89a0afd4c7c0b32ea2d1a9f546685b529c451e4e7371d7eb40e4825ba394ee29c08",
+            "trust": 0
+          }
+        ],
+        "to": [
+          240409158976788607,
+          1140577341217022502,
+          2033390002129529913,
+          2228483232503938217,
+          5877207896475198498
+        ]
+      },
+      "name": "one seal: too few",
+      "result": "too-few"
+    },
+    {
+      "floor": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "messages": [
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000001000000000000004200000000000000010000000000000000",
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000001000000000000004200000000000000010000000000000000"
+      ],
+      "move": {
+        "ballot": {
+          "mover": 240409158976788607,
+          "round": 2
+        },
+        "from": [
+          240409158976788607,
+          2033390002129529913,
+          2228483232503938217
+        ],
+        "seals": [
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "open": [],
+            "released": false,
+            "signature": "231ffdc9e5fdce46546d5ba40d73b46431f444a8b6b5db6a0b7999e015c6c89a0afd4c7c0b32ea2d1a9f546685b529c451e4e7371d7eb40e4825ba394ee29c08",
+            "trust": 0
+          },
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+            "open": [],
+            "released": false,
+            "signature": "97ae5f103c4f08b7342d895d5e97aa2a35d07fe14e0a9a868dfa3e651c08c6477ce5418a35ce28d68a106a2dba97fa5830b866a64fffed67ea3f2cf95ea56a0d",
+            "trust": 0
+          }
+        ],
+        "to": [
+          240409158976788607,
+          1140577341217022502,
+          2033390002129529913,
+          2228483232503938217,
+          5877207896475198498
+        ]
+      },
+      "name": "a seal by a worker of the new set alone",
+      "result": "not-a-voter"
+    },
+    {
+      "floor": {
+        "epoch": 9,
+        "sequence": 0
+      },
+      "messages": [
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000004000000000000000001000000000000004200000000000000010000000000000000",
+        "6e6f786572766520686f6c64206d6f7665000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000203561adb398fd87f000000000000000303561adb398fd87f1c380d6efec2ec391eed29b1654fbca9000000000000000503561adb398fd87f0fd4250c7e19a2261c380d6efec2ec391eed29b1654fbca9519009716c8664220000000000000009000000000000000001000000000000004200000000000000010000000000000000"
+      ],
+      "move": {
+        "ballot": {
+          "mover": 240409158976788607,
+          "round": 2
+        },
+        "from": [
+          240409158976788607,
+          2033390002129529913,
+          2228483232503938217
+        ],
+        "seals": [
+          {
+            "highest": {
+              "epoch": 4,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "open": [],
+            "released": false,
+            "signature": "231ffdc9e5fdce46546d5ba40d73b46431f444a8b6b5db6a0b7999e015c6c89a0afd4c7c0b32ea2d1a9f546685b529c451e4e7371d7eb40e4825ba394ee29c08",
+            "trust": 0
+          },
+          {
+            "highest": {
+              "epoch": 9,
+              "sequence": 0
+            },
+            "holder": {
+              "incarnation": 1,
+              "worker": 66
+            },
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "open": [],
+            "released": false,
+            "signature": "97633e6936116a5582bcbb27744edc37aa3659e7f238d940e8fd150dd927607d3b044f6b3c70596e50118b423e8f57a77296e86f7a574c37d20a1de6a513080c",
+            "trust": 0
+          }
+        ],
+        "to": [
+          240409158976788607,
+          1140577341217022502,
+          2033390002129529913,
+          2228483232503938217,
+          5877207896475198498
+        ]
+      },
+      "name": "an epoch that the voter did not sign",
+      "result": "bad-signature"
+    }
+  ],
   "proofs": [
     {
       "first": {
@@ -617,6 +1414,22 @@
         "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030200000000000000000000000000000000000000000000000000",
         "name": "released",
         "signature": "0a944cde865bab27dc21f00e3c82a82c4a1588bd4ebe5c7c35bdd4f8cac3f80166a24ec063bb76ae8866d4a1f0cef734b3d7393b6382181c1d814214e1364909",
+        "to": 9023524803390210049,
+        "trust": 0,
+        "voter": 1
+      },
+      {
+        "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030400000000000000000000000000000000040000000000000000",
+        "name": "confirmed, without a vote",
+        "signature": "326c2d42b9935601a17e5fc10b71c5cd4b10c803234c1954210176d629fe965de5686b762c0a104f8fba9f9fa1f301660b4933bc544e43633d93c9ff617f3808",
+        "to": 9023524803390210049,
+        "trust": 0,
+        "voter": 1
+      },
+      {
+        "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030307000000000000000000000000000000050000000000000000",
+        "name": "refused, the certificate is missing",
+        "signature": "1e0c806f13525fa1a5c3935d0167b45670c74fdba8765abb600fa4c647b1a9e0b4dab2bf37af5360b870156c62afbb56038d43045c7a9be44861d82a842d6605",
         "to": 9023524803390210049,
         "trust": 0,
         "voter": 1
