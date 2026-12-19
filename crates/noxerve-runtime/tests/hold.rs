@@ -466,9 +466,15 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
         })
         .await;
     }
-    // The holder's epoch stands: the lie names the same epoch, not a newer
-    // one.
-    assert_eq!(holds[0].held(), Some(token));
+    if liars.len() == 1 {
+        // The holder's epoch stands: the lie names the same epoch, not a
+        // newer one, and two honest voters confirm it.
+        assert_eq!(holds[0].held(), Some(token));
+    } else {
+        // Both signed the holder's certificate: one honest voter is left,
+        // and nobody can confirm or win the hold.
+        until("the hold ends", || holds[0].held().is_none()).await;
+    }
     for w in workers {
         w.shutdown().await;
     }

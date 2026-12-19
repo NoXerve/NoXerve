@@ -7,6 +7,9 @@
 //!   few rounds) over a network that loses, duplicates and reorders
 //!   messages, with stalled rounds, crashes and wrong membership verdicts,
 //!   and checks safety and liveness properties.
+//! - [`votes_model`]: a Stateright model of how one attempt for a hold ends:
+//!   by its votes, or because too few voters can be reached. Messages take
+//!   any number of rounds, and no round count bounds a run.
 //! - [`bus`]: a seeded simulation bus. One seed drives hold voters and
 //!   candidates and register replicas and clients through long runs with
 //!   loss, duplication, delay, partitions, crashes, process pauses, members
@@ -42,6 +45,7 @@ pub mod hold_model;
 pub mod linearizable;
 pub mod move_model;
 pub mod register_model;
+pub mod votes_model;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
@@ -224,6 +228,15 @@ pub enum Mutant {
     OneCarried,
     /// A voter that recovered takes the epochs it read for released.
     RecoveredAsFree,
+    /// A candidate gives an attempt up after a count of its own rounds,
+    /// whether or not the voters are still about to answer.
+    Deadline,
+    /// A candidate does not hear from its links that there is no way to a
+    /// voter.
+    DeafToLinks,
+    /// A candidate counts a voter as one that cannot vote, although its vote
+    /// arrived, once the links find no way to it.
+    ForgottenVote,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug
@@ -238,7 +251,9 @@ pub fn answer(
     proven: bool,
 ) -> HoldReply {
     match (mutant, request) {
-        (Mutant::None, _) => voter.handle_proven(from, request, proven),
+        (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks | Mutant::ForgottenVote, _) => {
+            voter.handle_proven(from, request, proven)
+        }
         (
             Mutant::BlindHandover,
             &HoldRequest::Release {

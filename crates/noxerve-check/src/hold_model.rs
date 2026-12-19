@@ -133,7 +133,7 @@ pub struct Envelope {
 /// The messages in flight: a set in one fixed order (by a hash that is the
 /// same in every run), each marked if postponed to the next round.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct Net(Vec<(u64, Envelope, bool)>);
+pub(crate) struct Net(Vec<(u64, Envelope, bool)>);
 
 impl Net {
     fn key(e: &Envelope) -> u64 {
@@ -155,13 +155,13 @@ impl Net {
         })
     }
 
-    fn insert(&mut self, e: Envelope) {
+    pub(crate) fn insert(&mut self, e: Envelope) {
         if let Err(i) = self.find(&e) {
             self.0.insert(i, (Self::key(&e), e, false));
         }
     }
 
-    fn remove(&mut self, e: &Envelope) {
+    pub(crate) fn remove(&mut self, e: &Envelope) {
         if let Ok(i) = self.find(e) {
             self.0.remove(i);
         }
@@ -179,6 +179,11 @@ impl Net {
             .iter()
             .find(|(_, _, later)| !later)
             .map(|(_, e, _)| e)
+    }
+
+    /// Every message in flight.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Envelope> {
+        self.0.iter().map(|(_, e, _)| e)
     }
 
     fn new_round(&mut self) {
@@ -390,7 +395,7 @@ impl HoldModel {
                     .with_step(1)
                     .with_retry(2)
                     .with_resend(1)
-                    .with_attempt(3)
+                    .with_renew(3)
             })
             .and_then(|c| c.with_confirm(2, 6))
             .expect("valid hold rounds");

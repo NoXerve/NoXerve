@@ -161,6 +161,7 @@ mod awaits;
 mod calls;
 pub(crate) mod desk;
 mod order;
+mod send;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,7 +178,7 @@ use noxerve_replication::hold::{
     Instance, MoveCertificate, MoveContext, MoveDurable, MoveOutcome, MoveReply, MoveRequest,
     MoveSeal, Mover, OpenTenure, Output, PeerMessage, RecoveryAnswer, RoundId, Scheme, Sealed,
     SealedState, Signature, SignedReply, SignedVote, Signer, StopReason, Tenure, Verdict, VoteSeal,
-    VoterDurable, VoterKey, VoterRecovery, Wish, follow, succession, worker_of_key,
+    VoterDurable, VoterKey, VoterRecovery, Wish, follow, recovering, succession, worker_of_key,
 };
 pub use noxerve_replication::hold::{
     Certificate, CertificateError, Fence, FenceRefusal, Proof, Refusal, SinkFence, SinkRefusal,
@@ -488,11 +489,12 @@ impl Hold {
 
     /// Gets the hold if it is free, or fails: makes one attempt at once,
     /// and returns the token if it succeeds; why the voters refused; or
-    /// [`HoldError::NoMajority`] if no majority answered within the
-    /// attempt's rounds. The worker contends only for this attempt, unless
-    /// it is already a contender, and no holder gives way to it: to take the
-    /// hold over from a worker that ranks later, use
-    /// [`acquire`](Self::acquire).
+    /// [`HoldError::NoMajority`] if too few voters could be reached. The
+    /// attempt has no deadline: it waits for voters that are slow to store
+    /// their vote. To give up, drop the future. The worker contends only
+    /// for this attempt, unless it is already a contender, and no holder
+    /// gives way to it: to take the hold over from a worker that ranks
+    /// later, use [`acquire`](Self::acquire).
     ///
     /// Fails with [`HoldError::Ended`] if the worker got the hold and the
     /// epoch ended, for whatever reason, before this call heard of it.
@@ -691,8 +693,8 @@ impl Hold {
     ///
     /// Fails with [`HoldError::UnknownSuccessor`] if no link to `to` has
     /// told this worker its lifetime, and with [`HoldError::NoMajority`] if
-    /// no majority of the voters took the handover within the round; the
-    /// hold is then released, and `to` is told to ask for it.
+    /// no majority of the voters can take the handover any more; the hold is
+    /// then released, and `to` is told to ask for it.
     pub async fn handover(&self, to: WorkerId) -> Result<(), HoldError> {
         let successor = {
             let st = self.rt.lock();
@@ -707,6 +709,12 @@ impl Hold {
             }
         };
         self.give_up(Some(successor)).await
+    }
+
+    /// Whether an attempt for the hold is under way.
+    #[cfg(test)]
+    pub(crate) fn attempts(&self) -> bool {
+        self.rt.lock().attempting
     }
 
     async fn give_up(&self, to: Option<Holder>) -> Result<(), HoldError> {
@@ -1324,20 +1332,14 @@ impl HoldRt {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
             self.gone(mesh, &mut st);
-            let active = st.contends() || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
+            self.let_go_unwanted(mesh, &mut st);
+            let contends = st.contends();
             match st.candidate_mut() {
-                Some(c) if active => {
+                Some(c) if contends || !c.is_idle() => {
                     let out = c.tick();
                     self.run(mesh, &mut st, out);
                 }
-                // A member that no longer contends releases the epoch it
-                // kept after a failed attempt.
-                Some(c) => {
-                    let out = c.release_kept();
-                    self.run(mesh, &mut st, out);
-                    self.after(&mut st);
-                }
-                None => self.after(&mut st),
+                _ => self.after(&mut st),
             }
             self.probe(mesh, &mut st);
             self.move_round(mesh, &mut st);
@@ -1356,17 +1358,25 @@ impl HoldRt {
         }
         self.refresh(mesh, &mut st);
         self.kick(mesh, &mut st);
-        if !st.contends()
-            && let Some(c) = st.candidate_mut()
-        {
-            let out = if c.holding().is_some() {
-                c.release()
-            } else {
-                c.release_kept()
-            };
-            self.run(mesh, &mut st, out);
-        }
+        self.let_go_unwanted(mesh, &mut st);
         self.after(&mut st);
+    }
+
+    /// Lets go of what the program no longer waits for: a hold, an attempt
+    /// under way, which has no other end while its votes decide nothing,
+    /// and the epoch kept after a failed one.
+    fn let_go_unwanted(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if st.contends() {
+            return;
+        }
+        let Some(c) = st.candidate_mut() else {
+            return;
+        };
+        let out = match c.holding() {
+            Some(_) => c.release(),
+            None => c.abandon(),
+        };
+        self.run(mesh, st, out);
     }
 
     /// Tells a release under way which voters membership declared dead or
@@ -1598,14 +1608,7 @@ impl HoldRt {
                     if to == self.me {
                         self.ask_self(mesh, voters, request);
                     } else {
-                        self.send(
-                            mesh,
-                            to,
-                            HoldMessage::Request {
-                                voters,
-                                request: request_to_wire(request),
-                            },
-                        );
+                        self.ask(mesh, to, voters, request);
                     }
                 }
                 Output::Peer(to, message) => {
@@ -1944,7 +1947,8 @@ impl HoldRt {
         }
         let liar = worker_of_key(&key);
         if let Some(c) = st.candidate_mut() {
-            c.evict(key);
+            let out = c.evict(key);
+            self.run(mesh, st, out);
         }
         let wire = proof_to_wire(&proof);
         if let Some(dir) = &self.evidence {
@@ -2047,17 +2051,6 @@ impl HoldRt {
         }
     }
 
-    fn send(&self, mesh: &Arc<Mesh>, to: WorkerId, message: HoldMessage) {
-        mesh.send_hold(
-            to,
-            HoldFrame {
-                name: self.name.clone(),
-                key: None,
-                message,
-            },
-        );
-    }
-
     /// The voter's answer to `request` from `from`, which names `voters`,
     /// once any change it makes is stored; `None` means no answer.
     async fn answer(
@@ -2088,7 +2081,7 @@ impl HoldRt {
         if self.desk.is_lost() && self.desk.pinned().is_none() && agreed == Some(voters) {
             self.recovery_round(mesh, &mut self.lock(), Some(voters.to_vec()));
         }
-        match self
+        let reply = match self
             .desk
             .vote(&mesh.driver, from, voters, request, agreed, |set, moves| {
                 request.shows_certificate()
@@ -2099,13 +2092,6 @@ impl HoldRt {
             .await
         {
             Decision::Reply { reply, pinned } => {
-                let reply = SignedReply::sign(
-                    reply,
-                    from,
-                    &self.instance(mesh),
-                    0,
-                    &PeerSigner(mesh.peer_key()),
-                );
                 if let Some(set) = pinned {
                     mesh.publish_meta();
                     let mut st = self.lock();
@@ -2114,21 +2100,25 @@ impl HoldRt {
                         st.voters = Some(set);
                     }
                 }
-                Some(Answer::Reply(reply))
+                reply
             }
-            Decision::Voters(set) => Some(Answer::Voters(set)),
-            Decision::Moved(chain) => Some(Answer::Moved(chain)),
+            Decision::Voters(set) => return Some(Answer::Voters(set)),
+            Decision::Moved(chain) => return Some(Answer::Moved(chain)),
             // Not pinned: it says so, so that a candidate that knows moves
             // ending at the set it named installs them.
-            Decision::Disagree => Some(Answer::Voters(Vec::new())),
+            Decision::Disagree => return Some(Answer::Voters(Vec::new())),
+            Decision::Copy => return None,
+            // Told so, the candidate need not wait for this voter.
             Decision::Failed(e) => {
-                fault(
-                    mesh,
-                    format!("hold {}: cannot store the voter's state: {e}", self.name),
-                );
-                None
+                let what = format!("hold {}: cannot store the voter's state: {e}", self.name);
+                fault(mesh, what);
+                recovering(request)
             }
-        }
+        };
+        let (instance, signer) = (self.instance(mesh), PeerSigner(mesh.peer_key()));
+        Some(Answer::Reply(SignedReply::sign(
+            reply, from, &instance, 0, &signer,
+        )))
     }
 
     /// Tells the voter what membership knows of the lifetimes that its

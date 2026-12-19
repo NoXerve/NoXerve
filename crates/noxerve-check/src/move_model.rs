@@ -474,7 +474,7 @@ impl MoveModel {
                     .with_step(1)
                     .with_retry(2)
                     .with_resend(1)
-                    .with_attempt(3)
+                    .with_renew(3)
             })
             .and_then(|c| c.with_confirm(2, 8))
             .expect("valid hold rounds")
