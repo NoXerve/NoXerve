@@ -1834,13 +1834,14 @@ impl Bus {
                 out.extend(c.candidate.release());
             } else {
                 effect = Some((token, certificate));
-                if chance < 500 {
-                    c.candidate.set_version(version + 1);
-                }
                 // Before some effects the program asks whether it still
-                // has the hold, as one does before a sink without a fence.
+                // has the hold, as one does before a sink without a fence;
+                // the state version may rise while it asks.
                 if chance < 3_000 {
                     out.extend(c.candidate.confirm());
+                }
+                if chance < 500 {
+                    c.candidate.set_version(version + 1);
                 }
             }
         } else if chance < 1_000 {
