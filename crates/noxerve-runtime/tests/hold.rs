@@ -652,15 +652,16 @@ fn a_sink_fences_former_holders() {
     assert_eq!(sink.accept(new, "job 2"), Err(SinkRefusal::Duplicate));
 }
 
-/// Every worker's hold events, in the order they arrive.
+/// Every worker's hold events, in the order they arrive, and how often each
+/// came in a row at that worker: confirms come by the dozen.
 struct Journal {
-    events: Arc<Mutex<Vec<(usize, HoldEvent)>>>,
+    events: Arc<Mutex<Vec<(usize, HoldEvent, u32)>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Journal {
     fn start(holds: &[Hold]) -> Self {
-        let events = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::<(usize, HoldEvent, u32)>::new()));
         let tasks = holds
             .iter()
             .enumerate()
@@ -668,8 +669,10 @@ impl Journal {
                 let (mut news, log) = (hold.watch(), events.clone());
                 tokio::spawn(async move {
                     while let Ok(e) = news.recv().await {
-                        if !matches!(e, HoldEvent::Confirmed(_)) {
-                            log.lock().unwrap().push((i, e));
+                        let mut log = log.lock().unwrap();
+                        match log.iter_mut().rev().find(|(at, ..)| *at == i) {
+                            Some((_, last, times)) if *last == e => *times += 1,
+                            _ => log.push((i, e, 1)),
                         }
                     }
                 })
@@ -682,7 +685,7 @@ impl Journal {
         let events = self.events.lock().unwrap();
         events
             .iter()
-            .map(|(i, e)| format!("{i}: {e:?}"))
+            .map(|(i, e, times)| format!("{i}: {times} x {e:?}"))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -779,18 +782,16 @@ async fn a_successor_keeps_the_hold_it_was_handed() {
             .await;
         assert!(token > held, "handover {round}: {token:?} after {held:?}");
         held = token;
-        // The successor keeps the hold through many confirms, while the
-        // last-ranked worker keeps asking.
-        let mut confirmed = 0;
-        while confirmed < 10 {
-            match journal.next(&mut news, &what, Some).await {
-                HoldEvent::Confirmed(t) if t == token => confirmed += 1,
-                HoldEvent::Lost(t, why) => panic!(
-                    "handover {round}: the successor lost {t:?}: {why:?}\n{}",
-                    journal.text()
-                ),
-                _ => {}
-            }
+        // The voters confirm it to the successor from the first question on,
+        // while the last-ranked worker keeps asking: a majority took the
+        // handover before the successor heard of it.
+        for question in 0..10 {
+            assert_eq!(
+                holds[to].confirm().await,
+                Ok(token),
+                "handover {round}, question {question}\n{}",
+                journal.text()
+            );
         }
         assert_eq!(holds[to].held(), Some(token));
         assert!(holds[c].held().is_none());

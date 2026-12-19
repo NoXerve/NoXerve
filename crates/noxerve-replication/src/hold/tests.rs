@@ -78,9 +78,6 @@ fn config() -> HoldConfig {
         .with_step(2)
         .with_retry(3)
         .with_resend(2)
-        .with_renew(6)
-        .with_confirm(3, 10)
-        .unwrap()
 }
 
 /// Three voters (1, 2, 3) and some candidates. Every message is delivered
@@ -234,14 +231,6 @@ fn config_checks_the_round_counts() {
     let c = HoldConfig::new([3, 1, 2, 1]).unwrap();
     assert_eq!(c.voters(), &[1, 2, 3]);
     assert_eq!(c.quorum(), 2);
-    for (every, stop) in [(0, 5), (5, 5), (6, 5)] {
-        assert!(matches!(
-            c.clone().with_confirm(every, stop),
-            Err(Error::HoldRounds { .. })
-        ));
-    }
-    assert!(c.clone().with_confirm(0, 0).is_ok());
-    assert!(c.clone().with_confirm(4, 0).is_ok());
     assert_eq!(c.with_resend(0).resend(), 1);
 }
 
@@ -341,25 +330,188 @@ fn a_holder_keeps_the_hold_until_it_lets_go_or_is_declared_dead() {
     // its next confirm finds a majority on epoch 2, and it stops.
     w.cands.insert(10, quiet);
     w.take_events();
-    w.rounds(4);
+    act(&mut w, HoldCandidate::confirm);
     assert_eq!(w.stopped(), vec![(10, StopReason::Superseded)]);
     assert_eq!(w.holders(), vec![(20, token(2))]);
 }
 
-#[test]
-fn a_holder_cut_off_from_the_voters_stops_after_its_rounds() {
+/// The unconfirmed and confirmed events since the last look, and why holds
+/// ended.
+fn said(w: &mut World) -> Vec<&'static str> {
+    let events = w.take_events();
+    let name = |(_, e): (WorkerId, HoldEvent)| match e {
+        HoldEvent::Unconfirmed { .. } => Some("unconfirmed"),
+        HoldEvent::Confirmed { .. } => Some("confirmed"),
+        HoldEvent::Stopped { reason, .. } => match reason {
+            StopReason::OutOfReach => Some("out of reach"),
+            _ => Some("stopped"),
+        },
+        _ => None,
+    };
+    events.into_iter().filter_map(name).collect()
+}
+
+/// `f` on candidate 10, and what follows from it.
+fn act(w: &mut World, f: impl FnOnce(&mut HoldCandidate) -> Vec<Output>) {
+    let out = f(w.cands.get_mut(&10).unwrap());
+    w.run(10, out);
+}
+
+/// Candidate 10 holds epoch 1, with the votes of all three voters.
+fn holder() -> World {
     let mut w = World::new(&[(10, 0)]);
-    // It acquires within its first round.
     w.rounds(1);
     assert_eq!(w.holders(), vec![(10, token(1))]);
     w.take_events();
-    w.down.extend([1, 2, 3]);
-    // Ten rounds without a confirm: it still holds.
-    w.rounds(10);
+    w
+}
+
+#[test]
+fn an_idle_hold_asks_nobody() {
+    let mut w = holder();
+    for _ in 0..500 {
+        assert!(w.cands.get_mut(&10).unwrap().tick().is_empty());
+    }
     assert_eq!(w.holders(), vec![(10, token(1))]);
+}
+
+#[test]
+fn an_unconfirmed_hold_goes_on_until_voters_are_back() {
+    let mut w = holder();
+    w.down.extend([1, 2, 3]);
+    // Nobody can be asked: that is said once, and ends nothing.
+    act(&mut w, HoldCandidate::confirm);
+    act(&mut w, HoldCandidate::confirm);
+    w.rounds(500);
+    assert_eq!(said(&mut w), vec!["unconfirmed"]);
+    // One voter out of reach: the two others may still answer.
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::from([3])));
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    assert!(said(&mut w).is_empty());
+    // Two are back, one after the other: the hold goes on under the same
+    // epoch.
+    w.down.remove(&1);
+    act(&mut w, |c| c.voter_back(1));
+    assert!(said(&mut w).is_empty(), "one vote of two");
+    w.down.remove(&2);
+    act(&mut w, |c| c.voter_back(2));
+    // One round for each time the program asked.
+    assert_eq!(said(&mut w), vec!["confirmed", "confirmed"]);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+}
+
+#[test]
+fn a_holder_asks_the_others_once_voters_are_proved_to_lie() {
+    let mut w = holder();
+    act(&mut w, |c| c.evict(Key(3).bytes()));
+    assert_eq!(said(&mut w), vec!["confirmed"], "two honest voters");
+    act(&mut w, |c| c.evict(Key(2).bytes()));
+    assert_eq!(said(&mut w), vec!["stopped"], "one honest voter of three");
+}
+
+#[test]
+fn a_round_goes_on_without_a_voter_of_another_set() {
+    let mut w = holder();
+    w.down.insert(2);
+    let c = w.cands.get_mut(&10).unwrap();
+    // Voter 1 says yes, voter 2 can't be asked, and voter 3 says that it
+    // votes in another set: nobody is left to wait for.
+    let asked = c.confirm();
+    let mut out = Vec::new();
+    for o in asked {
+        let Output::Request(v, request) = o else {
+            panic!("{o:?}")
+        };
+        out.extend(match v {
+            1 => {
+                let reply = w.voters.get_mut(&1).unwrap().handle(10, &request);
+                c.handle(1, sign(1, 10, reply))
+            }
+            2 => c.unreachable(2, request.round()),
+            _ => c.abstains(3),
+        });
+    }
+    let unconfirmed = HoldEvent::Unconfirmed { token: token(1) };
+    assert_eq!(out, vec![Output::Event(unconfirmed)]);
+}
+
+#[test]
+fn a_holder_stops_once_a_quorum_neither_answers_nor_is_in_reach() {
+    let mut w = holder();
+    let two = BTreeSet::from([2, 3]);
+    // Voters that answer are in reach, whatever membership says.
+    act(&mut w, |c| c.voters_out_of_reach(two.clone()));
+    assert_eq!(said(&mut w), vec!["confirmed"]);
+    // Said again, it is no news.
+    act(&mut w, |c| c.voters_out_of_reach(two.clone()));
+    assert!(said(&mut w).is_empty());
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::new()));
+    // Cut off from both, it stops with the requests that find no way.
+    w.down.extend([2, 3]);
+    act(&mut w, |c| c.voters_out_of_reach(two.clone()));
+    assert_eq!(said(&mut w), vec!["out of reach"]);
+    assert!(w.holders().is_empty());
+    // Back in reach, it asks for a new epoch.
+    w.down.clear();
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::new()));
+    w.rounds(20);
+    assert_eq!(w.holders(), vec![(10, token(2))]);
+}
+
+#[test]
+fn a_holder_already_unconfirmed_stops_when_membership_gives_the_voters_up() {
+    let mut w = holder();
+    w.down.extend([2, 3]);
+    act(&mut w, HoldCandidate::confirm);
+    assert_eq!(said(&mut w), vec!["unconfirmed"]);
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::from([2, 3])));
+    assert_eq!(said(&mut w), vec!["out of reach"]);
+}
+
+#[test]
+fn a_request_lost_with_its_link_goes_out_again() {
+    let mut w = holder();
+    // The links take the requests, and no answer comes.
+    w.slow.extend([1, 2, 3]);
+    act(&mut w, HoldCandidate::confirm);
+    w.slow.clear();
+    assert!(said(&mut w).is_empty());
+    for (voter, then) in [(1, vec![]), (2, vec!["confirmed"]), (3, vec![])] {
+        act(&mut w, |c| c.link_closed(voter));
+        assert_eq!(said(&mut w), then, "voter {voter}");
+    }
+    // With nothing owed, a link that closes asks nothing.
+    assert!(w.cands.get_mut(&10).unwrap().link_closed(1).is_empty());
+}
+
+/// However often the program asks, rounds end, and an answer that came
+/// before the question does not count for it.
+#[test]
+fn a_question_during_a_round_gets_a_round_of_its_own() {
+    let mut w = holder();
+    let c = w.cands.get_mut(&10).unwrap();
+    let asked = c.confirm();
+    assert_eq!(asked.len(), 3);
+    for _ in 0..10 {
+        assert!(c.confirm().is_empty(), "the round goes on");
+    }
+    w.run(10, asked);
+    assert_eq!(said(&mut w), vec!["confirmed", "confirmed"]);
+}
+
+#[test]
+fn a_voter_that_missed_the_grant_takes_it_when_it_is_back() {
+    let mut w = World::new(&[(10, 0)]);
+    w.down.insert(3);
     w.rounds(1);
-    assert_eq!(w.holders(), vec![]);
-    assert_eq!(w.stopped(), vec![(10, StopReason::Unconfirmed)]);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    assert_eq!(w.voters[&3].holding(), None);
+    w.down.clear();
+    act(&mut w, |c| c.voter_back(3));
+    assert_eq!(w.voters[&3].holding(), Some(lifetime(10)));
+    // One that gave its vote is not asked when it is back.
+    let asked = w.cands.get_mut(&10).unwrap().voter_back(1);
+    assert!(asked.is_empty());
 }
 
 #[test]
@@ -632,10 +784,10 @@ fn a_release_runs_until_a_quorum_took_it_or_cannot() {
     assert!(w.cands[&10].is_releasing(), "a release has no deadline");
     // One voter gone: the release can still finish once voter 2 is back.
     let c = w.cands.get_mut(&10).unwrap();
-    assert!(c.voters_gone(&BTreeSet::from([3])).is_empty());
+    assert!(c.voters_out_of_reach(BTreeSet::from([3])).is_empty());
     assert!(c.is_releasing());
     // Two gone, voter 1 having taken it: no quorum can.
-    let out = c.voters_gone(&BTreeSet::from([2, 3]));
+    let out = c.voters_out_of_reach(BTreeSet::from([2, 3]));
     w.run(10, out);
     assert!(w.cands[&10].is_idle(), "it ends unfinished");
     assert!(
@@ -1331,7 +1483,10 @@ fn a_rival_that_never_won_does_not_stop_the_holder() {
     // holder's; voters 1 and 2 confirm, and the holder keeps the hold.
     w.down.clear();
     w.take_events();
-    w.rounds(100);
+    for _ in 0..100 {
+        w.rounds(1);
+        act(&mut w, HoldCandidate::confirm);
+    }
     assert_eq!(w.holders(), vec![(10, t)]);
     let events = w.take_events();
     assert!(
@@ -1353,7 +1508,7 @@ fn a_rival_that_never_won_does_not_stop_the_holder() {
         .unwrap()
         .handle(11, &grant(2, t.epoch + 2));
     w.down.clear();
-    w.rounds(4);
+    act(&mut w, HoldCandidate::confirm);
     assert_eq!(w.holders(), vec![]);
     assert_eq!(w.stopped(), vec![(10, StopReason::Superseded)]);
 }
@@ -1367,12 +1522,15 @@ fn a_holder_ignores_a_refusal_of_its_own_older_confirm() {
     w.take_events();
     let c = w.cands.get_mut(&10).unwrap();
     // A confirm round starts with version 22, and the holder's version
-    // rises to 23 before any voter answers; the resend carries 23.
+    // rises to 23 before any voter answers; then the links close, and the
+    // requests that go out again carry 23.
     let first = c.confirm();
     assert_eq!(first.len(), 3);
     c.set_version(23);
-    assert!(c.tick().is_empty());
-    let resend = c.tick();
+    let resend: Vec<Output> = [1, 2, 3]
+        .into_iter()
+        .flat_map(|v| c.link_closed(v))
+        .collect();
     assert_eq!(resend.len(), 3);
     let request = |out: &[Output], to: WorkerId| {
         out.iter()
@@ -1433,14 +1591,14 @@ fn a_voter_that_missed_the_grant_takes_the_confirm_as_the_grant() {
     // Voter 3 is reachable again; then voter 1 is gone for good. The holder
     // confirms with 2 and 3.
     w.down.clear();
-    w.rounds(4);
+    act(&mut w, |c| c.voter_back(3));
     let d = w.voters[&3].durable();
     assert_eq!((d.highest, d.holder.map(|h| h.worker)), (t, Some(10)));
     w.down.insert(1);
     w.take_events();
-    w.rounds(100);
+    act(&mut w, HoldCandidate::confirm);
+    assert_eq!(said(&mut w), vec!["confirmed"]);
     assert_eq!(w.holders(), vec![(10, t)]);
-    assert!(w.stopped().is_empty());
 
     // A confirm is not a grant where the voter's own check fails.
     let mut v = HoldVoter::new();
@@ -1814,17 +1972,32 @@ fn unanswered_requests_are_resent() {
 }
 
 #[test]
-fn a_suspected_holder_stops_and_holds_again_under_a_new_grant() {
+fn a_suspected_holder_asks_the_voters_and_holds_on_if_they_confirm() {
     let mut w = World::new(&[(10, 0), (20, 1)]);
     w.rounds(3);
     assert_eq!(w.holders(), vec![(10, token(1))]);
     w.take_events();
     let out = w.cands.get_mut(&10).unwrap().suspected();
-    assert!(w.cands[&10].holding().is_none(), "stops at once");
+    assert_eq!(out.len(), 3, "asks every voter at once");
     w.run(10, out);
-    assert_eq!(w.stopped(), vec![(10, StopReason::Suspected)]);
-    w.rounds(2);
-    assert_eq!(w.holders(), vec![(10, token(2))]);
+    assert_eq!(said(&mut w), vec!["confirmed"]);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+}
+
+#[test]
+fn a_suspected_holder_stops_if_the_voters_granted_another() {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    w.rounds(3);
+    let quiet = w.cands.remove(&10).unwrap();
+    w.verdict(10, Verdict::Dead);
+    w.rounds(10);
+    assert_eq!(w.holders(), vec![(20, token(2))]);
+    w.cands.insert(10, quiet);
+    w.take_events();
+    let out = w.cands.get_mut(&10).unwrap().suspected();
+    w.run(10, out);
+    assert_eq!(w.stopped(), vec![(10, StopReason::Superseded)]);
+    assert_eq!(w.holders(), vec![(20, token(2))]);
 }
 
 #[test]
@@ -1845,32 +2018,7 @@ fn a_newer_epoch_from_elsewhere_stops_the_holder() {
 }
 
 #[test]
-fn a_confirm_asked_for_is_a_round_of_its_own() {
-    let mut w = World::new(&[(10, 0)]);
-    w.rounds(3);
-    w.take_events();
-    let c = w.cands.get_mut(&10).unwrap();
-    let first = c.confirm();
-    let second = c.confirm();
-    assert_ne!(first[0], second[0], "a new round");
-    // Replies to the dropped round are ignored.
-    let Output::Request(_, old) = &first[0] else {
-        panic!()
-    };
-    let reply = w.voters.get_mut(&1).unwrap().handle(10, old);
-    assert!(
-        w.cands
-            .get_mut(&10)
-            .unwrap()
-            .handle(1, sign(1, 10, reply))
-            .is_empty()
-    );
-    w.run(10, second);
-    assert_eq!(
-        w.take_events(),
-        vec![(10, HoldEvent::Confirmed { token: token(1) })]
-    );
-    // Not holding: nothing.
+fn only_a_holder_confirms() {
     assert!(HoldCandidate::new(5, 1, config(), 0).confirm().is_empty());
 }
 
@@ -2256,7 +2404,7 @@ fn a_former_holder_never_releases_its_successors_epoch() {
 }
 
 #[test]
-fn a_confirm_round_asks_every_voter_again() {
+fn an_unconfirmed_holder_asks_again_also_those_that_refused() {
     let mut w = World::new(&[(10, 0)]);
     w.rounds(3);
     let (_, held) = w.holders()[0];
@@ -2274,10 +2422,8 @@ fn a_confirm_round_asks_every_voter_again() {
     *w.voters.get_mut(&1).unwrap() = HoldVoter::from_durable(d);
     w.down.remove(&2);
     w.take_events();
-    // Within its rounds, the holder asks voter 1 again and is confirmed.
-    for _ in 0..8 {
-        w.tick(10);
-    }
+    // Voter 2 is back: the holder asks voter 1 again too, and is confirmed.
+    act(&mut w, |c| c.voter_back(2));
     assert!(
         w.take_events()
             .iter()

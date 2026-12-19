@@ -28,10 +28,8 @@ if sys.platform == "win32":
 
 SERVICE = "org.noxerve.example.local"
 HOLD = "leader"
-# The workers' rounds: every 20 ms; a client that asks nothing for 10 rounds
-# loses the hold.
+# The workers' rounds: every 20 ms.
 PACE_MS = 20
-STOP_AFTER = 10
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 
@@ -140,7 +138,7 @@ def group():
         for i, name in enumerate(["w0", "w1", "w2"]):
             sock = os.path.join(root, f"{name}.sock")
             args = [exe, "--data", os.path.join(root, name), "--socket", sock]
-            args += ["--pace-ms", str(PACE_MS), "--stop-after", str(STOP_AFTER)]
+            args += ["--pace-ms", str(PACE_MS)]
             if i > 0:
                 args += ["--join", workers["w0"]["listen"]]
             procs.append(Process(name, args, lines))
@@ -240,12 +238,10 @@ def test_two_processes_contend_through_one_worker(group):
     contend(group, [w["w2"]["socket"], w["w2"]["socket"]])
 
 
-def test_a_client_that_stops_asking_loses_the_hold(group):
-    """A client that asks nothing for the worker's rounds loses the hold:
-    the worker releases it, and says so to the client's next question."""
+def test_a_client_that_asks_nothing_keeps_the_hold(group):
+    """A client that stays connected keeps the hold however many of the
+    worker's rounds pass without a question, until it releases it."""
     w0 = group["workers"]["w0"]
-    lines = group["lines"]
-    lines.drain()
     with Client.connect_unix(w0["socket"]) as c:
         hold = c.hold(HOLD)
         tok = hold.token
@@ -253,8 +249,11 @@ def test_a_client_that_stops_asking_loses_the_hold(group):
         # A majority of the voters confirms the token.
         assert hold.confirm()
         assert hold.held()
-        # No more questions: the worker counts its rounds, and releases.
-        lines.expect(lambda p, l: p == "w0" and l == f"lost {tok} Released")
+        # No questions for 50 rounds.
+        time.sleep(50 * PACE_MS / 1000)
+        assert hold.held()
+        assert hold.token == tok
+        assert hold.release()
         assert not hold.held()
         assert not hold.confirm()
         # It is granted again, under a newer epoch.

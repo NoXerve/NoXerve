@@ -120,18 +120,6 @@ pub enum Error {
     /// A hold needs at least one voter.
     #[error("a hold needs at least one voter")]
     NoVoters,
-    /// Hold round counts that cannot work: a holder that stops after
-    /// `stop_after` rounds without a successful confirm must start a confirm
-    /// round sooner than that.
-    #[error(
-        "confirm every {confirm_every} rounds, stop after {stop_after}: need 0 < confirm_every < stop_after, or stop_after = 0"
-    )]
-    HoldRounds {
-        /// Rounds between the holder's confirm rounds.
-        confirm_every: u64,
-        /// Rounds without a successful confirm before the holder stops.
-        stop_after: u64,
-    },
     /// A replica set with no replicas: a log compaction and a quorum need
     /// at least one.
     #[error("the replica set is empty")]

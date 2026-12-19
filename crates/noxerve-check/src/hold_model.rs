@@ -202,9 +202,6 @@ struct CandidateNode {
     candidate: HoldCandidate,
     /// It has taken (or skipped) its round in this model round.
     ticked: bool,
-    /// Acquired or confirmed the hold while calm, and has not stopped
-    /// since.
-    fresh: bool,
     /// A voter declared it dead, before calm. A verdict names a worker,
     /// not one of its lifetimes, so it outlives a crash; calm corrects it.
     accused: bool,
@@ -314,6 +311,9 @@ pub enum Action {
     Accuse(WorkerId, WorkerId),
     /// A holder is told that membership suspects it.
     Suspect(WorkerId),
+    /// A candidate that is not idle is told that all voters are out of
+    /// reach.
+    OutOfReach(WorkerId),
     /// A member crashes. A candidate starts again at once.
     Crash(WorkerId),
     /// The forger sends the sink an effect under a made-up certificate.
@@ -356,8 +356,8 @@ pub struct HoldModel {
 impl HoldModel {
     /// Three voters and two candidates; a rank waits one round per place
     /// and a failed attempt two more, requests go out again every round
-    /// and are given up after three, the holder confirms every two rounds
-    /// and stops after six without a confirm; faults during the first
+    /// and are given up after three, a message that is lost closes its
+    /// link, and the holder asks when something happened; faults during the first
     /// `calm_by` rounds, at most `faults` of them; a run of `calm_by + 14`
     /// rounds.
     pub fn new(calm_by: u64, faults: u8) -> Self {
@@ -367,10 +367,8 @@ impl HoldModel {
                     .with_step(1)
                     .with_retry(2)
                     .with_resend(1)
-                    .with_renew(3)
             })
-            .and_then(|c| c.with_confirm(2, 6))
-            .expect("valid hold rounds");
+            .expect("voters");
         Self {
             config,
             candidates: vec![10, 11],
@@ -432,7 +430,6 @@ impl HoldModel {
                 i as u32,
             ),
             ticked: false,
-            fresh: false,
             accused: false,
             acted: None,
             attempting: false,
@@ -499,6 +496,7 @@ impl HoldModel {
             Action::Stall(_)
             | Action::Accuse(..)
             | Action::Suspect(_)
+            | Action::OutOfReach(_)
             | Action::Crash(_)
             | Action::Forge => format!("{a:?}").to_uppercase(),
             a => format!("{a:?}"),
@@ -539,7 +537,6 @@ impl HoldModel {
                         w.shared = true;
                     }
                     w.newest = w.newest.max(Some(token));
-                    c.fresh = w.calm;
                     // A grant made while calm, on true verdicts, ends an
                     // accusation; one made before calm may already be
                     // superseded by it.
@@ -547,27 +544,26 @@ impl HoldModel {
                         c.accused = false;
                     }
                 }
-                Output::Event(HoldEvent::Confirmed { .. }) => {
-                    w.candidates[i].fresh |= w.calm;
-                }
                 Output::Event(HoldEvent::Stopped { reason, .. }) => {
                     let newest = w.version;
                     let c = &mut w.candidates[i];
-                    let fresh = std::mem::take(&mut c.fresh);
                     let lost = match reason {
-                        StopReason::Superseded | StopReason::Suspected => !c.accused,
+                        StopReason::Superseded => !c.accused,
                         // A holder behind the newest write may have been
                         // granted by a quorum that missed the write: it
                         // stops once a voter that saw it says so, as it
                         // must.
                         StopReason::Behind => !c.accused && c.candidate.version() >= newest,
-                        StopReason::Unconfirmed => fresh,
+                        // Membership is right while calm: all are in reach.
+                        StopReason::OutOfReach => true,
                         StopReason::Released | StopReason::HandingOver { .. } => false,
                     };
                     w.lost |= w.calm && lost;
                 }
                 Output::Event(
-                    HoldEvent::HandedOver { .. }
+                    HoldEvent::Confirmed { .. }
+                    | HoldEvent::Unconfirmed { .. }
+                    | HoldEvent::HandedOver { .. }
                     | HoldEvent::NotHandedOver { .. }
                     | HoldEvent::Released { .. }
                     | HoldEvent::Refused { .. },
@@ -591,6 +587,9 @@ impl HoldModel {
                 };
                 let incarnation = w.candidates[c].incarnation;
                 let Voter::Up(voter) = &mut w.voters[v] else {
+                    let round = request.round();
+                    let out = w.candidates[c].candidate.unreachable(to, round);
+                    self.outputs(w, c, out);
                     return;
                 };
                 // The link names the sender's lifetime.
@@ -814,6 +813,9 @@ impl Model for HoldModel {
                 if w.candidates[c].candidate.holding().is_some() {
                     actions.push(Action::Suspect(self.candidates[c]));
                 }
+                if !w.candidates[c].candidate.is_idle() {
+                    actions.push(Action::OutOfReach(self.candidates[c]));
+                }
             }
         }
         let crash = w.faults > 0 && !w.crashed;
@@ -851,6 +853,11 @@ impl Model for HoldModel {
                         voter.lifetime(id, c.incarnation);
                     }
                 }
+                for c in 0..w.candidates.len() {
+                    let none = BTreeSet::new();
+                    let out = w.candidates[c].candidate.voters_out_of_reach(none);
+                    self.outputs(&mut w, c, out);
+                }
             }
             Action::Deliver(e) => {
                 w.net.remove(&e);
@@ -867,11 +874,22 @@ impl Model for HoldModel {
             Action::Lose(e) => {
                 w.faults -= 1;
                 w.net.remove(&e);
+                let between = match e.msg {
+                    Msg::Request(_) => Some((e.from, e.to)),
+                    Msg::Reply(_) => Some((e.to, e.from)),
+                    _ => None,
+                };
+                if let Some((candidate, voter)) = between {
+                    let c = self.candidate_index(candidate)?;
+                    let out = w.candidates[c].candidate.link_closed(voter);
+                    self.outputs(&mut w, c, out);
+                }
             }
             Action::Tick(id) => {
                 let c = self.candidate_index(id)?;
                 w.candidates[c].ticked = true;
-                let out = w.candidates[c].candidate.tick();
+                let mut out = w.candidates[c].candidate.tick();
+                out.extend(w.candidates[c].candidate.heartbeat());
                 self.outputs(&mut w, c, out);
             }
             Action::Stall(id) => {
@@ -929,6 +947,13 @@ impl Model for HoldModel {
                 w.faults -= 1;
                 let c = self.candidate_index(id)?;
                 let out = w.candidates[c].candidate.suspected();
+                self.outputs(&mut w, c, out);
+            }
+            Action::OutOfReach(id) => {
+                w.faults -= 1;
+                let c = self.candidate_index(id)?;
+                let voters = self.voters().iter().copied().collect();
+                let out = w.candidates[c].candidate.voters_out_of_reach(voters);
                 self.outputs(&mut w, c, out);
             }
             Action::Crash(id) => {

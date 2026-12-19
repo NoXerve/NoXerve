@@ -1,0 +1,228 @@
+//! Keeping a hold: when a holder asks the voters, and when it stops.
+//!
+//! A holder counts no rounds. It asks the voters when something happened
+//! that may have cost it the hold, or that brings back a voter that missed
+//! its grant, and an idle hold costs no message. What it waits for ends by
+//! an event too: a voter answers, the request finds no way to it
+//! ([`HoldCandidate::unreachable`]), or the link that took the request
+//! closes ([`HoldCandidate::link_closed`]).
+
+use std::collections::BTreeSet;
+
+use noxerve_placement::WorkerId;
+
+use super::{HoldCandidate, HoldEvent, Output, State, StopReason};
+
+impl HoldCandidate {
+    /// Asks the voters now whether the token is still theirs: once a
+    /// majority answers so, [`HoldEvent::Confirmed`] follows. Narrows,
+    /// before an effect on a sink that cannot check tokens, the time in
+    /// which a newer holder may exist unknown to this one; it cannot close
+    /// it. Does nothing unless holding.
+    ///
+    /// With a round under way, whose votes may be older than this question,
+    /// the next round starts once that one succeeds, and the voters that it
+    /// did not reach are asked again at once. So rounds end however often
+    /// the program asks.
+    pub fn confirm(&mut self) -> Vec<Output> {
+        let State::Holding { confirm, again, .. } = &mut self.state else {
+            return Vec::new();
+        };
+        if confirm.is_none() {
+            return self.start_confirm();
+        }
+        *again = true;
+        self.ask_once_more()
+    }
+
+    /// Whether this member holds, and too few voters can be asked now to
+    /// confirm it.
+    pub fn is_unconfirmed(&self) -> bool {
+        matches!(
+            self.state,
+            State::Holding {
+                unconfirmed: true,
+                ..
+            }
+        )
+    }
+
+    /// Membership's heartbeat: an unconfirmed holder asks again the voters
+    /// whose vote it lacks. Anyone else does nothing.
+    pub fn heartbeat(&mut self) -> Vec<Output> {
+        match self.is_unconfirmed() {
+            true => self.ask_once_more(),
+            false => Vec::new(),
+        }
+    }
+
+    /// Asks again the voters that the confirm round under way did not
+    /// reach, and, if it waits for voters to come back, those that refused:
+    /// the holder that one named may have let go since.
+    fn ask_once_more(&mut self) -> Vec<Output> {
+        let State::Holding {
+            unconfirmed,
+            confirm: Some(round),
+            ..
+        } = &mut self.state
+        else {
+            return Vec::new();
+        };
+        let mut voters = std::mem::take(&mut round.lost);
+        if *unconfirmed {
+            voters.append(&mut round.no);
+        }
+        self.ask(voters)
+    }
+
+    /// Takes in that membership suspected this member, or declared it dead.
+    /// Voters may have granted the hold to another meanwhile, so a holder
+    /// asks them at once: it stops if a quorum can no longer confirm its
+    /// epoch, and holds on under the same epoch if one does.
+    pub fn suspected(&mut self) -> Vec<Output> {
+        self.confirm()
+    }
+
+    /// Takes in that the link to `voter` closed: an answer that it owed is
+    /// lost with it, and the voter is asked again.
+    pub fn link_closed(&mut self, voter: WorkerId) -> Vec<Output> {
+        self.ask([voter])
+    }
+
+    /// Takes in that `voter` is back, after a suspicion or a death, or that
+    /// there may be a way to it again. A round under way asks it again if
+    /// it did not reach it, and an unconfirmed holder every voter whose vote
+    /// it lacks. A holder also asks one that missed the grant, which takes
+    /// the confirm as that.
+    pub fn voter_back(&mut self, voter: WorkerId) -> Vec<Output> {
+        if self.config.voters.binary_search(&voter).is_err() {
+            return Vec::new();
+        }
+        if let State::Holding {
+            certificate,
+            confirm: None,
+            ..
+        } = &self.state
+        {
+            let scheme = self.config.scheme;
+            let mut votes = certificate.votes.iter();
+            return match votes.any(|v| scheme.owner(&v.key) == voter) {
+                true => Vec::new(),
+                false => self.start_confirm(),
+            };
+        }
+        if self.holding().is_some() {
+            return self.ask_once_more();
+        }
+        let lost = self.round_mut().is_some_and(|r| r.lost.remove(&voter));
+        self.ask(lost.then_some(voter))
+    }
+
+    /// The current round's request, to those of `voters` that have not
+    /// answered it.
+    fn ask(&self, voters: impl IntoIterator<Item = WorkerId>) -> Vec<Output> {
+        let Some((round, request)) = self.request() else {
+            return Vec::new();
+        };
+        let known = |v: &WorkerId| self.config.voters.binary_search(v).is_ok();
+        voters
+            .into_iter()
+            .filter(|v| known(v) && !round.answered(*v))
+            .map(|v| Output::Request(v, request.clone()))
+            .collect()
+    }
+
+    /// Whether the candidate releases, and so waits for voters that may
+    /// never answer: a release sends its request again for good.
+    pub fn waits_for_release(&self) -> bool {
+        matches!(self.state, State::Releasing { .. })
+    }
+
+    /// Takes in which voters are out of reach, as membership says: those
+    /// whose lifetimes have ended, and those that this member hears nothing
+    /// of while too few others are left here to decide about them.
+    ///
+    /// If the voters in reach are fewer than a quorum, counting those that
+    /// answered the round under way, then:
+    ///
+    /// - a release ends unfinished: the member is idle, and a voter that
+    ///   comes back with a grant of the token for it is cleared as for any
+    ///   member that holds nothing;
+    /// - a handover becomes a release;
+    /// - a holder asks the voters, and stops once its requests can no
+    ///   longer bring a quorum. One that a quorum answers goes on, whatever
+    ///   membership says.
+    pub fn voters_out_of_reach(&mut self, gone: BTreeSet<WorkerId>) -> Vec<Output> {
+        let news = self.gone != gone;
+        self.gone = gone;
+        if self.in_reach() >= self.config.quorum() {
+            return Vec::new();
+        }
+        match self.state {
+            State::Holding { confirm: None, .. } if news => self.start_confirm(),
+            State::Holding { .. } => self.weigh(),
+            State::Releasing { .. } => self.release_failed(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// How many voters answered the round under way or may still do: those
+    /// in reach that were not proved to lie.
+    fn in_reach(&self) -> usize {
+        let none = BTreeSet::new();
+        let yes = match &self.state {
+            State::Releasing { round, .. }
+            | State::Holding {
+                confirm: Some(round),
+                ..
+            } => &round.yes,
+            _ => &none,
+        };
+        let lied = self.liars();
+        let voters = self.config.voters.iter();
+        voters
+            .filter(|v| yes.contains(v) || !(self.gone.contains(v) || lied.contains(v)))
+            .count()
+    }
+
+    /// What a holder makes of a confirm round that has no quorum yet.
+    ///
+    /// - While its requests may still bring one, it waits for them.
+    /// - Too many voters refused: it stops, superseded.
+    /// - Otherwise it is unconfirmed, and waits for a voter to come back;
+    ///   if those in reach are too few as well, it stops.
+    pub(super) fn weigh(&mut self) -> Vec<Output> {
+        let quorum = self.config.quorum();
+        let lied = self.liars();
+        let reach = self.in_reach();
+        let voters = &self.config.voters;
+        let State::Holding {
+            token,
+            unconfirmed,
+            confirm: Some(round),
+            ..
+        } = &mut self.state
+        else {
+            return Vec::new();
+        };
+        let token = *token;
+        let count = |may: &dyn Fn(&WorkerId) -> bool| {
+            let open = |v: &&WorkerId| round.yes.contains(v) || (!lied.contains(v) && may(v));
+            voters.iter().filter(open).count()
+        };
+        let refused = |v: &WorkerId| round.no.contains(v);
+        let reason = if count(&|v| !refused(v) && !round.lost.contains(v)) >= quorum {
+            return Vec::new();
+        } else if count(&|v| !refused(v)) < quorum {
+            StopReason::Superseded
+        } else if reach < quorum {
+            StopReason::OutOfReach
+        } else if std::mem::replace(unconfirmed, true) {
+            return Vec::new();
+        } else {
+            return vec![Output::Event(HoldEvent::Unconfirmed { token })];
+        };
+        let then = self.after_failure();
+        self.stop(token, reason, then)
+    }
+}

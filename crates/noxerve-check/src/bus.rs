@@ -330,6 +330,8 @@ enum Ev {
     /// The links of a client found no way to a voter for a request of this
     /// round.
     NoWay(WorkerId, WorkerId, RoundId),
+    /// A client's link to a voter closed.
+    LinkClosed(WorkerId, WorkerId),
     Wake(WorkerId),
     /// A client's next hold round.
     Round(WorkerId),
@@ -563,10 +565,8 @@ impl Bus {
                     .with_step(2)
                     .with_retry(4)
                     .with_resend(2)
-                    .with_renew(10)
             })
-            .and_then(|c| c.with_confirm(5, 40))
-            .expect("valid hold rounds");
+            .expect("voters");
         let register = RegisterConfig::majority(servers.clone()).expect("servers");
         let mut bus = Self {
             p,
@@ -833,7 +833,8 @@ impl Bus {
     /// A client's hold round.
     fn on_round(&mut self, id: WorkerId) {
         let Some(c) = self.client(id) else { return };
-        let out = c.candidate.tick();
+        let mut out = c.candidate.tick();
+        out.extend(c.candidate.heartbeat());
         self.outputs(id, out);
         self.next_round(id);
         self.wake_client(id);
@@ -947,6 +948,7 @@ impl Bus {
                     self.tenures[i].reason = Some(reason);
                 }
             }
+            HoldEvent::Unconfirmed { .. } => {}
             HoldEvent::HandedOver {
                 token,
                 successor,
@@ -1110,6 +1112,7 @@ impl Bus {
                     return;
                 };
                 if !node.up {
+                    self.lost(from, to, &msg);
                     return;
                 }
                 if node.paused_until > self.now {
@@ -1132,6 +1135,17 @@ impl Bus {
                 }
                 let Some(c) = self.client(id) else { return };
                 let out = c.candidate.unreachable(voter, round);
+                self.outputs(id, out);
+            }
+            Ev::LinkClosed(id, voter) => {
+                let node = &self.nodes[&id];
+                if node.paused_until > self.now {
+                    let t = node.paused_until;
+                    self.at(t, Ev::LinkClosed(id, voter));
+                    return;
+                }
+                let Some(c) = self.client(id) else { return };
+                let out = c.candidate.link_closed(voter);
                 self.outputs(id, out);
             }
             Ev::Wake(id) => {
@@ -1222,8 +1236,13 @@ impl Bus {
                     );
                 } else if self.nodes[&client].paused_until <= self.now {
                     self.log(format_args!("suspect {client}"));
+                    let all = self.servers().into_iter().collect();
                     let c = self.client(client).unwrap();
-                    let out = c.candidate.suspected();
+                    // A client that hears no voter may be told as well that
+                    // all of them are out of reach.
+                    let mut out = c.candidate.voters_out_of_reach(all);
+                    out.extend(c.candidate.voters_out_of_reach(Default::default()));
+                    out.extend(c.candidate.suspected());
                     self.outputs(client, out);
                     self.wake_client(client);
                 }
@@ -1951,8 +1970,8 @@ impl Bus {
                 }
             }
             // A tenure asked for once healed ends only when its holder gives
-            // the hold up, or with the run: no holder is superseded,
-            // suspected or left unconfirmed once membership is right. (A
+            // the hold up, or with the run: no holder is superseded or out
+            // of its voters' reach once membership is right. (A
             // grant asked for before may complete after healing under an
             // epoch already superseded, or with a majority that healing
             // left out; its holder stops, and asks again. A handed epoch is

@@ -36,7 +36,8 @@ impl HoldCandidate {
 
     /// Stops counting the votes signed by `key`, whose owner a proof shows
     /// to have lied: those to come, and the one it gave in the round under
-    /// way, which goes on from the votes left. Certificates are checked
+    /// way, which goes on from the votes left. A holder asks the others, and
+    /// stops if they are no quorum. Certificates are checked
     /// without its votes.
     pub fn evict(&mut self, key: VoterKey) -> Vec<Output> {
         if !self.evicted.insert(key) {
@@ -50,12 +51,18 @@ impl HoldCandidate {
             self.pending = None;
         }
         let liar = self.config.scheme.owner(&key);
+        // A holder needs a quorum of voters that did not lie: it asks them.
+        let mut out = match self.state {
+            State::Holding { confirm: None, .. } => self.start_confirm(),
+            _ => Vec::new(),
+        };
         let Some(round) = self.round_mut() else {
-            return Vec::new();
+            return out;
         };
         round.yes.remove(&liar);
         round.votes.retain(|v| v.seal.key != key);
-        self.tally(false)
+        out.extend(self.tally(false));
+        out
     }
 
     /// Whether `certificate` shows that a quorum of this hold's voters,
@@ -82,10 +89,20 @@ impl HoldCandidate {
         votes.any(|v| self.evicted.contains(&v.key))
     }
 
+    /// Takes in that `voter` gave no vote in the round under way, as it
+    /// votes in another voter set: the round goes on without it.
+    pub fn abstains(&mut self, voter: WorkerId) -> Vec<Output> {
+        match self.round_mut().map(|r| r.id) {
+            Some(round) => self.unreachable(voter, round),
+            None => Vec::new(),
+        }
+    }
+
     /// Takes in that the request of `round` did not reach `voter`: no way
     /// to it opened. An attempt or a handover ends once too few voters have
-    /// voted or still can. Another round is not concerned, and neither is a
-    /// plain release, which goes on until a quorum took it.
+    /// voted or still can, and a hold is unconfirmed or ends. Another round
+    /// is not concerned, and neither is a plain release, which goes on until
+    /// a quorum took it.
     pub fn unreachable(&mut self, voter: WorkerId, round: RoundId) -> Vec<Output> {
         let current = match &mut self.state {
             State::PreVote { round }
@@ -93,6 +110,10 @@ impl HoldCandidate {
             | State::Releasing {
                 round,
                 successor: Some(_),
+                ..
+            }
+            | State::Holding {
+                confirm: Some(round),
                 ..
             } => round,
             _ => return Vec::new(),
