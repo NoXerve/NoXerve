@@ -107,6 +107,8 @@ impl Membership {
     pub fn tick(&mut self) -> Output {
         self.init();
         self.round += 1;
+        let before = self.round - 1;
+        self.recent.retain(|_, &mut round| round >= before);
         if self.join.as_ref().is_some_and(|j| self.round >= j.retry_at) {
             self.retry_join();
         }
@@ -357,12 +359,13 @@ impl Membership {
 
     /// Probes `member` now, out of turn, because this member waits for an
     /// answer of it: who waits need not wait for a turn, nor for the news
-    /// from another. It is a probe like any other. Nothing is sent while
-    /// one runs already, or to a suspect, which its observers probe.
+    /// from another. It is a probe like any other, but asks twice as many
+    /// helpers. Nothing is sent while one runs already, or to a suspect,
+    /// which its observers probe.
     pub fn check_on(&mut self, member: WorkerId) -> Output {
         let alive = self.members.get(&member);
         if !self.left && alive.is_some_and(|r| r.status == Status::Alive) {
-            self.probe(member);
+            self.probe(member, true);
         }
         self.take_output()
     }
@@ -505,6 +508,7 @@ impl Membership {
         r.beat_at = r.incarnation;
         self.progress += 1;
         self.last_fresh = round;
+        self.recent.insert(from, round);
         self.last_heard = Some(from);
         self.unanswered = 0;
         self.hears_nobody = false;

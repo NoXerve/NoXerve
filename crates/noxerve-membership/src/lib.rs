@@ -252,6 +252,9 @@ pub struct Membership {
     progress: u64,
     /// The round of the latest fresh heartbeat.
     last_fresh: u64,
+    /// The members whose fresh heartbeats came in this round and the one
+    /// before, with the round of the latest.
+    recent: BTreeMap<WorkerId, u64>,
     /// The member that sent the last fresh heartbeat.
     last_heard: Option<WorkerId>,
     /// How many of this member's own probes in a row ended without an
@@ -351,6 +354,7 @@ impl Membership {
             round: 0,
             progress: 0,
             last_fresh: 0,
+            recent: BTreeMap::new(),
             last_heard: None,
             unanswered: 0,
             hears_nobody: false,
@@ -547,6 +551,15 @@ impl Membership {
     /// ordered by ID.
     pub fn members(&self) -> impl Iterator<Item = Member<'_>> {
         self.members.iter().map(|(&id, r)| member(id, r))
+    }
+
+    /// The members that surely lived a moment ago: a fresh heartbeat came
+    /// from each in this round or the one before, and it is in the view and
+    /// not suspected. They are few, however large the view is.
+    pub fn heard_lately(&self) -> impl Iterator<Item = WorkerId> {
+        let well =
+            |id: &WorkerId| (self.members.get(id)).is_some_and(|r| r.status == Status::Alive);
+        self.recent.keys().copied().filter(well)
     }
 
     /// The members of the view that are suspected now, ordered by ID.
