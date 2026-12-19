@@ -320,7 +320,8 @@ fn a_probe_without_controls_accuses_nobody_and_raises_local_health() {
     // A late answer to the first probe brings no suspicion.
     let health = m.local_health();
     let out = m.receive(target, ack(100, seq));
-    assert!(out.events.is_empty());
+    // Hearing it ends the degradation: a change of reach, and nothing else.
+    assert_eq!(out.events, vec![Event::Reach]);
     assert!(m.local_health() <= health);
 }
 
