@@ -16,6 +16,8 @@
 //! - R10 epoch counter: [`epoch`], in seeded runs of three replicas and
 //!   three clients over a network that loses, duplicates and reorders
 //!   messages, with restarts that keep or lose state, and partitions.
+//! - Reconciliation, which R1's deltas travel by: digests, pieces, what a
+//!   copy covers, and the exchange ([`noxerve_replication::reconcile`]).
 //!
 //! Placement (R5) and fan-out trees (R6) are tested in `noxerve-placement`.
 //! Inputs come from small ranges so that ties and collisions are frequent;
@@ -33,6 +35,9 @@ use proptest::prelude::*;
 mod epochs;
 mod generators;
 mod merge;
+mod reconcile;
+#[path = "../reconcile_net/mod.rs"]
+mod reconcile_net;
 mod stamps;
 
 use generators::{map_entry, map_from, map_join, stamp};

@@ -17,7 +17,7 @@
 )]
 
 use gungraun::prelude::*;
-use noxerve_bench::{datatype, frame, map, placement, register};
+use noxerve_bench::{datatype, frame, map, placement, reconcile, register};
 use std::hint::black_box;
 
 #[library_benchmark]
@@ -148,6 +148,40 @@ library_benchmark_group!(
     benchmarks = [map_merge, map_delta, map_delta_since]
 );
 
+// The content is not dropped: that would count with the operation.
+
+#[library_benchmark]
+#[bench::entries_1000(args = (1000), setup = reconcile::content)]
+#[bench::entries_100000(args = (100000), setup = reconcile::content)]
+fn reconcile_write(mut input: reconcile::Input) -> bool {
+    let wrote = black_box(reconcile::write(black_box(&mut input)));
+    std::mem::forget(input);
+    wrote
+}
+
+#[library_benchmark]
+#[bench::entries_1000(args = (1000), setup = reconcile::content)]
+#[bench::entries_100000(args = (100000), setup = reconcile::content)]
+fn reconcile_digest(input: reconcile::Input) -> u64 {
+    let digest = black_box(reconcile::digest(black_box(&input)));
+    std::mem::forget(input);
+    digest.count
+}
+
+#[library_benchmark]
+#[bench::entries_1000(args = (1000), setup = reconcile::content)]
+#[bench::entries_100000(args = (100000), setup = reconcile::content)]
+fn reconcile_cut(input: reconcile::Input) -> usize {
+    let parts = black_box(reconcile::cut(black_box(&input)));
+    std::mem::forget(input);
+    parts
+}
+
+library_benchmark_group!(
+    name = reconcile_group,
+    benchmarks = [reconcile_write, reconcile_digest, reconcile_cut]
+);
+
 #[library_benchmark]
 #[bench::three_replicas(setup = register::cluster)]
 fn register_write(mut cluster: register::Cluster) -> bool {
@@ -215,6 +249,7 @@ main!(
     library_benchmark_groups = placement_group,
     datatype_group,
     map_group,
+    reconcile_group,
     register_group,
     frame_group
 );

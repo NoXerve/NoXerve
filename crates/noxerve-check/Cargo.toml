@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+noxerve-machine.workspace = true
 noxerve-placement.workspace = true
 noxerve-replication.workspace = true
 # The models sign hold answers with a keyed hash: cheap, and as unforgeable

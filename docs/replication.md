@@ -783,7 +783,7 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 - **Premises in the runtime library:** register calls that return the tag of the value they read or stored, `map` writes that name it and report a supersession to their caller, in the WIT and the SDK; the `premise` field of `map` entries in frames, with its vectors in `state.json`; and a check that the premises named for one key come from one register.
 - **`counter` and `set`,** coordination-free like `map`.
 - **Moving a register or a hold to a new replica set** when the view changes, with its value carried over, through a step that a majority of the old set accepts at the key's epoch counter; today a register's pinned set and the hold's voters are fixed, and the epoch only fences clients and orders tokens. A key whose set keeps a majority of workers gone for good waits until they come back.
-- **Finer digests for large maps:** a tree of buckets, so a sync sends only the entries that differ.
+- **Maps of any size:** [reconciliation](foundations.md#r14-reconciliation) in place of the 64 buckets, so that a sync sends only the entries that differ, in messages of at most 64 KiB, and a worker that joins takes the map from several others. The object and its exchange are built, without I/O; the runtime library does not use them yet.
 - **The protocol specification,** which fixes the messages above.
 
 References: Gifford's weighted voting (1979), leases (Gray and Cheriton, 1989), pre-vote (Ongaro, 2014), ABD (Attiya, Bar-Noy and Dolev, 1995), linearizability checking (Wing and Gong, 1993; Lowe, 2017), CRDTs (Shapiro et al., 2011), delta-state CRDTs (Almeida, Shoker and Baquero, 2018), Dynamo anti-entropy (2007), EPaxos (2013), CASPaxos (2018), fencing (Kleppmann, 2016).

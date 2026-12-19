@@ -27,6 +27,12 @@
     "place_3.n_3000": 1973532,
     "place_on_3.n_1000": 2678433,
     "rank_all.n_1000": 1128561,
+    "reconcile_cut.entries_1000": 87852,
+    "reconcile_cut.entries_100000": 141760,
+    "reconcile_digest.entries_1000": 2462,
+    "reconcile_digest.entries_100000": 4268,
+    "reconcile_write.entries_1000": 3135,
+    "reconcile_write.entries_100000": 3711,
     "register_compare_and_set.three_replicas": 8311,
     "register_read.three_replicas": 4153,
     "register_write.three_replicas": 7633
