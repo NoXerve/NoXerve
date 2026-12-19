@@ -18,6 +18,7 @@
 | [sdk.md](sdk.md) | The Rust SDK: writing a service with `noxerve::service!`, callables, state, storage, logging, and how it helps with the service rules |
 | [protocol.md](protocol.md) | The NoXerve protocol, version 0 (draft): peer IDs, links (QUIC, Unix sockets) and frames, NoxDataType payloads, placement, tags and quorums, `.nox` packages with their signatures and revocation lists, frames between workers and clients, admission and joining, with test vectors in `spec/vectors/` |
 | [security.md](security.md) | Threat model and fault bounds, link security, sandboxing, capabilities, package signatures, and the hardening list: what bears on safety and is not yet enforced |
+| [benchmarks.md](benchmarks.md) | What NoXerve measures and how: every metric with its definition, limit and status, the rules of measuring, declared growths, balance, trade-offs, and what is not measured yet |
 | [runbook.md](runbook.md) | Operating a group: joining, a worker lost, a partition healed, amnesia recovery, growing the group, reading `is_degraded()` |
 | [roadmap.md](roadmap.md) | What exists, what is next |
 | [style.md](style.md) | The README, docs and diagram layout every NoXerve repository uses |
