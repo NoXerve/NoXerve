@@ -182,9 +182,7 @@ impl PartsModel {
         let cuts = (1..=self.workers).filter(spared).map(Some);
         cuts.chain([None]).all(|cut| {
             let mut w = w.clone();
-            for run in &mut w.runs {
-                *run = Run::Killed;
-            }
+            w.runs.fill(Run::Killed);
             w.net.retain(|(_, e)| e.from < RUNNERS);
             let probe = self.tasks.len();
             self.start(&mut w, probe, true);
