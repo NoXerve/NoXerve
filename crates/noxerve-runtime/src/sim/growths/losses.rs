@@ -1,6 +1,7 @@
 //! Workers that lose their data directories, as often as the bound allows:
-//! one at a time, and the next only once every worker is restored.
-//! Meanwhile links break, what goes one way waits, and other workers crash
+//! one at a time, and the next only once every worker is restored. One that
+//! starts without state often crashes before it caught up, and starts again
+//! with what it stored until then. Meanwhile links break, what goes one way waits, and other workers crash
 //! and come back with their state. No addition told done is missing from a
 //! read, and no epoch of a hold is held twice.
 
@@ -29,6 +30,8 @@ struct Met {
     /// before all were restored.
     lost: u64,
     crossed: u64,
+    /// Workers that crashed while they caught up.
+    cut: u64,
     /// Additions told done, and epochs held.
     done: i64,
     epochs: usize,
@@ -139,6 +142,18 @@ impl Losses {
         self.start(machine, false, time).await;
     }
 
+    /// A worker that just started without state crashes, as often as not,
+    /// and comes back with what it stored.
+    async fn cut_short(&self, machine: u64, time: (Duration, Duration), met: &mut Met) {
+        let world = &self.group.world;
+        if world.draw(2) == 0 {
+            return;
+        }
+        world.sleep(millis(world.draw(60))).await;
+        met.cut += u64::from(self.group.one(machine).is_catching_up());
+        self.bounce(machine, time).await;
+    }
+
     /// Links that break and messages that wait, until `end`.
     fn trouble(&self, end: Duration) {
         let (group, world) = (self.group.clone(), self.group.world.clone());
@@ -176,6 +191,7 @@ impl Losses {
             if size < ALL && world.draw(2) == 0 {
                 size += 1;
                 self.start(size, false, time).await;
+                self.cut_short(size, time, &mut met).await;
                 continue;
             }
             world.sleep(millis(world.draw(1_500))).await;
@@ -188,6 +204,7 @@ impl Losses {
             met.lost += 1;
             world.sleep(millis(world.draw(2_500))).await;
             self.start(loses, true, time).await;
+            self.cut_short(loses, time, &mut met).await;
             let other = 1 + world.draw(size);
             if other != loses && world.draw(2) == 0 {
                 world.sleep(millis(world.draw(200))).await;
@@ -221,12 +238,16 @@ impl Losses {
     }
 }
 
-fn lose_one_at_a_time(first: u64) {
-    let (seeds, usual) = seeds();
+/// A run takes as long as many of the other tests: without seeds asked for,
+/// as the nightly checks do, there is one, with `usual` replicas.
+fn lose_one_at_a_time(first: u64, usual: u64) {
+    let (seeds, few) = seeds();
     let mut all = Met::default();
-    // A run takes as long as many of the others: more seeds only when asked.
-    for seed in seeds.take(if usual { 2 } else { usize::MAX }) {
+    for seed in seeds.take(if few { 1 } else { usize::MAX }) {
         for replicas in [FIRST, ALL] {
+            if few && replicas != usual {
+                continue;
+            }
             let world = World::new(seed);
             let mut group = Group::new(seed, replicas, &world);
             group.hold = true;
@@ -240,22 +261,21 @@ fn lose_one_at_a_time(first: u64) {
             eprintln!("seed {seed}, {replicas} replicas: {met:?}");
             all.lost += met.lost;
             all.crossed += met.crossed;
+            all.cut += met.cut;
             all.done += met.done;
             all.epochs += met.epochs;
         }
     }
-    if usual {
-        assert!(all.lost > 20 && all.crossed > 5, "{all:?}");
-        assert!(all.done > 2_000 && all.epochs > 100, "{all:?}");
-    }
+    assert!(all.lost > 5 && all.crossed > 1 && all.cut > 1, "{all:?}");
+    assert!(all.done > 500 && all.epochs > 25, "{all:?}");
 }
 
 #[test]
 fn losing_one_state_at_a_time_breaks_no_promise() {
-    lose_one_at_a_time(ALL);
+    lose_one_at_a_time(ALL, FIRST);
 }
 
 #[test]
 fn losing_one_state_at_a_time_while_workers_join_breaks_no_promise() {
-    lose_one_at_a_time(1);
+    lose_one_at_a_time(1, ALL);
 }

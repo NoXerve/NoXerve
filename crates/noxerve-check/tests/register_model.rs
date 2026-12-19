@@ -421,19 +421,19 @@ fn random_runs_of_growth_from_three_to_five_are_linearizable() {
 /// A replica loses its state while a key's set grows from two to three: it
 /// may be one that sealed, whose copy of the record the next growth finds,
 /// or one the install reached, which recovers on the new set. Every order
-/// runs with the nightly protocol checks; the walks from three to five
-/// replicas above also lose a replica's state.
+/// for one client runs with the nightly protocol checks. With two clients
+/// they are too many, and the walks below go through them.
 #[test]
 fn a_growth_outlives_a_loss_of_state() {
     if nightly().is_none() {
         return;
     }
     check(
-        "a key used by two, a write and a read, one loss of state",
+        "a key used by two, a write and then a read, one loss of state",
         RegisterModel {
             old: Some(2),
-            max_number: 1,
-            ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], 1, 1)
+            max_number: 2,
+            ..RegisterModel::new([vec![Script::Write, Script::Read]], 1, 1)
         },
         &["every operation completes", "a recovery completes"],
     );

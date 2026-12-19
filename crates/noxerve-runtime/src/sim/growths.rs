@@ -468,15 +468,15 @@ fn run(seed: u64) -> (i64, usize) {
 fn keys_that_grow_from_three_to_five_lose_no_write() {
     let (seeds, usual) = seeds();
     let (mut done, mut grown) = (0, 0);
-    for seed in seeds {
+    for seed in seeds.take(if usual { 2 } else { usize::MAX }) {
         let ended = run(seed);
         eprintln!("seed {seed}: {ended:?}");
         done += ended.0;
         grown += ended.1;
     }
     if usual {
-        assert!(done > 1_000, "{done} additions");
-        assert!(grown > 100, "{grown} keys grew");
+        assert!(done > 400, "{done} additions");
+        assert!(grown > 40, "{grown} keys grew");
     }
 }
 

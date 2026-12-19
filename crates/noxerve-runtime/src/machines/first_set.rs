@@ -15,6 +15,10 @@
 //! another's view from a view it is in, as gossip spreads it. A first view
 //! is complete only once the member that admitted the worker has it in
 //! view, since the list it joined with comes back from there.
+//!
+//! The list a worker joins with may name one that went down and that no
+//! one has declared dead yet. The first view is complete with it as with
+//! any other, or once the worker hears that it is gone.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -367,10 +371,16 @@ impl World {
                 let answered = n.by == who && self.views(who, id);
                 // Workers cut off from each other meet again.
                 let met = self.links == Links::Mended && n.pins.universe().contains(&who);
-                if !other.down && !self.views(id, who) && (joins || answered || told || met) {
+                // Only a list still names one that is down.
+                let listed = n.listed.contains(&who);
+                let heard = match other.down {
+                    true => listed,
+                    false => joins || answered || told || met,
+                };
+                if !self.views(id, who) && heard {
                     steps.push(Step::Enter { at: id, who });
                 }
-                if other.down && self.views(id, who) {
+                if other.down && (self.views(id, who) || listed) {
                     steps.push(Step::Leave { at: id, who });
                 }
                 let waits = n.pins.is_catching_up()
@@ -506,6 +516,7 @@ impl World {
             Step::Leave { at, who } => {
                 let mut view = w.up[&at].pins.view();
                 view.retain(|&v| v != who);
+                w.node(at).listed.retain(|&l| l != who);
                 w.input(at, Input::Gone(who));
                 w.input(at, Input::View(view));
             }

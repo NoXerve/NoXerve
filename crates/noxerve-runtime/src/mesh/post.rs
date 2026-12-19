@@ -562,4 +562,52 @@ mod tests {
             }
         }
     }
+
+    /// A certificate carries every move since the first voter set, and each
+    /// seal at most one open tenure for each voter of its set. A hold whose
+    /// set grew through every odd size up to 15 still fits one frame.
+    #[test]
+    fn a_frame_carries_the_moves_of_a_hold() {
+        use noxerve_replication::hold::{Ballot, Holder, MoveCertificate, SealedState, Tenure};
+        let ids = |n: u64| (0..n).map(|i| u64::MAX - i).collect::<Vec<WorkerId>>();
+        let tenure = Tenure {
+            token: noxerve_replication::Stamp {
+                epoch: u64::MAX,
+                sequence: u64::MAX,
+            },
+            holder: Holder {
+                worker: u64::MAX,
+                incarnation: u64::MAX,
+            },
+        };
+        let grown = |from: u64| MoveCertificate {
+            ballot: Ballot {
+                round: u64::MAX,
+                mover: u64::MAX,
+            },
+            from: ids(from),
+            to: ids(from + 2),
+            seals: (0..from / 2 + 1)
+                .map(|_| noxerve_replication::hold::MoveSeal {
+                    key: [0xff; 32],
+                    trust: u64::MAX,
+                    state: SealedState {
+                        highest: tenure.token,
+                        holder: Some(tenure.holder),
+                        released: true,
+                        open: vec![tenure; from as usize],
+                    },
+                    signature: [0xff; 64],
+                })
+                .collect(),
+        };
+        let moves: Vec<MoveCertificate> = (1..15).step_by(2).map(grown).collect();
+        let frame = Frame::Hold(HoldFrame {
+            name: "a".repeat(64),
+            key: None,
+            message: HoldMessage::Moved(crate::hold::chain_to_wire(&moves)),
+        });
+        let bytes = wire::encode(&frame).unwrap().len();
+        assert!(bytes <= MAX_FRAME / 8, "{bytes} bytes");
+    }
 }

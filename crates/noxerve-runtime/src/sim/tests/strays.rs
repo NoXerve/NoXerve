@@ -18,6 +18,34 @@ const KEYS: u8 = 40;
 /// How many runs a test makes, each from a seed of its own.
 const RUNS: u64 = 3;
 
+/// What went wrong, by keys: a key counts once in each.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Wrong {
+    /// The write was not told done.
+    unwritten: usize,
+    /// A read ended without the write that was told done.
+    lost: usize,
+    /// A read failed.
+    unread: usize,
+}
+
+impl Wrong {
+    /// Counts a key: whether its write was told done, and its reads.
+    fn count(&mut self, done: bool, reads: &[Read]) {
+        self.unwritten += usize::from(!done);
+        self.lost += usize::from(done && reads.contains(&Read::Missed));
+        self.unread += usize::from(reads.contains(&Read::Failed));
+    }
+}
+
+/// How a read ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    Found,
+    Missed,
+    Failed,
+}
+
 /// The groups of these tests: a worker per machine, with one register.
 #[derive(Clone)]
 struct Strays {
@@ -108,20 +136,32 @@ impl Strays {
         matches!(put.await, Ok(Swap::Done))
     }
 
-    /// Whether worker `machine` reads what was written to key `k`.
-    async fn reads(&self, machine: u64, k: u8) -> bool {
+    /// Worker `machine` reads what was written to key `k`.
+    async fn reads(&self, machine: u64, k: u8) -> Read {
         let read = self.one(machine).register("sums").unwrap().get(&[k]).await;
-        matches!(read, Ok(Some(r)) if r.value == Value::Int(7))
+        match read {
+            Ok(Some(r)) if r.value == Value::Int(7) => Read::Found,
+            Ok(_) => Read::Missed,
+            Err(_) => Read::Failed,
+        }
+    }
+
+    /// Every worker up to `last` reads key `k`.
+    async fn all_read(&self, last: u64, k: u8) -> Vec<Read> {
+        let mut reads = Vec::new();
+        for m in 1..=last {
+            reads.push(self.reads(m, k).await);
+        }
+        reads
     }
 }
 
-/// Runs `scenario` from several seeds; it gives how many of its keys went
-/// wrong.
-fn expect_none<F>(scenario: fn(Strays) -> F)
+/// Runs `scenario` from several seeds, and adds up what went wrong.
+fn all_runs<F>(scenario: fn(Strays) -> F) -> Wrong
 where
-    F: Future<Output = usize> + Send + 'static,
+    F: Future<Output = Wrong> + Send + 'static,
 {
-    let mut wrong = 0;
+    let mut all = Wrong::default();
     for seed in 1..=RUNS {
         let world = World::new(seed);
         let group = Strays {
@@ -129,28 +169,41 @@ where
             world: world.clone(),
             up: Arc::default(),
         };
-        wrong += world.run(scenario(group));
+        let wrong = world.run(scenario(group));
+        all.unwritten += wrong.unwritten;
+        all.lost += wrong.lost;
+        all.unread += wrong.unread;
     }
-    let all = RUNS * u64::from(KEYS);
-    assert!(wrong == 0, "{wrong} of {all} keys went wrong");
+    let keys = RUNS * u64::from(KEYS);
+    eprintln!("of {keys} keys went wrong: {all:?}");
+    all
+}
+
+/// No key goes wrong in any run of `scenario`.
+fn expect_none<F>(scenario: fn(Strays) -> F)
+where
+    F: Future<Output = Wrong> + Send + 'static,
+{
+    let wrong = all_runs(scenario);
+    assert!(wrong == Wrong::default(), "keys went wrong: {wrong:?}");
 }
 
 /// Two workers, then four. Worker 1 alone pinned each key to the first two.
 /// Worker 3 writes it while worker 2 is slow to hear of it, and worker 1
 /// reads it.
-async fn a_growth(g: Strays) -> usize {
+async fn a_growth(g: Strays) -> Wrong {
     g.start(1).await;
     g.start(2).await;
     g.uses_alone(1).await;
     g.start(3).await;
     g.start(4).await;
-    let mut wrong = 0;
+    let mut wrong = Wrong::default();
     for k in 0..KEYS {
         g.world.cut(3, 2);
         let done = g.puts(3, k).await;
         let read = g.reads(1, k).await;
         g.world.heal(3, 2);
-        wrong += usize::from(done && !read);
+        wrong.count(done, &[read]);
         g.world.sleep(millis(500)).await;
     }
     wrong
@@ -158,7 +211,7 @@ async fn a_growth(g: Strays) -> usize {
 
 /// Three workers, then five. Worker 1 alone pinned each key to the first
 /// three, and then worker 2 loses its state.
-async fn a_recovery(g: Strays) -> usize {
+async fn a_recovery(g: Strays) -> Wrong {
     for m in 1..=3 {
         g.start(m).await;
     }
@@ -168,14 +221,10 @@ async fn a_recovery(g: Strays) -> usize {
     }
     g.crash(2);
     g.start_from(2, "empty").await;
-    let mut wrong = 0;
+    let mut wrong = Wrong::default();
     for k in 0..KEYS {
         let done = g.puts(4, k).await;
-        let mut all = true;
-        for m in 1..=5 {
-            all &= g.reads(m, k).await;
-        }
-        wrong += usize::from(done && !all);
+        wrong.count(done, &g.all_read(5, k).await);
     }
     wrong
 }
@@ -183,7 +232,7 @@ async fn a_recovery(g: Strays) -> usize {
 /// Worker 1 alone pinned each key to the first three of five workers, and
 /// worker 2 alone to a set of the first four. Everyone is up, and a key
 /// counts that no worker can read in the end.
-async fn two_strays(g: Strays) -> usize {
+async fn two_strays(g: Strays) -> Wrong {
     for m in 1..=3 {
         g.start(m).await;
     }
@@ -191,7 +240,7 @@ async fn two_strays(g: Strays) -> usize {
     g.start(4).await;
     g.uses_alone(2).await;
     g.start(5).await;
-    let mut wrong = 0;
+    let mut wrong = Wrong::default();
     for k in 0..KEYS {
         let mut read = false;
         for _ in 0..3 {
@@ -201,7 +250,7 @@ async fn two_strays(g: Strays) -> usize {
             }
             g.world.sleep(millis(2_000)).await;
         }
-        wrong += usize::from(!read);
+        wrong.unread += usize::from(!read);
     }
     wrong
 }
@@ -209,35 +258,34 @@ async fn two_strays(g: Strays) -> usize {
 /// Worker 1 alone pinned each key to the first three of four workers. Every
 /// key is written and read, and then worker 4 goes down: the others are up,
 /// three replicas or two of three for every key.
-async fn one_down(g: Strays) -> usize {
+async fn one_down(g: Strays) -> Wrong {
     for m in 1..=3 {
         g.start(m).await;
     }
     g.uses_alone(1).await;
     g.start(4).await;
-    let mut wrong = 0;
+    let mut done = Vec::new();
     for k in 0..KEYS {
-        wrong += usize::from(!g.puts(4, k).await);
-        for m in 1..=4 {
-            g.reads(m, k).await;
-        }
+        done.push(g.puts(4, k).await);
+        g.all_read(4, k).await;
     }
     g.world.sleep(millis(10_000)).await;
     g.crash(4);
     g.world.sleep(millis(10_000)).await;
-    for k in 0..KEYS {
-        let mut all = true;
-        for m in 1..=3 {
-            all &= g.reads(m, k).await;
-        }
-        wrong += usize::from(!all);
+    let mut wrong = Wrong::default();
+    for (k, done) in (0..KEYS).zip(done) {
+        wrong.count(done, &g.all_read(3, k).await);
     }
     wrong
 }
 
+/// No write is lost. Some are not told done: worker 3 cannot reach worker
+/// 2, and worker 1's replica does not count in the key's set yet, as in
+/// [`a_stray_replica_never_counts`].
 #[test]
 fn a_growth_does_not_revive_a_stray_first_set() {
-    expect_none(a_growth);
+    let wrong = all_runs(a_growth);
+    assert!(wrong.lost == 0 && wrong.unread == 0, "{wrong:?}");
 }
 
 #[test]
