@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use ed25519_dalek::SigningKey;
 use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
-    Certificate, CertificateError, Fence, FenceRefusal, HoldReply, Holder, Instance, Proof,
-    Refusal, RoundId, Scheme, SignedReply, SignedVote, Signer, VoteSeal, VoterSet, answer_message,
+    Ballot, Certificate, CertificateError, Faults, Fence, FenceRefusal, HoldReply, Holder,
+    Instance, MoveCertificate, MoveOf, MoveSeal, Proof, Refusal, RoundId, Scheme, SealedState,
+    SignedReply, SignedVote, Signer, Tenure, VoteSeal, VoterSet, answer_message, move_message,
     vote_message, worker_of_key,
 };
 use serde_json::{Value as Json, json};
@@ -62,11 +63,123 @@ fn seal_json(s: &VoteSeal) -> Json {
 }
 
 fn certificate_json(c: &Certificate) -> Json {
-    json!({
+    let mut out = json!({
         "token": token_json(c.token),
         "holder": holder_json(c.holder),
         "votes": c.votes.iter().map(seal_json).collect::<Vec<_>>(),
+    });
+    if !c.moves.is_empty() {
+        out["moves"] = c.moves.iter().map(move_json).collect();
+    }
+    out
+}
+
+fn move_json(m: &MoveCertificate) -> Json {
+    let seals = m.seals.iter().map(|s| {
+        let open = s.state.open.iter();
+        let open =
+            open.map(|t| json!({ "token": token_json(t.token), "holder": holder_json(t.holder) }));
+        json!({
+            "key": hex(&s.key),
+            "trust": s.trust,
+            "highest": token_json(s.state.highest),
+            "holder": s.state.holder.map(holder_json),
+            "released": s.state.released,
+            "open": open.collect::<Vec<_>>(),
+            "signature": hex(&s.signature),
+        })
+    });
+    json!({
+        "ballot": { "round": m.ballot.round, "mover": m.ballot.mover },
+        "from": m.from,
+        "to": m.to,
+        "seals": seals.collect::<Vec<_>>(),
     })
+}
+
+/// The workers whose keys are `keys`, in ascending order.
+fn workers(keys: &[u8]) -> Vec<u64> {
+    let mut out: Vec<u64> = keys.iter().map(|&i| worker_of_key(&key(i).key())).collect();
+    out.sort_unstable();
+    out
+}
+
+/// The move of the hold from the workers of `from` to those of `to`, sealed
+/// by `seals`: voters, each with what it says of its epochs.
+fn moved(from: &[u8], to: &[u8], seals: &[(u8, SealedState)]) -> MoveCertificate {
+    let (from, to) = (workers(from), workers(to));
+    let ballot = Ballot {
+        round: 2,
+        mover: from[0],
+    };
+    let of = MoveOf {
+        instance: &instance(),
+        ballot,
+        from: &from,
+        to: &to,
+    };
+    let seals = (seals.iter())
+        .map(|(i, state)| MoveSeal::sign(of, 0, state.clone(), &key(*i)))
+        .collect();
+    MoveCertificate {
+        ballot,
+        from,
+        to,
+        seals,
+    }
+}
+
+/// What a voter says that granted epoch `epoch` to `to`.
+fn granted(epoch: u64, to: Holder) -> SealedState {
+    SealedState {
+        highest: token(epoch),
+        holder: Some(to),
+        ..SealedState::default()
+    }
+}
+
+/// Moves from the voters 1 to 3 to 1 to 3, 8 and 9, each with a name.
+fn moves() -> Vec<(&'static str, MoveCertificate)> {
+    let (a, b) = (holder(66, 1), holder(77, 2));
+    let (old, new) = ([1, 2, 3], [1, 2, 3, 8, 9]);
+    let raced = SealedState {
+        highest: token(5),
+        released: true,
+        open: vec![Tenure {
+            token: token(4),
+            holder: a,
+        }],
+        ..SealedState::default()
+    };
+    let let_go = SealedState {
+        released: true,
+        ..granted(4, a)
+    };
+    let mut forged = moved(&old, &new, &[(1, granted(4, a)), (2, granted(4, a))]);
+    forged.seals[1].state.highest = token(9);
+    vec![
+        (
+            "two of three voters granted epoch 4",
+            moved(&old, &new, &[(1, granted(4, a)), (2, granted(4, a))]),
+        ),
+        (
+            "one voter's epoch was released, another granted none and names one that may be held",
+            moved(&old, &new, &[(2, let_go), (3, raced)]),
+        ),
+        (
+            "two voters that granted one epoch each, the later one the floor",
+            moved(&old, &new, &[(1, granted(4, a)), (3, granted(5, b))]),
+        ),
+        (
+            "one seal: too few",
+            moved(&old, &new, &[(1, granted(4, a))]),
+        ),
+        (
+            "a seal by a worker of the new set alone",
+            moved(&old, &new, &[(1, granted(4, a)), (8, granted(4, a))]),
+        ),
+        ("an epoch that the voter did not sign", forged),
+    ]
 }
 
 fn vote_json(v: &SignedVote) -> Json {
@@ -184,6 +297,22 @@ fn statements() -> Json {
         ),
         ("released", HoldReply::Released { round }),
         (
+            "confirmed, without a vote",
+            HoldReply::Confirmed {
+                round,
+                token: token(4),
+                holder: holder(a.worker, round.incarnation),
+            },
+        ),
+        (
+            "refused, the certificate is missing",
+            HoldReply::Refused {
+                round,
+                refusal: Refusal::Unproven,
+                highest: token(5),
+            },
+        ),
+        (
             "refused, behind",
             HoldReply::Refused {
                 round,
@@ -261,6 +390,57 @@ fn fence() -> Json {
         ("accept", Some("z"), token(5), certificate(5, b, &[1, 3])),
         ("accept", Some("w"), token(4), certificate(4, a, &[1, 2])),
     ];
+    fence_steps(steps)
+}
+
+/// A fence over `voters()`, as [`fence`] has it, while the hold moves to the
+/// voters 1 to 3, 8 and 9 after epoch 4.
+fn moved_fence() -> Json {
+    let (a, b) = (holder(66, 1), holder(77, 2));
+    let chain = vec![moves().remove(0).1];
+    let with = |c: Certificate, moves: &[MoveCertificate]| Certificate {
+        moves: moves.to_vec(),
+        ..c
+    };
+    let elsewhere = vec![moved(
+        &[8, 9],
+        &[1, 8, 9],
+        &[(8, granted(4, a)), (9, granted(4, a))],
+    )];
+    let new = [1, 8, 9];
+    fence_steps(vec![
+        ("accept", Some("a"), token(3), certificate(3, a, &[1, 2])),
+        // The new set's votes mean nothing without the moves, nor with
+        // moves of another set.
+        ("accept", Some("b"), token(5), certificate(5, b, &new)),
+        (
+            "accept",
+            Some("b"),
+            token(5),
+            with(certificate(5, b, &new), &elsewhere),
+        ),
+        // The moves alone raise no epoch: the holder's certificate of the
+        // old set, of the epoch before the move, comes after them.
+        (
+            "accept",
+            Some("c"),
+            token(6),
+            with(certificate(6, b, &[8, 9]), &chain),
+        ),
+        ("accept", Some("d"), token(4), certificate(4, a, &[2, 3])),
+        // The old set granted nothing above the floor.
+        ("accept", Some("e"), token(5), certificate(5, b, &[1, 2])),
+        (
+            "accept",
+            Some("e"),
+            token(5),
+            with(certificate(5, b, &new), &chain),
+        ),
+        ("accept", Some("f"), token(4), certificate(4, a, &[1, 2])),
+    ])
+}
+
+fn fence_steps(steps: Vec<(&str, Option<&str>, Stamp, Certificate)>) -> Json {
     let mut fence: Fence<String> = Fence::new(voters());
     let out: Vec<Json> = steps
         .into_iter()
@@ -314,7 +494,7 @@ fn generated() -> Json {
     });
     let pinned = voters();
     json!({
-        "about": "Signed statements of a hold, certificates, proofs and a sink's fence (docs/protocol.md, section 7.5). `keys`: Ed25519 keys from fixed seeds, with the worker id each names (section 2.4); voters 1 to 3 are the hold's, 8 and 9 are not. `instances`: the bytes that name a hold's instance in every statement. `statements`: votes and other answers of a voter, with the bytes signed and the signature; every vote and answer here is by the instance `org.example.jobs`/`scheduler`/`group` and trust epoch 0. `certificates`: certificates of that instance, each with its result when checked against the voters 1 to 3 (quorum 2): `ok`, `not-a-voter`, `repeated`, `bad-signature` or `too-few`. `proofs`: pairs of votes, whether each proves its key lied, and the key. `fence`: raises and effects on a sink's fence that pinned the voters 1 to 3, in order, each with its epoch, its certificate and the fence's answer.",
+        "about": "Signed statements of a hold, certificates, proofs and a sink's fence (docs/protocol.md, section 7.5). `keys`: Ed25519 keys from fixed seeds, with the worker id each names (section 2.4); voters 1 to 3 are the hold's, 8 and 9 are not. `instances`: the bytes that name a hold's instance in every statement. `statements`: votes and other answers of a voter, with the bytes signed and the signature; every vote and answer here is by the instance `org.example.jobs`/`scheduler`/`group` and trust epoch 0. `certificates`: certificates of that instance, each with its result when checked against the voters 1 to 3 (quorum 2): `ok`, `not-a-voter`, `repeated`, `bad-signature` or `too-few`. `proofs`: pairs of votes, whether each proves its key lied, and the key. `fence`: raises and effects on a sink's fence that pinned the voters 1 to 3, in order, each with its epoch, its certificate and the fence's answer. `moves`: moves of the hold from the voters 1 to 3 to those and 8 and 9, with the bytes each seal signs, the floor and the result when checked. `moved-fence`: as `fence`, while the first of `moves` is made; `moves` of a certificate are those that come with it, absent if none.",
         "keys": voters_json,
         "instances": instances,
         "voters": {
@@ -330,6 +510,23 @@ fn generated() -> Json {
         })).collect::<Vec<_>>(),
         "proofs": proofs(),
         "fence": fence(),
+        "moves": moves().into_iter().map(|(name, m)| {
+            let of = MoveOf {
+                instance: &instance(),
+                ballot: m.ballot,
+                from: &m.from,
+                to: &m.to,
+            };
+            let messages = m.seals.iter().map(|s| hex(&move_message(of, s.trust, &s.state)));
+            json!({
+                "name": name,
+                "move": move_json(&m),
+                "messages": messages.collect::<Vec<_>>(),
+                "floor": token_json(m.floor()),
+                "result": result_json(m.verify(&instance(), Faults::Crash, Scheme::ED25519)),
+            })
+        }).collect::<Vec<_>>(),
+        "moved-fence": moved_fence(),
     })
 }
 

@@ -12,12 +12,16 @@ from noxerve import (
     Duplicate,
     Equivocation,
     Fence,
+    MoveCertificate,
+    MoveSeal,
     Seal,
     Stale,
+    Tenure,
     Token,
     Uncertified,
     VoterSet,
     instance_bytes,
+    move_message,
     vote_message,
 )
 from noxerve.keys import PeerKey, verify, worker_id, peer_id
@@ -39,7 +43,28 @@ def certificate(j) -> Certificate:
             Seal(bytes.fromhex(v["key"]), v["trust"], bytes.fromhex(v["signature"]))
             for v in j["votes"]
         ),
+        tuple(move(m) for m in j.get("moves", [])),
     )
+
+
+def move(j) -> MoveCertificate:
+    def seal(s) -> MoveSeal:
+        h = s["holder"]
+        return MoveSeal(
+            bytes.fromhex(s["key"]),
+            s["trust"],
+            token(s["highest"]),
+            (h["worker"], h["incarnation"]) if h is not None else None,
+            s["released"],
+            tuple(
+                Tenure(token(t["token"]), t["holder"]["worker"], t["holder"]["incarnation"])
+                for t in s["open"]
+            ),
+            bytes.fromhex(s["signature"]),
+        )
+
+    ballot = (j["ballot"]["round"], j["ballot"]["mover"])
+    return MoveCertificate(ballot, tuple(j["from"]), tuple(j["to"]), tuple(map(seal, j["seals"])))
 
 
 def voters() -> VoterSet:
@@ -111,9 +136,44 @@ def test_a_certificate_from_the_wire():
     assert Certificate.from_wire(wire) == certificate(c)
 
 
+def test_moves_from_the_wire():
+    for m in HOLD["moves"]:
+        # A worker leaves out what is empty, false or absent.
+        seals = [
+            {k: bytes.fromhex(v) if k in ("key", "signature") else v for k, v in s.items() if v}
+            for s in m["move"]["seals"]
+        ]
+        assert MoveCertificate.from_wire({**m["move"], "seals": seals}) == move(m["move"])
+
+
+@pytest.mark.parametrize("m", HOLD["moves"], ids=lambda m: m["name"])
+def test_moves(m):
+    made, instance = move(m["move"]), voters().instance
+    assert [move_message(instance, made, s).hex() for s in made.seals] == m["messages"]
+    assert made.floor == token(m["floor"])
+    if m["result"] == "ok":
+        made.verify(instance)
+    else:
+        with pytest.raises(Uncertified) as e:
+            made.verify(instance)
+        assert e.value.reason == m["result"]
+
+
 def test_fence():
+    fence = walk(HOLD["fence"])
+    assert fence.liars == {bytes.fromhex(k) for k in HOLD["fence"][5]["result"]["equivocation"]}
+
+
+def test_a_fence_follows_the_moves():
+    fence = walk(HOLD["moved-fence"])
+    assert list(fence.workers) == HOLD["moves"][0]["move"]["to"]
+    assert not fence.liars
+
+
+def walk(steps) -> Fence:
+    """Takes `steps` on a new fence, and checks each answer."""
     fence = Fence(voters())
-    for step in HOLD["fence"]:
+    for step in steps:
         t = token(step["epoch"])
         cert = certificate(step["certificate"])
         expected = step["result"]
@@ -132,4 +192,4 @@ def test_fence():
         except Equivocation as e:
             got = {"equivocation": [k.hex() for k in e.liars]}
         assert got == expected, step
-    assert fence.liars == {bytes.fromhex(k) for k in HOLD["fence"][5]["result"]["equivocation"]}
+    return fence
