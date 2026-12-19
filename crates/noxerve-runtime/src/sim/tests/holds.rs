@@ -376,6 +376,53 @@ fn no_way_is_looked_for_to_a_worker_that_is_dead() {
     }
 }
 
+/// An attempt without a majority goes on until its program stops waiting:
+/// when the voters are back, it gets nobody the hold.
+#[test]
+fn an_attempt_ends_when_its_program_stops_waiting() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            let first = lead(1).acquire().await.unwrap();
+            lead(1).release().await.unwrap();
+            let mut news = lead(1).watch();
+            let hold = lead(1);
+            let gives_up = async {
+                while !hold.attempts() {
+                    // Nothing arrives, and the links do not break yet: no
+                    // voter counts as out of reach.
+                    group.world.sleep(millis(1)).await;
+                    group.world.cut(1, 2);
+                    group.world.cut(1, 3);
+                }
+                let wait = millis(group.world.draw(500));
+                group.world.sleep(wait).await;
+            };
+            tokio::select! {
+                got = hold.acquire() => panic!("seed {seed}: {got:?}"),
+                () = gives_up => {}
+            }
+            group.world.sleep(millis(200)).await;
+            assert!(!hold.attempts(), "seed {seed}");
+            group.world.heal(1, 2);
+            group.world.heal(1, 3);
+            group.world.sleep(Duration::from_secs(5)).await;
+            while let Ok(e) = news.try_recv() {
+                assert!(!matches!(e, HoldEvent::Held(_)), "seed {seed}: {e:?}");
+            }
+            // Whoever asks next gets it.
+            let next = lead(2).try_acquire().await;
+            assert!(next.is_ok_and(|t| t > first), "seed {seed}: {next:?}");
+        });
+    }
+}
+
 /// While every worker contends, the hold ends with the one that ranks
 /// first, and each epoch has one holder. On quick disks it moves only to
 /// workers that rank earlier. On slow ones a handover may find too few

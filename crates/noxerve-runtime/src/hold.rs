@@ -695,6 +695,12 @@ impl Hold {
         self.give_up(Some(successor)).await
     }
 
+    /// Whether an attempt for the hold is under way.
+    #[cfg(test)]
+    pub(crate) fn attempts(&self) -> bool {
+        self.rt.lock().attempting
+    }
+
     async fn give_up(&self, to: Option<Holder>) -> Result<(), HoldError> {
         if self.rt.options.assign == Assign::Runtime {
             return Err(HoldError::Assigned);
@@ -1189,20 +1195,14 @@ impl HoldRt {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
             self.gone(mesh, &mut st);
-            let active = st.contends() || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
+            self.let_go_unwanted(mesh, &mut st);
+            let contends = st.contends();
             match st.candidate_mut() {
-                Some(c) if active => {
+                Some(c) if contends || !c.is_idle() => {
                     let out = c.tick();
                     self.run(mesh, &mut st, out);
                 }
-                // A member that no longer contends releases the epoch it
-                // kept after a failed attempt.
-                Some(c) => {
-                    let out = c.release_kept();
-                    self.run(mesh, &mut st, out);
-                    self.after(&mut st);
-                }
-                None => self.after(&mut st),
+                _ => self.after(&mut st),
             }
             self.probe(mesh, &mut st);
         }
@@ -1218,17 +1218,25 @@ impl HoldRt {
         }
         self.refresh(mesh, &mut st);
         self.kick(mesh, &mut st);
-        if !st.contends()
-            && let Some(c) = st.candidate_mut()
-        {
-            let out = if c.holding().is_some() {
-                c.release()
-            } else {
-                c.release_kept()
-            };
-            self.run(mesh, &mut st, out);
-        }
+        self.let_go_unwanted(mesh, &mut st);
         self.after(&mut st);
+    }
+
+    /// Lets go of what the program no longer waits for: a hold, an attempt
+    /// under way, which has no other end while its votes decide nothing,
+    /// and the epoch kept after a failed one.
+    fn let_go_unwanted(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if st.contends() {
+            return;
+        }
+        let Some(c) = st.candidate_mut() else {
+            return;
+        };
+        let out = match c.holding() {
+            Some(_) => c.release(),
+            None => c.abandon(),
+        };
+        self.run(mesh, st, out);
     }
 
     /// Tells a release under way which voters membership declared dead or
