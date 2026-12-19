@@ -64,6 +64,9 @@ struct Rules {
     keeps_answers: bool,
     /// A replica without a set takes any that an operation names.
     takes_any: bool,
+    /// A replica goes over to another first set though it stored a value or
+    /// a seal on its own.
+    leaves_values: bool,
 }
 
 /// What a replica holds of the key.
@@ -403,7 +406,8 @@ impl World {
                 steps.push(Step::Down(id));
             }
             let c = &n.copy;
-            let stray = c.from.is_empty() && !c.awaiting && !c.proves_quorum();
+            let holds = c.proves_quorum() && !rules.leaves_values;
+            let stray = c.from.is_empty() && !c.awaiting && !holds;
             if n.serves() && (c.set.is_empty() || stray) && n.pins.is_settled() {
                 let other = |s: &&Vec<WorkerId>| s.contains(&id) && **s != c.set;
                 let of = sets.iter().filter(other).filter(|s| self.chosen(s));

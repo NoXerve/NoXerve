@@ -189,3 +189,27 @@ fn a_recovery_goes_on_to_a_growth_heard_of_later() {
     assert!(!settled.name(&grown, &first));
     assert_eq!(settled.set(), first);
 }
+
+/// A replica on a first set may go over to another while all it did there
+/// was promise a ballot or answer a first phase: no operation completes on a
+/// set before a quorum stores, and a quorum of another set already belongs
+/// to the one it goes to. Once it stored a value, it stays, also after a
+/// restart from its stored state.
+#[test]
+fn a_replica_that_stored_a_value_does_not_go_over() {
+    let mut r = pinned(&[1, 2, 3]);
+    assert!(r.may_go_over());
+    ask(
+        &mut r,
+        Request::Prepare {
+            id: RequestId::default(),
+            epoch: 1,
+            ballot: tag(4, 7),
+        },
+    );
+    assert!(r.may_go_over(), "a promise alone");
+    store(&mut r, tag(5, 7), 9);
+    assert!(!r.may_go_over());
+    let restarted = RegisterReplica::from_durable(r.durable().clone(), 2);
+    assert!(!restarted.may_go_over());
+}
