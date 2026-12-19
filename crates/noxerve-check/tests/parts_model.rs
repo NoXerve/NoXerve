@@ -1,14 +1,13 @@
 //! Model checks of how a name's first set is decided, with Stateright, over
 //! the real deciders, decisions, moves and recoveries.
 //!
-//! Every order of every request is explored in small runs: two users with
-//! different sets; a user against a part that grows, replaces a member, or
-//! is left by one; a loss of state at any point of these. Longer runs, with
-//! several changes of the deciders, losses one after another, kills and
-//! lost messages, are random walks: `NOXERVE_MODEL_STATES` states each (the
+//! Small runs explore every order of every request: each prints how many
+//! states it has, and fails if it was cut off. Longer runs, with several
+//! changes of the deciders, losses one after another, kills and lost
+//! messages, are random walks: `NOXERVE_MODEL_STATES` states each (the
 //! nightly run takes more), and 300,000 by default. From where a walk ends,
 //! and from some of its states, everything has to end without further
-//! faults.
+//! faults, and the part has to open also with a worker cut off.
 //!
 //! Each planted bug ([`PartsMutant`]) is found.
 
@@ -25,27 +24,23 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The most states of an exhaustive check: more don't fit the memory of a
 /// CI runner, and a check that was cut off says nothing.
-const MOST_STATES: usize = 600_000_000;
+const MOST_STATES: usize = 400_000_000;
 
 const LINEAR: &str = "the name's history is linearizable";
 const PROGRESS: &str = "everything under way can end";
 
-const SAFETY: [&str; 5] = [
+const SAFETY: [&str; 6] = [
     LINEAR,
     "a name has one first set",
     "a number has one set of deciders",
     "a decider without its state answers nothing",
     PROGRESS,
+    "the part can be installed and open",
 ];
 
 fn env(name: &str) -> Option<usize> {
     let value = std::env::var(name).ok()?;
     Some(value.parse().expect("a number"))
-}
-
-/// Whether the nightly run asks for the larger searches.
-fn nightly() -> bool {
-    env("NOXERVE_MODEL_FAULTS").is_some_and(|f| f > 1)
 }
 
 fn threads() -> usize {
@@ -80,6 +75,10 @@ fn failures(m: &PartsModel, c: &impl Checker<PartsModel>) {
 fn check(what: &str, m: &PartsModel, reached: &[&'static str]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
+    let m = &PartsModel {
+        twins: true,
+        ..m.clone()
+    };
     let c = m.clone().checker().threads(threads());
     let c = c.target_state_count(MOST_STATES).spawn_dfs().join();
     eprintln!(
@@ -149,101 +148,114 @@ fn moves(change: Change) -> Task {
     Task::Move(change)
 }
 
-/// Two users propose different sets to three deciders: one is decided, and
-/// one user swaps. With one loss of state, at any point, the same holds.
-#[test]
-fn two_users_agree_on_one_first_set() {
-    let m = PartsModel {
-        progress_every: 64,
-        ..PartsModel::new(3, &[1, 2, 3], vec![uses(&[1, 2]), uses(&[3])])
-    };
-    let reached = ["every task ends", "a user finds the value of another"];
-    check("two users, three deciders", &m, &reached);
-    let m = PartsModel {
-        losses: 1,
-        max_round: if nightly() { 2 } else { 1 },
-        ..m
-    };
-    let reached = ["every task ends", "a decider recovers"];
-    check("two users, three deciders, one loss of state", &m, &reached);
+/// A part that `start` decides for among `workers`, and `tasks`, in which
+/// no round is tried twice.
+fn small(workers: u64, start: &[u64], tasks: Vec<Task>) -> PartsModel {
+    PartsModel {
+        max_round: 1,
+        progress_every: 16,
+        ..PartsModel::new(workers, start, tasks)
+    }
 }
 
-/// A part that two decide for grows to three while a user decides a name
-/// and another reads it.
+// The sets proposed are no workers of the model: the deciders that nobody
+// names then play the same part.
+
 #[test]
-fn a_part_that_grows_keeps_every_vote() {
-    let tasks = vec![uses(&[1]), Task::Read, moves(Change::Add(3))];
+fn two_users_propose_different_sets() {
+    let m = small(3, &[1, 2, 3], vec![uses(&[11]), uses(&[12])]);
+    let reached = ["every task ends", "a user finds the value of another"];
+    check("two users, three deciders", &m, &reached);
+}
+
+#[test]
+fn a_decider_loses_its_state_under_a_user() {
     let m = PartsModel {
-        progress_every: 64,
-        max_round: 1,
-        ..PartsModel::new(3, &[1, 2], tasks)
+        losses: 1,
+        ..small(3, &[1, 2, 3], vec![uses(&[11])])
     };
+    let reached = ["every task ends", "a decider recovers"];
+    check("a user, three deciders, one loss", &m, &reached);
+}
+
+#[test]
+fn two_deciders_become_three() {
+    let m = small(3, &[1, 2], vec![uses(&[11]), moves(Change::Add(3))]);
     let reached = [
         "every task ends",
         "a move carries a decided set",
         "a move decides a lone vote",
         "a decider catches up",
-        "a read finds a name never used",
     ];
-    check("a user and a read, two deciders and a third", &m, &reached);
+    check("a user, two deciders and a third", &m, &reached);
 }
 
-/// The founder decides alone, and two workers join: its two moves race, and
-/// one mover may be killed at any step.
 #[test]
-fn a_founder_is_joined_by_two() {
-    let tasks = vec![uses(&[1]), moves(Change::Add(2)), moves(Change::Add(3))];
+fn one_of_two_deciders_leaves() {
     let m = PartsModel {
-        kills: 1,
-        max_round: if nightly() { 2 } else { 1 },
-        progress_every: 64,
-        ..PartsModel::new(3, &[1], tasks)
+        losses: 1,
+        ..small(2, &[1, 2], vec![uses(&[11]), moves(Change::Leave(2))])
     };
     let reached = [
         "every task ends",
         "a move carries a decided set",
-        "a user completes a move",
+        "a single decider is installed closed",
+        "a decider recovers",
     ];
+    check("a user, one of two leaves, one loss", &m, &reached);
+}
+
+#[test]
+fn the_founder_is_replaced() {
+    let m = PartsModel {
+        losses: 1,
+        ..small(2, &[1], vec![uses(&[11]), moves(Change::Swap(1, 2))])
+    };
+    let reached = [
+        "every task ends",
+        "a move carries a decided set",
+        "a single decider is installed closed",
+    ];
+    check("a user, the founder replaced, one loss", &m, &reached);
+}
+
+#[test]
+fn two_movers_add_to_the_founder() {
+    let tasks = vec![uses(&[11]), moves(Change::Add(2)), moves(Change::Add(3))];
+    let m = small(3, &[1], tasks);
+    let reached = ["every task ends", "a move carries a decided set"];
     check("a user, the founder, and two that join", &m, &reached);
 }
 
-/// One of two deciders leaves in good order while two users decide a name,
-/// and either decider may lose its state while the other knows its own.
 #[test]
-fn a_decider_leaves_in_good_order() {
-    let tasks = vec![uses(&[1]), uses(&[2]), moves(Change::Leave(2))];
-    let m = PartsModel {
-        losses: 1,
-        max_round: 1,
-        progress_every: 64,
-        ..PartsModel::new(2, &[1, 2], tasks)
-    };
-    let reached = [
-        "every task ends",
-        "a move carries a decided set",
-        "a decider recovers",
-    ];
-    check("two users, one of two deciders leaves", &m, &reached);
+fn one_of_three_deciders_is_replaced() {
+    let m = small(4, &[1, 2, 3], vec![uses(&[11]), moves(Change::Swap(3, 4))]);
+    let reached = ["every task ends", "a move carries a decided set"];
+    check("a user, one of three deciders replaced", &m, &reached);
 }
 
-/// A decider is replaced while a user decides a name, and a decider loses
-/// its state.
 #[test]
-fn a_decider_is_replaced() {
-    let tasks = vec![uses(&[1]), moves(Change::Swap(3, 4))];
+fn a_replacement_meets_a_loss() {
     let m = PartsModel {
         losses: 1,
-        max_round: 1,
-        progress_every: 64,
-        ..PartsModel::new(4, &[1, 2, 3], tasks)
+        ..small(4, &[1, 2, 3], vec![moves(Change::Swap(3, 4))])
     };
-    let reached = [
-        "every task ends",
-        "a move carries a decided set",
-        "a decider recovers",
-        "a decider catches up",
-    ];
-    check("a user, one of three deciders replaced", &m, &reached);
+    let reached = ["every task ends", "a decider recovers"];
+    check("one of three deciders replaced, one loss", &m, &reached);
+}
+
+#[test]
+fn two_of_three_deciders_leave_at_once() {
+    let m = PartsModel {
+        losses: 1,
+        ..small(3, &[1, 2, 3], vec![moves(Change::Only(1))])
+    };
+    let reached = ["every task ends", "a single decider is installed closed"];
+    check(
+        "two of three deciders leave at once, one loss",
+        &m,
+        &reached,
+    );
 }
 
 /// A group of five: the part grows from its founder to three deciders, one
@@ -284,6 +296,77 @@ fn replaced() -> PartsModel {
             moves(Change::Swap(2, 5)),
         ],
         ..long()
+    }
+}
+
+/// Two deciders, of whom one leaves; the other is replaced; and both come
+/// back.
+fn alone() -> PartsModel {
+    PartsModel {
+        losses: 3,
+        tasks: vec![
+            uses(&[1]),
+            uses(&[2]),
+            Task::Read,
+            moves(Change::Leave(2)),
+            moves(Change::Swap(1, 3)),
+            moves(Change::Add(2)),
+        ],
+        start: vec![1, 2],
+        workers: 3,
+        ..long()
+    }
+}
+
+/// Two of three deciders leave at once.
+fn only_one() -> PartsModel {
+    PartsModel {
+        tasks: vec![
+            uses(&[1]),
+            uses(&[2]),
+            Task::Read,
+            moves(Change::Only(1)),
+            moves(Change::Only(4)),
+        ],
+        start: vec![1, 2, 3],
+        workers: 4,
+        ..alone()
+    }
+}
+
+/// Every worker may lose its state at any time, also the only one that
+/// knows something: then the part may block, but nothing is decided twice.
+fn any_loss(m: PartsModel) -> PartsModel {
+    PartsModel {
+        any_loss: true,
+        losses: 4,
+        progress_every: 0,
+        ..m
+    }
+}
+
+#[test]
+fn random_runs_with_a_single_decider_keep_the_laws() {
+    let reached = [
+        "a move carries a decided set",
+        "a single decider is installed closed",
+        "a decider recovers",
+        "a user completes a move",
+    ];
+    walk("two deciders, one, and two again", &alone(), 3, &reached);
+    walk("three deciders, and one", &only_one(), 4, &reached);
+}
+
+#[test]
+fn random_runs_with_any_loss_decide_nothing_twice() {
+    let reached = ["a move carries a decided set", "a decider recovers"];
+    let all = [
+        ("long", long()),
+        ("replaced", replaced()),
+        ("alone", alone()),
+    ];
+    for (what, m) in all.into_iter().chain([("only one", only_one())]) {
+        walk(&format!("any loss, {what}"), &any_loss(m), 5, &reached);
     }
 }
 
@@ -386,4 +469,29 @@ fn a_lone_word_for_never_is_found() {
 #[test]
 fn votes_that_block_a_name_are_found() {
     finds(replaced(), PartsMutant::StickyVote, PROGRESS);
+}
+
+#[test]
+fn a_single_decider_that_opens_early_is_found() {
+    finds(alone(), PartsMutant::OpensEarly, LINEAR);
+}
+
+#[test]
+fn a_permission_for_an_earlier_lifetime_is_found() {
+    finds(any_loss(alone()), PartsMutant::EarlierLifetime, LINEAR);
+}
+
+#[test]
+fn a_permission_of_one_that_lost_its_state_is_found() {
+    finds(alone(), PartsMutant::VoidPermission, LINEAR);
+}
+
+#[test]
+fn a_return_on_the_word_of_one_is_found() {
+    finds(any_loss(only_one()), PartsMutant::LoneUnaware, LINEAR);
+}
+
+#[test]
+fn a_hand_over_that_is_forgotten_is_found() {
+    finds(alone(), PartsMutant::ForgetsHandOver, LINEAR);
 }

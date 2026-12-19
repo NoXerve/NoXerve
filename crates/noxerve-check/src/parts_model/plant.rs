@@ -46,6 +46,29 @@ pub(super) fn handle(mutant: PartsMutant, decider: &mut Decider, e: &Envelope) -
             }
             Some(decider.handle(e.from, request))
         }
+        PartsMutant::OpensEarly if matches!(request.ask, Ask::Close(_)) => {
+            let mut reply = decider.handle(e.from, request.clone());
+            if let Answer::Closed { since } = reply.answer {
+                let by = Vec::new();
+                let ask = Ask::Open { since, by };
+                reply = decider.handle(e.from, Request { ask, ..request });
+            }
+            Some(reply)
+        }
+        PartsMutant::EarlierLifetime | PartsMutant::VoidPermission => {
+            let mut request = request;
+            if let Ask::Open { since, by } = &mut request.ask {
+                let closed = decider.held().and_then(|h| h.closed);
+                match mutant {
+                    PartsMutant::VoidPermission => by.clear(),
+                    _ => *since = closed.unwrap_or(*since),
+                }
+            }
+            Some(decider.handle(e.from, request))
+        }
+        PartsMutant::ForgetsHandOver if matches!(request.ask, Ask::HandOver { .. }) => {
+            Some(decider.clone().handle(e.from, request))
+        }
         PartsMutant::StickyVote => {
             let vote = decider.held().and_then(|h| h.table.0.get(&name()));
             let vote = vote.and_then(|e| e.vote.clone());
@@ -105,14 +128,24 @@ fn drop_minority(w: &World, deciders: &Deciders, table: &mut Table) {
 }
 
 /// What a recovery hears: the reply; and, if it counts itself, an answer in
-/// the name of each other decider, as if its own empty state were one.
+/// the name of another decider, as if its own empty state were one; or, if
+/// one that knows of no hand-over is enough, the reply as that of each.
 pub(super) fn read(
-    counts_itself: bool,
+    mutant: PartsMutant,
     me: WorkerId,
     e: &Envelope,
     reply: Reply,
 ) -> Vec<(WorkerId, Reply)> {
     let mut all = Vec::new();
+    let counts_itself = mutant == PartsMutant::CountItself;
+    if let (PartsMutant::LoneUnaware, Answer::State(Place::Held(h))) = (mutant, &reply.answer)
+        && h.sealed.as_ref().is_some_and(|s| s.to == [me])
+        && h.handed_over.is_none()
+    {
+        let others = e.request.deciders.members.iter().copied();
+        let others = others.filter(|&w| w != me && w != e.to);
+        all.extend(others.map(|w| (w, reply.clone())));
+    }
     if counts_itself && reply.answer != Answer::Recovering {
         let empty = Reply {
             answer: Answer::State(Place::None),

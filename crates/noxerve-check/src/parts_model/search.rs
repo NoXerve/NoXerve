@@ -4,6 +4,29 @@ use stateright::{Model, Property};
 
 use super::*;
 
+impl PartsModel {
+    /// Whether progress is checked on this state.
+    fn is_due(&self, w: &World) -> bool {
+        let mut h = DefaultHasher::new();
+        w.hash(&mut h);
+        self.progress_every > 0 && h.finish().is_multiple_of(self.progress_every)
+    }
+
+    /// Takes out what a worker would do exactly as another one, its twin,
+    /// with a smaller name.
+    fn leave_to_twins(&self, w: &World, actions: &mut Vec<Action>) {
+        let has_twin = |id| (1..id).any(|other| self.are_twins(w, other, id));
+        let second: Vec<WorkerId> = (2..=self.workers).filter(|&id| has_twin(id)).collect();
+        actions.retain(|a| match a {
+            Action::Deliver(e) | Action::Duplicate(e) | Action::Lose(e) | Action::LoseReply(e) => {
+                !second.contains(&e.to)
+            }
+            Action::Forget(id, _) => !second.contains(id),
+            Action::Start(..) | Action::Tick(_) | Action::Kill(_) => true,
+        });
+    }
+}
+
 impl Model for PartsModel {
     type State = World;
     type Action = Action;
@@ -50,6 +73,9 @@ impl Model for PartsModel {
                     actions.extend(choices().into_iter().map(|n| Action::Forget(id, n)));
                 }
             }
+        }
+        if self.twins {
+            self.leave_to_twins(w, actions);
         }
     }
 
@@ -110,11 +136,12 @@ impl Model for PartsModel {
                 |_, w: &World| !w.answered_lost,
             ),
             Property::always("everything under way can end", |m: &Self, w: &World| {
-                let mut h = DefaultHasher::new();
-                w.hash(&mut h);
-                let due = m.progress_every > 0 && h.finish().is_multiple_of(m.progress_every);
-                !due || m.settles(w)
+                !m.is_due(w) || m.settles(w)
             }),
+            Property::always(
+                "the part can be installed and open",
+                |m: &Self, w: &World| !m.is_due(w) || m.opens(w),
+            ),
             Property::sometimes("every task ends", |m: &Self, w: &World| {
                 let over = |r: &Run| matches!(r, Run::Over);
                 w.runs[..m.tasks.len()].iter().all(over)
@@ -127,6 +154,10 @@ impl Model for PartsModel {
                 w.first.is_some() && w.nodes.iter().any(carried)
             }),
             Property::sometimes("a move decides a lone vote", |_, w: &World| w.marks.carried),
+            Property::sometimes("a single decider is installed closed", |_, w: &World| {
+                let closed = |n: &Node| n.decider.held().is_some_and(|h| h.closed.is_some());
+                w.nodes.iter().any(closed)
+            }),
             Property::sometimes("a decider recovers", |_, w: &World| w.marks.recovered),
             Property::sometimes("a decider catches up", |_, w: &World| w.marks.caught_up),
             Property::sometimes("a user completes a move", |_, w: &World| w.marks.helped),

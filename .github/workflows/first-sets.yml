@@ -57,20 +57,21 @@ jobs:
         run: cargo test --release --locked -p noxerve-check --test parts_balance -- --nocapture --test-threads 1
       - name: Planted bugs
         if: ${{ !cancelled() && matrix.part != 'every order' }}
-        run: timeout 30m cargo test --release --locked -p noxerve-check --test parts_model -- --nocapture --test-threads 1 found
+        run: timeout 30m cargo test --release --locked -p noxerve-check --test parts_model -- --nocapture --test-threads 1 is_found are_found
       - name: Random walks
         if: ${{ !cancelled() && matrix.part != 'every order' }}
         env:
-          NOXERVE_MODEL_STATES: "60000000"
-        run: timeout 30m cargo test --release --locked -p noxerve-check --test parts_model -- --nocapture --test-threads 1 random_runs
+          NOXERVE_MODEL_STATES: "20000000"
+        run: timeout 40m cargo test --release --locked -p noxerve-check --test parts_model -- --nocapture --test-threads 1 random_runs
       # Each on its own: a search that outgrows the runner ends its process.
       - name: Every order
         if: ${{ matrix.part == 'every order' }}
         run: |
           failed=0
-          for test in good_order is_replaced part_that_grows two_users founder; do
+          for test in two_users_propose loses_its_state_under become_three one_of_two_deciders founder_is_replaced \
+            two_movers one_of_three a_replacement two_of_three; do
             echo "== $test"
-            timeout 14m /usr/bin/time -v cargo test --release --locked -p noxerve-check --test parts_model -- \
-              --nocapture --test-threads 1 "$test" 2> >(grep -vE '^\s+(Page|Swaps|File|Socket|Signals|Average|Exit|Voluntary|Involuntary|Major|Minor|Percent|System|User)' >&2) || { failed=1; echo "failed: $test"; }
+            timeout 12m cargo test --release --locked -p noxerve-check --test parts_model -- \
+              --nocapture --test-threads 1 "$test" || { failed=1; echo "failed: $test"; }
           done
           exit $failed

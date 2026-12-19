@@ -29,7 +29,9 @@
 //! - **Losses of state.** A worker loses its state if enough others know
 //!   theirs: fewer than a majority of the deciders, present or next, are
 //!   without it at a time, and many may be one after another
-//!   ([`PartsModel::losses`]).
+//!   ([`PartsModel::losses`]). One that decides alone loses it only until a
+//!   majority of those before it stored that it has the part. With
+//!   [`PartsModel::any_loss`] everybody may, and only progress is given up.
 //! - **Kills.** A user or mover is gone for good at any step
 //!   ([`PartsModel::kills`]). What it sent stays in flight.
 //! - **Bound.** Rounds can refuse each other: runs stop where a ballot
@@ -42,9 +44,12 @@
 //! - always: a number of the part has one set of deciders;
 //! - always: a decider that lost its state answers nothing;
 //! - always: from here, once the messages arrive and without another fault,
-//!   everything under way ends, and so does one more user. This runs the
-//!   state on, so it is checked on one state in
-//!   [`PartsModel::progress_every`];
+//!   everything under way ends;
+//! - always: from here, with every user and mover gone, a single new user
+//!   gets the part installed and open and decides a name never used; also
+//!   while any worker is cut off without which the rest still are a
+//!   majority of every set in use. These two run the state on, so they are
+//!   checked on one state in [`PartsModel::progress_every`];
 //! - sometimes: what keeps the model from being vacuous (see
 //!   [`properties`](stateright::Model::properties)).
 
@@ -61,6 +66,7 @@ use noxerve_replication::parts::{
 
 use crate::linearizable::{self, CasResult, Op, RegisterOp};
 
+mod laws;
 mod plant;
 mod search;
 mod walks;
@@ -102,6 +108,19 @@ pub enum PartsMutant {
     InstallAgain,
     /// A read takes one decider's word that the name was never used.
     LoneNever,
+    /// A single next decider opens at once, before a majority of the
+    /// deciders stored that it has the part.
+    OpensEarly,
+    /// It takes a permission to open that was given for an earlier
+    /// incarnation of its own.
+    EarlierLifetime,
+    /// It takes a permission from a decider that lost its state since, and
+    /// so what it had stored.
+    VoidPermission,
+    /// It takes the word of one of three deciders that it was never open.
+    LoneUnaware,
+    /// A decider does not keep that it handed the part over.
+    ForgetsHandOver,
     /// A decider keeps the first set it voted for, whatever is proposed
     /// later, and tells nobody: no second decision, but no first either.
     StickyVote,
@@ -128,11 +147,17 @@ pub enum Change {
     Swap(WorkerId, WorkerId),
     /// A worker leaves in good order, and nobody takes its seat.
     Leave(WorkerId),
+    /// All others leave, in one move.
+    Only(WorkerId),
 }
 
 impl Change {
     fn of(self, members: &[WorkerId]) -> Option<Plan> {
         let (out, add) = match self {
+            Change::Only(one) => {
+                let to = vec![one];
+                return (to != members).then_some(Plan { to, must: true });
+            }
             Change::Add(add) => (None, Some(add)),
             Change::Swap(out, add) => (Some(out), Some(add)),
             Change::Leave(out) => (Some(out), None),
@@ -283,6 +308,13 @@ pub struct PartsModel {
     pub kills: u8,
     /// The largest round of a ballot explored.
     pub max_round: u64,
+    /// Any worker may lose its state at any time, also the only one that
+    /// knows something. Then the part may wait for good, so progress must
+    /// not be checked, but every other law holds.
+    pub any_loss: bool,
+    /// Of workers that play the same part so far, only one takes the next
+    /// step: what the others would do is the same with the names swapped.
+    pub twins: bool,
     /// Progress is checked on one state in so many; 0 for none.
     pub progress_every: u64,
     /// The planted bug.
@@ -292,12 +324,13 @@ pub struct PartsModel {
 /// Users and movers are numbered from here.
 const RUNNERS: WorkerId = 100;
 
-/// Rounds of deliveries and ticks in which everything has to end once no
-/// fault happens any more.
-const SETTLES: usize = 60;
-
 fn name() -> Name {
     b"k".to_vec()
+}
+
+/// The name that the user decides who checks progress: one never used.
+fn fresh() -> Name {
+    b"p".to_vec()
 }
 
 impl PartsModel {
@@ -312,6 +345,8 @@ impl PartsModel {
             losses: 0,
             kills: 0,
             max_round: 2,
+            any_loss: false,
+            twins: false,
             progress_every: 0,
             mutant: PartsMutant::None,
         }
@@ -324,11 +359,6 @@ impl PartsModel {
     fn runner(&self, id: WorkerId) -> Option<usize> {
         let i = usize::try_from(id.checked_sub(RUNNERS)?).ok()?;
         (i <= self.tasks.len()).then_some(i)
-    }
-
-    fn task(&self, i: usize) -> Task {
-        let probe = || Task::Use(vec![1]);
-        self.tasks.get(i).cloned().unwrap_or_else(probe)
     }
 
     fn first_world(&self) -> World {
@@ -389,7 +419,18 @@ impl PartsModel {
     fn start(&self, w: &mut World, i: usize, newest: bool) {
         let me = (RUNNERS + i as WorkerId, 1);
         let from = self.hint(w, newest);
-        let (run, out) = match self.task(i) {
+        if i == self.tasks.len() {
+            let (op, out) = Decision::propose(me, 1, from, fresh(), [1]);
+            w.runs[i] = Run::Deciding {
+                op,
+                help: None,
+                call: 0,
+                ops: 1,
+            };
+            w.send(me.0, out);
+            return self.advance(w, i);
+        }
+        let (run, out) = match self.tasks[i].clone() {
             Task::Move(change) => match change.of(&from.members) {
                 Some(plan) => {
                     let (op, out) = Move::start(me, 1, from, plan);
@@ -468,7 +509,9 @@ impl PartsModel {
         w.send(id, out);
         if let Some((outcome, call)) = ended {
             w.runs[i] = Run::Over;
-            self.end(w, i, outcome, call);
+            if i < self.tasks.len() {
+                self.end(w, i, outcome, call);
+            }
         }
         w.prune(self.mutant);
     }
@@ -498,7 +541,7 @@ impl PartsModel {
             (op, _) => op,
         };
         *op = RegisterOp::Read(value);
-        w.marks.never |= value.is_none() && !matches!(self.task(i), Task::Use(_));
+        w.marks.never |= value.is_none() && !matches!(self.tasks[i], Task::Use(_));
         w.returned(call);
     }
 
@@ -548,14 +591,13 @@ impl PartsModel {
     /// Hands a reply to the recovery of the worker that asked.
     fn recover(&self, w: &mut World, e: &Envelope, reply: Reply) {
         let Some(n) = self.node(e.from) else { return };
-        let counts_itself = self.mutant == PartsMutant::CountItself;
         let node = &mut w.nodes[n];
         let Some(recovery) = &mut node.recovery else {
             return;
         };
         let me = e.from;
         let mut out = Vec::new();
-        for (from, reply) in plant::read(counts_itself, me, e, reply) {
+        for (from, reply) in plant::read(self.mutant, me, e, reply) {
             out.extend(recovery.handle(from, reply));
         }
         if let Some(found) = recovery.done().cloned() {
@@ -634,36 +676,20 @@ impl PartsModel {
         let Deciders { number, members } = held.deciders.clone();
         let known = w.sets.entry(number).or_insert_with(|| members.clone());
         w.two_sets |= *known != members;
-        for entry in held.table.0.values() {
+        for (_, entry) in held.table.0.iter().filter(|(k, _)| **k == name()) {
             if let Some(first) = entry.first() {
                 w.marks.carried |= number > 0 && w.first.is_none();
                 w.learned(first);
             }
         }
-        let d = &held.deciders;
-        if number > w.present.number && w.installed(d) >= d.majority() {
-            w.present = held.deciders;
+        for n in 0..w.nodes.len() {
+            let Some(d) = w.nodes[n].decider.held().map(|h| &h.deciders) else {
+                continue;
+            };
+            if d.number > w.present.number && self.is_present(w, d) {
+                w.present = d.clone();
+            }
         }
-    }
-
-    /// Whether worker `id` can lose its state: of the present deciders, and
-    /// of those that a move under way may have installed, enough others
-    /// know theirs.
-    fn bears(&self, w: &World, id: WorkerId) -> bool {
-        let up = |&&o: &&WorkerId| {
-            let n = self.node(o);
-            o != id && n.is_some_and(|n| !w.nodes[n].decider.is_recovering())
-        };
-        let spare = |members: &[WorkerId]| {
-            let need = members.len().div_ceil(2);
-            !members.contains(&id) || members.iter().filter(up).count() >= need
-        };
-        let next = w.nodes.iter().filter_map(|n| n.decider.held());
-        let next = next.flat_map(|h| {
-            let sealed = h.sealed.as_ref().map(|s| s.to.clone());
-            [Some(h.deciders.members.clone()), sealed]
-        });
-        spare(&w.present.members) && next.flatten().all(|members| spare(&members))
     }
 
     fn forget(&self, w: &mut World, id: WorkerId, newest: bool) {
@@ -704,42 +730,6 @@ impl PartsModel {
         }
     }
 
-    /// Runs `w` on without faults: every message arrives, everybody takes
-    /// rounds, and a worker that missed an install hears of it. Returns
-    /// whether all that is under way ends, and one more user after it.
-    pub fn settles(&self, w: &World) -> bool {
-        let mut w = w.clone();
-        let probe = self.tasks.len();
-        for round in 0..SETTLES {
-            while let Some((_, e)) = w.net.first().cloned() {
-                w.net.remove(0);
-                self.deliver(&mut w, e, false);
-            }
-            let newest = self.hint(&w, true);
-            for n in 0..w.nodes.len() {
-                let place = w.nodes[n].decider.place().deciders();
-                if place.is_none_or(|d| d.number < newest.number) {
-                    self.catch_up(&mut w, n, &newest);
-                }
-            }
-            let ids = (1..=self.workers).chain(RUNNERS..=RUNNERS + probe as WorkerId);
-            for id in ids
-                .filter(|&id| w.is_busy(id) && w.waits_on_nothing(id))
-                .collect::<Vec<_>>()
-            {
-                self.tick(&mut w, id);
-            }
-            let under_way = |r: &Run| matches!(r, Run::Moving(_) | Run::Deciding { .. });
-            if round > 0 && w.net.is_empty() && !w.runs.iter().any(under_way) {
-                match w.runs[probe] {
-                    Run::Idle => self.start(&mut w, probe, true),
-                    _ => return w.nodes.iter().all(|n| n.recovery.is_none()),
-                }
-            }
-        }
-        false
-    }
-
     /// A description of a state, for counterexamples.
     pub fn describe(&self, w: &World) -> String {
         let mut out = String::new();
@@ -755,11 +745,13 @@ impl PartsModel {
                     });
                     let sealed = h.sealed.as_ref().map(|s| (s.ballot.round, &s.to));
                     format!(
-                        "{}{:?} {} frozen {} sealed {sealed:?}",
+                        "{}{:?} {} frozen {} sealed {sealed:?} closed {:?} handed over {:?}",
                         h.deciders.number,
                         h.deciders.members,
                         entry.unwrap_or_default(),
                         h.promised.round,
+                        h.closed,
+                        h.handed_over,
                     )
                 }
             };
