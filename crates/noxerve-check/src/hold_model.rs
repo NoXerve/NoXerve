@@ -622,12 +622,16 @@ impl HoldModel {
                     (
                         Mutant::BlindHandover,
                         PeerMessage::TakeOver {
-                            token, certificate, ..
+                            token,
+                            certificate,
+                            back,
+                            ..
                         },
                     ) => PeerMessage::TakeOver {
                         token,
                         certificate,
                         version: 0,
+                        back,
                     },
                     (_, m) => m,
                 };

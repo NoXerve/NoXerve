@@ -14,6 +14,7 @@ mod roots;
 
 mod gone;
 mod holds;
+mod moves;
 mod passed;
 mod sizes;
 mod starts;

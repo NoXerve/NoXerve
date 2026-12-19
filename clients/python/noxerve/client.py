@@ -29,7 +29,7 @@ from .keys import PeerKey, worker_id
 from .link import UnixLink
 
 #: The envelope version this library speaks (section 9.1).
-VERSION = 5
+VERSION = 6
 #: How long a call waits for its result by default, in seconds.
 CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.
@@ -480,7 +480,9 @@ class Client:
         """Has the hold `name` through the worker.
 
         With `wait` None, the worker contends until it has the hold for
-        this client; with a `wait` of 0, it makes one attempt. With another
+        this client, and a holder on a worker that ranks later gives way.
+        With a `wait` of 0, it makes one attempt, which gets the hold if it
+        is free; no holder gives way to it. With another
         `wait`, this client gives up after that many seconds of its own: it
         tells the worker to stop contending for it, and raises
         :class:`~noxerve.errors.HoldTimeout`. The wait is this client's
