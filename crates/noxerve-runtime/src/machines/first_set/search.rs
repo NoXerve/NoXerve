@@ -1,0 +1,189 @@
+//! The searches over [`World`]: every state, or random walks.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use noxerve_placement::WorkerId;
+
+use super::super::sim::Rng;
+use super::{Rules, Step, World};
+
+/// What a search of every state found.
+#[derive(Debug, Default)]
+pub(super) struct Found {
+    pub(super) states: usize,
+    /// The steps to a world in which two workers used two sets.
+    pub(super) split: Option<Vec<Step>>,
+    /// The steps to a world from which none lead to every worker having
+    /// used the object.
+    pub(super) stuck: Option<Vec<Step>>,
+    /// Every worker used it, or learned of it, in some world.
+    pub(super) all_used: bool,
+}
+
+/// Every world seen, by its fingerprint: how it was first reached, and
+/// from which worlds.
+struct Seen {
+    by: BTreeMap<u64, u32>,
+    /// The world before, and which of its steps led here.
+    first: Vec<(u32, u32)>,
+    /// Every world before, if the test asks which worlds are stuck.
+    before: Vec<Vec<u32>>,
+    rank: &'static [WorkerId],
+    rules: Rules,
+    start: World,
+}
+
+impl Seen {
+    /// The steps that first led to world `at`.
+    fn way(&self, at: u32) -> Vec<Step> {
+        let mut picks = Vec::new();
+        let mut i = at;
+        while i != 0 {
+            let (before, pick) = self.first[i as usize];
+            picks.push(pick);
+            i = before;
+        }
+        let mut world = self.start.clone();
+        let mut way = Vec::new();
+        for pick in picks.into_iter().rev() {
+            let step = world.steps(self.rules).swap_remove(pick as usize);
+            world = world
+                .take(step.clone(), self.rank, self.rules)
+                .reduced(self.rules);
+            way.push(step);
+        }
+        way
+    }
+}
+
+/// What a search is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Aim {
+    /// The shortest way to a split, and whether a world is stuck: it keeps
+    /// every world that it has still to visit.
+    Ways,
+    /// Whether there is a split, among many millions of worlds. It goes
+    /// deep first, and so keeps few whole worlds at a time.
+    Split,
+}
+
+pub(super) fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
+    search_from(World::new(), rank, rules, Aim::Ways)
+}
+
+pub(super) fn search_from(
+    first: World,
+    rank: &'static [WorkerId],
+    rules: Rules,
+    aim: Aim,
+) -> Found {
+    let print = |w: &World| {
+        let mut h = DefaultHasher::new();
+        w.hash(&mut h);
+        h.finish()
+    };
+    let ways = aim == Aim::Ways;
+    let mut seen = Seen {
+        by: BTreeMap::from([(print(&first), 0)]),
+        first: vec![(0, 0)],
+        before: vec![Vec::new()],
+        rank,
+        rules,
+        start: first.clone(),
+    };
+    let mut queue = VecDeque::from([(0, first)]);
+    let mut done: Vec<u32> = Vec::new();
+    let mut found = Found::default();
+    while let Some((at, w)) = match aim {
+        Aim::Ways => queue.pop_front(),
+        Aim::Split => queue.pop_back(),
+    } {
+        found.states += 1;
+        if found.states % 10_000_000 == 0 {
+            eprintln!(
+                "{rank:?}: {} states, {} to go on from",
+                found.states,
+                queue.len()
+            );
+        }
+        if w.split(rules) {
+            found.split = Some(seen.way(at));
+            return found;
+        }
+        if w.ended(rules) {
+            found.all_used = true;
+            done.extend(ways.then_some(at));
+        }
+        for (pick, step) in (0..).zip(w.steps(rules)) {
+            let next = w.take(step, rank, rules).reduced(rules);
+            let to = match seen.by.entry(print(&next)) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    let to = seen.first.len() as u32;
+                    e.insert(to);
+                    seen.first.push((at, pick));
+                    seen.before.extend(ways.then(Vec::new));
+                    queue.push_back((to, next));
+                    to
+                }
+            };
+            if ways {
+                seen.before[to as usize].push(at);
+            }
+        }
+    }
+    if !ways {
+        return found;
+    }
+    let mut ends = vec![false; seen.first.len()];
+    while let Some(w) = done.pop() {
+        if !std::mem::replace(&mut ends[w as usize], true) {
+            done.extend(&seen.before[w as usize]);
+        }
+    }
+    found.stuck = (0..)
+        .zip(&ends)
+        .find(|(_, e)| !**e)
+        .map(|(i, _)| seen.way(i));
+    found
+}
+
+/// Random walks from `first`, each until all is done or no step is left,
+/// until they have seen `states` states or found a split. One `seed` gives
+/// one set of walks.
+pub(super) fn walks(
+    first: &World,
+    rank: &'static [WorkerId],
+    rules: Rules,
+    seed: u64,
+    states: usize,
+) -> Found {
+    let mut rng = Rng(seed);
+    let mut found = Found::default();
+    while found.states < states {
+        let mut w = first.clone();
+        let mut way = Vec::new();
+        loop {
+            found.states += 1;
+            if w.split(rules) {
+                found.split = Some(way);
+                return found;
+            }
+            if w.ended(rules) {
+                found.all_used = true;
+                break;
+            }
+            let mut steps = w.steps(rules);
+            if steps.is_empty() {
+                found.stuck.get_or_insert(way);
+                break;
+            }
+            let step = steps.swap_remove(rng.below(steps.len() as u64) as usize);
+            w = w.take(step.clone(), rank, rules).reduced(rules);
+            way.push(step);
+        }
+    }
+    found
+}

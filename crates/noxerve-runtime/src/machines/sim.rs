@@ -48,8 +48,8 @@ fn addr(id: WorkerId) -> String {
     format!("quic://10.0.0.{id}:43100")
 }
 
-/// SplitMix64, for the bus's own choices only.
-struct Rng(u64);
+/// SplitMix64, for the choices of a test only.
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -60,7 +60,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 

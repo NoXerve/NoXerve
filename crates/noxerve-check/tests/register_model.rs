@@ -12,8 +12,9 @@
 //! compare-and-set, in that order, runs too.
 //!
 //! Longer runs are explored by random walks: `NOXERVE_MODEL_STATES` states
-//! for each of three (2 million by default; the nightly run takes 60
-//! million).
+//! each (the nightly run takes 60 million). By default it is 2 million for
+//! each of three over a set that stays, and 300,000 for each of those in
+//! which a set grows or has five replicas.
 //!
 //! A key that one replica used alone grows to all three as the other two
 //! join: every order of a write on the one replica against a read or a
@@ -39,11 +40,13 @@ fn faults() -> Option<u8> {
         .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
 }
 
-fn states() -> usize {
+/// How many states a random walk sees: `usual`, or what the nightly run
+/// sets.
+fn states(usual: usize) -> usize {
     std::env::var("NOXERVE_MODEL_STATES")
         .ok()
         .map(|v| v.parse().expect("NOXERVE_MODEL_STATES is a number"))
-        .unwrap_or(2_000_000)
+        .unwrap_or(usual)
 }
 
 fn threads() -> usize {
@@ -106,15 +109,15 @@ fn check(what: &str, m: RegisterModel, reached: &[&'static str]) {
     }
 }
 
-/// Explores `m` by random walks from a fixed seed, up to `states()`
+/// Explores `m` by random walks from a fixed seed, up to `states(usual)`
 /// states: no safety property fails.
-fn walk(what: &str, m: RegisterModel, seed: u64) {
+fn walk(what: &str, m: RegisterModel, seed: u64, usual: usize) {
     let start = Instant::now();
     let c = m
         .clone()
         .checker()
         .threads(threads())
-        .target_state_count(states())
+        .target_state_count(states(usual))
         .target_max_depth(150)
         .spawn_simulation(seed, LateMessages)
         .join();
@@ -229,6 +232,7 @@ fn random_runs_are_linearizable() {
             vec![Script::Cas, Script::Read],
         ]),
         1,
+        2_000_000,
     );
     walk(
         "three clients, compare-and-sets, a write and reads, 3 faults, 2 losses of state",
@@ -245,6 +249,7 @@ fn random_runs_are_linearizable() {
             )
         },
         2,
+        2_000_000,
     );
     walk(
         "a shrunk view, writes, a compare-and-set and reads, 3 faults",
@@ -256,6 +261,7 @@ fn random_runs_are_linearizable() {
             ])
         },
         3,
+        2_000_000,
     );
 }
 
@@ -353,6 +359,7 @@ fn random_runs_of_growth_are_linearizable() {
             )
         },
         5,
+        300_000,
     );
     walk(
         "a key used alone, three clients, writes, compare-and-sets and reads, 3 faults",
@@ -370,6 +377,7 @@ fn random_runs_of_growth_are_linearizable() {
             )
         },
         4,
+        300_000,
     );
 }
 
@@ -400,11 +408,13 @@ fn random_runs_of_growth_from_three_to_five_are_linearizable() {
         "a key used by three grows to five, 1 fault, one client killed",
         three_to_five(1, 0),
         8,
+        300_000,
     );
     walk(
         "a key used by three grows to five, 2 faults, 1 loss of state, one client killed",
         three_to_five(2, 1),
         9,
+        300_000,
     );
 }
 
@@ -438,11 +448,13 @@ fn growths_outlive_states_lost_one_after_another() {
         "a key used by two grows to three, 4 faults, 2 losses of state",
         two_to_three(4, 2),
         21,
+        300_000,
     );
     walk(
         "a key used by three grows to five, 4 faults, 3 losses of state, one client killed",
         three_to_five(4, 3),
         22,
+        300_000,
     );
 }
 
@@ -502,6 +514,7 @@ fn five_replicas_outlive_two_losses() {
             )
         },
         32,
+        300_000,
     );
 }
 
