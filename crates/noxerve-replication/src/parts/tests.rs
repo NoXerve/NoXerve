@@ -634,7 +634,7 @@ fn a_single_next_decider_that_lost_its_state_goes_back() {
         // A late hand-over for the state that is gone is refused.
         for (w, request) in out {
             let reply = net.deciders.get_mut(&w).unwrap().handle(70, request);
-            assert_eq!(reply.answer, Answer::Behind);
+            assert_eq!(reply.answer, Answer::Behind { from: None });
         }
         let op = net.op();
         let (mut m, out) = Move::complete(ME, op, d.clone());
@@ -679,4 +679,62 @@ fn a_permission_that_came_late_opens_nothing() {
     net.run(out, |w, reply| second.handle(w, reply));
     assert_eq!(second.done(), Some(&at(1, &[1])));
     assert_eq!(net.deciders[&2].place(), &Place::Moved(at(1, &[1])));
+}
+
+/// The part moves from 1 and 2 to 2 and 3, and only 2 is installed. If 1
+/// forgot the part on its word, nobody would know it once 2 lost its state.
+#[test]
+fn a_worker_forgets_the_part_only_once_a_majority_has_it() {
+    let mut net = Net::new(3, &[1, 2]);
+    let d = at(0, &[1, 2]);
+    net.propose(&d, &[7]);
+    let plan = Plan {
+        to: vec![2, 3],
+        must: true,
+    };
+    let (mut gone, out) = Move::start((70, 1), net.op(), d.clone(), plan);
+    let installs = |a: &Ask| matches!(a, Ask::Install { .. });
+    let out = run_until(&mut net, &mut gone, out, installs);
+    let install = |net: &mut Net, w: WorkerId| {
+        let (_, request) = out.iter().find(|(to, _)| *to == w).unwrap();
+        let reply = net
+            .deciders
+            .get_mut(&w)
+            .unwrap()
+            .handle(70, request.clone());
+        assert_eq!(reply.answer, Answer::Installed);
+    };
+    install(&mut net, 2);
+    assert!(!net.lose(1, &d), "3 is not installed");
+    install(&mut net, 3);
+    assert!(net.lose(1, &d));
+    assert_eq!(net.deciders[&1].place(), &Place::Moved(at(1, &[2, 3])));
+}
+
+/// The only next decider that was installed told a user, and is cut off.
+/// The others are a majority of both, and one of them says from where the
+/// part did not finish its move.
+#[test]
+fn a_user_learns_which_move_to_complete() {
+    let mut net = Net::new(3, &[1, 2]);
+    let (d, next) = (at(0, &[1, 2]), at(1, &[1, 2, 3]));
+    let plan = Plan {
+        to: next.members.clone(),
+        must: true,
+    };
+    let (mut gone, out) = Move::start((70, 1), net.op(), d.clone(), plan);
+    run_until(&mut net, &mut gone, out, |a| {
+        matches!(a, Ask::Install { .. })
+    });
+    net.cut.insert(3);
+    let mut p = net.propose(&next, &[5]);
+    assert_eq!(p.unfinished(), None);
+    net.run(p.tick(), |w, reply| p.handle(w, reply));
+    assert_eq!(p.unfinished(), Some(&d));
+    let op = net.op();
+    let (mut m, out) = Move::complete(ME, op, d.clone());
+    net.run(out, |w, reply| m.handle(w, reply));
+    assert_eq!(m.done(), Some(&next));
+    net.run(p.retarget(&next), |w, reply| p.handle(w, reply));
+    assert_eq!(p.outcome().cloned(), first(&[5]));
 }

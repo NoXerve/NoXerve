@@ -74,6 +74,9 @@ pub struct Move {
     waiting: Option<Wait<Ballot>>,
     /// One of the next deciders answered that it is not installed.
     behind: bool,
+    /// The deciders that one of `from` which missed its install is still
+    /// one of, and whether a round of the caller's loop has passed since.
+    older: Option<(Deciders, bool)>,
     /// The incarnation in which the only next decider was installed.
     since: Incarnation,
     /// Who stored that, and in which incarnation.
@@ -126,6 +129,7 @@ impl Move {
             ranking: Ranking::default(),
             waiting: None,
             behind: false,
+            older: None,
             since: Incarnation::default(),
             told: Vec::new(),
         }
@@ -158,6 +162,23 @@ impl Move {
     /// changed.
     pub fn is_refused(&self) -> bool {
         self.phase == Phase::Refused
+    }
+
+    /// The deciders from which the part did not finish its move to those
+    /// that this move starts from, as
+    /// [`Decision::unfinished`](super::Decision::unfinished). That move is
+    /// completed first; then this one [goes on](Self::goes_on).
+    pub fn unfinished(&self) -> Option<&Deciders> {
+        match &self.older {
+            Some((from, true)) if self.done().is_none() => Some(from),
+            _ => None,
+        }
+    }
+
+    /// The move before this one was completed.
+    pub fn goes_on(&mut self) -> Outgoing {
+        self.older = None;
+        self.resend()
     }
 
     /// Whether the move has not frozen anybody yet, so that it can be given
@@ -241,6 +262,9 @@ impl Move {
     /// One round of the caller's loop has passed, as
     /// [`Decision::tick`](super::Decision::tick).
     pub fn tick(&mut self) -> Outgoing {
+        if let Some((_, waited)) = &mut self.older {
+            *waited = true;
+        }
         let next = match (self.phase, &mut self.waiting) {
             (Phase::Wait, Some(w)) => w.tick(),
             // The installed one may have lost its state since.
@@ -258,6 +282,7 @@ impl Move {
         self.id.attempt += 1;
         self.phase = phase;
         self.behind = false;
+        self.older = None;
         self.heard.clear();
         self.resend()
     }
@@ -321,7 +346,9 @@ impl Move {
                 return self.enter(Phase::HandOver);
             }
             // The next decider lost its state, and is installed again.
-            (Phase::HandOver | Phase::Open, Answer::Behind) => return self.enter(Phase::Close),
+            (Phase::HandOver | Phase::Open, Answer::Behind { .. }) => {
+                return self.enter(Phase::Close);
+            }
             (Phase::Seal, Answer::Sealed)
             | (Phase::HandOver, Answer::HandedOver)
             | (Phase::Install | Phase::Close | Phase::Open, Answer::Installed)
@@ -341,8 +368,13 @@ impl Move {
                 self.waiting = Some(Wait::new(above));
                 return self.enter(Phase::Wait);
             }
-            (Phase::Settle, Answer::Behind) => {
+            (Phase::Settle, Answer::Behind { .. }) => {
                 self.behind = true;
+                return Vec::new();
+            }
+            (_, Answer::Behind { from: Some(from) }) if from.number < self.from.number => {
+                let waited = self.older.as_ref().is_some_and(|o| o.1);
+                self.older = Some((from, waited));
                 return Vec::new();
             }
             _ => return Vec::new(),

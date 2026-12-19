@@ -71,6 +71,9 @@ pub struct Decision {
     heard: Heard<Seen>,
     /// Those that said the part is moving.
     moving: BTreeSet<WorkerId>,
+    /// The deciders that one which missed its install is still one of, and
+    /// whether a round of the caller's loop has passed since.
+    older: Option<(Deciders, bool)>,
     /// The largest ballot seen.
     above: Ballot,
     ballot: Ballot,
@@ -140,6 +143,7 @@ impl Decision {
             phase: Phase::Look,
             heard: Heard::default(),
             moving: BTreeSet::new(),
+            older: None,
             above: Ballot::default(),
             ballot: Ballot::default(),
             set: Vec::new(),
@@ -180,10 +184,26 @@ impl Decision {
             && self.deciders.members.len() - self.moving.len() < self.deciders.majority()
     }
 
+    /// The deciders from which the part did not finish its move to those
+    /// that the operation asks, as far as it can tell: one of these missed
+    /// the install, and no majority answered for a round. It goes on once
+    /// somebody completes that move ([`Move::complete`](super::Move::complete)).
+    pub fn unfinished(&self) -> Option<&Deciders> {
+        match &self.older {
+            Some((from, true)) if self.phase != Phase::Done => Some(from),
+            _ => None,
+        }
+    }
+
     /// Goes on among `deciders`, if they came after the ones it asks: the
     /// part moved there. A vote among the old ones may or may not have been
-    /// carried over, so the operation starts over.
+    /// carried over, so the operation starts over. If they are the ones it
+    /// asks, their install was completed, and it asks on.
     pub fn retarget(&mut self, deciders: &Deciders) -> Outgoing {
+        if deciders.number == self.deciders.number {
+            self.older = None;
+            return self.resend();
+        }
         if self.phase == Phase::Done || deciders.number <= self.deciders.number {
             return Vec::new();
         }
@@ -235,6 +255,9 @@ impl Decision {
     /// again to those that have not answered, and an operation that waits
     /// for another round looks again, or goes on.
     pub fn tick(&mut self) -> Outgoing {
+        if let Some((_, waited)) = &mut self.older {
+            *waited = true;
+        }
         let next = match (self.phase, &mut self.waiting) {
             (Phase::Wait, Some(w)) => w.tick(),
             _ => Next::Wait,
@@ -260,6 +283,7 @@ impl Decision {
 
     fn enter(&mut self, phase: Phase) -> Outgoing {
         self.phase = phase;
+        self.older = None;
         self.heard.clear();
         self.resend()
     }
@@ -313,6 +337,11 @@ impl Decision {
             (_, Answer::Moved(to)) => return self.retarget(&to),
             (_, Answer::Moving) => {
                 self.moving.insert(from);
+                return Vec::new();
+            }
+            (_, Answer::Behind { from: Some(from) }) => {
+                let waited = self.older.as_ref().is_some_and(|o| o.1);
+                self.older = Some((from, waited));
                 return Vec::new();
             }
             (Phase::Look | Phase::Wait, Answer::Open { promised, vote }) => Seen { promised, vote },

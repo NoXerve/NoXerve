@@ -239,7 +239,7 @@ impl Decider {
                 // It lost that state since, and will be installed again.
                 let gone = seal.to.iter().any(|&w| self.durable.lost_after(w, since));
                 if gone {
-                    return Answer::Behind;
+                    return Answer::Behind { from: None };
                 }
                 self.moving(number, |h| {
                     h.keep(seal);
@@ -351,7 +351,10 @@ impl Decider {
             Place::Held(Held { deciders: to, .. }) | Place::Moved(to) if to.number >= number => {
                 Answer::Moved(to.clone())
             }
-            _ => Answer::Behind,
+            Place::Held(h) => Answer::Behind {
+                from: Some(h.deciders.clone()),
+            },
+            _ => Answer::Behind { from: None },
         }
     }
 
@@ -363,7 +366,7 @@ impl Decider {
                 Place::Held(_) => Answer::Installed,
                 _ => Answer::Moved(to),
             },
-            _ if !to.holds(self.me) => Answer::Behind,
+            _ if !to.holds(self.me) => Answer::Behind { from: None },
             _ => {
                 self.durable.place = Place::Held(Held {
                     deciders: to,
@@ -385,7 +388,7 @@ impl Decider {
             Place::Held(Held { deciders: to, .. }) | Place::Moved(to) if to.number >= next => {
                 Answer::Moved(to.clone())
             }
-            _ if seal.to != [self.me] => Answer::Behind,
+            _ if seal.to != [self.me] => Answer::Behind { from: None },
             Place::Held(h) if h.deciders == from => {
                 h.keep(seal);
                 Answer::Closed {
@@ -415,7 +418,7 @@ impl Decider {
     ) -> Answer {
         let void = by.iter().any(|&(w, i)| self.durable.lost_after(w, i));
         let Place::Held(h) = &mut self.durable.place else {
-            return self.moving(number + 1, |_| Answer::Behind);
+            return self.moving(number + 1, |_| Answer::Behind { from: None });
         };
         if h.deciders.number != number {
             return self.moving(number + 1, |_| Answer::Installed);
@@ -430,14 +433,14 @@ impl Decider {
                 });
                 Answer::Installed
             }
-            _ => Answer::Behind,
+            _ => Answer::Behind { from: None },
         }
     }
 
     fn retire(&mut self, to: Deciders) -> Answer {
         let newer = (self.durable.place.deciders()).is_none_or(|d| d.number < to.number);
         if newer && to.holds(self.me) {
-            return Answer::Behind;
+            return Answer::Behind { from: None };
         }
         if newer {
             self.durable.place = Place::Moved(to);

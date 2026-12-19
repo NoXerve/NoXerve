@@ -21,6 +21,10 @@ use crate::register::RequestId;
 /// If it was to be the only one there, it goes back once enough of the old
 /// ones say that they did not hand the part over.
 ///
+/// One that the part moved away from takes that for true only when a majority
+/// of the deciders is installed, as any other: before, the move may depend on
+/// what it holds.
+///
 /// A worker that **missed an install** never voted among the new deciders,
 /// so it may start from what any one of them holds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -178,6 +182,11 @@ impl Recovery {
                 return Vec::new();
             }
             return self.finish(&all);
+        }
+        // One that is none of these may have to complete the move to them:
+        // it forgets the part only once enough of them have it.
+        if !self.deciders.holds(self.me) && all.len() < self.deciders.majority() {
+            return Vec::new();
         }
         // If a move was decided, one of those read sealed it, and no seal
         // has a larger ballot and other deciders.

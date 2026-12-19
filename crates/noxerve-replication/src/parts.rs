@@ -310,7 +310,12 @@ pub enum Answer {
     /// The part moved on to these deciders.
     Moved(Deciders),
     /// It missed the install of the deciders that the request names.
-    Behind,
+    Behind {
+        /// The earlier ones it is still one of, if any. If no majority of
+        /// those named is installed, the move from these to them is not
+        /// complete, and whoever needs the part completes it.
+        from: Option<Deciders>,
+    },
     /// It lost its state and has not recovered yet.
     Recovering,
     /// The answer to [`Ask::Join`].
