@@ -29,6 +29,8 @@ jobs:
         include:
           - check: walks of a move
             run: cargo test --release -p noxerve-check --test move_model -- --nocapture a_hold_moves_while a_set_taken_without
+          - check: one key with losses, joins and growth
+            run: cargo test --release -p noxerve-runtime --lib lost_set -- --nocapture --include-ignored --test-threads=4
           - check: models of holds and moves
             run: cargo test --release -p noxerve-check --test move_model --test hold_model -- --skip a_hold_moves_while --skip a_set_taken_without
     steps:
@@ -70,7 +72,6 @@ jobs:
             branch/$TESTS/strays.rs > tree/$TESTS/strays.rs
           if ! grep -q '^mod strays;' tree/$TESTS.rs; then
             sed -i 's/^mod starts;/mod starts;\nmod strays;/' tree/$TESTS.rs
-            sed -i 's/w\.is_restored()/!w.is_catching_up()/' tree/$TESTS/strays.rs
           fi
       - name: Count
         run: |
