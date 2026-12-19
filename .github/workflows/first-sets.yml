@@ -35,7 +35,7 @@ jobs:
           shared-key: first-sets-lint
       - run: cargo fmt --all --check
       - run: cargo clippy --locked -p noxerve-replication -p noxerve-check --all-targets -- -D warnings
-      - run: cargo test --locked -p noxerve-replication --lib parts::
+      - run: cargo test --locked -p noxerve-replication --lib parts
 
   model:
     name: ${{ matrix.test }}
