@@ -288,12 +288,22 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     fn unsure(&mut self, with: WorkerId, range: &Range<N>) -> Vec<Range<N>> {
         let mut unsure = self.sure(range).missing(range);
         let last = self.named.remove(&with);
-        if unsure.len() > self.limits.parts {
+        let mut room = self.limits.piece;
+        room = room.saturating_sub(ENTRY + range.weight() + Digest::WEIGHT);
+        let all: u64 = unsure.iter().map(Range::weight).sum();
+        if unsure.len() > self.limits.parts || all > room {
             if let Some(last) = last {
                 let next = unsure.partition_point(|r| r.from <= last) % unsure.len();
                 unsure.rotate_left(next);
             }
-            unsure.truncate(self.limits.parts);
+            let fits = unsure.iter().take(self.limits.parts).take_while(|r| {
+                let fits = r.weight() <= room;
+                room = room.saturating_sub(r.weight());
+                fits
+            });
+            // One goes even if it fills more than a piece by itself.
+            let fit = fits.count().max(1);
+            unsure.truncate(fit);
             let last = unsure.last().and_then(|r| r.from.clone());
             self.named.insert(with, last);
         }

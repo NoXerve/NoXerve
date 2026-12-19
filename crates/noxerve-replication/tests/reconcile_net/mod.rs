@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 use noxerve_placement::balance::Rng;
-use noxerve_replication::reconcile::{Input, Item, Limits, Message, Output, Range, Reconciler};
+use noxerve_replication::reconcile::{
+    Input, Item, Limits, Message, Name, Output, Range, Reconciler,
+};
 
 /// A write of `weight` bytes: the larger version wins.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -40,6 +42,34 @@ impl Item<u64> for Write {
 }
 
 pub type Copy = Reconciler<u64, Write>;
+
+/// A name that takes 100 bytes in a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Long(pub u64);
+
+impl Name for Long {
+    fn successor(&self) -> Option<Self> {
+        self.0.checked_add(1).map(Long)
+    }
+
+    fn weight(&self) -> u64 {
+        100
+    }
+}
+
+impl Item<Long> for Write {
+    fn join(&mut self, other: &Self) -> bool {
+        Item::<u64>::join(self, other)
+    }
+
+    fn hash128(&self, name: &Long) -> u128 {
+        self.hash128(&name.0)
+    }
+
+    fn weight(&self, name: &Long) -> u64 {
+        name.weight() + self.weight
+    }
+}
 
 /// What a run sent.
 #[derive(Clone, Debug, Default)]

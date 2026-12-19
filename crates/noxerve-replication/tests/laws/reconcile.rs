@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use noxerve_machine::{Machine, law};
 use noxerve_placement::balance::Rng;
 use noxerve_replication::reconcile::{
-    Ask, Body, Claim, Content, Cover, Digest, Input, Limits, Message, Output, Range, Ranges, Reply,
+    Ask, Body, Claim, Content, Cover, Digest, Input, Limits, Message, Output, Range, Ranges,
+    Reconciler, Reply,
 };
 use proptest::prelude::*;
 
-use crate::reconcile_net::{Copy, Net, Write};
+use crate::reconcile_net::{Copy, Long, Net, Write};
 
 const NAMES: u64 = 60;
 
@@ -344,6 +345,61 @@ proptest! {
         prop_assert_eq!(net.items(1), j.clone());
         prop_assert_eq!(net.items(2), j);
         prop_assert!(net.copies.values().all(Copy::is_idle));
+    }
+
+    /// Bounded, where names make up most of a message: no message weighs
+    /// more than a piece, and every doubt is named all the same, as many in
+    /// one comparison as fit.
+    #[test]
+    fn messages_with_long_names_are_bounded(
+        held in prop::collection::btree_set(0..NAMES, 0..40),
+        sure in prop::collection::btree_set(0..NAMES / 2, 0..30),
+        gives in prop::collection::btree_set(0..NAMES, 0..6),
+        piece in 1000u64..2500,
+    ) {
+        let limits = Limits { eager: 40, piece, ..Limits::default() };
+        let write = Write { version: 1, weight: 20 };
+        let joins = |copy: &mut Reconciler<Long, Write>, names: &std::collections::BTreeSet<u64>| {
+            for n in names {
+                copy.step(Input::Join(Long(*n), write.clone()), &mut Vec::new());
+            }
+        };
+        // One is sure of some single names between its doubts, and the
+        // other of all.
+        let mut a = Reconciler::joining(limits);
+        a.step(Input::CatchUp(vec![9]), &mut Vec::new());
+        let replies = sure.iter().map(|n| Reply {
+            range: Range::one(Long(2 * n)),
+            body: Body::Equal,
+            covers: Cover::Yes,
+        });
+        a.step(Input::Received(9, Message::Answer(replies.collect())), &mut Vec::new());
+        a.step(Input::Left(9), &mut Vec::new());
+        let mut b = Reconciler::founded(limits);
+        joins(&mut a, &held);
+        joins(&mut b, &held);
+        joins(&mut b, &gives);
+        let doubts = a.doubtful().len();
+        let mut turns = 0;
+        while !a.doubtful().is_empty() {
+            turns += 1;
+            // A message names three ranges at least, and every comparison
+            // ends the doubts that it names.
+            prop_assert!(turns <= 2 + doubts.div_ceil(3), "{turns} for {doubts}");
+            let start = Input::Compare { with: 2, range: Range::all(), differs: false };
+            let mut steps = std::collections::VecDeque::from([(1, start)]);
+            while let Some((id, input)) = steps.pop_front() {
+                let mut out = Vec::new();
+                if id == 1 { &mut a } else { &mut b }.step(input, &mut out);
+                for o in out {
+                    if let Output::Send(to, message) = o {
+                        prop_assert!(message.weight() <= piece, "{} {message:?}", message.weight());
+                        steps.push_back((to, Input::Received(id, message)));
+                    }
+                }
+            }
+        }
+        prop_assert_eq!(a.content(), b.content());
     }
 
     /// Bounded: no message weighs more than a piece, and one difference is
