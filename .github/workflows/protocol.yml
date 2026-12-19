@@ -87,6 +87,11 @@ jobs:
         env:
           NOXERVE_BURSTS: full
         run: cargo test --release --locked -p noxerve-replication --test reconcile_bursts --test reconcile_costs -- --nocapture --test-threads 1
+      - name: Member lists of up to 1,000 members, until all agree
+        if: ${{ matrix.check == 'reconcile model' }}
+        env:
+          NOXERVE_LISTS: full
+        run: cargo test --release --locked -p noxerve-membership --test list_costs -- --nocapture --test-threads 1
       - name: Reconciliation model, one more fault or write
         if: ${{ matrix.check == 'reconcile model' }}
         env:
