@@ -63,7 +63,9 @@
 //! then asked again.
 //!
 //! A worker that joins holds nothing, and takes the content from several
-//! **sources**, members that were listed as it was admitted. A source that
+//! **sources**, members that were listed as it was admitted: those whose
+//! copy is whole first, then the others, each part in a drawn order so that
+//! the load is shared, and it asks the first few that are up. A source that
 //! does not cover a range itself yet keeps the question, says so, and
 //! answers once it does. A worker waits for listed members only: of two
 //! workers, the one listed for the other was admitted before it, so they
