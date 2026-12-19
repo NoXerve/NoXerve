@@ -253,6 +253,68 @@ fn a_hold_that_comes_as_the_program_gives_up_is_let_go() {
     });
 }
 
+/// Two calls wait for the hold, and another part of the program hands it on
+/// before either hears that the worker got it. The grant served both: they
+/// return its token, and the worker does not ask for the hold again.
+#[test]
+fn a_grant_serves_the_calls_that_wait_for_it() {
+    Ranked::each(async |r| {
+        let (one, other) = (r.lead(0), r.lead(0));
+        let (asking, trying) = (one.acquire(), other.try_acquire());
+        tokio::pin!(asking, trying);
+        tokio::select! {
+            biased;
+            got = asking.as_mut() => panic!("had at once: {got:?}"),
+            got = trying.as_mut() => panic!("had at once: {got:?}"),
+            () = std::future::ready(()) => {}
+        }
+        r.has_it(0).await;
+        let token = r.lead(0).held().unwrap();
+        let second = r.workers[1].id();
+        assert_eq!(r.lead(0).handover(second).await, Ok(()));
+        assert_eq!((asking.await, trying.await), (Ok(token), Ok(token)));
+        r.has_it(1).await;
+        let next = r.lead(1).held();
+        r.sleep(Duration::from_secs(10)).await;
+        assert_eq!(r.lead(1).held(), next, "seed {}", r.seed);
+    });
+}
+
+/// A call hears of its grant only after another part of the program handed
+/// the hold on, or released it. Its program cannot take itself for the
+/// holder: whatever it asks says that the epoch has ended, and why.
+#[test]
+fn a_call_that_hears_late_of_its_grant_is_told_that_it_ended() {
+    for why in [LostReason::HandedOver, LostReason::Released] {
+        Ranked::each(move |r| async move {
+            let hold = r.lead(0);
+            let asking = hold.acquire();
+            tokio::pin!(asking);
+            tokio::select! {
+                biased;
+                got = asking.as_mut() => panic!("had at once: {got:?}"),
+                () = std::future::ready(()) => {}
+            }
+            r.has_it(0).await;
+            let token = hold.held().unwrap();
+            assert_eq!(hold.ended(), None);
+            let let_go = match why {
+                LostReason::HandedOver => r.lead(0).handover(r.workers[1].id()).await,
+                _ => r.lead(0).release().await,
+            };
+            assert_eq!(let_go, Ok(()));
+
+            assert_eq!(asking.await, Ok(token));
+            let told = (hold.held(), hold.certificate(), hold.ended());
+            assert_eq!(told, (None, None, Some((token, why))), "seed {}", r.seed);
+            assert_eq!(hold.confirm().await, Err(HoldError::NotHeld));
+            // Nor does it ask again.
+            r.sleep(Duration::from_secs(10)).await;
+            assert_eq!(hold.held(), None, "seed {}", r.seed);
+        });
+    }
+}
+
 /// A worker that ranks first tries for a hold that another one has: it is
 /// refused, however often, and the holder keeps the hold.
 #[test]

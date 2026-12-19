@@ -627,6 +627,7 @@ while let Some(epoch) = hold.held() {
 | `held()` | the epoch while this worker has the hold, as far as it knows |
 | `confirm()` | asks a majority of the voters now whether the epoch is still theirs; the epoch once they answer yes |
 | `observe(epoch)` | takes in an epoch learned elsewhere, such as the newest one a sink names when it refuses an effect; a newer one makes this worker stop |
+| `ended()` | the last epoch that this worker had and has no more, and why it ended |
 | `watch()` | a stream of `Held(epoch)`, `Confirmed(epoch)`, `Lost(epoch, reason)` and `Holder(worker, epoch)` |
 | `holder()` | the holder this worker knows of: itself, or the worker that last announced the newest epoch, until it announces that it stopped |
 | `release()` | stops contending, gives up an attempt under way, stops acting and releases the hold; the next contender is granted the next epoch at once |
@@ -635,7 +636,9 @@ while let Some(epoch) = hold.held() {
 | `voter_set()` | the voters' keys and the instance, once this worker knows every voter's key: what a sink pins |
 | `observe_certified(certificate)` | takes in a certificate learned elsewhere: a newer epoch makes this worker stop, and a second holder of one epoch convicts the voters in both |
 
-`Lost` says why: `Superseded` (a newer epoch), `Behind` (a newer state version), `Suspected` (this worker's lifetime was suspected; it asks again), `Unconfirmed` (no confirm for `stop_after` rounds), `Released`, `HandedOver`, or `Stopped` (the worker stops). `watch()` also gives `Evicted(worker)` when a proof convicts a voter. `Fence` and `SinkFence` are exported next to them, for the programs that receive a holder's effects. The holder announces its epoch with its certificate to every other worker in scope in a `holder` frame; a receiver that holds an older epoch stops.
+**One worker, many tasks.** A hold excludes other workers, not other tasks of the same worker. A grant serves every call that waits for the hold at that moment, and they all get the same epoch; a task that releases the hold ends it for all. A call that hears of the grant only after another task let the hold go still returns that epoch, which has ended: `held()` does not give it, `confirm()` fails, there is no certificate for it, and `ended()` says why. So a program checks `held()` before its first action too.
+
+`Lost` and `ended()` say why: `Superseded` (a newer epoch), `Behind` (a newer state version), `Suspected` (this worker's lifetime was suspected; it asks again), `Unconfirmed` (no confirm for `stop_after` rounds), `Released`, `HandedOver`, or `Stopped` (the worker stops). `watch()` also gives `Evicted(worker)` when a proof convicts a voter. `Fence` and `SinkFence` are exported next to them, for the programs that receive a holder's effects. The holder announces its epoch with its certificate to every other worker in scope in a `holder` frame; a receiver that holds an older epoch stops.
 
 **Scope.** A hold has one instance for the group (`Scope::Group`, the default) or one per node (`Scope::Machine`): the workers on the node vote on it and are its candidates, so it lives and dies with the node and needs no other. Only a machine hold is lent to the clients on the node ([protocol.md, section 9.5.1](protocol.md#951-holds-lent-to-local-clients-version-0-provisional)); a lent token comes with its certificate, and a client asks for the voters' keys with the `voters` operation.
 
