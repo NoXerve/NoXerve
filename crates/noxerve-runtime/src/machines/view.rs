@@ -48,6 +48,8 @@ pub(crate) enum Input {
     Join(Vec<String>),
     /// A tick of the pacer.
     Tick,
+    /// A call waits for an answer of this member longer than it should.
+    CheckOn(WorkerId),
     /// A membership frame from member `from`, on link `link`.
     Receive {
         /// The sender, as its link proved.
@@ -275,6 +277,7 @@ impl Machine for ViewMachine {
                     round = true;
                 }
             }
+            Input::CheckOn(member) => self.membership.step(MemberInput::CheckOn(member), &mut o),
             Input::Receive {
                 from,
                 link,

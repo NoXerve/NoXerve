@@ -1,0 +1,333 @@
+//! Calls that this worker routes: carries out what the `calls` state
+//! machine decides.
+//!
+//! A call waits for every attempt that is under way, and for the machine to
+//! move it on when the worker it waits for is in doubt. The first
+//! answer is the call's. The attempts still under way then end on their
+//! own: they finish the records of an effect key, and say how the worker
+//! they went to is doing.
+
+use std::future::poll_fn;
+use std::task::Poll;
+
+use super::*;
+use crate::driver::BoxFuture;
+
+/// The calls that this worker routes, by the number the machine gave them:
+/// where each hears of an attempt that none of its own steps gave.
+#[derive(Default)]
+pub(super) struct Routed(Mutex<BTreeMap<u64, mpsc::UnboundedSender<calls::Output>>>);
+
+impl Routed {
+    /// Tells the call that `output` is about.
+    pub(super) fn tell(&self, output: calls::Output) {
+        let calls::Output::Send { id, .. } = output else {
+            return;
+        };
+        if let Some(call) = self.0.lock().expect("routed lock").get(&id) {
+            let _ = call.send(output);
+        }
+    }
+}
+
+/// A call being routed: it is forgotten once nobody waits for it.
+struct Call<'a> {
+    mesh: &'a Mesh,
+    id: u64,
+    moves: mpsc::UnboundedReceiver<calls::Output>,
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        let mut routed = self.mesh.routed.0.lock().expect("routed lock");
+        routed.remove(&self.id);
+        drop(routed);
+        self.mesh.step_calls(calls::Input::Dropped(self.id));
+    }
+}
+
+/// A call to a worker that has not ended.
+struct UnderWay<'a> {
+    mesh: &'a Mesh,
+    target: Option<WorkerId>,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        if let Some(target) = self.target {
+            self.mesh.step_calls(calls::Input::Abandoned(target));
+        }
+    }
+}
+
+/// An attempt, with the worker it went to.
+type Attempt = BoxFuture<'static, (WorkerId, Answer)>;
+
+/// The next of `attempts` that ends.
+async fn ends(attempts: &mut Vec<Attempt>) -> (WorkerId, Answer) {
+    poll_fn(|cx| {
+        let mut all = attempts.iter_mut().enumerate();
+        let ended = all.find_map(|(i, a)| match a.as_mut().poll(cx) {
+            Poll::Ready(got) => Some((i, got)),
+            Poll::Pending => None,
+        });
+        match ended {
+            Some((i, got)) => {
+                drop(attempts.swap_remove(i));
+                Poll::Ready(got)
+            }
+            None => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// The handles for one attempt of a call: copies when more attempts may
+/// follow, the originals for the last one. Callables in the arguments go to
+/// the first worker tried; a retry passes copies.
+fn take_handles(handles: &mut Option<Vec<Handle>>, more: bool) -> Vec<Handle> {
+    if more {
+        handles
+            .as_ref()
+            .map(|h| h.iter().map(Handle::duplicate).collect())
+    } else {
+        handles.take()
+    }
+    .unwrap_or_default()
+}
+
+impl Mesh {
+    /// The members that calls from here go to last.
+    #[cfg(test)]
+    pub(crate) fn doubted(&self) -> Vec<WorkerId> {
+        self.core
+            .lock()
+            .expect("core lock")
+            .calls
+            .doubted()
+            .to_vec()
+    }
+
+    /// Runs a call on the worker responsible for `key`: here, or
+    /// forwarded once. That is the first worker in placement's ranking
+    /// whose load, as this worker sees it, stays within the bound (bounded
+    /// loads); with no worker overloaded, the first in rank. If the
+    /// function's law allows it (`read-only` or `idempotent`), a failed
+    /// attempt is tried on the next workers of that order. A `once`
+    /// function is sent to one worker only, whatever the caller's hint
+    /// says.
+    pub(crate) async fn route(
+        self: &Arc<Self>,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        key: Vec<u8>,
+        deadline: Deadline,
+        from: Origin,
+    ) -> Answer {
+        let how = calls::How::Key(self.key_order(&key, true, calls::TRIES));
+        self.routed(how, function, args, handles, deadline, from)
+            .await
+    }
+
+    /// Runs a call without a key on one worker chosen by load: the
+    /// cheapest, by calls in flight and latency, of two workers drawn from
+    /// the view and, when `here` is true, this one (the power of two
+    /// choices). Forwarded once if that is another worker. If the
+    /// function's law allows it, a failed attempt is tried on a new choice
+    /// among the workers not tried yet; a `once` function is sent to one
+    /// worker only.
+    pub(crate) async fn route_any(
+        self: &Arc<Self>,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Deadline,
+        from: Origin,
+        here: bool,
+    ) -> Answer {
+        let (pedigree, _root) = match from.pedigree {
+            Some(p) => (p, None),
+            None => self.begin(None, &function, &args),
+        };
+        let how = calls::How::Any {
+            here,
+            request: pedigree.request,
+            own: self.own(),
+        };
+        let from = Origin {
+            pedigree: Some(pedigree),
+            ..from
+        };
+        self.routed(how, function, args, handles, deadline, from)
+            .await
+    }
+
+    /// Drives a call the `calls` state machine routes: each attempt it
+    /// asks for, until it gives the answer.
+    async fn routed(
+        self: &Arc<Self>,
+        how: calls::How,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Deadline,
+        from: Origin,
+    ) -> Answer {
+        let repeat = self.may_repeat(&function);
+        let any = matches!(how, calls::How::Any { .. });
+        let (pedigree, _root) = match from.pedigree {
+            Some(p) => (p, None),
+            None => self.begin(None, &function, &args),
+        };
+        let from = Origin {
+            pedigree: Some(pedigree),
+            ..from
+        };
+        let route = calls::Input::Route {
+            how,
+            repeat,
+            deadline: deadline.tick(),
+            now: self.driver.now(),
+        };
+        let (mut call, mut next) = self.begin_route(route)?;
+        let (function, args): (Arc<str>, Arc<[Value]>) = (function.into(), args.into());
+        let mut handles = Some(handles);
+        let mut attempts: Vec<Attempt> = Vec::new();
+        let mut answer = None;
+        loop {
+            match next.take() {
+                Some(calls::Output::Send { target, more, .. }) => {
+                    let these = take_handles(&mut handles, more);
+                    let (mesh, from) = (self.clone(), from.clone());
+                    let (function, args) = (function.clone(), args.clone());
+                    attempts.push(Box::pin(async move {
+                        let got = mesh
+                            .attempt(target, &function, &args, these, from, deadline, repeat)
+                            .await;
+                        (target, got)
+                    }));
+                }
+                Some(calls::Output::Return(_)) => {
+                    for attempt in attempts {
+                        self.driver.spawn(async move { drop(attempt.await) });
+                    }
+                    return answer.expect("an attempt ended");
+                }
+                Some(calls::Output::Fail(_, f)) => return Err(f),
+                _ => {}
+            }
+            tokio::select! {
+                biased;
+                (target, got) = ends(&mut attempts), if !attempts.is_empty() => {
+                    let failure = got.as_ref().err().cloned();
+                    answer = Some(got);
+                    let ended = calls::Input::Attempted {
+                        id: call.id,
+                        target,
+                        failure,
+                        now: self.driver.now(),
+                        own: any.then(|| self.own()),
+                    };
+                    next = self.step_calls(ended).pop();
+                }
+                Some(moved) = call.moves.recv() => next = Some(moved),
+            }
+        }
+    }
+
+    /// Feeds a new call to the `calls` state machine: the call, and its
+    /// first attempt.
+    fn begin_route(
+        &self,
+        route: calls::Input,
+    ) -> Result<(Call<'_>, Option<calls::Output>), Failure> {
+        // Nothing is told to the call before it is listed.
+        let mut routed = self.routed.0.lock().expect("routed lock");
+        match self.step_calls(route).pop() {
+            Some(first @ calls::Output::Send { id, .. }) => {
+                let (tell, moves) = mpsc::unbounded_channel();
+                routed.insert(id, tell);
+                let mesh = self;
+                Ok((Call { mesh, id, moves }, Some(first)))
+            }
+            Some(calls::Output::Fail(_, f)) => Err(f),
+            _ => Err(Failure::new(
+                FailureKind::Unavailable,
+                "the call was not routed",
+            )),
+        }
+    }
+
+    /// Feeds `input` to the `calls` state machine, and gives its outputs.
+    pub(crate) fn step_calls(&self, input: calls::Input) -> Vec<calls::Output> {
+        let mut out = Vec::new();
+        self.core
+            .lock()
+            .expect("core lock")
+            .step(machines::Input::Calls(input), &mut out);
+        out.into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Calls(o) => Some(o),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One attempt of a routed call on `target`, this worker or another,
+    /// counted in what this worker knows of `target`'s load.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attempt(
+        self: &Arc<Self>,
+        target: WorkerId,
+        function: &str,
+        args: &[Value],
+        handles: Vec<Handle>,
+        from: Origin,
+        deadline: Deadline,
+        repeat: bool,
+    ) -> Answer {
+        if target == self.me {
+            let call =
+                self.call_local(function.to_string(), args.to_vec(), handles, from, deadline);
+            return self.counted(target, call).await;
+        }
+        let presenting = from.caller.as_deref().map(Caller::presenting);
+        let call = self.call_member(
+            target,
+            function,
+            args.to_vec(),
+            handles,
+            presenting.as_ref(),
+            deadline,
+            repeat,
+            from.pedigree.as_ref(),
+        );
+        self.counted(target, call).await
+    }
+
+    /// Waits for `call` to worker `target`, and counts it in what this
+    /// worker knows of `target`'s load. One that nobody waits for any more
+    /// says nothing about how the worker is doing.
+    pub(super) async fn counted(
+        &self,
+        target: WorkerId,
+        call: impl Future<Output = Answer>,
+    ) -> Answer {
+        self.step_calls(calls::Input::Began(target));
+        let mut under_way = UnderWay {
+            mesh: self,
+            target: Some(target),
+        };
+        let started = self.driver.moment();
+        let answer = call.await;
+        under_way.target = None;
+        self.step_calls(calls::Input::Ended {
+            worker: target,
+            clock: self.now(),
+            took: self.driver.since(started),
+            ok: !matches!(&answer, Err(f) if f.is_retryable()),
+        });
+        answer
+    }
+}

@@ -135,6 +135,7 @@ impl Membership {
         let Some((target, sent)) = self.probes.get(&seq).map(|p| (p.target, p.sent)) else {
             return;
         };
+        self.hears_nobody |= self.last_fresh < sent;
         let addr = self.members.get(&target).map(|r| r.addr.clone());
         let Some(target_addr) = addr else {
             self.probes.remove(&seq);
@@ -288,7 +289,7 @@ impl Membership {
         }
     }
 
-    fn probe(&mut self, target: WorkerId) {
+    pub(super) fn probe(&mut self, target: WorkerId) {
         if self.probes.values().any(|p| p.target == target) {
             return;
         }

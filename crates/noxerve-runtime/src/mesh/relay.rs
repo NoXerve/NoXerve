@@ -502,7 +502,12 @@ impl Mesh {
         loop {
             let link = match self.driver.within(deadline, self.member_link(target)).await {
                 Ok(link) => link?,
-                Err(_) => return Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
+                Err(_) => {
+                    return Err(Failure::new(
+                        FailureKind::Timeout,
+                        format!("the deadline passed before a link to worker {target} opened"),
+                    ));
+                }
             };
             tries += 1;
             let again = repeat && link.relayed && tries < RELAY_TRIES;

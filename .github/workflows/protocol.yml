@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, joins, calls, planted bugs, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, epoch model, register model, joins, calls, planted bugs, suspicions, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -93,6 +93,11 @@ jobs:
           echo "seeds $start..$(( start + 20000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 20000 ))" \
             cargo test --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
+      - name: How soon a member that waits suspects a crashed one, up to 3,000 members
+        if: ${{ matrix.check == 'suspicions' }}
+        env:
+          NOXERVE_MEMBERS: "3000"
+        run: cargo test --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
         run: |

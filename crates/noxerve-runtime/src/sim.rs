@@ -19,7 +19,11 @@
 //! A link keeps the order of its frames and delivers each after a drawn
 //! delay. While two machines are cut off from each other
 //! ([`World::cut`]), nothing passes between them; a link that stays cut for
-//! [`BREAK`] breaks at both ends, as a link whose peer does not answer.
+//! [`BREAK`] breaks at both ends, as a link whose peer does not answer. The
+//! links of a machine that lost its power ([`World::lose_power`]) say
+//! nothing either: the other end hears of it after [`SILENCE`].
+
+mod faults;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -45,6 +49,10 @@ use crate::wire;
 
 /// How long a cut link lasts before it breaks.
 const BREAK: Duration = Duration::from_secs(3);
+
+/// How long the other end of a link whose machine lost its power takes to
+/// close it: the idle limit of the QUIC links.
+const SILENCE: Duration = Duration::from_secs(30);
 
 /// A seeded generator (SplitMix64).
 struct Rng(u64);
@@ -92,6 +100,9 @@ struct Pipe {
     ended: bool,
     /// Set once it broke: its frames are lost.
     broken: bool,
+    /// Set once a machine at one end lost its power: nothing arrives any
+    /// more, and nobody says so.
+    silent: bool,
     /// Woken at every change.
     moved: Arc<Notify>,
 }
@@ -112,11 +123,18 @@ struct State {
     tasks: BTreeMap<u64, Waiting>,
     /// The tasks that can go on.
     ready: BTreeSet<u64>,
+    /// The homes that stand still, and their tasks that could go on.
+    stalled: BTreeSet<u64>,
+    held: BTreeSet<u64>,
     /// The task being run, its home, and whether it is to end.
     running: Option<(u64, u64, bool)>,
     /// Waits for a time.
     waits: BTreeMap<(Duration, u64), Waker>,
     listeners: BTreeMap<u16, Listening>,
+    /// The ports that nobody answers at, as their machines have no power.
+    dark: BTreeSet<u16>,
+    /// The homes whose machines lost their power.
+    dead: BTreeSet<u64>,
     pipes: BTreeMap<u64, Pipe>,
     /// The pairs of machines cut off from each other, the smaller first.
     cuts: BTreeSet<(u64, u64)>,
@@ -126,6 +144,8 @@ struct State {
     files: BTreeMap<u64, BTreeMap<PathBuf, Vec<u8>>>,
     /// The most that work on a machine's disk takes.
     disk: Duration,
+    /// The most that a frame takes to arrive, about.
+    delay: Duration,
     /// The files that are locked, by machine and path.
     locks: BTreeSet<(u64, PathBuf)>,
     /// The homes whose worker was shut down.
@@ -138,6 +158,14 @@ struct State {
 }
 
 impl State {
+    /// Task `id` of `home` can go on, once its home does.
+    fn can_go_on(&mut self, id: u64, home: u64) {
+        match self.stalled.contains(&home) {
+            true => self.held.insert(id),
+            false => self.ready.insert(id),
+        };
+    }
+
     fn id(&mut self) -> u64 {
         self.last += 1;
         self.last
@@ -182,14 +210,19 @@ impl World {
                 last: 0,
                 tasks: BTreeMap::new(),
                 ready: BTreeSet::new(),
+                stalled: BTreeSet::new(),
+                held: BTreeSet::new(),
                 running: None,
                 waits: BTreeMap::new(),
                 listeners: BTreeMap::new(),
+                dark: BTreeSet::new(),
+                dead: BTreeSet::new(),
                 pipes: BTreeMap::new(),
                 cuts: BTreeSet::new(),
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
                 disk: Duration::from_millis(5),
+                delay: Duration::from_millis(10),
                 locks: BTreeSet::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
@@ -259,7 +292,7 @@ impl World {
         let mut s = self.lock();
         let id = s.id();
         s.tasks.insert(id, Waiting { home, future });
-        s.ready.insert(id);
+        s.can_go_on(id, home);
         let world = Arc::downgrade(&self.0);
         Task::new(move || {
             if let Some(shared) = world.upgrade() {
@@ -381,81 +414,6 @@ impl World {
         }
         PeerKey::from_pkcs8_der(&der).expect("a key")
     }
-
-    /// Process `home` ends at once, as when its machine loses power: its
-    /// tasks stop where they are, and its links break.
-    pub(crate) fn crash(&self, home: &Home) {
-        self.end(|_, h| h == home.id);
-        let mut s = self.lock();
-        s.listeners.retain(|_, l| l.home != home.id);
-        drop(s);
-        self.break_pipes(|p| p.homes.0 == home.id || p.homes.1 == home.id);
-    }
-
-    /// The files that `machine` holds.
-    pub(crate) fn files(&self, machine: u64) -> BTreeMap<PathBuf, Vec<u8>> {
-        self.lock().files.get(&machine).cloned().unwrap_or_default()
-    }
-
-    /// Gives `machine` other files, such as none, or a copy it had.
-    pub(crate) fn set_files(&self, machine: u64, files: BTreeMap<PathBuf, Vec<u8>>) {
-        self.lock().files.insert(machine, files);
-    }
-
-    /// From now on, work on a machine's disk takes up to `most`.
-    pub(crate) fn slow_disks(&self, most: Duration) {
-        self.lock().disk = most;
-    }
-
-    /// Cuts machines `a` and `b` off from each other, until
-    /// [`World::heal`].
-    pub(crate) fn cut(&self, a: u64, b: u64) {
-        let pair = (a.min(b), a.max(b));
-        if !self.lock().cuts.insert(pair) {
-            return;
-        }
-        let world = self.clone();
-        self.spawn(async move {
-            world.sleep(BREAK).await;
-            world.break_pipes(|p| (p.ends.0.min(p.ends.1), p.ends.0.max(p.ends.1)) == pair);
-        });
-    }
-
-    /// Machines `a` and `b` reach each other again.
-    pub(crate) fn heal(&self, a: u64, b: u64) {
-        let mut s = self.lock();
-        s.cuts.remove(&(a.min(b), a.max(b)));
-        self.wake(s, |_| true);
-    }
-
-    /// Breaks the links that `which` picks.
-    fn break_pipes(&self, which: impl Fn(&Pipe) -> bool) {
-        let mut s = self.lock();
-        for p in s.pipes.values_mut().filter(|p| which(p)) {
-            p.broken = true;
-            p.frames.clear();
-        }
-        self.wake(s, which);
-    }
-
-    /// Breaks the links from machine `a` to machine `b` in that direction
-    /// alone: `a` hears of it when it sends, and nothing else is cut off.
-    pub(crate) fn break_way(&self, a: u64, b: u64) {
-        self.break_pipes(|p| p.ends == (a, b));
-    }
-
-    /// Wakes the readers of the pipes that `which` picks, once the state is
-    /// free.
-    fn wake(&self, s: MutexGuard<'_, State>, which: impl Fn(&Pipe) -> bool) {
-        let woken: Vec<Arc<Notify>> = (s.pipes.values())
-            .filter(|p| which(p))
-            .map(|p| p.moved.clone())
-            .collect();
-        drop(s);
-        for moved in woken {
-            moved.notify_waiters();
-        }
-    }
 }
 
 /// Wakes a task of a world.
@@ -470,9 +428,10 @@ impl Wake for Wakes {
             return;
         };
         let mut s = shared.state.lock().expect("world lock");
-        let runs = s.running.is_some_and(|(id, ..)| id == self.id);
-        if runs || s.tasks.contains_key(&self.id) {
-            s.ready.insert(self.id);
+        let running = s.running.filter(|&(id, ..)| id == self.id);
+        let waiting = s.tasks.get(&self.id).map(|t| t.home);
+        if let Some(home) = running.map(|(_, home, _)| home).or(waiting) {
+            s.can_go_on(self.id, home);
         }
     }
 }
@@ -696,6 +655,7 @@ impl Link for Home {
                 return Err(ServeError::Io(std::io::ErrorKind::AddrInUse.into()));
             }
             s.listeners.insert(port, listening);
+            s.dark.remove(&port);
             let addr = LinkAddr::Quic {
                 host: host.clone(),
                 port,
@@ -728,6 +688,7 @@ impl Link for Home {
             let found = {
                 let mut s = self.world.lock();
                 match s.listeners.get(port) {
+                    None if s.dark.contains(port) => None,
                     None => return Err(LinkError::Handshake("nothing listens there".into())),
                     Some(l) => {
                         let (home, peer, accepted) = (l.home, l.peer, l.accepted.clone());
@@ -749,6 +710,7 @@ impl Link for Home {
                                         last,
                                         ended: false,
                                         broken: false,
+                                        silent: false,
                                         moved: Arc::new(Notify::new()),
                                     },
                                 );
@@ -818,6 +780,10 @@ impl End {
     /// Closes the link: what was sent still arrives; nothing more does.
     fn shut(&self) {
         let mut s = self.world.lock();
+        // A process whose machine has no power closes nothing.
+        if s.dead.contains(&s.pipes[&self.out].homes.0) {
+            return;
+        }
         for id in [self.out, self.into] {
             s.pipes.get_mut(&id).expect("a pipe").ended = true;
         }
@@ -876,7 +842,8 @@ impl Connection for End {
         let moved = {
             let mut s = self.world.lock();
             let now = s.now;
-            let takes = Duration::from_micros(100 + s.rng.below(10_000));
+            let most = s.delay.as_micros() as u64;
+            let takes = Duration::from_micros(100 + s.rng.below(most));
             s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
             let called = match wire::decode(&frame) {
                 Ok(wire::Frame::Call(c)) => Some((c.function, c.request, c.root, c.mark)),
@@ -919,7 +886,7 @@ impl Connection for End {
                 let pipe = s.pipes.get_mut(&self.into).expect("a pipe");
                 match pipe.frames.front() {
                     _ if pipe.broken => Found::Over(Err(LinkError::Closed)),
-                    _ if cut => Found::Nothing,
+                    _ if cut || (pipe.silent && !pipe.ended) => Found::Nothing,
                     Some(&(at, _)) if at <= now => {
                         Found::Frame(pipe.frames.pop_front().expect("a frame").1)
                     }

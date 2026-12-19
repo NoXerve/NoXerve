@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use super::*;
 use crate::worker::{Functions, Swap};
-use crate::{BlobId, FailureKind, Handover, Reply, Value, Worker, WorkerId};
+use crate::{BlobId, FailureKind, Handover, Law, Reply, Value, Worker, WorkerId};
 
 mod leaves;
 mod roots;
 
+mod failover;
 mod gone;
 mod holds;
 mod moves;
@@ -38,6 +39,8 @@ struct Ledger {
     /// Calls that were answered, and calls that failed.
     answered: u64,
     failed: u64,
+    /// The runs of `w.where`.
+    asked: u64,
     /// The runs of the keyed function, by key.
     runs: BTreeMap<String, u64>,
     /// The keys of the map whose write was told done, but for those that
@@ -88,7 +91,19 @@ impl Group {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let ledger = self.ledger.clone();
+        let (asked, world) = (self.ledger.clone(), self.world.clone());
         let functions = Functions::new()
+            .add_with("w.where", Law::ReadOnly, move |req| {
+                asked.lock().unwrap().asked += 1;
+                let world = world.clone();
+                async move {
+                    // It may be told how many milliseconds to take.
+                    if let Ok(Value::Int(takes)) = req.arg(0) {
+                        world.sleep(millis(*takes as u64)).await;
+                    }
+                    Ok(Reply::new(Value::Text(req.worker.id().to_string())))
+                }
+            })
             .add("w.echo", |req| async move {
                 Ok(Reply::new(req.arg(0)?.clone()))
             })

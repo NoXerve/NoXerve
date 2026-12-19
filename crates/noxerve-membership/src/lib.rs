@@ -257,6 +257,9 @@ pub struct Membership {
     /// How many of this member's own probes in a row ended without an
     /// answer from anybody: no ack, no nack, and no fresh heartbeat.
     unanswered: u32,
+    /// Nobody was heard from the ping of a probe to the end of its direct
+    /// phase, nor since.
+    hears_nobody: bool,
     /// Probes running, by sequence number.
     probes: BTreeMap<u64, Probe>,
     /// Probes that ended after their direct phase, by sequence number: the
@@ -350,6 +353,7 @@ impl Membership {
             last_fresh: 0,
             last_heard: None,
             unanswered: 0,
+            hears_nobody: false,
             probes: BTreeMap::new(),
             ended: BTreeMap::new(),
             next_probe: 0,
@@ -460,6 +464,16 @@ impl Membership {
         !self.left && self.in_view > 0 && self.unanswered >= self.config.degraded_probes
     }
 
+    /// Whether this member hears nobody just now: others are in its view,
+    /// and no fresh heartbeat came from any of them since it sent a probe
+    /// whose direct phase is over. One fresh heartbeat undoes it. It comes
+    /// long before [`is_degraded`](Self::is_degraded) and accuses nobody:
+    /// it only says that no answer of another member arrives here now, be
+    /// it their fault or this member's.
+    pub fn hears_nobody(&self) -> bool {
+        !self.left && self.in_view > 0 && self.hears_nobody
+    }
+
     /// How many rounds a direct probe of a member of `cluster` (`None`: a
     /// member without one) waits for its ack before it asks helpers, with
     /// the local health score added.
@@ -533,6 +547,11 @@ impl Membership {
     /// ordered by ID.
     pub fn members(&self) -> impl Iterator<Item = Member<'_>> {
         self.members.iter().map(|(&id, r)| member(id, r))
+    }
+
+    /// The members of the view that are suspected now, ordered by ID.
+    pub fn suspects(&self) -> impl Iterator<Item = WorkerId> {
+        self.suspects.keys().copied()
     }
 
     /// The observers of member `id` in this member's view: the up to

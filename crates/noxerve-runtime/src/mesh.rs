@@ -40,6 +40,7 @@ mod lineage;
 pub(crate) mod post;
 mod ranking;
 pub(crate) mod relay;
+mod routing;
 mod starts;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -218,6 +219,8 @@ pub(crate) struct Mesh {
     rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
+    /// Where the calls that this worker routes hear of their next attempts.
+    routed: routing::Routed,
     /// Told once the first view is complete.
     complete: OnceLock<Arc<tokio::sync::watch::Sender<bool>>>,
     /// Woken when this worker's own join completes or it leaves: joins it
@@ -311,6 +314,7 @@ impl Mesh {
                 calls::Calls::new(draw_key.clone(), config.loads),
                 blob_machines,
             )),
+            routed: routing::Routed::default(),
             complete: OnceLock::new(),
             in_group: Notify::new(),
             pool: Mutex::new(BTreeMap::new()),
@@ -809,6 +813,7 @@ impl Mesh {
             match o {
                 machines::Output::View(o) => view.push(o),
                 machines::Output::Leave(o) => leave.push(o),
+                machines::Output::Calls(o) => self.routed.tell(o),
                 _ => {}
             }
         }
@@ -1593,194 +1598,9 @@ impl Mesh {
             .await
     }
 
-    /// Runs a call on the worker responsible for `key`: here, or
-    /// forwarded once. That is the first worker in placement's ranking
-    /// whose load, as this worker sees it, stays within the bound (bounded
-    /// loads); with no worker overloaded, the first in rank. If the
-    /// function's law allows it (`read-only` or `idempotent`), a failed
-    /// attempt is tried on the next workers of that order. A `once`
-    /// function is sent to one worker only, whatever the caller's hint
-    /// says.
-    pub(crate) async fn route(
-        self: &Arc<Self>,
-        function: String,
-        args: Vec<Value>,
-        handles: Vec<Handle>,
-        key: Vec<u8>,
-        deadline: Deadline,
-        from: Origin,
-    ) -> Answer {
-        let how = calls::How::Key(self.key_order(&key, true, calls::TRIES));
-        self.routed(how, function, args, handles, deadline, from)
-            .await
-    }
-
-    /// Runs a call without a key on one worker chosen by load: the
-    /// cheapest, by calls in flight and latency, of two workers drawn from
-    /// the view and, when `here` is true, this one (the power of two
-    /// choices). Forwarded once if that is another worker. If the
-    /// function's law allows it, a failed attempt is tried on a new choice
-    /// among the workers not tried yet; a `once` function is sent to one
-    /// worker only.
-    pub(crate) async fn route_any(
-        self: &Arc<Self>,
-        function: String,
-        args: Vec<Value>,
-        handles: Vec<Handle>,
-        deadline: Deadline,
-        from: Origin,
-        here: bool,
-    ) -> Answer {
-        let (pedigree, _root) = match from.pedigree {
-            Some(p) => (p, None),
-            None => self.begin(None, &function, &args),
-        };
-        let how = calls::How::Any {
-            here,
-            request: pedigree.request,
-            own: self.own(),
-        };
-        let from = Origin {
-            pedigree: Some(pedigree),
-            ..from
-        };
-        self.routed(how, function, args, handles, deadline, from)
-            .await
-    }
-
-    /// Drives a call the `calls` state machine routes: each attempt it
-    /// asks for, until it gives the answer.
-    async fn routed(
-        self: &Arc<Self>,
-        how: calls::How,
-        function: String,
-        args: Vec<Value>,
-        handles: Vec<Handle>,
-        deadline: Deadline,
-        from: Origin,
-    ) -> Answer {
-        let repeat = self.may_repeat(&function);
-        let any = matches!(how, calls::How::Any { .. });
-        let (pedigree, _root) = match from.pedigree {
-            Some(p) => (p, None),
-            None => self.begin(None, &function, &args),
-        };
-        let from = Origin {
-            pedigree: Some(pedigree),
-            ..from
-        };
-        let mut out = self.step_calls(calls::Input::Route {
-            how,
-            repeat,
-            deadline: deadline.tick(),
-            now: self.driver.now(),
-        });
-        let mut handles = Some(handles);
-        let mut answer = None;
-        loop {
-            match out.pop() {
-                Some(calls::Output::Send { id, target, more }) => {
-                    let these = take_handles(&mut handles, more);
-                    let got = self
-                        .attempt(
-                            target,
-                            &function,
-                            &args,
-                            these,
-                            from.clone(),
-                            deadline,
-                            repeat,
-                        )
-                        .await;
-                    let failure = got.as_ref().err().cloned();
-                    answer = Some(got);
-                    out = self.step_calls(calls::Input::Attempted {
-                        id,
-                        failure,
-                        now: self.driver.now(),
-                        own: any.then(|| self.own()),
-                    });
-                }
-                Some(calls::Output::Return(_)) => {
-                    return answer.unwrap_or_else(|| {
-                        Err(Failure::new(
-                            FailureKind::Unavailable,
-                            "no attempt was sent",
-                        ))
-                    });
-                }
-                Some(calls::Output::Fail(_, f)) => return Err(f),
-                _ => {
-                    return Err(Failure::new(
-                        FailureKind::Unavailable,
-                        "the call was not routed",
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Feeds `input` to the `calls` state machine, and gives its outputs.
-    pub(crate) fn step_calls(&self, input: calls::Input) -> Vec<calls::Output> {
-        let mut out = Vec::new();
-        self.core
-            .lock()
-            .expect("core lock")
-            .step(machines::Input::Calls(input), &mut out);
-        out.into_iter()
-            .filter_map(|o| match o {
-                machines::Output::Calls(o) => Some(o),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The key of this worker's draws.
     pub(crate) fn draw_key(&self) -> &DrawKey {
         &self.draw_key
-    }
-
-    /// One attempt of a routed call on `target`, this worker or another,
-    /// counted in what this worker knows of `target`'s load.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn attempt(
-        self: &Arc<Self>,
-        target: WorkerId,
-        function: &str,
-        args: &[Value],
-        handles: Vec<Handle>,
-        from: Origin,
-        deadline: Deadline,
-        repeat: bool,
-    ) -> Answer {
-        self.step_calls(calls::Input::Began(target));
-        let started = self.driver.moment();
-        let answer = if target == self.me {
-            self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
-                .await
-        } else {
-            let presenting = from.caller.as_deref().map(Caller::presenting);
-            self.call_member(
-                target,
-                function,
-                args.to_vec(),
-                handles,
-                presenting.as_ref(),
-                deadline,
-                repeat,
-                from.pedigree.as_ref(),
-            )
-            .await
-        };
-        let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let took = self.driver.since(started);
-        self.step_calls(calls::Input::Ended {
-            worker: target,
-            clock: self.now(),
-            took,
-            ok,
-        });
-        answer
     }
 
     /// Hands a call to this worker. A call of a function that names an
@@ -1861,31 +1681,19 @@ impl Mesh {
             ));
         }
         let deadline = self.driver.deadline(CALL_DEADLINE);
-        self.step_calls(calls::Input::Began(target));
-        let started = self.driver.moment();
         let repeat = self.may_repeat(function);
         let presenting = caller.map(Caller::presenting);
-        let answer = self
-            .call_member(
-                target,
-                function,
-                args,
-                handles,
-                presenting.as_ref(),
-                deadline,
-                repeat,
-                Some(&pedigree),
-            )
-            .await;
-        let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let took = self.driver.since(started);
-        self.step_calls(calls::Input::Ended {
-            worker: target,
-            clock: self.now(),
-            took,
-            ok,
-        });
-        answer
+        let call = self.call_member(
+            target,
+            function,
+            args,
+            handles,
+            presenting.as_ref(),
+            deadline,
+            repeat,
+            Some(&pedigree),
+        );
+        self.counted(target, call).await
     }
 
     /// Calls `function` on every other worker in the view, all at once, on
@@ -1983,20 +1791,6 @@ impl Mesh {
             .sum();
         (links.len(), exports, imports)
     }
-}
-
-/// The handles for one attempt of a call: copies when more attempts may
-/// follow, the originals for the last one. Callables in the arguments go to
-/// the first worker tried; a retry passes copies.
-fn take_handles(handles: &mut Option<Vec<Handle>>, more: bool) -> Vec<Handle> {
-    if more {
-        handles
-            .as_ref()
-            .map(|h| h.iter().map(Handle::duplicate).collect())
-    } else {
-        handles.take()
-    }
-    .unwrap_or_default()
 }
 
 /// Where a call that this worker runs came from.
@@ -2199,9 +1993,18 @@ impl Link {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(Failure::new(
                 FailureKind::Unavailable,
-                format!("the link to worker {} closed", self.worker),
+                format!(
+                    "the link to worker {} closed before it answered; whether the call ran is not known",
+                    self.worker
+                ),
             )),
-            Err(_) => Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
+            Err(_) => Err(Failure::new(
+                FailureKind::Timeout,
+                format!(
+                    "the deadline passed before worker {} answered; whether the call ran is not known",
+                    self.worker
+                ),
+            )),
         }
     }
 

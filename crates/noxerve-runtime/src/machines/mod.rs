@@ -37,6 +37,8 @@ pub(crate) struct Core {
     pub(crate) links: links::LinksMachine,
     pub(crate) view: Option<view::ViewMachine>,
     pub(crate) calls: calls::Calls,
+    /// Whether this worker heard nobody after the last step of the view.
+    quiet: bool,
     pub(crate) effects: effects::Effects,
     pub(crate) leave: leave::Leave,
     /// The declared `blob` objects, by name.
@@ -88,6 +90,7 @@ impl Core {
             links: links::LinksMachine::default(),
             view: None,
             calls,
+            quiet: false,
             effects: effects::Effects::default(),
             leave: leave::Leave::default(),
             blobs,
@@ -122,7 +125,8 @@ impl Core {
             self.leave
                 .step(leave::Input::Joining(asks), &mut Vec::new());
         }
-        // The wiring: `calls` forgets the load of workers that left,
+        // The wiring: `calls` forgets the load of workers that left and
+        // moves calls on that wait for one in doubt,
         // `blobs` repairs the replica sets, and `leave` learns who is there
         // to take the maps over.
         let mut others: Vec<leave::Input> = o
@@ -149,6 +153,17 @@ impl Core {
             })
             .collect();
         let unwell = (!changed.is_empty()).then(|| view.unwell());
+        let round = o.contains(&view::Output::Round);
+        let quiet = view.membership().hears_nobody();
+        let news = quiet != self.quiet || o.iter().any(|o| matches!(o, view::Output::Member(_)));
+        self.quiet = quiet;
+        let doubted: Option<Vec<_>> = news.then(|| match quiet {
+            true => (view.membership().members())
+                .filter(|m| m.status.in_view())
+                .map(|m| m.id)
+                .collect(),
+            false => view.membership().suspects().collect(),
+        });
         out.extend(o.into_iter().map(Output::View));
         for input in others {
             self.leave(input, out);
@@ -158,6 +173,19 @@ impl Core {
             let unwell = unwell.clone().unwrap_or_default();
             self.calls(calls::Input::View { view, unwell }, out);
             self.every_blob(&blobs::Input::View(members), out);
+        }
+        if let Some(doubted) = doubted.filter(|d| d != self.calls.doubted()) {
+            self.calls(calls::Input::Doubted(doubted), out);
+        }
+        if round {
+            let mut overdue = Vec::new();
+            self.calls.step(calls::Input::Round, &mut overdue);
+            for o in overdue {
+                match o {
+                    calls::Output::CheckOn(w) => self.view(view::Input::CheckOn(w), out),
+                    o => out.push(Output::Calls(o)),
+                }
+            }
         }
     }
 
