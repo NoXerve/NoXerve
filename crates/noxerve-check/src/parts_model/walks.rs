@@ -14,10 +14,31 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub struct LateRequests;
 
+/// SplitMix64: numbers drawn from a seed.
+#[derive(Clone, Copy, Debug)]
+pub struct SplitMix(pub u64);
+
+impl SplitMix {
+    /// The next number.
+    #[expect(clippy::should_implement_trait, reason = "it never ends")]
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// The next number, below `n`.
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
 /// One walk's draws.
 #[derive(Debug)]
 pub struct Ranks {
-    seed: u64,
+    seed: SplitMix,
     of: BTreeMap<(WorkerId, WorkerId), u64>,
 }
 
@@ -28,17 +49,12 @@ const REDRAW: u64 = 12;
 const FAULT: u64 = 16;
 
 impl Ranks {
-    /// SplitMix64.
     fn next(&mut self) -> u64 {
-        self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.seed.next()
     }
 
     fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
+        self.seed.below(n)
     }
 
     fn rank(&mut self, way: (WorkerId, WorkerId)) -> u64 {
@@ -78,7 +94,7 @@ impl Chooser<PartsModel> for LateRequests {
 
     fn new_state(&self, seed: u64) -> Ranks {
         Ranks {
-            seed,
+            seed: SplitMix(seed),
             of: BTreeMap::new(),
         }
     }

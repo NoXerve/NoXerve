@@ -65,7 +65,7 @@ mod plant;
 mod search;
 mod walks;
 
-pub use walks::LateRequests;
+pub use walks::{LateRequests, SplitMix};
 
 /// A bug planted in the model's adapters, to show that the model finds it.
 /// The protocol's code is never changed.
