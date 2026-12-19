@@ -5,8 +5,12 @@
 //! first one changes it. A decision that changes the voter's durable state
 //! is written to stable storage on a blocking thread, outside every lock;
 //! the voter takes the new state, and the answer leaves, only once the
-//! write completed. A write that fails leaves the voter as it was, and no
-//! answer leaves.
+//! write completed. A write that fails leaves the voter as it was, and it
+//! answers `recovering`. The write may have reached the storage all the
+//! same; a later start of the voter then has the new state. That is the state
+//! of a voter that got the request late, stored it, and stopped before its
+//! answer arrived: nobody counts on the vote, and the voter only refuses more
+//! than it would have.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -15,7 +19,7 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
 use noxerve_replication::hold::{
     HoldReply, HoldRequest, HoldVoter, Holder, MoveCertificate, MoveDurable, MoveReply, MoveVote,
-    OpenTenure, Recovered, RecoveryAnswer, Tenure, Verdict, VoterDurable, recovering,
+    OpenTenure, Recovered, RecoveryAnswer, RoundId, Tenure, Verdict, VoterDurable, recovering,
 };
 use noxerve_replication::sets::precedes;
 use serde::{Deserialize, Serialize};
@@ -264,10 +268,13 @@ pub(crate) enum Decision {
     /// made: the moves, from the first set of the hold to the pinned one.
     Moved(Vec<MoveCertificate>),
     /// The voter is not pinned, and the request named a set other than the
-    /// one placement over its base gives: no answer.
+    /// one placement over its base gives.
     Disagree,
-    /// The state could not be stored: nothing changed, nothing is sent.
+    /// The state could not be stored: nothing changed, and the answer is
+    /// `recovering`, which promises nothing.
     Failed(std::io::Error),
+    /// A copy of a request that still waits for its answer.
+    Copy,
 }
 
 struct DeskState {
@@ -313,6 +320,21 @@ pub(crate) struct Desk {
     state: Mutex<DeskState>,
     /// Held across a whole decision, write included.
     turn: tokio::sync::Mutex<()>,
+    /// The requests that wait for their answer, by candidate and round.
+    waiting: Mutex<BTreeSet<(WorkerId, RoundId)>>,
+}
+
+/// A request that waits for its answer, until dropped.
+struct Waiting<'a> {
+    desk: &'a Desk,
+    request: (WorkerId, RoundId),
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.desk.waiting.lock().expect("waiting lock");
+        waiting.remove(&self.request);
+    }
 }
 
 impl Desk {
@@ -347,6 +369,7 @@ impl Desk {
                 named,
             }),
             turn: tokio::sync::Mutex::new(()),
+            waiting: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -656,7 +679,9 @@ impl Desk {
     }
 
     /// Decides on `request` from `from`, which names `voters`; stores the
-    /// change, if any, before it returns the answer. `agreed` is the set
+    /// change, if any, before it returns the answer. A candidate sends a
+    /// request again while it has no answer: a copy of one that still waits
+    /// here is dropped, as its answer is on the way. `agreed` is the set
     /// placement over this worker's base gives, which a voter not pinned
     /// yet requires; `None` while this worker catches up, when a voter not
     /// pinned yet answers `recovering`. `proves` says whether the request
@@ -677,6 +702,14 @@ impl Desk {
         };
         let Some(store) = &self.store else {
             return recovering();
+        };
+        let request_id = (from, request.round());
+        if !(self.waiting.lock().expect("waiting lock")).insert(request_id) {
+            return Decision::Copy;
+        }
+        let _waiting = Waiting {
+            desk: self,
+            request: request_id,
         };
         let _turn = self.turn.lock().await;
         let (vote, pin, pinned) = {

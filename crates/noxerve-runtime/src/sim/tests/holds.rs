@@ -1,11 +1,13 @@
 //! What an attempt to acquire a hold says when it fails.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use noxerve_replication::hold::{HoldReply, Instance, RoundId, SignedReply, succession};
 
 use super::*;
 use crate::hold::{HoldError, HoldEvent, PeerSigner, Refusal, Token, reply_to_wire};
 use crate::serve::worker_id;
-use crate::wire::{HoldFrame, HoldMessage, HoldSeal};
+use crate::wire::{Frame, HoldFrame, HoldMessage, HoldSeal};
 
 /// An attempt that no voter refuses fails as one that no majority answered,
 /// also when a refusal of an earlier round arrives while it is under way,
@@ -34,15 +36,17 @@ fn an_attempt_is_not_told_why_an_earlier_one_was_refused() {
             hold.acquire().await.unwrap();
             hold.release().await.unwrap();
 
-            // Every voter is slow to store its grant, so the next attempt
-            // ends unanswered.
+            // Every voter is slow to store its grant, and two of them crash
+            // before they have: the next attempt ends unanswered.
             group.world.slow_disks(Duration::from_secs(1_000_000));
             let late = group.clone();
             group.world.spawn(async move {
-                loop {
+                for _ in 0..20 {
                     late.refuse_first_round(refusal);
                     late.world.sleep(millis(50)).await;
                 }
+                late.crash(2);
+                late.crash(3);
             });
             hold.try_acquire().await
         });
@@ -83,6 +87,338 @@ fn a_restarted_voter_knows_that_its_workers_last_start_is_over() {
                 assert!(told.len() < 100, "seed {seed}: {told:?}");
             };
             assert!(after > before, "seed {seed}");
+        });
+    }
+}
+
+/// An attempt waits for its votes, however long the voters take to store
+/// them, and one attempt is enough: in groups of 3, 5 and 30 workers, and
+/// with as many voters down as a majority can spare.
+#[test]
+fn an_attempt_waits_for_slow_voters() {
+    let minute = Duration::from_secs(60);
+    let runs = [
+        (3, seeds().0, minute),
+        (5, seeds().0, minute),
+        (30, 0..1, minute / 6),
+    ];
+    for (size, seeds, disk) in runs {
+        for (seed, spare) in seeds.flat_map(|s| [(s, false), (s, true)]) {
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            world.run(async move {
+                for machine in 1..=size {
+                    group.start(machine).await;
+                }
+                group.whole().await;
+                let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+                // Let the voters be chosen, on quick disks.
+                lead(1).acquire().await.unwrap();
+                lead(1).release().await.unwrap();
+                let voters = lead(1).voters().unwrap();
+                assert_eq!(voters.len() as u64, size.min(5));
+                group.world.slow_disks(disk);
+                if spare {
+                    let is_voter = |m: &u64| voters.contains(&group.worker(*m).unwrap().id());
+                    let voters: Vec<u64> = (2..=size).filter(is_voter).collect();
+                    let spare = (size.min(5) as usize - 1) / 2;
+                    for &machine in voters.iter().take(spare) {
+                        group.crash(machine);
+                    }
+                }
+                let got = lead(1).try_acquire().await;
+                assert!(got.is_ok(), "{size} workers, seed {seed}: {got:?}");
+            });
+        }
+    }
+}
+
+/// The links of the first-ranked contender fail for a while, and its
+/// attempt ends. Its `acquire` goes on by itself once the links are back, and
+/// it has not lost its place: another worker got the hold meanwhile, and
+/// hands it over.
+#[test]
+fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            lead(1).acquire().await.unwrap();
+            lead(1).release().await.unwrap();
+            let one = group.worker(1).unwrap();
+            let order = succession(one.mesh().salt(), &one.view(), b"lead");
+            let is_first = |m: &u64| group.worker(*m).unwrap().id() == order[0];
+            let first = (1..=MACHINES).find(is_first).unwrap();
+            let others: Vec<u64> = (1..=MACHINES).filter(|&m| m != first).collect();
+
+            for &other in &others {
+                group.world.cut(first, other);
+            }
+            // The links break.
+            group.world.sleep(Duration::from_secs(4)).await;
+            let acquired = Arc::new(Mutex::new(None));
+            let (hold, told) = (lead(first), acquired.clone());
+            group.world.spawn(async move {
+                let token = hold.acquire().await;
+                *told.lock().unwrap() = Some(token);
+            });
+            let got = lead(first).try_acquire().await;
+            assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
+            let other = lead(others[0]).acquire().await.unwrap();
+            assert!(acquired.lock().unwrap().is_none());
+
+            for &other in &others {
+                group.world.heal(first, other);
+            }
+            let holds = || lead(first).held().is_some();
+            group.until("the first-ranked worker holds", holds).await;
+            let token = *acquired.lock().unwrap();
+            assert!(
+                token
+                    .as_ref()
+                    .is_some_and(|t| t.as_ref().is_ok_and(|t| *t > other)),
+                "seed {seed}: {token:?}"
+            );
+            assert_eq!(lead(others[0]).held(), None, "seed {seed}");
+        });
+    }
+}
+
+/// The voters named to a candidate change while its attempt is under way.
+/// The attempt goes on with the new ones, and back: the voters that are
+/// pinned to their set name it, and grant the hold.
+#[test]
+fn an_attempt_goes_on_with_the_voters_it_is_told() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let hold = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            hold(1).acquire().await.unwrap();
+            hold(1).release().await.unwrap();
+            let pinned = hold(1).voters().unwrap();
+            let id = |m: u64| group.worker(m).unwrap().id();
+            let asks = (1..=MACHINES).find(|&m| !pinned.contains(&id(m))).unwrap();
+            // Another set: the candidate in the place of a voter.
+            let mut other = pinned.clone();
+            let from = (1..=MACHINES).find(|&m| id(m) == pinned[0]).unwrap();
+            other[0] = id(asks);
+            other.sort_unstable();
+
+            group.world.slow_disks(Duration::from_secs(20));
+            let (world, change) = (group.world.clone(), group.clone());
+            world.spawn(async move {
+                change.world.sleep(Duration::from_secs(1)).await;
+                let frame = HoldFrame {
+                    name: "lead".into(),
+                    key: None,
+                    message: HoldMessage::Voters(other),
+                };
+                let to = change.worker(asks).unwrap().id();
+                let from = change.worker(from).unwrap();
+                from.mesh().send_hold(to, frame, None);
+            });
+            let got = hold(asks).try_acquire().await;
+            assert!(got.is_ok(), "seed {seed}: {got:?}");
+            assert_eq!(hold(asks).voters(), Some(pinned), "seed {seed}");
+        });
+    }
+}
+
+/// An attempt that cannot get a majority ends: the links find no way to the
+/// voters that crashed.
+#[test]
+fn an_attempt_ends_without_a_majority() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            group.crash(2);
+            group.crash(3);
+            let hold = group.worker(1).unwrap().hold("lead").unwrap();
+            for _ in 0..3 {
+                let got = hold.try_acquire().await;
+                assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
+            }
+        });
+    }
+}
+
+/// A worker that lost its path to every voter but one reaches the others
+/// through that one, and gets the hold. Without that path too, its attempt
+/// ends.
+#[test]
+fn an_attempt_reaches_voters_through_another_worker() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            // Let the voters be chosen.
+            let first = lead(1).acquire().await.unwrap();
+            lead(1).release().await.unwrap();
+            let voters = lead(1).voters().unwrap();
+            let is_voter = |m: &u64| voters.contains(&group.worker(*m).unwrap().id());
+            let (voters, others): (Vec<u64>, Vec<u64>) = (1..=MACHINES).partition(is_voter);
+            let (&[one, two, three], &[cut]) = (&voters[..], &others[..]) else {
+                panic!("seed {seed}: {voters:?} {others:?}");
+            };
+            group.world.cut(cut, two);
+            group.world.cut(cut, three);
+            // The links break.
+            group.world.sleep(Duration::from_secs(4)).await;
+            let token = lead(cut).try_acquire().await;
+            assert!(token.is_ok_and(|t| t > first), "seed {seed}: {token:?}");
+            lead(cut).release().await.unwrap();
+            group.world.cut(cut, one);
+            let got = lead(cut).try_acquire().await;
+            assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
+        });
+    }
+}
+
+/// A link takes no more frames, and does not count as closed yet: a request
+/// to a voter that comes just then goes over a new link, and only a voter
+/// that no link reaches is reported.
+#[test]
+fn a_request_goes_over_a_new_link_when_its_link_closes() {
+    let announcement = || HoldFrame {
+        name: "lead".into(),
+        key: None,
+        message: HoldMessage::Holder {
+            token: Default::default(),
+            holding: false,
+            certificate: None,
+        },
+    };
+    let mut met = 0;
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        met += world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let one = group.worker(1).unwrap();
+            let two = group.worker(2).unwrap().id();
+            let hold = one.hold("lead").unwrap();
+            let failed = Arc::new(AtomicBool::new(false));
+            let mut met = 0;
+            for _ in 0..20 {
+                let link = one.mesh().member_link(two).await.unwrap();
+                group.world.break_way(1, 2);
+                // The link hears of it as it sends.
+                link.post(&Frame::Hold(announcement())).unwrap();
+                while !link.is_closed() {
+                    if link.post(&Frame::Hold(announcement())).is_err() && !link.is_closed() {
+                        met += 1;
+                        let failed = failed.clone();
+                        let told = move || failed.store(true, Ordering::Relaxed);
+                        (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let got = hold.try_acquire().await;
+                assert!(got.is_ok(), "seed {seed}: {got:?}");
+                hold.release().await.unwrap();
+                assert!(!failed.load(Ordering::Relaxed), "seed {seed}");
+            }
+            met
+        });
+    }
+    assert!(met > 0, "no request came while a link was closing");
+}
+
+/// Membership declares a voter dead: a request to it ends at once, though
+/// other workers could be asked for a way to it.
+#[test]
+fn no_way_is_looked_for_to_a_worker_that_is_dead() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let one = group.worker(1).unwrap();
+            let two = group.worker(2).unwrap().id();
+            group.crash(2);
+            // Tries fail until it is dead, so no direct one is due then.
+            while one.view().contains(two) {
+                let _ = one.mesh().member_link(two).await;
+                group.world.sleep(millis(100)).await;
+            }
+            let before = group.world.now();
+            let why = one.mesh().member_link(two).await.err().map(|f| f.kind);
+            assert_eq!(why, Some(FailureKind::NotFound), "seed {seed}");
+            assert_eq!(group.world.now(), before, "seed {seed}");
+        });
+    }
+}
+
+/// An attempt without a majority goes on until its program stops waiting:
+/// when the voters are back, it gets nobody the hold.
+#[test]
+fn an_attempt_ends_when_its_program_stops_waiting() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            let first = lead(1).acquire().await.unwrap();
+            lead(1).release().await.unwrap();
+            let mut news = lead(1).watch();
+            let hold = lead(1);
+            let gives_up = async {
+                while !hold.attempts() {
+                    // Nothing arrives, and the links do not break yet: no
+                    // voter counts as out of reach.
+                    group.world.sleep(millis(1)).await;
+                    group.world.cut(1, 2);
+                    group.world.cut(1, 3);
+                }
+                let wait = millis(group.world.draw(500));
+                group.world.sleep(wait).await;
+            };
+            tokio::select! {
+                got = hold.acquire() => panic!("seed {seed}: {got:?}"),
+                () = gives_up => {}
+            }
+            group.world.sleep(millis(200)).await;
+            assert!(!hold.attempts(), "seed {seed}");
+            group.world.heal(1, 2);
+            group.world.heal(1, 3);
+            group.world.sleep(Duration::from_secs(5)).await;
+            while let Ok(e) = news.try_recv() {
+                assert!(!matches!(e, HoldEvent::Held(_)), "seed {seed}: {e:?}");
+            }
+            // Whoever asks next gets it.
+            let next = lead(2).try_acquire().await;
+            assert!(next.is_ok_and(|t| t > first), "seed {seed}: {next:?}");
         });
     }
 }
@@ -178,6 +514,6 @@ impl Group {
                 recovered: Vec::new(),
             },
         };
-        two.mesh().send_hold(one.id(), frame);
+        two.mesh().send_hold(one.id(), frame, None);
     }
 }

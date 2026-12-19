@@ -530,6 +530,12 @@ impl World {
         self.wake(s, which);
     }
 
+    /// Breaks the links from machine `a` to machine `b` in that direction
+    /// alone: `a` hears of it when it sends, and nothing else is cut off.
+    pub(crate) fn break_way(&self, a: u64, b: u64) {
+        self.break_pipes(|p| p.ends == (a, b));
+    }
+
     /// Wakes the readers of the pipes that `which` picks, once the state is
     /// free.
     fn wake(&self, s: MutexGuard<'_, State>, which: impl Fn(&Pipe) -> bool) {

@@ -1,0 +1,370 @@
+//! The frames of `register` and `epoch` objects.
+
+use super::*;
+
+pub(super) fn frames() -> Vec<(&'static str, Frame)> {
+    vec![
+        (
+            "register-request store of a compare-and-set, with its replica set and lineage",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10, 20, 30],
+                    request: RegisterRequest::Store {
+                        id: ID,
+                        epoch: 4,
+                        tag: RegisterTag {
+                            epoch: 4,
+                            sequence: 2,
+                            writer: 10,
+                            incarnation: 7,
+                            op: 3,
+                        },
+                        value: Some(vec![1, 2]),
+                        lineage: vec![
+                            RegisterTag {
+                                epoch: 4,
+                                sequence: 2,
+                                writer: 10,
+                                incarnation: 7,
+                                op: 3,
+                            },
+                            RegisterTag {
+                                epoch: 4,
+                                sequence: 1,
+                                writer: 20,
+                                incarnation: 1,
+                                op: 1,
+                            },
+                        ],
+                    },
+                },
+            ),
+        ),
+        (
+            "register-request recover",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10, 20, 30],
+                    request: RegisterRequest::Recover { id: ID },
+                },
+            ),
+        ),
+        (
+            "register-reply fenced",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Fenced { epoch: 5 },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply pinned to another set, naming a recovery",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: vec![Recovered {
+                            worker: 30,
+                            incarnation: 9,
+                        }],
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Pinned {
+                            set: vec![10, 20, 30],
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-request freeze of a growth from one replica to three",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10],
+                    request: RegisterRequest::Freeze {
+                        id: ID,
+                        epoch: 4,
+                        ballot: tag(4, 3, 20),
+                        to: vec![10, 20, 30],
+                    },
+                },
+            ),
+        ),
+        (
+            "register-request seal of a growth, under the value's own tag",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10],
+                    request: RegisterRequest::Seal {
+                        id: ID,
+                        epoch: 4,
+                        ballot: tag(4, 3, 20),
+                        to: vec![10, 20, 30],
+                        tag: tag(4, 2, 10),
+                        value: Some(vec![1, 2]),
+                        lineage: vec![tag(4, 2, 10)],
+                    },
+                },
+            ),
+        ),
+        (
+            "register-request install on the grown set",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10, 20, 30],
+                    request: RegisterRequest::Install {
+                        id: ID,
+                        epoch: 4,
+                        tag: tag(4, 2, 10),
+                        value: Some(vec![1, 2]),
+                        lineage: vec![tag(4, 2, 10)],
+                        adopted: false,
+                        from: vec![10],
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply query under a promise, in a set that grew",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: vec![10, 20],
+                        answer: RegisterAnswer::Query {
+                            tag: tag(4, 2, 10),
+                            value: Some(vec![1, 2]),
+                            lineage: vec![tag(4, 2, 10)],
+                            adopted: false,
+                            promised: tag(4, 3, 20),
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply record of a replica that sealed a growth",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: vec![Recovered {
+                            worker: 20,
+                            incarnation: 9,
+                        }],
+                        from: vec![10],
+                        answer: RegisterAnswer::Record {
+                            unresolved: false,
+                            record: Box::new(RegisterRecord {
+                                epoch: 4,
+                                promised: tag(4, 3, 20),
+                                tag: tag(4, 2, 10),
+                                value: Some(vec![1, 2]),
+                                lineage: vec![tag(4, 2, 10)],
+                                adopted: false,
+                                set: vec![10, 20],
+                                from: vec![10],
+                                awaiting: false,
+                                moving: vec![10, 20, 30],
+                                sealed: Some(RegisterSeal {
+                                    ballot: tag(4, 3, 20),
+                                    to: vec![10, 20, 30],
+                                    tag: tag(4, 2, 10),
+                                    value: Some(vec![1, 2]),
+                                    lineage: vec![tag(4, 2, 10)],
+                                    adopted: false,
+                                }),
+                            }),
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply record of a replica that recovers itself, and learned a set",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Record {
+                            unresolved: true,
+                            record: Box::new(RegisterRecord {
+                                set: vec![10, 20],
+                                from: vec![10],
+                                ..RegisterRecord::default()
+                            }),
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply moving",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Moving {
+                            to: vec![10, 20, 30],
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply sealed, from a replica that copied the seal",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Sealed {
+                            ballot: tag(4, 3, 20),
+                            promised: tag(4, 5, 30),
+                            to: vec![10, 20, 30],
+                            tag: tag(4, 2, 10),
+                            value: Some(vec![1, 2]),
+                            lineage: vec![tag(4, 2, 10)],
+                            adopted: true,
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply awaiting",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Awaiting {},
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply recovering",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 3,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Recovering {},
+                    },
+                },
+            ),
+        ),
+        (
+            "epoch-request store under a compare-and-set's ballot",
+            state(
+                "counter",
+                StateMessage::EpochRequest {
+                    key: b"k".to_vec(),
+                    request: EpochRequest::Store {
+                        id: ID,
+                        epoch: epoch(4, 10, 7),
+                        ballot: epoch(5, 20, 1),
+                    },
+                },
+            ),
+        ),
+        (
+            "epoch-request recover",
+            state(
+                "counter",
+                StateMessage::EpochRequest {
+                    key: b"k".to_vec(),
+                    request: EpochRequest::Recover { id: ID },
+                },
+            ),
+        ),
+        (
+            "epoch-reply query naming a recovery",
+            state(
+                "counter",
+                StateMessage::EpochReply {
+                    key: b"k".to_vec(),
+                    reply: EpochReply {
+                        id: ID,
+                        incarnation: 12,
+                        recovered: vec![Recovered {
+                            worker: 30,
+                            incarnation: 2,
+                        }],
+                        answer: EpochAnswer::Query {
+                            epoch: epoch(4, 10, 7),
+                            accepted: epoch(4, 20, 3),
+                            adopted: true,
+                            promised: epoch(5, 20, 1),
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "epoch-reply recovering",
+            state(
+                "counter",
+                StateMessage::EpochReply {
+                    key: b"k".to_vec(),
+                    reply: EpochReply {
+                        id: ID,
+                        incarnation: 13,
+                        recovered: Vec::new(),
+                        answer: EpochAnswer::Recovering {},
+                    },
+                },
+            ),
+        ),
+    ]
+}

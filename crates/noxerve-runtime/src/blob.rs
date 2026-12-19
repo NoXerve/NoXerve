@@ -1082,7 +1082,7 @@ impl BlobRt {
             let unreachable = self.unreachable.clone();
             Box::new(move || {
                 unreachable.lock().expect("blob lock").insert(to);
-            }) as Box<dyn FnOnce() + Send>
+            }) as crate::mesh::post::Failed
         });
         match link {
             Some(link) if link.worker == to => {

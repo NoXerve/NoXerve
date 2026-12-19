@@ -545,7 +545,10 @@ impl Group {
 
     /// Waits until every worker sees every other.
     async fn whole(&self) {
-        let workers: Vec<Worker> = (1..=MACHINES).filter_map(|m| self.worker(m)).collect();
+        let workers: Vec<Worker> = {
+            let up = self.up.lock().unwrap();
+            up.values().map(|(_, w)| w.clone()).collect()
+        };
         let mut ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
         ids.sort_unstable();
         let whole = || workers.iter().all(|w| w.peers() == ids);

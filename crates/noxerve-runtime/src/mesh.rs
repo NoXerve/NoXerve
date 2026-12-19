@@ -1988,103 +1988,6 @@ impl Mesh {
 
     // ----- state -----------------------------------------------------------
 
-    /// Sends a state frame to worker `to` of this service.
-    pub(crate) fn send_state(self: &Arc<Self>, to: WorkerId, frame: StateFrame) {
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            if let Ok(link) = mesh.member_link(to).await {
-                let _ = link.post(&Frame::State(frame));
-            }
-        });
-    }
-
-    /// Sends `frame` to worker `to` of this service, if a link takes it.
-    pub(crate) fn send_frame(self: &Arc<Self>, to: WorkerId, frame: Frame) {
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            if let Ok(link) = mesh.member_link(to).await {
-                let _ = link.post(&frame);
-            }
-        });
-    }
-
-    /// Sends a state frame to worker `to`, and calls `failed` when no link
-    /// takes it.
-    pub(crate) fn send_state_or(
-        self: &Arc<Self>,
-        to: WorkerId,
-        frame: StateFrame,
-        failed: Box<dyn FnOnce() + Send>,
-    ) {
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            let posted = match mesh.member_link(to).await {
-                Ok(link) => link.post(&Frame::State(frame)).is_ok(),
-                Err(_) => false,
-            };
-            if !posted {
-                failed();
-            }
-        });
-    }
-
-    /// Sends a hold frame to worker `to` of this service.
-    pub(crate) fn send_hold(self: &Arc<Self>, to: WorkerId, frame: HoldFrame) {
-        let pooled = self
-            .pool
-            .lock()
-            .expect("pool lock")
-            .get(&to)
-            .filter(|l| !l.is_closed())
-            .cloned();
-        if let Some(link) = pooled {
-            let _ = link.post(&Frame::Hold(frame));
-            return;
-        }
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            if let Ok(link) = mesh.member_link(to).await {
-                let _ = link.post(&Frame::Hold(frame));
-            }
-        });
-    }
-
-    /// Sends a blob frame to worker `to` of this service.
-    /// Sends a blob frame to member `to`, opening a link if needed. Calls
-    /// `failed`, if given, when no link takes the frame.
-    pub(crate) fn send_blob(
-        self: &Arc<Self>,
-        to: WorkerId,
-        frame: BlobFrame,
-        failed: Option<Box<dyn FnOnce() + Send>>,
-    ) {
-        let pooled = self
-            .pool
-            .lock()
-            .expect("pool lock")
-            .get(&to)
-            .filter(|l| !l.is_closed())
-            .cloned();
-        if let Some(link) = pooled {
-            if link.post(&Frame::Blob(frame)).is_err()
-                && let Some(failed) = failed
-            {
-                failed();
-            }
-            return;
-        }
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            let posted = match mesh.member_link(to).await {
-                Ok(link) => link.post(&Frame::Blob(frame)).is_ok(),
-                Err(_) => false,
-            };
-            if !posted && let Some(failed) = failed {
-                failed();
-            }
-        });
-    }
-
     fn anti_entropy(self: &Arc<Self>) {
         let others: Vec<WorkerId> = self
             .view()
@@ -2585,7 +2488,10 @@ async fn write_loop(
             }
         };
         // A mark behind other frames carries none of its own.
+        // Closing the connection ends the link's reader, and with it the
+        // link: one that takes no frame is not left open.
         if !frame.bytes.is_empty() && conn.send(frame.bytes).await.is_err() {
+            conn.close().await;
             break;
         }
         if let Some(written) = frame.written {
