@@ -404,65 +404,129 @@ fn the_bound_is_below_twice_the_mean() {
     }
 }
 
-#[test]
-fn a_seat_is_planned_in_the_order_of_the_rules() {
-    let none = BTreeSet::new();
-    let gone = BTreeSet::from([3]);
+fn around<'a>(candidates: &'a [WorkerId], gone: &'a BTreeSet<WorkerId>) -> Around<'a> {
+    static NONE: BTreeSet<WorkerId> = BTreeSet::new();
+    Around {
+        candidates,
+        gone,
+        refused: &NONE,
+    }
+}
+
+/// Worker 1 in all of four parts, with 2 and 3.
+fn in_all() -> Seats {
     let mut seats = Seats::new(1, parts(4));
     for p in 0..4 {
         seats.settled(p, &at(0, &[1, 2, 3]));
     }
-    let around = |ranked, gone| Around {
-        ranked,
-        gone,
-        refused: &none,
-    };
-    let plan = |s: &Seats, part, d: &Deciders, a, load: usize| {
-        let plan = s.plan(part, d, a, |_| load);
+    seats
+}
+
+#[test]
+fn a_seat_is_planned_in_the_order_of_the_rules() {
+    let none = BTreeSet::new();
+    let gone = BTreeSet::from([3]);
+    let mut seats = in_all();
+    let plan = |s: &Seats, d: &Deciders, a, load: usize| {
+        let plan = s.plan(0, d, a, |_| load);
         plan.map(|p| (p.to, p.must))
     };
     let three = at(0, &[1, 2, 3]);
     // Nothing to do; a decider gone without anyone to take its seat.
-    assert_eq!(plan(&seats, 0, &three, around(&[1, 2, 3], &none), 0), None);
-    assert_eq!(plan(&seats, 0, &three, around(&[1, 2], &gone), 0), None);
+    assert_eq!(plan(&seats, &three, around(&[1, 2, 3], &none), 0), None);
+    assert_eq!(plan(&seats, &three, around(&[1, 2], &gone), 0), None);
     // With one, also if it has no room.
     let four = [4, 1, 2];
     let to = Some((vec![1, 2, 4], false));
-    assert_eq!(plan(&seats, 0, &three, around(&four, &gone), 0), to);
+    assert_eq!(plan(&seats, &three, around(&four, &gone), 0), to);
     let to = Some((vec![1, 2, 4], true));
-    assert_eq!(plan(&seats, 0, &three, around(&four, &gone), 9), to);
+    assert_eq!(plan(&seats, &three, around(&four, &gone), 9), to);
     // Fewer than three, and a worker to add.
     let to = Some((vec![1, 2, 4], false));
-    assert_eq!(
-        plan(&seats, 0, &at(0, &[1, 2]), around(&four, &none), 0),
-        to
-    );
-    // Four seats where three are enough: the last part is given away.
-    let all = [4, 3, 2, 1];
-    assert_eq!(plan(&seats, 0, &three, around(&all, &none), 0), None);
-    let to = Some((vec![2, 3, 4], false));
-    assert_eq!(plan(&seats, 3, &three, around(&all, &none), 0), to);
-    assert_eq!(plan(&seats, 3, &three, around(&all, &none), 3), None);
+    assert_eq!(plan(&seats, &at(0, &[1, 2]), around(&four, &none), 0), to);
     // It leaves: with someone to follow, and without.
     seats.leave();
     let to = Some((vec![2, 3], false));
-    assert_eq!(plan(&seats, 0, &three, around(&[2, 3], &none), 0), to);
-    assert_eq!(plan(&seats, 0, &at(0, &[1]), around(&[], &none), 0), None);
+    assert_eq!(plan(&seats, &three, around(&[2, 3], &none), 0), to);
+    assert_eq!(plan(&seats, &at(0, &[1]), around(&[], &none), 0), None);
     let to = Some((vec![4], true));
-    assert_eq!(plan(&seats, 0, &at(0, &[1]), around(&[4], &none), 12), to);
+    assert_eq!(plan(&seats, &at(0, &[1]), around(&[4], &none), 12), to);
+}
+
+#[test]
+fn a_worker_gives_away_what_it_has_above_its_bound() {
+    let none = BTreeSet::new();
+    let seats = in_all();
+    let three = at(0, &[1, 2, 3]);
+    let with_four = at(0, &[1, 2, 4]);
+    let gives = |candidates: &[WorkerId], load: usize| {
+        let known = |p| match p {
+            3 => (&with_four, around(candidates, &none)),
+            _ => (&three, around(candidates, &none)),
+        };
+        let gives = seats.gives(known, |w| if w == 4 { load } else { 9 });
+        (gives.into_iter())
+            .map(|(p, plan)| (p, plan.to, plan.must))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(gives(&[1, 2, 3], 0), []);
+    // Four seats where three are enough. Worker 4 is in the last part
+    // already, so the one before is given away.
+    assert_eq!(gives(&[1, 2, 3, 4], 0), [(2, vec![2, 3, 4], false)]);
+    assert_eq!(gives(&[1, 2, 3, 4], 3), []);
+    // It is no candidate any more: it gives away all that anyone takes, and
+    // no part gets fewer deciders.
+    let to = || vec![2, 3, 4];
+    let all = [(2, to(), false), (1, to(), false), (0, to(), false)];
+    assert_eq!(gives(&[2, 4], 0), all);
+    assert_eq!(gives(&[2, 3], 0), [(3, vec![2, 3, 4], true)]);
+    assert_eq!(gives(&[], 0), []);
 }
 
 #[test]
 fn a_worker_counts_the_seats_it_agreed_to() {
     let mut seats = Seats::new(1, parts(4));
-    // Among twelve workers each has one seat.
-    assert!(seats.takes(0, 5, false, 12));
-    assert!(seats.takes(0, 5, false, 12), "asked again");
-    assert!(!seats.takes(1, 0, false, 12));
-    assert!(seats.takes(1, 0, true, 12), "nobody else has room");
+    // Among twelve candidates each has one seat.
+    let twelve: Vec<WorkerId> = (1..=12).collect();
+    assert!(seats.takes(0, 5, false, &twelve));
+    assert!(seats.takes(0, 5, false, &twelve), "asked again");
+    assert!(!seats.takes(1, 0, false, &twelve));
+    assert!(seats.takes(1, 0, true, &twelve), "nobody else has room");
     seats.settled(0, &at(6, &[2, 3, 4]));
     seats.settled(1, &at(1, &[2, 3, 4]));
-    assert!(seats.takes(2, 0, false, 12));
+    assert!(!seats.takes(2, 0, true, &twelve[1..]), "no candidate");
+    assert!(seats.takes(2, 0, false, &twelve));
     seats.leave();
-    assert!(!seats.takes(3, 0, true, 12) && seats.is_vacated());
+    assert!(!seats.takes(3, 0, true, &twelve));
+}
+
+/// A worker agreed to take a part alone and then leaves: the mover may seal
+/// the part to it at any time, until the part has another number.
+#[test]
+fn a_worker_stays_until_no_mover_can_seat_it() {
+    let mut net = Net::new(2, &[1]);
+    let d = at(0, &[1]);
+    let mut seats = Seats::new(2, parts(1));
+    let op = net.op();
+    let plan = Plan {
+        to: vec![2],
+        must: true,
+    };
+    let (mut slow, out) = Move::start((80, 1), op, d.clone(), plan);
+    let (_, join) = out.into_iter().next().expect("it asks worker 2");
+    assert!(seats.takes(0, d.number, true, &[1, 2]));
+    seats.leave();
+    assert!(!seats.is_vacated());
+    assert_eq!(seats.agreed().collect::<Vec<_>>(), [0]);
+    let op = net.op();
+    let (mut close, out) = Move::complete((2, 1), op, d.clone());
+    net.run(out, |w, reply| close.handle(w, reply));
+    let closed = close.done().expect("the part moves on").clone();
+    assert_eq!(closed, at(1, &[1]));
+    seats.settled(0, &closed);
+    assert!(seats.is_vacated());
+    let reply = net.deciders.get_mut(&2).unwrap().handle(80, join);
+    let out = slow.handle(2, reply);
+    net.run(out, |w, reply| slow.handle(w, reply));
+    assert_eq!(slow.done(), Some(&closed), "the slow mover seats nobody");
 }

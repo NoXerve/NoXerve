@@ -1,24 +1,31 @@
 //! Which workers decide for a part, so that no worker sits in many more
 //! parts than another.
 //!
-//! A worker has a **seat** in each part that it decides for. With `n`
-//! workers, `p` parts and `k` deciders each, no worker needs more than
-//! `⌈k · p / n⌉` seats ([`bound`]): below twice the mean as long as there
-//! are fewer than `2 · k · p` workers.
+//! A worker has a **seat** in each part that it decides for. Seats go to
+//! **candidates**: the live workers that keep state, as the caller sees
+//! them. With `n` candidates, `p` parts and `k` deciders each, none needs
+//! more than `⌈k · p / n⌉` seats ([`bound`]): below twice the mean as long
+//! as there are fewer than `2 · k · p` candidates. The bound of a worker
+//! that is no candidate is zero.
 //!
-//! A worker knows its own seats exactly, and those of the others from the
-//! part map, which may be out of date. The map only suggests whom to ask.
-//! Two rules need no map:
+//! Workers may differ about who is a candidate, and about how many there
+//! are. That decides nothing: who holds a seat is agreed in the part, and
+//! the candidates only say whom to ask. Three rules need no common view:
 //!
-//! - a worker refuses a seat above its bound ([`Seats::takes`]), and counts
-//!   the seats it agreed to before they are installed;
-//! - for balance alone, only a worker above its own bound gives a seat
-//!   away, and only one that has room takes it.
+//! - a worker refuses a seat above its own bound ([`Seats::takes`]), and
+//!   counts the seats it agreed to before they are installed;
+//! - for balance, and when it stops being a candidate, a worker gives away
+//!   its own seats only, and only to one that takes them ([`Seats::gives`]);
+//! - it is free to stop once it holds no seat and can be given none
+//!   ([`Seats::is_vacated`]), whatever anybody takes it for.
 //!
-//! **Law (it comes to rest).** While no worker joins or leaves, each such
-//! move takes a seat from a worker with too many and gives it to one with
-//! room, so the sum of the seats above the bound falls with each move, and
-//! there are finitely many, whatever the maps say.
+//! **Law (it comes to rest).** While no view changes, also if the views
+//! differ, each move of [`Seats::gives`] makes fewer the seats of those that
+//! are no candidates in their own eyes, or leaves these and takes a seat
+//! from a worker above its own bound to one below its own. Both fall
+//! finitely often, whatever the part maps say. If the views are the same,
+//! nobody is above the bound then: one with room is missing from some part
+//! of any worker that has more seats.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -30,21 +37,24 @@ use super::{Deciders, Part};
 /// How many deciders a part has once there are as many workers.
 pub const DECIDERS: usize = 3;
 
-/// The most seats a worker needs, of `parts` parts among `workers`.
-pub fn bound(parts: NonZeroU32, workers: usize) -> usize {
+/// The most seats a candidate needs, of `parts` parts among `candidates`.
+pub fn bound(parts: NonZeroU32, candidates: usize) -> usize {
     let seats = DECIDERS * usize::try_from(parts.get()).unwrap_or(usize::MAX / DECIDERS);
-    seats.div_ceil(workers.max(1))
+    seats.div_ceil(candidates.max(1))
 }
 
 /// The workers as this one sees them, for one part.
 #[derive(Clone, Copy, Debug)]
 pub struct Around<'a> {
-    /// The live workers that are not leaving, this one included unless it
-    /// leaves, in the order placement ranks them for the part.
-    pub ranked: &'a [WorkerId],
+    /// The live workers that keep state and are not leaving, in the order
+    /// placement ranks them for the part. This one is among them if it is
+    /// one. Without the workers that refused a seat they had to take
+    /// ([`Plan::must`]): those are no candidates in their own eyes.
+    pub candidates: &'a [WorkerId],
     /// The workers that are dead or have left.
     pub gone: &'a BTreeSet<WorkerId>,
-    /// Those that refused a seat in this part since the view last changed.
+    /// Those that had no room for a seat in this part since the view or the
+    /// part map last changed.
     pub refused: &'a BTreeSet<WorkerId>,
 }
 
@@ -85,12 +95,23 @@ impl Seats {
     /// [`plan`](Self::plan) gives away those it has.
     pub fn leave(&mut self) {
         self.leaving = true;
-        self.agreed.clear();
     }
 
-    /// Whether it has no seat left, so that it may go.
+    /// Whether it has no seat, and no mover can give it one any more: then
+    /// it may go. One that went with a seat agreed to could be named as the
+    /// only next decider of a part, which nobody could install then.
     pub fn is_vacated(&self) -> bool {
-        self.held.is_empty()
+        self.held.is_empty() && self.agreed.is_empty()
+    }
+
+    /// The seats it agreed to that were not settled. Their movers may be
+    /// gone or slow. The worker closes them by completing the part's move
+    /// ([`Move::complete`](super::Move::complete)): afterwards the part has
+    /// another number, and the seat is the worker's or nobody can give it.
+    /// It does so when it leaves or is no candidate any more, and when it
+    /// refuses another seat because of them.
+    pub fn agreed(&self) -> impl Iterator<Item = Part> {
+        self.agreed.keys().copied()
     }
 
     /// The seats it has.
@@ -111,18 +132,30 @@ impl Seats {
         }
     }
 
+    /// The most seats it takes: none if it leaves or is no candidate.
+    fn own_bound(&self, candidates: &[WorkerId]) -> usize {
+        match !self.leaving && candidates.contains(&self.me) {
+            true => bound(self.parts, candidates.len()),
+            false => 0,
+        }
+    }
+
     /// Whether it takes a seat in `part`, whose deciders are those of
-    /// `number` now, with `workers` workers in view
+    /// `number` now, with `candidates` in its view
     /// ([`Ask::Join`](super::Ask::Join)); it counts the seat from then on.
-    pub fn takes(&mut self, part: Part, number: u64, must: bool, workers: usize) -> bool {
-        if self.leaving {
+    pub fn takes(&mut self, part: Part, number: u64, must: bool, candidates: &[WorkerId]) -> bool {
+        let bound = self.own_bound(candidates);
+        if bound == 0 {
             return false;
         }
+        if self.held.contains(&part) {
+            return true;
+        }
         let others = self.agreed.keys().filter(|&&p| p != part).count();
-        let room = self.held.len() + others < bound(self.parts, workers);
-        let takes = self.held.contains(&part) || must || room;
-        if takes && !self.held.contains(&part) {
-            self.agreed.insert(part, number);
+        let takes = must || self.held.len() + others < bound;
+        if takes {
+            let last = self.agreed.entry(part).or_default();
+            *last = number.max(*last);
         }
         takes
     }
@@ -135,8 +168,10 @@ impl Seats {
     ///    none, down to a single decider;
     /// 2. a decider is gone and another worker can take its seat; without
     ///    one the deciders stay, since a crash never makes them fewer;
-    /// 3. there are fewer deciders than [`DECIDERS`] and a worker to add;
-    /// 4. this worker has more seats than its bound, and another has room.
+    /// 3. there are fewer deciders than [`DECIDERS`] and a worker to add.
+    ///
+    /// A part that needs none of these may be among those that
+    /// [`gives`](Self::gives) names.
     pub fn plan(
         &self,
         part: Part,
@@ -144,43 +179,72 @@ impl Seats {
         around: Around<'_>,
         load: impl Fn(WorkerId) -> usize,
     ) -> Option<Plan> {
-        if !deciders.holds(self.me) {
+        if !deciders.holds(self.me) || !self.held.contains(&part) {
             return None;
         }
-        let bound = bound(self.parts, around.ranked.len());
-        let free = || (around.ranked.iter().copied()).filter(|&w| !deciders.holds(w));
-        let room = free().find(|w| !around.refused.contains(w) && load(*w) < bound);
-        let without = |out: Option<WorkerId>, add: Option<(WorkerId, bool)>| {
-            let stay = deciders.members.iter().copied().filter(|&w| Some(w) != out);
-            Plan {
-                to: super::sorted(stay.chain(add.map(|a| a.0))),
-                must: add.is_some_and(|a| a.1),
-            }
-        };
-        // Where nobody has room, the seat goes by rank alone.
-        let filled = room
-            .map(|w| (w, false))
-            .or(free().next().map(|w| (w, true)));
+        let follows = self.follows(deciders, around, load, true);
         if self.leaving {
-            let plan = without(Some(self.me), filled);
+            let plan = swapped(deciders, Some(self.me), follows);
             return (!plan.to.is_empty()).then_some(plan);
         }
         let gone = (deciders.members.iter().copied()).find(|w| around.gone.contains(w));
-        if gone.is_some() && filled.is_some() {
-            return Some(without(gone, filled));
+        let few = deciders.members.len() < DECIDERS;
+        (follows.is_some() && (gone.is_some() || few)).then(|| swapped(deciders, gone, follows))
+    }
+
+    /// The seats that this worker gives away now: as many as it has above
+    /// its bound, so all of them if it is no candidate. `known` gives a
+    /// part's deciders and the workers around it.
+    ///
+    /// The part keeps as many deciders: a seat that nobody takes stays, so
+    /// that state is never dropped because no worker takes itself for a
+    /// candidate.
+    pub fn gives<'a>(
+        &self,
+        known: impl Fn(Part) -> (&'a Deciders, Around<'a>),
+        load: impl Fn(WorkerId) -> usize,
+    ) -> Vec<(Part, Plan)> {
+        let mut plans = Vec::new();
+        for &part in self.held.iter().rev() {
+            let (deciders, around) = known(part);
+            let bound = self.own_bound(around.candidates);
+            if self.leaving || plans.len() >= self.held.len().saturating_sub(bound) {
+                break;
+            }
+            if !deciders.holds(self.me) || self.plan(part, deciders, around, &load).is_some() {
+                continue;
+            }
+            let follows = self.follows(deciders, around, &load, bound == 0);
+            if follows.is_some() {
+                plans.push((part, swapped(deciders, Some(self.me), follows)));
+            }
         }
-        if deciders.members.len() < DECIDERS && filled.is_some() {
-            return Some(without(None, filled));
-        }
-        let over = part_is_given(self, part, bound);
-        (over && room.is_some()).then(|| without(Some(self.me), room.map(|w| (w, false))))
+        plans
+    }
+
+    /// Who takes a seat in a part: the first candidate with room, and if it
+    /// `must` be filled and nobody has room, the first of all.
+    fn follows(
+        &self,
+        deciders: &Deciders,
+        around: Around<'_>,
+        load: impl Fn(WorkerId) -> usize,
+        must: bool,
+    ) -> Option<(WorkerId, bool)> {
+        let bound = bound(self.parts, around.candidates.len());
+        let free = || (around.candidates.iter().copied()).filter(|&w| !deciders.holds(w));
+        let room = free().find(|w| !around.refused.contains(w) && load(*w) < bound);
+        let any = || free().next().filter(|_| must);
+        room.map(|w| (w, false))
+            .or_else(|| any().map(|w| (w, true)))
     }
 }
 
-/// Whether `part` is one of the seats that a worker above its bound gives
-/// away: those with the largest numbers, as many as it has too many. So it
-/// does not give away more at once than it has to.
-fn part_is_given(seats: &Seats, part: Part, bound: usize) -> bool {
-    let too_many = seats.held.len().saturating_sub(bound);
-    seats.held.iter().rev().take(too_many).any(|&p| p == part)
+/// The deciders without `out` and with the one that `follows`.
+fn swapped(deciders: &Deciders, out: Option<WorkerId>, follows: Option<(WorkerId, bool)>) -> Plan {
+    let stay = deciders.members.iter().copied().filter(|&w| Some(w) != out);
+    Plan {
+        to: super::sorted(stay.chain(follows.map(|f| f.0))),
+        must: follows.is_some_and(|f| f.1),
+    }
 }
