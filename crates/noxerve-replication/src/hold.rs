@@ -102,6 +102,7 @@ use crate::{Error, Incarnation, Stamp};
 mod keep;
 mod signed;
 mod votes;
+mod wait;
 
 pub use signed::*;
 
@@ -596,6 +597,8 @@ pub struct HoldVoter {
     dead: BTreeSet<WorkerId>,
     /// The incarnation each member is known to run now.
     lifetimes: BTreeMap<WorkerId, Incarnation>,
+    /// The pre-votes that wait here until the voter can grant.
+    waiting: wait::Waiting,
 }
 
 impl HoldVoter {
@@ -623,6 +626,7 @@ impl HoldVoter {
     /// storage.
     pub fn stored(&mut self, durable: VoterDurable) {
         self.durable = durable;
+        self.waiting.stored(durable);
     }
 
     /// The state to store if the voter learns of state version `version`
@@ -773,14 +777,22 @@ impl HoldVoter {
     pub fn vote(&self, from: WorkerId, request: &HoldRequest) -> Vote {
         let d = self.durable;
         match *request {
-            HoldRequest::PreVote { round, version } => Vote {
-                reply: HoldReply::PreVote {
-                    round,
-                    refusal: self.check(from, version).err(),
-                    highest: d.highest,
-                },
-                store: None,
-            },
+            HoldRequest::PreVote { round, version } => {
+                // A voter that named another member waits for it first.
+                let named = self.named().filter(|&n| n != from);
+                let refusal = match self.check(from, version) {
+                    Ok(()) => named.map(|holder| Refusal::Held { holder }),
+                    Err(r) => Some(r),
+                };
+                Vote {
+                    reply: HoldReply::PreVote {
+                        round,
+                        refusal,
+                        highest: d.highest,
+                    },
+                    store: None,
+                }
+            }
             HoldRequest::Grant {
                 round,
                 token,

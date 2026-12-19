@@ -1,0 +1,104 @@
+//! Pre-votes that wait at a voter, and the one it names.
+
+use super::*;
+use noxerve_placement::GroupSalt;
+
+fn pre_vote(seq: u64) -> HoldRequest {
+    HoldRequest::PreVote {
+        round: r(seq),
+        version: 0,
+    }
+}
+
+/// A voter that granted the hold to 9, with `ranking`.
+fn held(salt: Option<&GroupSalt>) -> HoldVoter {
+    let mut v = HoldVoter::new();
+    if let Some(salt) = salt {
+        v = v.with_ranking(salt.clone(), b"lead");
+    }
+    v.handle(9, &grant(1, 1));
+    v
+}
+
+/// Asks `v` for a pre-vote of each of `from`, and keeps what waits.
+fn ask(v: &mut HoldVoter, from: &[WorkerId]) -> Vec<HoldReply> {
+    let mut replies = Vec::new();
+    for &f in from {
+        let request = pre_vote(1);
+        let reply = v.vote(f, &request).reply;
+        v.take_pre_vote(f, &request, &reply);
+        replies.push(reply);
+    }
+    replies
+}
+
+#[test]
+fn a_voter_names_the_best_ranked_waiter_once_it_can_grant() {
+    let salt = GroupSalt::derive(b"test");
+    let order = succession(&salt, &View::new(0, [10, 20, 30]), b"lead");
+    for arrival in [[10, 20, 30], [30, 20, 10], [20, 30, 10]] {
+        let mut v = held(Some(&salt));
+        assert!(ask(&mut v, &arrival).iter().all(|r| matches!(
+            r,
+            HoldReply::PreVote {
+                refusal: Some(Refusal::Held { holder: 9 }),
+                ..
+            }
+        )));
+        assert_eq!(v.due(), None, "held still");
+        v.verdict(9, Verdict::Dead);
+        let (named, reply) = v.due().unwrap();
+        assert_eq!(named, order[0], "whatever the order they came in");
+        assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
+        // Nobody else until the one named holds, goes or asks again.
+        assert_eq!(v.due(), None);
+        let late = ask(&mut v, &[40]);
+        assert!(matches!(
+            late[0],
+            HoldReply::PreVote {
+                refusal: Some(Refusal::Held { holder }),
+                ..
+            } if holder == order[0]
+        ));
+        v.withdraw(order[0]);
+        let (next, _) = v.due().unwrap();
+        let rest = succession(&salt, &View::new(0, [order[1], order[2], 40]), b"lead");
+        assert_eq!(next, rest[0]);
+    }
+}
+
+#[test]
+fn a_waiter_whose_link_closes_is_not_named() {
+    let mut v = held(None);
+    ask(&mut v, &[10, 20]);
+    v.withdraw(10);
+    let release = HoldRequest::Release {
+        round: r(1),
+        token: token(1),
+        successor: None,
+        version: 0,
+    };
+    v.handle(9, &release);
+    assert_eq!(v.due().map(|(w, _)| w), Some(20));
+}
+
+#[test]
+fn the_member_named_holds_and_the_others_wait_on() {
+    let mut v = held(None);
+    ask(&mut v, &[10, 20]);
+    v.verdict(9, Verdict::Dead);
+    assert_eq!(v.due().map(|(w, _)| w), Some(10));
+    v.handle(10, &grant(2, 2));
+    assert_eq!(v.named(), None);
+    assert_eq!(v.due(), None, "10 holds");
+    assert_eq!(v.waiting().collect::<Vec<_>>(), vec![20]);
+    // A new pre-vote of the member named means that its attempt failed.
+    let mut v = held(None);
+    ask(&mut v, &[10, 20]);
+    v.verdict(9, Verdict::Dead);
+    v.due();
+    let again = ask(&mut v, &[10]);
+    assert!(matches!(again[0], HoldReply::PreVote { refusal: None, .. }));
+    assert_eq!(v.named(), Some(10));
+    assert_eq!(v.due(), None);
+}
