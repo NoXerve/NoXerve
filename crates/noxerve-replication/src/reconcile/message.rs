@@ -75,8 +75,8 @@ pub enum Message<N, I> {
     /// It says nothing if it does, so this is all that two equal copies
     /// send, unless the sender names ranges here that it does not cover, or
     /// may lack items of. An equal copy that is sure of names there says
-    /// so. At most [`Limits::parts`](super::Limits::parts) of them, and none
-    /// only if it is sure of the whole range.
+    /// so. At most [`Limits::parts`](super::Limits::parts) of them, and what
+    /// fits in a piece, but none only if it is sure of the whole range.
     Compare(Range<N>, Digest, Vec<Range<N>>),
     /// Questions. An asker has one under way with each copy.
     Question(Vec<Ask<N, I>>),
