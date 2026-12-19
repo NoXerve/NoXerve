@@ -5,6 +5,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod clusters;
+mod corrections;
 mod joins;
 mod merge;
 
