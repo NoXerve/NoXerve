@@ -30,8 +30,8 @@
 //!   below): it may lack items there. This ends name by name, once it
 //!   compared with a copy that covers the name without a doubt, whatever
 //!   else either is in doubt of. One comparison speaks of up to
-//!   [`Limits::parts`] ranges in doubt, and the next one with the same copy
-//!   goes on after them. The program hears of the doubt once, and once of
+//!   [`Limits::parts`] ranges in doubt, as many as fit in a piece, and the
+//!   next one with the same copy goes on after them. The program hears of the doubt once, and once of
 //!   the end of all of it, however many others join or leave.
 //! - **Both get the join.** A comparison of the copies `x` and `y`, while
 //!   nobody writes to either, ends with `x ⊔ y` in both.
@@ -83,6 +83,7 @@ mod content;
 mod machine;
 mod message;
 mod range;
+mod wire;
 
 #[cfg(test)]
 mod tests;
@@ -93,6 +94,7 @@ pub use content::Content;
 pub use machine::{Cause, Input, Output, Reconciler};
 pub use message::{Ask, Body, Claim, Cover, Message, Reply};
 pub use range::{Range, Ranges};
+pub use wire::{Encoded, Frame};
 
 /// A name in a content: an element of a chain, with the next one after it.
 pub trait Name: Clone + Debug + Ord {
