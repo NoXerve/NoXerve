@@ -310,30 +310,30 @@ fn a_cut_splits_no_set(rank: &'static [WorkerId], through: WorkerId) {
 /// With worker 1 last, 2 and 3 do the same steps.
 #[test]
 #[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_the_founder_last_through_1() {
+fn a_cut_splits_no_set_with_worker_1_last_through_1() {
     a_cut_splits_no_set(RANKS_OF_FOUR[0], 1);
 }
 
 #[test]
 #[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_the_founder_last_through_2() {
+fn a_cut_splits_no_set_with_worker_1_last_through_2() {
     a_cut_splits_no_set(RANKS_OF_FOUR[0], 2);
 }
 
 #[test]
 #[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_another_last_through_1() {
+fn a_cut_splits_no_set_with_worker_3_last_through_1() {
     a_cut_splits_no_set(RANKS_OF_FOUR[1], 1);
 }
 
 #[test]
 #[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_another_last_through_2() {
+fn a_cut_splits_no_set_with_worker_3_last_through_2() {
     a_cut_splits_no_set(RANKS_OF_FOUR[1], 2);
 }
 
 #[test]
 #[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_another_last_through_3() {
+fn a_cut_splits_no_set_with_worker_3_last_through_3() {
     a_cut_splits_no_set(RANKS_OF_FOUR[1], 3);
 }

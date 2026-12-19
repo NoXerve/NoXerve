@@ -1,7 +1,8 @@
 # The protocol checks, each night and on demand: the hold, hold move, epoch
 # counter and register models with a larger fault budget, every order in which
-# three workers pin a first set while one may go down, the joins of workers
-# that start together with a cut link or a crash, and a sweep of the
+# three workers pin a first set while one may go down, or four while links
+# are cut, groups that grow and lose state on fresh seeds, the joins of
+# workers that start together with a cut link or a crash, and a sweep of the
 # simulation bus over fresh seeds, in shards. Every change already runs the
 # models at a smaller budget and a fixed set of seeds in the tests of ci.yml; these
 # checks have a workflow of their own so that their status badge shows
@@ -36,7 +37,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, move model, epoch model, register model, register growth, first set, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
+        check:
+          - model
+          - move model
+          - epoch model
+          - register model
+          - register growth
+          - register growth walks
+          - register loss walks
+          - first set
+          - first set downs
+          - cut worker_1_last_through_1
+          - cut worker_1_last_through_2
+          - cut worker_3_last_through_1
+          - cut worker_3_last_through_2
+          - cut worker_3_last_through_3
+          - growth
+          - joins
+          - calls
+          - seeds 0
+          - seeds 1
+          - seeds 2
+          - seeds 3
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,16 +93,36 @@ jobs:
           NOXERVE_MODEL_FAULTS: "2"
           NOXERVE_MODEL_STATES: "60000000"
         run: |
-          tests="--skip grow"
-          if [ "${{ matrix.check }}" = "register growth" ]; then tests=grow; fi
+          case "${{ matrix.check }}" in
+            "register model") tests="--skip grow" ;;
+            "register growth") tests="grow --skip random_runs --skip one_after_another" ;;
+            "register growth walks") tests=random_runs_of_growth ;;
+            "register loss walks") tests=one_after_another ;;
+          esac
           cargo test --release --locked -p noxerve-check --test register_model -- \
             --nocapture --test-threads 1 $tests
-      - name: First sets, every order with a worker down or links cut, and 20,000 seeds of growth
+      - name: First sets, every order
         if: ${{ matrix.check == 'first set' }}
         run: |
-          cargo test --release --locked -p noxerve-runtime --lib first_set -- --nocapture --include-ignored
+          cargo test --release --locked -p noxerve-runtime --lib first_set:: -- \
+            --nocapture --include-ignored --skip a_cut_splits --skip no_worker_down
+      - name: First sets, every order with workers that go down
+        if: ${{ matrix.check == 'first set downs' }}
+        run: cargo test --release --locked -p noxerve-runtime --lib no_worker_down -- --nocapture --ignored
+      - name: First sets, every order with links cut as a fourth worker joins
+        if: ${{ startsWith(matrix.check, 'cut') }}
+        run: |
+          check="${{ matrix.check }}"
+          cargo test --release --locked -p noxerve-runtime --lib "a_cut_splits_no_set_with_${check#cut }" -- \
+            --nocapture --ignored
+      - name: Groups that grow, 20,000 seeds of their cores, and 40 of whole workers that lose state
+        if: ${{ matrix.check == 'growth' }}
+        # Seeds of this night: day number × 1,000.
+        run: |
           NOXERVE_SIM_SEEDS=20000 \
-            cargo test --release --locked -p noxerve-runtime --lib a_group_that_grows -- --nocapture
+            cargo test --release --locked -p noxerve-runtime --lib machines::sim::growth::a_group_that_grows -- --nocapture
+          NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 1000 )) NOXERVE_SIM_SEEDS=40 \
+            cargo test --release --locked -p noxerve-runtime --lib sim::growths -- --nocapture
       - name: Joins, every order of events with a cut link or a crash, and a million random orders
         if: ${{ matrix.check == 'joins' }}
         env:

@@ -75,5 +75,5 @@ jobs:
       - name: Count
         run: |
           cd tree
-          cargo test --release -p noxerve-runtime --lib --no-fail-fast -- strays 2>&1 | tee out.txt || true
+          cargo test --release -p noxerve-runtime --lib --no-fail-fast -- strays --nocapture --test-threads=1 2>&1 | tee out.txt || true
           grep -E '^test |went wrong|panicked' out.txt
