@@ -31,6 +31,8 @@ pub enum VoterInput {
         from: WorkerId,
         /// The request.
         request: HoldRequest,
+        /// It carries a valid certificate ([`HoldRequest::proves`]).
+        proven: bool,
     },
     /// A state the voter asked to store is on stable storage:
     /// [`HoldVoter::stored`].
@@ -61,8 +63,12 @@ impl Machine for HoldVoter {
 
     fn step(&mut self, input: VoterInput, out: &mut Vec<VoterOutput>) {
         match input {
-            VoterInput::Request { from, request } => {
-                let vote = self.vote(from, &request);
+            VoterInput::Request {
+                from,
+                request,
+                proven,
+            } => {
+                let vote = self.vote(from, &request, proven);
                 out.push(VoterOutput {
                     to: from,
                     reply: vote.reply,

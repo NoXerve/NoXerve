@@ -96,10 +96,12 @@ use crate::{Error, Incarnation, Stamp};
 mod moving;
 mod recovery;
 mod signed;
+mod tenures;
 
 pub use moving::*;
 pub use recovery::*;
 pub use signed::*;
+pub use tenures::*;
 
 /// Names one round of a candidate's requests, so replies can be matched.
 /// The incarnation keeps the rounds of a restarted candidate apart from
@@ -310,6 +312,9 @@ pub enum HoldRequest {
         token: Stamp,
         /// The holder's state version.
         version: u64,
+        /// The certificate of the token, for a voter that asked to see it
+        /// ([`Refusal::Unproven`]).
+        certificate: Option<Certificate>,
     },
     /// "I have stopped; drop my hold", and with a successor, "grant the
     /// next epoch to that lifetime".
@@ -361,6 +366,9 @@ pub enum Refusal {
     /// The voter promised a move of its voter set: it grants, confirms and
     /// releases nothing for this set any more ([`MoveDurable`]).
     Moving,
+    /// The voter did not grant the token, and cannot tell whether a quorum
+    /// did: the holder shows its certificate ([`OpenTenure`]).
+    Unproven,
 }
 
 /// A voter's reply. Provisional: the wire format is defined by the protocol
@@ -387,6 +395,17 @@ pub enum HoldReply {
         /// The lifetime it is granted to.
         holder: Holder,
     },
+    /// Yes to a confirm, from a voter that saw the certificate and has no
+    /// vote to give for the token ([`OpenTenure`]): it counts for the
+    /// confirm, and is no vote.
+    Confirmed {
+        /// Matches the request.
+        round: RoundId,
+        /// The token.
+        token: Stamp,
+        /// The lifetime that holds it.
+        holder: Holder,
+    },
     /// The release was applied, or had already been.
     Released {
         /// Matches the request.
@@ -409,6 +428,7 @@ impl HoldReply {
         match self {
             Self::PreVote { round, .. }
             | Self::Granted { round, .. }
+            | Self::Confirmed { round, .. }
             | Self::Released { round }
             | Self::Refused { round, .. } => *round,
         }
@@ -586,16 +606,21 @@ pub struct Holder {
 }
 
 /// The part of a voter's state that must survive restarts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct VoterDurable {
-    /// The newest token the voter has granted: its epoch counter.
+    /// The newest token the voter has granted, or took in as one that may
+    /// be granted already: its epoch counter.
     pub highest: Stamp,
-    /// The member it granted `highest` to.
+    /// The member it granted `highest` to; `None` if it granted it to
+    /// nobody.
     pub holder: Option<Holder>,
     /// The holder released `highest`.
     pub released: bool,
     /// The newest state version the voter knows of.
     pub version: u64,
+    /// The tenures that may still be held besides the voter's own vote,
+    /// newest first.
+    pub open: Vec<OpenTenure>,
 }
 
 /// A voter's decision: the reply, and the state to store before it leaves.
@@ -638,7 +663,7 @@ impl HoldVoter {
 
     /// The state stored.
     pub fn durable(&self) -> VoterDurable {
-        self.durable
+        self.durable.clone()
     }
 
     /// A voter restarted with the move state it stored as well.
@@ -666,7 +691,7 @@ impl HoldVoter {
         request: &MoveRequest,
         cx: &MoveContext<'_>,
     ) -> MoveVote {
-        decide(self.durable, &self.moving, set, request, cx)
+        decide(&self.durable, &self.moving, set, request, cx)
     }
 
     /// Decides on a move request and stores at once; returns the answer
@@ -700,7 +725,7 @@ impl HoldVoter {
     pub fn observe_version(&self, version: u64) -> Option<VoterDurable> {
         (version > self.durable.version).then_some(VoterDurable {
             version,
-            ..self.durable
+            ..self.durable.clone()
         })
     }
 
@@ -752,7 +777,21 @@ impl HoldVoter {
         {
             return Err(Refusal::Held { holder: h.worker });
         }
-        Ok(())
+        match self.blocks(candidate) {
+            Some(t) => Err(Refusal::Held {
+                holder: t.holder.worker,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The newest open tenure of another worker than `candidate` whose
+    /// lifetime is not over. Each is named in turn: a candidate refused for
+    /// it tells that worker, which holds the epoch or releases it.
+    fn blocks(&self, candidate: WorkerId) -> Option<Tenure> {
+        let open = self.durable.open.iter().map(|o| o.tenure);
+        let mut alive = open.filter(|t| t.holder.worker != candidate && !self.over(t.holder));
+        alive.next()
     }
 
     /// Whether `token` from this lifetime of `from` is the one this voter
@@ -769,7 +808,7 @@ impl HoldVoter {
     /// The decision on a grant of `token` to `from`, which the voter has not
     /// granted before.
     fn grant(&self, from: WorkerId, round: RoundId, token: Stamp, version: u64) -> Vote {
-        let d = self.durable;
+        let d = &self.durable;
         let refused = |refusal| Vote {
             reply: HoldReply::Refused {
                 round,
@@ -784,6 +823,11 @@ impl HoldVoter {
         if token <= d.highest {
             return refused(Refusal::Stale);
         }
+        self.granted(from, round, token, version)
+    }
+
+    /// The vote for `token`, newer than every token this voter granted.
+    fn granted(&self, from: WorkerId, round: RoundId, token: Stamp, version: u64) -> Vote {
         let holder = Holder {
             worker: from,
             incarnation: round.incarnation,
@@ -798,16 +842,117 @@ impl HoldVoter {
                 highest: token,
                 holder: Some(holder),
                 released: false,
-                version: d.version.max(version),
+                version: self.durable.version.max(version),
+                open: Vec::new(),
             }),
         }
+    }
+
+    /// The decision on a confirm of a token that is not this voter's vote.
+    /// `shown` says whether the request carries a certificate, and whether
+    /// it is valid: one that is not proves nothing, and is not asked for
+    /// again.
+    fn confirm(
+        &self,
+        from: WorkerId,
+        round: RoundId,
+        token: Stamp,
+        version: u64,
+        shown: Option<bool>,
+    ) -> Vote {
+        let d = &self.durable;
+        let proven = shown == Some(true);
+        let unproven = match shown {
+            None => Refusal::Unproven,
+            Some(_) => Refusal::Superseded,
+        };
+        let refused = |refusal| Vote {
+            reply: HoldReply::Refused {
+                round,
+                refusal,
+                highest: d.highest,
+            },
+            store: None,
+        };
+        let holder = Holder {
+            worker: from,
+            incarnation: round.incarnation,
+        };
+        if token > d.highest {
+            // A grant that a majority gave without this voter: the confirm
+            // asks for it, under the same checks as a grant that arrives
+            // late. With the certificate, whatever an older epoch stands
+            // for is over.
+            if proven && version >= d.version {
+                return self.granted(from, round, token, version);
+            }
+            let hidden = self.holding_besides(from).is_none() && self.blocks(from).is_some();
+            return match hidden && version >= d.version {
+                true => refused(unproven),
+                false => self.grant(from, round, token, version),
+            };
+        }
+        let tenure = Tenure { token, holder };
+        let Some(&kept) = d.open.iter().find(|o| o.tenure == tenure) else {
+            return refused(Refusal::Superseded);
+        };
+        // A newer epoch that was granted ends it: one this voter voted
+        // for, or one whose certificate it saw.
+        let newer = d.highest > token && self.holding().is_some()
+            || (d.open.iter())
+                .any(|o| o.proven && o.tenure.token > token && !self.over(o.tenure.holder));
+        if newer {
+            return refused(Refusal::Superseded);
+        }
+        if version < d.version {
+            return refused(Refusal::Behind { version: d.version });
+        }
+        if !(kept.proven || proven) {
+            return refused(unproven);
+        }
+        // The epoch was granted to this lifetime: every other tenure of it,
+        // and every older one, is over, this voter's own vote as well.
+        let newer = d.open.iter().filter(|o| o.tenure.token > token).copied();
+        let next = VoterDurable {
+            version,
+            open: newer
+                .chain([OpenTenure {
+                    proven: true,
+                    ..kept
+                }])
+                .collect(),
+            released: d.released || d.highest <= token,
+            ..d.clone()
+        };
+        let reply = match kept.signs {
+            true => HoldReply::Granted {
+                round,
+                token,
+                holder,
+            },
+            false => HoldReply::Confirmed {
+                round,
+                token,
+                holder,
+            },
+        };
+        Vote {
+            reply,
+            store: (next != *d).then_some(next),
+        }
+    }
+
+    /// The worker other than `candidate` that this voter granted the hold
+    /// to, if it holds it still.
+    fn holding_besides(&self, candidate: WorkerId) -> Option<Holder> {
+        self.holding().filter(|h| h.worker != candidate)
     }
 
     /// The decision on a grant or confirm of the token this voter granted
     /// to `from` already: yes, and the version raised, unless the holder's
     /// state is behind or it released the hold.
     fn again(&self, from: WorkerId, round: RoundId, token: Stamp, version: u64) -> Vote {
-        let d = self.durable;
+        let d = &self.durable;
         let refusal = if d.released {
             Some(Refusal::Superseded)
         } else if version < d.version {
@@ -833,7 +978,7 @@ impl HoldVoter {
                         incarnation: round.incarnation,
                     },
                 },
-                store: (version > d.version).then_some(VoterDurable { version, ..d }),
+                store: self.observe_version(version),
             },
         }
     }
@@ -843,8 +988,12 @@ impl HoldVoter {
     /// promised a move of its set refuses everything with
     /// [`Refusal::Moving`]: no quorum of the set grants, confirms or
     /// releases anything once a quorum froze.
-    pub fn vote(&self, from: WorkerId, request: &HoldRequest) -> Vote {
-        let d = self.durable;
+    ///
+    /// `proven` says that the request is a confirm with a certificate of
+    /// its token and its sender, and that the certificate is valid for the
+    /// voter's set ([`Certificate::verify_along`]).
+    pub fn vote(&self, from: WorkerId, request: &HoldRequest, proven: bool) -> Vote {
+        let d = &self.durable;
         if self.moving.frozen() {
             let reply = match *request {
                 HoldRequest::PreVote { round, .. } => HoldReply::PreVote {
@@ -885,25 +1034,14 @@ impl HoldVoter {
                 round,
                 token,
                 version,
-            } => {
-                if self.of_record(from, round, token) {
-                    self.again(from, round, token, version)
-                } else if token > d.highest {
-                    // A grant that a majority gave without this voter: the
-                    // confirm asks for it, under the same checks as a grant
-                    // that arrives late.
-                    self.grant(from, round, token, version)
-                } else {
-                    Vote {
-                        reply: HoldReply::Refused {
-                            round,
-                            refusal: Refusal::Superseded,
-                            highest: d.highest,
-                        },
-                        store: None,
-                    }
+                ref certificate,
+            } => match self.of_record(from, round, token) {
+                true => self.again(from, round, token, version),
+                false => {
+                    let shown = certificate.as_ref().map(|_| proven);
+                    self.confirm(from, round, token, version, shown)
                 }
-            }
+            },
             HoldRequest::Release {
                 round,
                 token,
@@ -932,7 +1070,7 @@ impl HoldVoter {
         successor: Option<Holder>,
         version: u64,
     ) -> Vote {
-        let d = self.durable;
+        let d = &self.durable;
         let next = next_token(token);
         // A copy of a handover this voter applied: the same vote again.
         if let Some(s) = successor
@@ -949,64 +1087,90 @@ impl HoldVoter {
                 store: None,
             };
         }
-        let mine = self.of_record(from, round, token)
-            || (token > d.highest && self.check(from, u64::MAX).is_ok());
-        if !mine {
-            return Vote {
-                reply: HoldReply::Refused {
-                    round,
-                    refusal: Refusal::Superseded,
-                    highest: d.highest,
-                },
-                store: None,
-            };
-        }
-        if successor.is_some() && version < d.version {
-            return Vote {
-                reply: HoldReply::Refused {
-                    round,
-                    refusal: Refusal::Behind { version: d.version },
-                    highest: d.highest,
-                },
-                store: None,
-            };
-        }
-        match successor.filter(|&s| !self.over(s)) {
-            Some(s) => Vote {
-                reply: HoldReply::Granted {
-                    round,
-                    token: next,
-                    holder: s,
-                },
-                store: Some(VoterDurable {
-                    highest: next,
-                    holder: Some(s),
-                    released: false,
-                    version: d.version,
-                }),
+        let refused = |refusal| Vote {
+            reply: HoldReply::Refused {
+                round,
+                refusal,
+                highest: d.highest,
             },
-            None => {
-                let released = VoterDurable {
-                    highest: token,
-                    holder: Some(Holder {
-                        worker: from,
-                        incarnation: round.incarnation,
-                    }),
-                    released: true,
-                    version: d.version,
-                };
-                Vote {
-                    reply: HoldReply::Released { round },
-                    store: (released != d).then_some(released),
-                }
+            store: None,
+        };
+        let me = Holder {
+            worker: from,
+            incarnation: round.incarnation,
+        };
+        // The open tenures it lets go of: up to the token, as of a grant.
+        let ends = |o: &OpenTenure| o.tenure.holder == me && o.tenure.token <= token;
+        let open: Vec<OpenTenure> = d.open.iter().filter(|o| !ends(o)).copied().collect();
+        let kept = d.open.iter().any(|o| ends(o) && o.tenure.token == token);
+        let voted = self.of_record(from, round, token)
+            || (token > d.highest && self.check(from, u64::MAX).is_ok());
+        if let Some(s) = successor.filter(|_| voted || kept) {
+            if version < d.version {
+                return refused(Refusal::Behind { version: d.version });
             }
+            if !self.over(s) {
+                // The next epoch is a grant like any other: it needs every
+                // other tenure to be over.
+                let blocks = self
+                    .holding_besides(from)
+                    .or_else(|| self.blocks(from).map(|t| t.holder));
+                if let Some(h) = blocks {
+                    return refused(Refusal::Held { holder: h.worker });
+                }
+                if next <= d.highest {
+                    return refused(Refusal::Superseded);
+                }
+                return Vote {
+                    reply: HoldReply::Granted {
+                        round,
+                        token: next,
+                        holder: s,
+                    },
+                    store: Some(VoterDurable {
+                        highest: next,
+                        holder: Some(s),
+                        released: false,
+                        version: d.version,
+                        open: Vec::new(),
+                    }),
+                };
+            }
+        }
+        let released = if voted {
+            VoterDurable {
+                highest: token,
+                holder: Some(me),
+                released: true,
+                version: d.version,
+                open,
+            }
+        } else if open.len() < d.open.len() {
+            VoterDurable { open, ..d.clone() }
+        } else {
+            return refused(Refusal::Superseded);
+        };
+        Vote {
+            reply: HoldReply::Released { round },
+            store: (released != *d).then_some(released),
         }
     }
 
     /// Decides on `request`, stores at once and returns the reply: for
     /// callers whose storage cannot fail, such as simulations.
     pub fn handle(&mut self, from: WorkerId, request: &HoldRequest) -> HoldReply {
-        let vote = self.vote(from, request);
+        self.handle_proven(from, request, false)
+    }
+
+    /// As [`handle`](Self::handle), with `proven` as [`vote`](Self::vote)
+    /// takes it.
+    pub fn handle_proven(
+        &mut self,
+        from: WorkerId,
+        request: &HoldRequest,
+        proven: bool,
+    ) -> HoldReply {
+        let vote = self.vote(from, request, proven);
         if let Some(durable) = vote.store {
             self.stored(durable);
         }
@@ -1034,6 +1198,9 @@ struct Round {
     votes: Vec<SignedVote>,
     /// The incarnation of each voter whose answer counts.
     lives: BTreeMap<WorkerId, Incarnation>,
+    /// The voters that asked for the certificate: what is sent to them
+    /// carries it.
+    shown: BTreeSet<WorkerId>,
 }
 
 impl Round {
@@ -1047,6 +1214,7 @@ impl Round {
             held_by: BTreeMap::new(),
             votes: Vec::new(),
             lives: BTreeMap::new(),
+            shown: BTreeSet::new(),
         }
     }
 
@@ -1083,6 +1251,10 @@ enum State {
     Holding {
         token: Stamp,
         certificate: Certificate,
+        /// The votes for the token so far, toward a certificate of the
+        /// voters that the hold is on now, if `certificate` is of a set it
+        /// moved on from.
+        renewal: Vec<SignedVote>,
         unconfirmed: u64,
         confirm: Option<Round>,
     },
@@ -1290,8 +1462,14 @@ impl HoldCandidate {
         };
         self.moves = chain;
         let moves = self.moves.clone();
-        if let State::Holding { certificate, .. } = &mut self.state {
+        if let State::Holding {
+            certificate,
+            renewal,
+            ..
+        } = &mut self.state
+        {
             certificate.moves = moves;
+            renewal.clear();
         }
         if end == self.config.voters {
             return Vec::new();
@@ -1390,14 +1568,6 @@ impl HoldCandidate {
         Round::new(id)
     }
 
-    fn to_all(&self, request: HoldRequest) -> Vec<Output> {
-        self.config
-            .voters
-            .iter()
-            .map(|&v| Output::Request(v, request.clone()))
-            .collect()
-    }
-
     fn request(&self) -> Option<(&Round, HoldRequest)> {
         let version = self.version;
         Some(match &self.state {
@@ -1427,6 +1597,7 @@ impl HoldCandidate {
                     round: round.id,
                     token: *token,
                     version,
+                    certificate: None,
                 },
             ),
             State::Releasing {
@@ -1459,11 +1630,29 @@ impl HoldCandidate {
         }
     }
 
-    /// Sends the current round's request to every voter.
+    /// Sends the current round's request to every voter that has not
+    /// answered it.
     fn send_round(&self) -> Vec<Output> {
-        self.request()
-            .map(|(_, r)| self.to_all(r))
-            .unwrap_or_default()
+        let Some((round, request)) = self.request() else {
+            return Vec::new();
+        };
+        self.config
+            .voters
+            .iter()
+            .filter(|&&v| !round.answered(v))
+            .map(|&v| Output::Request(v, self.shown_to(v, round, &request)))
+            .collect()
+    }
+
+    /// The request for voter `to`: with the certificate if it asked for it.
+    fn shown_to(&self, to: WorkerId, round: &Round, request: &HoldRequest) -> HoldRequest {
+        let mut request = request.clone();
+        if let HoldRequest::Confirm { certificate, .. } = &mut request
+            && round.shown.contains(&to)
+        {
+            *certificate = self.certificate().cloned();
+        }
+        request
     }
 
     fn start_attempt(&mut self) -> Vec<Output> {
@@ -1737,15 +1926,7 @@ impl HoldCandidate {
             return Vec::new();
         }
         round.quiet = 0;
-        let Some((round, request)) = self.request() else {
-            return Vec::new();
-        };
-        self.config
-            .voters
-            .iter()
-            .filter(|&&v| !round.answered(v))
-            .map(|&v| Output::Request(v, request.clone()))
-            .collect()
+        self.send_round()
     }
 
     /// Asks every voter whose key this candidate does not know yet for a
@@ -1785,8 +1966,39 @@ impl HoldCandidate {
             ..certificate.clone()
         };
         honest
-            .verify_by_worker(&c.instance, &c.voters, c.faults, c.scheme)
+            .verify_along(&c.instance, &c.voters, &self.moves, c.faults, c.scheme)
             .is_ok()
+    }
+
+    /// Takes a vote for the token held toward a certificate that the voters
+    /// the hold is on now sign, if the one it has is of a set it moved on
+    /// from: a fence that pinned the new set takes no other. The votes may
+    /// come in any confirm round.
+    fn renew(&mut self, vote: SignedVote) {
+        let quorum = self.config.quorum();
+        let (voters, scheme) = (&self.config.voters, self.config.scheme);
+        let State::Holding {
+            token,
+            certificate,
+            renewal,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let mut signed = certificate.votes.iter().map(|v| scheme.owner(&v.key));
+        let here = certificate.votes.len() >= quorum && signed.all(|w| voters.contains(&w));
+        if here || vote.token != *token || vote.holder != certificate.holder {
+            return;
+        }
+        if renewal.iter().all(|v| v.seal.key != vote.seal.key) {
+            renewal.push(vote);
+        }
+        if renewal.len() >= quorum {
+            let votes = std::mem::take(renewal);
+            *certificate = Certificate::from_votes(*token, vote.holder, votes);
+            certificate.moves.clone_from(&self.moves);
+        }
     }
 
     /// Handles a signed reply from voter `from`. Replies from non-voters,
@@ -1841,6 +2053,12 @@ impl HoldCandidate {
             // is sent to it again.
             return Vec::new();
         }
+        if let Some(vote) = signed.vote() {
+            self.renew(vote);
+        }
+        if let Some(out) = self.show(from, &reply) {
+            return out;
+        }
         let behind = self.is_behind(&reply);
         let me = self.lifetime();
         let ok = match (&self.state, &reply) {
@@ -1848,6 +2066,14 @@ impl HoldCandidate {
             (
                 State::Grant { token, .. } | State::Holding { token, .. },
                 HoldReply::Granted {
+                    token: t,
+                    holder: h,
+                    ..
+                },
+            )
+            | (
+                State::Holding { token, .. },
+                HoldReply::Confirmed {
                     token: t,
                     holder: h,
                     ..
@@ -1940,6 +2166,29 @@ impl HoldCandidate {
         out
     }
 
+    /// Shows the certificate to a voter that asked for it in the confirm
+    /// round under way: the confirm goes to it again, and the voter has not
+    /// answered yet. `None` if `reply` is another answer.
+    fn show(&mut self, to: WorkerId, reply: &HoldReply) -> Option<Vec<Output>> {
+        let HoldReply::Refused {
+            round: id,
+            refusal: Refusal::Unproven,
+            ..
+        } = *reply
+        else {
+            return None;
+        };
+        let round = self.round_mut().filter(|r| r.id == id);
+        if !round.is_some_and(|r| r.shown.insert(to)) {
+            return Some(Vec::new());
+        }
+        let (round, request) = self.request()?;
+        Some(vec![Output::Request(
+            to,
+            self.shown_to(to, round, &request),
+        )])
+    }
+
     /// Goes on from the answers that the round under way has so far, the
     /// last of which was `behind` or not.
     fn tally(&mut self, behind: bool) -> Vec<Output> {
@@ -1990,29 +2239,20 @@ impl HoldCandidate {
                     Vec::new()
                 }
             }
-            State::Holding {
-                token, certificate, ..
-            } => {
-                let (token, certificate) = (*token, certificate.clone());
+            State::Holding { token, .. } => {
+                let token = *token;
                 if behind {
                     let then = self.after_failure();
                     self.stop(token, StopReason::Behind, then)
                 } else if yes >= quorum {
-                    // After a move, the first confirm on the new set gives
-                    // the certificate its voters sign, with the moves.
-                    let certificate = if self.certified(&certificate) {
-                        certificate
-                    } else {
-                        let mut renewed = Certificate::from_votes(token, me, votes);
-                        renewed.moves.clone_from(&self.moves);
-                        renewed
-                    };
-                    self.state = State::Holding {
-                        token,
-                        certificate,
-                        unconfirmed: 0,
-                        confirm: None,
-                    };
+                    if let State::Holding {
+                        unconfirmed,
+                        confirm,
+                        ..
+                    } = &mut self.state
+                    {
+                        (*unconfirmed, *confirm) = (0, None);
+                    }
                     vec![Output::Event(HoldEvent::Confirmed { token })]
                 } else if no > most_no {
                     let then = self.after_failure();
@@ -2074,6 +2314,7 @@ impl HoldCandidate {
         self.state = State::Holding {
             token,
             certificate: certificate.clone(),
+            renewal: Vec::new(),
             unconfirmed: 0,
             confirm: None,
         };

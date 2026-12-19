@@ -1,5 +1,6 @@
 //! Voters that lose their state around a move of the hold's set.
 
+use super::moves::{Moves, ballot};
 use super::*;
 
 /// What voter `v` of `w` answers to a recovery read.
@@ -10,6 +11,7 @@ fn answer(w: &Moves, v: WorkerId) -> RecoveryAnswer {
         durable: voter.durable(),
         moving: voter.moving().clone(),
         set: set.clone(),
+        awaits: Vec::new(),
         recorded: Vec::new(),
     }
 }

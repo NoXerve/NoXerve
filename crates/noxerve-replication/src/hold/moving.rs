@@ -16,56 +16,64 @@
 //!   ([`MoveReply::Promised`]) refuses every grant, confirm and release for
 //!   `V` from then on ([`Refusal::Moving`](super::Refusal::Moving)): with a quorum frozen, no
 //!   quorum of `V` grants or confirms anything more. Its promise reports
-//!   its newest epoch, the holder it keeps that epoch for, the move it
-//!   sealed, if any, and the moves that brought the hold to `V`.
+//!   the move it sealed, if any, and the moves that brought the hold to `V`.
 //! - **Seal.** The mover takes the new set of the sealed move with the
 //!   largest ballot among the promises, or its own if none, and asks `V`
 //!   to seal it under its ballot. A voter that has promised no larger
 //!   ballot signs a [`MoveSeal`]: "the hold moves from `V` to `T` under
-//!   ballot `b`; my newest epoch is `x`, which I keep for `H` (or for
-//!   nobody)". The seals of a quorum of `V` for one ballot and one `T` are
+//!   ballot `b`; my newest epoch is `x`, which I keep for `H`, or which `H`
+//!   released; and these are the open tenures I keep". The seals of a quorum of `V` for one ballot and one `T` are
 //!   the [`MoveCertificate`]. As in Paxos, a later ballot adopts the set
 //!   that an earlier one may have sealed on a quorum, so every certificate
 //!   of a move of `V` names one `T`.
 //! - **Install.** The mover sends the certificate, with the moves before
 //!   it, to `V` and `T`, until a quorum of `T` installed it. A voter of `T`
-//!   takes the certificate's **floor**, the newest epoch any seal reports,
-//!   and keeps it for the **carried** holder, the one every seal at the
-//!   floor names, if they all name one; otherwise for nobody. A voter
-//!   whose own newest epoch is not below the floor keeps its own state. A
-//!   voter of `V` not in `T` is pinned to `T` and keeps the certificate,
-//!   which it hands to whoever asks it about `V`.
+//!   whose newest epoch is below the certificate's **floor**, the newest
+//!   any seal reports, takes the floor. It keeps every tenure that may be
+//!   held by what the seals say as an [open tenure](super::OpenTenure)
+//!   ([`MoveCertificate::may_be_held`]): those that a quorum of `V` may have
+//!   granted, counting the voters that did not seal, and that nobody saw
+//!   released. A voter of `V` not in `T` is pinned to `T` and keeps the
+//!   certificate, which it hands to whoever asks it about `V`, and its
+//!   state, so that it never forgets an epoch it voted in.
 //!
 //! **No epoch is held twice.** A quorum of `V` sealed, so it meets every
 //! quorum of `V` that granted an epoch: every epoch certified under `V` is
 //! at most the floor. After the freeze no quorum of `V` grants anything.
 //! Under `T`, a voter grants only epochs above its newest, which is at
-//! least the floor, and votes for the floor only for the carried holder,
-//! whom every seal at the floor names. A quorum of `V` that certified the
-//! floor for another holder would meet the sealing quorum in a voter that
-//! sealed the floor for that holder. So the floor's holder under `T` is
-//! the one under `V`, if any, and every later epoch is new.
+//! least the floor. It signs a vote for one up to the floor only for a
+//! holder that shows the certificate of that epoch, and only if it never
+//! voted for another lifetime in it. So the holder of such an epoch is the
+//! one under `V`, if any, and every later epoch is new.
 //!
 //! **Fences.** A [`Fence`](super::Fence) pinned to `V` refuses a
 //! certificate of `T`'s voters until it takes the move: the certificate of
 //! a quorum of the set it pinned that names `T`. It then checks votes by
-//! `T`'s workers, whose ids their keys give, and the floor raises it. A
-//! holder sends the moves with its certificate
-//! ([`Certificate::moves`](super::Certificate::moves)).
+//! `T`'s workers, whose ids their keys give, and takes one of `V`'s voters
+//! only for an epoch up to the floor. A holder sends the moves with its
+//! certificate ([`Certificate::moves`](super::Certificate::moves)).
 //!
 //! **Holder across the move.** A holder's confirm during the freeze is
-//! refused ([`Refusal::Moving`](super::Refusal::Moving)), never granted on `V`. Once installed, the
-//! voters of `T` keep the floor for the carried holder, and the holder
-//! confirms its epoch there.
+//! refused ([`Refusal::Moving`](super::Refusal::Moving)), never granted on
+//! `V`. Once installed, the voters of `T` grant nothing while an open tenure
+//! may be held, so a holder that lives keeps its epoch, also if a rival had
+//! asked for the same epoch, or for a newer one, and some voter of `V`
+//! granted it. It confirms its epoch on `T` with its certificate.
+//!
+//! **A set that came by a move is never known without its moves.** Its name
+//! alone says nothing of the floor, so a voter that learns the name only, as
+//! its worker joins, [awaits](super) the moves and answers `recovering` until
+//! it has them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use noxerve_placement::WorkerId;
 
+use super::tenures::{self, Word};
 use super::{
-    CertificateError, Faults, Fencing, Holder, Instance, Scheme, Signature, Signer, VoterDurable,
-    VoterKey, lp, u64s,
+    CertificateError, Faults, Fencing, Holder, Instance, Scheme, Signature, Signer, Tenure,
+    VoterDurable, VoterKey, lp, u64s,
 };
 use crate::{Incarnation, Stamp};
 
@@ -97,117 +105,149 @@ impl Ballot {
     }
 }
 
-/// The bytes a voter signs to seal the move of `instance` from `from` to
-/// `to` under `ballot`, with its newest epoch `highest`, kept for
-/// `holder`:
+/// A move as a voter seals it: from one set to another, under a ballot.
+#[derive(Clone, Copy, Debug)]
+pub struct MoveOf<'a> {
+    /// The hold instance.
+    pub instance: &'a Instance,
+    /// The ballot.
+    pub ballot: Ballot,
+    /// The set that moves, sorted.
+    pub from: &'a [WorkerId],
+    /// The set it moves to, sorted.
+    pub to: &'a [WorkerId],
+}
+
+/// What a voter says of its epochs when it seals a move.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SealedState {
+    /// Its newest epoch.
+    pub highest: Stamp,
+    /// The lifetime it granted that epoch to, if it granted it.
+    pub holder: Option<Holder>,
+    /// That lifetime released it.
+    pub released: bool,
+    /// The open tenures it keeps, newest first.
+    pub open: Vec<Tenure>,
+}
+
+impl SealedState {
+    fn of(d: &VoterDurable) -> Self {
+        Self {
+            highest: d.highest,
+            holder: d.holder,
+            released: d.holder.is_some() && d.released,
+            open: d.open_tenures(),
+        }
+    }
+
+    fn word(&self) -> Word<'_> {
+        Word {
+            vote: self.holder.map(|holder| Tenure {
+                token: self.highest,
+                holder,
+            }),
+            released: self.released,
+            open: &self.open,
+        }
+    }
+}
+
+/// The bytes a voter signs to seal `of`, under trust epoch `trust`, with
+/// what it says of its epochs:
 ///
 /// ```text
 /// "noxerve hold move" 0x00 ‖ lp(instance) ‖ trust ‖ ballot.round ‖ ballot.mover
 ///   ‖ |from| ‖ from… ‖ |to| ‖ to… ‖ highest.epoch ‖ highest.sequence
 ///   ‖ kept ‖ holder.worker ‖ holder.incarnation
+///   ‖ |open| ‖ (token.epoch ‖ token.sequence ‖ holder.worker ‖ holder.incarnation)…
 /// ```
 ///
-/// with `from` and `to` worker ids in ascending order, `kept` one byte (1
-/// if the epoch is kept for a holder, 0 and zero holder fields if not), and
-/// every other integer as 8 bytes, big-endian.
-#[allow(clippy::too_many_arguments)]
-pub fn move_message(
-    instance: &Instance,
-    trust: u64,
-    ballot: Ballot,
-    from: &[WorkerId],
-    to: &[WorkerId],
-    highest: Stamp,
-    holder: Option<Holder>,
-) -> Vec<u8> {
+/// with `from` and `to` worker ids in ascending order, `kept` one byte (0
+/// and zero holder fields if the voter granted the epoch to nobody, 1 if it
+/// keeps it for the holder, 2 if the holder released it), and every other
+/// integer as 8 bytes, big-endian.
+pub fn move_message(of: MoveOf<'_>, trust: u64, state: &SealedState) -> Vec<u8> {
     let mut out = MOVE_CONTEXT.to_vec();
-    lp(&mut out, instance.as_bytes());
-    u64s(&mut out, &[trust, ballot.round, ballot.mover]);
-    u64s(&mut out, &[from.len() as u64]);
-    u64s(&mut out, from);
-    u64s(&mut out, &[to.len() as u64]);
-    u64s(&mut out, to);
-    u64s(&mut out, &[highest.epoch, highest.sequence]);
-    out.push(u8::from(holder.is_some()));
-    let h = holder.unwrap_or(Holder {
+    lp(&mut out, of.instance.as_bytes());
+    u64s(&mut out, &[trust, of.ballot.round, of.ballot.mover]);
+    u64s(&mut out, &[of.from.len() as u64]);
+    u64s(&mut out, of.from);
+    u64s(&mut out, &[of.to.len() as u64]);
+    u64s(&mut out, of.to);
+    u64s(&mut out, &[state.highest.epoch, state.highest.sequence]);
+    out.push(match state.holder {
+        None => 0,
+        Some(_) if !state.released => 1,
+        Some(_) => 2,
+    });
+    let h = state.holder.unwrap_or(Holder {
         worker: 0,
         incarnation: 0,
     });
     u64s(&mut out, &[h.worker, h.incarnation]);
+    u64s(&mut out, &[state.open.len() as u64]);
+    for Tenure {
+        token: t,
+        holder: h,
+    } in &state.open
+    {
+        u64s(&mut out, &[t.epoch, t.sequence, h.worker, h.incarnation]);
+    }
     out
 }
 
 /// One voter's seal of a move.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MoveSeal {
     /// The voter's key.
     pub key: VoterKey,
     /// The trust epoch the seal was made under.
     pub trust: u64,
-    /// The voter's newest epoch.
-    pub highest: Stamp,
-    /// The holder it keeps that epoch for, if any.
-    pub holder: Option<Holder>,
+    /// What the voter says of its epochs.
+    pub state: SealedState,
     /// The signature of [`move_message`].
     pub signature: Signature,
 }
 
 impl fmt::Debug for MoveSeal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = &self.state;
         write!(
             f,
             "MoveSeal({:02x}{:02x}.. e{}.{}",
-            self.key[0], self.key[1], self.highest.epoch, self.highest.sequence
+            self.key[0], self.key[1], s.highest.epoch, s.highest.sequence
         )?;
-        if let Some(h) = self.holder {
-            write!(f, " for {}@{}", h.worker, h.incarnation)?;
+        if let Some(h) = s.holder {
+            let how = if s.released { "released by" } else { "for" };
+            write!(f, " {how} {}@{}", h.worker, h.incarnation)?;
+        }
+        for t in &s.open {
+            let h = t.holder;
+            write!(
+                f,
+                ", e{} open for {}@{}",
+                t.token.epoch, h.worker, h.incarnation
+            )?;
         }
         f.write_str(")")
     }
 }
 
 impl MoveSeal {
-    /// Seals the move from `from` to `to` under `ballot`, with the voter's
-    /// newest epoch and the holder it keeps it for.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign(
-        instance: &Instance,
-        trust: u64,
-        ballot: Ballot,
-        from: &[WorkerId],
-        to: &[WorkerId],
-        highest: Stamp,
-        holder: Option<Holder>,
-        signer: &dyn Signer,
-    ) -> Self {
-        let message = move_message(instance, trust, ballot, from, to, highest, holder);
+    /// Seals the move `of` with what the voter says of its epochs.
+    pub fn sign(of: MoveOf<'_>, trust: u64, state: SealedState, signer: &dyn Signer) -> Self {
         Self {
             key: signer.key(),
             trust,
-            highest,
-            holder,
-            signature: signer.sign(&message),
+            signature: signer.sign(&move_message(of, trust, &state)),
+            state,
         }
     }
 
     /// Whether the signature is valid for the move.
-    pub fn verify(
-        &self,
-        instance: &Instance,
-        ballot: Ballot,
-        from: &[WorkerId],
-        to: &[WorkerId],
-        scheme: Scheme,
-    ) -> bool {
-        let message = move_message(
-            instance,
-            self.trust,
-            ballot,
-            from,
-            to,
-            self.highest,
-            self.holder,
-        );
+    pub fn verify(&self, of: MoveOf<'_>, scheme: Scheme) -> bool {
+        let message = move_message(of, self.trust, &self.state);
         scheme.verify(&self.key, &message, &self.signature)
     }
 }
@@ -227,6 +267,16 @@ pub struct MoveCertificate {
 }
 
 impl MoveCertificate {
+    /// The move that the seals are of.
+    fn of<'a>(&'a self, instance: &'a Instance) -> MoveOf<'a> {
+        MoveOf {
+            instance,
+            ballot: self.ballot,
+            from: &self.from,
+            to: &self.to,
+        }
+    }
+
     /// Checks the seals: each by a key whose owner is a voter of `from`,
     /// each owner once, each valid, and a quorum of `from`.
     pub fn verify(
@@ -244,7 +294,7 @@ impl MoveCertificate {
             if !owners.insert(owner) {
                 return Err(CertificateError::Repeated);
             }
-            if !s.verify(instance, self.ballot, &self.from, &self.to, scheme) {
+            if !s.verify(self.of(instance), scheme) {
                 return Err(CertificateError::BadSignature);
             }
         }
@@ -263,18 +313,18 @@ impl MoveCertificate {
     pub fn floor(&self) -> Stamp {
         self.seals
             .iter()
-            .map(|s| s.highest)
+            .map(|s| s.state.highest)
             .max()
             .unwrap_or_default()
     }
 
-    /// The holder the new set keeps the floor for: the one every seal at
-    /// the floor names, if they all name one.
-    pub fn carried(&self) -> Option<Holder> {
-        let floor = self.floor();
-        let mut at_floor = self.seals.iter().filter(|s| s.highest == floor);
-        let first = at_floor.next()?.holder?;
-        at_floor.all(|s| s.holder == Some(first)).then_some(first)
+    /// The tenures that may still be held when the set moved, newest first,
+    /// at most one for each seal: the voters of the new set keep them as
+    /// open tenures.
+    pub fn may_be_held(&self, faults: Faults) -> Vec<Tenure> {
+        let words: Vec<Word<'_>> = self.seals.iter().map(|s| s.state.word()).collect();
+        let missing = self.from.len().saturating_sub(words.len());
+        tenures::may_be_held(&words, missing, faults.quorum(self.from.len()))
     }
 }
 
@@ -364,10 +414,6 @@ pub enum MoveReply {
     Promised {
         /// The ballot.
         ballot: Ballot,
-        /// The voter's newest epoch.
-        highest: Stamp,
-        /// The holder it keeps that epoch for, if any.
-        holder: Option<Holder>,
         /// The move it sealed, if any.
         sealed: Option<Sealed>,
         /// The moves that brought the hold to the voter's set.
@@ -430,7 +476,7 @@ pub struct MoveContext<'a> {
 /// `moving`, pinned to `set` (empty if not pinned). Changes nothing: the
 /// [`MoveVote`] says what to store before the answer leaves.
 pub fn decide(
-    durable: VoterDurable,
+    durable: &VoterDurable,
     moving: &MoveDurable,
     set: &[WorkerId],
     request: &MoveRequest,
@@ -442,7 +488,6 @@ pub fn decide(
         moving: None,
         pin: None,
     };
-    let kept = durable.holder.filter(|_| !durable.released);
     match request {
         MoveRequest::Look { .. } => answer(MoveReply::Ready),
         MoveRequest::Freeze { ballot, from } => {
@@ -463,8 +508,6 @@ pub fn decide(
             MoveVote {
                 reply: MoveReply::Promised {
                     ballot: *ballot,
-                    highest: durable.highest,
-                    holder: kept,
                     sealed: moving.sealed.clone(),
                     moves: moving.moves.clone(),
                 },
@@ -484,16 +527,13 @@ pub fn decide(
                     promised: moving.promised,
                 });
             }
-            let seal = MoveSeal::sign(
-                cx.instance,
-                cx.trust,
-                *ballot,
+            let of = MoveOf {
+                instance: cx.instance,
+                ballot: *ballot,
                 from,
                 to,
-                durable.highest,
-                kept,
-                cx.signer,
-            );
+            };
+            let seal = MoveSeal::sign(of, cx.trust, SealedState::of(durable), cx.signer);
             let next = MoveDurable {
                 promised: *ballot,
                 sealed: Some((*ballot, to.clone())),
@@ -513,77 +553,63 @@ pub fn decide(
     }
 }
 
-/// The decision on an install of `chain`.
+/// The decision on an install of `chain`. A voter that is on the set the
+/// chain ends at already has installed it if it keeps its moves: one that
+/// took that set as a first one knows no floor of it, and takes the moves.
 fn install(
-    durable: VoterDurable,
+    durable: &VoterDurable,
     moving: &MoveDurable,
     set: &[WorkerId],
     chain: &[MoveCertificate],
     cx: &MoveContext<'_>,
 ) -> MoveVote {
-    let Some(last) = chain.last() else {
-        return MoveVote {
-            reply: MoveReply::Moved {
-                chain: moving.moves.clone(),
-            },
-            store: None,
-            moving: None,
-            pin: None,
-        };
+    let answer = |reply| MoveVote {
+        reply,
+        store: None,
+        moving: None,
+        pin: None,
     };
-    if set == last.to.as_slice() {
-        return MoveVote {
-            reply: MoveReply::Installed,
-            store: None,
-            moving: None,
-            pin: None,
-        };
+    let moved = || MoveReply::Moved {
+        chain: moving.moves.clone(),
+    };
+    let Some(last) = chain.last() else {
+        return answer(moved());
+    };
+    let here = set == last.to.as_slice();
+    if here && moving.moves.len() >= chain.len() {
+        return answer(MoveReply::Installed);
     }
-    // The part of the chain from the voter's set on; a voter not pinned
-    // yet takes the last move alone.
-    let start = if set.is_empty() {
-        Some(chain.len() - 1)
-    } else {
-        chain.iter().position(|c| c.from == set)
+    // The part of the chain from the voter's set on; all of it for a voter
+    // that has no set, or none that a move made.
+    let start = match set.is_empty() || here {
+        true => Some(0),
+        false => chain.iter().position(|c| c.from == set),
     };
     let valid = start.is_some_and(|i| {
-        follow(
-            &chain[i..],
-            &chain[i].from,
-            cx.instance,
-            cx.faults,
-            cx.scheme,
-        )
-        .is_ok()
+        let first = &chain[i].from;
+        follow(&chain[i..], first, cx.instance, cx.faults, cx.scheme).is_ok()
     });
     if !valid {
-        return MoveVote {
-            reply: MoveReply::Moved {
-                chain: moving.moves.clone(),
-            },
-            store: None,
-            moving: None,
-            pin: None,
-        };
+        return answer(moved());
     }
-    let floor = last.floor();
-    let store = (last.to.contains(&cx.me) && durable.highest < floor).then(|| {
-        let carried = last.carried();
-        VoterDurable {
-            highest: floor,
-            holder: carried,
-            released: carried.is_none(),
-            version: durable.version,
-        }
-    });
+    let next = match last.to.contains(&cx.me) {
+        true => durable.raised(last.floor(), &last.may_be_held(cx.faults)),
+        false => durable.clone(),
+    };
+    let moving = match here {
+        true => MoveDurable {
+            moves: chain.to_vec(),
+            ..moving.clone()
+        },
+        false => MoveDurable {
+            moves: chain.to_vec(),
+            ..MoveDurable::default()
+        },
+    };
     MoveVote {
         reply: MoveReply::Installed,
-        store,
-        moving: Some(MoveDurable {
-            promised: Ballot::default(),
-            sealed: None,
-            moves: chain.to_vec(),
-        }),
+        store: (next != *durable).then_some(next),
+        moving: Some(moving),
         pin: Some(last.to.clone()),
     }
 }
@@ -870,7 +896,15 @@ impl Mover {
                 if ballot == self.ballot
                     && self.from.contains(&from)
                     && self.scheme.owner(&seal.key) == from
-                    && seal.verify(&self.instance, ballot, &self.from, &self.to, self.scheme) =>
+                    && seal.verify(
+                        MoveOf {
+                            instance: &self.instance,
+                            ballot,
+                            from: &self.from,
+                            to: &self.to,
+                        },
+                        self.scheme,
+                    ) =>
             {
                 self.seals.insert(from, seal);
                 if self.seals.len() < self.faults.quorum(self.from.len()) {
@@ -880,7 +914,7 @@ impl Mover {
                     ballot: self.ballot,
                     from: self.from.clone(),
                     to: self.to.clone(),
-                    seals: self.seals.values().copied().collect(),
+                    seals: self.seals.values().cloned().collect(),
                 });
                 self.stage = Stage::Install;
                 self.send()

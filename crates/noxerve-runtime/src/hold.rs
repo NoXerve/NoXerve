@@ -2684,7 +2684,7 @@ fn most_telling(refusals: &[(Refusal, Token)]) -> Option<Refusal> {
         Refusal::Behind { .. } => 2,
         Refusal::Stale => 3,
         Refusal::Superseded => 4,
-        Refusal::Moving => 5,
+        Refusal::Moving | Refusal::Unproven => 5,
     };
     let best = refusals
         .iter()
@@ -2765,9 +2765,16 @@ pub(crate) fn recovery_answer_to_wire(
         highest: token_to_wire(a.durable.highest),
         holder: a.durable.holder.map(holder_to_wire),
         released: a.durable.released,
+        open: a
+            .durable
+            .open_tenures()
+            .iter()
+            .map(tenure_to_wire)
+            .collect(),
         version: a.durable.version,
         moving: (a.moving != MoveDurable::default()).then(|| move_state_to_wire(&a.moving)),
         voters: a.set.clone(),
+        awaits: a.awaits.clone(),
         recovered: recoveries_to_wire(&a.recorded),
     }
 }
@@ -2781,12 +2788,14 @@ pub(crate) fn recovery_answer_from_wire(a: HoldRecoveryAnswer) -> Option<Recover
             holder: a.holder.map(holder_from_wire),
             released: a.released,
             version: a.version,
+            open: a.open.into_iter().map(open_from_wire).collect(),
         },
         moving: match a.moving {
             Some(m) => move_state_from_wire(m)?,
             None => MoveDurable::default(),
         },
         set: a.voters,
+        awaits: a.awaits,
         recorded: recoveries_from_wire(&a.recovered),
     })
 }
@@ -2846,6 +2855,30 @@ fn holder_from_wire(h: HoldHolder) -> Holder {
     }
 }
 
+fn tenure_to_wire(t: &Tenure) -> HoldTenure {
+    HoldTenure {
+        token: token_to_wire(t.token),
+        holder: holder_to_wire(t.holder),
+    }
+}
+
+/// An open tenure that another voter keeps. What that voter may do with it
+/// is its own matter, and does not travel.
+fn open_from_wire(t: HoldTenure) -> OpenTenure {
+    OpenTenure {
+        tenure: tenure_from_wire(t),
+        proven: false,
+        signs: false,
+    }
+}
+
+fn tenure_from_wire(t: HoldTenure) -> Tenure {
+    Tenure {
+        token: token_from_wire(t.token),
+        holder: holder_from_wire(t.holder),
+    }
+}
+
 fn seal_to_wire(s: &VoteSeal) -> HoldSeal {
     HoldSeal {
         key: s.key.to_vec(),
@@ -2891,8 +2924,10 @@ fn move_seal_to_wire(s: &MoveSeal) -> HoldMoveSeal {
     HoldMoveSeal {
         key: s.key.to_vec(),
         trust: s.trust,
-        highest: token_to_wire(s.highest),
-        holder: s.holder.map(holder_to_wire),
+        highest: token_to_wire(s.state.highest),
+        holder: s.state.holder.map(holder_to_wire),
+        released: s.state.released,
+        open: s.state.open.iter().map(tenure_to_wire).collect(),
         signature: s.signature.to_vec(),
     }
 }
@@ -2901,8 +2936,12 @@ fn move_seal_from_wire(s: HoldMoveSeal) -> Option<MoveSeal> {
     Some(MoveSeal {
         key: s.key.try_into().ok()?,
         trust: s.trust,
-        highest: token_from_wire(s.highest),
-        holder: s.holder.map(holder_from_wire),
+        state: SealedState {
+            highest: token_from_wire(s.highest),
+            holder: s.holder.map(holder_from_wire),
+            released: s.released,
+            open: s.open.into_iter().map(tenure_from_wire).collect(),
+        },
         signature: s.signature.try_into().ok()?,
     })
 }
@@ -3007,14 +3046,10 @@ pub(crate) fn move_reply_to_wire(r: &MoveReply) -> HoldMoveReply {
     match r {
         MoveReply::Promised {
             ballot,
-            highest,
-            holder,
             sealed,
             moves,
         } => HoldMoveReply::Promised {
             ballot: ballot_to_wire(*ballot),
-            highest: token_to_wire(*highest),
-            holder: holder.map(holder_to_wire),
             sealed: sealed_to_wire(sealed),
             moves: chain_to_wire(moves),
         },
@@ -3037,14 +3072,10 @@ pub(crate) fn move_reply_from_wire(r: HoldMoveReply) -> Option<MoveReply> {
     Some(match r {
         HoldMoveReply::Promised {
             ballot,
-            highest,
-            holder,
             sealed,
             moves,
         } => MoveReply::Promised {
             ballot: ballot_from_wire(ballot),
-            highest: token_from_wire(highest),
-            holder: holder.map(holder_from_wire),
             sealed: sealed_from_wire(sealed),
             moves: chain_from_wire(moves)?,
         },
@@ -3130,6 +3161,7 @@ pub(crate) fn refusal_to_wire(r: Refusal) -> HoldRefusal {
         Refusal::Stale => HoldRefusal::Stale,
         Refusal::Superseded => HoldRefusal::Superseded,
         Refusal::Moving => HoldRefusal::Moving,
+        Refusal::Unproven => HoldRefusal::Unproven,
     }
 }
 
@@ -3141,6 +3173,7 @@ fn refusal_from_wire(r: HoldRefusal) -> Refusal {
         HoldRefusal::Stale => Refusal::Stale,
         HoldRefusal::Superseded => Refusal::Superseded,
         HoldRefusal::Moving => Refusal::Moving,
+        HoldRefusal::Unproven => Refusal::Unproven,
     }
 }
 
@@ -3163,10 +3196,12 @@ pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
             round,
             token,
             version,
+            certificate,
         } => wire::HoldRequest::Confirm {
             round: round_to_wire(round),
             token: token_to_wire(token),
             version,
+            certificate: certificate.as_ref().map(certificate_to_wire),
         },
         HoldRequest::Release {
             round,
@@ -3182,8 +3217,9 @@ pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
     }
 }
 
-pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
-    match r {
+/// A request from the wire; `None` if its certificate is malformed.
+pub(crate) fn request_from_wire(r: wire::HoldRequest) -> Option<HoldRequest> {
+    Some(match r {
         wire::HoldRequest::PreVote { round, version } => HoldRequest::PreVote {
             round: round_from_wire(round),
             version,
@@ -3201,10 +3237,15 @@ pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
             round,
             token,
             version,
+            certificate,
         } => HoldRequest::Confirm {
             round: round_from_wire(round),
             token: token_from_wire(token),
             version,
+            certificate: match certificate {
+                Some(c) => Some(certificate_from_wire(c)?),
+                None => None,
+            },
         },
         wire::HoldRequest::Release {
             round,
@@ -3217,7 +3258,7 @@ pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
             successor: successor.map(holder_from_wire),
             version,
         },
-    }
+    })
 }
 
 pub(crate) fn reply_to_wire(r: HoldReply) -> wire::HoldReply {
@@ -3236,6 +3277,15 @@ pub(crate) fn reply_to_wire(r: HoldReply) -> wire::HoldReply {
             token,
             holder,
         } => wire::HoldReply::Granted {
+            round: round_to_wire(round),
+            token: token_to_wire(token),
+            holder: holder_to_wire(holder),
+        },
+        HoldReply::Confirmed {
+            round,
+            token,
+            holder,
+        } => wire::HoldReply::Confirmed {
             round: round_to_wire(round),
             token: token_to_wire(token),
             holder: holder_to_wire(holder),
@@ -3271,6 +3321,15 @@ fn reply_from_wire(r: wire::HoldReply) -> HoldReply {
             token,
             holder,
         } => HoldReply::Granted {
+            round: round_from_wire(round),
+            token: token_from_wire(token),
+            holder: holder_from_wire(holder),
+        },
+        wire::HoldReply::Confirmed {
+            round,
+            token,
+            holder,
+        } => HoldReply::Confirmed {
             round: round_from_wire(round),
             token: token_from_wire(token),
             holder: holder_from_wire(holder),
