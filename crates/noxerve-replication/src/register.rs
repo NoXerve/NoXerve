@@ -809,9 +809,16 @@ impl<V: Clone> RegisterReplica<V> {
 
     /// Whether the replica may go over to another first set of the key, once
     /// a quorum belongs to that one ([`Recovery::confirm`]): it has no set,
-    /// or is on a first set and holds no value and no seal of it. Every
-    /// write that completed on a quorum with this replica left it a value,
-    /// so a quorum of the set it leaves misses nothing.
+    /// or is on a first set and holds no value and no seal of it.
+    ///
+    /// What it did on the set it leaves, it may have done: promised a
+    /// ballot, or been counted in a first phase. An operation completes
+    /// there only once a quorum stores its value, and none of those replicas
+    /// leaves: each later quorum meets one that still has its value and its
+    /// promise. Two sets never have a quorum each while the group keeps the
+    /// rule for joins, so a set left for one that has a quorum never had
+    /// one; a value or a seal tells the same without that rule. All of it is
+    /// in the durable state, so a restart changes nothing.
     pub fn may_go_over(&self) -> bool {
         let d = &self.durable;
         let holds = d.tag != Tag::default() || d.sealed.is_some();

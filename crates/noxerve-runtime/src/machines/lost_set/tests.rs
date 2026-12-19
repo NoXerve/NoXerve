@@ -15,6 +15,7 @@ const JOIN: Rules = Rules {
     completes: false,
     keeps_answers: false,
     takes_any: false,
+    leaves_values: false,
 };
 
 /// A group of two that a third worker joins: the set grows.
@@ -159,4 +160,62 @@ fn no_growth_and_loss_miss_a_write() {
 fn walk_states() -> usize {
     let states = std::env::var("NOXERVE_WALK_STATES").ok();
     states.map_or(20_000, |s| s.parse().expect("a number"))
+}
+
+/// The check that a replica going over holds nothing of its set matters
+/// only where a key has two first sets with a quorum each, which the rules
+/// for joins exclude: there no replica holds a value of a set that it may
+/// leave, and walks with the check left out find nothing. So take such a
+/// key, as a group that grew against those rules can have: workers 2 and 3
+/// on one set, 1 and 4 on another, and a write that completed on the first.
+fn split(leaves_values: bool) -> (World, Rules) {
+    let rules = Rules {
+        group: 4,
+        leaves_values,
+        ..JOIN
+    };
+    let mut w = World::new(rules);
+    let (a, b) = (vec![1, 2, 3], vec![1, 3, 4]);
+    for (id, set) in [(2, &a), (3, &a), (1, &b), (4, &b)] {
+        w.node(id).copy.set.clone_from(set);
+    }
+    let rank = RANKS[0];
+    w = w.take_step(&Step::Begin(a), rank, rules);
+    for id in [2, 3, 2, 3] {
+        w = w.take_step(&Step::Serve(0, id), rank, rules);
+    }
+    assert_eq!(w.completed, 1);
+    (w, rules)
+}
+
+/// Replica 3 stored the write: it stays on its set, which keeps the write
+/// on a quorum, and the two sets stay in sight.
+#[test]
+fn a_replica_that_stored_a_value_stays_on_its_set() {
+    let (w, rules) = split(false);
+    let over = |s: &Step| matches!(s, Step::Confirm(3, _));
+    assert!(!w.steps(RANKS[0], rules).iter().any(over));
+    assert!(w.chosen(&[1, 2, 3]) && w.chosen(&[1, 3, 4]));
+}
+
+/// A planted bug: replica 3 goes over all the same. Its set keeps the write
+/// on one replica, and only the other set has a quorum: the key looks whole,
+/// and every operation misses the write.
+#[test]
+fn a_replica_that_leaves_a_value_hides_the_split() {
+    let (mut w, rules) = split(true);
+    let rank = RANKS[0];
+    let over = Step::Confirm(3, vec![1, 3, 4]);
+    assert!(
+        w.steps(rank, rules)
+            .iter()
+            .any(|s| matches!(s, Step::Confirm(3, _)))
+    );
+    w = w.take_step(&over, rank, rules);
+    assert!(!w.chosen(&[1, 2, 3]) && w.chosen(&[1, 3, 4]));
+    w = w.take_step(&Step::Begin(vec![1, 3, 4]), rank, rules);
+    for id in [1, 4] {
+        w = w.take_step(&Step::Serve(1, id), rank, rules);
+    }
+    assert!(w.missed);
 }
