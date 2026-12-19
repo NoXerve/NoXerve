@@ -148,6 +148,11 @@ pub enum ObjectPins {
         /// Whether the sender's voter is pinned to it.
         #[serde(default, skip_serializing_if = "is_false")]
         pinned: bool,
+        /// Present if the sender lost its state and cannot tell yet
+        /// whether it is pinned to this set: the other first sets it was
+        /// told of, each sorted. Absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsure: Option<Vec<Vec<WorkerId>>>,
     },
 }
 
@@ -168,6 +173,11 @@ pub struct KeyPin {
     /// replica sealed none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed: Vec<WorkerId>,
+    /// Present if the sender lost its state and cannot tell yet
+    /// whether it is pinned to this set: the other first sets it was
+    /// told of, each sorted. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsure: Option<Vec<Vec<WorkerId>>>,
 }
 
 /// Whom a worker knows: digests of sets of worker ids (protocol.md, section

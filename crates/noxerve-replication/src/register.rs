@@ -2560,9 +2560,10 @@ impl RegisterClient {
     pub fn recover<V: Clone>(
         &mut self,
         replica: &RegisterReplica<V>,
+        placed: &[WorkerId],
     ) -> (Recovery<V>, Outgoing<V>) {
         let op = self.op();
-        Recovery::start(self.id, replica, op)
+        Recovery::start(self.id, replica, placed, op)
     }
 }
 

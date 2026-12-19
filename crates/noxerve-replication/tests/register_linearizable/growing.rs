@@ -481,6 +481,19 @@ impl GrowSim {
         }
     }
 
+    /// Server `id` starts the recovery of its replica, again if it had one.
+    fn start_recovery(&mut self, id: u64) {
+        let s = &mut self.servers[id as usize - 1];
+        let mut members = s.universe.clone();
+        members.extend(s.replica.set());
+        members.extend(s.replica.rivals().iter().flatten());
+        let first = placed(&self.rank, &members, self.replicas.min(members.len()));
+        let (r, out) = Recovery::start(id, &s.replica, &first, self.now);
+        let set = r.set().to_vec();
+        s.recovery = Some(r);
+        self.recover(id, set, out);
+    }
+
     /// Server `id` goes on with the recovery of its replica.
     pub(super) fn recover(&mut self, id: u64, set: Vec<u64>, out: Outgoing<u64>) {
         for (to, request) in out {
@@ -814,8 +827,12 @@ impl GrowSim {
             }
             GrowEvent::RecoverTimer(id) => {
                 if let Some(r) = &self.servers[id as usize - 1].recovery {
-                    let (set, out) = (r.set().to_vec(), r.resend());
-                    self.recover(id, set, out);
+                    if r.is_stuck() {
+                        self.start_recovery(id);
+                    } else {
+                        let (set, out) = (r.set().to_vec(), r.resend());
+                        self.recover(id, set, out);
+                    }
                     self.at(self.resend_after, GrowEvent::RecoverTimer(id));
                 }
             }
@@ -894,10 +911,7 @@ impl GrowSim {
                         s.replica = RegisterReplica::learned(to, &set, &from, lost, s.incarnation);
                         if lost {
                             rivals.iter().for_each(|set| s.replica.name(set));
-                            let (r, out) = Recovery::start(to, &s.replica, s.incarnation);
-                            let set = r.set().to_vec();
-                            s.recovery = Some(r);
-                            self.recover(to, set, out);
+                            self.start_recovery(to);
                             self.at(self.resend_after, GrowEvent::RecoverTimer(to));
                         }
                     }

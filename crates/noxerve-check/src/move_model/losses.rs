@@ -16,7 +16,13 @@ impl MoveModel {
     /// The recovery of voter `v`, told of the old set, and whom it asks.
     pub(super) fn recovery(&self, v: usize) -> (VoterRecovery, Vec<WorkerId>) {
         let faults = self.config().faults();
-        VoterRecovery::start(self.voters[v], self.from.clone(), faults, RESEND)
+        VoterRecovery::start(
+            self.voters[v],
+            self.from.clone(),
+            &self.from,
+            faults,
+            RESEND,
+        )
     }
 
     pub(super) fn ask(

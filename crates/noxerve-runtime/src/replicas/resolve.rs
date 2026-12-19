@@ -5,6 +5,13 @@
 //! Every key listed as the worker caught up is resolved at once, a few at a
 //! time, whether or not a request asks for it: until then its replica
 //! counts for nothing, and one more loss in its set could stop the key.
+//!
+//! A replica that cannot tell whether it belonged to a first set
+//! (`noxerve_replication::sets`) waits for what the others take. This
+//! worker then reads the key as any client does, which settles the key on
+//! one set if enough others can agree on one. If that does not help, the
+//! replica looks again when a request for the key comes in, when a worker
+//! heard since names another set, and when the view changes.
 
 use std::collections::VecDeque;
 
@@ -16,6 +23,15 @@ const AT_ONCE: usize = 16;
 /// How many times a replica that was never pinned asks again whether a set
 /// is the key's. The next request that names the set starts over.
 const ASK_AGAIN: u32 = 3;
+
+/// How the reading of what a register replica is to hold went.
+enum Read {
+    Found(Box<RegisterDurable<Vec<u8>>>),
+    /// Everyone answered, and nobody knows the key's set.
+    Stuck,
+    /// It ended before that.
+    Ended,
+}
 
 impl Replicas {
     /// The register keys whose replica or epoch counter does not know yet
@@ -90,21 +106,33 @@ impl Replicas {
                     let next = open.lock().expect("open keys lock").pop_front();
                     let Some(k) = next else { return };
                     if mesh.state.restores(&k) {
-                        mesh.state.resolve_key(&mesh, &k).await;
+                        mesh.state.resolve_key(&mesh, &k, true).await;
                     }
                 }
             });
         }
     }
 
-    /// Resolves key `k`, in a task, unless one runs already.
+    /// Resolves again what is not resolved, after the view changed: a worker
+    /// that came back may know more.
+    pub(crate) fn look_again(&self, mesh: &Arc<Mesh>) {
+        if self.lost_before.load(Ordering::Relaxed) && mesh.pins(|p| !p.is_catching_up()) {
+            self.resolve_all(mesh);
+        }
+        for hold in mesh.holds.values() {
+            hold.look_again(mesh);
+        }
+    }
+
+    /// Resolves key `k`, in a task, unless one runs already: a request for
+    /// it came in, so others use the key, and this worker need not.
     pub(super) fn resolve(&self, mesh: &Arc<Mesh>, k: &RegisterKey) {
         if !self.restores(k) {
             return;
         }
         let (mesh, k) = (mesh.clone(), k.clone());
         mesh.driver.clone().spawn(async move {
-            mesh.state.resolve_key(&mesh, &k).await;
+            mesh.state.resolve_key(&mesh, &k, false).await;
         });
     }
 
@@ -115,13 +143,34 @@ impl Replicas {
     }
 
     /// Resolves the replicas of key `k`, which [`restores`](Self::restores)
-    /// marked. Ends early only if this worker stops, or cannot store what
-    /// it found: the next request for the key starts again then.
-    async fn resolve_key(&self, mesh: &Arc<Mesh>, k: &RegisterKey) {
-        if let Some(found) = self.find(mesh, k).await {
+    /// marked. If nobody can tell its set, this worker `uses` the key as a
+    /// client, if asked to, and looks again. Ends early only if this worker
+    /// stops, cannot store what it found, or cannot tell the key's set: the
+    /// next request for the key starts again then.
+    async fn resolve_key(&self, mesh: &Arc<Mesh>, k: &RegisterKey, uses: bool) {
+        let mut read = self.find(mesh, k).await;
+        if uses && matches!(read, Read::Stuck) {
+            // Whatever comes of it, the others may have settled the key.
+            let _ = self.get(mesh, &k.0, &k.1).await;
+            read = self.find(mesh, k).await;
+        }
+        if let Read::Found(found) = read {
+            // The epoch counter may have answered on a set that the key was
+            // never on: it counts there before that set is forgotten.
+            let mut counted = None;
+            if found.set.is_empty() {
+                counted = match self.told(k) {
+                    Some(set) => self.find_epoch(mesh, k, set).await,
+                    None => Some(EpochDurable::default()),
+                };
+            }
             self.settle(mesh, k, |r| {
-                if r.register.is_recovering() {
+                if r.register.is_recovering() && (!found.set.is_empty() || counted.is_some()) {
                     r.register.recover(&found);
+                    if let Some(epoch) = counted.as_ref().filter(|_| r.counter.is_recovering()) {
+                        r.counter.recover(epoch);
+                        raise(r);
+                    }
                 }
             })
             .await;
@@ -166,21 +215,38 @@ impl Replicas {
         }
     }
 
-    /// Reads what the register replica of `k` is to hold; `None` if it
-    /// knows already, knows no set to read, or this worker stops.
-    async fn find(&self, mesh: &Arc<Mesh>, k: &RegisterKey) -> Option<RegisterDurable<Vec<u8>>> {
+    /// Reads what the register replica of `k` is to hold; nothing if it
+    /// knows already or knows no set to read.
+    async fn find(&self, mesh: &Arc<Mesh>, k: &RegisterKey) -> Read {
         let replica = {
             let registers = self.registers.lock().expect("registers lock");
-            registers.get(k)?.register.clone()
+            registers.get(k).map(|r| r.register.clone())
         };
-        if !replica.is_recovering() || replica.set().is_empty() {
-            return None;
-        }
+        let Some(replica) = replica.filter(|r| r.is_recovering() && !r.set().is_empty()) else {
+            return Read::Ended;
+        };
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         // A worker heard since may have named another first set: each round
         // takes that in.
-        let started = register::Recovery::start(self.me, &replica, op_no);
+        let placed = self.placed_first(mesh, k, &replica);
+        let started = register::Recovery::start(self.me, &replica, &placed, op_no);
         self.read(mesh, k, op_no, started, None).await
+    }
+
+    /// The first set that placement gives key `k` over everyone this worker
+    /// knows, with the members of the sets its `replica` was told of.
+    fn placed_first(
+        &self,
+        mesh: &Mesh,
+        k: &RegisterKey,
+        replica: &RegisterReplica<Vec<u8>>,
+    ) -> Vec<WorkerId> {
+        let told = replica
+            .set()
+            .iter()
+            .chain(replica.rivals().iter().flatten());
+        let told: Vec<WorkerId> = told.copied().collect();
+        self.agreed_set(mesh, &k.0, &k.1, &told)
     }
 
     /// Asks, in a task, the members of `set` whether it is the set of key
@@ -199,7 +265,7 @@ impl Replicas {
             let op_no = this.next.fetch_add(1, Ordering::Relaxed) + 1;
             let started = register::Recovery::confirm(this.me, this.incarnation, set, op_no);
             let found = this.read(&mesh, &k, op_no, started, Some(ASK_AGAIN)).await;
-            if let Some(found) = found {
+            if let Read::Found(found) = found {
                 this.settle(&mesh, &k, |r| {
                     if r.register.set().is_empty() {
                         r.register.recover(&found);
@@ -211,16 +277,32 @@ impl Replicas {
         });
     }
 
-    /// The other first sets that workers named for key `k`, whose replica
-    /// recovers.
-    fn rivals(&self, k: &RegisterKey) -> Vec<Vec<WorkerId>> {
+    /// The widest first set that holds this worker, of those its replica of
+    /// `k`, which recovers, was told of.
+    fn told(&self, k: &RegisterKey) -> Option<Vec<WorkerId>> {
         let registers = self.registers.lock().expect("registers lock");
-        let key = registers.get(k);
-        key.map_or_else(Vec::new, |r| r.register.rivals().to_vec())
+        let r = &registers.get(k)?.register;
+        let told = r.rivals().iter().map(Vec::as_slice).chain([r.set()]);
+        let mine = told.filter(|set| set.contains(&self.me));
+        mine.max_by_key(|set| set.len()).map(<[WorkerId]>::to_vec)
     }
 
-    /// Runs a recovery that started as operation `op_no` until it ends, or
-    /// until it asked `again` times without ending, if that is given.
+    /// The other first sets that workers named for key `k`, whose replica
+    /// recovers, and the one that placement gives with their members.
+    fn rivals(&self, mesh: &Mesh, k: &RegisterKey) -> (Vec<Vec<WorkerId>>, Vec<WorkerId>) {
+        let replica = {
+            let registers = self.registers.lock().expect("registers lock");
+            registers.get(k).map(|r| r.register.clone())
+        };
+        replica.filter(|r| !r.rivals().is_empty()).map_or_else(
+            || (Vec::new(), Vec::new()),
+            |r| (r.rivals().to_vec(), self.placed_first(mesh, k, &r)),
+        )
+    }
+
+    /// Runs a recovery that started as operation `op_no` until it ends or is
+    /// stuck, or until it asked `again` times without ending, if that is
+    /// given.
     async fn read(
         &self,
         mesh: &Arc<Mesh>,
@@ -228,7 +310,7 @@ impl Replicas {
         op_no: u64,
         (mut recovery, out): (register::Recovery<Vec<u8>>, Outgoing<Vec<u8>>),
         mut again: Option<u32>,
-    ) -> Option<RegisterDurable<Vec<u8>>> {
+    ) -> Read {
         let (tx, mut replies) = mpsc::unbounded_channel();
         self.operations
             .lock()
@@ -253,7 +335,10 @@ impl Replicas {
         send(recovery.set(), out);
         let found = loop {
             if let Some(found) = recovery.done() {
-                break Some(found);
+                break Read::Found(Box::new(found));
+            }
+            if again.is_none() && recovery.is_stuck() {
+                break Read::Stuck;
             }
             tokio::select! {
                 biased;
@@ -262,15 +347,16 @@ impl Replicas {
                         let out = recovery.handle(from, reply);
                         send(recovery.set(), out);
                     }
-                    None => break None,
+                    None => break Read::Ended,
                 },
                 on = mesh.ticks(RESEND_TICKS) => {
                     if !on || again == Some(0) {
-                        break None;
+                        break Read::Ended;
                     }
                     again = again.map(|n| n - 1);
-                    for set in self.rivals(k) {
-                        recovery.name(&set);
+                    let (rivals, placed) = self.rivals(mesh, k);
+                    for set in rivals {
+                        recovery.name(&set, &placed);
                     }
                     send(recovery.set(), recovery.resend());
                 }

@@ -60,10 +60,11 @@ impl Part {
     /// Adds the pin of a key of the register `name`, unless others name it.
     /// Returns whether it had room.
     fn add_key(&mut self, name: &str, pin: KeyPin) -> bool {
-        if self.leaves_out(&pin.set, &pin.sealed) {
+        if pin.unsure.is_none() && self.leaves_out(&pin.set, &pin.sealed) {
             return true;
         }
-        let workers = pin.set.len() + pin.from.len() + pin.sealed.len();
+        let rivals = pin.unsure.iter().flatten().map(Vec::len).sum::<usize>();
+        let workers = pin.set.len() + pin.from.len() + pin.sealed.len() + rivals;
         if !self.takes(32 + pin.key.len() + 9 * workers) {
             return false;
         }
@@ -105,8 +106,8 @@ impl Part {
     /// Adds the voter set of the hold `name`, unless others name it.
     /// Returns whether it had room.
     fn add_hold(&mut self, name: &str, set: PinnedSet) -> bool {
-        let workers = set.set.len() + set.from.len();
-        if set.set.is_empty() || self.leaves_out(&set.set, &[]) {
+        let workers = set.set.len() + set.from.len() + set.rivals.concat().len();
+        if set.set.is_empty() || (!set.unsure && self.leaves_out(&set.set, &[])) {
             return true;
         }
         if !self.takes(48 + name.len() + 9 * workers) {
@@ -117,6 +118,7 @@ impl Part {
             voters: set.set,
             from: set.from,
             pinned: set.pinned,
+            unsure: set.unsure.then_some(set.rivals),
         });
         true
     }
@@ -201,7 +203,7 @@ fn pins_of(pins: Vec<ObjectPins>, after: Option<&Place>) -> Option<Vec<(Place, P
                 let set = PinnedSet {
                     from: p.from,
                     sealed: p.sealed,
-                    ..PinnedSet::first(p.set)
+                    ..PinnedSet::told(p.set, p.unsure)
                 };
                 ((Object::Register(name.clone()), p.key), set)
             })),
@@ -210,11 +212,12 @@ fn pins_of(pins: Vec<ObjectPins>, after: Option<&Place>) -> Option<Vec<(Place, P
                 voters,
                 from,
                 pinned,
+                unsure,
             } => {
                 let set = PinnedSet {
                     from,
-                    pinned,
-                    ..PinnedSet::first(voters)
+                    pinned: pinned && unsure.is_none(),
+                    ..PinnedSet::told(voters, unsure)
                 };
                 all.push(((Object::Hold(name), Vec::new()), set));
             }
@@ -225,6 +228,7 @@ fn pins_of(pins: Vec<ObjectPins>, after: Option<&Place>) -> Option<Vec<(Place, P
             && ascending(&p.set)
             && ascending(&p.sealed)
             && ascending(&p.from)
+            && p.rivals.iter().all(|set| ascending(set))
             && (p.from.is_empty() || precedes(&p.from, &p.set))
     };
     let in_order =
@@ -518,6 +522,8 @@ impl Replicas {
                 set: r.register.set().to_vec(),
                 from: d.from.clone(),
                 sealed: sealed.map_or_else(Vec::new, |s| s.to.clone()),
+                unsure: (r.register.is_recovering() && d.from.is_empty())
+                    .then(|| r.register.rivals().to_vec()),
             };
             if !part.add_key(name, pin) {
                 return;
@@ -547,6 +553,7 @@ fn stored_register(
         let pin = KeyPin {
             key,
             set: d.set,
+            unsure: (d.recovering && d.from.is_empty()).then_some(d.rivals),
             from: d.from,
             sealed: d.sealed.map_or_else(Vec::new, |s| s.to),
         };
@@ -565,11 +572,12 @@ fn stored_hold(dir: &StoragePath, name: &str) -> std::io::Result<Option<PinnedSe
     };
     let d: Stored = stored(&bytes)?;
     let moves = d.moving.map_or_else(Vec::new, |m| m.moves);
-    Ok(d.voters.filter(|_| !d.lost).map(|set| {
+    let rivals = d.lost.then(|| crate::hold::first_sets(d.named));
+    Ok(d.voters.map(|set| {
         let last = moves.into_iter().next_back().filter(|m| m.to == set);
         PinnedSet {
             from: last.map_or_else(Vec::new, |m| m.from),
-            ..PinnedSet::first(set)
+            ..PinnedSet::told(set, rivals)
         }
     }))
 }

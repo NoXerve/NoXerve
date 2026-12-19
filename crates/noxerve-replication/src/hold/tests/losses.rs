@@ -19,7 +19,7 @@ fn answer(w: &Moves, v: WorkerId) -> RecoveryAnswer {
 /// The recovery of `me`, which was told `set`, while it reaches the voters
 /// `up` of `w`.
 fn recover(w: &Moves, me: WorkerId, set: &[WorkerId], up: &[WorkerId]) -> Option<Recovered> {
-    let (mut r, ask) = VoterRecovery::start(me, set.to_vec(), Faults::Crash, 1);
+    let (mut r, ask) = VoterRecovery::start(me, set.to_vec(), set, Faults::Crash, 1);
     let mut asks = ask;
     for _ in 0..10 {
         let asked = r.set().to_vec();

@@ -18,6 +18,8 @@ struct Swept {
     /// States lost, and growths given up for now.
     lost: usize,
     given_up: usize,
+    /// Runs whose key stopped before anything was written to it.
+    stopped: usize,
 }
 
 fn grow_sweep(first: usize, total: usize, replicas: usize, crash_one: bool) -> Swept {
@@ -46,6 +48,7 @@ fn grow_sweep_with(
         awaited: 0,
         lost: 0,
         given_up: 0,
+        stopped: 0,
     };
     for seed in start..start + seeds {
         let mut sim = GrowSim::new(seed, first, total, replicas, 3);
@@ -62,8 +65,13 @@ fn grow_sweep_with(
             sim.at(at, GrowEvent::Lose);
         }
         sim.run(2_000_000);
+        // A replica that lost its state cannot tell a first set that no
+        // value was stored on from one that too few replicas took.
+        let unwritten = |s: &Server| s.replica.durable().tag == Tag::default();
+        let stops = losses > 0 && !sim.all_done() && sim.servers.iter().all(unwritten);
+        swept.stopped += usize::from(stops);
         assert!(
-            sim.all_done(),
+            sim.all_done() || stops,
             "seed {seed}: an operation did not complete\n{}",
             sim.dump()
         );
@@ -84,8 +92,15 @@ fn grow_sweep_with(
     }
     eprintln!(
         "{first} to {total}: {} growths, {} of {} runs reached the replica count, \
-         {} joiners awaited an install, {} states were lost, {} growths given up",
-        swept.grown, swept.full, swept.runs, swept.awaited, swept.lost, swept.given_up
+         {} joiners awaited an install, {} states were lost, {} growths given up, \
+         {} keys stopped unwritten",
+        swept.grown,
+        swept.full,
+        swept.runs,
+        swept.awaited,
+        swept.lost,
+        swept.given_up,
+        swept.stopped
     );
     swept
 }
@@ -111,12 +126,15 @@ fn a_grown_set_survives_a_crashed_joiner() {
 }
 
 /// Workers lose their state one after another while the group grows, each
-/// as soon as every set in use can spare it.
+/// as soon as every set in use can spare it. A key may stop only before its
+/// first value is stored, and then in few of the runs, though every loss
+/// here comes within seconds of its first use.
 #[test]
 fn a_growing_set_survives_states_lost_one_after_another() {
     for (first, total) in [(1, 3), (2, 5), (3, 5)] {
         let swept = grow_sweep_with(first, total, total, false, 12);
         assert!(swept.lost > 4 * swept.runs, "{}", swept.lost);
+        assert!(swept.stopped * 20 < swept.runs, "{}", swept.stopped);
         assert!(swept.grown > 0);
     }
 }

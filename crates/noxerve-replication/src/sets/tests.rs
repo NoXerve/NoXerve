@@ -33,7 +33,7 @@ impl Placed for Copy {
         Some((*ballot, to))
     }
 
-    fn is_used(&self) -> bool {
+    fn proves_quorum(&self) -> bool {
         self.used || self.sealed.is_some()
     }
 }
@@ -69,15 +69,17 @@ fn majority(n: usize) -> usize {
     n / 2 + 1
 }
 
-/// Runs the search of `me`, told of `set` that grew from `from`, over what
-/// each worker holds; with the copies it takes, each different one once.
-/// `None` if it needs a worker that does not answer.
+/// Runs the search of `me`, told of `set` that grew from `from`, which
+/// placement gives too, over what each worker holds; with the copies it
+/// takes, each different one once. `None` if it needs a worker that does not
+/// answer, or waits.
 fn search(
     me: WorkerId,
     (set, from): (&[WorkerId], &[WorkerId]),
     held: &[(WorkerId, Copy)],
 ) -> Option<(Vec<WorkerId>, Basis, Vec<Copy>)> {
     let mut s: Search<Copy> = Search::new(me, set.to_vec(), from.to_vec());
+    s.places(set);
     loop {
         let (set, of) = match s.next(majority) {
             Next::Found(f) => {
@@ -256,15 +258,51 @@ fn a_first_set_that_one_worker_took_alone_is_not_followed() {
         assert_eq!((set.as_slice(), basis), (&F[..], Basis::Installed));
         assert_eq!(copies, [used(&F)]);
     }
-    // Worker 4 could have made the quorum of `G`: it is waited for.
+    // Without a write on `F`, worker 4 could have made the quorum of `G`: it
+    // is waited for.
+    let held = [(1, on(&F, &[])), (2, on(&G, &[]))];
     for told in [&F[..], &G[..]] {
-        assert_eq!(search(3, (told, &[]), &held[..2]), None);
+        assert_eq!(search(3, (told, &[]), &held), None);
     }
 }
 
+/// `F` is named by worker 1 alone, and only worker 3's own vote could have
+/// chosen it. It takes `F` if a write proves that a quorum did, or if
+/// placement gives `F` still; else it waits, until 2 and 4 took another.
+#[test]
+fn a_stray_first_set_is_not_completed() {
+    const H: [WorkerId; 3] = [2, 3, 4];
+    let of = |one: Copy, two: Copy, four: Copy, placed: &[WorkerId]| {
+        let mut s: Search<Copy> = Search::new(3, F.to_vec(), Vec::new());
+        s.places(placed);
+        for set in [&F[..], &H[..]] {
+            for (w, copy) in [(1, &one), (2, &two), (4, &four)] {
+                let (resolved, copy) = (true, copy.clone());
+                s.take(w, set, Answer { resolved, copy });
+            }
+        }
+        match s.next(majority) {
+            Next::Found(found) => Some(found.set),
+            Next::Read { of, .. } => {
+                assert!(of.is_empty(), "everyone answered");
+                None
+            }
+        }
+    };
+    let (f, h, none) = (|| on(&F, &[]), || on(&H, &[]), || on(&[], &[]));
+    assert_eq!(of(f(), none(), none(), &H), None);
+    assert_eq!(of(f(), none(), none(), &F).unwrap(), F);
+    assert_eq!(of(used(&F), none(), none(), &H).unwrap(), F);
+    // Worker 4 alone took `H`: `F` is as possible as before.
+    assert_eq!(of(f(), none(), h(), &H), None);
+    assert_eq!(of(f(), h(), h(), &H).unwrap(), H);
+    // Nobody took any: worker 3 voted for none that counts.
+    assert!(of(none(), none(), none(), &H).unwrap().is_empty());
+}
+
 /// With worker 4 on `G`, a quorum of it belongs to it without 3 or with it,
-/// and `F` can have had one only with 3: both are possible. The one with a
-/// mark is taken, and the widest if there is none.
+/// and `F` can have had one only with 3: both are possible. The one that a
+/// write completed on is taken, and none if there was no write.
 #[test]
 fn of_two_possible_first_sets_the_one_in_use_is_taken() {
     let of = |one: Copy, two: Copy, four: Copy| {
@@ -272,48 +310,40 @@ fn of_two_possible_first_sets_the_one_in_use_is_taken() {
         search(3, (&F, &[]), &held).map(|(set, ..)| set)
     };
     let (f, g) = (|| on(&F, &[]), || on(&G, &[]));
-    assert_eq!(of(f(), g(), g()).unwrap(), G);
+    assert_eq!(of(f(), g(), g()), None);
     assert_eq!(of(f(), g(), used(&G)).unwrap(), G);
     assert_eq!(of(used(&F), g(), g()).unwrap(), F);
     assert_eq!(of(used(&F), g(), used(&G)), None);
 }
 
-/// Workers 3 and 4 both lost their state. Worker 4 waits for what 3 takes,
-/// and 3 does not wait for 4.
+/// Workers 3 and 4 both lost their state, and worker 1 alone is known to
+/// belong to the one set, which placement gives. Worker 4 waits for what 3
+/// takes, and 3 does not wait for 4. A write that 1 holds ends both searches.
 #[test]
-fn workers_that_lost_their_state_tell_first_sets_apart_in_turn() {
-    let told = |me: WorkerId, other: WorkerId| {
-        let mut s = Search::new(me, G.to_vec(), Vec::new());
-        s.name(&F, &[]);
-        for set in [&F[..], &G[..]] {
-            for (w, copy) in [(1, used(&F)), (2, on(&G, &[]))] {
-                let resolved = true;
-                s.take(w, set, Answer { resolved, copy });
-            }
-            let (resolved, copy) = (false, on(&G, &[]));
-            s.take(other, set, Answer { resolved, copy });
+fn workers_that_lost_their_state_tell_a_first_set_in_turn() {
+    let told = |me: WorkerId, other: WorkerId, one: Copy| {
+        let mut s = Search::new(me, T.to_vec(), Vec::new());
+        s.places(&T);
+        for (w, copy) in [(1, one), (2, on(&[], &[])), (5, on(&[], &[]))] {
+            let resolved = true;
+            s.take(w, &T, Answer { resolved, copy });
         }
+        let (resolved, copy) = (false, on(&T, &[]));
+        s.take(other, &T, Answer { resolved, copy });
         s
     };
-    let three = told(3, 4);
-    let Next::Found(found) = three.next(majority) else {
-        panic!("worker 4 cannot tell");
-    };
-    assert_eq!(found.set, F);
-    let mut four = told(4, 3);
+    let ends = |s: &Search<Copy>| matches!(s.next(majority), Next::Found(f) if f.set == T);
+    let first = || on(&T, &[]);
+    assert!(ends(&told(3, 4, first())));
+    let mut four = told(4, 3, first());
     let Next::Read { of, .. } = four.next(majority) else {
         panic!("worker 3 goes first");
     };
-    assert!(of.contains(&3));
-    let (resolved, copy) = (true, used(&F));
-    four.take(3, &F, Answer { resolved, copy });
-    let Next::Found(found) = four.next(majority) else {
-        panic!("worker 3 took a set");
-    };
-    assert_eq!(
-        (found.set.as_slice(), found.basis),
-        (&F[..], Basis::Outside)
-    );
+    assert_eq!(of, [3]);
+    let (resolved, copy) = (true, first());
+    four.take(3, &T, Answer { resolved, copy });
+    assert!(ends(&four));
+    assert!(ends(&told(3, 4, used(&T))) && ends(&told(4, 3, used(&T))));
 }
 
 /// One state of the workers 1 to 4 just before a loss: the first set each
@@ -358,7 +388,7 @@ fn states() -> Vec<(Held, Option<&'static [WorkerId]>)> {
 
 /// The searches of the workers `lost` end, in some order, with the workers
 /// `down` silent. Returns what each worker belongs to after that, and who
-/// did not find out. `mute` hides the marks, a rule planted to fail.
+/// did not find out. `mute` hides the marks.
 fn settle(held: &Held, lost: &[WorkerId], down: &[WorkerId], mute: bool) -> (Held, Vec<WorkerId>) {
     let (mut held, mut left) = (*held, lost.to_vec());
     let of = |held: &Held, w: WorkerId| held[w as usize - 1];
@@ -376,6 +406,7 @@ fn settle(held: &Held, lost: &[WorkerId], down: &[WorkerId], mute: bool) -> (Hel
             };
             let mut s: Search<Copy> = Search::new(me, first.to_vec(), Vec::new());
             names.for_each(|set| s.name(set, &[]));
+            s.places(&G);
             let found = loop {
                 let (set, ask) = match s.next(majority) {
                     Next::Found(f) => {
@@ -401,7 +432,8 @@ fn settle(held: &Held, lost: &[WorkerId], down: &[WorkerId], mute: bool) -> (Hel
                 continue;
             };
             let set: &'static [WorkerId] = if set == F { &F } else { &G };
-            held[me as usize - 1] = (basis == Basis::Installed).then_some((set, mark));
+            let on = basis == Basis::Installed;
+            held[me as usize - 1] = on.then_some((set, mark));
             left.retain(|w| *w != me);
             moved = true;
         }
@@ -413,11 +445,11 @@ fn settle(held: &Held, lost: &[WorkerId], down: &[WorkerId], mute: bool) -> (Hel
 /// search takes a set other than the one an operation completed on, and
 /// those it ends on hold the operation's mark again. With nobody down every
 /// search ends, if the two that lost their state leave a quorum's rest of
-/// the set in use. Without the marks the law breaks.
+/// the set in use. Without the marks some searches wait, and none is wrong.
 #[test]
 fn no_loss_hides_the_first_set_in_use() {
     let check = |mute: bool| {
-        let mut broken = 0;
+        let mut waits = 0;
         for (held, done) in states() {
             for losses in 1..16u32 {
                 if losses.count_ones() > 2 {
@@ -442,11 +474,8 @@ fn no_loss_hides_the_first_set_in_use() {
                             && set.contains(w)
                             && after[*w as usize - 1] != Some((set, !mute))
                     });
-                    broken += usize::from(wrong);
-                    assert!(
-                        mute || !wrong,
-                        "{held:?} lost {lost:?} down {down:b}: {after:?}"
-                    );
+                    waits += usize::from(down == 0 && !left.is_empty());
+                    assert!(!wrong, "{held:?} lost {lost:?} down {down:b}: {after:?}");
                     assert!(
                         mute || down != 0 || left.is_empty(),
                         "{held:?} lost {lost:?}: {left:?} do not find out"
@@ -454,7 +483,7 @@ fn no_loss_hides_the_first_set_in_use() {
                 }
             }
         }
-        broken
+        waits
     };
     assert_eq!(check(false), 0);
     assert!(check(true) > 0);

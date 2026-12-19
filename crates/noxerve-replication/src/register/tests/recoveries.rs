@@ -5,7 +5,7 @@ use super::*;
 /// Recovers replica `i` (1-based) from the replicas in `from`.
 fn recover(rs: &mut Replicas, i: WorkerId, incarnation: Incarnation, from: &[WorkerId]) {
     let mine = RegisterReplica::learned(i, &[1, 2, 3], &[], true, incarnation);
-    let (mut rec, out) = Recovery::<u32>::start(i, &mine, 1);
+    let (mut rec, out) = Recovery::<u32>::start(i, &mine, &[1, 2, 3], 1);
     rs[i as usize - 1].1 = mine;
     for (to, req) in out.into_iter().filter(|(to, _)| from.contains(to)) {
         let reply = rs[to as usize - 1].1.handle(i, &[1, 2, 3], req);

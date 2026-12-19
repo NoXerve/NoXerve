@@ -121,6 +121,7 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                             set: set(at),
                             from: Vec::new(),
                             sealed: Vec::new(),
+                            unsure: None,
                         };
                         assert!(part.add_key(name, pin));
                         at += 1;
@@ -204,6 +205,7 @@ fn the_bytes_of_an_object_do_not_grow_with_the_members() {
             set: set.clone(),
             from: Vec::new(),
             sealed: Vec::new(),
+            unsure: None,
         }],
     };
     let hold = ObjectPins::Hold {
@@ -211,6 +213,7 @@ fn the_bytes_of_an_object_do_not_grow_with_the_members() {
         voters: set,
         from: Vec::new(),
         pinned: true,
+        unsure: None,
     };
     let of = |p: &ObjectPins| 3 * wire::to_cbor(p).len() as u64;
     // Half of the objects are registers, and half are holds.

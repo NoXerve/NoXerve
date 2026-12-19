@@ -103,8 +103,10 @@ impl Placed for RecoveryAnswer {
         Some((*ballot, to))
     }
 
-    fn is_used(&self) -> bool {
-        self.durable != VoterDurable::default() || self.moving.sealed.is_some()
+    fn proves_quorum(&self) -> bool {
+        // A voter is pinned by its first vote, which any candidate may ask
+        // for; a move seals once a quorum promised.
+        self.moving.sealed.is_some()
     }
 }
 
@@ -116,7 +118,8 @@ pub struct Recovered {
     pub durable: VoterDurable,
     /// What it keeps of moves.
     pub moving: MoveDurable,
-    /// The set it is pinned to.
+    /// The set it is pinned to; empty if the hold has none that the voter
+    /// belonged to.
     pub set: Vec<WorkerId>,
     /// The recoveries the voters it read recorded: it records them too.
     pub recorded: Vec<(WorkerId, Incarnation)>,
@@ -137,18 +140,23 @@ pub struct VoterRecovery {
 }
 
 impl VoterRecovery {
-    /// Starts the recovery of `me`, told that the hold is on `set`, asking
-    /// again every `resend` rounds. Returns the voters to ask.
+    /// Starts the recovery of `me`, told that the hold is on `set`, where
+    /// placement over everyone it knows gives `placed`
+    /// ([`Search::places`]), asking again every `resend` rounds. Returns the
+    /// voters to ask.
     pub fn start(
         me: WorkerId,
         set: Vec<WorkerId>,
+        placed: &[WorkerId],
         faults: Faults,
         resend: u64,
     ) -> (Self, Vec<WorkerId>) {
+        let mut search = Search::new(me, set, Vec::new());
+        search.places(placed);
         let mut r = Self {
             me,
             faults,
-            search: Search::new(me, set, Vec::new()),
+            search,
             reads: Vec::new(),
             resend: resend.max(1),
             quiet: 0,
@@ -163,6 +171,25 @@ impl VoterRecovery {
     pub fn name(&mut self, set: &[WorkerId], from: &[WorkerId]) -> Vec<WorkerId> {
         self.search.name(set, from);
         self.next()
+    }
+
+    /// Takes in that placement gives `set` now. Returns the voters to ask,
+    /// if it goes on to read another set.
+    pub fn places(&mut self, set: &[WorkerId]) -> Vec<WorkerId> {
+        self.search.places(set);
+        self.next()
+    }
+
+    /// The sets the hold may be on, as far as is known.
+    pub fn sets(&self) -> Vec<&[WorkerId]> {
+        self.search.sets()
+    }
+
+    /// Whether everyone it asks has answered, and it still cannot tell which
+    /// set the voter belongs to: only a new recovery, after one of them has
+    /// taken a set, can.
+    pub fn is_stuck(&self) -> bool {
+        self.done().is_none() && self.unanswered().is_empty()
     }
 
     /// The voters of the set being read that have not answered.
@@ -375,7 +402,7 @@ mod tests {
 
     /// The voters `me` must hear of `set`, which nobody used, to recover.
     fn needed(set: &[WorkerId], me: WorkerId) -> Option<usize> {
-        let (mut r, ask) = VoterRecovery::start(me, set.to_vec(), Faults::Crash, 1);
+        let (mut r, ask) = VoterRecovery::start(me, set.to_vec(), set, Faults::Crash, 1);
         for (n, &w) in ask.iter().enumerate() {
             let answer = RecoveryAnswer {
                 resolved: true,
@@ -463,7 +490,7 @@ mod tests {
 
     /// The recovery of voter 3, told that the hold moved to `{1, 2, 3}`.
     fn of_moved() -> VoterRecovery {
-        let (mut r, _) = VoterRecovery::start(3, vec![1, 2, 3], Faults::Crash, 1);
+        let (mut r, _) = VoterRecovery::start(3, vec![1, 2, 3], &[1, 2, 3], Faults::Crash, 1);
         r.name(&[1, 2, 3], &[1, 2]);
         r
     }
@@ -508,7 +535,7 @@ mod tests {
     /// Voters that missed the install know no floor of the new set: one that
     /// recovers from them alone would grant epochs that the old set did. It
     /// waits for one that was installed. Voters pinned to nothing say that
-    /// no move made the set.
+    /// no move made the set, and that no quorum belonged to it.
     #[test]
     fn a_recovery_waits_for_a_voter_of_the_set() {
         let (two, three) = (vec![1, 2], vec![1, 2, 3]);
@@ -531,11 +558,50 @@ mod tests {
         assert_eq!(r.done(), None);
         r.handle(2, &three, answer(&three), &instance, Scheme::ED25519);
         assert_eq!(r.done().expect("recovered").set, three);
-        let (mut r, _) = VoterRecovery::start(3, three.clone(), Faults::Crash, 1);
+        let (mut r, _) = VoterRecovery::start(3, three.clone(), &three, Faults::Crash, 1);
         for voter in [1, 2] {
             r.handle(voter, &three, answer(&[]), &instance, Scheme::ED25519);
         }
-        assert_eq!(r.done().expect("recovered").set, three);
+        assert!(r.done().expect("recovered").set.is_empty());
+    }
+
+    /// Voter 1 alone voted on `{1, 2, 3}`, as far as anyone tells voter 3,
+    /// which lost its state. A vote proves no quorum, so voter 3 takes the
+    /// set only if placement still gives it, or once 2 votes on it too.
+    #[test]
+    fn a_recovery_completes_no_stray_first_set() {
+        let first = vec![1, 2, 3];
+        let vote = super::super::Holder {
+            worker: 7,
+            incarnation: 1,
+        };
+        let answer = |set: &[WorkerId]| RecoveryAnswer {
+            resolved: true,
+            durable: VoterDurable {
+                highest: Stamp {
+                    epoch: 5,
+                    sequence: 0,
+                },
+                holder: (!set.is_empty()).then_some(vote),
+                ..VoterDurable::default()
+            },
+            moving: MoveDurable::default(),
+            set: set.to_vec(),
+            awaits: Vec::new(),
+            recorded: Vec::new(),
+        };
+        let reads = |placed: &[WorkerId], two: &[WorkerId]| {
+            let (mut r, _) = VoterRecovery::start(3, first.clone(), placed, Faults::Crash, 1);
+            for (voter, set) in [(1, &first[..]), (2, two)] {
+                let answer = answer(set);
+                r.handle(voter, &first, answer, &Instance::default(), Scheme::ED25519);
+            }
+            assert_eq!(r.is_stuck(), r.done().is_none());
+            r.done().map(|found| found.set)
+        };
+        assert_eq!(reads(&[2, 3, 4], &[]), None);
+        assert_eq!(reads(&first, &[]), Some(first.clone()));
+        assert_eq!(reads(&[2, 3, 4], &first), Some(first.clone()));
     }
 
     #[test]

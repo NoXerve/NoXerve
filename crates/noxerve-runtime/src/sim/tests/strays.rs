@@ -3,9 +3,9 @@
 //! that set, and the workers that join later place the key over more
 //! workers, on another one.
 //!
-//! Nothing says yet that the first one is void. The tests that expect a
-//! failure hold what can go wrong for that reason; each fails once it is
-//! repaired, and then expects none.
+//! Nothing says yet that the first one is void. No write is lost for that,
+//! but a key may stop: the tests that expect a failure hold how; each fails
+//! once that is repaired, and then expects none.
 
 use super::*;
 
@@ -56,8 +56,8 @@ struct Strays {
 
 impl Strays {
     /// Starts a machine with the data directory `dir`, and waits until
-    /// every worker sees all of them and knows what it holds. Another
-    /// directory than it had is a loss of its state.
+    /// every worker sees all of them and has caught up. Another directory
+    /// than it had is a loss of its state.
     async fn start_from(&self, machine: u64, dir: &str) {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
@@ -87,7 +87,7 @@ impl Strays {
     fn is_whole(&self) -> bool {
         let up = self.up.lock().unwrap();
         up.values()
-            .all(|(_, w)| w.peers().len() == up.len() && w.is_restored())
+            .all(|(_, w)| w.peers().len() == up.len() && !w.is_catching_up())
     }
 
     async fn start(&self, machine: u64) {
@@ -210,7 +210,8 @@ async fn a_growth(g: Strays) -> Wrong {
 }
 
 /// Three workers, then five. Worker 1 alone pinned each key to the first
-/// three, and then worker 2 loses its state.
+/// three, and then worker 2 loses its state: it cannot tell whether it
+/// pinned them too.
 async fn a_recovery(g: Strays) -> Wrong {
     for m in 1..=3 {
         g.start(m).await;
@@ -221,6 +222,7 @@ async fn a_recovery(g: Strays) -> Wrong {
     }
     g.crash(2);
     g.start_from(2, "empty").await;
+    g.world.sleep(millis(10_000)).await;
     let mut wrong = Wrong::default();
     for k in 0..KEYS {
         let done = g.puts(4, k).await;
@@ -279,6 +281,66 @@ async fn one_down(g: Strays) -> Wrong {
     wrong
 }
 
+/// Workers 1 to `size` use each key while worker 1 is down, so one replica
+/// misses the first use: half of the keys are written, and half only read.
+/// Worker 1 comes back, `joins` more workers join, and worker 2 loses its
+/// state. Returns how many keys it cannot tell its set of.
+async fn wait_after_a_loss(g: Strays, size: u64, joins: u64) -> usize {
+    for m in 1..=size {
+        g.start(m).await;
+    }
+    g.crash(1);
+    for k in 0..KEYS {
+        match k % 2 {
+            0 => assert!(g.puts(3, k).await, "seed {}: key {k}", g.seed),
+            _ => assert_eq!(g.reads(3, k).await, Read::Missed, "key {k}"),
+        }
+    }
+    for m in [1].into_iter().chain(size + 1..=size + joins) {
+        g.start(m).await;
+    }
+    g.crash(2);
+    g.start_from(2, "empty").await;
+    g.world.sleep(millis(10_000)).await;
+    g.one(2).unresolved()
+}
+
+/// Counts the keys that wait in the runs of [`wait_after_a_loss`].
+fn waiting(size: u64, joins: u64) -> usize {
+    let runs = (1..=RUNS).map(|seed| {
+        let world = World::new(seed);
+        let group = Strays {
+            seed,
+            world: world.clone(),
+            up: Arc::default(),
+        };
+        world.run(wait_after_a_loss(group, size, joins))
+    });
+    let waiting = runs.sum();
+    let keys = RUNS * u64::from(KEYS);
+    eprintln!("{size} workers, then {joins} more: {waiting} of {keys} keys wait");
+    waiting
+}
+
+/// A group that nobody joined: placement still gives every first set, so no
+/// key waits after a loss, though a replica of each missed its first use.
+#[test]
+fn no_key_waits_after_a_loss_in_a_group_that_nobody_joined() {
+    assert_eq!((waiting(3, 0), waiting(5, 0)), (0, 0));
+}
+
+/// With a worker more, half of the keys still find their set, by the value
+/// that another replica holds. A key that was only read may wait: nothing
+/// tells its set from a stray one.
+#[test]
+fn only_keys_never_written_wait_after_a_join_and_a_loss() {
+    let waiting = waiting(3, 1);
+    assert!(
+        waiting <= usize::from(KEYS) / 2 * RUNS as usize,
+        "{waiting}"
+    );
+}
+
 /// No write is lost. Some are not told done: worker 3 cannot reach worker
 /// 2, and worker 1's replica does not count in the key's set yet, as in
 /// [`a_stray_replica_never_counts`].
@@ -288,10 +350,13 @@ fn a_growth_does_not_revive_a_stray_first_set() {
     assert!(wrong.lost == 0 && wrong.unread == 0, "{wrong:?}");
 }
 
+/// No write is lost. A key stops whose set over all five holds both worker
+/// 1, which is on the stray set, and worker 2, which waits for a quorum of
+/// the others.
 #[test]
-#[should_panic(expected = "keys went wrong")]
-fn a_recovery_revives_a_stray_first_set() {
-    expect_none(a_recovery);
+fn a_recovery_does_not_revive_a_stray_first_set() {
+    let wrong = all_runs(a_recovery);
+    assert!(wrong.lost == 0, "{wrong:?}");
 }
 
 #[test]

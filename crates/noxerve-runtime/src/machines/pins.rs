@@ -650,7 +650,8 @@ impl Pins {
         }
         for ((of, key), set) in answer.pins {
             if let Object::Register(name) = of {
-                c.listed.entry((name, key)).or_default().push((from, set));
+                let named = c.listed.entry((name, key)).or_default();
+                named.extend(set.each().map(|set| (from, set)));
             }
         }
         for (name, set) in holds {
@@ -663,7 +664,7 @@ impl Pins {
         let voters = set.set.clone();
         let named = self.named.entry(name.to_string()).or_default();
         named.retain(|(w, _)| *w != from);
-        named.push((from, set));
+        named.extend(set.each().map(|set| (from, set)));
         // Its voters are seen: one that comes back without state is known
         // by them.
         self.step(Input::Seen(voters), out);
@@ -711,8 +712,8 @@ impl Pins {
     /// and then uses the other. One that a majority of its own members named
     /// is the object's; two of those are the object's before and after a
     /// move, and the widest is the newest. Else, one that a majority of its
-    /// members may be pinned to, counting those that were not heard, and
-    /// this worker if it lost its state, may be in use: one without this
+    /// members may be pinned to, counting those that were not heard, those
+    /// that cannot tell, and this worker if it lost its state, may be in use: one without this
     /// worker first, since a wrong choice counts in no quorum of it.
     ///
     /// A set that only this worker's own vote could bring to a majority is
@@ -743,12 +744,13 @@ impl Pins {
                 .filter(|(w, n)| n.pinned && n.set == p.set && p.set.contains(w))
                 .count()
         };
+        let unsure = |w: WorkerId| named.iter().any(|(n, p)| *n == w && p.unsure);
         let unknown = |p: &PinnedSet| {
             p.set
                 .iter()
                 .filter(|&&w| match w == self.me {
                     true => self.lost,
-                    false => !self.heard.contains(&w),
+                    false => !self.heard.contains(&w) || unsure(w),
                 })
                 .count()
         };

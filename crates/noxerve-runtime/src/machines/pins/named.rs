@@ -70,6 +70,11 @@ pub(crate) struct PinnedSet {
     /// Whether the worker that named it is pinned to it. One that is not
     /// learned it of another, and counts in no quorum of it.
     pub(crate) pinned: bool,
+    /// Whether the worker that named it lost its state and cannot tell yet
+    /// whether it is pinned to it, or to one of the `rivals`, or to none.
+    pub(crate) unsure: bool,
+    /// The other first sets that one was told of.
+    pub(crate) rivals: Vec<Vec<WorkerId>>,
     /// The set that a growth of it seals, sorted; empty if the worker that
     /// named it sealed none, and for a hold, whose voters recover whatever
     /// was named.
@@ -116,6 +121,30 @@ impl PinnedSet {
     /// Whether `worker` is in it, or in the set that a growth of it seals.
     pub(crate) fn holds(&self, worker: WorkerId) -> bool {
         self.set.contains(&worker) || self.sealed.contains(&worker)
+    }
+
+    /// This set and its rivals, each as named alone.
+    pub(super) fn each(mut self) -> impl Iterator<Item = Self> {
+        let rivals = std::mem::take(&mut self.rivals);
+        let rivals = rivals.into_iter().filter(|set| *set != self.set);
+        let rivals: Vec<Self> = (rivals.map(|set| Self {
+            set,
+            unsure: true,
+            ..Self::default()
+        }))
+        .collect();
+        std::iter::once(self).chain(rivals)
+    }
+
+    /// A set no growth reached, named by a worker that is pinned to it, or
+    /// that is unsure and was told of these `rivals` as well.
+    pub(crate) fn told(set: Vec<WorkerId>, rivals: Option<Vec<Vec<WorkerId>>>) -> Self {
+        Self {
+            pinned: rivals.is_none(),
+            unsure: rivals.is_some(),
+            rivals: rivals.unwrap_or_default(),
+            ..Self::first(set)
+        }
     }
 
     /// A set no growth reached, named by a worker pinned to it.
