@@ -41,10 +41,21 @@ pub enum VoterInput {
     /// A member's link names the incarnation it runs:
     /// [`HoldVoter::lifetime`].
     Lifetime(WorkerId, Incarnation),
+    /// Candidate `from` withdrew what waits of its rounds up to `round`:
+    /// [`HoldVoter::withdraw`].
+    Withdraw {
+        /// The candidate, as its link proved.
+        from: WorkerId,
+        /// Its round when it withdrew.
+        round: RoundId,
+    },
+    /// The link to this member closed: [`HoldVoter::link_closed`].
+    LinkClosed(WorkerId),
 }
 
 /// What a hold voter gives: a reply to a candidate, with the state to
-/// store before it leaves.
+/// store before it leaves. After any input, a pre-vote that waited may be
+/// answered: [`HoldVoter::due`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoterOutput {
     /// The candidate to answer.
@@ -63,6 +74,7 @@ impl Machine for HoldVoter {
         match input {
             VoterInput::Request { from, request } => {
                 let vote = self.vote(from, &request);
+                self.take_pre_vote(from, &request, &vote.reply);
                 out.push(VoterOutput {
                     to: from,
                     reply: vote.reply,
@@ -72,6 +84,15 @@ impl Machine for HoldVoter {
             VoterInput::Stored(durable) => self.stored(durable),
             VoterInput::Verdict(member, verdict) => self.verdict(member, verdict),
             VoterInput::Lifetime(member, incarnation) => self.lifetime(member, incarnation),
+            VoterInput::Withdraw { from, round } => self.withdraw(from, round),
+            VoterInput::LinkClosed(from) => self.link_closed(from),
+        }
+        if let Some((to, reply)) = self.due() {
+            out.push(VoterOutput {
+                to,
+                reply,
+                store: None,
+            });
         }
     }
 }
@@ -79,8 +100,8 @@ impl Machine for HoldVoter {
 /// One input to a hold candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CandidateInput {
-    /// One round of the candidate's loop: [`HoldCandidate::tick`].
-    Tick,
+    /// The member may want the hold now: [`HoldCandidate::resume`].
+    Resume,
     /// Ask the voters again now: [`HoldCandidate::probe`].
     Probe,
     /// A signed reply from voter `from`: [`HoldCandidate::handle`].
@@ -133,7 +154,7 @@ impl Machine for HoldCandidate {
 
     fn step(&mut self, input: CandidateInput, out: &mut Vec<Output>) {
         out.extend(match input {
-            CandidateInput::Tick => self.tick(),
+            CandidateInput::Resume => self.resume(),
             CandidateInput::Probe => self.probe(),
             CandidateInput::Reply(from, signed) => self.handle(from, signed),
             CandidateInput::Peer(from, message) => self.handle_peer(from, message),
@@ -151,10 +172,7 @@ impl Machine for HoldCandidate {
             CandidateInput::ReleaseKept => self.release_kept(),
             CandidateInput::Abandon => self.abandon(),
             CandidateInput::Evict(key) => self.evict(key),
-            CandidateInput::SetRank(rank) => {
-                self.set_rank(rank);
-                Vec::new()
-            }
+            CandidateInput::SetRank(rank) => self.set_rank(rank),
             CandidateInput::SetVersion(version) => {
                 self.set_version(version);
                 Vec::new()

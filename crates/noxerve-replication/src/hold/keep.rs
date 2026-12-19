@@ -48,10 +48,12 @@ impl HoldCandidate {
     }
 
     /// Membership's heartbeat: an unconfirmed holder asks again the voters
-    /// whose vote it lacks. Anyone else does nothing.
+    /// whose vote it lacks, and a candidate whose last attempt stalled asks
+    /// again. Anyone else does nothing.
     pub fn heartbeat(&mut self) -> Vec<Output> {
         match self.is_unconfirmed() {
             true => self.ask_once_more(),
+            false if self.is_stalled() => self.unstall(),
             false => Vec::new(),
         }
     }
@@ -114,6 +116,10 @@ impl HoldCandidate {
         if self.holding().is_some() {
             return self.ask_once_more();
         }
+        if self.is_idle() {
+            self.unreached.remove(&voter);
+            return self.unstall();
+        }
         let lost = self.round_mut().is_some_and(|r| r.lost.remove(&voter));
         self.ask(lost.then_some(voter))
     }
@@ -152,17 +158,24 @@ impl HoldCandidate {
     /// - a holder stops at once ([`StopReason::OutOfReach`]): it is the one
     ///   cut off, and the voters on the other side may grant the hold to
     ///   another member soon. It waits for no request to fail first. A
-    ///   round under way that a quorum answered already confirms it.
+    ///   round under way that a quorum answered already confirms it;
+    /// - an attempt withdraws its pre-votes, and an idle candidate that
+    ///   wants the hold asks again once enough voters are back in reach.
     pub fn voters_out_of_reach(&mut self, gone: BTreeSet<WorkerId>) -> Vec<Output> {
+        if self.gone != gone {
+            self.unreached.clear();
+        }
         self.gone = gone;
+        match self.state {
+            State::Idle => return self.resume(),
+            State::PreVote { .. } | State::Grant { .. } => return self.tally(false),
+            _ => {}
+        }
         if self.in_reach() >= self.config.quorum() {
             return Vec::new();
         }
         match self.state {
-            State::Holding { token, .. } => {
-                let then = self.after_failure();
-                self.stop(token, StopReason::OutOfReach, then)
-            }
+            State::Holding { token, .. } => self.stop(token, StopReason::OutOfReach),
             State::Releasing { .. } => self.release_failed(),
             _ => Vec::new(),
         }
@@ -224,7 +237,6 @@ impl HoldCandidate {
         } else {
             return vec![Output::Event(HoldEvent::Unconfirmed { token })];
         };
-        let then = self.after_failure();
-        self.stop(token, reason, then)
+        self.stop(token, reason)
     }
 }

@@ -116,6 +116,7 @@ impl HoldCandidate {
                 confirm: Some(round),
                 ..
             } => round,
+            State::Releasing { .. } => return self.release_unreachable(voter, round),
             _ => return Vec::new(),
         };
         if current.id != round || !self.config.voters.contains(&voter) {
@@ -123,5 +124,17 @@ impl HoldCandidate {
         }
         current.lost.insert(voter);
         self.tally(false)
+    }
+
+    /// The request of a release round found no way to `voter`: it is asked
+    /// again once the voter is back. A release has no deadline.
+    fn release_unreachable(&mut self, voter: WorkerId, round: RoundId) -> Vec<Output> {
+        if let State::Releasing { round: current, .. } = &mut self.state
+            && current.id == round
+            && self.config.voters.contains(&voter)
+        {
+            current.lost.insert(voter);
+        }
+        Vec::new()
     }
 }

@@ -1,0 +1,74 @@
+//! When a candidate asks for the hold, and when it stops asking.
+//!
+//! A candidate counts no rounds. It starts an attempt when the member wants
+//! the hold and enough voters are in reach to grant it, and its pre-votes
+//! wait at the voters that refuse them because another member holds: they
+//! answer again once they can grant, to the best-ranked waiter first. So a
+//! waiting candidate sends nothing while nothing changes.
+//!
+//! It keeps waiting only while it reaches a quorum of voters: below that,
+//! it withdraws its pre-votes everywhere they may still wait, and asks
+//! again when reach changes. Every voter then ranks only candidates that
+//! could win, and one of them wins once links stop changing.
+
+use std::collections::BTreeSet;
+
+use noxerve_placement::WorkerId;
+
+use super::{HoldCandidate, Output, RoundId, State, Wish};
+
+impl HoldCandidate {
+    /// Starts an attempt if the candidate is idle, the member wants the
+    /// hold until it has it, enough voters are in reach, and the last
+    /// attempt did not fail for a reason that no event announces. Call it
+    /// whenever the member comes to want the hold; the candidate calls it
+    /// itself on every other event that may allow an attempt.
+    pub fn resume(&mut self) -> Vec<Output> {
+        let wants = self.wish == Wish::Hold && !self.stalled;
+        if !self.is_idle() || !wants || self.reach() < self.config.quorum() {
+            return Vec::new();
+        }
+        self.start_attempt()
+    }
+
+    /// Whether the last attempt failed for a reason that no event
+    /// announces: the next waits for the heartbeat or a voter that comes
+    /// back.
+    pub fn is_stalled(&self) -> bool {
+        self.is_idle() && self.stalled
+    }
+
+    /// Asks again after an attempt that stalled, if the member still wants
+    /// the hold: at membership's heartbeat, or when a voter comes back.
+    pub(super) fn unstall(&mut self) -> Vec<Output> {
+        if !self.is_idle() {
+            return Vec::new();
+        }
+        self.stalled = false;
+        self.resume()
+    }
+
+    /// How many voters may still grant the attempt under way, or one to
+    /// come: those that said yes, and those in reach that a request reached
+    /// and that were not proved to lie.
+    pub(super) fn reach(&self) -> usize {
+        let none = BTreeSet::new();
+        let (yes, lost) = match &self.state {
+            State::PreVote { round } | State::Grant { round, .. } => (&round.yes, &round.lost),
+            _ => (&none, &self.unreached),
+        };
+        let lied = self.liars();
+        let out = |v: &WorkerId| self.gone.contains(v) || lost.contains(v) || lied.contains(v);
+        let voters = self.config.voters.iter();
+        voters.filter(|v| yes.contains(v) || !out(v)).count()
+    }
+
+    /// Tells every voter at which a pre-vote of this candidate may wait, or
+    /// which may name it, that it withdraws, as of `round`.
+    pub(super) fn withdraw_at(&mut self, round: RoundId) -> Vec<Output> {
+        let open = std::mem::take(&mut self.open);
+        open.into_iter()
+            .map(|v| Output::Withdraw(v, round))
+            .collect()
+    }
+}

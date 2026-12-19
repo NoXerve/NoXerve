@@ -8,10 +8,19 @@
 //! worker ids, the group's salt and the hold's name alone, so every voter
 //! ranks the same waiters alike, whatever its view and whatever it learns
 //! late. The member named waits for nothing more: it asks for the grant,
-//! and the voter names nobody worse until it holds, withdraws, its link
-//! closes, or it asks again. A better-ranked member that asks is named at
-//! once: so the voters that a member reaches all come to name the best
-//! one, and a split of the first answers resolves.
+//! and the voter names nobody worse until it holds or held, withdraws, its
+//! link closes, or it asks again. A better-ranked member that asks is
+//! named at once: so the voters that a member reaches all come to name the
+//! best one, and a split of the first answers resolves.
+//!
+//! A candidate withdraws with the round it is at: a withdrawal ends what
+//! waits of that round and older ones, never a newer pre-vote that
+//! overtook it on another link.
+//!
+//! The hold may pass to another member while pre-votes wait, by a
+//! handover, without the voter ever being free to grant. It then tells
+//! the best-ranked waiter who holds now, once: that one tells the new
+//! holder it is back, and a holder that does not hold lets go.
 
 use std::collections::BTreeMap;
 
@@ -26,16 +35,28 @@ pub(super) struct Waiting {
     ranking: Option<(GroupSalt, Vec<u8>)>,
     /// The open pre-votes, by candidate: round and state version.
     open: BTreeMap<WorkerId, (RoundId, u64)>,
-    /// The member this voter last said yes to, until that one holds, goes
-    /// or asks again.
-    named: Option<WorkerId>,
+    /// The member this voter last said yes to, with the round of that
+    /// pre-vote, until that one holds, goes or asks again.
+    named: Option<(WorkerId, RoundId)>,
+    /// The holder that waiters were last told of.
+    told: Option<WorkerId>,
 }
 
 impl Waiting {
-    /// A stored state: a member that the voter named holds now.
+    /// A stored state: a member that the voter named holds now, or held
+    /// and released, and is named no more. A waiter that a handover made
+    /// the holder waits no more: its take-over is on its way.
     pub(super) fn stored(&mut self, durable: VoterDurable) {
-        if !durable.released && durable.holder.map(|h| h.worker) == self.named {
+        let Some(holder) = durable.holder.map(|h| h.worker) else {
+            return;
+        };
+        if self.named.is_some_and(|(n, _)| n == holder) {
+            // The waiters rank after it: they need not hear of it.
             self.named = None;
+            self.told = Some(holder);
+        }
+        if !durable.released {
+            self.open.remove(&holder);
         }
     }
 
@@ -67,7 +88,7 @@ impl HoldVoter {
     /// The member the voter named last: it said yes to it, and says yes to
     /// nobody else until that member holds, goes or asks again.
     pub fn named(&self) -> Option<WorkerId> {
-        self.waiting.named
+        self.waiting.named.map(|(n, _)| n)
     }
 
     /// The candidates whose pre-votes wait here.
@@ -83,22 +104,31 @@ impl HoldVoter {
     /// attempt failed.
     pub fn take_pre_vote(&mut self, from: WorkerId, request: &HoldRequest, reply: &HoldReply) {
         let &HoldRequest::PreVote { round, version } = request else {
+            // A member granted the hold waits here no more.
+            if let HoldReply::Granted { holder, .. } = reply
+                && holder.worker == from
+            {
+                self.waiting.open.remove(&from);
+            }
             return;
         };
-        if self.waiting.named == Some(from) {
+        if self.named() == Some(from) {
             self.waiting.named = None;
         }
         match reply {
             HoldReply::PreVote {
-                refusal: Some(Refusal::Held { .. }),
+                refusal: Some(Refusal::Held { holder }),
                 ..
             } => {
                 self.waiting.open.insert(from, (round, version));
+                if self.holding().map(|h| h.worker) == Some(*holder) {
+                    self.waiting.told = Some(*holder);
+                }
             }
             // A yes names it.
             HoldReply::PreVote { refusal: None, .. } => {
                 self.waiting.open.remove(&from);
-                self.waiting.named = Some(from);
+                self.waiting.named = Some((from, round));
             }
             _ => {
                 self.waiting.open.remove(&from);
@@ -106,11 +136,34 @@ impl HoldVoter {
         }
     }
 
-    /// The pre-vote of `from` waits no more: it withdrew it, or its link
-    /// to this voter closed. A member named is named no more.
-    pub fn withdraw(&mut self, from: WorkerId) {
-        self.waiting.open.remove(&from);
-        if self.waiting.named == Some(from) {
+    /// The link to `from` closed: its pre-vote waits no more, and it is
+    /// named no more.
+    pub fn link_closed(&mut self, from: WorkerId) {
+        self.withdraw(
+            from,
+            RoundId {
+                incarnation: u64::MAX,
+                seq: u64::MAX,
+            },
+        );
+    }
+
+    /// `from` withdrew at `round`: a pre-vote of that round or an older one
+    /// waits no more, and one that named it names it no more.
+    pub fn withdraw(&mut self, from: WorkerId, round: RoundId) {
+        if self
+            .waiting
+            .open
+            .get(&from)
+            .is_some_and(|&(r, _)| r <= round)
+        {
+            self.waiting.open.remove(&from);
+        }
+        if self
+            .waiting
+            .named
+            .is_some_and(|(n, r)| n == from && r <= round)
+        {
             self.waiting.named = None;
         }
     }
@@ -120,7 +173,7 @@ impl HoldVoter {
     /// grant. Call it after every change of the voter's state, verdicts and
     /// lifetimes included, and after [`withdraw`](Self::withdraw).
     pub fn due(&mut self) -> Option<(WorkerId, HoldReply)> {
-        if self.waiting.named.is_some() {
+        if self.waiting.named.is_some() || self.waiting.open.is_empty() {
             return None;
         }
         let open = &self.waiting.open;
@@ -129,14 +182,33 @@ impl HoldVoter {
             .map(|(&w, _)| w)
             .collect();
         if can.is_empty() {
-            return None;
+            return self.retell();
         }
         let best = self.waiting.best(can);
         let (round, _) = self.waiting.open.remove(&best).expect("open");
-        self.waiting.named = Some(best);
+        self.waiting.named = Some((best, round));
         let reply = HoldReply::PreVote {
             round,
             refusal: None,
+            highest: self.durable.highest,
+        };
+        Some((best, reply))
+    }
+
+    /// Tells the best-ranked waiter who holds now, if that changed since
+    /// waiters were last told.
+    fn retell(&mut self) -> Option<(WorkerId, HoldReply)> {
+        let holder = self.holding()?.worker;
+        if self.waiting.told == Some(holder) {
+            return None;
+        }
+        self.waiting.told = Some(holder);
+        let open: Vec<WorkerId> = self.waiting.open.keys().copied().collect();
+        let best = self.waiting.best(open);
+        let (round, _) = self.waiting.open[&best];
+        let reply = HoldReply::PreVote {
+            round,
+            refusal: Some(Refusal::Held { holder }),
             highest: self.durable.highest,
         };
         Some((best, reply))

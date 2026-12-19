@@ -1,0 +1,119 @@
+//! Candidates that wait: they send nothing while nothing changes, the
+//! best-ranked of them gets the hold once it is free, and those that reach
+//! too few voters withdraw, so that the voters never split their naming
+//! among candidates that cannot win.
+
+use super::*;
+
+/// The requests, peer messages and withdrawals that `out` holds.
+fn sent(out: &[Output]) -> usize {
+    out.iter()
+        .filter(|o| !matches!(o, Output::Event(_)))
+        .count()
+}
+
+/// 10 holds; 20 and 30 wait at every voter.
+fn waiting() -> World {
+    let mut w = World::new(&[(10, 0), (20, 1), (30, 2)]);
+    w.rounds(1);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    for c in [20, 30] {
+        assert!(w.cands[&c].is_attempting());
+    }
+    w.take_events();
+    w
+}
+
+#[test]
+fn a_waiting_candidate_sends_nothing_while_nothing_changes() {
+    let mut w = waiting();
+    for _ in 0..1_000 {
+        for c in [20, 30] {
+            let c = w.cands.get_mut(&c).unwrap();
+            assert_eq!(sent(&c.heartbeat()), 0);
+            assert_eq!(sent(&c.resume()), 0);
+        }
+    }
+    for v in [1, 2, 3] {
+        let mut waiting: Vec<WorkerId> = w.voters[&v].waiting().collect();
+        waiting.sort_unstable();
+        assert_eq!(waiting, vec![20, 30], "voter {v}");
+    }
+}
+
+#[test]
+fn the_best_ranked_waiter_has_the_hold_once_it_is_free() {
+    // Released: no heartbeat passes, and the voters answer the waiters.
+    let mut w = waiting();
+    let out = w.cands.get_mut(&10).unwrap().release();
+    w.run(10, out);
+    assert_eq!(w.holders(), vec![(20, token(2))]);
+    // Its holder dead: the same.
+    let mut w = waiting();
+    w.cands.remove(&10);
+    w.verdict(10, Verdict::Dead);
+    assert_eq!(w.holders(), vec![(20, token(2))]);
+    // 30 waits on.
+    assert!(w.cands[&30].is_attempting());
+}
+
+#[test]
+fn a_candidate_that_reaches_too_few_voters_withdraws_and_comes_back() {
+    let mut w = waiting();
+    let out = (w.cands.get_mut(&30).unwrap()).voters_out_of_reach(BTreeSet::from([1, 2]));
+    let withdrawn: BTreeSet<WorkerId> = (out.iter())
+        .filter_map(|o| match o {
+            Output::Withdraw(v, _) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn, BTreeSet::from([1, 2, 3]), "everywhere it waits");
+    w.run(30, out);
+    assert!(w.cands[&30].is_idle());
+    for v in [1, 2, 3] {
+        assert!(!w.voters[&v].waiting().any(|c| c == 30));
+    }
+    // Nothing brings it back but reach: not the heartbeat.
+    assert!(w.cands.get_mut(&30).unwrap().heartbeat().is_empty());
+    assert!(w.cands.get_mut(&30).unwrap().resume().is_empty());
+    let out = (w.cands.get_mut(&30).unwrap()).voters_out_of_reach(BTreeSet::from([1]));
+    assert_eq!(requests(out).len(), 3);
+}
+
+/// Three voters; 10 ranks before 20, and 20 before 30. Voter 1 reaches
+/// only 10; voter 2 reaches 20 and 30; voter 3 reaches only 30. Every voter
+/// names the best waiter it reaches: without the withdrawals, voter 1
+/// names 10, voter 2 names 20 and voter 3 names 30, and nobody ever has a
+/// majority. 10 and 20 reach one voter each, and withdraw: 30 reaches two
+/// and wins.
+#[test]
+fn candidates_that_cannot_win_make_way_for_one_that_can() {
+    let mut w = World::new(&[(9, 0)]);
+    w.rounds(1);
+    assert_eq!(w.holders(), vec![(9, token(1))]);
+    let reaches = [(10, vec![1]), (20, vec![2]), (30, vec![2, 3])];
+    for (c, voters) in &reaches {
+        w.cands.insert(*c, HoldCandidate::new(*c, 1, config(), 0));
+        for v in [1, 2, 3] {
+            if !voters.contains(&v) {
+                w.cut.insert((*c, v));
+            }
+        }
+    }
+    for (c, voters) in &reaches {
+        let gone = [1, 2, 3]
+            .into_iter()
+            .filter(|v| !voters.contains(v))
+            .collect();
+        let out = w.cands.get_mut(c).unwrap().voters_out_of_reach(gone);
+        w.run(*c, out);
+        let out = w.cands.get_mut(c).unwrap().resume();
+        w.run(*c, out);
+    }
+    assert!(w.cands[&10].is_idle() && w.cands[&20].is_idle());
+    assert!(w.cands[&30].is_attempting());
+    // The holder is lost: the voters that reach 30 name it, and it holds.
+    w.cands.remove(&9);
+    w.verdict(9, Verdict::Dead);
+    assert_eq!(w.holders(), vec![(30, token(2))]);
+}

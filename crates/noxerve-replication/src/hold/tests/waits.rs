@@ -52,7 +52,7 @@ fn a_voter_names_the_best_ranked_waiter_once_it_can_grant() {
         assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
         // Nobody else until the one named holds, goes or asks again.
         assert_eq!(v.due(), None);
-        v.withdraw(order[0]);
+        v.link_closed(order[0]);
         let (next, _) = v.due().unwrap();
         assert_eq!(next, order[1]);
     }
@@ -62,7 +62,7 @@ fn a_voter_names_the_best_ranked_waiter_once_it_can_grant() {
 fn a_waiter_whose_link_closes_is_not_named() {
     let mut v = held(None);
     ask(&mut v, &[10, 20]);
-    v.withdraw(10);
+    v.link_closed(10);
     let release = HoldRequest::Release {
         round: r(1),
         token: token(1),

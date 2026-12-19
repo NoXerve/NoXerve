@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod stall;
 mod votes;
 mod waits;
 
@@ -73,22 +74,22 @@ fn lifetime(worker: WorkerId) -> Holder {
 }
 
 fn config() -> HoldConfig {
-    HoldConfig::new([1, 2, 3])
-        .unwrap()
-        .with_scheme(scheme())
-        .with_step(2)
-        .with_retry(3)
-        .with_resend(2)
+    HoldConfig::new([1, 2, 3]).unwrap().with_scheme(scheme())
 }
 
 /// Three voters (1, 2, 3) and some candidates. Every message is delivered
-/// at once, except to and from voters that are down or slow.
+/// at once, except to and from voters that are down or slow. Voters rank
+/// waiting candidates by worker id.
 struct World {
     voters: BTreeMap<WorkerId, HoldVoter>,
     /// Voters to which there is no way.
     down: BTreeSet<WorkerId>,
     /// Voters that do not answer.
     slow: BTreeSet<WorkerId>,
+    /// Take-overs are lost.
+    lose_take_overs: bool,
+    /// Pairs of a candidate and a voter between which there is no way.
+    cut: BTreeSet<(WorkerId, WorkerId)>,
     cands: BTreeMap<WorkerId, HoldCandidate>,
     events: Vec<(WorkerId, HoldEvent)>,
 }
@@ -102,6 +103,8 @@ impl World {
                 .collect(),
             down: BTreeSet::new(),
             slow: BTreeSet::new(),
+            lose_take_overs: false,
+            cut: BTreeSet::new(),
             cands: cands
                 .iter()
                 .map(|&(id, rank)| (id, HoldCandidate::new(id, 1, config(), rank)))
@@ -115,10 +118,13 @@ impl World {
         let mut queue: Vec<(WorkerId, Output)> = out.into_iter().map(|o| (from, o)).collect();
         while !queue.is_empty() {
             let (from, o) = queue.remove(0);
+            if std::env::var("HOLD_TRACE").is_ok() {
+                eprintln!("TRACE {from} {o:?}");
+            }
             let (by, next) = match o {
                 Output::Request(v, _) if self.slow.contains(&v) => continue,
                 Output::Request(v, req) => {
-                    if self.down.contains(&v) {
+                    if self.down.contains(&v) || self.cut.contains(&(from, v)) {
                         // No way to the voter: the links say so.
                         if let Some(c) = self.cands.get_mut(&from) {
                             let out = c.unreachable(v, req.round());
@@ -127,11 +133,21 @@ impl World {
                         continue;
                     }
                     let reply = self.voters.get_mut(&v).unwrap().handle(from, &req);
+                    queue.extend(self.due(v));
                     match self.cands.get_mut(&from) {
                         Some(c) => (from, c.handle(v, sign(v, from, reply))),
                         None => continue,
                     }
                 }
+                Output::Withdraw(v, _) if self.slow.contains(&v) || self.down.contains(&v) => {
+                    continue;
+                }
+                Output::Withdraw(v, round) => {
+                    self.voters.get_mut(&v).unwrap().withdraw(from, round);
+                    queue.extend(self.due(v));
+                    continue;
+                }
+                Output::Peer(_, PeerMessage::TakeOver { .. }) if self.lose_take_overs => continue,
                 Output::Peer(to, msg) => match self.cands.get_mut(&to) {
                     Some(c) => (to, c.handle_peer(from, msg)),
                     None => continue,
@@ -145,12 +161,36 @@ impl World {
         }
     }
 
+    /// The answers that voter `v` owes waiting candidates now, as they
+    /// take them.
+    fn due(&mut self, v: WorkerId) -> Vec<(WorkerId, Output)> {
+        let mut out = Vec::new();
+        if self.slow.contains(&v) || self.down.contains(&v) {
+            return out;
+        }
+        while let Some((to, reply)) = self.voters.get_mut(&v).unwrap().due() {
+            assert!(
+                !self.cut.contains(&(to, v)),
+                "a voter ranks only waiters it reaches"
+            );
+            if let Some(c) = self.cands.get_mut(&to) {
+                let next = c.handle(v, sign(v, to, reply));
+                out.extend(next.into_iter().map(|o| (to, o)));
+            }
+        }
+        out
+    }
+
+    /// Membership's heartbeat at `id`, after which it asks if it wants the
+    /// hold.
     fn tick(&mut self, id: WorkerId) {
-        let out = self.cands.get_mut(&id).unwrap().tick();
+        let c = self.cands.get_mut(&id).unwrap();
+        let mut out = c.heartbeat();
+        out.extend(c.resume());
         self.run(id, out);
     }
 
-    /// `n` rounds: every candidate ticks once per round.
+    /// `n` heartbeats of every candidate.
     fn rounds(&mut self, n: usize) {
         for _ in 0..n {
             let ids: Vec<_> = self.cands.keys().copied().collect();
@@ -181,10 +221,22 @@ impl World {
             .collect()
     }
 
-    /// Tells every voter membership's verdict on `member`.
+    /// Delivers what voter `v` owes waiting candidates now, after a change
+    /// that the test made to it directly.
+    fn owed(&mut self, v: WorkerId) {
+        let due = self.due(v);
+        for (by, o) in due {
+            self.run(by, vec![o]);
+        }
+    }
+
+    /// Tells every voter membership's verdict on `member`, and delivers
+    /// what they owe waiting candidates then.
     fn verdict(&mut self, member: WorkerId, verdict: Verdict) {
-        for v in self.voters.values_mut() {
-            v.verdict(member, verdict);
+        let voters: Vec<WorkerId> = self.voters.keys().copied().collect();
+        for v in voters {
+            self.voters.get_mut(&v).unwrap().verdict(member, verdict);
+            self.owed(v);
         }
     }
 }
@@ -224,7 +276,7 @@ fn refusal(reply: &HoldReply) -> Option<Refusal> {
 }
 
 #[test]
-fn config_checks_the_round_counts() {
+fn config_checks_the_voters() {
     assert_eq!(
         HoldConfig::new(Vec::<WorkerId>::new()),
         Err(Error::NoVoters)
@@ -232,7 +284,6 @@ fn config_checks_the_round_counts() {
     let c = HoldConfig::new([3, 1, 2, 1]).unwrap();
     assert_eq!(c.voters(), &[1, 2, 3]);
     assert_eq!(c.quorum(), 2);
-    assert_eq!(c.with_resend(0).resend(), 1);
 }
 
 #[test]
@@ -256,17 +307,22 @@ fn succession_ranks_every_member_the_same_way() {
 }
 
 #[test]
-fn a_candidate_waits_its_rank_in_rounds() {
+fn a_candidate_asks_at_once_whatever_its_rank() {
     let mut c = HoldCandidate::new(7, 1, config(), 2);
-    for _ in 0..4 {
-        assert!(c.tick().is_empty());
-    }
-    let out = c.tick();
+    assert!(c.heartbeat().is_empty(), "the heartbeat starts nothing");
+    let out = c.resume();
     assert_eq!(out.len(), 3);
     assert!(
         out.iter()
             .all(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. })))
     );
+    assert!(c.resume().is_empty(), "one attempt at a time");
+    // A member that wants nothing, or one attempt, does not ask by itself.
+    for wish in [Wish::Nothing, Wish::Attempt] {
+        let mut c = HoldCandidate::new(7, 1, config(), 0);
+        c.set_wish(wish);
+        assert!(c.resume().is_empty());
+    }
 }
 
 #[test]
@@ -332,8 +388,22 @@ fn a_holder_keeps_the_hold_until_it_lets_go_or_is_declared_dead() {
     w.cands.insert(10, quiet);
     w.take_events();
     act(&mut w, HoldCandidate::confirm);
-    assert_eq!(w.stopped(), vec![(10, StopReason::Superseded)]);
-    assert_eq!(w.holders(), vec![(20, token(2))]);
+    superseded_then_claims(&mut w);
+}
+
+/// 10 stopped, superseded by 20's epoch 2; ranked first, it asks for the
+/// hold again at once, and 20 gives way to it. Nobody holds an older
+/// epoch.
+fn superseded_then_claims(w: &mut World) {
+    let stopped = w.stopped();
+    assert_eq!(stopped[0], (10, StopReason::Superseded));
+    assert!(
+        stopped[1..]
+            .iter()
+            .all(|(id, r)| *id == 20 && matches!(r, StopReason::HandingOver { .. })),
+        "{stopped:?}"
+    );
+    assert!(w.holders().iter().all(|&(_, t)| t >= token(2)));
 }
 
 /// The unconfirmed and confirmed events since the last look, and why holds
@@ -371,7 +441,7 @@ fn holder() -> World {
 fn an_idle_hold_asks_nobody() {
     let mut w = holder();
     for _ in 0..500 {
-        assert!(w.cands.get_mut(&10).unwrap().tick().is_empty());
+        assert!(w.cands.get_mut(&10).unwrap().heartbeat().is_empty());
     }
     assert_eq!(w.holders(), vec![(10, token(1))]);
 }
@@ -758,7 +828,10 @@ fn epochs_grow_from_grant_to_grant() {
         assert_eq!(holders.len(), 1, "round {i}");
         let (who, t) = holders[0];
         tokens.push(t);
-        let out = w.cands.get_mut(&who).unwrap().release();
+        let c = w.cands.get_mut(&who).unwrap();
+        let out = c.release();
+        // The program asks for the hold again.
+        c.set_wish(Wish::Hold);
         w.run(who, out);
     }
     assert!(tokens.windows(2).all(|p| p[0] < p[1]), "{tokens:?}");
@@ -954,6 +1027,7 @@ fn a_handover_without_a_quorum_becomes_a_release_and_the_successor_asks() {
     );
     // Told to ask, 20 is granted a newer epoch once voter 3 is back.
     w.voters.get_mut(&2).unwrap().lifetime(20, 1);
+    w.owed(2);
     w.down.clear();
     w.cands.remove(&10);
     w.rounds(10);
@@ -970,7 +1044,7 @@ fn a_contender_keeps_its_epoch_for_the_handover_it_asks_for() {
     w.cands.insert(30, HoldCandidate::new(30, 1, config(), 0));
     // Two voters answered its pre-vote before they heard 10 was back, and
     // it asks for epoch 2: the one 10 would hand over.
-    let out = w.cands.get_mut(&30).unwrap().tick();
+    let out = w.cands.get_mut(&30).unwrap().resume();
     let mut grants = Vec::new();
     for o in out {
         if let Output::Request(v, HoldRequest::PreVote { round, .. }) = o
@@ -1011,12 +1085,7 @@ fn a_contender_that_gives_up_releases_the_epoch_it_kept() {
     let mut w = World::new(&[(10, 0)]);
     w.rounds(5);
     w.cands.insert(30, HoldCandidate::new(30, 1, config(), 5));
-    let out = loop {
-        let out = w.cands.get_mut(&30).unwrap().tick();
-        if !out.is_empty() {
-            break out;
-        }
-    };
+    let out = w.cands.get_mut(&30).unwrap().resume();
     let mut grants = Vec::new();
     for o in out {
         if let Output::Request(v, HoldRequest::PreVote { round, .. }) = o
@@ -1032,8 +1101,9 @@ fn a_contender_that_gives_up_releases_the_epoch_it_kept() {
     }
     w.run(30, grants);
     assert_eq!(w.holders(), vec![(10, token(1))]);
-    assert!(w.cands[&30].is_idle());
+    assert!(w.cands[&30].is_attempting(), "it asks again, and waits");
     // No longer wanting the hold, it releases the epoch it asked for.
+    w.cands.get_mut(&30).unwrap().set_wish(Wish::Nothing);
     let out = w.cands.get_mut(&30).unwrap().abandon();
     assert!(
         out.iter().any(|o| matches!(
@@ -1126,8 +1196,9 @@ fn a_late_handover_is_taken_once_enough_voters_answered() {
     // names 10, and the attempt waits for voter 3.
     w.down.clear();
     w.slow.insert(3);
+    w.cands.remove(&10);
     let mut c = HoldCandidate::new(30, 1, config(), 0);
-    let asked = c.tick();
+    let asked = c.resume();
     w.cands.insert(30, c);
     w.run(30, asked);
     assert!(w.cands[&30].is_attempting());
@@ -1174,7 +1245,7 @@ fn an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists() {
     // it reads the voters: their answers show the newer epoch, and 30
     // never holds the one handed to it.
     let mut c = HoldCandidate::new(30, 1, config(), 0);
-    let asked = c.tick();
+    let asked = c.resume();
     assert!(c.is_attempting());
     let out = c.handle_peer(
         10,
@@ -1248,16 +1319,17 @@ fn a_successor_away_from_its_handover_clears_it_on_back() {
     let mut w = World::new(&[(10, 0), (20, 1)]);
     w.rounds(3);
     let (_, old) = w.holders()[0];
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    w.run(10, out);
-    assert_eq!(w.voters[&1].holding(), Some(lifetime(30)));
-    w.cands.remove(&10);
-    w.cands
-        .insert(30, HoldCandidate::new(30, 1, config(), 1_000));
-    // 20 asks, is held up by 30, and tells it so with the newest epoch it
-    // knows; 30, idle, releases it, and 20 holds a newer epoch.
+    let mut c30 = HoldCandidate::new(30, 1, config(), 1_000);
+    c30.set_wish(Wish::Nothing);
+    w.cands.insert(30, c30);
     w.take_events();
-    w.rounds(20);
+    // 20 waits, held up by 10. The voters tell it that 30 holds now, and
+    // it tells 30 so with the newest epoch it knows; 30, idle, releases
+    // it, and 20 holds a newer epoch.
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.lose_take_overs = true;
+    w.run(10, out);
+    w.cands.remove(&10);
     assert_eq!(w.holders().len(), 1);
     assert_eq!(w.holders()[0].0, 20);
     assert!(w.holders()[0].1 > next_token(old));
@@ -1722,10 +1794,7 @@ fn an_abandoned_attempt_leaves_no_grant_behind() {
         .into_iter()
         .map(|v| (v, HoldVoter::new()))
         .collect();
-    let mut out = c.tick();
-    while !c.is_attempting() || out.is_empty() {
-        out = c.tick();
-    }
+    let out = c.resume();
     // Pre-votes: every voter would grant.
     for o in out {
         if let Output::Request(v, req) = o {
@@ -1868,15 +1937,29 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
             }
         }
     }
-    // No answer comes back, and then there is no way to the voters.
+    // No answer comes back, and then there is no way to the voters, for
+    // its grant round nor for the release of it that follows.
+    let mut out = Vec::new();
     for v in [1, 2, 3] {
-        c20.unreachable(v, asked);
+        out.extend(c20.unreachable(v, asked));
     }
-    assert!(!c20.is_attempting());
+    for o in out {
+        if let Output::Request(v, req) = o {
+            c20.unreachable(v, req.round());
+        }
+    }
+    assert!(c20.is_releasing(), "a release has no deadline");
+    c20.set_wish(Wish::Nothing);
     w.cands.insert(20, c20);
-    // 10 asks, is held up by 20 at two voters, and tells 20 it is back;
-    // 20's release, asked again, reaches them, and 10 holds.
-    w.rounds(20);
+    // 10 asks, is held up by 20 at two voters, and tells 20 it is back.
+    w.rounds(1);
+    assert!(w.holders().is_empty());
+    // A way to the voters is back: 20's release, asked again, reaches
+    // them, and 10 holds.
+    for v in [1, 2, 3] {
+        let out = w.cands.get_mut(&20).unwrap().voter_back(v);
+        w.run(20, out);
+    }
     assert_eq!(w.holders().len(), 1);
     assert_eq!(w.holders()[0].0, 10);
 }
@@ -1897,15 +1980,16 @@ fn a_minority_of_voters_is_not_enough() {
     w.down.extend([2, 3]);
     w.rounds(50);
     assert!(w.holders().is_empty());
+    // A link to voter 3 opens.
     w.down.remove(&3);
-    w.rounds(20);
+    act(&mut w, |c| c.voter_back(3));
     assert_eq!(w.holders().len(), 1);
 }
 
 #[test]
 fn a_candidate_ignores_foreign_and_repeated_replies() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);
-    let out = c.tick();
+    let out = c.resume();
     let Output::Request(_, HoldRequest::PreVote { round, .. }) = out[0] else {
         panic!()
     };
@@ -1918,7 +2002,7 @@ fn a_candidate_ignores_foreign_and_repeated_replies() {
         c.handle(99, sign(99, 10, yes(round))).is_empty(),
         "not a voter"
     );
-    assert!(
+    assert_eq!(
         c.handle(
             1,
             sign(
@@ -1929,9 +2013,15 @@ fn a_candidate_ignores_foreign_and_repeated_replies() {
                     ..round
                 })
             )
-        )
-        .is_empty(),
-        "other round"
+        ),
+        vec![Output::Withdraw(
+            1,
+            RoundId {
+                seq: round.seq + 7,
+                ..round
+            }
+        )],
+        "another round: withdrawn, as it may name this candidate"
     );
     // Signed by another voter's key, by nobody's, or for another
     // candidate: not counted.
@@ -1948,17 +2038,13 @@ fn a_candidate_ignores_foreign_and_repeated_replies() {
 }
 
 #[test]
-fn unanswered_requests_are_resent() {
+fn an_unanswered_request_goes_out_again_when_its_link_closes() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);
-    assert_eq!(c.tick().len(), 3);
-    assert!(c.tick().is_empty());
-    let again = c.tick();
+    assert_eq!(c.resume().len(), 3);
+    assert!(c.heartbeat().is_empty(), "nothing goes out again by itself");
+    let again = c.link_closed(1);
     let HoldRequest::PreVote { round, .. } = (match &again[..] {
-        [
-            Output::Request(1, r),
-            Output::Request(2, _),
-            Output::Request(3, _),
-        ] => r.clone(),
+        [Output::Request(1, r)] => r.clone(),
         other => panic!("{other:?}"),
     }) else {
         panic!()
@@ -1975,8 +2061,8 @@ fn unanswered_requests_are_resent() {
             },
         ),
     );
-    assert!(c.tick().is_empty());
-    assert_eq!(c.tick().len(), 2, "voter 2 answered");
+    assert!(c.link_closed(2).is_empty(), "voter 2 answered");
+    assert_eq!(c.link_closed(3).len(), 1);
 }
 
 #[test]
@@ -2004,8 +2090,7 @@ fn a_suspected_holder_stops_if_the_voters_granted_another() {
     w.take_events();
     let out = w.cands.get_mut(&10).unwrap().suspected();
     w.run(10, out);
-    assert_eq!(w.stopped(), vec![(10, StopReason::Superseded)]);
-    assert_eq!(w.holders(), vec![(20, token(2))]);
+    superseded_then_claims(&mut w);
 }
 
 #[test]
@@ -2454,7 +2539,8 @@ fn a_holder_takes_its_new_rank() {
         20,
         "two candidates of rank 0: no handover"
     );
-    w.cands.get_mut(&20).unwrap().set_rank(1);
+    let out = w.cands.get_mut(&20).unwrap().set_rank(1);
+    w.run(20, out);
     w.rounds(12);
     assert_eq!(w.holders()[0].0, 10);
 }
@@ -2563,6 +2649,7 @@ mod composite {
         Request(WorkerId, WorkerId, HoldRequest),
         Reply(WorkerId, WorkerId, HoldReply),
         Peer(WorkerId, WorkerId, PeerMessage),
+        Withdraw(WorkerId, WorkerId, RoundId),
     }
 
     #[derive(Clone)]
@@ -2617,8 +2704,28 @@ mod composite {
                 match o {
                     Output::Request(v, req) => self.wire.push(Wire::Request(id, v, req)),
                     Output::Peer(to, msg) => self.wire.push(Wire::Peer(id, to, msg)),
+                    Output::Withdraw(v, round) => self.wire.push(Wire::Withdraw(id, v, round)),
                     Output::Event(e) => out.push(e),
                 }
+            }
+        }
+
+        /// Steps voter `v`, storing what it asks to before its replies
+        /// leave, and puts the replies on the wire, with those that fall
+        /// due then.
+        fn voter(&mut self, v: WorkerId, input: VoterInput) {
+            let voter = self.voters.get_mut(&v).unwrap();
+            let mut o = Vec::new();
+            voter.step(input, &mut o);
+            let mut i = 0;
+            while i < o.len() {
+                if let Some(d) = o[i].store.take() {
+                    voter.step(VoterInput::Stored(d), &mut o);
+                }
+                i += 1;
+            }
+            for VoterOutput { to, reply, .. } in o {
+                self.wire.push(Wire::Reply(v, to, reply));
             }
         }
     }
@@ -2631,7 +2738,8 @@ mod composite {
             let pick = |i: usize| CANDIDATES[i % CANDIDATES.len()];
             match step {
                 Step::Tick(i) if self.wants.contains(&pick(i)) => {
-                    self.candidate(pick(i), CandidateInput::Tick, out)
+                    self.candidate(pick(i), CandidateInput::Heartbeat, out);
+                    self.candidate(pick(i), CandidateInput::Resume, out)
                 }
                 Step::Tick(_) => {}
                 Step::Release(i) => self.candidate(pick(i), CandidateInput::Release, out),
@@ -2657,16 +2765,10 @@ mod composite {
                     let n = self.wire.len();
                     match self.wire.remove(i % n) {
                         Wire::Request(from, v, request) => {
-                            let mut o = Vec::new();
-                            let voter = self.voters.get_mut(&v).unwrap();
-                            voter.step(VoterInput::Request { from, request }, &mut o);
-                            for VoterOutput { to, reply, store } in o {
-                                // The state is stored before the reply leaves.
-                                if let Some(d) = store {
-                                    voter.step(VoterInput::Stored(d), &mut Vec::new());
-                                }
-                                self.wire.push(Wire::Reply(v, to, reply));
-                            }
+                            self.voter(v, VoterInput::Request { from, request });
+                        }
+                        Wire::Withdraw(from, v, round) => {
+                            self.voter(v, VoterInput::Withdraw { from, round });
                         }
                         Wire::Reply(v, to, reply) => {
                             let signed = sign(v, to, reply);
