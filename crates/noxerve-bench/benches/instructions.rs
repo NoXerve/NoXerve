@@ -22,8 +22,8 @@ use std::hint::black_box;
 
 #[library_benchmark]
 #[bench::n_3(args = (3), setup = placement::view)]
-#[bench::n_100(args = (100), setup = placement::view)]
-#[bench::n_1000(args = (1000), setup = placement::view)]
+#[bench::n_30(args = (30), setup = placement::view)]
+#[bench::n_300(args = (300), setup = placement::view)]
 #[bench::n_3000(args = (3000), setup = placement::view)]
 #[bench::n_10000(args = (10000), setup = placement::view)]
 fn place_3(input: (noxerve_placement::GroupSalt, noxerve_placement::View)) -> Vec<u64> {
@@ -62,8 +62,8 @@ type Loaded = (
 
 #[library_benchmark]
 #[bench::n_3(args = (3), setup = placement::loaded)]
-#[bench::n_100(args = (100), setup = placement::loaded)]
-#[bench::n_1000(args = (1000), setup = placement::loaded)]
+#[bench::n_30(args = (30), setup = placement::loaded)]
+#[bench::n_300(args = (300), setup = placement::loaded)]
 #[bench::n_3000(args = (3000), setup = placement::loaded)]
 fn keyed_call(input: Loaded) -> Vec<u64> {
     let chosen = black_box(placement::keyed_call(black_box(&input)));
@@ -74,8 +74,8 @@ fn keyed_call(input: Loaded) -> Vec<u64> {
 
 #[library_benchmark]
 #[bench::n_3(args = (3), setup = placement::loaded)]
-#[bench::n_100(args = (100), setup = placement::loaded)]
-#[bench::n_1000(args = (1000), setup = placement::loaded)]
+#[bench::n_30(args = (30), setup = placement::loaded)]
+#[bench::n_300(args = (300), setup = placement::loaded)]
 #[bench::n_3000(args = (3000), setup = placement::loaded)]
 fn any_call(input: Loaded) -> Option<u64> {
     let chosen = black_box(placement::any_call(black_box(&input)));

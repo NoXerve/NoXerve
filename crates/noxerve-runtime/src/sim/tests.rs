@@ -9,6 +9,7 @@ use super::*;
 use crate::worker::{Functions, Swap};
 use crate::{BlobId, FailureKind, Handover, Law, Reply, Value, Worker, WorkerId};
 
+mod costs;
 mod leaves;
 mod roots;
 

@@ -1,0 +1,145 @@
+# What whole workers cost, counted in the simulated world of the runtime
+# library (crates/noxerve-runtime/src/sim/tests/costs.rs): frames, bytes,
+# messages that follow one another, and syncs, for each operation and for a
+# worker that has nothing to do. A seed fixes every count, so the numbers do
+# not depend on the machine (docs/benchmarks.md).
+#
+# For another branch: gh workflow run costs.yml --ref <branch>. The run's
+# summary lists every count that moved. If that was intended, commit the
+# artifact "costs" of the run as it is. If a known excess is gone, take its
+# reason out of crates/noxerve-runtime/src/sim/tests/costs/promises.rs too.
+name: Costs
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "crates/**"
+      - "Cargo.*"
+      - docs/benchmarks.md
+      - "imgs/growth/**"
+      - .github/workflows/costs.yml
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.*"
+      - docs/benchmarks.md
+      - "imgs/growth/**"
+      - .github/workflows/costs.yml
+  # Nightly: 1,000 workers.
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: Also count 1,000 workers
+        type: boolean
+        default: false
+
+# A newer push to the same branch cancels the run it replaces.
+concurrency:
+  group: costs-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: short
+
+jobs:
+  count:
+    name: Count ${{ matrix.members }} workers
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # 1,000 workers need most of a runner's 16 GB, so one seed counts them.
+      matrix:
+        include: >-
+          ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
+          && '[{"members":"3,30","seeds":"1,2,3,4,5"},{"members":"300","seeds":"1,2,3"},{"members":"1000","seeds":"1"}]'
+          || '[{"members":"3,30","seeds":"1,2,3,4,5"},{"members":"300","seeds":"1,2,3"}]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: costs
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Build
+        run: cargo test --release --locked -p noxerve-runtime --lib --no-run
+      - name: Count
+        env:
+          NOXERVE_COUNT_MEMBERS: ${{ matrix.members }}
+          NOXERVE_COUNT_SEEDS: ${{ matrix.seeds }}
+          NOXERVE_COUNT_TO: ${{ github.workspace }}/runs.json
+        run: |
+          [ -x /usr/bin/time ] || { sudo apt-get update -q && sudo apt-get install -y -q time; }
+          status=0
+          /usr/bin/time -v -o time.txt cargo test --release --locked -p noxerve-runtime --lib \
+            count_costs -- --ignored --nocapture || status=$?
+          grep -E 'Maximum resident|Elapsed' time.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runs-${{ strategy.job-index }}
+          path: runs.json
+          if-no-files-found: error
+          retention-days: 90
+
+  # Holds the counts to their promises and to the committed counts, and the
+  # document to those (crates/noxerve-bench/src/bin/bench-costs.rs).
+  check:
+    name: Growth, limits and tables
+    needs: count
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: costs-check
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: runs-*
+          path: counted
+      - name: Count the rounds after crashes
+        run: cargo run --release --locked -p noxerve-sim -- --members 1000 --only crashes --json counted/crashes.json
+      - name: Check
+        run: |
+          cargo build --release --locked -p noxerve-bench --bin bench-costs
+          runs=()
+          for file in counted/*/runs.json counted/crashes.json; do runs+=(--runs "$file"); done
+          status=0
+          target/release/bench-costs "${runs[@]}" --markdown costs.md || status=$?
+          cat costs.md >> "$GITHUB_STEP_SUMMARY"
+          # What to commit if the change is intended.
+          target/release/bench-costs "${runs[@]}" --write || true
+          exit "$status"
+      # Reported without a limit: a count of real processes, by thread.
+      - name: Wake-ups of an idle worker
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          cargo build --release --locked -p noxerve-bench --bin idle-wakes
+          for of in "--workers 1" "--workers 1 --engine" "--workers 3" "--workers 30"; do
+            echo '```'
+            # shellcheck disable=SC2086
+            target/release/idle-wakes $of --seconds 60
+            echo '```'
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: costs
+          path: |
+            crates/noxerve-bench/counts.json
+            docs/benchmarks.md
+            imgs/growth/*.svg
+          if-no-files-found: error
+          retention-days: 90

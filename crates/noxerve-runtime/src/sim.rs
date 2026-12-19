@@ -47,6 +47,8 @@ use crate::starts::Starts;
 use crate::storage::{Lock, Storage};
 use crate::wire;
 
+mod meter;
+
 /// How long a cut link lasts before it breaks.
 const BREAK: Duration = Duration::from_secs(3);
 
@@ -157,6 +159,8 @@ struct State {
     steps: Vec<Step>,
     /// The frames sent, and their bytes, by the machines at their ends.
     traffic: BTreeMap<(u64, u64), (u64, u64)>,
+    /// Counts what the links carry and the storage writes.
+    meter: meter::Meter,
 }
 
 impl State {
@@ -231,6 +235,7 @@ impl World {
                 rootless: Vec::new(),
                 steps: Vec::new(),
                 traffic: BTreeMap::new(),
+                meter: meter::Meter::default(),
             }),
         }))
     }
@@ -375,7 +380,9 @@ impl World {
         };
         s.running = Some((id, task.home, false));
         let ran = Step::Ran(s.now, id, task.home);
-        s.steps.push(ran);
+        if !s.meter.lean {
+            s.steps.push(ran);
+        }
         drop(s);
         let waker = Waker::from(Arc::new(Wakes {
             id,
@@ -548,6 +555,7 @@ impl Storage for Home {
     fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut s = self.world.lock();
         s.heard(self.id, &format!("wrote {}", path.display()));
+        s.meter.wrote(self.id, self.machine, path, bytes.len());
         let files = s.files.entry(self.machine).or_default();
         files.insert(path.to_path_buf(), bytes.to_vec());
         Ok(())
@@ -563,6 +571,7 @@ impl Storage for Home {
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         let mut s = self.world.lock();
         s.heard(self.id, &format!("renamed {}", from.display()));
+        s.meter.renamed(self.id, self.machine, from, to);
         let files = s.files.entry(self.machine).or_default();
         // A directory is the files below it.
         let below = |f: &PathBuf| f.starts_with(from);
@@ -855,10 +864,13 @@ impl Connection for End {
             let now = s.now;
             let most = s.delay.as_micros() as u64;
             let takes = Duration::from_micros(100 + s.rng.below(most));
-            s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
-            let called = match wire::decode(&frame) {
-                Ok(wire::Frame::Call(c)) => Some((c.function, c.request, c.root, c.mark)),
-                Ok(wire::Frame::Invoke(i)) => {
+            let traced = (!s.meter.lean).then(|| wire::decode(&frame));
+            if traced.is_some() {
+                s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
+            }
+            let called = match traced {
+                Some(Ok(wire::Frame::Call(c))) => Some((c.function, c.request, c.root, c.mark)),
+                Some(Ok(wire::Frame::Invoke(i))) => {
                     Some((format!("{:?}", i.target), i.request, i.root, i.mark))
                 }
                 _ => None,
@@ -870,18 +882,22 @@ impl Connection for End {
                 let what = format!("{now:?}: machine {from} calls {what} on {to}");
                 s.rootless.push(what);
             }
-            let (what, size) = (head_of(&frame), frame.len() as u64);
+            let what = match s.meter.lean {
+                true => "a frame".into(),
+                false => head_of(&frame),
+            };
             let pipe = s.pipes.get_mut(&self.out).expect("a pipe");
             if pipe.ended || pipe.broken {
                 return Err(LinkError::Closed);
             }
             pipe.last = pipe.last.max(now + takes);
-            pipe.frames.push_back((pipe.last, frame));
-            let (home, moved) = (pipe.homes.0, pipe.moved.clone());
+            pipe.frames.push_back((pipe.last, frame.clone()));
+            let (homes, at, moved) = (pipe.homes, pipe.last, pipe.moved.clone());
             let ends = pipe.ends;
             let sent = s.traffic.entry(ends).or_default();
-            *sent = (sent.0 + 1, sent.1 + size);
-            s.heard(home, &format!("sent {what}"));
+            *sent = (sent.0 + 1, sent.1 + frame.len() as u64);
+            s.meter.sent(now, homes, at, &frame);
+            s.heard(homes.0, &format!("sent {what}"));
             moved
         };
         moved.notify_waiters();
