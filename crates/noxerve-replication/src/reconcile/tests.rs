@@ -511,6 +511,30 @@ fn a_write_that_only_lost_members_held_is_missing_without_a_doubt() {
     assert!(new.content().get(&5).is_none());
 }
 
+/// A copy compares with one other at a time, and an exchange that ends, also
+/// by a closed link, makes room for the next.
+#[test]
+fn one_comparison_at_a_time() {
+    let compare = |with, differs| Input::Compare {
+        with,
+        range: Range::all(),
+        differs,
+    };
+    let mut a = Copy::founded(Limits::default());
+    assert_eq!(step(&mut a, compare(2, true)).len(), 1);
+    assert_eq!(step(&mut a, compare(3, true)), []);
+    assert_eq!(step(&mut a, compare(3, false)), []);
+    let equal = Reply {
+        range: Range::all(),
+        body: Body::Equal,
+        covers: Cover::Yes,
+    };
+    step(&mut a, Input::Received(2, Message::Answer(vec![equal])));
+    assert_eq!(step(&mut a, compare(3, true)).len(), 1);
+    step(&mut a, Input::Closed(3));
+    assert_eq!(step(&mut a, compare(2, true)).len(), 1);
+}
+
 /// A worker that is cut off still reads what its copy covers.
 #[test]
 fn a_degraded_worker_reads_what_it_covers() {
