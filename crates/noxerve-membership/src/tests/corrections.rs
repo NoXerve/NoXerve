@@ -165,3 +165,29 @@ fn a_helper_passes_on_the_refutation_that_the_ack_itself_brings() {
     };
     assert_eq!(gossip[0], alive(7, 1));
 }
+
+#[test]
+fn a_correction_and_the_rumor_of_it_take_one_place() {
+    let mut m = with_members(2..=40);
+    // Refuted just now: the rumor of it is still under way, with others.
+    let news = [7, 11, 12, 13].map(|id| alive(id, 1));
+    m.receive(3, gossip(1, news.to_vec()));
+    let reply = answer(&mut m, vec![with(alive(7, 0), Status::Suspect)]);
+    let told = |id| reply.iter().filter(|u| u.id == id).count();
+    assert_eq!([7, 11, 12, 13].map(told), [1; 4], "{reply:?}");
+}
+
+#[test]
+fn an_accusation_still_goes_along_with_the_suspicion() {
+    // The record of a suspect names no accuser, the rumor does: to the
+    // receiver it is a confirmation.
+    let mut m = with_members(2..=40);
+    let accused = Update {
+        accuser: Some(20),
+        ..with(alive(7, 0), Status::Suspect)
+    };
+    m.receive(3, gossip(1, vec![accused.clone()]));
+    let record = with(alive(7, 0), Status::Suspect);
+    let message = m.gossip_after(vec![record.clone()], Some(9));
+    assert!(message.contains(&record) && message.contains(&accused));
+}

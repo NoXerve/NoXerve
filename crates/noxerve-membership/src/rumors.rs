@@ -58,7 +58,8 @@ impl Rumors {
     }
 
     /// Takes up to `max` rumors, `first`'s before all others if there is
-    /// one, and counts the transmission.
+    /// one, and counts the transmission. A rumor that says what `out` holds
+    /// already waits for another message.
     pub(super) fn take(&mut self, max: usize, limit: u32, first: WorkerId, out: &mut Vec<Update>) {
         let mut picked = Vec::with_capacity(max);
         if max > 0
@@ -69,7 +70,7 @@ impl Rumors {
         picked.extend(
             self.queue
                 .iter()
-                .filter(|k| k.3 != first)
+                .filter(|k| k.3 != first && !out.contains(&self.by_id[&k.3].update))
                 .take(max - picked.len())
                 .copied(),
         );
