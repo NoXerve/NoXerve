@@ -5,8 +5,12 @@
 //!
 //! - **Actors.** Three replicas and two or three clients. Each client runs
 //!   a short script of operations ([`Script`]), one at a time; a
-//!   compare-and-set expects the last epoch its client saw. Queries an operation no longer
-//!   waits for are dropped: they change no replica.
+//!   compare-and-set expects the last epoch its client saw. With
+//!   [`EpochModel::restarts`], a client restarts between its operations.
+//!   With [`EpochModel::one_worker`], the clients are one worker, which runs
+//!   several operations at once.
+//!   Queries an operation no longer waits for are dropped: they change no
+//!   replica.
 //! - **Network.** The requests in flight are a set: any of them can be
 //!   handled next, so every order is explored. A replica's reply reaches
 //!   its sender in the same step, which keeps the state space small: a
@@ -20,8 +24,14 @@
 //! - **Faults.** Every loss, duplicate and restart counts against one
 //!   budget, [`EpochModel::faults`]; losses of state count against
 //!   [`EpochModel::amnesia`] too.
-//! - **Bound.** Competing operations can reject each other without end:
-//!   runs stop where an epoch number passes [`EpochModel::max_number`].
+//! - **Bound.** A client whose requests are lost or late can start round
+//!   after round: without fairness, runs stop where an operation starts more
+//!   than [`EpochModel::max_rounds`].
+//! - **Fairness.** With [`EpochModel::delay`], the network may delay a
+//!   message, but not for ever: while it is in flight, the clients take at
+//!   most that many steps of their own (they start an operation, or send
+//!   again). Nothing bounds the rounds of such a run, so a search that
+//!   ends shows that every run ends.
 //!
 //! There is no time: nothing in the counter reads a clock. Real-time order
 //! between operations is the order of their calls and returns in the run.
@@ -31,10 +41,13 @@
 //! - always: the history keeps the counter's laws
 //!   ([`check_epochs`](crate::linearizable::check_epochs));
 //! - always: no replica's epoch goes down;
+//! - always: no ballot is accepted with two epochs;
 //! - always: a replica that lost its state answers only `recovering` until
 //!   it recovered;
 //! - always: a recovered replica holds every epoch completed before its
 //!   recovery started;
+//! - always, with fairness: a run ends only when every operation completed,
+//!   and none starts more than [`EpochModel::max_rounds`] rounds;
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
@@ -42,8 +55,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::epoch::{
-    Epoch, EpochAnswer, EpochClient, EpochOp, EpochOutcome, EpochReplica, EpochReply, EpochRequest,
-    Recovery,
+    Claim, Epoch, EpochAnswer, EpochClient, EpochOp, EpochOutcome, EpochReplica, EpochReply,
+    EpochRequest, Recovery,
 };
 use noxerve_replication::register::Config;
 use stateright::{Model, Property};
@@ -65,6 +78,17 @@ pub enum EpochMutant {
     /// Replies reach the clients without saying that an epoch was adopted
     /// in a recovery: an adopted epoch counts as held.
     CountAdopted,
+    /// Replies reach the clients without the claims they name: no operation
+    /// waits for one that was passed.
+    NoClaims,
+    /// Replies reach the clients with claims that count two rounds, however
+    /// many there were: no operation waits longer for one that is slow.
+    SamePatience,
+    /// A client that restarts keeps its incarnation: its operations share
+    /// their numbers, and may share a ballot.
+    OneIncarnation,
+    /// The operations that one worker runs at once share their numbers.
+    OneNumber,
 }
 
 /// A message in flight.
@@ -127,13 +151,16 @@ pub struct World {
     replicas: Vec<ReplicaNode>,
     clients: Vec<ClientNode>,
     /// Messages in flight, sorted by a hash fixed across runs, no
-    /// duplicates.
-    net: Vec<(u64, Envelope)>,
+    /// duplicates, and the clients' steps since each was sent (0 without
+    /// fairness).
+    net: Vec<(u64, Envelope, u8)>,
     history: Vec<EpochCall>,
     completions: u64,
     faults: u8,
     amnesia: u8,
     regressed: bool,
+    /// A ballot was accepted with two epochs.
+    split: bool,
     answered_while_recovering: bool,
     recovered_short: bool,
 }
@@ -141,14 +168,14 @@ pub struct World {
 impl World {
     fn insert(&mut self, e: Envelope) {
         let k = key(&e);
-        if !self.net.iter().any(|(x, y)| *x == k && *y == e) {
-            let at = self.net.partition_point(|(x, _)| *x < k);
-            self.net.insert(at, (k, e));
+        if !self.net.iter().any(|(x, y, _)| *x == k && *y == e) {
+            let at = self.net.partition_point(|(x, ..)| *x < k);
+            self.net.insert(at, (k, e, 0));
         }
     }
 
     fn remove(&mut self, e: &Envelope) {
-        self.net.retain(|(_, x)| x != e);
+        self.net.retain(|(_, x, _)| x != e);
     }
 
     fn completed_max(&self) -> Epoch {
@@ -163,7 +190,13 @@ impl World {
     }
 
     fn waits_on_nothing(&self, id: WorkerId) -> bool {
-        !self.net.iter().any(|(_, e)| e.from == id || e.to == id)
+        !self.net.iter().any(|(_, e, _)| e.from == id || e.to == id)
+    }
+
+    /// The most rounds an operation that runs has started.
+    fn rounds(&self) -> u64 {
+        let ops = self.clients.iter().filter_map(|c| c.running.as_ref());
+        ops.map(|(_, op)| op.bids()).max().unwrap_or(0)
     }
 }
 
@@ -197,8 +230,21 @@ pub struct EpochModel {
     pub amnesia: u8,
     /// The clients' scripts.
     pub scripts: Vec<Vec<Script>>,
-    /// The largest epoch number explored.
-    pub max_number: u64,
+    /// The most rounds an operation starts: runs stop there, or, with
+    /// fairness, none may start more.
+    pub max_rounds: u64,
+    /// The replicas that are up; the others, a minority, never answer.
+    pub up: usize,
+    /// The most steps of their own that clients take while a message is in
+    /// flight; `None` for any number.
+    pub delay: Option<u8>,
+    /// Each client restarts before each operation, in an incarnation of its
+    /// own, and numbers its operations from the first again. What it sent
+    /// before may still arrive.
+    pub restarts: bool,
+    /// The clients are one worker, which runs the operations of all scripts
+    /// side by side.
+    pub one_worker: bool,
     /// The planted bug.
     pub mutant: EpochMutant,
 }
@@ -215,13 +261,30 @@ impl EpochModel {
             faults,
             amnesia,
             scripts: scripts.into(),
-            max_number: 3,
+            max_rounds: 2,
+            up: REPLICAS.len(),
+            delay: None,
+            restarts: false,
+            one_worker: false,
             mutant: EpochMutant::None,
         }
     }
 
     fn config() -> Config {
         Config::majority(REPLICAS).expect("three replicas")
+    }
+
+    /// Client `c` at `incarnation`. Those of one worker share its id and
+    /// divide the operation numbers.
+    fn new_client(&self, c: usize, incarnation: u64) -> EpochClient {
+        if !self.one_worker {
+            return EpochClient::new(CLIENTS[c], incarnation, Self::config());
+        }
+        let first = match self.mutant {
+            EpochMutant::OneNumber => 1,
+            _ => 1 + 100 * c as u64,
+        };
+        EpochClient::new(CLIENTS[0], incarnation, Self::config()).numbered_from(first)
     }
 
     fn replica(id: WorkerId) -> Option<usize> {
@@ -232,8 +295,9 @@ impl EpochModel {
         CLIENTS.iter().position(|&c| c == id)
     }
 
-    fn send(w: &mut World, from: WorkerId, out: Vec<(WorkerId, EpochRequest)>) {
-        for (to, req) in out {
+    fn send(&self, w: &mut World, from: WorkerId, out: Vec<(WorkerId, EpochRequest)>) {
+        let up = &REPLICAS[..self.up];
+        for (to, req) in out.into_iter().filter(|(to, _)| up.contains(to)) {
             w.insert(Envelope {
                 from,
                 to,
@@ -250,7 +314,7 @@ impl EpochModel {
             Some((_, op)) if op.is_querying() => Some(op.id()),
             _ => None,
         };
-        w.net.retain(|(_, e)| match e.msg {
+        w.net.retain(|(_, e, _)| match e.msg {
             Msg::Request(EpochRequest::Query { id: q }) if e.from == id => Some(q) == current,
             _ => true,
         });
@@ -269,7 +333,7 @@ impl EpochModel {
         node.recovery = Some(rec);
         let floor = w.completed_max();
         w.replicas[r].floor = floor;
-        Self::send(w, REPLICAS[r], out);
+        self.send(w, REPLICAS[r], out);
     }
 
     /// Hands a request to its replica, and the reply back to the sender
@@ -279,17 +343,28 @@ impl EpochModel {
             Msg::Request(req) => {
                 let Some(r) = Self::replica(e.to) else { return };
                 let node = &mut w.replicas[r];
-                let before = node.replica.accepted();
+                let (held, before) = (node.replica.epoch(), node.replica.accepted());
                 let recovering = node.replica.is_recovering();
                 let mut reply = node.replica.handle(e.from, req);
                 if node.replica.accepted() < before {
                     w.regressed = true;
                 }
+                let (epoch, accepted) = (node.replica.epoch(), node.replica.accepted());
+                let same = before == accepted && held != epoch;
                 if recovering && reply.answer != EpochAnswer::Recovering {
                     w.answered_while_recovering = true;
                 }
                 if self.mutant == EpochMutant::NoVoid && Self::client(e.from).is_some() {
                     reply.recovered.clear();
+                }
+                if let EpochAnswer::Query { claim, .. } | EpochAnswer::Rejected { claim, .. } =
+                    &mut reply.answer
+                {
+                    match self.mutant {
+                        EpochMutant::NoClaims => *claim = None,
+                        EpochMutant::SamePatience => *claim = claim.map(|c| Claim { bids: 2, ..c }),
+                        _ => {}
+                    }
                 }
                 if self.mutant == EpochMutant::CountAdopted {
                     match &mut reply.answer {
@@ -300,6 +375,8 @@ impl EpochModel {
                         _ => {}
                     }
                 }
+                let mut replicas = w.replicas.iter().map(|n| &n.replica);
+                w.split |= same || replicas.any(|r| r.accepted() == accepted && r.epoch() != epoch);
                 if !reply_lost {
                     self.deliver(
                         w,
@@ -331,9 +408,9 @@ impl EpochModel {
                         {
                             node.seen = node.seen.max(x);
                         }
-                    } else {
-                        Self::send(w, e.to, out);
                     }
+                    // An operation that is done may still send a store.
+                    self.send(w, e.to, out);
                     Self::prune(w, c);
                 } else if let Some(r) = Self::replica(e.to) {
                     let node = &mut w.replicas[r];
@@ -369,10 +446,9 @@ impl Model for EpochModel {
                     floor: Epoch::ZERO,
                 })
                 .collect(),
-            clients: CLIENTS[..self.scripts.len()]
-                .iter()
-                .map(|&id| ClientNode {
-                    client: EpochClient::new(id, 1, Self::config()),
+            clients: (0..self.scripts.len())
+                .map(|c| ClientNode {
+                    client: self.new_client(c, 1),
                     next: 0,
                     running: None,
                     seen: Epoch::ZERO,
@@ -384,14 +460,21 @@ impl Model for EpochModel {
             faults: self.faults,
             amnesia: self.amnesia,
             regressed: false,
+            split: false,
             answered_while_recovering: false,
             recovered_short: false,
         }]
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        // Fairness: a message that is late enough arrives first.
+        let late = |age: u8| self.delay.is_some_and(|d| age >= d);
+        let step = !w.net.iter().any(|&(.., age)| late(age));
         for (c, node) in w.clients.iter().enumerate() {
             let id = CLIENTS[c];
+            if !step {
+                break;
+            }
             if node.running.is_none() && node.next < self.scripts[c].len() {
                 actions.push(Action::Start(id));
             }
@@ -411,7 +494,7 @@ impl Model for EpochModel {
                 }
             }
         }
-        for (_, e) in &w.net {
+        for (_, e, _) in &w.net {
             actions.push(Action::Deliver(e.clone()));
             if w.faults > 0 {
                 actions.push(Action::Duplicate(e.clone()));
@@ -423,12 +506,26 @@ impl Model for EpochModel {
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
         let mut w = w.clone();
+        if let (Some(_), Action::Start(id) | Action::Resend(id)) = (self.delay, &action)
+            && Self::client(*id).is_some()
+        {
+            for (.., age) in &mut w.net {
+                *age += 1;
+            }
+        }
         match action {
             Action::Start(id) => {
                 let c = Self::client(id)?;
                 let node = &mut w.clients[c];
                 let step = self.scripts[c][node.next];
                 node.next += 1;
+                if self.restarts {
+                    let start = match self.mutant {
+                        EpochMutant::OneIncarnation => 1,
+                        _ => node.next as u64,
+                    };
+                    node.client = self.new_client(c, start);
+                }
                 let (op, out, expected) = match step {
                     Script::Read => {
                         let (op, out) = node.client.read();
@@ -444,13 +541,13 @@ impl Model for EpochModel {
                     }
                 };
                 w.history.push(EpochCall {
-                    maker: id,
+                    maker: if self.one_worker { CLIENTS[0] } else { id },
                     expected,
                     call: 2 * w.completions + 1,
                     ret: None,
                 });
                 w.clients[c].running = Some((w.history.len() - 1, op));
-                Self::send(&mut w, id, out);
+                self.send(&mut w, id, out);
             }
             Action::Deliver(e) => {
                 w.remove(&e);
@@ -475,7 +572,7 @@ impl Model for EpochModel {
                 } else {
                     w.replicas[Self::replica(id)?].recovery.as_ref()?.resend()
                 };
-                Self::send(&mut w, id, out);
+                self.send(&mut w, id, out);
             }
             Action::Restart(id) => {
                 w.faults -= 1;
@@ -503,13 +600,10 @@ impl Model for EpochModel {
         Some(w)
     }
 
-    /// Competing operations can reject each other without end, each round
-    /// with larger epochs: runs stop at a bound on the epochs' numbers.
+    /// Messages that are late for ever can have an operation start round
+    /// after round: without fairness, runs stop at a bound on the rounds.
     fn within_boundary(&self, w: &World) -> bool {
-        w.replicas.iter().all(|r| {
-            let d = r.replica.durable();
-            d.accepted.number <= self.max_number && d.promised.number <= self.max_number
-        })
+        self.delay.is_some() || w.rounds() <= self.max_rounds
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
@@ -518,6 +612,9 @@ impl Model for EpochModel {
                 check_epochs(&w.history).is_ok()
             }),
             Property::always("no replica's epoch goes down", |_, w: &World| !w.regressed),
+            Property::always("no ballot is accepted with two epochs", |_, w: &World| {
+                !w.split
+            }),
             Property::always(
                 "a replica without its state answers nothing",
                 |_, w: &World| !w.answered_while_recovering,
@@ -526,9 +623,20 @@ impl Model for EpochModel {
                 "a recovered replica holds every completed epoch",
                 |_, w: &World| !w.recovered_short,
             ),
+            Property::always(
+                "a run ends only when every operation completed",
+                |m: &Self, w: &World| {
+                    let mut actions = Vec::new();
+                    m.actions(w, &mut actions);
+                    !actions.is_empty() || m.completed(w)
+                },
+            ),
+            Property::always(
+                "no operation starts too many rounds",
+                |m: &Self, w: &World| w.rounds() <= m.max_rounds,
+            ),
             Property::sometimes("every operation completes", |m: &Self, w: &World| {
-                w.history.len() == m.scripts.iter().map(Vec::len).sum::<usize>()
-                    && w.history.iter().all(|c| c.ret.is_some())
+                m.completed(w)
             }),
             Property::sometimes("a compare-and-set swaps", |_, w: &World| {
                 w.history
@@ -551,6 +659,12 @@ impl Model for EpochModel {
 }
 
 impl EpochModel {
+    /// Whether every operation of every script completed.
+    fn completed(&self, w: &World) -> bool {
+        w.history.len() == self.scripts.iter().map(Vec::len).sum::<usize>()
+            && w.history.iter().all(|c| c.ret.is_some())
+    }
+
     /// A one-line description of a state, for counterexamples.
     pub fn describe(&self, w: &World) -> String {
         let replicas: Vec<String> = w

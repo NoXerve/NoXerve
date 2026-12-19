@@ -58,7 +58,7 @@ pub use relay::{
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -635,6 +635,10 @@ pub struct EpochValue {
     pub maker: WorkerId,
     /// The maker's incarnation.
     pub incarnation: u64,
+    /// The maker's operation, numbered within the incarnation. State stored
+    /// before epochs named it reads as 0.
+    #[serde(default)]
+    pub op: u64,
 }
 
 /// A request to an epoch counter's replica.
@@ -658,6 +662,11 @@ pub enum EpochRequest {
         id: RegisterId,
         /// The ballot.
         ballot: EpochValue,
+        /// The largest epoch number the operation had seen when it began to
+        /// contend.
+        since: u64,
+        /// The rounds it has started, with this one.
+        bids: u64,
     },
     /// "Hold `epoch` if it is larger than yours", under `ballot`.
     Store {
@@ -680,6 +689,17 @@ pub struct Recovered {
     pub incarnation: u64,
 }
 
+/// The claim of the round an epoch counter's replica promised last: its
+/// operation goes before those that began later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EpochClaim {
+    /// The prepare's `since`.
+    pub since: u64,
+    /// The prepare's `bids`.
+    pub bids: u64,
+}
+
 /// What an epoch counter's replica answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
@@ -696,6 +716,10 @@ pub enum EpochAnswer {
         adopted: bool,
         /// The promise.
         promised: EpochValue,
+        /// What the round that `promised` belongs to claims, from its
+        /// operation's second round on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim: Option<EpochClaim>,
     },
     /// It promised; the epoch it accepted last, and its ballot.
     Promise {
@@ -711,6 +735,9 @@ pub enum EpochAnswer {
     Rejected {
         /// Its promise.
         above: EpochValue,
+        /// The same for `above`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim: Option<EpochClaim>,
     },
     /// It accepted the epoch under the ballot.
     Stored {},

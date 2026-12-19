@@ -47,6 +47,8 @@
 //! to the watches whose prefix they fall under.
 
 mod convert;
+#[cfg(test)]
+mod fence_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -147,8 +149,9 @@ pub(crate) struct Replicas {
     /// Per register key: the replica set of this worker's last operation on
     /// it, and the largest epoch number it knows.
     fences: Mutex<BTreeMap<(String, Vec<u8>), Fence>>,
-    /// One increment at a time: an epoch's maker must not run two.
-    increments: tokio::sync::Mutex<()>,
+    /// Per register key whose replica set changed, the turn of the increment
+    /// that fences it: the operations that wait for one share it.
+    fencing: Mutex<BTreeMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
     /// This worker lost the state of its counter replicas: each one
     /// recovers before it answers.
     amnesia: AtomicBool,
@@ -251,7 +254,7 @@ impl Replicas {
             reads: Mutex::new(BTreeMap::new()),
             next: AtomicU64::new(0),
             fences: Mutex::new(BTreeMap::new()),
-            increments: tokio::sync::Mutex::new(()),
+            fencing: Mutex::new(BTreeMap::new()),
             amnesia: AtomicBool::new(false),
             recovering: Mutex::new(BTreeSet::new()),
             dir: OnceLock::new(),
@@ -1424,21 +1427,49 @@ impl Replicas {
         deadline: Deadline,
     ) -> Result<u64, Failure> {
         let k = (name.to_string(), key.to_vec());
-        let set = config.replicas().to_vec();
-        let known = self.fences.lock().expect("fences lock").get(&k).cloned();
-        let epoch = match known {
-            Some((last, epoch)) if last == set => return Ok(epoch),
-            None => 0,
-            Some((_, epoch)) => {
-                let made = self.increment(mesh, name, key, config, deadline).await?;
-                epoch.max(made.number)
-            }
+        let increment = self.increment(mesh, name, key, config, deadline);
+        self.fence_by(k, config.replicas().to_vec(), increment)
+            .await
+    }
+
+    /// As [`fence`](Self::fence), with the increment to run if one is
+    /// needed. The operations that wait for an increment of one key take
+    /// turns, and one that finds it made when its turn comes makes none.
+    async fn fence_by(
+        &self,
+        k: RegisterKey,
+        set: Vec<WorkerId>,
+        increment: impl Future<Output = Result<Epoch, Failure>>,
+    ) -> Result<u64, Failure> {
+        if let Some(epoch) = self.fenced(&k, &set) {
+            return Ok(epoch);
+        }
+        let turn = {
+            let mut fencing = self.fencing.lock().expect("fencing lock");
+            fencing.entry(k.clone()).or_default().clone()
         };
+        let _turn = turn.lock().await;
+        // Another operation may have made the increment meanwhile.
+        if let Some(epoch) = self.fenced(&k, &set) {
+            return Ok(epoch);
+        }
+        let result = increment.await.map(|made| {
+            let mut fences = self.fences.lock().expect("fences lock");
+            let entry = fences.entry(k.clone()).or_insert((set.clone(), 0));
+            entry.0 = set;
+            entry.1 = entry.1.max(made.number);
+            entry.1
+        });
+        self.fencing.lock().expect("fencing lock").remove(&k);
+        result
+    }
+
+    /// The epoch number for operations on `k`, if its replica set is the one
+    /// of this worker's last operation on it, or this is the first.
+    fn fenced(&self, k: &RegisterKey, set: &[WorkerId]) -> Option<u64> {
         let mut fences = self.fences.lock().expect("fences lock");
-        let entry = fences.entry(k).or_insert((set.clone(), 0));
-        entry.0 = set;
-        entry.1 = entry.1.max(epoch);
-        Ok(entry.1)
+        let (last, epoch) = fences.entry(k.clone()).or_insert((set.to_vec(), 0));
+        (last == set).then_some(*epoch)
     }
 
     /// Increments the epoch counter of `key` of `name` on `config`'s
@@ -1451,12 +1482,8 @@ impl Replicas {
         config: &register::Config,
         deadline: Deadline,
     ) -> Result<Epoch, Failure> {
-        let _one = self.increments.lock().await;
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        // Rounds contend as the register's do: by placement's ranking.
-        let ranking = self.ranking(mesh, name, key, config.replicas());
         let (mut op, out) = EpochClient::new(self.me, self.incarnation, config.clone())
-            .with_ranking(ranking)
             .numbered_from(op_no)
             .increment();
         let (tx, mut replies) = mpsc::unbounded_channel();

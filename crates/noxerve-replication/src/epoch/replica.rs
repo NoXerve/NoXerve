@@ -3,7 +3,7 @@
 
 use noxerve_placement::WorkerId;
 
-use super::{Epoch, EpochAnswer, EpochReply, EpochRequest};
+use super::{Claim, Epoch, EpochAnswer, EpochReply, EpochRequest};
 use crate::Incarnation;
 
 /// What a replica must keep on stable storage, and store before a reply
@@ -58,6 +58,10 @@ pub struct EpochReplica {
     incarnation: Incarnation,
     durable: EpochDurable,
     recovering: bool,
+    /// The claim under the ballot it promised last, if that round makes
+    /// one. Not stored: it orders rounds, and what the replica accepts does
+    /// not depend on it.
+    claim: Option<Claim>,
 }
 
 impl EpochReplica {
@@ -76,6 +80,7 @@ impl EpochReplica {
             incarnation,
             durable,
             recovering: false,
+            claim: None,
         }
     }
 
@@ -87,6 +92,7 @@ impl EpochReplica {
             incarnation,
             durable: EpochDurable::default(),
             recovering: true,
+            claim: None,
         }
     }
 
@@ -120,6 +126,13 @@ impl EpochReplica {
         self.recovering = false;
     }
 
+    /// The claim under the ballot it promised last, if that round makes
+    /// one. It stands when this replica accepts the ballot: the round is
+    /// done when a write quorum has, which one replica cannot tell.
+    pub fn claim(&self) -> Option<Claim> {
+        self.claim
+    }
+
     /// Handles a request from worker `from` and returns the reply. If
     /// [`durable`](Self::durable) changed, store it before sending the
     /// reply.
@@ -138,46 +151,67 @@ impl EpochReplica {
         if self.recovering {
             return EpochAnswer::Recovering;
         }
-        let d = &mut self.durable;
         match request {
-            EpochRequest::Query { .. } => EpochAnswer::Query {
-                epoch: d.epoch,
-                accepted: d.accepted,
-                adopted: d.adopted,
-                promised: d.promised,
-            },
+            EpochRequest::Query { .. } => self.report(),
             EpochRequest::Recover { id } => {
-                d.record(from, id.incarnation);
-                EpochAnswer::Query {
+                self.durable.record(from, id.incarnation);
+                self.report()
+            }
+            EpochRequest::Prepare {
+                ballot,
+                since,
+                bids,
+                ..
+            } => {
+                // A ballot names its operation: an equal one is the same
+                // round, which asks again, and its promise stands.
+                if ballot < self.durable.promised {
+                    return self.rejected();
+                }
+                let d = &mut self.durable;
+                d.promised = ballot;
+                self.claim = (bids > 1).then_some(Claim {
+                    ballot,
+                    since,
+                    bids,
+                });
+                EpochAnswer::Promise {
                     epoch: d.epoch,
                     accepted: d.accepted,
                     adopted: d.adopted,
-                    promised: d.promised,
                 }
             }
-            EpochRequest::Prepare { ballot, .. } => {
-                if ballot > d.promised {
-                    d.promised = ballot;
-                    EpochAnswer::Promise {
-                        epoch: d.epoch,
-                        accepted: d.accepted,
-                        adopted: d.adopted,
-                    }
-                } else {
-                    EpochAnswer::Rejected { above: d.promised }
-                }
-            }
-            EpochRequest::Store { ballot, .. } if ballot < d.promised => {
-                EpochAnswer::Rejected { above: d.promised }
-            }
-            // Accepting under a ballot promises it too.
+            EpochRequest::Store { ballot, .. } if ballot < self.durable.promised => self.rejected(),
+            // Accepting under a ballot promises it too, and a larger one
+            // passes the round promised last.
             EpochRequest::Store { epoch, ballot, .. } => {
+                self.claim = self.claim.filter(|c| c.ballot == ballot);
+                let d = &mut self.durable;
                 d.promised = ballot;
                 d.accepted = ballot;
                 d.epoch = epoch;
                 d.adopted = false;
                 EpochAnswer::Stored
             }
+        }
+    }
+
+    fn rejected(&self) -> EpochAnswer {
+        EpochAnswer::Rejected {
+            above: self.durable.promised,
+            claim: self.claim,
+        }
+    }
+
+    /// The answer to a query.
+    fn report(&self) -> EpochAnswer {
+        let d = &self.durable;
+        EpochAnswer::Query {
+            epoch: d.epoch,
+            accepted: d.accepted,
+            adopted: d.adopted,
+            promised: d.promised,
+            claim: self.claim,
         }
     }
 }

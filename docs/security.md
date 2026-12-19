@@ -116,6 +116,7 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 | Gap | What can go wrong today | Task |
 |---|---|---|
 | Byzantine workers are convicted but not evicted | A voter that signs two votes in one epoch is convicted by the proof it signed (`an_equivocating_voter_is_convicted`), but keeps its place in views and its credentials | Hardening: eviction |
+| An epoch counter trusts the ballots and claims of its proposers | A prepare with the largest possible number blocks an epoch counter for good, since no later ballot can go above it. A false claim that passes the check of claims holds each other operation up for at most `√n + 1` polls, with `n` its ballot's number, but a worker can choose a large `n`, and claim again and again. The counter relies on its proposers keeping the rules | Hardening: eviction |
 | No state can be declared `byzantine` | A replica that lies inside a quorum can break what that quorum decides, by signing the proof of it | Hardening: `byzantine` declarations |
 | A hold voter whose data directory is present but lost its state votes from nothing | It may help grant an epoch it granted before, to a second holder | Hardening: hold voters that lost their state recover |
 | Two sets for one key or one hold | A key first used on both sides of a partition, or a hold whose voter set is chosen from different views, can have two sets whose majorities do not meet ([protocol.md, section 13](protocol.md#13-open-questions), item 26) | Hardening: one set per key and per hold |

@@ -16,26 +16,31 @@ use noxerve_check::bus::{self, Bus, Params};
 /// still fail ([`a_planted_bug_is_found`]).
 const ONCE: &[(&str, &str, &[u64])] = &[
     (
-        "never-yield",
-        "two epoch rounds passed each other's ballots hundreds of times: neither yielded",
-        &[20804061086],
+        "ignores-claims",
+        "an epoch counter operation starved while others kept starting new ones",
+        &[100007, 100034, 100052, 100061],
+    ),
+    (
+        "ballot-without-operation",
+        "two operations of one worker stored two epochs under one ballot",
+        &[100000, 100001, 100010, 100015],
     ),
     (
         "heeds-older-refusal",
         "a holder stopped on a refusal of its own older confirm",
-        &[101436, 103484, 106904, 108127],
+        &[101436, 101469, 102019, 105578],
     ),
     (
         "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
-        &[100164, 100388, 100477, 101930],
+        &[100003, 100090, 100136, 100241],
     ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. About one seed in thirty finds it.
-const MISSED_GRANT: &[u64] = &[43, 44, 62];
+/// protocol as it is passes. About one seed in twenty finds it.
+const MISSED_GRANT: &[u64] = &[38, 47, 58];
 
 #[test]
 fn seeds_pass() {

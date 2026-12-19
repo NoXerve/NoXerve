@@ -483,13 +483,33 @@ Each round decides afresh: a value an operation stored again on a minority may b
 
 Code: [`epoch`](../crates/noxerve-replication/src/epoch.rs). An epoch counter is a runtime primitive ([foundations.md, R10](foundations.md#r10-epoch-counter)); services do not declare one.
 
-An epoch counter is a monotone counter whose values are epochs `(number, maker, incarnation)`: the maker is the worker that made the epoch, the incarnation names the maker's start. It runs the register's machinery with epochs as ballots: every change of value is a round of single-value Paxos, as in a register's compare-and-set, and a new value is the round's own ballot. A replica keeps the epoch it accepted last, the ballot it accepted it under, and its promise; the counter's value is the epoch accepted under the largest ballot.
+An epoch counter is a monotone counter whose values are epochs `(number, maker, incarnation, op)`: the maker is the worker that made the epoch, the incarnation names the maker's start, and `op` its operation. Epochs grow, but not always by one: a sink compares them, and never counts on the next number. It runs the register's machinery with epochs as ballots: every change of value is a round of single-value Paxos, as in a register's compare-and-set, and a new value is the round's own ballot. A replica keeps the epoch it accepted last, the ballot it accepted it under, and its promise; the counter's value is the epoch accepted under the largest ballot.
 
 - **`read`** asks a read quorum what it accepted, and stores the value again under its ballot on a write quorum unless a write quorum already reported that ballot.
-- **`increment`** asks a read quorum for its ballots and promises, then prepares the ballot `(n + 1, me, my incarnation)`, where `n` is the largest number reported, and stores it as the new value. It needs the prepare: a store under a ballot that no quorum promised could pass a compare-and-set of a smaller ballot that runs at the same time, and both would take effect.
+- **`increment`** asks a read quorum for its ballots and promises, then prepares the ballot `(n + 1, me, my incarnation, my operation)`, where `n` is the largest number reported, and stores it as the new value. It needs the prepare: a store under a ballot that no quorum promised could pass a compare-and-set of a smaller ballot that runs at the same time, and both would take effect.
 - **`advance_if(expected)`** is a compare-and-set: a round that moves the counter to its ballot if the counter holds `expected`, and otherwise reports the epoch it found.
 
-A worker runs one increment or compare-and-set of a counter at a time, so its next one reads its last one and an epoch is never made twice. Increments that complete one after another return growing epochs, and a read sees every increment that completed before it started. Only a side of a partition with a quorum completes anything.
+An epoch names the one operation that may make it, or use it as a ballot, so an epoch is never made twice and no two rounds share a ballot. This rests on every start of a worker having an incarnation of its own. A worker may run several operations of a counter at once. Increments that complete one after another return growing epochs, and a read sees every increment that completed before it started. Only a side of a partition with a quorum completes anything.
+
+**Contention.** Rounds that reject each other could do so for ever, and an operation of a slow worker could be passed for ever. So the operation that contends for longer goes first:
+
+- An operation remembers the largest number it saw when it began. From its second round on it **claims** the counter: its prepares carry that number and the count of its rounds, and a replica names the claim of the round it promised last in its answers.
+- An operation that finds a claim older than its own waits until a write quorum accepted the claim's ballot or a larger one. A poll is one `query` that a read quorum answered, sent once per tick of the waiting operation's own loop (every 300 ms in the runtime library), so it is the waiting worker that counts, and how slowly others poll does not matter. An operation gives a claim up after 3 polls, and one poll more for each further round of the claimant: a slow worker gets its turn, and one that stopped costs each operation at most one such wait, however many rounds that operation makes.
+- An operation that finds several older claims waits for each in turn, the oldest first. A round is two messages long, and passing the `k`-th round of the operation that goes first takes `k + 1` ticks of another worker. So if a message takes at most `d` ticks, that operation completes in `2d` rounds at most, or in its first if nobody contends.
+- The `k`-th round of an operation takes a ballot `k²` above the largest number seen, so that a slow worker still gets above the rounds that start meanwhile.
+
+Numbers only grow, so only finitely many operations go before any one, and each completes while a quorum answers. Claims decide when an operation starts a round and never what a replica accepts, so every other law holds without them. The counter relies on its proposers keeping these rules, for ballots and claims alike. A claim whose round count does not fit its ballot (its `k` rounds must have leapt at least `k²`) is false, and everyone ignores it. No clock decides anything, and an operation that nobody contends with sends no message more.
+
+What contention costs, in a simulation with 3 replicas where 3 % of the messages take up to 400 ms and the others up to 5 ms, and every worker starts its next increment at most 50 ms after the last (`measured_contention` in [`tests/epoch_contention.rs`](../crates/noxerve-replication/tests/epoch_contention.rs)):
+
+| Contending workers | Messages per increment | Most increments that passed one | Most rounds of one |
+|---|---|---|---|
+| 1 | 18 | 0 | 1 |
+| 3 | 24 | 8 | 3 |
+| 30 | 81 | 50 | 12 |
+| 300 | 515 | 381 | 96 |
+
+A pass is an increment that started after another one and completed before it. If the worker whose claim goes first stops for good, the others pay nothing that can be measured: 80 messages per increment with 30 workers, and 537 with 300.
 
 ```mermaid
 sequenceDiagram
@@ -499,18 +519,18 @@ sequenceDiagram
     participant R3 as replica 3
     C->>R1: query
     C->>R2: query
-    R1-->>C: accepted (4, 20, 1)
-    R2-->>C: accepted (3, 30, 2)
-    Note over C: ballot (5, 10, 7)
-    C->>R1: prepare (5, 10, 7)
-    C->>R3: prepare (5, 10, 7)
+    R1-->>C: accepted (4, 20, 1, 6)
+    R2-->>C: accepted (3, 30, 2, 9)
+    Note over C: ballot (5, 10, 7, 3)
+    C->>R1: prepare (5, 10, 7, 3)
+    C->>R3: prepare (5, 10, 7, 3)
     R1-->>C: promise
     R3-->>C: promise
-    C->>R1: store (5, 10, 7)
-    C->>R3: store (5, 10, 7)
+    C->>R1: store (5, 10, 7, 3)
+    C->>R3: store (5, 10, 7, 3)
     R1-->>C: stored
     R3-->>C: stored
-    Note over C: increment returns (5, 10, 7)
+    Note over C: increment returns (5, 10, 7, 3)
 ```
 
 **Replicas that lose their state.** A replica stores its epoch, ballot and promise and the recoveries it recorded before the reply that follows from a change. One that restarts with them goes on at once. One that lost them answers `recovering` until it has read enough other replicas that every quorum includes one of them (with majorities, a majority of the whole set), and takes the epoch accepted under the largest ballot and the largest promise among them. It marks that epoch as adopted, and says so in its answers until it accepts an epoch itself: before it lost its state, it may have promised a larger ballot that it had accepted nothing, so an operation does not count an adopted epoch among the answers that show a write quorum holds it. Each replica it reads records the incarnation it recovered in, and every reply names the replica's incarnation and the recoveries it recorded. An operation drops an answer from an incarnation older than a recovery it learns of: that answer may have counted for a store the recovery did not see. So an epoch stored on a quorum stays on a quorum as long as fewer than a quorum of replicas lose their state at once. In the runtime library, a worker with a data directory never loses its counters; a worker without one recovers each counter replica before it answers for it if the group knew it before this start, and otherwise starts at zero.
@@ -693,7 +713,7 @@ Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering 
 
 | Request | Carries | Answer |
 |---|---|---|
-| `Query` | request id | `Query` with the epoch accepted last, its ballot, whether it was adopted in a recovery, and the promise, or `Recovering` |
+| `Query` | request id | `Query` with the epoch accepted last, its ballot, whether it was adopted in a recovery, the promise and its claim, or `Recovering` |
 | `Recover` | request id, with the recovering replica's incarnation | the same, after recording the recovery |
 | `Prepare` | request id, ballot | `Promise` with the epoch accepted last, its ballot and whether it was adopted, `Rejected`, or `Recovering` |
 | `Store` | request id, epoch, ballot | `Stored`, `Rejected`, or `Recovering` |
@@ -756,6 +776,7 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 
 - **`map`:** property tests (proptest) check that merge is commutative, associative and idempotent, over entries with and without premises; that the incremental digest equals one computed from scratch; that the delta for a peer's digest brings that peer up to the merged state; and that replicas converge after any mix of writes that name premises and writes that name none, with lost, duplicated and reordered deltas followed by anti-entropy. Unit tests check that the news of a newer register value wins though its writer merged less, that the same news written without its premise loses, that a write made from an older value is superseded and changes nothing, and that a write that names no premise takes the premise held. `tests/mixing.rs` runs the configuration change of `examples/challenges` against real register replicas: a worker cut off from the map while five changes were made writes the next version's news with a counter far below theirs, and every replica ends with it, after the news is delivered and after anti-entropy; a worker whose read is older than the news it holds is told its write was superseded; and two changes whose news cross converge on the later version in either order of delivery. `spec/vectors/map.json` fixes entry hashes with premises, the order of entries and the outcomes of writes.
 - **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
+- **Epoch counter:** unit tests for every rule above; a property test for each law, with lost, reordered and duplicated messages, restarts and recoveries, and for the last one a network that heals; and a simulation of contention without end, with 2 to 20 workers on 3 or 5 replicas, slow messages, a worker whose messages always take 50 to 300 ms, and one that stops for good while its claim goes first: every other worker completes one operation after the other, and none is passed more often than a bound. The counter is also model checked and runs on the seeded simulation bus (see [foundations.md](foundations.md#how-the-laws-are-tested)). `spec/vectors/epoch.json` fixes a replica's answers.
 - **`hold`:** unit tests for every rule above, driven by rounds alone: a candidate waits its rank in rounds, a vote counts however late it comes, an attempt ends once too few voters can be reached, a holder keeps the hold until it lets go or is declared dead, a holder cut off from the voters stops after its rounds, a voter grants another candidate only after a release, a death or a new lifetime, a vote changes nothing until it is stored, any stored token, whatever its sequence, yields the next epoch, a voter that missed the grant takes the confirm as the grant, and a holder ignores a refusal of its own older confirm. A property test sends a voter random pre-votes, grants, confirms, releases and verdicts, with restarts in between, and checks that it never grants one token twice, never lowers its token or version, changes nothing on a pre-vote or before it stores, and grants over a holder that has not let go only once that holder's lifetime is over, or to the successor its holder named. Signed statements have unit tests with real Ed25519 keys: votes and answers verify under their key alone, strict verification refuses keys of small order, a certificate needs a majority of distinct valid voters, two certificates for one epoch prove the voters in both, and the fence takes only certified epochs and catches equivocation. Whole workers in one thread, on a virtual clock, check that a hold handed over stays where the program put it, also when an earlier handover's message arrives late, and that it returns to the worker that wants it when the program of the one it goes to gave up meanwhile. They also check that an attempt waits for voters whose disks take many times longer than a round, with 3, 5 and 30 workers and as many voters down as a majority can spare; that it reaches voters through another worker; that it ends when no majority can be reached; that it goes on when it is told other voters; and that a contender whose links fail for a while goes on by itself and keeps its place. Not covered: a worker that keeps its link open and does not answer, for which an attempt waits. The hold is also model checked, with a voter that signs anything and a forger that makes certificates up, and runs with `register` on a seeded simulation bus with adversarial pacing that requires progress once a majority heals, with planned handovers, a lying server and forged certificates (see [foundations.md](foundations.md#how-the-laws-are-tested)). `spec/vectors/hold.json` fixes the signed bytes, certificates, proofs and a fence's answers.
 - **Hold voters' stored state:** a voter whose write fails keeps its old state and answers `recovering`; a slow write holds its answer and the voter's next decision, but no async thread; a voter without storage answers `recovering`; a stored state that does not say whether its holder released is read as released.
 - **`hold` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the epochs it sees never go down and that each token belongs to one worker; the first-ranked worker ends with the hold; an attempt the voters refuse while the holder keeps the hold is granted the next epoch as soon as the holder releases it; a handover gives the hold to the named worker, which was not contending; a holder whose worker stops is replaced once membership declares it gone; a holder that observes a newer epoch stops; a voter that signs votes for two holders of one epoch is convicted by every worker, which keeps the proof on disk; an assigned hold stays on the first candidate and moves to the next under the next epoch when it leaves; a machine hold has one instance per node, whose certificate another node's fence refuses; every certificate a test sees passes a `Fence` over the voters' keys. Workers restarted with their data directories keep their pinned set and grant at once, a newer epoch than any before; workers without one answer `recovering`. No test bounds how long anything takes. `examples/hold` runs three processes, kills the holder, and checks from what they print that a new holder appears under a newer epoch, that each epoch has one holder, and that each process holds ever newer epochs.
