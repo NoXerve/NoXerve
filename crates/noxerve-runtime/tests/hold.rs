@@ -206,12 +206,13 @@ async fn one_holder_per_epoch(n: usize) {
     }
     contenders.join_next().await.unwrap().unwrap().unwrap();
     let a = index(order[0]);
-    until("the first-ranked worker holds", || {
-        holds[a].held().is_some()
-    })
-    .await;
+    // Its own call returns before the others are dropped: a hold that came
+    // for a dropped call alone is let go.
+    let first = tokio::time::timeout(Duration::from_secs(60), holds[a].acquire())
+        .await
+        .expect("the first-ranked worker holds")
+        .unwrap();
     contenders.abort_all();
-    let first = holds[a].held().unwrap();
     tokens.push(first);
     until("the recorder sees the first tenure", || recorder.saw(first)).await;
     for (i, hold) in holds.iter().enumerate() {
