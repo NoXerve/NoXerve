@@ -76,8 +76,19 @@ impl HoldVoter {
     /// Ranks waiting candidates by the succession order of the hold `name`
     /// in a group with salt `salt`.
     pub fn with_ranking(mut self, salt: GroupSalt, name: &[u8]) -> Self {
-        self.waiting.ranking = Some((salt, name.to_vec()));
+        self.rank_by(salt, name);
         self
+    }
+
+    /// Ranks waiting candidates by the succession order of the hold `name`
+    /// in a group with salt `salt`, from now on.
+    pub fn rank_by(&mut self, salt: GroupSalt, name: &[u8]) {
+        self.waiting.ranking = Some((salt, name.to_vec()));
+    }
+
+    /// Whether the voter ranks waiters by a succession order.
+    pub fn is_ranked(&self) -> bool {
+        self.waiting.ranking.is_some()
     }
 
     /// Whether `a` ranks before `b` in the order of the waiters.
@@ -169,10 +180,16 @@ impl HoldVoter {
     }
 
     /// The second answer that is due now, if any: once the voter can grant
-    /// and names nobody, a yes to the best-ranked waiting pre-vote it can
+    /// and names nobody alive, a yes to the best-ranked waiting pre-vote it can
     /// grant. Call it after every change of the voter's state, verdicts and
     /// lifetimes included, and after [`withdraw`](Self::withdraw).
     pub fn due(&mut self) -> Option<(WorkerId, HoldReply)> {
+        // A member named that is dead goes as if its link closed.
+        if let Some((n, _)) = self.waiting.named
+            && self.dead.contains(&n)
+        {
+            self.waiting.named = None;
+        }
         if self.waiting.named.is_some() || self.waiting.open.is_empty() {
             return None;
         }

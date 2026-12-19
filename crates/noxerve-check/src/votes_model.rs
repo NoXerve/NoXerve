@@ -4,8 +4,10 @@
 //! # What is modelled
 //!
 //! - **Time.** There is none. At any moment, any message in flight may
-//!   arrive, or the candidate may take a round ([`HoldCandidate::tick`]). So a
-//!   voter takes any number of the candidate's rounds to answer.
+//!   arrive, or membership's heartbeat may come
+//!   ([`HoldCandidate::heartbeat`]), with the candidate told to go on
+//!   ([`HoldCandidate::resume`]). So a voter takes any number of heartbeats
+//!   to answer.
 //! - **Deaths.** Up to [`VotesModel::deaths`] voters stop for good.
 //! - **Losses.** Up to [`VotesModel::losses`] answers are lost.
 //! - **Cuts.** Up to [`VotesModel::cuts`] times, the candidate is cut off
@@ -140,9 +142,6 @@ impl VotesModel {
         HoldConfig::new([1, 2, 3])
             .expect("three voters")
             .with_scheme(MODEL)
-            .with_step(1)
-            .with_retry(1)
-            .with_resend(1)
     }
 
     fn outputs(w: &mut World, was: bool, out: Vec<Output>) {
@@ -286,7 +285,7 @@ impl Model for VotesModel {
                         let out = w.candidate.handle(e.from, reply);
                         Self::outputs(&mut w, was, out);
                     }
-                    Msg::Peer(_) | Msg::Effect(_) => {}
+                    Msg::Peer(_) | Msg::Effect(_) | Msg::Withdraw(_) => {}
                 }
             }
             Action::Lose(e) => {
@@ -299,7 +298,9 @@ impl Model for VotesModel {
                 let out = if late {
                     w.candidate.abandon()
                 } else {
-                    w.candidate.tick()
+                    let mut out = w.candidate.heartbeat();
+                    out.extend(w.candidate.resume());
+                    out
                 };
                 if self.mutant == Mutant::Deadline {
                     w.age += 1;

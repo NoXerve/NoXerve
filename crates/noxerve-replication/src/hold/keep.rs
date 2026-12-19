@@ -86,8 +86,13 @@ impl HoldCandidate {
     }
 
     /// Takes in that the link to `voter` closed: an answer that it owed is
-    /// lost with it, and the voter is asked again.
+    /// lost with it, and so is a pre-vote that waited there; the voter is
+    /// asked again.
     pub fn link_closed(&mut self, voter: WorkerId) -> Vec<Output> {
+        self.open.remove(&voter);
+        if let Some(round) = self.round_mut() {
+            round.waits.remove(&voter);
+        }
         self.ask([voter])
     }
 

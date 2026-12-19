@@ -142,6 +142,7 @@ fn about(frame: &Frame) -> About {
         Frame::Hold(HoldFrame { name, message, .. }) => {
             let what = match message {
                 HoldMessage::Request { .. } => "a request for a vote",
+                HoldMessage::Withdraw { .. } => "a candidate's withdrawal",
                 HoldMessage::Reply { .. } | HoldMessage::Voters(_) => "a voter's answer",
                 HoldMessage::Peer { .. } => "a candidate's message",
                 HoldMessage::Holder { .. } => "the holder's announcement",

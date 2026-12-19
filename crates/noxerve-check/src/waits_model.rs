@@ -1,0 +1,365 @@
+//! A Stateright model of candidates that wait for a hold, over the real
+//! [`HoldCandidate`] and [`HoldVoter`]: who gets the hold once it is free,
+//! while some candidates reach only some voters.
+//!
+//! # What is modelled
+//!
+//! - **Members.** Three voters, and three candidates that want the hold,
+//!   10, 20 and 30, in that order of rank. Member 9 holds the hold at
+//!   first, granted by every voter, and is dead: each voter learns it on
+//!   its own, at any moment ([`HoldVoter::verdict`]).
+//! - **Links.** Each link between a candidate and a voter is up or cut, by
+//!   a reach pattern ([`WaitsModel::reach`]) that holds from the start: the
+//!   links stop changing at once. A request on a cut link arrives nowhere,
+//!   and the candidate's links say so ([`HoldCandidate::unreachable`]).
+//!   Membership has told each candidate which voters are out of its reach
+//!   ([`HoldCandidate::voters_out_of_reach`]). Candidates reach each
+//!   other.
+//! - **Time.** There is none. Each link carries its messages in order, and
+//!   the next message of any link may arrive next. A voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
+//!   that changed it. Membership's heartbeat comes to each candidate
+//!   [`WaitsModel::beats`] times, at any moment.
+//!
+//! # Properties
+//!
+//! - leads to: once every voter knows the holder dead, if a candidate
+//!   reaches a quorum of voters, a candidate gets the hold;
+//! - always: the members send at most [`BOUND`] messages in a run;
+//! - always: no two candidates hold at once;
+//! - sometimes: a candidate gets the hold.
+//!
+//! The bug planted as `keeps-waiting` (crates/noxerve-check/plants.py)
+//! takes the withdrawal rule away: a candidate asks and waits whatever its
+//! reach, and never withdraws. One that reaches too few voters to win then
+//! keeps the voters it reaches naming it, and with 10 reaching only voter
+//! 1, 20 only voter 2, and 30 voters 2 and 3, nobody ever has a quorum.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use noxerve_placement::WorkerId;
+use noxerve_replication::hold::{
+    HoldCandidate, HoldConfig, HoldVoter, Instance, Output, SignedReply, Verdict,
+};
+use stateright::{Model, Property};
+
+use crate::hold_model::{Envelope, Msg};
+use crate::{MODEL, ModelKey};
+
+/// The holder at first, dead.
+const DEAD: WorkerId = 9;
+
+/// The candidates, best rank first.
+pub const CANDIDATES: [WorkerId; 3] = [10, 20, 30];
+
+/// The voters.
+pub const VOTERS: [WorkerId; 3] = [1, 2, 3];
+
+/// The messages that the members may send in a run, of every kind. Each
+/// candidate asks each voter it reaches for its pre-vote, withdraws it and
+/// asks once more when a heartbeat or membership's word lets it, and asks
+/// for the grant once; each voter answers every request and names at most
+/// one waiter per candidate; and candidates tell each other they are
+/// back. Counted generously: 3 candidates × 3 voters × 8.
+pub const BOUND: u32 = 72;
+
+/// A state of the model.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct World {
+    voters: Vec<HoldVoter>,
+    candidates: Vec<HoldCandidate>,
+    /// The voters that know the holder dead.
+    knows: BTreeSet<WorkerId>,
+    /// Heartbeats left, per candidate.
+    beats: Vec<u8>,
+    /// The messages in flight, in order, by sender and receiver.
+    links: BTreeMap<(WorkerId, WorkerId), VecDeque<Msg>>,
+    /// Messages sent so far.
+    pub sent: u32,
+}
+
+impl World {
+    /// What is in flight, one message a line.
+    pub fn in_flight(&self) -> String {
+        let mut out = String::new();
+        for ((from, to), queue) in &self.links {
+            for msg in queue {
+                let what = match msg {
+                    Msg::Request(r) => format!("{r:?}"),
+                    Msg::Reply(r) => format!("{:?}", r.reply),
+                    Msg::Withdraw(round) => format!("Withdraw({round:?})"),
+                    Msg::Peer(m) => format!("{m:?}"),
+                    Msg::Effect(_) => "effect".into(),
+                };
+                out += &format!("  {from}->{to} {what}\n");
+            }
+        }
+        out
+    }
+}
+
+/// One step of the model.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// The next message from the first to the second arrives, or the
+    /// links find no way for it.
+    Deliver(WorkerId, WorkerId),
+    /// A voter learns that the holder is dead.
+    Dead(WorkerId),
+    /// Membership's heartbeat comes to a candidate.
+    Heartbeat(WorkerId),
+}
+
+/// The model: which links are up, and how many heartbeats come.
+#[derive(Clone, Debug)]
+pub struct WaitsModel {
+    /// The links that are up, as (candidate, voter).
+    pub reach: BTreeSet<(WorkerId, WorkerId)>,
+    /// Heartbeats per candidate.
+    pub beats: u8,
+}
+
+impl WaitsModel {
+    /// The links of `reach`, each candidate with the voters it reaches.
+    pub fn new(reach: &[(WorkerId, &[WorkerId])]) -> Self {
+        let reach = (reach.iter())
+            .flat_map(|&(c, vs)| vs.iter().map(move |&v| (c, v)))
+            .collect();
+        Self { reach, beats: 0 }
+    }
+
+    /// Every link up.
+    pub fn full() -> Self {
+        Self::new(&[(10, &VOTERS), (20, &VOTERS), (30, &VOTERS)])
+    }
+
+    /// Reach pattern `bits`: bit `3c + v` set when candidate `c` reaches
+    /// voter `v`, both counted from 0.
+    pub fn pattern(bits: u16) -> Self {
+        let reach = (0..9)
+            .filter(|i| bits & (1 << i) != 0)
+            .map(|i| (CANDIDATES[i / 3], VOTERS[i % 3]))
+            .collect();
+        Self { reach, beats: 0 }
+    }
+
+    fn config() -> HoldConfig {
+        HoldConfig::new(VOTERS)
+            .expect("three voters")
+            .with_scheme(MODEL)
+    }
+
+    fn up(&self, candidate: WorkerId, voter: WorkerId) -> bool {
+        self.reach.contains(&(candidate, voter))
+    }
+
+    /// The voters out of `candidate`'s reach.
+    fn gone(&self, candidate: WorkerId) -> BTreeSet<WorkerId> {
+        VOTERS
+            .into_iter()
+            .filter(|&v| !self.up(candidate, v))
+            .collect()
+    }
+
+    /// Whether some candidate reaches a quorum of voters.
+    pub fn some_reaches(&self) -> bool {
+        CANDIDATES.iter().any(|&c| self.gone(c).len() <= 1)
+    }
+
+    /// The candidates that hold the hold in their own eyes.
+    pub fn holders(w: &World) -> Vec<WorkerId> {
+        (CANDIDATES.iter().zip(&w.candidates))
+            .filter(|(_, c)| c.holding().is_some())
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    fn index(candidate: WorkerId) -> Option<usize> {
+        CANDIDATES.iter().position(|&c| c == candidate)
+    }
+
+    /// Sends what candidate `c` asked for.
+    fn outputs(w: &mut World, c: usize, out: Vec<Output>) {
+        let from = CANDIDATES[c];
+        for o in out {
+            let (to, msg) = match o {
+                Output::Request(to, r) => (to, Msg::Request(r)),
+                Output::Peer(to, m) => (to, Msg::Peer(m)),
+                Output::Withdraw(to, round) => (to, Msg::Withdraw(round)),
+                Output::Event(_) => continue,
+            };
+            send(w, from, to, msg);
+        }
+    }
+
+    /// Sends what voter `v` answers waiting pre-votes now.
+    fn due(&self, w: &mut World, v: usize) {
+        let id = VOTERS[v];
+        while let Some((to, reply)) = w.voters[v].due() {
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
+            send(w, id, to, Msg::Reply(signed));
+        }
+    }
+
+    fn deliver(&self, w: &mut World, e: Envelope) {
+        let Envelope { from, to, msg } = e;
+        match msg {
+            Msg::Request(request) => {
+                let (Some(c), Some(v)) = (Self::index(from), VOTERS.iter().position(|&v| v == to))
+                else {
+                    return;
+                };
+                if !self.up(from, to) {
+                    let out = w.candidates[c].unreachable(to, request.round());
+                    Self::outputs(w, c, out);
+                    return;
+                }
+                let voter = &mut w.voters[v];
+                voter.lifetime(from, 1);
+                let reply = voter.handle(from, &request);
+                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                send(w, to, from, Msg::Reply(signed));
+                self.due(w, v);
+            }
+            Msg::Withdraw(round) => {
+                let Some(v) = VOTERS.iter().position(|&v| v == to) else {
+                    return;
+                };
+                if self.up(from, to) {
+                    w.voters[v].withdraw(from, round);
+                    self.due(w, v);
+                }
+            }
+            Msg::Reply(reply) => {
+                let Some(c) = Self::index(to) else { return };
+                let out = w.candidates[c].handle(from, reply);
+                Self::outputs(w, c, out);
+            }
+            Msg::Peer(m) => {
+                // The dead holder takes nothing.
+                let Some(c) = Self::index(to) else { return };
+                let out = w.candidates[c].handle_peer(from, m);
+                Self::outputs(w, c, out);
+            }
+            Msg::Effect(_) => {}
+        }
+    }
+}
+
+/// Sends `msg` from `from` to `to`, after what that link carries already.
+fn send(w: &mut World, from: WorkerId, to: WorkerId, msg: Msg) {
+    w.sent += 1;
+    w.links.entry((from, to)).or_default().push_back(msg);
+}
+
+/// Grants the hold to the dead holder at every voter, as it once was.
+fn granted() -> Vec<HoldVoter> {
+    let mut voters: Vec<HoldVoter> = VOTERS.iter().map(|_| HoldVoter::new()).collect();
+    let mut holder = HoldCandidate::new(DEAD, 1, WaitsModel::config(), 0);
+    let mut queue: VecDeque<Output> = holder.resume().into();
+    while let Some(o) = queue.pop_front() {
+        let v = |to| VOTERS.iter().position(|&v| v == to).expect("a voter");
+        match o {
+            Output::Request(to, request) => {
+                let voter = &mut voters[v(to)];
+                voter.lifetime(DEAD, 1);
+                let reply = voter.handle(DEAD, &request);
+                let signed = SignedReply::sign(reply, DEAD, &Instance::default(), 0, &ModelKey(to));
+                queue.extend(holder.handle(to, signed));
+            }
+            Output::Withdraw(to, round) => voters[v(to)].withdraw(DEAD, round),
+            Output::Peer(..) | Output::Event(_) => {}
+        }
+    }
+    assert!(holder.holding().is_some(), "the first holder holds");
+    voters
+}
+
+impl Model for WaitsModel {
+    type State = World;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<World> {
+        let mut w = World {
+            voters: granted(),
+            candidates: (CANDIDATES.iter().enumerate())
+                .map(|(i, &c)| HoldCandidate::new(c, 1, Self::config(), i as u32 + 1))
+                .collect(),
+            knows: BTreeSet::new(),
+            beats: vec![self.beats; CANDIDATES.len()],
+            links: BTreeMap::new(),
+            sent: 0,
+        };
+        for (c, &id) in CANDIDATES.iter().enumerate() {
+            let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
+            out.extend(w.candidates[c].resume());
+            Self::outputs(&mut w, c, out);
+        }
+        vec![w]
+    }
+
+    fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        actions.extend(w.links.keys().map(|&(from, to)| Action::Deliver(from, to)));
+        for v in VOTERS {
+            if !w.knows.contains(&v) {
+                actions.push(Action::Dead(v));
+            }
+        }
+        for (i, &c) in CANDIDATES.iter().enumerate() {
+            if w.beats[i] > 0 {
+                actions.push(Action::Heartbeat(c));
+            }
+        }
+    }
+
+    fn next_state(&self, w: &World, action: Action) -> Option<World> {
+        let mut w = w.clone();
+        match action {
+            Action::Deliver(from, to) => {
+                let queue = w.links.get_mut(&(from, to))?;
+                let msg = queue.pop_front()?;
+                if queue.is_empty() {
+                    w.links.remove(&(from, to));
+                }
+                self.deliver(&mut w, Envelope { from, to, msg });
+            }
+            Action::Dead(id) => {
+                w.knows.insert(id);
+                let v = VOTERS.iter().position(|&v| v == id)?;
+                w.voters[v].verdict(DEAD, Verdict::Dead);
+                self.due(&mut w, v);
+            }
+            Action::Heartbeat(id) => {
+                let c = Self::index(id)?;
+                w.beats[c] -= 1;
+                let mut out = w.candidates[c].heartbeat();
+                out.extend(w.candidates[c].resume());
+                Self::outputs(&mut w, c, out);
+            }
+        }
+        Some(w)
+    }
+
+    /// A run that passed the bound goes no further: the property says so.
+    fn within_boundary(&self, w: &World) -> bool {
+        w.sent <= BOUND + 1
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::leads_to(
+                "once the holder is dead, a candidate that reaches a quorum leads to a holder",
+                |m: &Self, w: &World| w.knows.len() == VOTERS.len() && m.some_reaches(),
+                |_, w: &World| !Self::holders(w).is_empty(),
+            ),
+            Property::always("the messages stay within the bound", |_, w: &World| {
+                w.sent <= BOUND
+            }),
+            Property::always("no two candidates hold at once", |_, w: &World| {
+                Self::holders(w).len() <= 1
+            }),
+            Property::sometimes("a candidate holds", |_, w: &World| {
+                !Self::holders(w).is_empty()
+            }),
+        ]
+    }
+}

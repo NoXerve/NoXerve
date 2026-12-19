@@ -223,7 +223,6 @@ pub enum Assign {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldOptions {
     pace: Duration,
-    step: u32,
     voters: Option<usize>,
     scope: Scope,
     assign: Assign,
@@ -233,7 +232,6 @@ impl Default for HoldOptions {
     fn default() -> Self {
         Self {
             pace: Duration::from_millis(100),
-            step: 2,
             voters: None,
             scope: Scope::Group,
             assign: Assign::Contend,
@@ -242,8 +240,7 @@ impl Default for HoldOptions {
 }
 
 impl HoldOptions {
-    /// The defaults: a round every 100 ms; a wait of 2 rounds per place of
-    /// the succession order before an attempt; voters `min(5, n)` made odd.
+    /// The defaults: a round every 100 ms; voters `min(5, n)` made odd.
     pub fn new() -> Self {
         Self::default()
     }
@@ -253,13 +250,6 @@ impl HoldOptions {
     /// safe.
     pub fn pace(mut self, pace: Duration) -> Self {
         self.pace = pace;
-        self
-    }
-
-    /// Rounds a candidate waits per place of its rank in the succession
-    /// order before an attempt.
-    pub fn step(mut self, rounds: u32) -> Self {
-        self.step = rounds;
         self
     }
 
@@ -298,7 +288,7 @@ impl HoldOptions {
 
     fn config(&self, voters: Vec<WorkerId>, instance: Instance) -> Result<HoldConfig, String> {
         HoldConfig::new(voters)
-            .map(|c| c.with_instance(instance).with_step(u64::from(self.step)))
+            .map(|c| c.with_instance(instance))
             .map_err(|e| e.to_string())
     }
 
@@ -1063,9 +1053,10 @@ impl HoldRt {
 
     /// Takes in that worker `member` runs incarnation `incarnation` now, as
     /// its handshake said.
-    pub(crate) fn lifetime(&self, member: WorkerId, incarnation: Incarnation) {
+    pub(crate) fn lifetime(&self, mesh: &Arc<Mesh>, member: WorkerId, incarnation: Incarnation) {
         self.desk.lifetime(member, incarnation);
         self.lock().lifetimes.insert(member, incarnation);
+        self.answer_waiting(mesh);
     }
 
     /// The instance this worker's hold is, at its scope: the bytes every
@@ -1161,8 +1152,8 @@ impl HoldRt {
             self.let_go_unwanted(mesh, &mut st);
             let contends = st.contends();
             match st.candidate_mut() {
-                Some(c) if contends || !c.is_idle() => {
-                    let out = c.tick();
+                Some(c) if contends => {
+                    let out = c.resume();
                     self.run(mesh, &mut st, out);
                 }
                 _ => self.after(&mut st),
@@ -1267,7 +1258,8 @@ impl HoldRt {
             st.candidate = Some(candidate);
             self.tell_reach(mesh, st);
         } else if let Some(c) = st.candidate_mut() {
-            c.set_rank(rank);
+            let out = c.set_rank(rank);
+            self.run(mesh, st, out);
         }
     }
 
@@ -1346,6 +1338,19 @@ impl HoldRt {
                             },
                         );
                     }
+                }
+                Output::Withdraw(to, round) if to == self.me => {
+                    self.desk.withdraw((self.me, 0), round);
+                    let own = self.post_due(mesh, self.desk.due());
+                    if let Some(c) = st.candidate_mut() {
+                        for reply in own {
+                            queue.extend(c.handle(self.me, reply));
+                        }
+                    }
+                }
+                Output::Withdraw(to, round) => {
+                    let round = round_to_wire(round);
+                    self.send(mesh, to, HoldMessage::Withdraw { round });
                 }
                 Output::Event(event) => {
                     let unwanted = matches!(event, MachineEvent::Acquired { .. }) && !st.contends();
@@ -1589,12 +1594,22 @@ impl HoldRt {
             return None;
         }
         self.seed(mesh);
+        self.desk.rank_by(mesh.salt(), &self.name);
         let reply = match self
             .desk
             .vote(&mesh.driver, (from, link), voters, request)
             .await
         {
-            Decision::Reply { reply, pinned } => {
+            Decision::Reply { reply, pinned, due } => {
+                let own = self.post_due(mesh, due);
+                if !own.is_empty() {
+                    let mut st = self.lock();
+                    for reply in own {
+                        if !st.stopped {
+                            self.take_reply(mesh, &mut st, self.me, reply);
+                        }
+                    }
+                }
                 if let Some(set) = pinned {
                     *self.advert.lock().expect("advert lock") = Some(set.clone());
                     mesh.publish_meta();
@@ -1638,6 +1653,43 @@ impl HoldRt {
         if gone {
             self.desk.verdict(w, Verdict::Dead);
         }
+    }
+
+    /// Posts the answers `due` to waiting pre-votes of other workers, each
+    /// on the link its pre-vote came on, and returns those to this
+    /// worker's own candidate, signed. One whose link closed is dropped:
+    /// its pre-vote waits no more.
+    fn post_due(&self, mesh: &Arc<Mesh>, due: Vec<(desk::From, HoldReply)>) -> Vec<SignedReply> {
+        let mut own = Vec::new();
+        if due.is_empty() {
+            return own;
+        }
+        let (instance, signer) = (self.instance(mesh), PeerSigner(mesh.peer_key()));
+        for ((to, link), reply) in due {
+            let signed = SignedReply::sign(reply, to, &instance, 0, &signer);
+            if to == self.me {
+                own.push(signed);
+                continue;
+            }
+            let Some(link) = mesh.link(link) else {
+                continue;
+            };
+            let message = HoldMessage::Reply {
+                reply: reply_to_wire(signed.reply),
+                seal: HoldSeal {
+                    key: signed.key.to_vec(),
+                    trust: signed.trust,
+                    signature: signed.signature.to_vec(),
+                },
+            };
+            // Posting only queues the frame.
+            let _ = link.post(&wire::Frame::Hold(HoldFrame {
+                name: self.name.clone(),
+                key: None,
+                message,
+            }));
+        }
+        own
     }
 
     /// Handles a hold frame from worker `link` of this service.
@@ -1693,6 +1745,10 @@ impl HoldRt {
                 self.take_reply(mesh, &mut st, from, signed);
             }
             HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), from, set),
+            HoldMessage::Withdraw { round } => {
+                self.desk.withdraw((from, link.id), round_from_wire(round));
+                self.answer_waiting(mesh);
+            }
             HoldMessage::Peer { voters, message } => {
                 let Some(message) = peer_from_wire(message) else {
                     return;

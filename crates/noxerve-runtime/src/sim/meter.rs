@@ -296,6 +296,7 @@ fn hold(message: &HoldMessage) -> &'static str {
         },
         HoldMessage::Reply { .. } => "vote",
         HoldMessage::Voters(_) => "voters",
+        HoldMessage::Withdraw { .. } => "withdraw",
         HoldMessage::Peer { message, .. } => match message {
             HoldPeer::Back { .. } => "back",
             HoldPeer::TakeOver { .. } => "take over",

@@ -1,0 +1,154 @@
+//! Model checks of candidates that wait for a hold, with Stateright, over
+//! the real candidate and voter.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
+
+use noxerve_check::waits_model::{WaitsModel, World};
+use stateright::{Checker, HasDiscoveries, Model, Path};
+
+const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum leads to a holder";
+const BOUNDED: &str = "the messages stay within the bound";
+const ONE: &str = "no two candidates hold at once";
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
+/// The stall of the planted bug: 10 reaches voter 1, 20 voter 2, and 30
+/// voters 2 and 3.
+fn stall() -> WaitsModel {
+    WaitsModel::new(&[(10, &[1]), (20, &[2]), (30, &[2, 3])])
+}
+
+/// Checks `m` to the end: no counterexample. Returns the most messages a
+/// run sent.
+fn holds(m: &WaitsModel) -> u32 {
+    let start = Instant::now();
+    let most = Arc::new(AtomicU32::new(0));
+    let seen = most.clone();
+    let longest = Arc::new(std::sync::Mutex::new(None));
+    let keep = longest.clone();
+    let c = (m.clone().checker().threads(threads()))
+        .visitor(move |p: Path<World, _>| {
+            let sent = p.last_state().sent;
+            if seen.fetch_max(sent, Ordering::Relaxed) < sent {
+                *keep.lock().unwrap() = Some(p);
+            }
+        })
+        .finish_when(HasDiscoveries::AnyFailures)
+        .spawn_bfs()
+        .join();
+    let most = most.load(Ordering::Relaxed);
+    if std::env::var("WAITS_MOST").is_ok()
+        && let Some(p) = longest.lock().unwrap().take()
+    {
+        for (state, action) in p.into_vec() {
+            eprintln!("{}ACTION {action:?}", state.in_flight());
+        }
+    }
+    eprintln!(
+        "{:?}: {} states ({} unique), at most {most} messages, {:.1?}",
+        m.reach,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    for name in [HOLDER, BOUNDED, ONE] {
+        if let Some(path) = c.discovery(name) {
+            if std::env::var("WAITS_TRACE").is_ok() {
+                for (state, action) in path.clone().into_vec() {
+                    eprintln!("STATE {state:?}\nACTION {action:?}");
+                }
+            }
+            panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());
+        }
+    }
+    most
+}
+
+/// With every link up, one candidate gets the hold.
+#[test]
+fn with_every_link_up_one_candidate_holds() {
+    holds(&WaitsModel::full());
+}
+
+/// The stall pattern alone.
+#[test]
+fn the_stall_pattern() {
+    holds(&stall());
+}
+
+/// One pattern, by `NOXERVE_WAITS_BITS`.
+#[test]
+fn one_pattern() {
+    if let Ok(bits) = std::env::var("NOXERVE_WAITS_BITS") {
+        holds(&WaitsModel::pattern(bits.parse().expect("bits")));
+    }
+}
+
+/// Candidates that reach too few voters to win make way for one that can.
+#[test]
+fn candidates_that_cannot_win_make_way() {
+    holds(&stall());
+    holds(&WaitsModel::new(&[
+        (10, &[1]),
+        (20, &[1, 2]),
+        (30, &[2, 3]),
+    ]));
+    holds(&WaitsModel::new(&[
+        (10, &[1, 2]),
+        (20, &[2, 3]),
+        (30, &[1, 3]),
+    ]));
+}
+
+/// Every reach pattern of three candidates and three voters, with
+/// `NOXERVE_WAITS=all` (the nightly run).
+#[test]
+fn every_reach_pattern() {
+    if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
+        return;
+    }
+    // Voters are alike: one pattern of each set that a renaming of the
+    // voters turns into one another.
+    let most = (0..1u16 << 9)
+        .filter(|&bits| bits == least_renaming(bits))
+        .map(|bits| holds(&WaitsModel::pattern(bits)))
+        .max();
+    eprintln!("at most {most:?} messages in any pattern");
+}
+
+/// The least of the patterns that renaming the voters of `bits` gives.
+fn least_renaming(bits: u16) -> u16 {
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let rename = |order: &[usize; 3]| {
+        (0..9)
+            .filter(|i| bits & (1 << i) != 0)
+            .map(|i| 1u16 << (i / 3 * 3 + order[i % 3]))
+            .sum::<u16>()
+    };
+    ORDERS.iter().map(rename).min().expect("orders")
+}
+
+/// The planted bug `keeps-waiting`: without withdrawals, the voters keep
+/// naming candidates that cannot win, and nobody gets the hold.
+#[test]
+#[ignore = "for the planted bug: NOXERVE_PLANTED=keeps-waiting"]
+fn a_planted_bug_is_found() {
+    let finish = HasDiscoveries::AnyOf([HOLDER].into());
+    let c = (stall().checker().threads(threads()))
+        .finish_when(finish)
+        .spawn_bfs()
+        .join();
+    let path = c.discovery(HOLDER).expect("the stall is found");
+    eprintln!("{HOLDER}: {:#?}", path.into_actions());
+}

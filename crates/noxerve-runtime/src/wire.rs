@@ -58,7 +58,7 @@ pub use relay::{
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 9;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -970,6 +970,13 @@ pub enum HoldMessage {
     /// From a voter to a candidate: the request named a voter set other
     /// than the one this voter is pinned to, which is this one.
     Voters(Vec<WorkerId>),
+    /// From a candidate to a voter: its pre-votes of this round and older
+    /// ones wait no more, and a yes to one names it no more
+    /// (protocol.md, section 7.5).
+    Withdraw {
+        /// The round it withdraws as of.
+        round: HoldRound,
+    },
     /// Between candidates.
     Peer {
         /// The voter set the sender uses, sorted.
@@ -2027,6 +2034,16 @@ mod tests {
                         sequence: 0,
                     },
                     version: 3,
+                },
+            },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            key: None,
+            message: HoldMessage::Withdraw {
+                round: HoldRound {
+                    incarnation: 2,
+                    seq: 7,
                 },
             },
         }));

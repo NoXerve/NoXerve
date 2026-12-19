@@ -308,6 +308,8 @@ fn client_id(i: usize) -> WorkerId {
 enum Msg {
     Hold(HoldRequest),
     HoldReply(SignedReply),
+    /// A candidate's pre-votes of this round and older ones wait no more.
+    Withdraw(RoundId),
     Peer(PeerMessage),
     Register(Request<u64>),
     RegisterReply(Reply<u64>),
@@ -332,6 +334,8 @@ enum Ev {
     NoWay(WorkerId, WorkerId, RoundId),
     /// A client's link to a voter closed.
     LinkClosed(WorkerId, WorkerId),
+    /// The same link closed at the voter's end.
+    VoterLinkClosed(WorkerId, WorkerId),
     Wake(WorkerId),
     /// A client's next hold round.
     Round(WorkerId),
@@ -560,12 +564,7 @@ impl Bus {
     pub fn new(p: Params, seed: u64, log: bool) -> Self {
         let servers: Vec<WorkerId> = (1..=p.servers as WorkerId).collect();
         let hold = HoldConfig::new(servers.clone())
-            .map(|c| {
-                c.with_scheme(MODEL)
-                    .with_step(2)
-                    .with_retry(4)
-                    .with_resend(2)
-            })
+            .map(|c| c.with_scheme(MODEL))
             .expect("voters");
         let register = RegisterConfig::majority(servers.clone()).expect("servers");
         let mut bus = Self {
@@ -830,11 +829,12 @@ impl Bus {
         self.at(t, Ev::Round(id));
     }
 
-    /// A client's hold round.
+    /// A client's hold round: membership's heartbeat, and the word to go
+    /// on.
     fn on_round(&mut self, id: WorkerId) {
         let Some(c) = self.client(id) else { return };
-        let mut out = c.candidate.tick();
-        out.extend(c.candidate.heartbeat());
+        let mut out = c.candidate.heartbeat();
+        out.extend(c.candidate.resume());
         self.outputs(id, out);
         self.next_round(id);
         self.wake_client(id);
@@ -845,6 +845,7 @@ impl Bus {
             match o {
                 Output::Request(v, r) => self.send(id, v, Msg::Hold(r)),
                 Output::Peer(to, m) => self.send(id, to, Msg::Peer(m)),
+                Output::Withdraw(v, round) => self.send(id, v, Msg::Withdraw(round)),
                 Output::Event(e) => self.event(id, e),
             }
         }
@@ -1148,6 +1149,18 @@ impl Bus {
                 let out = c.candidate.link_closed(voter);
                 self.outputs(id, out);
             }
+            Ev::VoterLinkClosed(server, client) => {
+                let node = &self.nodes[&server];
+                if node.paused_until > self.now {
+                    let t = node.paused_until;
+                    self.at(t, Ev::VoterLinkClosed(server, client));
+                    return;
+                }
+                if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
+                    v.link_closed(client);
+                    self.due(server);
+                }
+            }
             Ev::Wake(id) => {
                 let node = self.nodes.get_mut(&id).unwrap();
                 if node.wake != Some(self.now) {
@@ -1198,6 +1211,7 @@ impl Bus {
                 ));
                 if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
                     v.verdict(client, verdict);
+                    self.due(server);
                 }
             }
             Ev::WrongVerdict => {
@@ -1223,6 +1237,7 @@ impl Bus {
                     self.log(format_args!("accuse {client}@{boot} at {server}"));
                     if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
                         v.verdict(client, Verdict::Dead);
+                        self.due(server);
                     }
                     let t = self.now + self.rng.range(self.p.detect.0, self.p.detect.1);
                     self.at(
@@ -1301,6 +1316,14 @@ impl Bus {
                 let one_way = self.rng.chance(300);
                 self.log(format_args!("partition {side:?} one-way {one_way}"));
                 self.partition = Some((side, one_way));
+                // The links that it cuts close.
+                for client in self.members().into_iter().filter(|&c| Self::is_client(c)) {
+                    for server in self.servers() {
+                        if self.cut(client, server) || self.cut(server, client) {
+                            self.close(client, server);
+                        }
+                    }
+                }
                 let t = self.now + self.rng.range(self.p.partition.0, self.p.partition.1);
                 self.at(t, Ev::Unpartition);
             }
@@ -1373,6 +1396,23 @@ impl Bus {
         }
         self.report.crashes += 1;
         self.log(format_args!("crash {id}"));
+        // Its links close.
+        let up = |n: &WorkerId| self.nodes[n].up;
+        let pairs: Vec<(WorkerId, WorkerId)> = if Self::is_client(id) {
+            self.servers()
+                .into_iter()
+                .filter(up)
+                .map(|s| (id, s))
+                .collect()
+        } else {
+            (self.members().into_iter())
+                .filter(|&c| Self::is_client(c) && up(&c))
+                .map(|c| (c, id))
+                .collect()
+        };
+        for (client, server) in pairs {
+            self.close(client, server);
+        }
         if let Some(i) = self.open.remove(&id) {
             self.tenures[i].stopped = Some(self.now);
         }
@@ -1483,6 +1523,19 @@ impl Bus {
                     v.lifetime(c, boot);
                 }
             }
+            self.due(id);
+        }
+    }
+
+    /// Sends what voter `server` answers waiting pre-votes now.
+    fn due(&mut self, server: WorkerId) {
+        loop {
+            let node = self.nodes.get_mut(&server).unwrap();
+            let Some((to, reply)) = node.voter.as_mut().and_then(|v| v.due()) else {
+                return;
+            };
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(server));
+            self.send(server, to, Msg::HoldReply(signed));
         }
     }
 
@@ -1516,6 +1569,14 @@ impl Bus {
                 node.durable = voter.durable();
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
                 self.send(to, from, Msg::HoldReply(signed));
+                self.due(to);
+            }
+            Msg::Withdraw(round) => {
+                let node = self.nodes.get_mut(&to).unwrap();
+                if let Some(voter) = node.voter.as_mut() {
+                    voter.withdraw(from, round);
+                    self.due(to);
+                }
             }
             Msg::Register(r) => {
                 if let Request::Store { tag, value, .. } = &r {

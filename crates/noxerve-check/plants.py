@@ -11,6 +11,8 @@ still find theirs.
                         its name: NOXERVE_PLANTED=<name> turns it on
     plants.py --tests   prints each bug with the test that finds it
     plants.py --seeded  prints the bugs that the bus has seeds for
+    plants.py --models  prints each bug that a model finds, with the
+                        model's test target
 
 It fails, and changes nothing, when a place to plant in is gone. It never
 runs on a tree that is kept: `git checkout crates` removes the bugs again.
@@ -24,6 +26,7 @@ REPLICATION = "crates/noxerve-replication/src/"
 EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
 KEEP = REPLICATION + "hold/keep.rs"
+ATTEMPT = REPLICATION + "hold/attempt.rs"
 REGISTER = REPLICATION + "register.rs"
 
 
@@ -104,6 +107,30 @@ PLANTS = {
             " && self.answers_older_copy(&reply));",
         ),
     ],
+    "keeps-waiting": [
+        (
+            ATTEMPT,
+            "|| self.reach() < self.config.quorum() {",
+            f"|| (self.reach() < self.config.quorum() && !{on('keeps-waiting')}) {{",
+        ),
+        (
+            HOLD,
+            "} else if self.reach() < quorum {",
+            f"}} else if self.reach() < quorum && !{on('keeps-waiting')} {{",
+        ),
+        (
+            ATTEMPT,
+            "        let open = std::mem::take(&mut self.open);\n",
+            "        let open = std::mem::take(&mut self.open);\n"
+            f"        if {on('keeps-waiting')} {{ return Vec::new(); }}\n",
+        ),
+        (
+            HOLD,
+            "true => vec![Output::Withdraw(from, reply.round())],",
+            f"true if !{on('keeps-waiting')} => vec![Output::Withdraw(from, reply.round())],\n"
+            "                true => Vec::new(),",
+        ),
+    ],
     "stops-on-a-newer-token": [
         (
             HOLD,
@@ -163,6 +190,12 @@ PLANTS = {
     ],
 }
 
+# By name: the model that finds the bug, as the test target of
+# noxerve-check whose ignored test `a_planted_bug_is_found` finds it.
+MODELS = {
+    "keeps-waiting": "waits_model",
+}
+
 # By name: the test that finds the bug.
 TESTS = {
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
@@ -199,13 +232,17 @@ pub fn planted(name: &str) -> bool {
 
 
 def main():
-    if PLANTS.keys() != TESTS.keys():
-        sys.exit(f"without a test or a place: {PLANTS.keys() ^ TESTS.keys()}")
+    found = TESTS.keys() | MODELS.keys()
+    if PLANTS.keys() != found:
+        sys.exit(f"without a test or a place: {PLANTS.keys() ^ found}")
     if sys.argv[1:] == ["--tests"]:
         print("\n".join(f"{name} {test}" for name, test in TESTS.items()))
         return
     if sys.argv[1:] == ["--seeded"]:
         print("\n".join(SEEDED))
+        return
+    if sys.argv[1:] == ["--models"]:
+        print("\n".join(f"{name} {model}" for name, model in MODELS.items()))
         return
     texts = {}
     for name, places in PLANTS.items():

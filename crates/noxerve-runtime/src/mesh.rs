@@ -963,6 +963,11 @@ impl Mesh {
         link
     }
 
+    /// The open link with id `id`, if any.
+    pub(crate) fn link(&self, id: u64) -> Option<Arc<Link>> {
+        self.links.lock().expect("links lock").get(&id).cloned()
+    }
+
     /// A link closed: forget it, and everything it lent or borrowed.
     fn closed(self: &Arc<Self>, link: &Arc<Link>) {
         self.links.lock().expect("links lock").remove(&link.id);
@@ -986,7 +991,7 @@ impl Mesh {
         }
         if link.is_member() && !self.is_over() {
             for hold in self.holds.values() {
-                hold.link_closed(self, link.worker);
+                hold.link_closed(self, link.worker, link.id);
             }
         }
         let _ = self.jobs.send(Job::Closed(link.id));
@@ -1176,7 +1181,7 @@ impl Mesh {
                     // The hold voters learn which lifetime of the worker
                     // runs.
                     for hold in self.holds.values() {
-                        hold.lifetime(link.worker, incarnation);
+                        hold.lifetime(self, link.worker, incarnation);
                     }
                     self.roots.lifetime(link.worker, incarnation);
                 }

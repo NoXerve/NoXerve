@@ -64,6 +64,11 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "2"
         run: cargo test --release --locked -p noxerve-check --test votes_model -- --nocapture
+      - name: Candidates that wait, every reach pattern of three candidates and three voters
+        if: ${{ matrix.check == 'model' }}
+        env:
+          NOXERVE_WAITS: all
+        run: cargo test --release --locked -p noxerve-check --test waits_model -- --nocapture
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:
@@ -133,6 +138,12 @@ jobs:
             NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test bus \
               a_planted_bug_is_found -- --ignored --exact || blind="$blind seeds($bug)"
           done
+          python3 crates/noxerve-check/plants.py --models > models.txt
+          while read -r bug model; do
+            echo "== $bug: $model"
+            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test "$model" \
+              a_planted_bug_is_found -- --ignored --exact < /dev/null || blind="$blind $model($bug)"
+          done < models.txt
           [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
       - name: Simulation bus, 50,000 seeds
         if: ${{ startsWith(matrix.check, 'seeds') }}

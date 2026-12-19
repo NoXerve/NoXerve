@@ -7,7 +7,7 @@ use super::{Bus, Ev, Msg};
 
 impl Bus {
     /// The partition takes what `from` sends to `to`.
-    fn cut(&self, from: WorkerId, to: WorkerId) -> bool {
+    pub(super) fn cut(&self, from: WorkerId, to: WorkerId) -> bool {
         let Some((side, one_way)) = &self.partition else {
             return false;
         };
@@ -23,15 +23,22 @@ impl Bus {
     }
 
     /// A message between a candidate and a voter is lost: its link closes
-    /// with it, and the candidate hears of that some time later.
+    /// with it.
     pub(super) fn lost(&mut self, from: WorkerId, to: WorkerId, msg: &Msg) {
         let (client, voter) = match msg {
-            Msg::Hold(_) => (from, to),
+            Msg::Hold(_) | Msg::Withdraw(_) => (from, to),
             Msg::HoldReply(_) => (to, from),
             _ => return,
         };
+        self.close(client, voter);
+    }
+
+    /// The link between `client` and `voter` closes, and both ends hear of
+    /// that some time later, the voter first.
+    pub(super) fn close(&mut self, client: WorkerId, voter: WorkerId) {
         let (_, hi) = self.p.delay;
         let t = self.now + self.rng.range(hi, 4 * hi);
+        self.at(t, Ev::VoterLinkClosed(voter, client));
         self.at(t, Ev::LinkClosed(client, voter));
     }
 

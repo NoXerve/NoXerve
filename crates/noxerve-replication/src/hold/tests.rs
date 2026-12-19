@@ -118,9 +118,6 @@ impl World {
         let mut queue: Vec<(WorkerId, Output)> = out.into_iter().map(|o| (from, o)).collect();
         while !queue.is_empty() {
             let (from, o) = queue.remove(0);
-            if std::env::var("HOLD_TRACE").is_ok() {
-                eprintln!("TRACE {from} {o:?}");
-            }
             let (by, next) = match o {
                 Output::Request(v, _) if self.slow.contains(&v) => continue,
                 Output::Request(v, req) => {

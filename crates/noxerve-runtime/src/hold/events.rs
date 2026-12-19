@@ -19,6 +19,7 @@ impl HoldRt {
             MemberEvent::Suspected(id) => self.desk.verdict(id, Verdict::Suspect),
             MemberEvent::Died(id) | MemberEvent::Left(id) => {
                 self.desk.verdict(id, Verdict::Dead);
+                self.answer_waiting(mesh);
                 self.tell_reach(mesh, &mut self.lock());
             }
             MemberEvent::Reach => self.tell_reach(mesh, &mut self.lock()),
@@ -27,10 +28,28 @@ impl HoldRt {
         }
     }
 
-    /// The link to `worker` closed, and with it what it carried and nobody
-    /// answered yet.
-    pub(crate) fn link_closed(&self, mesh: &Arc<Mesh>, worker: WorkerId) {
+    /// Link `link` to `worker` closed, and with it what it carried and
+    /// nobody answered yet: a pre-vote that waited on it at the voter, and
+    /// one of the candidate's that waited at the voter on the other end.
+    pub(crate) fn link_closed(&self, mesh: &Arc<Mesh>, worker: WorkerId, link: u64) {
+        self.desk.link_closed((worker, link));
+        self.answer_waiting(mesh);
         self.step(mesh, |c| c.link_closed(worker));
+    }
+
+    /// Sends the answers to waiting pre-votes that are due now.
+    pub(super) fn answer_waiting(&self, mesh: &Arc<Mesh>) {
+        let own = self.post_due(mesh, self.desk.due());
+        if own.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        if st.stopped {
+            return;
+        }
+        for reply in own {
+            self.take_reply(mesh, &mut st, self.me, reply);
+        }
     }
 
     /// There may be a way to `worker` again: a link to it opened, or

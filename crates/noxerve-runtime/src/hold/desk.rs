@@ -12,10 +12,10 @@
 //! answer arrived: nobody counts on the vote, and the voter only refuses more
 //! than it would have.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use noxerve_placement::WorkerId;
+use noxerve_placement::{GroupSalt, WorkerId};
 use noxerve_replication::hold::{
     HoldReply, HoldRequest, HoldVoter, Holder, RoundId, Verdict, VoterDurable, recovering,
 };
@@ -93,10 +93,12 @@ impl Stored {
 #[derive(Debug)]
 pub(crate) enum Decision {
     /// The answer, stored first if it changed anything; with the voter
-    /// set the voter pinned with this decision, if it did.
+    /// set the voter pinned with this decision, if it did, and the answers
+    /// to waiting pre-votes that are due now.
     Reply {
         reply: HoldReply,
         pinned: Option<Vec<WorkerId>>,
+        due: Vec<(From, HoldReply)>,
     },
     /// The request named a voter set other than the pinned one.
     Voters(Vec<WorkerId>),
@@ -110,6 +112,22 @@ pub(crate) enum Decision {
 struct DeskState {
     voter: HoldVoter,
     pinned: Option<Vec<WorkerId>>,
+    /// The link each candidate's last pre-vote came on: a pre-vote waits
+    /// as long as that link lasts, and its late answer goes on it.
+    links: BTreeMap<WorkerId, u64>,
+}
+
+impl DeskState {
+    /// The answers to waiting pre-votes that are due now, each with the
+    /// link to send it on.
+    fn due(&mut self) -> Vec<(From, HoldReply)> {
+        let mut due = Vec::new();
+        while let Some((to, reply)) = self.voter.due() {
+            let link = self.links.get(&to).copied().unwrap_or_default();
+            due.push(((to, link), reply));
+        }
+        due
+    }
 }
 
 /// The candidate that a request came from, and the link it came on: 0 for
@@ -158,6 +176,7 @@ impl Desk {
             state: Mutex::new(DeskState {
                 voter: HoldVoter::from_durable(durable),
                 pinned,
+                links: BTreeMap::new(),
             }),
             turn: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeSet::new()),
@@ -188,6 +207,38 @@ impl Desk {
         self.lock().voter.lifetime(member, incarnation);
     }
 
+    /// Ranks waiting pre-votes by the succession order of the hold `name`
+    /// in the group with salt `salt`.
+    pub(crate) fn rank_by(&self, salt: &GroupSalt, name: &str) {
+        let mut st = self.lock();
+        if !st.voter.is_ranked() {
+            st.voter.rank_by(salt.clone(), name.as_bytes());
+        }
+    }
+
+    /// `from` withdrew its pre-votes of `round` and older ones.
+    pub(crate) fn withdraw(&self, from: From, round: RoundId) {
+        self.lock().voter.withdraw(from.0, round);
+    }
+
+    /// Link `from` closed: a pre-vote that waited on it waits no more.
+    pub(crate) fn link_closed(&self, from: From) {
+        let mut st = self.lock();
+        if st.links.get(&from.0) == Some(&from.1) {
+            st.links.remove(&from.0);
+            st.voter.link_closed(from.0);
+        }
+    }
+
+    /// The answers to waiting pre-votes that are due now. A decision under
+    /// way gives them itself, once it is stored.
+    pub(crate) fn due(&self) -> Vec<(From, HoldReply)> {
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Vec::new();
+        };
+        self.lock().due()
+    }
+
     /// Decides on `request` from `from`, which names `voters`; stores the
     /// change, if any, before it returns the answer. A candidate sends a
     /// request again while it has no answer: a copy of one that still waits
@@ -205,6 +256,7 @@ impl Desk {
             return Decision::Reply {
                 reply: recovering(request),
                 pinned: None,
+                due: Vec::new(),
             };
         };
         let request_id = (from, request.round());
@@ -240,9 +292,15 @@ impl Desk {
                 st.pinned.clone_from(&pin);
             }
         }
+        let mut st = self.lock();
+        st.voter.take_pre_vote(from.0, request, &vote.reply);
+        if matches!(request, HoldRequest::PreVote { .. }) {
+            st.links.insert(from.0, from.1);
+        }
         Decision::Reply {
             reply: vote.reply,
             pinned: pin,
+            due: st.due(),
         }
     }
 }
@@ -350,7 +408,7 @@ mod tests {
         }
         assert!(!first.is_finished() && !second.is_finished());
         go.send(()).unwrap();
-        let Decision::Reply { reply, pinned } = first.await.unwrap() else {
+        let Decision::Reply { reply, pinned, .. } = first.await.unwrap() else {
             panic!("the first grant is answered")
         };
         assert!(matches!(reply, HoldReply::Granted { .. }));
@@ -495,7 +553,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_voter_without_storage_answers_recovering() {
         let desk = Desk::new(7, None, None);
-        let Decision::Reply { reply, pinned } = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await
+        let Decision::Reply { reply, pinned, .. } =
+            desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await
         else {
             panic!()
         };

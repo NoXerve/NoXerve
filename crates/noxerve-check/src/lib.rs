@@ -10,6 +10,9 @@
 //! - [`votes_model`]: a Stateright model of how one attempt for a hold ends:
 //!   by its votes, or because too few voters can be reached. Messages take
 //!   any number of rounds, and no round count bounds a run.
+//! - [`waits_model`]: a Stateright model of candidates that wait for a
+//!   hold while some reach only some voters: once the holder is gone, one
+//!   that reaches a quorum gets the hold, within a bound in messages.
 //! - [`bus`]: a seeded simulation bus. One seed drives hold voters and
 //!   candidates and register replicas and clients through long runs with
 //!   loss, duplication, delay, partitions, crashes, process pauses, members
@@ -51,6 +54,7 @@ pub mod linearizable;
 pub mod reconcile_model;
 pub mod register_model;
 pub mod votes_model;
+pub mod waits_model;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
