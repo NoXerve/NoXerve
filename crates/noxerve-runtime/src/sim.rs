@@ -155,6 +155,8 @@ struct State {
     /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
     steps: Vec<Step>,
+    /// The frames sent, and their bytes, by the machines at their ends.
+    traffic: BTreeMap<(u64, u64), (u64, u64)>,
 }
 
 impl State {
@@ -228,6 +230,7 @@ impl World {
                 noise: Vec::new(),
                 rootless: Vec::new(),
                 steps: Vec::new(),
+                traffic: BTreeMap::new(),
             }),
         }))
     }
@@ -239,6 +242,14 @@ impl World {
     /// A number below `n`, drawn from the seed.
     pub(crate) fn draw(&self, n: u64) -> u64 {
         self.lock().rng.below(n)
+    }
+
+    /// The frames that went to machine `m` or came from it so far, and
+    /// their bytes.
+    pub(crate) fn traffic(&self, m: u64) -> (u64, u64) {
+        let s = self.lock();
+        let mine = s.traffic.iter().filter(|((a, b), _)| *a == m || *b == m);
+        mine.fold((0, 0), |sum, (_, n)| (sum.0 + n.0, sum.1 + n.1))
     }
 
     /// The time of the world.
@@ -859,7 +870,7 @@ impl Connection for End {
                 let what = format!("{now:?}: machine {from} calls {what} on {to}");
                 s.rootless.push(what);
             }
-            let what = head_of(&frame);
+            let (what, size) = (head_of(&frame), frame.len() as u64);
             let pipe = s.pipes.get_mut(&self.out).expect("a pipe");
             if pipe.ended || pipe.broken {
                 return Err(LinkError::Closed);
@@ -867,6 +878,9 @@ impl Connection for End {
             pipe.last = pipe.last.max(now + takes);
             pipe.frames.push_back((pipe.last, frame));
             let (home, moved) = (pipe.homes.0, pipe.moved.clone());
+            let ends = pipe.ends;
+            let sent = s.traffic.entry(ends).or_default();
+            *sent = (sent.0 + 1, sent.1 + size);
             s.heard(home, &format!("sent {what}"));
             moved
         };

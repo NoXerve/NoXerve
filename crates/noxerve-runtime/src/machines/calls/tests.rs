@@ -587,3 +587,37 @@ fn a_call_goes_beyond_the_workers_of_its_key_when_they_are_in_doubt() {
     to.sort_unstable();
     assert_eq!(to, [5, 6]);
 }
+
+/// A call that waits long for a worker that is well has it checked on ever
+/// less often, and not at all while other calls to it are answered. One
+/// that says nothing is checked on in each round.
+#[test]
+fn a_worker_that_lives_is_checked_on_ever_less_often() {
+    let mut c = routed_in(&[1, 2, 3, 4, 5], &[], false);
+    let mut checks = Vec::new();
+    let mut heard = vec![];
+    for round in 1..=30 {
+        let asked = step(&mut c, Input::Round(heard)) == [Output::CheckOn(4)];
+        // It answers the probe.
+        heard = if asked { vec![4] } else { vec![] };
+        checks.extend(asked.then_some(round));
+    }
+    assert_eq!(checks, [2, 5, 8, 11, 15, 20, 26]);
+    let answer = Input::Ended {
+        worker: 4,
+        clock: Duration::ZERO,
+        took: Duration::ZERO,
+        ok: true,
+    };
+    let mut c = routed_in(&[1, 2, 3, 4, 5], &[], false);
+    for _ in 0..30 {
+        assert_eq!(step(&mut c, Input::Round(vec![])), []);
+        step(&mut c, answer.clone());
+    }
+    for _ in 0..7 {
+        step(&mut c, Input::Round(vec![]));
+    }
+    for _ in 0..5 {
+        assert_eq!(step(&mut c, Input::Round(vec![])), [Output::CheckOn(4)]);
+    }
+}

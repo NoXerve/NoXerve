@@ -24,12 +24,16 @@
 //! it may run the call, or else one that membership has just heard. An
 //! attempt that never went out, because no link to its worker opened, does
 //! not count, and after it even a call that may not repeat goes on, for it
-//! has surely not run. Every other attempt counts, whatever became of its worker: a call that
-//! brings down the worker that runs it must not go round the group.
+//! has surely not run. Every other attempt counts, whatever became of its
+//! worker: a call that brings down the worker that runs it must not go
+//! round the group.
 //!
 //! The news of a suspicion takes the longer to come round the larger the
 //! group is. A call does not wait for it: membership probes the worker that
-//! has not answered it for a whole round.
+//! has not answered it for a whole round, out of turn. A worker that is
+//! well may take long, so a sign of life puts the next probe off: for two
+//! rounds, or for a quarter of those the call has waited. An answer to any
+//! other call is such a sign, and costs nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -188,6 +192,9 @@ struct Route {
     sent: usize,
     /// The rounds that began while the newest attempts were under way.
     rounds: u32,
+    /// The least of these `rounds` at which the workers it waits for are
+    /// checked on.
+    check: u32,
     /// The workers tried, in order: only the last one's failure, or a
     /// doubt about it, makes the call go on.
     tried: Vec<WorkerId>,
@@ -211,6 +218,8 @@ pub(crate) struct Calls {
     doubted: Vec<WorkerId>,
     /// The members heard in the last round.
     heard: Vec<WorkerId>,
+    /// The workers that answered a call since the last round began.
+    answered: BTreeSet<WorkerId>,
     routes: BTreeMap<u64, Route>,
     next: u64,
 }
@@ -229,6 +238,7 @@ impl Calls {
             unwell: Vec::new(),
             doubted: Vec::new(),
             heard: Vec::new(),
+            answered: BTreeSet::new(),
             routes: BTreeMap::new(),
             next: 0,
         }
@@ -356,7 +366,8 @@ impl Calls {
         let (Some(target), Some(route)) = (next, self.routes.get_mut(&id)) else {
             return false;
         };
-        route.rounds = 0;
+        // The first round that begins was under way for a part only.
+        (route.rounds, route.check) = (0, 2);
         route.sent += 1;
         route.tried.push(target);
         route.open.push(target);
@@ -410,12 +421,17 @@ impl Machine for Calls {
                 let mut overdue = BTreeSet::new();
                 for route in self.routes.values_mut() {
                     route.rounds = route.rounds.saturating_add(1);
-                    // Only a call that can go elsewhere has use for it. The
-                    // first round that began was under way for a part only.
-                    if route.rounds > 1 && route.sent < route.tries {
-                        overdue.extend(&route.open);
+                    // Only a call that can go elsewhere has use for it.
+                    if route.rounds < route.check || route.sent >= route.tries {
+                        continue;
                     }
+                    let lives = |w| self.heard.contains(w) || self.answered.contains(w);
+                    if route.open.iter().all(lives) {
+                        route.check = route.rounds + (route.rounds / 4).max(2);
+                    }
+                    overdue.extend(route.open.iter().filter(|w| !lives(w)));
                 }
+                self.answered.clear();
                 let well = overdue.into_iter().filter(|&w| !self.is_doubted(w));
                 out.extend(well.map(Output::CheckOn));
             }
@@ -425,7 +441,12 @@ impl Machine for Calls {
                 clock,
                 took,
                 ok,
-            } => self.loads.end(worker, clock, took, ok),
+            } => {
+                self.loads.end(worker, clock, took, ok);
+                if ok {
+                    self.answered.insert(worker);
+                }
+            }
             Input::Abandoned(worker) => self.loads.abandon(worker),
             Input::Order {
                 view,
@@ -459,6 +480,7 @@ impl Machine for Calls {
                         own,
                         sent: 0,
                         rounds: 0,
+                        check: 0,
                         tried: Vec::new(),
                         open: Vec::new(),
                         tries: if repeat { TRIES } else { 1 },

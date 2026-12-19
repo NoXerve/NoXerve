@@ -598,3 +598,104 @@ fn a_once_call_goes_on_only_if_its_link_broke_before_it_left() {
     println!("ONCE there, elsewhere, not known: {totals:?}");
     assert!(totals.iter().all(|&n| n > 0), "{totals:?}");
 }
+
+/// One worker, as a front that others call, waits for 290 calls that take
+/// two rounds each when five of 30 lose their power. All are answered. The
+/// last attempts run on the front itself, which is the surest worker.
+#[test]
+fn a_front_worker_stands_in_for_a_lost_site() {
+    for seed in seeds().0.take(3) {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.of(30).await;
+            let one = group.worker(1).unwrap();
+            group.ledger.lock().unwrap().ran.clear();
+            let failed = Arc::new(Mutex::new(Vec::new()));
+            for call in 0..290u64 {
+                let (one, failed) = (one.clone(), failed.clone());
+                group.world.spawn(async move {
+                    let (key, takes) = (call.to_be_bytes(), vec![Value::Int(2_000)]);
+                    let got = match call % 2 {
+                        0 => one.call_key(&key, "w.where", takes, vec![]).await,
+                        _ => one.call_any("w.where", takes, vec![]).await,
+                    };
+                    failed.lock().unwrap().push(got.err());
+                });
+            }
+            group.world.sleep(millis(1_000)).await;
+            let before = group.ledger.lock().unwrap().ran.clone();
+            let lost: Vec<WorkerId> = (2..=6).map(|m| group.worker(m).unwrap().id()).collect();
+            let waited: u64 = lost.iter().filter_map(|w| before.get(w)).sum();
+            (2..=6).for_each(|m| group.lose_power(m));
+            while failed.lock().unwrap().len() < 290 {
+                group.world.sleep(millis(50)).await;
+            }
+            group.world.sleep(millis(2_500)).await;
+            let failed: Vec<Failure> = failed.lock().unwrap().iter().flatten().cloned().collect();
+            assert_eq!(failed, [], "seed {seed}");
+            let ran = group.ledger.lock().unwrap().ran.clone();
+            let new = |w: &WorkerId| ran.get(w).unwrap_or(&0) - before.get(w).unwrap_or(&0);
+            let all: u64 = ran.keys().map(new).sum();
+            let others = ran.keys().filter(|&&w| w != one.id()).map(new).max();
+            group.befell(&format!(
+                "FRONT {waited} calls waited for the lost: {all} new attempts, {} on the front, {} on the busiest other",
+                new(&one.id()),
+                others.unwrap_or(0),
+            ));
+            assert!(all <= 2 * waited, "seed {seed}");
+        });
+    }
+}
+
+/// What it costs to watch a busy worker that is well: 30 others each wait
+/// 30 rounds for an answer of it.
+#[test]
+fn long_calls_to_a_worker_that_is_well_cost_few_probes() {
+    let rounds = 30;
+    let count = |calls: bool| {
+        let world = World::new(1);
+        let group = Group::new(1, &world);
+        let counted = Arc::new(Mutex::new((0, 0)));
+        let got = counted.clone();
+        world.run(async move {
+            group.of(31).await;
+            let two = group.worker(2).unwrap().id();
+            group.world.sleep(ROUND * 5).await;
+            let before = group.world.traffic(2);
+            for machine in (1..=31).filter(|&m| calls && m != 2) {
+                let caller = group.worker(machine).unwrap();
+                group.world.spawn(async move {
+                    let mesh = caller.mesh();
+                    let keys = (0..u64::MAX).map(|n| n.to_be_bytes().to_vec());
+                    let key = keys
+                        .into_iter()
+                        .find(|k| mesh.key_order(k, true, 1) == [two]);
+                    let takes = vec![Value::Int(rounds * 1_000)];
+                    let deadline = mesh.driver.deadline(ROUND * 60);
+                    let from = crate::mesh::Origin::default();
+                    let got = mesh.route(
+                        "w.where".into(),
+                        takes,
+                        vec![],
+                        key.unwrap(),
+                        deadline,
+                        from,
+                    );
+                    assert_eq!(got.await.unwrap().0, Value::Text(two.to_string()));
+                });
+            }
+            group.world.sleep(ROUND * (rounds as u32 + 1)).await;
+            let after = group.world.traffic(2);
+            *got.lock().unwrap() = (after.0 - before.0, after.1 - before.1);
+        });
+        *counted.lock().unwrap()
+    };
+    let (idle, busy) = (count(false), count(true));
+    println!("PROBES idle {idle:?}, with 30 calls of {rounds} rounds {busy:?} (frames, bytes)");
+    // A call and its answer, and a ping and an ack for each of 8 probes.
+    assert!(
+        busy.0 - idle.0 <= 30 * 2 * 9 + idle.0 / 4,
+        "{idle:?} {busy:?}"
+    );
+}

@@ -158,7 +158,18 @@ How long a call waits that its worker was lost with, in rounds of membership (1 
 | 3 | two machines, the second up to 5 s later | below 8 | 9 |
 | 30 | five machines at once, those that come first for the key | below 6 | 6 |
 
-The limits follow from the probe that finds a lost worker: a call waits for at least one whole round before its worker is probed, the probe takes a round, and its helpers answer after two. If the second worker is lost meanwhile and was the only helper, the probe starts again. The size of the group is in none of them: a member that waits suspects a lost one after 4.4 rounds at most among 3,000. The calls of a lost worker spread over the others: of 290 that waited for one of 30, the busiest of the others ran 18, 1.7 times the mean; the limit is twice the mean.
+The limits follow from the probe that finds a lost worker: a call waits for at least one whole round before its worker is probed, the probe takes a round, and its helpers answer after two. If the second worker is lost meanwhile and was the only helper, the probe starts again. The size of the group is in none of them: a member that waits suspects a lost one after 4.4 rounds at most among 3,000. A call that waits a long time for a worker that is well may find its loss up to three rounds later, or a quarter of the rounds it has waited, if that is more.
+
+What a loss and a wait cost, at 30 workers:
+
+| Case | Cost |
+|---|---|
+| A loss by power, for each call that waited for the lost worker | up to two new attempts, made at once; the first answer counts |
+| 290 calls from 29 workers, one worker lost | 317 to 318 runs; the busiest of the others ran 18, 1.7 times the mean (limit: twice) |
+| 290 calls of two rounds from one worker, as a front makes them, five others lost | 45 to 47 calls waited for the lost ones; each ran once more on the front, the surest worker, so it ran as many; the busiest other got 9 |
+| 30 workers that each wait 30 rounds for a worker that is well | 626 frames and 533 KB at that worker, of which the group takes 168 and 227 KB without the calls, and the calls and their answers 60; with a probe in every round it was 1,912 frames and 974 KB |
+
+That the last attempts gather on the worker that holds the calls is meant: it is the one that surely lives as long as the calls themselves matter. Bounded loads keep their number down, since no caller leaves more than 1.25 times the mean of its calls with a key at one worker.
 
 **Known gap.** A client outside the group is connected to one worker. If that worker is lost, its calls fail, even those that another worker could answer.
 
