@@ -291,6 +291,46 @@ fn a_move_whose_mover_is_gone_is_completed_by_any_worker() {
     assert_eq!(net.find(&d), first(&[2]), "the old deciders name the new");
 }
 
+/// The mover is gone after it installed one of the next deciders. Another
+/// hears of that, and waits; then the one loses its state, and goes back.
+#[test]
+fn a_move_is_completed_again_if_the_one_installed_lost_its_state() {
+    let mut net = Net::new(4, &[1, 2, 3]);
+    let d = at(0, &[1, 2, 3]);
+    let op = net.op();
+    let plan = Plan {
+        to: vec![1, 3, 4],
+        must: true,
+    };
+    let (mut gone, mut out) = Move::start((70, 1), op, d.clone(), plan);
+    net.cut.insert(1);
+    while !matches!(out[0].1.ask, Ask::Install { .. }) {
+        let mut next = Vec::new();
+        for (to, request) in out.into_iter().filter(|(to, _)| *to != 1) {
+            let reply = net.deciders.get_mut(&to).unwrap().handle(70, request);
+            next.extend(gone.handle(to, reply));
+        }
+        out = next;
+    }
+    let (_, install) = out.into_iter().find(|(to, _)| *to == 3).unwrap();
+    let reply = net.deciders.get_mut(&3).unwrap().handle(70, install);
+    assert_eq!(reply.answer, Answer::Installed);
+
+    let op = net.op();
+    let (mut m, out) = Move::complete(ME, op, d.clone());
+    net.cut.insert(2);
+    net.run(out, |w, reply| m.handle(w, reply));
+    assert_eq!(m.done(), None, "only 3 is installed");
+    net.cut.clear();
+    assert!(net.lose(3, &d));
+    assert_eq!(net.deciders[&3].held().map(|h| &h.deciders), Some(&d));
+    for _ in 0..3 {
+        let out = m.tick();
+        net.run(out, |w, reply| m.handle(w, reply));
+    }
+    assert_eq!(m.done(), Some(&at(1, &[1, 3, 4])));
+}
+
 /// One of two leaves in good order: the other decides alone. The last one
 /// has nobody to hand the part to.
 #[test]

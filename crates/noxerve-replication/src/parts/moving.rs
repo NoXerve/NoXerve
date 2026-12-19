@@ -21,7 +21,9 @@ enum Phase {
     /// Gives a majority of the next deciders the table.
     Install,
     /// Another mover installed some of the next deciders: waits for a
-    /// majority of them.
+    /// majority of them. Those that missed the install take it from any
+    /// that is installed; if there is none left, the move has to be
+    /// completed again.
     Settle,
     /// Waits for the round of a mover that goes first.
     Wait,
@@ -61,6 +63,8 @@ pub struct Move {
     ballot: Ballot,
     ranking: Ranking,
     waiting: Option<Wait<Ballot>>,
+    /// One of the next deciders answered that it is not installed.
+    behind: bool,
 }
 
 impl Move {
@@ -108,6 +112,7 @@ impl Move {
             ballot: Ballot::default(),
             ranking: Ranking::default(),
             waiting: None,
+            behind: false,
         }
     }
 
@@ -198,6 +203,8 @@ impl Move {
     pub fn tick(&mut self) -> Outgoing {
         let next = match (self.phase, &mut self.waiting) {
             (Phase::Wait, Some(w)) => w.tick(),
+            // The installed one may have lost its state since.
+            (Phase::Settle, _) if self.behind => Next::Bid,
             _ => Next::Wait,
         };
         match next {
@@ -210,6 +217,7 @@ impl Move {
     fn enter(&mut self, phase: Phase) -> Outgoing {
         self.id.attempt += 1;
         self.phase = phase;
+        self.behind = false;
         self.heard.clear();
         self.resend()
     }
@@ -284,6 +292,10 @@ impl Move {
                 }
                 self.waiting = Some(Wait::new(above));
                 return self.enter(Phase::Wait);
+            }
+            (Phase::Settle, Answer::Behind) => {
+                self.behind = true;
+                return Vec::new();
             }
             _ => return Vec::new(),
         };
