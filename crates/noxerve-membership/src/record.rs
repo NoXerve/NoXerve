@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use noxerve_placement::WorkerId;
 
 use super::Member;
+use crate::config::Config;
 use crate::wire::{CLUSTER_KEY, Meta, Status, Update};
 
 #[derive(Clone, Debug)]
@@ -17,6 +18,9 @@ pub(super) struct Record {
     /// The largest heartbeat heard from it, at incarnation `beat_at`.
     pub(super) beat: u64,
     pub(super) beat_at: u64,
+    /// The arrival that brought it into the view: the first, the second
+    /// and so on that this member counted.
+    pub(super) arrival: u64,
 }
 
 impl Record {
@@ -28,6 +32,7 @@ impl Record {
             meta: u.meta.clone(),
             beat: 0,
             beat_at: u.incarnation,
+            arrival: 0,
         }
     }
 }
@@ -37,31 +42,70 @@ impl Record {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Suspicion {
     pub(super) accusers: BTreeSet<WorkerId>,
+    /// The members this suspicion is put to; `None` until the call in which
+    /// it began is over, and while this member has no list yet.
+    pub(super) first: Option<First>,
+    /// It stood already when this member joined. The suspect may not know
+    /// this member yet, so silence says little: only probes of its own do.
+    pub(super) inherited: bool,
     /// The rounds of this member in which a fresh heartbeat came from a
-    /// member other than the suspect (or all its rounds, in a view too
-    /// small for witnesses), since the suspicion started or since the
-    /// suspect was last heard.
+    /// member other than the suspect (or all its rounds, with nobody else
+    /// to hear), since the suspicion started or since the suspect was last
+    /// heard.
     pub(super) progress: u64,
-    /// A fresh heartbeat from another member already counted in this
-    /// round.
+    /// This round is already counted as progress.
     pub(super) counted: bool,
     /// Distinct members those heartbeats came from, up to `witnesses`.
     pub(super) witnesses: BTreeSet<WorkerId>,
-    /// The progress is enough but the suspicion is unconfirmed: this
-    /// member is probing the suspect itself before it gives a verdict.
+    /// The verdict is due, but the suspicion is not confirmed in the view
+    /// of now: this member is probing the suspect itself before it gives
+    /// one.
     pub(super) checking: bool,
-    /// How many of those probes the suspect missed.
-    pub(super) failed_checks: u32,
+    /// How many more of those probes the suspect has to miss.
+    pub(super) checks: u32,
+}
+
+/// The **first members** of a suspicion: those in the view when it began
+/// that are still in it, this member and the suspect included. What a
+/// verdict needs follows their number, so a member that joins meanwhile,
+/// whom nobody asked about the suspect, raises nothing, and one that dies
+/// or leaves lowers it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct First {
+    /// The arrivals this member had counted when the suspicion began: a
+    /// member that came later is a newcomer.
+    pub(super) arrivals: u64,
+    /// How many first members there are.
+    pub(super) members: usize,
 }
 
 impl Suspicion {
+    /// A suspicion that begins now, raised by `accuser` if it is known.
+    pub(super) fn new(accuser: Option<WorkerId>) -> Self {
+        Self {
+            accusers: accuser.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the progress is enough for a verdict in a view of `n`
+    /// members, of which `accusers` accuse the suspect.
+    pub(super) fn waited_in(&self, n: usize, accusers: usize, config: &Config) -> bool {
+        self.progress >= config.suspicion_rounds_after(n, accusers.saturating_sub(1))
+    }
+
+    /// Whether a verdict is due in the view of now, of `n` members, as if
+    /// all of them were first members.
+    pub(super) fn due_now(&self, n: usize, accusers: usize, config: &Config) -> bool {
+        self.witnesses.len() >= config.witnesses_in(n) && self.waited_in(n, accusers, config)
+    }
+
     /// The suspect was heard from: the count starts again.
     pub(super) fn restart(&mut self) {
         self.progress = 0;
         self.counted = false;
         self.witnesses.clear();
         self.checking = false;
-        self.failed_checks = 0;
     }
 }
 

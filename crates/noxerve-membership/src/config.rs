@@ -54,7 +54,8 @@ pub struct Config {
     pub suspicion_max_mult: u32,
     /// The fresh heartbeats counted toward a verdict must come from at least
     /// this many distinct members other than the suspect (`Q`). Fewer are
-    /// needed in views too small to provide them. Default 3.
+    /// needed in small views, where a majority is enough: see
+    /// [`witnesses_in`](Self::witnesses_in). Default 3.
     pub witnesses: usize,
     /// Each member sends a rumor at most
     /// `retransmit_mult × ceil(log10(n + 1))` times.
@@ -100,9 +101,12 @@ pub struct Config {
     /// answered probe lowers it by 1. 1 turns local health awareness off.
     /// Default 8.
     pub awareness_max: u32,
-    /// A member that heard no fresh heartbeat for this many rounds, while
-    /// others are in its view, is degraded. Default 5.
-    pub degraded_rounds: u32,
+    /// A member whose own probes went unanswered this many times in a row,
+    /// by the target and by every helper, while others are in its view and
+    /// no fresh heartbeat came from any of them, is degraded. It counts
+    /// probes and not rounds: a member that probes less often, because its
+    /// health is low, hears less from others that are well. Default 3.
+    pub degraded_probes: u32,
     /// With nobody but the target to compare with, a target that missed
     /// this many direct probes in a row is suspected. Default 3.
     pub alone_misses: u32,
@@ -145,7 +149,7 @@ impl Default for Config {
             rejoin_rounds: 10,
             lost_rounds: 3600,
             awareness_max: 8,
-            degraded_rounds: 5,
+            degraded_probes: 3,
             alone_misses: 3,
             cluster_aware: true,
             cross_cluster_share: 0.25,
@@ -194,11 +198,14 @@ impl Config {
     }
 
     /// The distinct members whose fresh heartbeats a verdict needs, in a
-    /// view of `n` members: `witnesses`, or everyone but this member and
-    /// the suspect in a smaller view. 0 means that this member's own
-    /// rounds count instead.
+    /// view of `n` members: `witnesses`, but never more than half of the
+    /// view, nor than everyone but this member and the suspect. In a small
+    /// view they are a majority together with this member. So the members
+    /// that are left decide if they are a majority, however many are lost at
+    /// the same moment, and a member or a few that are cut off decide
+    /// nothing. 0 means that this member's own rounds count instead.
     pub fn witnesses_in(&self, n: usize) -> usize {
-        self.witnesses.min(n.saturating_sub(2))
+        self.witnesses.min(n / 2).min(n.saturating_sub(2))
     }
 
     /// How often each member sends one rumor, in a view of `n` members.

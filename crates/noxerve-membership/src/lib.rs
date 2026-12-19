@@ -30,14 +30,24 @@
 //!   accused the same incarnation. It turns into a **dead** verdict once a
 //!   member has run `F'` rounds, each with a fresh heartbeat from another
 //!   member, while it stood, and the fresh heartbeats came from at least
-//!   `Q` members: `F'` scales with `log10 n` and falls as confirmations
-//!   come in. At most one fresh heartbeat counts per round, so a member
-//!   that hears many messages decides no sooner than one that hears few.
-//!   An unconfirmed suspect is declared dead only after two probes of the
-//!   member's own fail as well. Hearing from the suspect starts the count
-//!   again, and the suspect refutes the suspicion by raising its
-//!   incarnation; probes sent to a suspect carry the suspicion, so it hears
-//!   quickly.
+//!   `Q` members (fewer in a small view): `F'` scales with `log10 n` and
+//!   falls as confirmations come in. At most one fresh heartbeat counts per
+//!   round, so a member that hears many messages decides no sooner than one
+//!   that hears few. An unconfirmed suspect is declared dead only after two
+//!   probes of the member's own fail as well, which as many others as the
+//!   verdict needs witnesses confirm with their nacks. Hearing from the
+//!   suspect starts the count again, and the suspect refutes the suspicion
+//!   by raising its incarnation; probes sent to a suspect carry the
+//!   suspicion, so it hears quickly.
+//! - **First members.** The members that were in the view when a suspicion
+//!   began, and still are, are its first members. Members that join
+//!   meanwhile do not hold the verdict up: it is also due once the progress
+//!   is enough for a view of the first members alone, and then one probe of
+//!   the member's own decides, or two if the first members did not confirm
+//!   the suspicion. Only first members can confirm it, and only their nacks
+//!   count for that probe, so a member that is cut off decides nothing with
+//!   a newcomer's help. If only this member and the suspect are left of
+//!   them, a nack of any member will do.
 //! - **Dissemination.** Every change is a rumor that rides, piggybacked, on
 //!   pings and acks. Each member sends a rumor at most
 //!   `retransmit_mult × ceil(log10(n + 1))` times. Refutations go first,
@@ -54,7 +64,11 @@
 //! - **Join and leave.** A newcomer joins through *any* member it can reach:
 //!   that member adds it, starts the rumor, and sends back its full list. A
 //!   member that leaves tells a few members, and the news spreads like any
-//!   rumor.
+//!   rumor. A newcomer holds a suspect that its list names in its view, as
+//!   all others do, but the suspect may not know it yet: so it decides on
+//!   that suspicion only after two probes of its own. It passes on the end
+//!   of a member it never knew, so that a burst of joins does not swallow
+//!   the news.
 //! - **Merge after a partition.** A member keeps each member it declared
 //!   dead (or heard declared dead) **lost** for `lost_rounds` rounds of its
 //!   own. About `K` members per view, chosen by a fixed hash, try each lost
@@ -74,9 +88,12 @@
 //!   itself raise it, answered probes lower it. Each point makes the member
 //!   probe one round less often and wait one round longer for answers, so a
 //!   member that is slow itself waits more before it concludes anything.
-//!   A member that hears no fresh heartbeat at all for `degraded_rounds`
-//!   rounds is **degraded** ([`Membership::is_degraded`]): it is the one
-//!   cut off.
+//!   A member whose own probes go unanswered `degraded_probes` times in a
+//!   row, by the targets and by every helper, is **degraded**
+//!   ([`Membership::is_degraded`]): it is the one cut off. A probe during
+//!   which nobody was heard also asks the member heard last, besides the
+//!   helpers, so that a member with few live peers among many lost ones
+//!   finds one of them.
 //! - **Clusters.** A member's metadata can name its node's cluster
 //!   ([`CLUSTER_KEY`]). Members probe mostly inside their own cluster and send a
 //!   fixed share of probes to other clusters, take helpers from the target's
@@ -86,6 +103,12 @@
 //!   of two), a member falls back to its own rounds: a target that missed
 //!   `alone_misses` direct probes in a row is suspected, and a suspicion
 //!   counts the member's own rounds as progress.
+//! - **Who decides.** In a view of 3 to 7 members, the fresh heartbeats
+//!   that a verdict needs come from a majority, this member included; in a
+//!   larger one, `Q` members besides this one are enough. So a majority that
+//!   is left gives its verdict on all the others, however many are lost at
+//!   the same moment. Fewer cannot know whether the others crashed or are
+//!   cut off from them, and wait.
 //!
 //! The state machine is **sans-IO** and reads no clock. The caller drives it
 //! with [`Membership::tick`] and [`Membership::receive`], and sends the
@@ -216,6 +239,10 @@ pub struct Membership {
     started: bool,
     members: BTreeMap<WorkerId, Record>,
     in_view: usize,
+    /// How many members ever entered the view.
+    arrivals: u64,
+    /// Some suspicions have no first members yet.
+    unsettled: bool,
     epoch: u64,
     draws: NodeDraws,
     seq: u64,
@@ -225,6 +252,11 @@ pub struct Membership {
     progress: u64,
     /// The round of the latest fresh heartbeat.
     last_fresh: u64,
+    /// The member that sent the last fresh heartbeat.
+    last_heard: Option<WorkerId>,
+    /// How many of this member's own probes in a row ended without an
+    /// answer from anybody: no ack, no nack, and no fresh heartbeat.
+    unanswered: u32,
     /// Probes running, by sequence number.
     probes: BTreeMap<u64, Probe>,
     /// Probes that ended after their direct phase, by sequence number: the
@@ -308,12 +340,16 @@ impl Membership {
             started: false,
             members: BTreeMap::new(),
             in_view: 0,
+            arrivals: 0,
+            unsettled: false,
             epoch: 0,
             draws,
             seq: 0,
             round: 0,
             progress: 0,
             last_fresh: 0,
+            last_heard: None,
+            unanswered: 0,
             probes: BTreeMap::new(),
             ended: BTreeMap::new(),
             next_probe: 0,
@@ -415,14 +451,13 @@ impl Membership {
         self.health
     }
 
-    /// Whether this member is degraded: others are in its view, but it
-    /// heard no fresh heartbeat from any of them for `degraded_rounds`
-    /// rounds. A degraded member is the one cut off, or the only one left
+    /// Whether this member is degraded: others are in its view, but
+    /// `degraded_probes` of its own probes in a row went unanswered, by the
+    /// target and by every helper, with no fresh heartbeat from anybody
+    /// since. A degraded member is the one cut off, or the only one left
     /// running; it accuses nobody, since its probes stay inconclusive.
     pub fn is_degraded(&self) -> bool {
-        !self.left
-            && self.in_view > 0
-            && self.round.saturating_sub(self.last_fresh) >= u64::from(self.config.degraded_rounds)
+        !self.left && self.in_view > 0 && self.unanswered >= self.config.degraded_probes
     }
 
     /// How many rounds a direct probe of a member of `cluster` (`None`: a

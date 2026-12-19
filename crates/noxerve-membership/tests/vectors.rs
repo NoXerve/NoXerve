@@ -488,9 +488,51 @@ fn cases() -> Vec<Case> {
             ],
         },
         Case {
-            name: "a member that hears no fresh heartbeat for five rounds is degraded, and accuses nobody",
+            name: "two of five are lost at once: the two others that are left are witnesses enough",
+            members: vec![2, 3, 4, 5],
+            steps: vec![
+                msg(
+                    3,
+                    0,
+                    vec![accuse(2, 0, 3), accuse(2, 0, 4), accuse(2, 0, ME)],
+                ),
+                msg(
+                    4,
+                    0,
+                    vec![accuse(5, 0, 3), accuse(5, 0, 4), accuse(5, 0, ME)],
+                ),
+                beat_rounds(&[3], c.suspicion_rounds(5)),
+                beat_rounds(&[3, 4], 1),
+            ],
+        },
+        Case {
+            name: "a member that joins during a suspicion gives no verdict in the place of the first members",
+            members: vec![2, 3],
+            steps: vec![
+                msg(3, 0, vec![accuse(2, 0, 3), accuse(2, 0, ME)]),
+                msg(4, 1, vec![u(4, 0, Status::Alive)]),
+                beat_rounds(&[4], 40),
+            ],
+        },
+        Case {
+            name: "a third accuser is missing in a group of four, until the member that did not accuse leaves",
             members: vec![2, 3, 4],
-            steps: vec![Step::Rounds(4), Step::Rounds(1), Step::Rounds(40)],
+            steps: vec![
+                msg(3, 0, vec![accuse(2, 0, 3), accuse(2, 0, ME)]),
+                beat_rounds(&[3, 4], c.suspicion_rounds(4) + 1),
+                msg(4, 9, vec![u(4, 0, Status::Left)]),
+                Step::Rounds(1),
+            ],
+        },
+        Case {
+            name: "a suspect that this member first hears of now is in its view, suspected",
+            members: vec![2, 3],
+            steps: vec![msg(3, 1, vec![accuse(4, 0, 3)])],
+        },
+        Case {
+            name: "a member whose first three probes nobody answers, neither target nor helper, is degraded, and accuses nobody",
+            members: vec![2, 3, 4],
+            steps: vec![Step::Rounds(6), Step::Rounds(1), Step::Rounds(40)],
         },
         Case {
             name: "a full list's dead record about a member held alive is a suspicion by its sender; gossip's verdicts are final",
@@ -575,7 +617,7 @@ fn generated() -> Json {
             "suspicion_rounds_8_unconfirmed": c.suspicion_rounds_after(8, 0),
             "confirmations": c.confirmations,
             "witnesses": c.witnesses,
-            "degraded_rounds": c.degraded_rounds,
+            "degraded_probes": c.degraded_probes,
             "alone_misses": c.alone_misses,
             "tombstone_heartbeats": c.tombstone_heartbeats,
         },
