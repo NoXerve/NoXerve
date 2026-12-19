@@ -1,16 +1,15 @@
 //! The program's calls that wait for the hold, and how much the worker
 //! wants the hold because of them.
 //!
-//! A grant serves every call that waits at that moment. Each returns the
-//! token, also if another part of the program lets the hold go before the
-//! call hears of it: what the program gets does not depend on when its
-//! tasks run.
+//! A grant serves every call that waits at that moment. A call returns the
+//! token only if the worker still has the hold under it: what the program
+//! takes for success does not depend on when its tasks run.
 
 use std::collections::BTreeMap;
 
 use noxerve_replication::hold::Wish;
 
-use super::{HoldRt, Token};
+use super::{HoldError, HoldRt, LostReason, Token};
 
 /// A call that has not returned yet.
 enum Call {
@@ -18,9 +17,11 @@ enum Call {
     Acquires,
     /// A `try_acquire` that waits.
     Tries,
-    /// It got the hold under this token. `keeps` until the program lets
-    /// the hold go.
-    Got { token: Token, keeps: bool },
+    /// The worker has the hold under this token, and the call has not
+    /// heard of it. `tries` if it is a `try_acquire`.
+    Got { token: Token, tries: bool },
+    /// It got the hold, and the epoch ended before it heard of it.
+    Ended { token: Token, why: LostReason },
 }
 
 #[derive(Default)]
@@ -29,6 +30,8 @@ pub(super) struct Calls {
     /// returned the token, another worker handed it the hold, or the
     /// runtime library assigns the hold.
     wants: bool,
+    /// The program is letting go of the hold the worker has.
+    lets_go: bool,
     /// By number, in the order they came.
     calls: BTreeMap<u64, Call>,
     next: u64,
@@ -39,9 +42,10 @@ impl Calls {
     /// anything, and holds only while it does.
     pub(super) fn wish(&self) -> Wish {
         let wish = |c: &Call| match c {
-            Call::Acquires | Call::Got { keeps: true, .. } => Wish::Hold,
+            Call::Acquires => Wish::Hold,
+            Call::Got { .. } if !self.lets_go => Wish::Hold,
             Call::Tries => Wish::Attempt,
-            Call::Got { keeps: false, .. } => Wish::Nothing,
+            Call::Got { .. } | Call::Ended { .. } => Wish::Nothing,
         };
         let calls = self.calls.values().map(wish).max();
         match self.wants {
@@ -55,21 +59,36 @@ impl Calls {
         self.wants = true;
     }
 
-    /// The program lets the hold go. Calls that still wait for it go on.
-    pub(super) fn let_go(&mut self) {
+    /// The program lets go of the hold if the worker `holds` it, and wants
+    /// it no more. Calls that still wait for it go on.
+    pub(super) fn let_go(&mut self, holds: bool) {
         self.wants = false;
-        for call in self.calls.values_mut() {
-            if let Call::Got { keeps, .. } = call {
-                *keeps = false;
-            }
-        }
+        self.lets_go = holds;
     }
 
     /// The worker got the hold: whoever waits has it.
     pub(super) fn granted(&mut self, token: Token) {
         for call in self.calls.values_mut() {
-            if !matches!(call, Call::Got { keeps: false, .. }) {
-                *call = Call::Got { token, keeps: true };
+            let tries = match call {
+                Call::Acquires => false,
+                Call::Tries => true,
+                Call::Got { .. } | Call::Ended { .. } => continue,
+            };
+            *call = Call::Got { token, tries };
+        }
+    }
+
+    /// The epoch the worker had has ended. An `acquire` that has not heard
+    /// of it goes on waiting, unless the program let go of the hold: asking
+    /// again would claim it back from whoever has it next.
+    pub(super) fn ended(&mut self, why: LostReason) {
+        let let_go = std::mem::take(&mut self.lets_go);
+        for call in self.calls.values_mut() {
+            if let Call::Got { token, tries } = *call {
+                *call = match tries || let_go {
+                    true => Call::Ended { token, why },
+                    false => Call::Acquires,
+                };
             }
         }
     }
@@ -86,14 +105,16 @@ impl Calls {
         id
     }
 
-    /// The token that call `id` got, which it returns now.
-    fn token(&mut self, id: u64) -> Option<Token> {
-        let Some(&Call::Got { token, keeps }) = self.calls.get(&id) else {
-            return None;
+    /// What call `id` returns now, unless it goes on waiting.
+    fn result(&mut self, id: u64) -> Option<Result<Token, HoldError>> {
+        let result = match *self.calls.get(&id)? {
+            Call::Acquires | Call::Tries => return None,
+            Call::Got { token, .. } => Ok(token),
+            Call::Ended { token, why } => Err(HoldError::Ended(token, why)),
         };
         self.calls.remove(&id);
-        self.wants |= keeps;
-        Some(token)
+        self.wants |= result.is_ok();
+        Some(result)
     }
 }
 
@@ -114,8 +135,9 @@ impl<'a> Waiting<'a> {
         Self { rt, id }
     }
 
-    pub(super) fn token(&self, calls: &mut Calls) -> Option<Token> {
-        calls.token(self.id)
+    /// What the call returns now, unless it goes on waiting.
+    pub(super) fn result(&self, calls: &mut Calls) -> Option<Result<Token, HoldError>> {
+        calls.result(self.id)
     }
 }
 

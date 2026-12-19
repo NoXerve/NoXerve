@@ -253,14 +253,36 @@ fn a_hold_that_comes_as_the_program_gives_up_is_let_go() {
     });
 }
 
-/// Two calls wait for the hold, and another part of the program hands it on
-/// before either hears that the worker got it. The grant served both: they
-/// return its token, and the worker does not ask for the hold again.
+/// What ends an epoch before the calls that waited for it hear of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    HandedOver,
+    Released,
+    /// Lost, and not yet won again.
+    Lost,
+    LostAndWon,
+}
+
+/// An `acquire` and a `try_acquire` wait for the hold, and the epoch they
+/// get ends before either hears of it. Neither returns an epoch that has
+/// ended, and nobody claims back a hold that the program let go.
 #[test]
-fn a_grant_serves_the_calls_that_wait_for_it() {
-    Ranked::each(async |r| {
-        let (one, other) = (r.lead(0), r.lead(0));
-        let (asking, trying) = (one.acquire(), other.try_acquire());
+fn a_call_succeeds_only_while_the_worker_has_the_hold() {
+    for ends in [
+        Ends::HandedOver,
+        Ends::Released,
+        Ends::Lost,
+        Ends::LostAndWon,
+    ] {
+        Ranked::each(move |r| r.hears_late(ends));
+    }
+}
+
+impl Ranked {
+    async fn hears_late(self, ends: Ends) {
+        let what = format!("seed {}, {ends:?}", self.seed);
+        let hold = self.lead(0);
+        let (asking, trying) = (hold.acquire(), hold.try_acquire());
         tokio::pin!(asking, trying);
         tokio::select! {
             biased;
@@ -268,50 +290,45 @@ fn a_grant_serves_the_calls_that_wait_for_it() {
             got = trying.as_mut() => panic!("had at once: {got:?}"),
             () = std::future::ready(()) => {}
         }
-        r.has_it(0).await;
-        let token = r.lead(0).held().unwrap();
-        let second = r.workers[1].id();
-        assert_eq!(r.lead(0).handover(second).await, Ok(()));
-        assert_eq!((asking.await, trying.await), (Ok(token), Ok(token)));
-        r.has_it(1).await;
-        let next = r.lead(1).held();
-        r.sleep(Duration::from_secs(10)).await;
-        assert_eq!(r.lead(1).held(), next, "seed {}", r.seed);
-    });
-}
-
-/// A call hears of its grant only after another part of the program handed
-/// the hold on, or released it. Its program cannot take itself for the
-/// holder: whatever it asks says that the epoch has ended, and why.
-#[test]
-fn a_call_that_hears_late_of_its_grant_is_told_that_it_ended() {
-    for why in [LostReason::HandedOver, LostReason::Released] {
-        Ranked::each(move |r| async move {
-            let hold = r.lead(0);
-            let asking = hold.acquire();
-            tokio::pin!(asking);
-            tokio::select! {
-                biased;
-                got = asking.as_mut() => panic!("had at once: {got:?}"),
-                () = std::future::ready(()) => {}
+        self.has_it(0).await;
+        let token = hold.held().unwrap();
+        assert_eq!(hold.ended(), None);
+        let why = match ends {
+            Ends::HandedOver => {
+                let second = self.workers[1].id();
+                assert_eq!(hold.handover(second).await, Ok(()), "{what}");
+                LostReason::HandedOver
             }
-            r.has_it(0).await;
-            let token = hold.held().unwrap();
-            assert_eq!(hold.ended(), None);
-            let let_go = match why {
-                LostReason::HandedOver => r.lead(0).handover(r.workers[1].id()).await,
-                _ => r.lead(0).release().await,
-            };
-            assert_eq!(let_go, Ok(()));
-
-            assert_eq!(asking.await, Ok(token));
+            Ends::Released => {
+                assert_eq!(hold.release().await, Ok(()), "{what}");
+                LostReason::Released
+            }
+            Ends::Lost | Ends::LostAndWon => {
+                hold.observe(next_token(token));
+                LostReason::Superseded
+            }
+        };
+        if ends == Ends::LostAndWon {
+            self.has_it(0).await;
+            assert!(hold.held() > Some(token), "{what}");
+        } else {
             let told = (hold.held(), hold.certificate(), hold.ended());
-            assert_eq!(told, (None, None, Some((token, why))), "seed {}", r.seed);
-            assert_eq!(hold.confirm().await, Err(HoldError::NotHeld));
-            // Nor does it ask again.
-            r.sleep(Duration::from_secs(10)).await;
-            assert_eq!(hold.held(), None, "seed {}", r.seed);
-        });
+            assert_eq!(told, (None, None, Some((token, why))), "{what}");
+            assert_eq!(hold.confirm().await, Err(HoldError::NotHeld), "{what}");
+        }
+        let ended = Err(HoldError::Ended(token, why));
+        assert_eq!(trying.await, ended, "{what}");
+        let asked = asking.await;
+        if matches!(ends, Ends::HandedOver | Ends::Released) {
+            assert_eq!(asked, ended, "{what}");
+            self.sleep(Duration::from_secs(10)).await;
+            assert_eq!(hold.held(), None, "{what}");
+            let second = self.lead(1).held().is_some();
+            assert_eq!(second, ends == Ends::HandedOver, "{what}");
+        } else {
+            assert_eq!(asked.ok(), hold.held(), "{what}");
+            assert!(asked.is_ok_and(|t| t > token), "{what}: {asked:?}");
+        }
     }
 }
 

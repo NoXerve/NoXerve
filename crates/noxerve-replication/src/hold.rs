@@ -1143,7 +1143,8 @@ impl HoldCandidate {
     /// round numbers, so that a late reply to one of its rounds never
     /// matches one of this candidate's, the newest token it saw, the last
     /// token it asked for, which it releases when asked to, the newest
-    /// epoch it held, the tokens it let go, the voters' keys and the keys it evicted.
+    /// epoch it held, the tokens it let go, the voters' keys and the keys
+    /// it evicted.
     pub fn continue_from(&mut self, earlier: &HoldCandidate) {
         self.next_round = self.next_round.max(earlier.next_round);
         self.highest = self.highest.max(earlier.highest);

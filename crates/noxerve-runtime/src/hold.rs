@@ -400,6 +400,10 @@ pub enum HoldError {
     /// This worker does not have the hold.
     #[error("this worker does not have the hold")]
     NotHeld,
+    /// The worker got the hold under this token, and the epoch ended
+    /// before the call that waited for it heard of it.
+    #[error("epoch {epoch} ended before the call heard of it: {1:?}", epoch = .0.epoch)]
+    Ended(Token, LostReason),
     /// The successor's lifetime is not known: no link to it has opened.
     #[error("the successor is not known")]
     UnknownSuccessor,
@@ -438,17 +442,18 @@ impl Hold {
         &self.rt.name
     }
 
-    /// Contends for the hold until this worker holds it, and returns its
-    /// token. If another part of the program lets the hold go before this
-    /// call hears of it, the token is of an epoch that has ended:
-    /// [`held`](Self::held) does not give it, and [`ended`](Self::ended)
-    /// says why, so check `held` before the first action too. The worker
-    /// stays a contender until it releases
-    /// or hands over the hold: if it loses the hold, it asks again. A holder
-    /// that ranks after this worker gives way to it. To give up waiting,
-    /// drop the future: the worker stops contending unless something else
-    /// keeps it a contender, and lets go of a hold that it gets all the
-    /// same.
+    /// Contends for the hold until this worker holds it, and returns the
+    /// token under which it holds it now. The worker stays a contender
+    /// until it releases or hands over the hold: if it loses the hold, it
+    /// asks again. A holder that ranks after this worker gives way to it.
+    /// To give up waiting, drop the future: the worker stops contending
+    /// unless something else keeps it a contender, and lets go of a hold
+    /// that it gets all the same.
+    ///
+    /// Fails with [`HoldError::Ended`] if the worker got the hold, and
+    /// another part of the program let it go before this call heard of it.
+    /// It does not ask again by itself, as that would claim the hold back
+    /// from the next holder.
     pub async fn acquire(&self) -> Result<Token, HoldError> {
         let waiting = {
             let mut st = self.rt.lock();
@@ -472,6 +477,9 @@ impl Hold {
     /// it is already a contender, and no holder gives way to it: to take the
     /// hold over from a worker that ranks later, use
     /// [`acquire`](Self::acquire).
+    ///
+    /// Fails with [`HoldError::Ended`] if the worker got the hold and the
+    /// epoch ended, for whatever reason, before this call heard of it.
     ///
     /// A refused attempt tells the workers that the voters named. One that
     /// does not hold releases what the voters still keep for it, so a later
@@ -517,8 +525,8 @@ impl Hold {
                 if st.stopped {
                     return Err(HoldError::Stopped);
                 }
-                if let Some(t) = waiting.token(&mut st.calls) {
-                    return Ok(t);
+                if let Some(result) = waiting.result(&mut st.calls) {
+                    return result;
                 }
                 if let Some(e) = fail(&st) {
                     return Err(e);
@@ -691,7 +699,8 @@ impl Hold {
         }
         let (let_go, handed, not_handed) = {
             let mut st = self.rt.lock();
-            st.calls.let_go();
+            let holds = HoldRt::holding(&st).is_some();
+            st.calls.let_go(holds);
             if HoldRt::holding(&st).is_none() {
                 // An attempt still under way is given up, so that it
                 // cannot win a hold this worker no longer wants.
@@ -1593,6 +1602,7 @@ impl HoldRt {
     fn lost(&self, st: &mut RtState, why: LostReason) {
         if let Some(token) = st.held.take() {
             st.ended = Some((token, why));
+            st.calls.ended(why);
             let _ = self.events.send(HoldEvent::Lost(token, why));
         }
     }

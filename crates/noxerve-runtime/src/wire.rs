@@ -1190,7 +1190,7 @@ pub enum HoldPeer {
         /// version or a newer one.
         version: u64,
         /// It answers the receiver's `back`.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default, skip_serializing_if = "is_false")]
         back: bool,
     },
 }
