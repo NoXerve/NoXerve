@@ -9,7 +9,9 @@ impl PartsModel {
     fn is_due(&self, w: &World) -> bool {
         let mut h = DefaultHasher::new();
         w.hash(&mut h);
-        self.progress_every > 0 && h.finish().is_multiple_of(self.progress_every)
+        self.progress_every > 0
+            && h.finish().is_multiple_of(self.progress_every)
+            && !self.waits_for_good(w)
     }
 
     /// Takes out what a worker would do exactly as another one, its twin,
@@ -157,6 +159,9 @@ impl Model for PartsModel {
             Property::sometimes("a single decider is installed closed", |_, w: &World| {
                 let closed = |n: &Node| n.decider.held().is_some_and(|h| h.closed.is_some());
                 w.nodes.iter().any(closed)
+            }),
+            Property::sometimes("a part waits for an operator", |m: &Self, w: &World| {
+                m.waits_for_good(w)
             }),
             Property::sometimes("a decider recovers", |_, w: &World| w.marks.recovered),
             Property::sometimes("a decider catches up", |_, w: &World| w.marks.caught_up),

@@ -75,6 +75,21 @@ impl PartsModel {
         self.any_loss || Self::in_use(w).iter().all(spare)
     }
 
+    /// Whether a part waits for an operator: its only decider lost its
+    /// state, and those before it stored that it has the part. It can lose
+    /// the state only before that, and did not open; but who finds the
+    /// hand-over later can't tell.
+    pub(super) fn waits_for_good(&self, w: &World) -> bool {
+        let lost = (1..=self.workers).filter(|&id| !self.holds_state(w, id));
+        let alone = |id| {
+            let next = Self::in_use(w)
+                .into_iter()
+                .filter(move |d| d.members == [id]);
+            next.map(move |d| (id, d.number))
+        };
+        (lost.flat_map(alone)).any(|(id, number)| number > 0 && self.was_handed(w, id, number))
+    }
+
     /// Whether workers `a` and `b` play the same part so far: with their
     /// names swapped, `w` is the same state.
     pub(super) fn are_twins(&self, w: &World, a: WorkerId, b: WorkerId) -> bool {

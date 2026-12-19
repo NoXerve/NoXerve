@@ -24,7 +24,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The most states of an exhaustive check: more don't fit the memory of a
 /// CI runner, and a check that was cut off says nothing.
-const MOST_STATES: usize = 400_000_000;
+const MOST_STATES: usize = 60_000_000;
 
 const LINEAR: &str = "the name's history is linearizable";
 const PROGRESS: &str = "everything under way can end";
@@ -256,6 +256,68 @@ fn two_of_three_deciders_leave_at_once() {
         &m,
         &reached,
     );
+}
+
+/// How many states the next larger runs have: the same with second rounds,
+/// with two users, with one more loss. It only prints.
+#[test]
+#[ignore = "it measures, and checks nothing that the others don't"]
+fn sizes_of_larger_runs() {
+    let one = || vec![uses(&[11])];
+    let two = || vec![uses(&[11]), uses(&[12])];
+    let with = |mut tasks: Vec<Task>, change| {
+        tasks.push(moves(change));
+        tasks
+    };
+    let rounds = |m| PartsModel { max_round: 2, ..m };
+    let losses = |losses, m| PartsModel { losses, ..m };
+    let leave = Change::Leave(2);
+    let add = Change::Add(3);
+    let swap = Change::Swap(3, 4);
+    let all = [
+        ("two users, 2 rounds", rounds(small(3, &[1, 2, 3], two()))),
+        ("two users, a loss", losses(1, small(3, &[1, 2, 3], two()))),
+        ("a user, 2 losses", losses(2, small(3, &[1, 2, 3], one()))),
+        (
+            "a user, 2 to 3, 2 rounds",
+            rounds(small(3, &[1, 2], with(one(), add))),
+        ),
+        (
+            "a user, 2 to 3, a loss",
+            losses(1, small(3, &[1, 2], with(one(), add))),
+        ),
+        ("two users, 2 to 3", small(3, &[1, 2], with(two(), add))),
+        (
+            "a user, 2 to 1, 2 losses",
+            losses(2, small(2, &[1, 2], with(one(), leave))),
+        ),
+        (
+            "a user, 2 to 1, 2 rounds, a loss",
+            rounds(losses(1, small(2, &[1, 2], with(one(), leave)))),
+        ),
+        (
+            "two users, 2 to 1, a loss",
+            losses(1, small(2, &[1, 2], with(two(), leave))),
+        ),
+        (
+            "a user, swap of 3, a loss",
+            losses(1, small(4, &[1, 2, 3], with(one(), swap))),
+        ),
+        (
+            "swap of 3, 2 rounds, a loss",
+            rounds(losses(1, small(4, &[1, 2, 3], with(vec![], swap)))),
+        ),
+    ];
+    for (what, m) in all {
+        let start = Instant::now();
+        let m = PartsModel { twins: true, ..m };
+        let c = m.clone().checker().threads(threads());
+        let c = c.target_state_count(MOST_STATES).spawn_dfs().join();
+        let (all, unique, took) = (c.state_count(), c.unique_state_count(), start.elapsed());
+        let cut = if all < MOST_STATES { "" } else { ", cut off" };
+        eprintln!("parts model, size, {what}: {all} states ({unique} unique), {took:.1?}{cut}");
+        failures(&m, &c);
+    }
 }
 
 /// A group of five: the part grows from its founder to three deciders, one

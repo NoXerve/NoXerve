@@ -74,4 +74,6 @@ jobs:
             timeout 12m cargo test --release --locked -p noxerve-check --test parts_model -- \
               --nocapture --test-threads 1 "$test" || { failed=1; echo "failed: $test"; }
           done
+          timeout 25m cargo test --release --locked -p noxerve-check --test parts_model -- \
+            --nocapture --test-threads 1 --include-ignored sizes_of || failed=1
           exit $failed
