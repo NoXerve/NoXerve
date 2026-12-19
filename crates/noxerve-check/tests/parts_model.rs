@@ -242,7 +242,7 @@ fn one_of_three_deciders_is_replaced() {
 
 #[test]
 fn a_replacement_meets_a_loss() {
-    // With views of every number it has more than 60 million states: the
+    // With views of every number it passed 30 million states unfinished: the
     // walks cover those.
     let m = PartsModel {
         losses: 1,
