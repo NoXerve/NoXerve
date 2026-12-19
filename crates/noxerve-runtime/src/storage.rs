@@ -329,4 +329,28 @@ mod tests {
         assert_eq!(root.open().unwrap(), ["kept"]);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+
+    /// The power goes at any byte of a write, or between its steps: the next
+    /// start reads the old contents whole, or the new ones whole.
+    #[test]
+    fn a_write_cut_off_anywhere_leaves_the_old_contents_or_the_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StoragePath::files(dir.path());
+        let (old, new) = (b"set 1 2 3, value 7", b"set 1 2 3 4, value 8");
+        for cut in 0..=new.len() {
+            let file = root.join("key");
+            file.write(old).unwrap();
+            // Up to the rename, only the temporary file has changed.
+            let tmp = dir.path().join(".key.7-1.tmp");
+            std::fs::write(&tmp, &new[..cut]).unwrap();
+            assert_eq!(root.open().unwrap(), ["key"]);
+            assert_eq!(file.read().unwrap().as_deref(), Some(&old[..]), "{cut}");
+        }
+        // From the rename on, the file is the new one.
+        let tmp = dir.path().join(".key.7-1.tmp");
+        std::fs::write(&tmp, new).unwrap();
+        std::fs::rename(&tmp, dir.path().join("key")).unwrap();
+        assert_eq!(root.open().unwrap(), ["key"]);
+        assert_eq!(root.join("key").read().unwrap().as_deref(), Some(&new[..]));
+    }
 }
