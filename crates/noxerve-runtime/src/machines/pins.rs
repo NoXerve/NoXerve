@@ -762,10 +762,17 @@ impl Pins {
         &self,
         name: &str,
         scope: impl Fn(WorkerId) -> bool,
-    ) -> Option<Vec<WorkerId>> {
+    ) -> Option<PinnedSet> {
         let mut named = self.named(name).to_vec();
         named.retain(|(w, _)| scope(*w));
-        self.set_of(&named).map(|p| p.set)
+        self.set_of(&named)
+    }
+
+    /// The workers that named `set` for hold `name`.
+    pub(crate) fn hold_namers(&self, name: &str, set: &[WorkerId]) -> Vec<WorkerId> {
+        let named = self.named(name).iter();
+        let named = named.filter(|(_, p)| p.set == set);
+        named.map(|(w, _)| *w).collect()
     }
 
     /// Every set that the workers `scope` takes named for hold `name`.

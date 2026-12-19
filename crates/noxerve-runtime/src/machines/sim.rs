@@ -654,7 +654,7 @@ impl Bus {
             pins::Output::Learned(_) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
                 if w.chosen.is_none() {
-                    w.chosen = w.pins().hold_set(HOLD, |_| true);
+                    w.chosen = w.pins().hold_set(HOLD, |_| true).map(|p| p.set);
                 }
                 w.catching_up = false;
                 self.input(id, Input::Pins(pins::Input::Stored));

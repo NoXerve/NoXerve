@@ -287,7 +287,7 @@ impl World {
         for o in out {
             if let Output::Learned(_) = o {
                 let n = self.node(id);
-                n.pinned = n.pins.hold_set("h", |_| true);
+                n.pinned = n.pins.hold_set("h", |_| true).map(|p| p.set);
                 self.input(id, Input::Stored);
             }
         }

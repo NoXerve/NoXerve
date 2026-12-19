@@ -37,10 +37,14 @@
 //!
 //! # What the voter recovers
 //!
-//! The newest epoch it read, which it takes as released: it votes only for
-//! newer epochs from then on, never again for one it may have voted for in
-//! a round it no longer knows. The newest state version; of the voters of
-//! its set, the largest ballot promised and the move sealed under the
+//! The newest epoch it read: it votes only for newer ones from then on,
+//! never again for one it may have voted for in a round it no longer knows.
+//! Some lifetime may hold that epoch or an older one by its votes, so it
+//! keeps every tenure that may be held, by what the voters of its set say
+//! while the others, itself among them, say nothing, as an
+//! [open tenure](super::OpenTenure) it cannot sign: it grants nothing while
+//! that lifetime is there and has not released it. The newest state
+//! version; of the voters of its set, the largest ballot promised and the move sealed under the
 //! largest ballot, as a round of Paxos recovers an acceptor; the longest
 //! chain of moves; and every recovery the voters it read recorded, which it
 //! names in its replies from then on, so that a recovery stays known to
@@ -53,9 +57,10 @@ use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 
-use super::{Ballot, Faults, Instance, MoveDurable, Scheme, VoterDurable, follow};
-use crate::Incarnation;
+use super::tenures::{Word, may_be_held};
+use super::{Ballot, Faults, Instance, MoveDurable, Scheme, Tenure, VoterDurable, follow};
 use crate::sets::{Answer, Basis, Next, Placed, Search, precedes};
+use crate::{Incarnation, Stamp};
 
 /// What a voter answers to a recovery read: its state, the moves it keeps,
 /// and the set it is pinned to.
@@ -68,8 +73,11 @@ pub struct RecoveryAnswer {
     pub durable: VoterDurable,
     /// What it keeps of moves.
     pub moving: MoveDurable,
-    /// The set it is pinned to.
+    /// The set it is pinned to, or awaits the moves to.
     pub set: Vec<WorkerId>,
+    /// If it awaits the moves to `set`, which it knows by name alone: the
+    /// set that one grew from. Empty otherwise.
+    pub awaits: Vec<WorkerId>,
     /// The recoveries it recorded.
     pub recorded: Vec<(WorkerId, Incarnation)>,
 }
@@ -83,11 +91,11 @@ impl Placed for RecoveryAnswer {
 
     fn from(&self) -> &[WorkerId] {
         let last = self.moving.moves.last().filter(|m| m.to == self.set);
-        last.map_or(&[], |m| &m.from)
+        last.map_or(&self.awaits, |m| &m.from)
     }
 
     fn is_awaiting(&self) -> bool {
-        false
+        !self.awaits.is_empty()
     }
 
     fn sealed(&self) -> Option<(Ballot, &[WorkerId])> {
@@ -103,7 +111,8 @@ impl Placed for RecoveryAnswer {
 /// The state a voter takes once it has recovered.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Recovered {
-    /// Its durable state: the newest epoch read, released.
+    /// Its durable state: the newest epoch read, which it granted to
+    /// nobody, and the tenures that may be held.
     pub durable: VoterDurable,
     /// What it keeps of moves.
     pub moving: MoveDurable,
@@ -254,22 +263,35 @@ impl VoterRecovery {
             Basis::Installed | Basis::Outside => {}
             Basis::Sealed | Basis::Awaiting => return None,
         }
-        let mut durable = VoterDurable::default();
+        let (mut floor, mut version) = (Stamp::default(), 0);
         let mut recorded: BTreeMap<WorkerId, Incarnation> = BTreeMap::new();
         for a in read() {
             for &(w, inc) in &a.recorded {
                 let known = recorded.entry(w).or_default();
                 *known = (*known).max(inc);
             }
-            if a.durable.highest > durable.highest {
-                durable.highest = a.durable.highest;
-                durable.holder = a.durable.holder;
-            }
-            durable.version = durable.version.max(a.durable.version);
+            floor = floor.max(a.durable.highest);
+            version = version.max(a.durable.version);
         }
-        // It votes only above every epoch it read: one it may have voted
-        // for before the loss is never voted for again.
-        durable.released = true;
+        let open: Vec<Vec<Tenure>> = (found.copies.iter())
+            .map(|a| a.durable.open_tenures())
+            .collect();
+        let words: Vec<Word<'_>> = (found.copies.iter().zip(&open))
+            .map(|(a, open)| Word {
+                vote: a.durable.vote(),
+                released: a.durable.released,
+                open,
+            })
+            .collect();
+        let missing = found.set.len().saturating_sub(words.len());
+        let held = may_be_held(&words, missing, self.faults.quorum(found.set.len()));
+        // It votes only above every epoch it read, and cannot tell whether
+        // it voted for one of those before the loss.
+        let mut durable = VoterDurable::default().raised(floor, &held);
+        durable.version = version;
+        for o in &mut durable.open {
+            o.signs = false;
+        }
         let mut moving = MoveDurable::default();
         for a in read().filter(|a| a.set == found.set) {
             if a.moving.moves.len() > moving.moves.len() {
@@ -352,6 +374,7 @@ mod tests {
                 durable: VoterDurable::default(),
                 moving: MoveDurable::default(),
                 set: Vec::new(),
+                awaits: Vec::new(),
                 recorded: Vec::new(),
             };
             r.handle(w, set, answer, &Instance::default(), Scheme::ED25519);
@@ -406,6 +429,7 @@ mod tests {
             durable: VoterDurable::default(),
             moving,
             set: set.clone(),
+            awaits: Vec::new(),
             recorded: Vec::new(),
         };
         let behind = MoveDurable {
@@ -445,6 +469,7 @@ mod tests {
                 _ => MoveDurable::default(),
             },
             set: set.to_vec(),
+            awaits: Vec::new(),
             recorded: Vec::new(),
         };
         let instance = Instance::default();

@@ -184,7 +184,7 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
         assert_eq!(l.pin.set, set(at));
     }
     for (i, name) in declared.holds.iter().enumerate() {
-        let voters = m.hold_set(name, |_| true);
+        let voters = m.hold_set(name, |_| true).map(|p| p.set);
         assert_eq!(voters, Some(set(learned.len() + i)));
     }
     cost

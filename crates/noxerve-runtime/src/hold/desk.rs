@@ -15,8 +15,9 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
 use noxerve_replication::hold::{
     HoldReply, HoldRequest, HoldVoter, Holder, MoveCertificate, MoveDurable, MoveReply, MoveVote,
-    Recovered, RecoveryAnswer, Verdict, VoterDurable, recovering,
+    OpenTenure, Recovered, RecoveryAnswer, Tenure, Verdict, VoterDurable, recovering,
 };
+use noxerve_replication::sets::precedes;
 use serde::{Deserialize, Serialize};
 
 use crate::driver::Driver;
@@ -78,6 +79,13 @@ pub(crate) struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) released: Option<bool>,
     pub(crate) version: u64,
+    /// The open tenures, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) open: Vec<StoredTenure>,
+    /// The set that a move made and others named for the hold, with the set
+    /// it grew from, while the voter awaits its moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) awaits: Option<NamedSet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) moving: Option<wire::HoldMoveState>,
     /// The voter lost its state and has not recovered yet: it answers
@@ -91,7 +99,50 @@ pub(crate) struct Stored {
     /// While it recovers: the voter sets that workers named for the hold,
     /// each with the set it grew from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) named: Vec<(Vec<WorkerId>, Vec<WorkerId>)>,
+    pub(crate) named: Vec<NamedSet>,
+}
+
+/// An open tenure as stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct StoredTenure {
+    pub(crate) token: (u64, u64),
+    pub(crate) holder: WorkerId,
+    pub(crate) holder_incarnation: u64,
+    pub(crate) proven: bool,
+    pub(crate) signs: bool,
+}
+
+impl From<OpenTenure> for StoredTenure {
+    fn from(o: OpenTenure) -> Self {
+        let Tenure { token, holder } = o.tenure;
+        Self {
+            token: (token.epoch, token.sequence),
+            holder: holder.worker,
+            holder_incarnation: holder.incarnation,
+            proven: o.proven,
+            signs: o.signs,
+        }
+    }
+}
+
+impl From<StoredTenure> for OpenTenure {
+    fn from(s: StoredTenure) -> Self {
+        Self {
+            tenure: Tenure {
+                token: Token {
+                    epoch: s.token.0,
+                    sequence: s.token.1,
+                },
+                holder: Holder {
+                    worker: s.holder,
+                    incarnation: s.holder_incarnation,
+                },
+            },
+            proven: s.proven,
+            signs: s.signs,
+        }
+    }
 }
 
 impl Stored {
@@ -109,6 +160,8 @@ impl Stored {
             holder_incarnation: d.holder.map(|h| h.incarnation),
             released: Some(d.released),
             version: d.version,
+            open: d.open.iter().map(|&o| o.into()).collect(),
+            awaits: None,
             moving: (*moving != MoveDurable::default())
                 .then(|| crate::hold::move_state_to_wire(moving)),
             lost: false,
@@ -125,6 +178,11 @@ impl Stored {
         self
     }
 
+    fn awaits(mut self, awaits: Option<NamedSet>) -> Self {
+        self.awaits = awaits;
+        self
+    }
+
     fn recovered(mut self, recorded: &BTreeMap<WorkerId, Incarnation>) -> Self {
         self.recovered = recorded.iter().map(|(&w, &i)| (w, i)).collect();
         self
@@ -135,6 +193,7 @@ impl Stored {
         Some(Loaded {
             durable: self.durable(),
             pinned: self.voters.clone(),
+            awaits: self.awaits.clone(),
             moving: self.moving()?,
             lost: self.lost,
             recorded: self.recovered.iter().copied().collect(),
@@ -166,6 +225,7 @@ impl Stored {
             }),
             released: self.released.unwrap_or(true),
             version: self.version,
+            open: self.open.iter().map(|&o| o.into()).collect(),
         }
     }
 }
@@ -176,6 +236,8 @@ pub(crate) struct Loaded {
     pub(crate) durable: VoterDurable,
     /// The set it is pinned to.
     pub(crate) pinned: Option<Vec<WorkerId>>,
+    /// The set it awaits the moves to.
+    pub(crate) awaits: Option<NamedSet>,
     /// What it keeps of moves.
     pub(crate) moving: MoveDurable,
     /// It lost its state and has not recovered yet.
@@ -195,10 +257,11 @@ pub(crate) enum Decision {
         reply: HoldReply,
         pinned: Option<Vec<WorkerId>>,
     },
-    /// The request named a voter set other than the pinned one.
+    /// The request named a voter set other than the pinned one, which is the
+    /// hold's first.
     Voters(Vec<WorkerId>),
-    /// The request named a voter set that moved: the moves, from the first
-    /// set of the hold to the one the voter is pinned to.
+    /// The request named another voter set than the pinned one, which a move
+    /// made: the moves, from the first set of the hold to the pinned one.
     Moved(Vec<MoveCertificate>),
     /// The voter is not pinned, and the request named a set other than the
     /// one placement over its base gives: no answer.
@@ -210,6 +273,11 @@ pub(crate) enum Decision {
 struct DeskState {
     voter: HoldVoter,
     pinned: Option<Vec<WorkerId>>,
+    /// While it is not pinned: the set that a move made, which others named
+    /// for the hold, with the set it grew from. Its name alone says nothing
+    /// of the epochs granted before the move, so the voter votes on nothing
+    /// until an install brings the moves.
+    awaits: Option<NamedSet>,
     /// The voter started with the state it stored.
     loaded: bool,
     /// The voter lost its state: its worker was a member before, and the
@@ -222,6 +290,19 @@ struct DeskState {
     recorded: BTreeMap<WorkerId, Incarnation>,
     /// While it recovers: the sets named for the hold.
     named: BTreeSet<NamedSet>,
+}
+
+impl DeskState {
+    /// Whether `worker` is in a set that this voter may vote on as it is.
+    fn members(&self, worker: WorkerId) -> bool {
+        let sealed = self.voter.moving().sealed.as_ref();
+        let sets = [
+            self.pinned.as_ref(),
+            self.awaits.as_ref().map(|(set, _)| set),
+            sealed.map(|(_, to)| to),
+        ];
+        sets.into_iter().flatten().any(|s| s.contains(&worker))
+    }
 }
 
 /// One worker's voter of one hold.
@@ -247,6 +328,7 @@ impl Desk {
         let Loaded {
             durable,
             pinned,
+            awaits,
             moving,
             lost,
             recorded,
@@ -257,6 +339,7 @@ impl Desk {
             store,
             state: Mutex::new(DeskState {
                 voter: HoldVoter::from_durable(durable).with_moving(moving),
+                awaits: awaits.filter(|_| pinned.is_none()),
                 pinned,
                 loaded: loaded && !lost,
                 lost,
@@ -300,6 +383,7 @@ impl Desk {
 
     /// The bytes of the voter's state: `durable`, `pinned` and `moving`,
     /// with what `st` says of its loss and the recoveries it recorded.
+    /// One that is pinned awaits no moves.
     fn bytes(
         &self,
         st: &DeskState,
@@ -318,22 +402,30 @@ impl Desk {
         pinned: Option<Vec<WorkerId>>,
         moving: &MoveDurable,
     ) -> Vec<u8> {
+        let awaits = st.awaits.clone().filter(|_| pinned.is_none());
         wire::to_cbor(
             &Stored::new(self.me, durable, pinned, moving)
+                .awaits(awaits)
                 .lost(st.lost, &st.named)
                 .recovered(recorded),
         )
     }
 
     /// Answers a recovery read of voter `from`, which recovers in its
-    /// incarnation `incarnation`: records the recovery, stored, and only
-    /// then answers with its state. One that recovers itself says so, and
-    /// nothing else. `None` without storage.
+    /// incarnation `incarnation` and reads the set `asked`: records the
+    /// recovery, stored, and only then answers with its state. One that
+    /// recovers itself says so, and nothing else. `None` without storage.
+    ///
+    /// It records one of a worker that is in no set it may vote on, or that
+    /// `asked` does not show it is on with it, not at all: no quorum there
+    /// counts an answer of that worker. So it keeps at most one recovery for
+    /// each member of its sets.
     pub(crate) async fn answer_recovery(
         &self,
         driver: &Driver,
         from: WorkerId,
         incarnation: Incarnation,
+        asked: &[WorkerId],
     ) -> Result<Option<RecoveryAnswer>, std::io::Error> {
         let Some(store) = &self.store else {
             return Ok(None);
@@ -347,11 +439,13 @@ impl Desk {
                     durable: VoterDurable::default(),
                     moving: MoveDurable::default(),
                     set: Vec::new(),
+                    awaits: Vec::new(),
                     recorded: Vec::new(),
                 }));
             }
             let known = st.recorded.get(&from).copied().unwrap_or_default();
-            (incarnation > known).then(|| {
+            let counts = asked.contains(&self.me) && asked.contains(&from) || st.members(from);
+            (counts && incarnation > known).then(|| {
                 let mut next = st.recorded.clone();
                 next.insert(from, incarnation);
                 let bytes = self.bytes_recorded(
@@ -370,11 +464,13 @@ impl Desk {
             self.lock().recorded = next;
         }
         let st = self.lock();
+        let (awaited, from) = st.awaits.clone().unwrap_or_default();
         Ok(Some(RecoveryAnswer {
             resolved: true,
             durable: st.voter.durable(),
             moving: st.voter.moving().clone(),
-            set: st.pinned.clone().unwrap_or_default(),
+            set: st.pinned.clone().unwrap_or(awaited),
+            awaits: from,
             recorded: st.recorded.iter().map(|(&w, &i)| (w, i)).collect(),
         }))
     }
@@ -403,10 +499,14 @@ impl Desk {
             let known = recorded.entry(w).or_default();
             *known = (*known).max(inc);
         }
+        // Recoveries of workers outside its sets say nothing to them.
+        let sealed = recovered.moving.sealed.iter().flat_map(|(_, to)| to);
+        let members: BTreeSet<WorkerId> = recovered.set.iter().chain(sealed).copied().collect();
+        recorded.retain(|w, _| members.contains(w));
         let bytes = wire::to_cbor(
             &Stored::new(
                 self.me,
-                recovered.durable,
+                recovered.durable.clone(),
                 Some(recovered.set.clone()),
                 &recovered.moving,
             )
@@ -425,6 +525,7 @@ impl Desk {
         st.voter.stored(recovered.durable);
         st.voter.stored_moving(recovered.moving);
         st.pinned = Some(recovered.set);
+        st.awaits = None;
         st.recorded = recorded;
         st.lost = false;
         st.named.clear();
@@ -471,6 +572,11 @@ impl Desk {
         self.lock().pinned.clone()
     }
 
+    /// The set whose moves the voter awaits, with the set it grew from.
+    pub(crate) fn awaits(&self) -> Option<NamedSet> {
+        self.lock().awaits.clone()
+    }
+
     /// The moves that brought the hold to the set the voter is pinned to.
     pub(crate) fn moves(&self) -> Vec<MoveCertificate> {
         self.lock().voter.moving().moves.clone()
@@ -486,41 +592,54 @@ impl Desk {
         self.lock().voter.lifetime(member, incarnation);
     }
 
-    /// Pins the voter, if it is not pinned yet, to `set`, which other
-    /// workers named as this one caught up: a voter set chosen before this
-    /// worker joined, or that it lost. Returns whether the pin is stored.
-    pub(crate) async fn pin(&self, driver: &Driver, set: Vec<WorkerId>) -> bool {
+    /// Takes in `set`, which grew from `from`, as the hold's voter set: other
+    /// workers named it as this one caught up, a set chosen before this
+    /// worker joined, or that it lost. A voter that is not pinned yet is
+    /// pinned to a first set (`from` empty), and awaits the moves to one
+    /// that a move made: its name says nothing of the epochs granted before
+    /// that. Returns whether that is stored.
+    pub(crate) async fn learn(
+        &self,
+        driver: &Driver,
+        set: Vec<WorkerId>,
+        from: Vec<WorkerId>,
+    ) -> bool {
         let Some(store) = &self.store else {
             return true;
         };
         let _turn = self.turn.lock().await;
-        let bytes = {
-            let st = self.lock();
-            if st.pinned.is_some() {
+        let (bytes, pinned, awaits) = {
+            let mut st = self.lock();
+            let newer = |(known, _): &NamedSet| !from.is_empty() && precedes(known, &set);
+            if st.pinned.is_some() || st.awaits.as_ref().is_some_and(|a| !newer(a)) {
                 return true;
             }
-            self.bytes(
-                &st,
-                st.voter.durable(),
-                Some(set.clone()),
-                &st.voter.moving().clone(),
-            )
+            let (pinned, awaits) = match from.is_empty() {
+                true => (Some(set), None),
+                false => (None, Some((set, from))),
+            };
+            let before = std::mem::replace(&mut st.awaits, awaits.clone());
+            let moving = st.voter.moving().clone();
+            let bytes = self.bytes(&st, st.voter.durable(), pinned.clone(), &moving);
+            st.awaits = before;
+            (bytes, pinned, awaits)
         };
         let store = store.clone();
-        match driver.block(move || store.write(&bytes)).await.flatten() {
-            Ok(()) => {
-                self.lock().pinned = Some(set);
-                true
-            }
-            _ => false,
+        let stored = driver.block(move || store.write(&bytes)).await.flatten();
+        if stored.is_ok() {
+            let mut st = self.lock();
+            (st.pinned, st.awaits) = (pinned, awaits);
         }
+        stored.is_ok()
     }
 
     /// Decides on `request` from `from`, which names `voters`; stores the
     /// change, if any, before it returns the answer. `agreed` is the set
     /// placement over this worker's base gives, which a voter not pinned
     /// yet requires; `None` while this worker catches up, when a voter not
-    /// pinned yet answers `recovering`.
+    /// pinned yet answers `recovering`. `proves` says whether the request
+    /// carries a valid certificate, for a voter on the set it is given, that
+    /// the moves it is given led to ([`HoldRequest::proves`]).
     pub(crate) async fn vote(
         &self,
         driver: &Driver,
@@ -528,6 +647,7 @@ impl Desk {
         voters: &[WorkerId],
         request: &HoldRequest,
         agreed: Option<&[WorkerId]>,
+        proves: impl FnOnce(&[WorkerId], &[MoveCertificate]) -> bool,
     ) -> Decision {
         let recovering = || Decision::Reply {
             reply: recovering(request),
@@ -539,7 +659,7 @@ impl Desk {
         let _turn = self.turn.lock().await;
         let (vote, pin, pinned) = {
             let st = self.lock();
-            if st.lost {
+            if st.lost || st.awaits.is_some() {
                 return recovering();
             }
             // A voter not pinned yet has no set to vote for while its
@@ -549,29 +669,31 @@ impl Desk {
                 return recovering();
             };
             match &st.pinned {
-                // A set that moved on to the pinned one: the candidate is
-                // told the moves, and follows them.
-                Some(p)
-                    if p.as_slice() != voters
-                        && st.voter.moving().moves.iter().any(|m| m.from == voters) =>
-                {
-                    return Decision::Moved(st.voter.moving().moves.clone());
+                // A set that a move made is never named without its moves:
+                // the candidate follows them, or has more of them and
+                // installs the voter.
+                Some(p) if p.as_slice() != voters => {
+                    let moves = st.voter.moving().moves.clone();
+                    return match moves.is_empty() {
+                        true => Decision::Voters(p.clone()),
+                        false => Decision::Moved(moves),
+                    };
                 }
-                Some(p) if p.as_slice() != voters => return Decision::Voters(p.clone()),
                 // A set placement does not give: the voter votes for none
                 // but the one it gives, and names none, since a set it
                 // computes is no pin.
                 None if agreed != voters => return Decision::Disagree,
                 _ => {}
             }
-            let vote = st.voter.vote(from, request);
+            let proven = proves(voters, &st.voter.moving().moves);
+            let vote = st.voter.vote(from, request, proven);
             let pin = (vote.store.is_some() && st.pinned.is_none()).then(|| voters.to_vec());
             (vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
         };
         if let Some(durable) = vote.store {
             let bytes = {
                 let st = self.lock();
-                self.bytes(&st, durable, pinned, &st.voter.moving().clone())
+                self.bytes(&st, durable.clone(), pinned, &st.voter.moving().clone())
             };
             let store = store.clone();
             let write = move || store.write(&bytes);
@@ -617,13 +739,23 @@ impl Desk {
             (vote, st.voter.durable(), st.pinned.clone())
         };
         if vote.store.is_some() || vote.moving.is_some() || vote.pin.is_some() {
-            let durable = vote.store.unwrap_or(durable);
+            let durable = vote.store.clone().unwrap_or(durable);
             let moving = vote
                 .moving
                 .clone()
                 .unwrap_or_else(|| self.lock().voter.moving().clone());
             let pinned = vote.pin.clone().or(pinned);
-            let bytes = self.bytes(&self.lock(), durable, pinned, &moving);
+            let (bytes, recorded) = {
+                let st = self.lock();
+                let mut recorded = st.recorded.clone();
+                // Recoveries of workers outside the set it installs say
+                // nothing to it.
+                if let Some(set) = &vote.pin {
+                    recorded.retain(|w, _| set.contains(w));
+                }
+                let bytes = self.bytes_recorded(&st, &recorded, durable, pinned, &moving);
+                (bytes, recorded)
+            };
             let store = store.clone();
             driver.block(move || store.write(&bytes)).await.flatten()?;
             let mut st = self.lock();
@@ -631,8 +763,10 @@ impl Desk {
                 st.voter.stored(d);
             }
             st.voter.stored_moving(moving);
+            st.recorded = recorded;
             if vote.pin.is_some() {
                 st.pinned.clone_from(&vote.pin);
+                st.awaits = None;
             }
         }
         Ok(Some((vote.reply, vote.pin)))

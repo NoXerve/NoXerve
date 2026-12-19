@@ -1033,6 +1033,10 @@ pub enum HoldMessage {
     Peer {
         /// The voter set the sender uses, sorted.
         voters: Vec<WorkerId>,
+        /// The set it grew from, sorted; absent for the hold's first set. A
+        /// receiver that knows no moves to a grown set asks for them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        from: Vec<WorkerId>,
         /// The message.
         message: HoldPeer,
     },
@@ -1099,20 +1103,28 @@ pub struct HoldRecoveryAnswer {
     /// says nothing.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lost: bool,
-    /// The newest epoch it granted.
+    /// Its newest epoch.
     pub highest: HoldToken,
-    /// The holder it granted it to.
+    /// The holder it granted it to, if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<HoldHolder>,
     /// Whether that holder released it.
     pub released: bool,
+    /// The open tenures it keeps, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<HoldTenure>,
     /// The newest state version it knows.
     pub version: u64,
     /// What it keeps of moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moving: Option<HoldMoveState>,
-    /// The voter set it is pinned to, sorted; empty if none.
+    /// The voter set it is pinned to, or awaits the moves to, sorted;
+    /// empty if none.
     pub voters: Vec<WorkerId>,
+    /// If it awaits the moves to `voters`: the set that one grew from,
+    /// sorted. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaits: Vec<WorkerId>,
     /// The recoveries it recorded, this one included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered: Vec<HoldRecovery>,
@@ -1128,8 +1140,18 @@ pub struct HoldBallot {
     pub mover: WorkerId,
 }
 
-/// One voter's seal of a move: its newest epoch and the holder it keeps
-/// it for, signed with the move (protocol.md, section 9.5).
+/// An epoch and the lifetime it was granted to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldTenure {
+    /// The epoch.
+    pub token: HoldToken,
+    /// The lifetime.
+    pub holder: HoldHolder,
+}
+
+/// One voter's seal of a move: what it says of its epochs, signed with the
+/// move (protocol.md, section 9.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct HoldMoveSeal {
@@ -1141,9 +1163,16 @@ pub struct HoldMoveSeal {
     pub trust: u64,
     /// The voter's newest epoch.
     pub highest: HoldToken,
-    /// The holder it keeps that epoch for, if any.
+    /// The holder it granted that epoch to, if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<HoldHolder>,
+    /// Whether that holder released it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub released: bool,
+    /// The open tenures it keeps, newest first: epochs that may be held,
+    /// which it did not grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<HoldTenure>,
     /// The 64-byte signature.
     #[serde(with = "plain_bytes")]
     pub signature: Vec<u8>,
@@ -1215,11 +1244,6 @@ pub enum HoldMoveReply {
     Promised {
         /// The ballot.
         ballot: HoldBallot,
-        /// Its newest epoch.
-        highest: HoldToken,
-        /// The holder it keeps that epoch for, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        holder: Option<HoldHolder>,
         /// The move it sealed, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sealed: Option<HoldSealedMove>,
@@ -1377,6 +1401,9 @@ pub enum HoldRequest {
         token: HoldToken,
         /// The holder's state version.
         version: u64,
+        /// The certificate of the token, for a voter that asked to see it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<HoldCertificate>,
     },
     /// "I have stopped; drop my hold", and with a successor, "grant the
     /// next epoch to that lifetime".
@@ -1415,6 +1442,16 @@ pub enum HoldReply {
         /// The token accepted.
         token: HoldToken,
         /// The lifetime it is granted to.
+        holder: HoldHolder,
+    },
+    /// Yes to a confirm, by its certificate, from a voter that gives no
+    /// vote for the token.
+    Confirmed {
+        /// The request's round.
+        round: HoldRound,
+        /// The token.
+        token: HoldToken,
+        /// The lifetime that holds it: the sender's of the request.
         holder: HoldHolder,
     },
     /// The release was applied.
@@ -1456,6 +1493,9 @@ pub enum HoldRefusal {
     /// The voter promised a move of its voter set: it grants, confirms
     /// and releases nothing for this set any more.
     Moving,
+    /// The voter did not grant the token, and cannot tell whether a quorum
+    /// did: it asks for the certificate.
+    Unproven,
 }
 
 /// A message between candidates.
