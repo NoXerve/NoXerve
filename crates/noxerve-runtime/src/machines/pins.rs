@@ -393,6 +393,12 @@ impl Pins {
         self.universe.iter().copied().collect()
     }
 
+    /// How many workers are in the universe. It only grows, so this says
+    /// which one it is.
+    pub(crate) fn seen(&self) -> usize {
+        self.universe.len()
+    }
+
     /// Whether this worker still waits for an answer of `worker`.
     #[cfg(test)]
     pub(super) fn asks(&self, worker: WorkerId) -> bool {

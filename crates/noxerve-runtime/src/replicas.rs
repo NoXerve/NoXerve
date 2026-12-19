@@ -158,6 +158,17 @@ type Fence = (Vec<WorkerId>, u64);
 /// A register key: the object's name and the key.
 type RegisterKey = (String, Vec<u8>);
 
+/// What is stored of the lists of other workers that this one keeps.
+#[derive(Default)]
+struct Kept {
+    /// How many workers the universe had.
+    seen: usize,
+    /// Those not heard since a loss of state changed since they were stored.
+    unheard: bool,
+    /// The last try failed.
+    failed: bool,
+}
+
 /// The register replicas this worker holds, by object name and key.
 type Registers = BTreeMap<(String, Vec<u8>), KeyReplicas>;
 
@@ -206,8 +217,9 @@ pub(crate) struct Replicas {
     /// The `pins` state machine: the universe, the catch-up, and whether
     /// a first set may be chosen.
     restored: Mutex<Restored>,
-    /// Held while the universe is written.
-    storing: Mutex<()>,
+    /// What of this worker's lists of others is stored. Held while they are
+    /// written.
+    storing: Mutex<Kept>,
     /// The sets replicas named for register keys, for this worker's
     /// operations.
     pins: Mutex<BTreeMap<RegisterKey, Vec<WorkerId>>>,
@@ -342,7 +354,7 @@ impl Replicas {
             recording: tokio::sync::Mutex::new(()),
             dir: OnceLock::new(),
             restored: Mutex::new(Restored::default()),
-            storing: Mutex::new(()),
+            storing: Mutex::default(),
             pins: Mutex::new(BTreeMap::new()),
             turns: Mutex::new(BTreeMap::new()),
             waiting: Mutex::default(),
@@ -594,16 +606,8 @@ impl Replicas {
     /// Carries out one output of the `pins` state machine.
     pub(crate) fn pins_output(&self, mesh: &Arc<Mesh>, o: pins::Output) {
         match o {
-            // Written under a lock of its own and read there, so that an
-            // older universe is never written over a newer one.
             pins::Output::Store(_) => {
-                let _one = self.storing.lock().expect("storing lock");
-                let known = mesh.pins(Pins::universe);
-                if let Some(root) = self.dir.get()
-                    && let Err(e) = root.join(UNIVERSE).write(&wire::to_cbor(&known))
-                {
-                    mesh.fault(format!("cannot store the workers seen: {e}"));
-                }
+                self.keeps_lists(mesh);
             }
             pins::Output::Ask { id, to, after, all } => {
                 let query = self.pins_query(mesh, id, after, all);
@@ -636,10 +640,8 @@ impl Replicas {
                 });
             }
             pins::Output::Unheard(_) => {
-                let _one = self.storing.lock().expect("storing lock");
-                if let Err(e) = self.store_unheard(mesh) {
-                    mesh.fault(format!("cannot store whom this worker has not heard: {e}"));
-                }
+                self.storing.lock().expect("storing lock").unheard = true;
+                self.keeps_lists(mesh);
                 self.note_restored(mesh);
             }
             pins::Output::Settled | pins::Output::Grown => {
@@ -652,6 +654,46 @@ impl Replicas {
                 }
             }
         }
+    }
+
+    /// Whether the universe, and whom this worker has not heard since it lost
+    /// its state, are stored as they are, which is tried if they are not.
+    /// Until then this worker accepts no first set and tells nobody what it
+    /// knows: a later start would go on with fewer workers, and accept a
+    /// first set of a key that is on another one.
+    ///
+    /// They are written under a lock of their own and read there, so that
+    /// older ones are never written over newer ones.
+    pub(crate) fn keeps_lists(&self, mesh: &Mesh) -> bool {
+        let Some(root) = self.dir.get() else {
+            return true;
+        };
+        let mut kept = self.storing.lock().expect("storing lock");
+        let grown = kept.seen != mesh.pins(Pins::seen);
+        if !grown && !kept.unheard {
+            return true;
+        }
+        let mut store = || {
+            if grown {
+                let known = mesh.pins(Pins::universe);
+                root.join(UNIVERSE).write(&wire::to_cbor(&known))?;
+                kept.seen = known.len();
+            }
+            if kept.unheard {
+                self.store_unheard(mesh)?;
+                kept.unheard = false;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let stored = store();
+        // A disk that fails is reported once, not with each request.
+        let told = std::mem::replace(&mut kept.failed, stored.is_err());
+        if let Err(e) = stored
+            && !told
+        {
+            mesh.fault(format!("cannot store the workers known: {e}"));
+        }
+        !kept.failed
     }
 
     /// Stores what worker `from`, not heard since the loss until now, named.
@@ -1619,8 +1661,11 @@ impl Replicas {
 
     /// The refusal of a request to a replica of `k` that is not pinned yet:
     /// it accepts only the set that placement gives over its universe and
-    /// the set's members, and names that set otherwise. A growth's requests
-    /// name sets that the old set chose, and are not refused; nor is a
+    /// the set's members, and names that set otherwise, or says that it
+    /// recovers while it cannot store its universe. A member of the set that
+    /// grows checks that set in the same way: its promise and its seal count
+    /// for a quorum that says the key is on it. A growth's other requests
+    /// name a set that the old one chose, and are not refused; nor is a
     /// recovery, which asks what the replica holds, whatever its set.
     fn refused(
         &self,
@@ -1629,12 +1674,16 @@ impl Replicas {
         set: &[WorkerId],
         request: &Request<Vec<u8>>,
     ) -> Option<Reply<Vec<u8>>> {
-        let first_use = matches!(
-            request,
-            Request::Query { .. } | Request::Prepare { .. } | Request::Store { .. }
-        );
-        if !first_use || set.is_empty() || !self.is_unpinned(k) {
+        let votes = match request {
+            Request::Query { .. } | Request::Prepare { .. } | Request::Store { .. } => true,
+            Request::Freeze { .. } | Request::Seal { .. } => set.contains(&self.me),
+            _ => false,
+        };
+        if !votes || set.is_empty() || !self.is_unpinned(k) {
             return None;
+        }
+        if !self.keeps_lists(mesh) {
+            return Some(self.stateless(request, Answer::Recovering));
         }
         let agreed = self.agreed_set(mesh, &k.0, &k.1, set);
         if agreed == set {
