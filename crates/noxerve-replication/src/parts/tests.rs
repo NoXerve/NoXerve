@@ -385,6 +385,21 @@ fn a_decider_that_was_installed_and_lost_its_state_does_not_go_back() {
     assert_eq!(net.find(&next), first(&[3]));
 }
 
+/// Those it asked were not installed either, and are now, but one of them
+/// is cut off.
+#[test]
+fn a_worker_that_is_behind_asks_again() {
+    let mut net = Net::new(3, &[1, 2]);
+    let (d, next) = (at(0, &[1, 2]), at(1, &[1, 2, 3]));
+    let (mut r, out) = Recovery::behind((3, 1), 50, next.clone());
+    net.run(out, |w, reply| r.handle(w, reply));
+    assert_eq!(r.done(), None);
+    net.moves(&d, &[1, 2, 3]);
+    net.cut.insert(1);
+    net.run(r.resend(), |w, reply| r.handle(w, reply));
+    assert!(r.done().is_some());
+}
+
 #[test]
 fn the_newest_report_wins() {
     let mut net = Net::new(4, &[1, 2, 3]);

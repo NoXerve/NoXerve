@@ -84,7 +84,8 @@ impl Recovery {
         &self.deciders
     }
 
-    /// The requests for those that have not answered.
+    /// The requests for those that have not answered, and for those that
+    /// were not installed when they did: they may be by now.
     pub fn resend(&self) -> Outgoing {
         if self.found.is_some() {
             return Vec::new();
@@ -101,8 +102,12 @@ impl Recovery {
                 false => Ask::Pull,
             },
         };
+        let told = |w: &WorkerId| {
+            let place = answered.get(w).and_then(Place::deciders);
+            place.is_some_and(|d| d.number >= deciders.number)
+        };
         (deciders.members.iter())
-            .filter(|&&w| w != self.me && !answered.contains_key(&w))
+            .filter(|&w| *w != self.me && !told(w))
             .map(|&w| (w, request.clone()))
             .collect()
     }
