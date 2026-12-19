@@ -28,6 +28,10 @@
 //!   that loses, duplicates and reorders messages, with restarts that keep
 //!   or lose a replica's state, and checks the counter's laws.
 //!
+//! - [`parts_model`]: a Stateright model of how a name's first set is
+//!   decided, over deciders that join, leave, lose their state and are
+//!   replaced, with nothing pinned at first.
+//!
 //! [`linearizable`] checks the register and epoch counter histories the bus
 //! and the models record.
 //!
@@ -44,6 +48,7 @@ pub mod epoch_model;
 pub mod hold_model;
 pub mod linearizable;
 pub mod move_model;
+pub mod parts_model;
 pub mod register_model;
 pub mod votes_model;
 

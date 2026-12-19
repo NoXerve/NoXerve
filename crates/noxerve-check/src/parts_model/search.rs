@@ -1,0 +1,145 @@
+//! The model as Stateright searches it: first states, actions and laws.
+
+use stateright::{Model, Property};
+
+use super::*;
+
+impl Model for PartsModel {
+    type State = World;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<World> {
+        vec![self.first_world()]
+    }
+
+    fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        let first = self.hint(w, false);
+        let choices = || match self.hint(w, true) == first {
+            true => vec![true],
+            false => vec![true, false],
+        };
+        for (i, run) in w.runs[..self.tasks.len()].iter().enumerate() {
+            match run {
+                Run::Idle => actions.extend(choices().into_iter().map(|n| Action::Start(i, n))),
+                Run::Moving(_) | Run::Deciding { .. } if w.kills > 0 => {
+                    actions.push(Action::Kill(i));
+                }
+                _ => {}
+            }
+        }
+        let runners = RUNNERS..RUNNERS + self.tasks.len() as WorkerId;
+        for id in (1..=self.workers).chain(runners) {
+            if w.is_busy(id) && w.waits_on_nothing(id) {
+                actions.push(Action::Tick(id));
+            }
+        }
+        for (_, e) in &w.net {
+            actions.push(Action::Deliver(e.clone()));
+            if w.faults > 0 {
+                actions.push(Action::Duplicate(e.clone()));
+                actions.push(Action::Lose(e.clone()));
+                actions.push(Action::LoseReply(e.clone()));
+            }
+        }
+        if w.losses > 0 {
+            for id in 1..=self.workers {
+                let node = &w.nodes[id as usize - 1];
+                // One that never decided for the part has nothing to lose.
+                let knows = *node.decider.place() != Place::None;
+                if knows && !node.decider.is_recovering() && self.bears(w, id) {
+                    actions.extend(choices().into_iter().map(|n| Action::Forget(id, n)));
+                }
+            }
+        }
+    }
+
+    fn next_state(&self, w: &World, action: Action) -> Option<World> {
+        let mut w = w.clone();
+        match action {
+            Action::Start(i, newest) => self.start(&mut w, i, newest),
+            Action::Deliver(e) => {
+                w.remove(&e);
+                self.deliver(&mut w, e, false);
+            }
+            Action::Duplicate(e) => {
+                w.faults -= 1;
+                self.deliver(&mut w, e, false);
+            }
+            Action::Lose(e) => {
+                w.faults -= 1;
+                w.remove(&e);
+            }
+            Action::LoseReply(e) => {
+                w.faults -= 1;
+                w.remove(&e);
+                self.deliver(&mut w, e, true);
+            }
+            Action::Tick(id) => self.tick(&mut w, id),
+            Action::Forget(id, newest) => {
+                w.losses -= 1;
+                self.forget(&mut w, id, newest);
+            }
+            Action::Kill(i) => {
+                w.kills -= 1;
+                w.runs[i] = Run::Killed;
+                w.prune();
+            }
+        }
+        Some(w)
+    }
+
+    fn within_boundary(&self, w: &World) -> bool {
+        let held = w.nodes.iter().filter_map(|n| n.decider.held());
+        held.into_iter().all(|h| {
+            let names = h.table.0.values().map(|e| e.promised.round);
+            names.chain([h.promised.round]).all(|r| r <= self.max_round)
+        })
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("the name's history is linearizable", |_, w: &World| {
+                !w.unlinearizable
+            }),
+            Property::always("a name has one first set", |_, w: &World| !w.two_firsts),
+            Property::always("a number has one set of deciders", |_, w: &World| {
+                !w.two_sets
+            }),
+            Property::always(
+                "a decider without its state answers nothing",
+                |_, w: &World| !w.answered_lost,
+            ),
+            Property::always("everything under way can end", |m: &Self, w: &World| {
+                let mut h = DefaultHasher::new();
+                w.hash(&mut h);
+                let due = m.progress_every > 0 && h.finish().is_multiple_of(m.progress_every);
+                !due || m.settles(w)
+            }),
+            Property::sometimes("every task ends", |m: &Self, w: &World| {
+                let over = |r: &Run| matches!(r, Run::Over);
+                w.runs[..m.tasks.len()].iter().all(over)
+            }),
+            Property::sometimes("a move carries a decided set", |_, w: &World| {
+                let carried = |n: &Node| {
+                    let held = n.decider.held();
+                    held.is_some_and(|h| h.deciders.number > 0 && !h.table.0.is_empty())
+                };
+                w.first.is_some() && w.nodes.iter().any(carried)
+            }),
+            Property::sometimes("a move decides a lone vote", |_, w: &World| w.carried),
+            Property::sometimes("a decider recovers", |_, w: &World| w.recovered),
+            Property::sometimes("a decider catches up", |_, w: &World| w.caught_up),
+            Property::sometimes("a user completes a move", |_, w: &World| w.helped),
+            Property::sometimes("a read finds a name never used", |_, w: &World| w.never),
+            Property::sometimes("a user finds the value of another", |_, w: &World| {
+                let found = |o: &Op| {
+                    let RegisterOp::Cas { result, .. } = o.op else {
+                        return false;
+                    };
+                    o.ret.is_some() && result != CasResult::Swapped
+                };
+                w.history.iter().any(found)
+            }),
+        ]
+    }
+}

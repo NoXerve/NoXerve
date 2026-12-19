@@ -1,0 +1,837 @@
+//! A Stateright model of how the first set of a name is decided, over the
+//! real [`Decider`], [`Decision`], [`Move`] and [`Recovery`] of
+//! [`noxerve_replication::parts`].
+//!
+//! # What is modelled
+//!
+//! - **One part, one name**, and at first nothing decided, nothing pinned.
+//!   The part starts with the deciders of [`PartsModel::start`], with the
+//!   founder alone by default; the other workers never decided for it.
+//! - **Users.** Each proposes a set of its own for the name, as a worker
+//!   does that sees other workers than the next, and then swaps the name's
+//!   value from "never written" to its own; or it reads.
+//! - **The name's own set** is one linearizable cell for each set of
+//!   workers: a register whose replicas all run on one set is linearizable,
+//!   which [`register_model`](crate::register_model) shows, from where this
+//!   model ends. If a name ever had two sets, two users would use two cells,
+//!   and the history shows the lost write.
+//! - **Movers.** Each changes the part's deciders once: adds a worker,
+//!   swaps one for another, or takes out one that leaves in good order.
+//! - **Views.** A user, mover or recovery starts from the newest deciders
+//!   installed anywhere or from the part's first ones, whichever the search
+//!   picks: what a worker has heard is never relied on.
+//! - **Network.** The requests in flight are a set: any of them can be
+//!   handled next or never, so every order is explored, and a worker that is
+//!   down or cut off is one whose requests wait. A reply reaches its sender
+//!   in the same step; a late reply is a request handled late. Against the
+//!   budget [`PartsModel::faults`], a request or its reply is lost, or a
+//!   copy of it stays in flight.
+//! - **Losses of state.** A worker loses its state if enough others know
+//!   theirs: fewer than a majority of the deciders, present or next, are
+//!   without it at a time, and many may be one after another
+//!   ([`PartsModel::losses`]).
+//! - **Kills.** A user or mover is gone for good at any step
+//!   ([`PartsModel::kills`]). What it sent stays in flight.
+//! - **Bound.** Rounds can refuse each other: runs stop where a ballot
+//!   passes [`PartsModel::max_round`].
+//!
+//! # Properties
+//!
+//! - always: the history of the name is linearizable;
+//! - always: the name has one decided set, over all numbers of deciders;
+//! - always: a number of the part has one set of deciders;
+//! - always: a decider that lost its state answers nothing;
+//! - always: from here, once the messages arrive and without another fault,
+//!   everything under way ends, and so does one more user. This runs the
+//!   state on, so it is checked on one state in
+//!   [`PartsModel::progress_every`];
+//! - sometimes: what keeps the model from being vacuous (see
+//!   [`properties`](stateright::Model::properties)).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use noxerve_placement::WorkerId;
+use noxerve_replication::parts::seats::Plan;
+use noxerve_replication::parts::{
+    Answer, Ask, Ballot, Decider, Deciders, Decision, Durable, Held, Move, Name, Outcome, Outgoing,
+    Place, Recovery, Reply, Request, Table,
+};
+
+use crate::linearizable::{self, CasResult, Op, RegisterOp};
+
+mod plant;
+mod search;
+mod walks;
+
+pub use walks::LateRequests;
+
+/// A bug planted in the model's adapters, to show that the model finds it.
+/// The protocol's code is never changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PartsMutant {
+    /// No planted bug.
+    #[default]
+    None,
+    /// A move drops a vote that fewer than a majority of the deciders hold,
+    /// taking the set for one that is in use nowhere.
+    DropMinority,
+    /// A move carries decided sets only, and drops votes.
+    DecidedOnly,
+    /// A decider that recovers counts itself among those it reads.
+    CountItself,
+    /// A user takes a set for decided once one decider voted for it.
+    UseUndecided,
+    /// A decider answers before its state is stored, and the write is lost.
+    AnswerBeforeStore,
+    /// A frozen decider still votes on names.
+    FrozenVotes,
+    /// Replies arrive without the recoveries they name: an answer from
+    /// before a loss of state still counts.
+    NoVoid,
+    /// A mover counts each seal twice, so it installs what is not decided.
+    EarlyInstall,
+    /// A decider that recovers does not see the seals of those it reads, and
+    /// goes back to the old deciders though it may have voted among the new.
+    UnreadSeal,
+    /// A mover tells the old deciders to forget the part once the first of
+    /// the next ones is installed.
+    EarlyRetire,
+    /// A decider takes an install again, and forgets what it decided since.
+    InstallAgain,
+    /// A read takes one decider's word that the name was never used.
+    LoneNever,
+    /// A decider keeps the first set it voted for, whatever is proposed
+    /// later, and tells nobody: no second decision, but no first either.
+    StickyVote,
+}
+
+/// What a user does, once the name's first set is found.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Task {
+    /// Swaps the name's value from "never written" to its own, and proposes
+    /// this set if the name has none.
+    Use(Vec<WorkerId>),
+    /// Reads the name's value, and decides nothing.
+    Read,
+    /// Changes the part's deciders.
+    Move(Change),
+}
+
+/// A change of a part's deciders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Change {
+    /// A worker joins them.
+    Add(WorkerId),
+    /// The first is gone, or has too many seats: the second takes its seat.
+    Swap(WorkerId, WorkerId),
+    /// A worker leaves in good order, and nobody takes its seat.
+    Leave(WorkerId),
+}
+
+impl Change {
+    fn of(self, members: &[WorkerId]) -> Option<Plan> {
+        let (out, add) = match self {
+            Change::Add(add) => (None, Some(add)),
+            Change::Swap(out, add) => (Some(out), Some(add)),
+            Change::Leave(out) => (Some(out), None),
+        };
+        let mut to: Vec<WorkerId> = (members.iter().copied())
+            .filter(|&w| Some(w) != out)
+            .chain(add)
+            .collect();
+        to.sort_unstable();
+        to.dedup();
+        let plan = Plan { to, must: true };
+        (plan.to != members && !plan.to.is_empty()).then_some(plan)
+    }
+}
+
+/// A request in flight.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Envelope {
+    /// The sender.
+    pub from: WorkerId,
+    /// The receiver.
+    pub to: WorkerId,
+    /// The request.
+    pub request: Request,
+}
+
+fn key(e: &Envelope) -> u64 {
+    let mut h = DefaultHasher::new();
+    e.hash(&mut h);
+    h.finish()
+}
+
+/// A worker that may decide for the part.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Node {
+    decider: Decider,
+    recovery: Option<Recovery>,
+    /// Numbers its recoveries.
+    ops: u64,
+}
+
+/// How far a user or mover is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[expect(clippy::large_enum_variant, reason = "there are a few per state")]
+enum Run {
+    Idle,
+    /// Finds or decides the set, and completes a move that stands in the
+    /// way.
+    Deciding {
+        op: Decision,
+        help: Option<Move>,
+        call: usize,
+        ops: u64,
+    },
+    Moving(Move),
+    Over,
+    Killed,
+}
+
+/// A state of the model.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct World {
+    nodes: Vec<Node>,
+    /// One for each task, and one more for the user that checks progress.
+    runs: Vec<Run>,
+    /// Requests in flight, sorted by a hash fixed across runs, no
+    /// duplicates.
+    net: Vec<(u64, Envelope)>,
+    /// The name's value on each set it was used on.
+    cells: BTreeMap<Vec<WorkerId>, u64>,
+    history: Vec<Op>,
+    clock: u64,
+    faults: u8,
+    losses: u8,
+    kills: u8,
+    /// The first set decided, as first learned.
+    first: Option<Vec<WorkerId>>,
+    /// The deciders of each number, as first installed.
+    sets: BTreeMap<u64, Vec<WorkerId>>,
+    /// The newest deciders of which a majority was installed.
+    present: Deciders,
+    unlinearizable: bool,
+    two_firsts: bool,
+    two_sets: bool,
+    answered_lost: bool,
+    carried: bool,
+    recovered: bool,
+    caught_up: bool,
+    helped: bool,
+    never: bool,
+}
+
+/// An action of the model.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// A task starts, from the newest deciders or from the first ones.
+    Start(usize, bool),
+    /// A request is handled, and its reply delivered.
+    Deliver(Envelope),
+    /// The same, and a copy of the request stays in flight.
+    Duplicate(Envelope),
+    /// A request is lost.
+    Lose(Envelope),
+    /// A request is handled, and its reply lost.
+    LoseReply(Envelope),
+    /// One whose requests are all gone takes a round of its loop.
+    Tick(WorkerId),
+    /// A worker loses its state, and recovers from the newest deciders or
+    /// from the first ones.
+    Forget(WorkerId, bool),
+    /// A user or mover is gone for good.
+    Kill(usize),
+}
+
+/// The model's bounds.
+#[derive(Clone, Debug)]
+pub struct PartsModel {
+    /// How many workers there are: 1, 2, and so on.
+    pub workers: u64,
+    /// The part's first deciders.
+    pub start: Vec<WorkerId>,
+    /// What users and movers do.
+    pub tasks: Vec<Task>,
+    /// Requests and replies lost and repeated, at most.
+    pub faults: u8,
+    /// Losses of state, at most.
+    pub losses: u8,
+    /// Users and movers killed, at most.
+    pub kills: u8,
+    /// The largest round of a ballot explored.
+    pub max_round: u64,
+    /// Progress is checked on one state in so many; 0 for none.
+    pub progress_every: u64,
+    /// The planted bug.
+    pub mutant: PartsMutant,
+}
+
+/// Users and movers are numbered from here.
+const RUNNERS: WorkerId = 100;
+
+/// Rounds of deliveries and ticks in which everything has to end once no
+/// fault happens any more.
+const SETTLES: usize = 60;
+
+fn name() -> Name {
+    b"k".to_vec()
+}
+
+impl PartsModel {
+    /// A part decided by `start` among `workers` workers, and `tasks`, with
+    /// no fault.
+    pub fn new(workers: u64, start: &[WorkerId], tasks: Vec<Task>) -> Self {
+        Self {
+            workers,
+            start: start.to_vec(),
+            tasks,
+            faults: 0,
+            losses: 0,
+            kills: 0,
+            max_round: 2,
+            progress_every: 0,
+            mutant: PartsMutant::None,
+        }
+    }
+
+    fn node(&self, id: WorkerId) -> Option<usize> {
+        (1..=self.workers).position(|w| w == id)
+    }
+
+    fn runner(&self, id: WorkerId) -> Option<usize> {
+        let i = usize::try_from(id.checked_sub(RUNNERS)?).ok()?;
+        (i <= self.tasks.len()).then_some(i)
+    }
+
+    fn task(&self, i: usize) -> Task {
+        let probe = || Task::Use(vec![1]);
+        self.tasks.get(i).cloned().unwrap_or_else(probe)
+    }
+
+    fn first_world(&self) -> World {
+        let deciders = Deciders::new(0, self.start.iter().copied());
+        let nodes = (1..=self.workers).map(|w| {
+            let place = match deciders.holds(w) {
+                true => Place::Held(Held {
+                    deciders: deciders.clone(),
+                    ..Held::default()
+                }),
+                false => Place::None,
+            };
+            let durable = Durable {
+                place,
+                ..Durable::default()
+            };
+            Node {
+                decider: Decider::from_durable(w, 1, durable),
+                recovery: None,
+                ops: 0,
+            }
+        });
+        World {
+            nodes: nodes.collect(),
+            runs: vec![Run::Idle; self.tasks.len() + 1],
+            net: Vec::new(),
+            cells: BTreeMap::new(),
+            history: Vec::new(),
+            clock: 0,
+            faults: self.faults,
+            losses: self.losses,
+            kills: self.kills,
+            first: None,
+            sets: BTreeMap::from([(0, deciders.members.clone())]),
+            present: deciders,
+            unlinearizable: false,
+            two_firsts: false,
+            two_sets: false,
+            answered_lost: false,
+            carried: false,
+            recovered: false,
+            caught_up: false,
+            helped: false,
+            never: false,
+        }
+    }
+
+    /// The deciders that a worker starts from: the newest that any worker
+    /// was installed as one of, or the part's first.
+    fn hint(&self, w: &World, newest: bool) -> Deciders {
+        let first = Deciders::new(0, self.start.iter().copied());
+        if !newest {
+            return first;
+        }
+        let up = w.nodes.iter().filter(|n| !n.decider.is_recovering());
+        up.filter_map(|n| n.decider.place().deciders())
+            .max_by_key(|d| d.number)
+            .cloned()
+            .unwrap_or(first)
+    }
+
+    fn start(&self, w: &mut World, i: usize, newest: bool) {
+        let me = (RUNNERS + i as WorkerId, 1);
+        let from = self.hint(w, newest);
+        let (run, out) = match self.task(i) {
+            Task::Move(change) => match change.of(&from.members) {
+                Some(plan) => {
+                    let (op, out) = Move::start(me, 1, from, plan);
+                    (Run::Moving(op), out)
+                }
+                None => (Run::Over, Vec::new()),
+            },
+            task => {
+                let value = me.0;
+                w.clock += 1;
+                let (op, (decision, out)) = match task {
+                    Task::Use(set) => (
+                        RegisterOp::Cas {
+                            expected: None,
+                            new: value,
+                            result: CasResult::Swapped,
+                        },
+                        Decision::propose(me, 1, from, name(), set),
+                    ),
+                    _ => (RegisterOp::Read(None), Decision::find(me, 1, from, name())),
+                };
+                w.history.push(Op {
+                    op,
+                    call: w.clock,
+                    ret: None,
+                });
+                let run = Run::Deciding {
+                    op: decision,
+                    help: None,
+                    call: w.history.len() - 1,
+                    ops: 1,
+                };
+                (run, out)
+            }
+        };
+        w.runs[i] = run;
+        w.send(me.0, out);
+        self.advance(w, i);
+    }
+
+    /// Takes up what runner `i`'s operations came to: an outcome, or a move
+    /// to complete first.
+    fn advance(&self, w: &mut World, i: usize) {
+        let id = RUNNERS + i as WorkerId;
+        let mut out = Vec::new();
+        let mut ended = None;
+        match &mut w.runs[i] {
+            Run::Moving(op) => {
+                if op.done().is_some() || op.is_refused() {
+                    w.runs[i] = Run::Over;
+                }
+            }
+            Run::Deciding {
+                op,
+                help,
+                call,
+                ops,
+            } => {
+                if let Some(to) = help.as_ref().and_then(|h| h.done()).cloned() {
+                    w.helped = true;
+                    *help = None;
+                    out.extend(op.retarget(&to));
+                }
+                if op.is_blocked() && help.is_none() {
+                    *ops += 1;
+                    let (mover, more) = Move::complete((id, 1), *ops, op.deciders().clone());
+                    *help = Some(mover);
+                    out.extend(more);
+                } else if !op.is_blocked() {
+                    *help = None;
+                }
+                ended = op.outcome().cloned().map(|o| (o, *call));
+            }
+            _ => {}
+        }
+        w.send(id, out);
+        if let Some((outcome, call)) = ended {
+            w.runs[i] = Run::Over;
+            self.end(w, i, outcome, call);
+        }
+        w.prune();
+    }
+
+    /// A user knows the name's set, or that it has none: it does what it
+    /// came for.
+    fn end(&self, w: &mut World, i: usize, outcome: Outcome, call: usize) {
+        let first = match outcome {
+            Outcome::First { first, .. } => Some(first),
+            Outcome::Never | Outcome::Reported => None,
+        };
+        if let Some(first) = &first {
+            w.learned(first);
+        }
+        let value = first.as_ref().and_then(|f| w.cells.get(f).copied());
+        let op = match (&mut w.history[call].op, first) {
+            (RegisterOp::Cas { new, result, .. }, Some(first)) => {
+                *result = match value {
+                    Some(found) => CasResult::Found(Some(found)),
+                    None => CasResult::Swapped,
+                };
+                if value.is_none() {
+                    w.cells.insert(first, *new);
+                }
+                return w.returned(call);
+            }
+            (op, _) => op,
+        };
+        *op = RegisterOp::Read(value);
+        w.never |= value.is_none() && !matches!(self.task(i), Task::Use(_));
+        w.returned(call);
+    }
+
+    /// Hands a request to its worker, and the reply back unless it is lost.
+    fn deliver(&self, w: &mut World, e: Envelope, reply_lost: bool) {
+        let Some(n) = self.node(e.to) else { return };
+        let was_lost = w.nodes[n].decider.is_recovering();
+        let Some(mut reply) = plant::handle(self.mutant, &mut w.nodes[n].decider, &e) else {
+            return;
+        };
+        w.answered_lost |= was_lost && reply.answer != Answer::Recovering;
+        self.notice(w, n);
+        if reply.answer == Answer::Behind {
+            self.catch_up(w, n, &e.request.deciders);
+        }
+        if reply_lost {
+            return;
+        }
+        plant::reply(self.mutant, w, &e, &mut reply);
+        if self.node(e.from).is_some() {
+            self.recover(w, &e, reply);
+        } else if let Some(i) = self.runner(e.from) {
+            self.reply(w, i, &e, reply);
+        }
+    }
+
+    /// A worker that missed an install reads the deciders it belongs to.
+    fn catch_up(&self, w: &mut World, n: usize, deciders: &Deciders) {
+        let node = &mut w.nodes[n];
+        let me = n as WorkerId + 1;
+        if !deciders.holds(me) || node.decider.is_recovering() {
+            return;
+        }
+        let out = match &mut node.recovery {
+            Some(r) => r.retarget(deciders),
+            None => {
+                node.ops += 1;
+                let me = (me, node.decider.incarnation());
+                let (r, out) = Recovery::behind(me, node.ops, deciders.clone());
+                node.recovery = Some(r);
+                out
+            }
+        };
+        w.send(me, out);
+    }
+
+    /// Hands a reply to the recovery of the worker that asked.
+    fn recover(&self, w: &mut World, e: &Envelope, reply: Reply) {
+        let Some(n) = self.node(e.from) else { return };
+        let counts_itself = self.mutant == PartsMutant::CountItself;
+        let node = &mut w.nodes[n];
+        let Some(recovery) = &mut node.recovery else {
+            return;
+        };
+        let me = e.from;
+        let mut out = Vec::new();
+        for (from, reply) in plant::read(counts_itself, me, e, reply) {
+            out.extend(recovery.handle(from, reply));
+        }
+        if let Some(found) = recovery.done().cloned() {
+            let lost = node.decider.is_recovering();
+            node.decider.recover(found);
+            node.recovery = None;
+            w.recovered |= lost;
+            w.caught_up |= !lost;
+            self.notice(w, n);
+        }
+        w.send(me, out);
+        w.prune();
+    }
+
+    /// Hands a reply to the operation of runner `i` that asked.
+    fn reply(&self, w: &mut World, i: usize, e: &Envelope, reply: Reply) {
+        let undecided = self.mutant == PartsMutant::UseUndecided;
+        let lone = self.mutant == PartsMutant::LoneNever;
+        let twice = self.mutant == PartsMutant::EarlyInstall && reply.answer == Answer::Sealed;
+        let retires = (self.mutant == PartsMutant::EarlyRetire
+            && reply.answer == Answer::Installed)
+            .then(|| w.nodes.clone());
+        let mut out = Vec::new();
+        let mut first = None;
+        let mut never = false;
+        match &mut w.runs[i] {
+            Run::Moving(op) => out.extend(plant::moves(op, e, reply, twice)),
+            Run::Deciding { op, help, .. } => {
+                if let Some(mover) = help
+                    && mover.id().op == reply.id.op
+                {
+                    out.extend(plant::moves(mover, e, reply, twice));
+                } else {
+                    let current = op.id() == reply.id;
+                    if undecided
+                        && current
+                        && reply.answer == Answer::Accepted
+                        && let Ask::Accept { set, .. } = &e.request.ask
+                    {
+                        first = Some(set.clone());
+                    }
+                    let finds = matches!(e.request.ask, Ask::Lookup { .. });
+                    let open = matches!(reply.answer, Answer::Open { vote: None, .. });
+                    never = lone && current && finds && open;
+                    out.extend(op.handle(e.to, reply));
+                }
+            }
+            _ => {}
+        }
+        w.send(e.from, out);
+        if let (Some(nodes), Ask::Install { to, .. }) = (retires, &e.request.ask) {
+            plant::retire(w, &nodes, e, to);
+        }
+        if let Run::Deciding { call, .. } = w.runs[i] {
+            let early = match (first, never) {
+                (Some(first), _) => Some(Outcome::First {
+                    first,
+                    newest: None,
+                }),
+                (None, true) => Some(Outcome::Never),
+                (None, false) => None,
+            };
+            if let Some(outcome) = early {
+                w.runs[i] = Run::Over;
+                self.end(w, i, outcome, call);
+            }
+        }
+        self.advance(w, i);
+    }
+
+    /// Takes in what worker `n` holds now: the laws on what is installed.
+    fn notice(&self, w: &mut World, n: usize) {
+        let Some(held) = w.nodes[n].decider.held().cloned() else {
+            return;
+        };
+        let Deciders { number, members } = held.deciders.clone();
+        let known = w.sets.entry(number).or_insert_with(|| members.clone());
+        w.two_sets |= *known != members;
+        for entry in held.table.0.values() {
+            if let Some(first) = entry.first() {
+                w.carried |= number > 0 && w.first.is_none();
+                w.learned(first);
+            }
+        }
+        let d = &held.deciders;
+        if number > w.present.number && w.installed(d) >= d.majority() {
+            w.present = held.deciders;
+        }
+    }
+
+    /// Whether worker `id` can lose its state: of the present deciders, and
+    /// of those that a move under way may have installed, enough others
+    /// know theirs.
+    fn bears(&self, w: &World, id: WorkerId) -> bool {
+        let up = |&&o: &&WorkerId| {
+            let n = self.node(o);
+            o != id && n.is_some_and(|n| !w.nodes[n].decider.is_recovering())
+        };
+        let spare = |members: &[WorkerId]| {
+            let need = members.len().div_ceil(2);
+            !members.contains(&id) || members.iter().filter(up).count() >= need
+        };
+        let next = w.nodes.iter().filter_map(|n| n.decider.held());
+        let next = next.flat_map(|h| {
+            let sealed = h.sealed.as_ref().map(|s| s.to.clone());
+            [Some(h.deciders.members.clone()), sealed]
+        });
+        spare(&w.present.members) && next.flatten().all(|members| spare(&members))
+    }
+
+    fn forget(&self, w: &mut World, id: WorkerId, newest: bool) {
+        let Some(n) = self.node(id) else { return };
+        let incarnation = w.nodes[n].decider.incarnation() + 1;
+        w.nodes[n].decider = Decider::recovering(id, incarnation);
+        let deciders = self.hint(w, newest);
+        let node = &mut w.nodes[n];
+        node.ops += 1;
+        let (recovery, out) = Recovery::lost((id, incarnation), node.ops, deciders);
+        node.recovery = Some(recovery);
+        w.net.retain(|(_, e)| e.from != id);
+        w.send(id, out);
+    }
+
+    /// One round of the loop of `id`. A worker that recovers hears of the
+    /// newest deciders in between.
+    fn tick(&self, w: &mut World, id: WorkerId) {
+        if let Some(n) = self.node(id) {
+            let newest = self.hint(w, true);
+            let Some(recovery) = &mut w.nodes[n].recovery else {
+                return;
+            };
+            let mut out = recovery.retarget(&newest);
+            if out.is_empty() {
+                out = recovery.resend();
+            }
+            w.send(id, out);
+        } else if let Some(i) = self.runner(id) {
+            let out = match &mut w.runs[i] {
+                Run::Moving(op) => op.tick(),
+                Run::Deciding { help: Some(h), .. } => h.tick(),
+                Run::Deciding { op, .. } => op.tick(),
+                _ => Vec::new(),
+            };
+            w.send(id, out);
+            self.advance(w, i);
+        }
+    }
+
+    /// Runs `w` on without faults: every message arrives, everybody takes
+    /// rounds, and a worker that missed an install hears of it. Returns
+    /// whether all that is under way ends, and one more user after it.
+    pub fn settles(&self, w: &World) -> bool {
+        let mut w = w.clone();
+        let probe = self.tasks.len();
+        for round in 0..SETTLES {
+            while let Some((_, e)) = w.net.first().cloned() {
+                w.net.remove(0);
+                self.deliver(&mut w, e, false);
+            }
+            let newest = self.hint(&w, true);
+            for n in 0..w.nodes.len() {
+                let place = w.nodes[n].decider.place().deciders();
+                if place.is_none_or(|d| d.number < newest.number) {
+                    self.catch_up(&mut w, n, &newest);
+                }
+            }
+            let ids = (1..=self.workers).chain(RUNNERS..=RUNNERS + probe as WorkerId);
+            for id in ids
+                .filter(|&id| w.is_busy(id) && w.waits_on_nothing(id))
+                .collect::<Vec<_>>()
+            {
+                self.tick(&mut w, id);
+            }
+            let under_way = |r: &Run| matches!(r, Run::Moving(_) | Run::Deciding { .. });
+            if round > 0 && w.net.is_empty() && !w.runs.iter().any(under_way) {
+                match w.runs[probe] {
+                    Run::Idle => self.start(&mut w, probe, true),
+                    _ => return w.nodes.iter().all(|n| n.recovery.is_none()),
+                }
+            }
+        }
+        false
+    }
+
+    /// A description of a state, for counterexamples.
+    pub fn describe(&self, w: &World) -> String {
+        let mut out = String::new();
+        for (n, node) in w.nodes.iter().enumerate() {
+            let what = match node.decider.place() {
+                _ if node.decider.is_recovering() => "lost".to_string(),
+                Place::None => "-".to_string(),
+                Place::Moved(d) => format!("left for {}{:?}", d.number, d.members),
+                Place::Held(h) => {
+                    let entry = h.table.0.get(&name()).map(|e| {
+                        let vote = e.vote.as_ref().map(|v| (v.ballot.round, &v.set));
+                        format!("{vote:?}{}", if e.decided { "!" } else { "" })
+                    });
+                    let sealed = h.sealed.as_ref().map(|s| (s.ballot.round, &s.to));
+                    format!(
+                        "{}{:?} {} frozen {} sealed {sealed:?}",
+                        h.deciders.number,
+                        h.deciders.members,
+                        entry.unwrap_or_default(),
+                        h.promised.round,
+                    )
+                }
+            };
+            let _ = write!(out, "{}: {what} | ", n + 1);
+        }
+        let ops: Vec<_> = w.history.iter().map(|o| (o.op, o.ret.is_some())).collect();
+        let _ = write!(out, "{ops:?}");
+        out
+    }
+}
+
+impl World {
+    fn send(&mut self, from: WorkerId, out: Outgoing) {
+        for (to, request) in out {
+            let e = Envelope { from, to, request };
+            let k = key(&e);
+            if !self.net.iter().any(|(x, y)| *x == k && *y == e) {
+                let at = self.net.partition_point(|(x, _)| *x < k);
+                self.net.insert(at, (k, e));
+            }
+        }
+    }
+
+    fn remove(&mut self, e: &Envelope) {
+        self.net.retain(|(_, x)| x != e);
+    }
+
+    /// Drops the requests that change nothing and that nobody waits for.
+    fn prune(&mut self) {
+        let runs = &self.runs;
+        self.net.retain(|(_, e)| {
+            let asks = matches!(
+                e.request.ask,
+                Ask::Lookup { .. } | Ask::Peek | Ask::Join { .. }
+            );
+            if !asks || e.from < RUNNERS {
+                return true;
+            }
+            let waits = match usize::try_from(e.from - RUNNERS)
+                .ok()
+                .and_then(|i| runs.get(i))
+            {
+                Some(Run::Moving(op)) => vec![op.id()],
+                Some(Run::Deciding { op, help, .. }) => {
+                    let mut ids = vec![op.id()];
+                    ids.extend(help.as_ref().map(Move::id));
+                    ids
+                }
+                _ => Vec::new(),
+            };
+            waits.contains(&e.request.id)
+        });
+    }
+
+    fn waits_on_nothing(&self, id: WorkerId) -> bool {
+        !self.net.iter().any(|(_, e)| e.from == id)
+    }
+
+    /// Whether `id` runs something that its loop drives.
+    fn is_busy(&self, id: WorkerId) -> bool {
+        match id.checked_sub(RUNNERS).map(usize::try_from) {
+            Some(Ok(i)) => matches!(self.runs[i], Run::Moving(_) | Run::Deciding { .. }),
+            _ => usize::try_from(id - 1).is_ok_and(|n| self.nodes[n].recovery.is_some()),
+        }
+    }
+
+    /// How many of `d` are installed as such, or were.
+    fn installed(&self, d: &Deciders) -> usize {
+        let holds = |n: &Node| {
+            let number = n.decider.held().map(|h| h.deciders.number);
+            number.is_some_and(|number| number >= d.number)
+        };
+        let of = (self.nodes.iter().enumerate()).filter(|(n, _)| d.holds(*n as WorkerId + 1));
+        of.filter(|(_, n)| holds(n)).count()
+    }
+
+    /// Somebody takes `first` for the name's decided set.
+    fn learned(&mut self, first: &[WorkerId]) {
+        match &self.first {
+            Some(known) => self.two_firsts |= known != first,
+            None => self.first = Some(first.to_vec()),
+        }
+    }
+
+    fn returned(&mut self, call: usize) {
+        self.clock += 1;
+        self.history[call].ret = Some(self.clock);
+        self.unlinearizable |= !linearizable::check(&self.history);
+    }
+}
