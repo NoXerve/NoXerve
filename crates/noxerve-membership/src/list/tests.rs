@@ -1,0 +1,115 @@
+//! Tests of the member list as a content: an entry is an element of a
+//! chain, its hash tells all entries apart, and its weight is close to what
+//! it takes on the wire.
+
+use noxerve_replication::reconcile::{Content, Item, Range};
+use proptest::prelude::*;
+
+use super::{Entry, State};
+use crate::wire::{Status, Update};
+
+fn update() -> impl Strategy<Value = Update> {
+    let status = prop::sample::select(vec![
+        Status::Alive,
+        Status::Suspect,
+        Status::Dead,
+        Status::Left,
+    ]);
+    let meta = prop::collection::btree_map("[ab]{0,2}", "[ab]{0,2}", 0..3);
+    (0u64..4, 0u64..3, status, "[ab]{0,2}", meta).prop_map(
+        |(id, incarnation, status, addr, meta)| Update {
+            id,
+            incarnation,
+            status,
+            addr,
+            meta,
+            accuser: None,
+        },
+    )
+}
+
+fn joined(a: &Entry, b: &Entry) -> Entry {
+    let mut a = a.clone();
+    a.join(b);
+    a
+}
+
+proptest! {
+    #[test]
+    fn entries_are_a_chain(a in update(), b in update(), c in update()) {
+        let (a, b, c) = (Entry::new(&a), Entry::new(&b), Entry::new(&c));
+        prop_assert_eq!(joined(&a, &b), joined(&b, &a));
+        prop_assert_eq!(joined(&a, &joined(&b, &c)), joined(&joined(&a, &b), &c));
+        prop_assert_eq!(joined(&a, &a), a.clone());
+        let ab = joined(&a, &b);
+        prop_assert!(ab == a || ab == b);
+        prop_assert_eq!(a.clone().join(&b), ab != a);
+    }
+
+    /// The list never decides otherwise than the updates do, but for a
+    /// suspicion, which is alive there.
+    #[test]
+    fn the_chain_is_the_precedence_of_updates(a in update(), b in update()) {
+        prop_assume!(a.status != Status::Suspect && b.status != Status::Suspect);
+        let wins = (b.incarnation, b.status.rank()) > (a.incarnation, a.status.rank());
+        if wins {
+            prop_assert_eq!(joined(&Entry::new(&a), &Entry::new(&b)), Entry::new(&b));
+        }
+    }
+
+    #[test]
+    fn a_hash_tells_entries_apart(a in update(), b in update()) {
+        let (x, y) = (Entry::new(&a), Entry::new(&b));
+        let same = a.id == b.id && x == y;
+        prop_assert_eq!(x.hash128(&a.id) == y.hash128(&b.id), same);
+    }
+
+    #[test]
+    fn an_update_comes_back(a in update()) {
+        let status = match a.status {
+            Status::Suspect => Status::Alive,
+            s => s,
+        };
+        prop_assert_eq!(Entry::new(&a).update(a.id), Update { status, ..a });
+    }
+
+    /// Two lists that hold the same members have one digest, whatever dead
+    /// or left members each still knows.
+    #[test]
+    fn a_digest_counts_members_alone(all in prop::collection::vec(update(), 0..12)) {
+        let (mut some, mut every) = (Content::new(), Content::new());
+        let mut last = std::collections::BTreeMap::new();
+        for u in &all {
+            every.join(&u.id, &Entry::new(u));
+            let entry = last.entry(u.id).or_insert_with(|| Entry::new(u));
+            entry.join(&Entry::new(u));
+        }
+        for (id, entry) in last {
+            if entry.state() == State::Alive {
+                some.join(&id, &entry);
+            }
+        }
+        prop_assert_eq!(some.digest(&Range::all()), every.digest(&Range::all()));
+    }
+}
+
+/// The weight is near the size of the update on the wire: what a message
+/// may hold follows from it.
+#[test]
+fn a_weight_is_about_the_encoded_size() {
+    for fields in [0, 1, 4, 12] {
+        let meta = (0..fields).map(|i| (format!("key-{i}"), "v".repeat(5 * i)));
+        let u = Update {
+            id: u64::MAX,
+            incarnation: 70_000,
+            status: Status::Alive,
+            addr: "/ip4/192.168.100.200/udp/45678/quic-v1".into(),
+            meta: meta.collect(),
+            accuser: None,
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&u, &mut bytes).expect("it encodes");
+        let (weight, size) = (Entry::new(&u).weight(&u.id), bytes.len() as u64);
+        assert!(weight >= size && weight <= size + 40, "{weight} for {size}");
+    }
+}

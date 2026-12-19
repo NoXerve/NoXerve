@@ -131,6 +131,7 @@
 
 mod config;
 mod exchange;
+pub mod list;
 pub mod machine;
 mod probe;
 mod record;
