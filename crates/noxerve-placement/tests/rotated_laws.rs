@@ -81,6 +81,25 @@ proptest! {
         prop_assert!(deepest <= bound, "{deepest} levels, {bound} at most");
     }
 
+    /// Without sites, the parts below the sender's children are as large as
+    /// each other, within one member. So if one of them crashes, no more
+    /// than half of the members miss the message.
+    #[test]
+    fn the_parts_below_the_sender_are_equal(n in 2u64..3000, key: u64) {
+        let trees = trees(&(0..n).collect(), 1);
+        let sizes = trees.children(0, key, 0).into_iter().map(|c| {
+            let (mut size, mut next) = (0, vec![c]);
+            while let Some(w) = next.pop() {
+                size += 1;
+                next.extend(trees.children(0, key, w));
+            }
+            size
+        });
+        let sizes: Vec<u64> = sizes.collect();
+        let (least, most) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
+        prop_assert!(most - least <= 1, "{sizes:?}");
+    }
+
     /// A member outside the view sends nothing on, and nobody to it.
     #[test]
     fn a_stranger_has_no_children(key: u64, members in prop::collection::btree_set(0u64..99, 0..20)) {

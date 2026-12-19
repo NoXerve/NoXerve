@@ -216,12 +216,15 @@ fn a_busy_writer_and_busy_groups_spread_evenly() {
             let (bytes, busiest) = report(what, &group, crossings);
             assert_eq!(group.behind(), 0);
             assert!(bytes <= 2.0, "{bytes}");
-            // At three, the two copies of a lone writer are three times the
-            // mean, and no tree but a chain sends less.
-            assert!(
-                busiest <= if n == 3 && one { 3.01 } else { 2.2 },
-                "{busiest}"
-            );
+            // A lone writer sends two copies where the mean is n - 1 copies
+            // for n workers, and no tree but a chain asks less of it. Its
+            // writes share frames less often than those of the others do.
+            let most = if one {
+                1.1 * 2.0 * n as f64 / (n - 1) as f64
+            } else {
+                1.5
+            };
+            assert!(busiest <= most, "{busiest}");
         }
     }
 }
@@ -243,6 +246,7 @@ fn a_crash_on_the_way_is_repaired_by_comparisons() {
             group.crashed.insert(child);
             group.run();
             let missed = group.behind();
+            assert!(missed <= n / 2, "{missed} of {n}");
             let mut rounds = 0;
             while group.behind() > 0 {
                 rounds += 1;
