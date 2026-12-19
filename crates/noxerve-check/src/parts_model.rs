@@ -17,9 +17,11 @@
 //!   and the history shows the lost write.
 //! - **Movers.** Each changes the part's deciders once: adds a worker,
 //!   swaps one for another, or takes out one that leaves in good order.
-//! - **Views.** A user, mover or recovery starts from the newest deciders
-//!   installed anywhere or from the part's first ones, whichever the search
-//!   picks: what a worker has heard is never relied on.
+//! - **Views.** A user, mover or recovery starts from the deciders of any
+//!   number installed so far, as if it had joined through a worker with a view
+//!   that old; and a worker hears at any time of deciders that came after
+//!   those it knows, also of ones already replaced. The search picks: what a
+//!   worker has heard is never relied on.
 //! - **Network.** The requests in flight are a set: any of them can be
 //!   handled next or never, so every order is explored, and a worker that is
 //!   down or cut off is one whose requests wait. A reply reaches its sender
@@ -30,7 +32,8 @@
 //!   theirs: fewer than a majority of the deciders, present or next, are
 //!   without it at a time, and many may be one after another
 //!   ([`PartsModel::losses`]). One that decides alone loses it only until a
-//!   majority of those before it stored that it has the part. With
+//!   majority of those before it stored that it has the part; if they store
+//!   it later, the part waits until the worker has its old state back. With
 //!   [`PartsModel::any_loss`] everybody may, and only progress is given up.
 //! - **Kills.** A user or mover is gone for good at any step
 //!   ([`PartsModel::kills`]). What it sent stays in flight.
@@ -44,7 +47,8 @@
 //! - always: a number of the part has one set of deciders;
 //! - always: a decider that lost its state answers nothing;
 //! - always: from here, once the messages arrive and without another fault,
-//!   everything under way ends;
+//!   everything under way ends, or the only next decider reports that the part
+//!   is unavailable, and it ends once that one has its state back;
 //! - always: from here, with every user and mover gone, a single new user
 //!   gets the part installed and open and decides a name never used; also
 //!   while any worker is cut off without which the rest still are a
@@ -121,6 +125,18 @@ pub enum PartsMutant {
     LoneUnaware,
     /// A decider does not keep that it handed the part over.
     ForgetsHandOver,
+    /// A worker that recovers forgets the part once one of the next deciders
+    /// is installed, though the others may need what it holds.
+    ForgetsOnOneWord,
+    /// A worker that missed an install does not say which deciders it is
+    /// still one of.
+    SilentBehind,
+    /// A worker that recovers keeps the answer of one that lost its state
+    /// since.
+    OldAnswer,
+    /// A single next decider that has its lost state back goes on in the
+    /// lifetime that the others take for lost.
+    StaleClose,
     /// A decider keeps the first set it voted for, whatever is proposed
     /// later, and tells nobody: no second decision, but no first either.
     StickyVote,
@@ -197,6 +213,9 @@ struct Node {
     recovery: Option<Recovery>,
     /// Numbers its recoveries.
     ops: u64,
+    /// What it lost as the only next decider, until it recovers: it may get
+    /// it back.
+    kept: Option<Durable>,
 }
 
 /// How far a user or mover is.
@@ -277,8 +296,8 @@ impl Hash for Marks {
 /// An action of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
-    /// A task starts, from the newest deciders or from the first ones.
-    Start(usize, bool),
+    /// A task starts, from the deciders of this number.
+    Start(usize, u64),
     /// A request is handled, and its reply delivered.
     Deliver(Envelope),
     /// The same, and a copy of the request stays in flight.
@@ -289,9 +308,12 @@ pub enum Action {
     LoseReply(Envelope),
     /// One whose requests are all gone takes a round of its loop.
     Tick(WorkerId),
-    /// A worker loses its state, and recovers from the newest deciders or
-    /// from the first ones.
-    Forget(WorkerId, bool),
+    /// A worker loses its state, and recovers from the deciders of this
+    /// number.
+    Forget(WorkerId, u64),
+    /// A worker hears of the deciders of this number, later than those it
+    /// knows.
+    Hear(WorkerId, u64),
     /// A user or mover is gone for good.
     Kill(usize),
 }
@@ -384,6 +406,7 @@ impl PartsModel {
                 decider: Decider::from_durable(w, 1, durable),
                 recovery: None,
                 ops: 0,
+                kept: None,
             }
         });
         World {
@@ -407,13 +430,14 @@ impl PartsModel {
         }
     }
 
-    /// The deciders that a worker starts from: the newest that any worker
-    /// was installed as one of, or the part's first.
-    fn hint(&self, w: &World, newest: bool) -> Deciders {
+    /// The deciders that were installed under `number`.
+    fn numbered(w: &World, number: u64) -> Deciders {
+        Deciders::new(number, w.sets[&number].iter().copied())
+    }
+
+    /// The newest deciders that any worker is installed as one of.
+    fn newest(&self, w: &World) -> Deciders {
         let first = Deciders::new(0, self.start.iter().copied());
-        if !newest {
-            return first;
-        }
         let up = w.nodes.iter().filter(|n| !n.decider.is_recovering());
         up.filter_map(|n| n.decider.place().deciders())
             .max_by_key(|d| d.number)
@@ -421,9 +445,8 @@ impl PartsModel {
             .unwrap_or(first)
     }
 
-    fn start(&self, w: &mut World, i: usize, newest: bool) {
+    fn start(&self, w: &mut World, i: usize, from: Deciders) {
         let me = (RUNNERS + i as WorkerId, 1);
-        let from = self.hint(w, newest);
         if i == self.tasks.len() {
             let (op, out) = Decision::propose(me, 1, from, fresh(), [1]);
             w.runs[i] = Run::Deciding {
@@ -620,6 +643,8 @@ impl PartsModel {
     /// Hands a reply to the recovery of the worker that asked.
     fn recover(&self, w: &mut World, e: &Envelope, reply: Reply) {
         let Some(n) = self.node(e.from) else { return };
+        let records = w.nodes.iter().map(|n| n.decider.durable());
+        let recorded = records.flat_map(|d| d.recovered.clone()).collect();
         let node = &mut w.nodes[n];
         let Some(recovery) = &mut node.recovery else {
             return;
@@ -629,10 +654,14 @@ impl PartsModel {
         for (from, reply) in plant::read(self.mutant, me, e, reply) {
             out.extend(recovery.handle(from, reply));
         }
-        if let Some(found) = recovery.done().cloned() {
+        if let Some(mut found) = recovery.done().cloned() {
+            if self.mutant == PartsMutant::OldAnswer {
+                found.recovered = recorded;
+            }
             let lost = node.decider.is_recovering();
             node.decider.recover(found);
             node.recovery = None;
+            node.kept = None;
             w.marks.recovered |= lost;
             w.marks.caught_up |= !lost;
             self.notice(w, n);
@@ -725,12 +754,14 @@ impl PartsModel {
         }
     }
 
-    fn forget(&self, w: &mut World, id: WorkerId, newest: bool) {
+    fn forget(&self, w: &mut World, id: WorkerId, number: u64) {
         let Some(n) = self.node(id) else { return };
-        let incarnation = w.nodes[n].decider.incarnation() + 1;
-        w.nodes[n].decider = Decider::recovering(id, incarnation);
-        let deciders = self.hint(w, newest);
+        let deciders = Self::numbered(w, number);
         let node = &mut w.nodes[n];
+        let incarnation = node.decider.incarnation() + 1;
+        let closed = node.decider.held().is_some_and(|h| h.closed.is_some());
+        node.kept = closed.then(|| node.decider.durable().clone());
+        node.decider = Decider::recovering(id, incarnation);
         node.ops += 1;
         let (recovery, out) = Recovery::lost((id, incarnation), node.ops, deciders);
         node.recovery = Some(recovery);
@@ -738,19 +769,36 @@ impl PartsModel {
         w.send(id, out);
     }
 
-    /// One round of the loop of `id`. A worker that recovers hears of the
-    /// newest deciders in between.
+    /// Whether worker `n` would do anything on hearing of `deciders`.
+    fn would_hear(&self, w: &World, n: usize, deciders: &Deciders) -> bool {
+        let node = &w.nodes[n];
+        let known = match &node.recovery {
+            Some(r) => Some(r.deciders()),
+            None => node.decider.place().deciders(),
+        };
+        let takes = node.decider.is_recovering() || deciders.holds(n as WorkerId + 1);
+        takes && known.is_none_or(|d| d.number < deciders.number)
+    }
+
+    /// Worker `n` hears of `deciders`.
+    fn hear(&self, w: &mut World, n: usize, deciders: &Deciders) {
+        if !self.would_hear(w, n, deciders) {
+            return;
+        }
+        if !w.nodes[n].decider.is_recovering() {
+            return self.catch_up(w, n, deciders);
+        }
+        if let Some(r) = &mut w.nodes[n].recovery {
+            let out = r.retarget(deciders);
+            w.send(n as WorkerId + 1, out);
+        }
+    }
+
+    /// One round of the loop of `id`.
     fn tick(&self, w: &mut World, id: WorkerId) {
         if let Some(n) = self.node(id) {
-            let newest = self.hint(w, true);
-            let Some(recovery) = &mut w.nodes[n].recovery else {
-                return;
-            };
-            let mut out = recovery.retarget(&newest);
-            if out.is_empty() {
-                out = recovery.resend();
-            }
-            w.send(id, out);
+            let out = w.nodes[n].recovery.as_ref().map(|r| r.resend());
+            w.send(id, out.unwrap_or_default());
         } else if let Some(i) = self.runner(id) {
             let out = match &mut w.runs[i] {
                 Run::Moving { help: Some(h), .. } | Run::Deciding { help: Some(h), .. } => h.tick(),

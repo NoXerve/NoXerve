@@ -56,7 +56,7 @@ jobs:
         run: cargo test --release --locked -p noxerve-check --test parts_balance -- --nocapture --test-threads 1
       - name: Planted bugs
         if: ${{ !cancelled() && matrix.part != 'every order' }}
-        run: timeout 30m cargo test --release --locked -p noxerve-check --test parts_model -- --nocapture --test-threads 1 is_found are_found
+        run: timeout 40m cargo test --release --locked -p noxerve-check --test parts_model -- --nocapture --test-threads 1 is_found are_found
       - name: Random walks
         if: ${{ !cancelled() && matrix.part != 'every order' }}
         env:

@@ -66,6 +66,17 @@ pub(super) fn handle(mutant: PartsMutant, decider: &mut Decider, e: &Envelope) -
             }
             Some(decider.handle(e.from, request))
         }
+        PartsMutant::StaleClose if matches!(request.ask, Ask::Close(_)) => {
+            let before = decider.held().and_then(|h| h.closed);
+            let mut reply = decider.handle(e.from, request);
+            if let (Some(before), Answer::Closed { since }) = (before, &mut reply.answer) {
+                *since = before;
+                let held = decider.held().cloned().unwrap_or_default();
+                let closed = Some(before);
+                *decider = with(decider, Held { closed, ..held });
+            }
+            Some(reply)
+        }
         PartsMutant::ForgetsHandOver if matches!(request.ask, Ask::HandOver { .. }) => {
             Some(decider.clone().handle(e.from, request))
         }
@@ -107,6 +118,7 @@ pub(super) fn reply(mutant: PartsMutant, w: &World, e: &Envelope, reply: &mut Re
             let deciders = &e.request.deciders;
             drop_minority(w, deciders, table);
         }
+        (PartsMutant::SilentBehind, Answer::Behind { from }) => *from = None,
         (PartsMutant::UnreadSeal, Answer::State(Place::Held(held))) => held.sealed = None,
         _ => {}
     }
@@ -129,14 +141,27 @@ fn drop_minority(w: &World, deciders: &Deciders, table: &mut Table) {
 
 /// What a recovery hears: the reply; and, if it counts itself, an answer in
 /// the name of another decider, as if its own empty state were one; or, if
-/// one that knows of no hand-over is enough, the reply as that of each.
+/// one that knows of no hand-over, or is installed among others, is enough,
+/// the reply as that of each. One that keeps old answers hears of no loss.
 pub(super) fn read(
     mutant: PartsMutant,
     me: WorkerId,
     e: &Envelope,
-    reply: Reply,
+    mut reply: Reply,
 ) -> Vec<(WorkerId, Reply)> {
     let mut all = Vec::new();
+    if mutant == PartsMutant::OldAnswer {
+        if reply.answer == Answer::Recovering {
+            return all;
+        }
+        reply.recovered.clear();
+    }
+    if let (PartsMutant::ForgetsOnOneWord, Answer::State(Place::Held(h))) = (mutant, &reply.answer)
+        && !h.deciders.holds(me)
+    {
+        let others = h.deciders.members.iter().filter(|&&w| w != e.to);
+        all.extend(others.map(|&w| (w, reply.clone())));
+    }
     let counts_itself = mutant == PartsMutant::CountItself;
     if let (PartsMutant::LoneUnaware, Answer::State(Place::Held(h))) = (mutant, &reply.answer)
         && h.sealed.as_ref().is_some_and(|s| s.to == [me])

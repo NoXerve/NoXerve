@@ -194,7 +194,8 @@ impl Decider {
     /// Ends a [`Recovery`](super::Recovery) with what it found: the state
     /// of a decider that lost its own, or of one that missed an install.
     /// Store the state before answering. A state no newer than the one it
-    /// holds changes nothing, unless it lost that.
+    /// holds changes nothing, unless it lost that: then it also names its
+    /// own loss from now on, to those that did not hear of it.
     pub fn recover(&mut self, found: Durable) {
         let number = |p: &Place| p.deciders().map(|d| d.number);
         if self.lost || number(&found.place) > number(&self.durable.place) {
@@ -202,6 +203,9 @@ impl Decider {
         }
         for (w, incarnation) in found.recovered {
             self.durable.record(w, incarnation);
+        }
+        if self.lost {
+            self.durable.record(self.me, self.incarnation);
         }
         self.lost = false;
     }
@@ -379,7 +383,9 @@ impl Decider {
     }
 
     /// Takes the part from the deciders `from` as the only next one, and
-    /// decides nothing yet.
+    /// decides nothing yet. One that is closed since an earlier incarnation
+    /// is so since this one: the others may take the earlier one for lost, if
+    /// it restarted without its state before it got that back.
     fn close(&mut self, from: Deciders, seal: Seal) -> Answer {
         let next = from.number + 1;
         let since = self.incarnation;
@@ -391,9 +397,8 @@ impl Decider {
             _ if seal.to != [self.me] => Answer::Behind { from: None },
             Place::Held(h) if h.deciders == from => {
                 h.keep(seal);
-                Answer::Closed {
-                    since: *h.closed.get_or_insert(since),
-                }
+                h.closed = Some(since);
+                Answer::Closed { since }
             }
             place => {
                 *place = Place::Held(Held {

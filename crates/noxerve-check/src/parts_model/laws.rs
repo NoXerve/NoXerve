@@ -158,12 +158,9 @@ impl PartsModel {
             if round > 0 && !reads && !w.runs.iter().any(under_way) {
                 return true;
             }
-            let newest = self.hint(w, true);
+            let newest = self.newest(w);
             for n in 0..w.nodes.len() {
-                let place = w.nodes[n].decider.place().deciders();
-                if place.is_none_or(|d| d.number < newest.number) {
-                    self.catch_up(w, n, &newest);
-                }
+                self.hear(w, n, &newest);
             }
             let runners = RUNNERS..=RUNNERS + self.tasks.len() as WorkerId;
             for id in (1..=self.workers).chain(runners) {
@@ -176,11 +173,34 @@ impl PartsModel {
     }
 
     /// Whether all that is under way in `w` ends, once no fault happens any
-    /// more; or the part [waits for good](Self::waits_for_good), since a
-    /// hand-over in flight came before the recovery that would refuse it.
+    /// more; or the part [waits for good](Self::waits_for_good), since its
+    /// only next decider lost its state, and a majority of those before it
+    /// stored the hand-over. Then that one reports it, and all ends and the
+    /// part opens once it has its state back.
     pub fn settles(&self, w: &World) -> bool {
         let mut w = w.clone();
-        self.runs_on(&mut w, None) || self.waits_for_good(&w)
+        if self.runs_on(&mut w, None) {
+            return true;
+        }
+        let reports = |n: &Node| n.recovery.as_ref().is_some_and(|r| r.is_unavailable());
+        self.waits_for_good(&w) && w.nodes.iter().any(reports) && self.returns(&w)
+    }
+
+    /// Whether all that is under way in `w` ends, and the part opens, once
+    /// the only next decider restarts with the state it lost.
+    fn returns(&self, w: &World) -> bool {
+        let mut w = w.clone();
+        for n in 0..w.nodes.len() {
+            let id = n as WorkerId + 1;
+            let node = &mut w.nodes[n];
+            if let Some(kept) = node.kept.take() {
+                let incarnation = node.decider.incarnation() + 1;
+                node.decider = Decider::from_durable(id, incarnation, kept);
+                node.recovery = None;
+                w.net.retain(|(_, e)| e.from != id);
+            }
+        }
+        !self.waits_for_good(&w) && self.opens(&w) && self.runs_on(&mut w, None)
     }
 
     /// Whether the part can still be installed and open: with every user
@@ -202,7 +222,8 @@ impl PartsModel {
             w.runs.fill(Run::Killed);
             w.net.retain(|(_, e)| e.from < RUNNERS);
             let probe = self.tasks.len();
-            self.start(&mut w, probe, true);
+            let newest = self.newest(&w);
+            self.start(&mut w, probe, newest);
             self.runs_on(&mut w, cut)
         })
     }

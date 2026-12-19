@@ -1,10 +1,9 @@
 //! What a worker reads of the other deciders before it decides again: after
 //! it lost its state, or after it missed an install.
 
-use std::collections::BTreeMap;
-
 use noxerve_placement::WorkerId;
 
+use super::heard::Heard;
 use super::{Answer, Ask, Deciders, Durable, Held, Outgoing, Place, Reply, Request, Seal};
 use crate::Incarnation;
 use crate::register::RequestId;
@@ -15,7 +14,9 @@ use crate::register::RequestId;
 /// before. It asks so many of the other deciders that every majority holds
 /// one of them; each records the recovery, and so makes void what the
 /// worker answered before. It takes their votes, promises and seals, and
-/// never counts itself. If one of them sealed a move to deciders that the
+/// never counts itself. One of them may lose its state too before the reading
+/// ends, and the record with it: its answer is then void, and it is asked
+/// again. If one of them sealed a move to deciders that the
 /// worker is one of, it may also have been installed there and have voted:
 /// then it asks those deciders too, before it goes back to the old ones.
 /// If it was to be the only one there, it goes back once enough of the old
@@ -33,11 +34,10 @@ pub struct Recovery {
     lost: bool,
     id: RequestId,
     deciders: Deciders,
-    answered: BTreeMap<WorkerId, Place>,
+    answered: Heard<Place>,
     /// The deciders of a seal that name the worker, and who of them
     /// answered that it was not installed there.
-    next: Option<(Deciders, BTreeMap<WorkerId, Place>)>,
-    recovered: BTreeMap<WorkerId, Incarnation>,
+    next: Option<(Deciders, Heard<Place>)>,
     found: Option<Durable>,
 }
 
@@ -69,9 +69,8 @@ impl Recovery {
                 attempt: 0,
             },
             deciders,
-            answered: BTreeMap::new(),
+            answered: Heard::default(),
             next: None,
-            recovered: BTreeMap::new(),
             found: None,
         };
         let out = this.resend();
@@ -107,7 +106,7 @@ impl Recovery {
             },
         };
         let told = |w: &WorkerId| {
-            let place = answered.get(w).and_then(Place::deciders);
+            let place = answered.get(*w).and_then(Place::deciders);
             place.is_some_and(|d| d.number >= deciders.number)
         };
         (deciders.members.iter())
@@ -131,16 +130,38 @@ impl Recovery {
     /// Takes a reply from worker `from`. Returns the requests to send next.
     /// Those that are recovering too do not count.
     pub fn handle(&mut self, from: WorkerId, reply: Reply) -> Outgoing {
-        let Answer::State(place) = reply.answer else {
-            return Vec::new();
-        };
         if reply.id != self.id || from == self.me || self.found.is_some() {
             return Vec::new();
         }
-        for (w, incarnation) in reply.recovered {
-            let known = self.recovered.entry(w).or_default();
-            *known = (*known).max(incarnation);
+        let count = |r: &Self| (r.answered.count(), r.next.as_ref().map(|n| n.1.count()));
+        let before = count(self);
+        let mut stands = true;
+        let next = self.next.as_mut().map(|n| &mut n.1);
+        for heard in [Some(&mut self.answered), next].into_iter().flatten() {
+            stands = heard.learn(from, &reply);
+            if reply.answer == Answer::Recovering {
+                heard.lost(from, reply.incarnation);
+            }
         }
+        let after = count(self);
+        if after.0 < before.0 && self.next.is_some() {
+            // What it read first is void: it starts from there again.
+            self.next = None;
+            self.id.attempt += 1;
+            return self.resend();
+        }
+        let out = match reply.answer {
+            Answer::State(place) if stands => self.take(from, reply.incarnation, place),
+            _ => Vec::new(),
+        };
+        match out.is_empty() && after != before {
+            true => self.resend(),
+            false => out,
+        }
+    }
+
+    /// Takes what worker `from` holds.
+    fn take(&mut self, from: WorkerId, incarnation: Incarnation, place: Place) -> Outgoing {
         if let Some(d) = place.deciders()
             && d.number > self.deciders.number
         {
@@ -149,36 +170,60 @@ impl Recovery {
         }
         if let Some((to, answered)) = &mut self.next {
             if to.holds(from) {
-                answered.insert(from, place);
+                answered.keep(from, incarnation, place);
             }
             return self.settle();
         }
         if !self.deciders.holds(from) {
             return Vec::new();
         }
-        self.answered.insert(from, place);
+        self.answered.keep(from, incarnation, place);
         self.settle()
+    }
+
+    /// What those hold that answered and are installed.
+    fn installed(&self) -> Vec<Held> {
+        let held = |p: &Place| match p {
+            Place::Held(h) if h.deciders.number == self.deciders.number => Some(h.clone()),
+            _ => None,
+        };
+        self.answered.answers().filter_map(held).collect()
+    }
+
+    /// Whether the part is unavailable: the worker lost its state as the
+    /// only decider, or as the only next one after a majority of the
+    /// deciders stored that it has the part. It may have decided names, and
+    /// nobody else could know. No message ends this reading: the worker
+    /// returns with the state it had, or an operator forces the part open.
+    pub fn is_unavailable(&self) -> bool {
+        if !self.lost || self.found.is_some() {
+            return false;
+        }
+        if self.deciders.members == [self.me] {
+            return true;
+        }
+        let all = self.installed();
+        let others = self.deciders.members.iter().filter(|&&w| w != self.me);
+        let aware = all.iter().filter(|h| h.handed_over.is_some()).count();
+        last_seal(&all).is_some_and(|s| s.to == [self.me])
+            && others.count() < aware + self.deciders.others_to_read()
     }
 
     /// Ends the reading if enough answered.
     fn settle(&mut self) -> Outgoing {
         let number = self.deciders.number;
-        let held = |p: &Place| match p {
-            Place::Held(h) if h.deciders.number == number => Some(h.clone()),
-            _ => None,
-        };
-        let all: Vec<Held> = self.answered.values().filter_map(held).collect();
+        let all = self.installed();
         if all.is_empty() {
             return Vec::new();
         }
         if !self.lost {
             return self.finish(&all);
         }
-        if self.answered.len() < self.deciders.others_to_read() {
+        if self.answered.count() < self.deciders.others_to_read() {
             return Vec::new();
         }
         if let Some((to, answered)) = &self.next {
-            if answered.len() < to.others_to_read() {
+            if answered.count() < to.others_to_read() {
                 return Vec::new();
             }
             return self.finish(&all);
@@ -195,7 +240,9 @@ impl Recovery {
             Some(seal) if seal.to == [self.me] => self.finish(&all),
             Some(seal) if seal.to.contains(&self.me) => {
                 let to = Deciders::new(number + 1, seal.to);
-                self.next = Some((to, BTreeMap::new()));
+                let mut answered = self.answered.clone();
+                answered.clear();
+                self.next = Some((to, answered));
                 self.id.attempt += 1;
                 self.resend()
             }
@@ -211,7 +258,7 @@ impl Recovery {
         let others = (self.deciders.members.iter()).filter(|&&w| w != self.me);
         let heard = self.deciders.majority().min(others.count());
         let unaware = all.iter().filter(|h| h.handed_over.is_none()).count();
-        self.answered.len() >= heard && unaware >= self.deciders.others_to_read()
+        self.answered.count() >= heard && unaware >= self.deciders.others_to_read()
     }
 
     fn finish(&mut self, all: &[Held]) -> Outgoing {
@@ -233,7 +280,7 @@ impl Recovery {
         };
         self.found = Some(Durable {
             place,
-            recovered: self.recovered.iter().map(|(&w, &i)| (w, i)).collect(),
+            recovered: self.answered.recovered(),
         });
         Vec::new()
     }

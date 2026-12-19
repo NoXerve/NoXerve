@@ -9,9 +9,7 @@ impl PartsModel {
     fn is_due(&self, w: &World) -> bool {
         let mut h = DefaultHasher::new();
         w.hash(&mut h);
-        self.progress_every > 0
-            && h.finish().is_multiple_of(self.progress_every)
-            && !self.waits_for_good(w)
+        self.progress_every > 0 && h.finish().is_multiple_of(self.progress_every)
     }
 
     /// Takes out what a worker would do exactly as another one, its twin,
@@ -23,7 +21,7 @@ impl PartsModel {
             Action::Deliver(e) | Action::Duplicate(e) | Action::Lose(e) | Action::LoseReply(e) => {
                 !second.contains(&e.to)
             }
-            Action::Forget(id, _) => !second.contains(id),
+            Action::Forget(id, _) | Action::Hear(id, _) => !second.contains(id),
             Action::Start(..) | Action::Tick(_) | Action::Kill(_) => true,
         });
     }
@@ -38,14 +36,9 @@ impl Model for PartsModel {
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
-        let first = self.hint(w, false);
-        let choices = || match self.hint(w, true) == first {
-            true => vec![true],
-            false => vec![true, false],
-        };
         for (i, run) in w.runs[..self.tasks.len()].iter().enumerate() {
             match run {
-                Run::Idle => actions.extend(choices().into_iter().map(|n| Action::Start(i, n))),
+                Run::Idle => actions.extend(w.sets.keys().map(|&n| Action::Start(i, n))),
                 Run::Moving { .. } | Run::Deciding { .. } if w.kills > 0 => {
                     actions.push(Action::Kill(i));
                 }
@@ -57,6 +50,12 @@ impl Model for PartsModel {
             if w.is_busy(id) && w.waits_on_nothing(id) {
                 actions.push(Action::Tick(id));
             }
+        }
+        for id in 1..=self.workers {
+            let n = id as usize - 1;
+            let later = w.sets.keys().map(|&number| Self::numbered(w, number));
+            let later = later.filter(|d| self.would_hear(w, n, d));
+            actions.extend(later.map(|d| Action::Hear(id, d.number)));
         }
         for (_, e) in &w.net {
             actions.push(Action::Deliver(e.clone()));
@@ -72,7 +71,7 @@ impl Model for PartsModel {
                 // One that never decided for the part has nothing to lose.
                 let knows = *node.decider.place() != Place::None;
                 if knows && !node.decider.is_recovering() && self.bears(w, id) {
-                    actions.extend(choices().into_iter().map(|n| Action::Forget(id, n)));
+                    actions.extend(w.sets.keys().map(|&n| Action::Forget(id, n)));
                 }
             }
         }
@@ -84,7 +83,10 @@ impl Model for PartsModel {
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
         let mut w = w.clone();
         match action {
-            Action::Start(i, newest) => self.start(&mut w, i, newest),
+            Action::Start(i, number) => {
+                let from = Self::numbered(&w, number);
+                self.start(&mut w, i, from);
+            }
             Action::Deliver(e) => {
                 w.remove(&e);
                 self.deliver(&mut w, e, false);
@@ -103,9 +105,13 @@ impl Model for PartsModel {
                 self.deliver(&mut w, e, true);
             }
             Action::Tick(id) => self.tick(&mut w, id),
-            Action::Forget(id, newest) => {
+            Action::Forget(id, number) => {
                 w.losses -= 1;
-                self.forget(&mut w, id, newest);
+                self.forget(&mut w, id, number);
+            }
+            Action::Hear(id, number) => {
+                let deciders = Self::numbered(&w, number);
+                self.hear(&mut w, self.node(id)?, &deciders);
             }
             Action::Kill(i) => {
                 w.kills -= 1;
@@ -142,7 +148,7 @@ impl Model for PartsModel {
             }),
             Property::always(
                 "the part can be installed and open",
-                |m: &Self, w: &World| !m.is_due(w) || m.opens(w),
+                |m: &Self, w: &World| !m.is_due(w) || m.waits_for_good(w) || m.opens(w),
             ),
             Property::sometimes("every task ends", |m: &Self, w: &World| {
                 let over = |r: &Run| matches!(r, Run::Over);

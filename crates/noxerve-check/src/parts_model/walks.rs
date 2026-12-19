@@ -72,6 +72,7 @@ fn way(action: &Action) -> Option<(WorkerId, WorkerId)> {
     match action {
         Action::Start(i, _) => Some((RUNNERS + *i as WorkerId, 0)),
         Action::Tick(id) => Some((*id, *id)),
+        Action::Hear(id, _) => Some((0, *id)),
         Action::Deliver(e) => Some((e.from, e.to)),
         _ => None,
     }
@@ -85,7 +86,7 @@ fn kind(action: &Action) -> u8 {
         Action::LoseReply(_) => 3,
         Action::Forget(..) => 4,
         Action::Kill(_) => 5,
-        Action::Start(..) | Action::Tick(_) | Action::Deliver(_) => 0,
+        Action::Start(..) | Action::Tick(_) | Action::Hear(..) | Action::Deliver(_) => 0,
     }
 }
 
@@ -122,7 +123,16 @@ impl Chooser<PartsModel> for LateRequests {
             let drawn = ranks.next();
             ranks.of.extend(way(&actions[some]).map(|w| (w, drawn)));
         }
-        let first = (steps.into_iter()).max_by_key(|&i| way(&actions[i]).map(|w| ranks.rank(w)));
-        first.expect("a step that is no fault")
+        let ranked = steps
+            .iter()
+            .map(|&i| way(&actions[i]).map(|w| ranks.rank(w)));
+        let ranked: Vec<_> = ranked.collect();
+        let first = ranked.iter().max().expect("a step that is no fault");
+        // Of the same two: any request, and deciders of any number.
+        let of: Vec<usize> = (steps.iter().zip(&ranked))
+            .filter(|(_, rank)| *rank == first)
+            .map(|(&i, _)| i)
+            .collect();
+        of[ranks.below(of.len())]
     }
 }

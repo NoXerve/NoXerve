@@ -407,6 +407,17 @@ fn only_one() -> PartsModel {
     }
 }
 
+/// Five deciders, of whom two may be without their state at once. A part has
+/// three at most; the machine takes any number.
+fn five() -> PartsModel {
+    PartsModel {
+        losses: 2,
+        max_round: 6,
+        progress_every: 16,
+        ..PartsModel::new(5, &[1, 2, 3, 4, 5], vec![uses(&[1]), uses(&[2])])
+    }
+}
+
 /// Every worker may lose its state at any time, also the only one that
 /// knows something: then the part may block, but nothing is decided twice.
 fn any_loss(m: PartsModel) -> PartsModel {
@@ -456,6 +467,12 @@ fn random_runs_keep_the_laws() {
     ];
     walk("from the founder to three and back", &long(), 1, &reached);
     walk("two of three deciders replaced", &replaced(), 2, &reached);
+    walk(
+        "five deciders, two lost",
+        &five(),
+        6,
+        &["a decider recovers"],
+    );
 }
 
 /// The orders of the review: a vote that one decider holds is dropped, and
@@ -581,4 +598,47 @@ fn a_return_on_the_word_of_one_is_found() {
 #[test]
 fn a_hand_over_that_is_forgotten_is_found() {
     finds(alone(), PartsMutant::ForgetsHandOver, LINEAR);
+}
+
+/// One of two deciders is replaced. Only one of the next ones is installed
+/// when the other old one recovers, and that one then loses its state.
+#[test]
+fn a_part_forgotten_on_one_word_is_found() {
+    let m = PartsModel {
+        losses: 2,
+        max_round: 6,
+        progress_every: 4,
+        ..PartsModel::new(3, &[1, 2], vec![moves(Change::Swap(1, 3))])
+    };
+    finds(m, PartsMutant::ForgetsOnOneWord, OPENS);
+}
+
+/// A third decider joins two, and is the only one installed when it is cut
+/// off.
+#[test]
+fn a_worker_behind_that_says_nothing_is_found() {
+    let m = PartsModel {
+        max_round: 6,
+        progress_every: 4,
+        ..PartsModel::new(3, &[1, 2], vec![uses(&[1]), moves(Change::Add(3))])
+    };
+    finds(m, PartsMutant::SilentBehind, OPENS);
+}
+
+/// A worker that recovers reads another, which then loses its state, and
+/// with it that the first one did.
+#[test]
+fn an_answer_from_before_a_later_loss_is_found() {
+    finds(five(), PartsMutant::OldAnswer, LINEAR);
+}
+
+/// The only next decider gets the state back that it lost after it was
+/// handed the part.
+#[test]
+fn a_return_to_a_lost_lifetime_is_found() {
+    let m = PartsModel {
+        progress_every: 4,
+        ..one_leaves(1)
+    };
+    finds(m, PartsMutant::StaleClose, PROGRESS);
 }

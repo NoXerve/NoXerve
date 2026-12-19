@@ -738,3 +738,63 @@ fn a_user_learns_which_move_to_complete() {
     net.run(p.retarget(&next), |w, reply| p.handle(w, reply));
     assert_eq!(p.outcome().cloned(), first(&[5]));
 }
+
+/// Worker 1 recovers, and read worker 2 before that one lost its state, and
+/// with it the record of the first recovery. Worker 3 tells it of the loss:
+/// it does not count the old answer, and asks again.
+#[test]
+fn an_answer_from_before_a_later_loss_is_void() {
+    let all = [1, 2, 3, 4, 5];
+    let (mut net, d) = (Net::new(5, &all), at(0, &all));
+    net.deciders.insert(1, Decider::recovering(1, 2));
+    let (mut r, out) = Recovery::lost((1, 2), 50, d.clone());
+    let ask = |net: &mut Net, r: &mut Recovery, w: WorkerId| {
+        let (_, request) = out.iter().find(|(to, _)| *to == w).expect("asked");
+        let reply = net.deciders.get_mut(&w).unwrap().handle(1, request.clone());
+        r.handle(w, reply)
+    };
+    ask(&mut net, &mut r, 2);
+    assert!(net.lose(2, &d), "the three others are a majority");
+    let again = ask(&mut net, &mut r, 3);
+    assert!(again.iter().any(|(to, _)| *to == 2), "{again:?}");
+    ask(&mut net, &mut r, 4);
+    assert_eq!(r.done(), None, "only 3 and 4 count");
+    ask(&mut net, &mut r, 2);
+    let found = r.done().expect("three answered");
+    assert_eq!(found.recovered, [(1, 2), (2, 2)]);
+    assert_eq!(net.deciders[&2].durable().recovered, [(1, 2), (2, 2)]);
+}
+
+/// A single decider that lost its state after the hand-over reports that the
+/// part is unavailable. With its old state back, the move is completed.
+#[test]
+fn a_single_decider_that_gets_its_state_back_opens() {
+    let mut net = Net::new(2, &[1, 2]);
+    let d = at(0, &[1, 2]);
+    net.propose(&d, &[7]);
+    let (mut gone, out) = hands_to(&mut net, &d, 1);
+    run_until(&mut net, &mut gone, out, opens);
+    let kept = net.deciders[&1].durable().clone();
+    let (mut r, out) = Recovery::lost((1, 2), 50, d.clone());
+    net.deciders.insert(1, Decider::recovering(1, 2));
+    assert!(!r.is_unavailable(), "nobody answered yet");
+    for (w, request) in out {
+        let reply = net.deciders.get_mut(&w).unwrap().handle(1, request);
+        r.handle(w, reply);
+    }
+    assert!(r.is_unavailable() && r.done().is_none());
+    net.deciders.insert(1, Decider::from_durable(1, 3, kept));
+    let op = net.op();
+    let (mut m, out) = Move::complete(ME, op, d);
+    net.run(out, |w, reply| m.handle(w, reply));
+    let next = at(1, &[1]);
+    assert_eq!(m.done(), Some(&next));
+    assert_eq!(net.find(&next), first(&[7]));
+}
+
+/// The only decider has nobody to ask.
+#[test]
+fn the_only_decider_without_its_state_is_unavailable() {
+    let (r, out) = Recovery::lost((1, 2), 50, at(0, &[1]));
+    assert!(out.is_empty() && r.is_unavailable());
+}

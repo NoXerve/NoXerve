@@ -30,14 +30,29 @@ impl<T> Heard<T> {
     /// they make void. Returns whether the reply itself stands.
     pub(super) fn learn(&mut self, from: WorkerId, reply: &Reply) -> bool {
         for &(w, incarnation) in &reply.recovered {
-            let known = self.recovered.entry(w).or_default();
-            *known = (*known).max(incarnation);
+            self.lost(w, incarnation);
         }
-        let recovered = &self.recovered;
-        let stands =
-            |w: &WorkerId, inc: Incarnation| recovered.get(w).is_none_or(|&since| inc >= since);
-        self.current.retain(|w, (inc, _)| stands(w, *inc));
-        stands(&from, reply.incarnation)
+        (self.recovered.get(&from)).is_none_or(|&since| reply.incarnation >= since)
+    }
+
+    /// Worker `w` has no state from before `incarnation`.
+    pub(super) fn lost(&mut self, w: WorkerId, incarnation: Incarnation) {
+        let known = self.recovered.entry(w).or_default();
+        *known = (*known).max(incarnation);
+        let since = *known;
+        if self.current.get(&w).is_some_and(|(i, _)| *i < since) {
+            self.current.remove(&w);
+        }
+    }
+
+    /// The recoveries it learned of.
+    pub(super) fn recovered(&self) -> Vec<(WorkerId, Incarnation)> {
+        self.recovered.iter().map(|(&w, &i)| (w, i)).collect()
+    }
+
+    /// The answer of `from`, if it stands.
+    pub(super) fn get(&self, from: WorkerId) -> Option<&T> {
+        self.current.get(&from).map(|(_, answer)| answer)
     }
 
     /// Keeps the answer of `from`.
