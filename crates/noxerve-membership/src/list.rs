@@ -7,8 +7,13 @@
 //! Names are worker ids. An [`Entry`] is an element of a chain: the larger
 //! incarnation wins; of one incarnation, left wins over dead, and dead over
 //! alive; and of two entries that differ in address or metadata alone, the
-//! one that is larger as a pair of strings and pairs. Members make no two
-//! such entries, and the last rule makes the order total for any input.
+//! one whose strings have the larger fingerprint (62 bits of their hash),
+//! and of equal fingerprints the one that is larger as a pair of strings and
+//! pairs. Members make no two such entries, and the last rules make the
+//! order total for any input. Its rank ([`Item::rank`]) is the incarnation,
+//! the state and the fingerprint: two entries that differ in their strings
+//! alone and share a fingerprint have one rank, and a comparison that names
+//! ranks does not tell them apart.
 //!
 //! - **Digests count members that are alive.** A member that is dead or left
 //!   is forgotten by each copy at its own count. It still travels with a
@@ -44,9 +49,8 @@ pub enum State {
 }
 
 /// The record of one member in the list.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Entry {
-    // The order of the fields is the order of the chain.
     incarnation: u64,
     state: State,
     about: Arc<(String, Meta)>,
@@ -92,10 +96,42 @@ impl Entry {
         self.state
     }
 
+    /// 62 bits of the hash of its strings.
+    fn fingerprint(&self) -> u64 {
+        let mut h = blake3::Hasher::new_derive_key("noxerve 2026 member list strings");
+        for s in self.strings() {
+            h.update(&(s.len() as u64).to_be_bytes());
+            h.update(s.as_bytes());
+        }
+        let hash = *h.finalize().as_bytes();
+        u64::from_be_bytes(hash[..8].try_into().expect("8 of 32 bytes")) >> 2
+    }
+
     /// Its strings: the address, then each key and value.
     fn strings(&self) -> impl Iterator<Item = &String> {
         let (addr, meta) = &*self.about;
         std::iter::once(addr).chain(meta.iter().flat_map(|(k, v)| [k, v]))
+    }
+}
+
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let strings = || {
+            if self.about == other.about {
+                return std::cmp::Ordering::Equal;
+            }
+            let fingerprints = self.fingerprint().cmp(&other.fingerprint());
+            fingerprints.then_with(|| self.about.cmp(&other.about))
+        };
+        (self.incarnation, self.state)
+            .cmp(&(other.incarnation, other.state))
+            .then_with(strings)
+    }
+}
+
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -137,6 +173,11 @@ impl Item<WorkerId> for Entry {
 
     fn counts(&self) -> bool {
         self.state == State::Alive
+    }
+
+    fn rank(&self) -> Option<u128> {
+        let state = u128::from(self.state as u8) << 62;
+        Some(u128::from(self.incarnation) << 64 | state | u128::from(self.fingerprint()))
     }
 }
 

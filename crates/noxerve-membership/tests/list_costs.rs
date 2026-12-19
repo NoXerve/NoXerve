@@ -10,9 +10,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use noxerve_machine::Machine;
-use noxerve_membership::list::{Input, List, Output};
+use noxerve_membership::list::{Entry, Input, List, Output};
 use noxerve_membership::{Meta, Rng, Status, Update};
-use noxerve_replication::reconcile::Limits;
+use noxerve_replication::reconcile::{Body, Claim, Limits, Message};
 
 /// Rounds in which a digest must differ before a member asks, as many as
 /// `Config::repair_rounds` has.
@@ -37,6 +37,10 @@ struct Group {
     sent: Vec<u64>,
     /// The members that each member's lists said were dead.
     dead: BTreeMap<u64, u64>,
+    /// Entries that messages carried, and those of them that the receiver
+    /// held already, or more.
+    entries: u64,
+    in_vain: u64,
 }
 
 impl Group {
@@ -63,6 +67,12 @@ impl Group {
             for o in out {
                 match o {
                     Output::Send(to, message) => {
+                        let list = &self.lists[to as usize];
+                        for (name, entry) in carried(&message) {
+                            self.entries += 1;
+                            let held = list.content().get(name);
+                            self.in_vain += u64::from(held.is_some_and(|h| h >= entry));
+                        }
                         self.frames += 1;
                         self.sent[id as usize] += message.weight();
                         steps.push_back((to, Input::Received(id, message)));
@@ -100,6 +110,30 @@ impl Group {
     }
 }
 
+/// The entries that `message` carries.
+fn carried(message: &Message<u64, Entry>) -> Vec<&(u64, Entry)> {
+    match message {
+        Message::Compare(..) => Vec::new(),
+        Message::Question(asks) => asks
+            .iter()
+            .flat_map(|a| match &a.claim {
+                Claim::Items(items) => items.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        Message::Answer(replies) => replies
+            .iter()
+            .flat_map(|r| match &r.body {
+                Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, _) => {
+                    items.iter().collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect(),
+        Message::Give(items, _) => items.iter().collect(),
+    }
+}
+
 fn report(what: &str, group: &Group, rounds: u64) -> (u64, u64) {
     let n = group.lists.len() as u64;
     let (all, most) = (
@@ -107,9 +141,12 @@ fn report(what: &str, group: &Group, rounds: u64) -> (u64, u64) {
         *group.sent.iter().max().unwrap(),
     );
     println!(
-        "{what}, {n} members: {rounds} rounds, {} frames, {} bytes per member, {most} from the busiest",
+        "{what}, {n} members: {rounds} rounds, {} frames, {} bytes per member, {most} from the busiest, \
+         {} of {} entries in vain",
         group.frames,
-        all / n
+        all / n,
+        group.in_vain,
+        group.entries
     );
     (all / n, most)
 }
@@ -119,7 +156,9 @@ fn sizes() -> Vec<u64> {
     if full {
         vec![3, 30, 300, 1000]
     } else {
-        vec![3, 30]
+        std::env::var("SIZES").map_or(vec![3, 30], |v| {
+            v.split(',').map(|n| n.parse().unwrap()).collect()
+        })
     }
 }
 
