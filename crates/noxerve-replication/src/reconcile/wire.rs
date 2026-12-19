@@ -1,0 +1,348 @@
+//! The form that a message between two copies has in a frame, for any
+//! content whose names and items have one ([`Encoded`]).
+//!
+//! Reading gives a message or nothing. It gives nothing for a message that
+//! no copy sends: one with an empty range, with items out of order or
+//! outside the range they are about, or with a range in doubt outside the
+//! one compared. Who reads such a message closes the link it came on, as
+//! for bytes that don't decode.
+//!
+//! A range is an array of its two bounds, `null` for none. A digest is one
+//! byte string: the count and the length in 8 bytes each and the hash in
+//! 16, most significant byte first.
+
+use serde::de::{Deserializer, Error, Visitor};
+use serde::ser::Serializer;
+use serde::{Deserialize, Serialize};
+
+use super::message::{Ask, Body, Claim, Cover, Message, Reply};
+use super::{Digest, Item, Name, Range};
+
+/// An item whose names and which itself have a form in a frame.
+pub trait Encoded<N>: Item<N> {
+    /// The form of a name.
+    type Name: Clone;
+    /// The form of a name with its item.
+    type Entry;
+
+    /// The form of `name`.
+    fn name(name: &N) -> Self::Name;
+
+    /// The form of `name` and this item.
+    fn entry(&self, name: &N) -> Self::Entry;
+
+    /// The name that `form` stands for, if any.
+    fn read_name(form: Self::Name) -> Option<N>;
+
+    /// The name and the item that `form` stands for, if any.
+    fn read_entry(form: Self::Entry) -> Option<(N, Self)>;
+}
+
+/// The two bounds of a range.
+type Span<N> = (Option<N>, Option<N>);
+
+/// A message in a frame, with names of the form `N` and entries of the form
+/// `E`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum Frame<N, E> {
+    /// [`Message::Compare`].
+    Compare {
+        /// The range compared.
+        range: Span<N>,
+        /// The digest of what the sender holds there.
+        digest: Sum,
+        /// Ranges that the sender is in doubt of.
+        #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+        doubts: Vec<Span<N>>,
+    },
+    /// [`Message::Question`].
+    Question(Vec<Asked<N, E>>),
+    /// [`Message::Answer`].
+    Answer(Vec<Replied<N, E>>),
+    /// [`Message::Give`].
+    Give {
+        /// What the receiver lacks.
+        entries: Vec<E>,
+        /// Where the sender holds more of it.
+        #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+        rest: Option<Span<N>>,
+    },
+}
+
+fn none<T>() -> Option<T> {
+    None
+}
+
+/// The form of an [`Ask`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Asked<N, E> {
+    range: Span<N>,
+    claim: Claimed<E>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cover: bool,
+}
+
+/// The form of a [`Claim`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Claimed<E> {
+    /// [`Claim::Digest`].
+    Digest(Sum),
+    /// [`Claim::Items`].
+    Entries(Vec<E>),
+}
+
+/// The form of a [`Reply`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Replied<N, E> {
+    range: Span<N>,
+    covers: Covers,
+    holds: Holds<N, E>,
+}
+
+/// The form of a [`Cover`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Covers {
+    No,
+    MayLack,
+    Yes,
+}
+
+/// The form of a [`Body`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Holds<N, E> {
+    Equal,
+    Entries(Vec<E>),
+    Lacks(Vec<E>),
+    Parts(Vec<(Option<N>, Sum)>),
+    Later,
+}
+
+/// The form of a [`Digest`]: 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sum([u8; 32]);
+
+impl From<Digest> for Sum {
+    fn from(d: Digest) -> Self {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&d.count.to_be_bytes());
+        bytes[8..16].copy_from_slice(&d.length.to_be_bytes());
+        bytes[16..].copy_from_slice(&d.hash.to_be_bytes());
+        Self(bytes)
+    }
+}
+
+impl From<Sum> for Digest {
+    fn from(Sum(bytes): Sum) -> Self {
+        let all = u128::from_be_bytes(bytes[..16].try_into().expect("16 bytes"));
+        Self {
+            count: (all >> 64) as u64,
+            length: all as u64,
+            hash: u128::from_be_bytes(bytes[16..].try_into().expect("16 bytes")),
+        }
+    }
+}
+
+impl Serialize for Sum {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Sum {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Bytes;
+        impl Visitor<'_> for Bytes {
+            type Value = Sum;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a byte string of 32 bytes")
+            }
+
+            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Sum, E> {
+                let bytes = v
+                    .try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &self))?;
+                Ok(Sum(bytes))
+            }
+        }
+        d.deserialize_bytes(Bytes)
+    }
+}
+
+type Form<N, I> = Frame<<I as Encoded<N>>::Name, <I as Encoded<N>>::Entry>;
+
+impl<N: Name, I: Encoded<N>> Message<N, I> {
+    /// Its form in a frame.
+    pub fn frame(&self) -> Form<N, I> {
+        match self {
+            Self::Compare(range, digest, unsure) => Frame::Compare {
+                range: span::<N, I>(range),
+                digest: (*digest).into(),
+                doubts: unsure.iter().map(span::<N, I>).collect(),
+            },
+            Self::Question(asks) => Frame::Question(
+                asks.iter()
+                    .map(|a| Asked {
+                        range: span::<N, I>(&a.range),
+                        claim: match &a.claim {
+                            Claim::Digest(d) => Claimed::Digest((*d).into()),
+                            Claim::Items(items) => Claimed::Entries(entries(items)),
+                        },
+                        cover: a.cover,
+                    })
+                    .collect(),
+            ),
+            Self::Answer(replies) => Frame::Answer(
+                replies
+                    .iter()
+                    .map(|r| Replied {
+                        range: span::<N, I>(&r.range),
+                        covers: match r.covers {
+                            Cover::No => Covers::No,
+                            Cover::MayLack => Covers::MayLack,
+                            Cover::Yes => Covers::Yes,
+                        },
+                        holds: holds(&r.body),
+                    })
+                    .collect(),
+            ),
+            Self::Give(items, rest) => Frame::Give {
+                entries: entries(items),
+                rest: rest.as_ref().map(span::<N, I>),
+            },
+        }
+    }
+
+    /// The message that `frame` stands for; nothing if no copy sends it.
+    pub fn read(frame: Form<N, I>) -> Option<Self> {
+        Some(match frame {
+            Frame::Compare {
+                range,
+                digest,
+                doubts,
+            } => {
+                let range = read_span::<N, I>(range)?;
+                let unsure: Option<Vec<_>> = doubts.into_iter().map(read_span::<N, I>).collect();
+                let unsure = unsure.filter(|all| all.iter().all(|u| range.covers(u)))?;
+                Self::Compare(range, digest.into(), unsure)
+            }
+            Frame::Question(asks) => {
+                let read = |a: Asked<_, _>| {
+                    let range = read_span::<N, I>(a.range)?;
+                    let claim = match a.claim {
+                        Claimed::Digest(d) => Claim::Digest(d.into()),
+                        Claimed::Entries(e) => Claim::Items(read_entries(e, Some(&range))?),
+                    };
+                    let cover = a.cover;
+                    Some(Ask {
+                        range,
+                        claim,
+                        cover,
+                    })
+                };
+                Self::Question(asks.into_iter().map(read).collect::<Option<_>>()?)
+            }
+            Frame::Answer(replies) => {
+                let read = |r: Replied<_, _>| {
+                    let range = read_span::<N, I>(r.range)?;
+                    let body = match r.holds {
+                        Holds::Equal => Body::Equal,
+                        Holds::Entries(e) => Body::Items(read_entries(e, Some(&range))?),
+                        Holds::Lacks(e) => Body::Lacks(read_entries(e, Some(&range))?),
+                        // Whether they are in order is for the copy to say:
+                        // it knows what it asked.
+                        Holds::Parts(parts) => Body::Parts(
+                            parts
+                                .into_iter()
+                                .map(|(from, d)| Some((read_bound::<N, I>(from)?, d.into())))
+                                .collect::<Option<_>>()?,
+                        ),
+                        Holds::Later => Body::Later,
+                    };
+                    let covers = match r.covers {
+                        Covers::No => Cover::No,
+                        Covers::MayLack => Cover::MayLack,
+                        Covers::Yes => Cover::Yes,
+                    };
+                    Some(Reply {
+                        range,
+                        body,
+                        covers,
+                    })
+                };
+                Self::Answer(replies.into_iter().map(read).collect::<Option<_>>()?)
+            }
+            // These come from several ranges, so in no order.
+            Frame::Give { entries, rest } => Self::Give(
+                read_entries(entries, None)?,
+                match rest {
+                    Some(rest) => Some(read_span::<N, I>(rest)?),
+                    None => None,
+                },
+            ),
+        })
+    }
+}
+
+fn span<N: Name, I: Encoded<N>>(r: &Range<N>) -> Span<I::Name> {
+    (r.from.as_ref().map(I::name), r.to.as_ref().map(I::name))
+}
+
+fn entries<N: Name, I: Encoded<N>>(items: &[(N, I)]) -> Vec<I::Entry> {
+    items.iter().map(|(n, i)| i.entry(n)).collect()
+}
+
+fn holds<N: Name, I: Encoded<N>>(body: &Body<N, I>) -> Holds<I::Name, I::Entry> {
+    match body {
+        Body::Equal => Holds::Equal,
+        Body::Items(items) => Holds::Entries(entries(items)),
+        Body::Lacks(items) => Holds::Lacks(entries(items)),
+        Body::Parts(parts) => {
+            let part = |(from, d): &(Option<N>, Digest)| (from.as_ref().map(I::name), (*d).into());
+            Holds::Parts(parts.iter().map(part).collect())
+        }
+        Body::Later => Holds::Later,
+    }
+}
+
+/// A bound: nothing if its name can't be read, and no bound if it has none.
+#[allow(
+    clippy::option_option,
+    reason = "no bound is not the same as a bad one"
+)]
+fn read_bound<N: Name, I: Encoded<N>>(form: Option<I::Name>) -> Option<Option<N>> {
+    match form {
+        Some(name) => I::read_name(name).map(Some),
+        None => Some(None),
+    }
+}
+
+fn read_span<N: Name, I: Encoded<N>>((from, to): Span<I::Name>) -> Option<Range<N>> {
+    let range = Range::new(read_bound::<N, I>(from)?, read_bound::<N, I>(to)?);
+    (!range.is_empty()).then_some(range)
+}
+
+/// The entries. If they are all that a copy says of `within`, they are in
+/// order and lie there.
+fn read_entries<N: Name, I: Encoded<N>>(
+    forms: Vec<I::Entry>,
+    within: Option<&Range<N>>,
+) -> Option<Vec<(N, I)>> {
+    let items: Vec<(N, I)> = forms
+        .into_iter()
+        .map(I::read_entry)
+        .collect::<Option<_>>()?;
+    let placed = within.is_none_or(|range| {
+        items.iter().all(|(n, _)| range.contains(n)) && items.is_sorted_by(|a, b| a.0 < b.0)
+    });
+    placed.then_some(items)
+}
+
+#[cfg(test)]
+mod tests;

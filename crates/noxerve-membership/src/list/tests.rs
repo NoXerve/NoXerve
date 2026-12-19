@@ -2,7 +2,7 @@
 //! chain, its hash tells all entries apart, and its weight is close to what
 //! it takes on the wire.
 
-use noxerve_replication::reconcile::{Content, Item, Range};
+use noxerve_replication::reconcile::{Content, Encoded, Item, Range};
 use proptest::prelude::*;
 
 use super::{Entry, State};
@@ -71,6 +71,15 @@ proptest! {
             s => s,
         };
         prop_assert_eq!(Entry::new(&a).update(a.id), Update { status, ..a });
+    }
+
+    #[test]
+    fn an_entry_comes_back_from_a_frame(a in update()) {
+        let entry = Entry::new(&a);
+        let read = Entry::read_entry(entry.entry(&a.id));
+        prop_assert_eq!(read, Some((a.id, entry.clone())));
+        let suspected = Entry::read_entry(a.clone());
+        prop_assert_eq!(suspected.is_none(), a.status == Status::Suspect);
     }
 
     /// Two lists that hold the same members have one digest, whatever dead

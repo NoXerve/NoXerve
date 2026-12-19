@@ -26,7 +26,7 @@ mod machine;
 use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
-use noxerve_replication::reconcile::Item;
+use noxerve_replication::reconcile::{Encoded, Item};
 
 pub use machine::{Input, List, Output};
 
@@ -137,6 +137,30 @@ impl Item<WorkerId> for Entry {
 
     fn counts(&self) -> bool {
         self.state == State::Alive
+    }
+}
+
+/// In a frame, an entry is the update that tells of it. A list says nothing
+/// of suspicions, so an update that carries one is none.
+impl Encoded<WorkerId> for Entry {
+    type Name = WorkerId;
+    type Entry = Update;
+
+    fn name(id: &WorkerId) -> WorkerId {
+        *id
+    }
+
+    fn entry(&self, id: &WorkerId) -> Update {
+        self.update(*id)
+    }
+
+    fn read_name(id: WorkerId) -> Option<WorkerId> {
+        Some(id)
+    }
+
+    fn read_entry(update: Update) -> Option<(WorkerId, Self)> {
+        let suspicion = update.status == Status::Suspect || update.accuser.is_some();
+        (!suspicion).then(|| (update.id, Self::new(&update)))
     }
 }
 
