@@ -16,6 +16,7 @@ mod roots;
 mod failover;
 mod gone;
 mod holds;
+mod keeps;
 mod moves;
 mod passed;
 mod sizes;

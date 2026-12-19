@@ -984,6 +984,11 @@ impl Mesh {
         for lending in self.lending.values() {
             lending.closed(self, link.id);
         }
+        if link.is_member() && !self.is_over() {
+            for hold in self.holds.values() {
+                hold.link_closed(self, link.worker);
+            }
+        }
         let _ = self.jobs.send(Job::Closed(link.id));
     }
 
@@ -1116,7 +1121,12 @@ impl Mesh {
                 }
                 view::Output::Event(e) => self.events.emit(e),
                 view::Output::InGroup => self.in_group.notify_waiters(),
-                view::Output::Round => self.refresh_via(),
+                view::Output::Round => {
+                    self.refresh_via();
+                    for hold in self.holds.values() {
+                        hold.heartbeat(self);
+                    }
+                }
                 // Every few rounds, collect the effect records this worker
                 // wrote.
                 view::Output::Sweep => effects::sweep(self),
@@ -1176,6 +1186,11 @@ impl Mesh {
                     self.pool_member(link);
                 }
                 link.greeted.send_replace(Some(true));
+                if member {
+                    for hold in self.holds.values() {
+                        hold.back(self, link.worker);
+                    }
+                }
             }
             Frame::Refused(refused) => {
                 // The peer refused this worker. Requests waiting on the

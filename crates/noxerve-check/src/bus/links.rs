@@ -22,6 +22,19 @@ impl Bus {
         !cut && self.nodes.get(&b).is_some_and(|n| n.up)
     }
 
+    /// A message between a candidate and a voter is lost: its link closes
+    /// with it, and the candidate hears of that some time later.
+    pub(super) fn lost(&mut self, from: WorkerId, to: WorkerId, msg: &Msg) {
+        let (client, voter) = match msg {
+            Msg::Hold(_) => (from, to),
+            Msg::HoldReply(_) => (to, from),
+            _ => return,
+        };
+        let (_, hi) = self.p.delay;
+        let t = self.now + self.rng.range(hi, 4 * hi);
+        self.at(t, Ev::LinkClosed(client, voter));
+    }
+
     /// Sends a message. A request to a voter that the sender has no way to
     /// is lost, and the sender's links say so some time later.
     pub(super) fn send(&mut self, from: WorkerId, to: WorkerId, msg: Msg) {
@@ -45,6 +58,7 @@ impl Bus {
             _ => &mut self.rng,
         };
         if !healthy && (cut || rng.chance(p.loss)) {
+            self.lost(from, to, &msg);
             return;
         }
         let copies = if !healthy && rng.chance(p.duplicate) {

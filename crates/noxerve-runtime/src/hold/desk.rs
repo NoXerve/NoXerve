@@ -112,6 +112,10 @@ struct DeskState {
     pinned: Option<Vec<WorkerId>>,
 }
 
+/// The candidate that a request came from, and the link it came on: 0 for
+/// this worker's own.
+pub(crate) type From = (WorkerId, u64);
+
 /// One worker's voter of one hold.
 pub(crate) struct Desk {
     me: WorkerId,
@@ -120,14 +124,15 @@ pub(crate) struct Desk {
     state: Mutex<DeskState>,
     /// Held across a whole decision, write included.
     turn: tokio::sync::Mutex<()>,
-    /// The requests that wait for their answer, by candidate and round.
-    waiting: Mutex<BTreeSet<(WorkerId, RoundId)>>,
+    /// The requests that wait for their answer, by the link they came on
+    /// and their round.
+    waiting: Mutex<BTreeSet<(From, RoundId)>>,
 }
 
 /// A request that waits for its answer, until dropped.
 struct Waiting<'a> {
     desk: &'a Desk,
-    request: (WorkerId, RoundId),
+    request: (From, RoundId),
 }
 
 impl Drop for Waiting<'_> {
@@ -186,11 +191,13 @@ impl Desk {
     /// Decides on `request` from `from`, which names `voters`; stores the
     /// change, if any, before it returns the answer. A candidate sends a
     /// request again while it has no answer: a copy of one that still waits
-    /// here is dropped, as its answer is on the way.
+    /// here is dropped, as its answer is on the way. One that came on
+    /// another link is answered too: the first link may have closed, and the
+    /// first answer is lost with it.
     pub(crate) async fn vote(
         &self,
         driver: &Driver,
-        from: WorkerId,
+        from: From,
         voters: &[WorkerId],
         request: &HoldRequest,
     ) -> Decision {
@@ -216,7 +223,7 @@ impl Desk {
             {
                 return Decision::Voters(p.clone());
             }
-            let vote = st.voter.vote(from, request);
+            let vote = st.voter.vote(from.0, request);
             let pin = (vote.store.is_some() && st.pinned.is_none()).then(|| voters.to_vec());
             (vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
         };
@@ -306,14 +313,14 @@ mod tests {
         let (store, _entered, _go) = hook(true);
         let desk = Desk::new(7, Some(store.clone()), None);
         for _ in 0..2 {
-            let d = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+            let d = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
             assert!(matches!(d, Decision::Failed(_)), "{d:?}");
             assert_eq!(desk.durable(), VoterDurable::default());
             assert_eq!(desk.pinned(), None);
         }
         // Another candidate is not refused for a grant that was never
         // stored.
-        let d = desk.vote(&os(), 20, &[7], &grant(1, 1)).await;
+        let d = desk.vote(&os(), (20, 1), &[7], &grant(1, 1)).await;
         assert!(matches!(d, Decision::Failed(_)));
     }
 
@@ -323,7 +330,7 @@ mod tests {
         let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
         let first = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(&os(), 10, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await }
         });
         // The write is under way, on another thread.
         while entered.try_recv().is_err() {
@@ -336,7 +343,7 @@ mod tests {
         // A rival's request waits for its turn.
         let second = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(&os(), 20, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), (20, 1), &[7], &grant(1, 1)).await }
         });
         for _ in 0..100 {
             tokio::task::yield_now().await;
@@ -372,20 +379,20 @@ mod tests {
         let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
         let first = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(&os(), 10, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await }
         });
         while entered.try_recv().is_err() {
             tokio::task::yield_now().await;
         }
         for _ in 0..3 {
-            let copy = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+            let copy = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
             assert!(matches!(copy, Decision::Copy), "{copy:?}");
         }
         go.send(()).unwrap();
         assert!(matches!(first.await.unwrap(), Decision::Reply { .. }));
         // Its answer may be lost: asked again, the voter answers again, and
         // stores nothing more.
-        let again = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+        let again = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
         assert!(matches!(
             again,
             Decision::Reply {
@@ -393,6 +400,41 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(store.written.lock().unwrap().len(), 1);
+    }
+
+    /// A link closes while the voter stores: the answer to the request that
+    /// came on it is lost, and the candidate asks again on another link.
+    /// That copy has its own answer, after the same write.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_on_another_link_is_answered() {
+        let (store, entered, go) = hook(false);
+        let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
+        let ask = |link| {
+            let desk = desk.clone();
+            let vote = async move { desk.vote(&os(), (10, link), &[7], &grant(1, 1)).await };
+            tokio::spawn(vote)
+        };
+        let first = ask(1);
+        while entered.try_recv().is_err() {
+            tokio::task::yield_now().await;
+        }
+        let second = ask(2);
+        tokio::task::yield_now().await;
+        go.send(()).unwrap();
+        for answer in [first, second] {
+            let answer = answer.await.unwrap();
+            assert!(
+                matches!(
+                    answer,
+                    Decision::Reply {
+                        reply: HoldReply::Granted { .. },
+                        ..
+                    }
+                ),
+                "{answer:?}"
+            );
+        }
         assert_eq!(store.written.lock().unwrap().len(), 1);
     }
 
@@ -411,7 +453,7 @@ mod tests {
     async fn a_write_that_failed_half_way_makes_the_next_start_only_stricter() {
         let store = Arc::new(HalfWay::default());
         let desk = Desk::new(7, Some(store.clone()), None);
-        let d = desk.vote(&os(), 10, &[7], &grant(1, 5)).await;
+        let d = desk.vote(&os(), (10, 1), &[7], &grant(1, 5)).await;
         assert!(matches!(d, Decision::Failed(_)), "{d:?}");
         assert_eq!(desk.durable(), VoterDurable::default());
 
@@ -453,7 +495,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_voter_without_storage_answers_recovering() {
         let desk = Desk::new(7, None, None);
-        let Decision::Reply { reply, pinned } = desk.vote(&os(), 10, &[7], &grant(1, 1)).await
+        let Decision::Reply { reply, pinned } = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await
         else {
             panic!()
         };
@@ -474,7 +516,7 @@ mod tests {
             Some(hook(false).0),
             Some((VoterDurable::default(), Some(vec![5, 7, 9]))),
         );
-        let d = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+        let d = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
         assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
     }
 

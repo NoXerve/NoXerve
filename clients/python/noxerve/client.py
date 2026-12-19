@@ -630,8 +630,7 @@ class Hold:
     def held(self, refresh: bool = True) -> bool:
         """Whether this client still has the hold, as the worker says.
 
-        With `refresh`, asks the worker, which counts as a sign of life;
-        without, answers from what the worker last said. Check it before
+        With `refresh`, asks the worker; without, answers from what the worker last said. Check it before
         every action, and send :attr:`token` with the action.
         """
         if not refresh:

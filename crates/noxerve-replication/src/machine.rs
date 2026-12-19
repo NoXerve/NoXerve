@@ -91,7 +91,7 @@ pub enum CandidateInput {
     Observe(Stamp),
     /// A certificate of a newer epoch: [`HoldCandidate::observe_certified`].
     ObserveCertified(Certificate),
-    /// Membership suspects this worker: [`HoldCandidate::suspected`].
+    /// Membership suspected this worker: [`HoldCandidate::suspected`].
     Suspected,
     /// The program confirms it still holds: [`HoldCandidate::confirm`].
     Confirm,
@@ -99,8 +99,15 @@ pub enum CandidateInput {
     Release,
     /// Hand the hold over: [`HoldCandidate::hand_over`].
     HandOver(Holder),
-    /// These voters left the view: [`HoldCandidate::voters_gone`].
-    VotersGone(BTreeSet<WorkerId>),
+    /// These voters are out of reach:
+    /// [`HoldCandidate::voters_out_of_reach`].
+    VotersOutOfReach(BTreeSet<WorkerId>),
+    /// The link to this voter closed: [`HoldCandidate::link_closed`].
+    LinkClosed(WorkerId),
+    /// This voter is back: [`HoldCandidate::voter_back`].
+    VoterBack(WorkerId),
+    /// Membership's heartbeat: [`HoldCandidate::heartbeat`].
+    Heartbeat,
     /// The request of this round did not reach this voter:
     /// [`HoldCandidate::unreachable`].
     Unreachable(WorkerId, RoundId),
@@ -136,7 +143,10 @@ impl Machine for HoldCandidate {
             CandidateInput::Confirm => self.confirm(),
             CandidateInput::Release => self.release(),
             CandidateInput::HandOver(successor) => self.hand_over(successor),
-            CandidateInput::VotersGone(gone) => self.voters_gone(&gone),
+            CandidateInput::VotersOutOfReach(gone) => self.voters_out_of_reach(gone),
+            CandidateInput::LinkClosed(voter) => self.link_closed(voter),
+            CandidateInput::VoterBack(voter) => self.voter_back(voter),
+            CandidateInput::Heartbeat => self.heartbeat(),
             CandidateInput::Unreachable(voter, round) => self.unreachable(voter, round),
             CandidateInput::ReleaseKept => self.release_kept(),
             CandidateInput::Abandon => self.abandon(),

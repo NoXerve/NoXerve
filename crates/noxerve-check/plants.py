@@ -23,6 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPLICATION = "crates/noxerve-replication/src/"
 EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
+KEEP = REPLICATION + "hold/keep.rs"
 REGISTER = REPLICATION + "register.rs"
 
 
@@ -85,9 +86,9 @@ PLANTS = {
     ],
     "asks-a-refuser-once": [
         (
-            HOLD,
-            "if round.age >= renew {",
-            f"if round.age >= renew && !{on('asks-a-refuser-once')} {{",
+            KEEP,
+            "if *unconfirmed {",
+            f"if *unconfirmed && !{on('asks-a-refuser-once')} {{",
         )
     ],
     "heeds-older-refusal": [
@@ -171,7 +172,7 @@ TESTS = {
     "takes-superseded": "hold::tests::a_successor_refuses_a_handover_it_cannot_act_on",
     "takes-while-behind": "hold::tests::a_successor_refuses_a_handover_it_cannot_act_on",
     "releases-successors-epoch": "hold::tests::a_former_holder_never_releases_its_successors_epoch",
-    "asks-a-refuser-once": "hold::tests::a_confirm_round_asks_every_voter_again",
+    "asks-a-refuser-once": "hold::tests::an_unconfirmed_holder_asks_again_also_those_that_refused",
     "heeds-older-refusal": "hold::tests::a_holder_ignores_a_refusal_of_its_own_older_confirm",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",

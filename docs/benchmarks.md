@@ -590,7 +590,6 @@ For the rest, improving one cost can worsen another. These are the pairs, the se
 | A copied `map` is up to date sooner | idle traffic | digests with one random worker every 2 seconds | [half a frame in a round](#what-an-idle-worker-costs), and the rounds until every worker has a write [above](#declared-growths) |
 | First call without a wait | memory and keep-alives of open links | links stay open once used | every worker ends up with a link to every other |
 | One sync for many writes | latency of the first of them | writes are not batched | not measured yet |
-| A cut-off holder stops sooner | messages | a confirm every 5 rounds of the hold, a stop after 20 without one | what a confirm costs is [above](#what-an-operation-costs) |
 
 **The method.** Sweep one setting, measure both costs at each size, and keep only the values that no other value beats on both: the Pareto front. A setting is chosen on that front. A design that is beaten on both sides is waste to remove, not a trade-off; direct broadcast to 1,000 workers is an example. There is no total score, because it would hide what was given up.
 

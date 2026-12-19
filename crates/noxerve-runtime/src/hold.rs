@@ -38,9 +38,12 @@
 //! [`hold`](noxerve_replication::hold) module: a voter on every worker, a
 //! candidate on every worker that contends, and a [`Fence`] (or a
 //! [`SinkFence`]) wherever a holder's effects land. This module carries their messages as
-//! [`Frame::Hold`](crate::wire::Frame::Hold) frames, runs the candidate's
+//! [`Frame::Hold`](crate::wire::Frame::Hold) frames, runs a contender's
 //! rounds at the pace [`HoldOptions::pace`] sets, feeds the voter
-//! membership's verdicts, and stores each voter's durable state.
+//! membership's verdicts, and stores each voter's durable state. A holder
+//! runs no rounds: it asks the voters when its program asks, when its
+//! lifetime was suspected, when a voter or a link to one is back, and when
+//! membership tells it of a change of reach, so an idle hold sends nothing.
 //!
 //! A hold excludes other workers, not other tasks of the same worker: the
 //! worker has it, so every task that waits in `acquire` gets the same
@@ -150,6 +153,7 @@
 
 mod calls;
 mod desk;
+mod events;
 mod order;
 mod send;
 
@@ -220,8 +224,6 @@ pub enum Assign {
 pub struct HoldOptions {
     pace: Duration,
     step: u32,
-    confirm_every: u32,
-    stop_after: u32,
     voters: Option<usize>,
     scope: Scope,
     assign: Assign,
@@ -232,8 +234,6 @@ impl Default for HoldOptions {
         Self {
             pace: Duration::from_millis(100),
             step: 2,
-            confirm_every: 5,
-            stop_after: 20,
             voters: None,
             scope: Scope::Group,
             assign: Assign::Contend,
@@ -243,9 +243,7 @@ impl Default for HoldOptions {
 
 impl HoldOptions {
     /// The defaults: a round every 100 ms; a wait of 2 rounds per place of
-    /// the succession order before an attempt; a confirm round every 5
-    /// rounds while holding, and a stop after 20 rounds without a
-    /// successful one; voters `min(5, n)` made odd.
+    /// the succession order before an attempt; voters `min(5, n)` made odd.
     pub fn new() -> Self {
         Self::default()
     }
@@ -262,22 +260,6 @@ impl HoldOptions {
     /// order before an attempt.
     pub fn step(mut self, rounds: u32) -> Self {
         self.step = rounds;
-        self
-    }
-
-    /// Rounds between the holder's confirm rounds; 0 for none but those
-    /// [`Hold::confirm`] asks for.
-    pub fn confirm_every(mut self, rounds: u32) -> Self {
-        self.confirm_every = rounds;
-        self
-    }
-
-    /// Rounds without a successful confirm after which the holder stops on
-    /// its own, and without a question after which a local client loses
-    /// the hold it holds through this worker; 0 for never. Must exceed
-    /// [`confirm_every`](Self::confirm_every).
-    pub fn stop_after(mut self, rounds: u32) -> Self {
-        self.stop_after = rounds;
         self
     }
 
@@ -314,14 +296,9 @@ impl HoldOptions {
         self.assign
     }
 
-    pub(crate) fn stop_rounds(&self) -> u64 {
-        u64::from(self.stop_after)
-    }
-
     fn config(&self, voters: Vec<WorkerId>, instance: Instance) -> Result<HoldConfig, String> {
         HoldConfig::new(voters)
             .map(|c| c.with_instance(instance).with_step(u64::from(self.step)))
-            .and_then(|c| c.with_confirm(u64::from(self.confirm_every), u64::from(self.stop_after)))
             .map_err(|e| e.to_string())
     }
 
@@ -346,10 +323,9 @@ pub enum LostReason {
     Superseded,
     /// A voter knows newer state than this worker's.
     Behind,
-    /// Membership suspected this worker; it asks again at once.
-    Suspected,
-    /// No confirm round succeeded in [`HoldOptions::stop_after`] rounds.
-    Unconfirmed,
+    /// Fewer voters than a majority answer or are in reach of this worker:
+    /// it is cut off from the others, or too few are left.
+    OutOfReach,
     /// It released the hold.
     Released,
     /// It handed the hold over.
@@ -363,8 +339,7 @@ impl From<StopReason> for LostReason {
         match r {
             StopReason::Superseded => Self::Superseded,
             StopReason::Behind => Self::Behind,
-            StopReason::Suspected => Self::Suspected,
-            StopReason::Unconfirmed => Self::Unconfirmed,
+            StopReason::OutOfReach => Self::OutOfReach,
             StopReason::Released => Self::Released,
             StopReason::HandingOver { .. } => Self::HandedOver,
         }
@@ -379,6 +354,12 @@ pub enum HoldEvent {
     /// A majority of the voters answered that the token is still theirs
     /// and this worker's.
     Confirmed(Token),
+    /// This worker still has the hold under the token, as far as it knows,
+    /// but too few voters can be asked now to confirm it: another worker may
+    /// have a newer epoch. It is said once, until
+    /// [`Confirmed`](Self::Confirmed) follows. A sink with a fence needs
+    /// nothing of it; it is for pausing work that no fence protects.
+    Unconfirmed(Token),
     /// This worker no longer has the hold it held under the token.
     Lost(Token, LostReason),
     /// Another worker said it has the hold under the token, with a valid
@@ -565,8 +546,10 @@ impl Hold {
             let Some(token) = HoldRt::holding(&st) else {
                 return Err(HoldError::NotHeld);
             };
+            // A round under way may have older votes: the one after counts.
+            let under_way = u64::from(st.candidate.as_ref().is_some_and(|c| c.is_confirming()));
+            let confirmed = st.confirmed + under_way;
             let out = st.candidate_mut().map(HoldCandidate::confirm);
-            let confirmed = st.confirmed;
             self.rt.run(&self.mesh, &mut st, out.unwrap_or_default());
             (token, confirmed)
         };
@@ -1078,29 +1061,6 @@ impl HoldRt {
         self.ticked.notify_waiters();
     }
 
-    /// Takes in a membership event: the voter's verdicts on other workers'
-    /// lifetimes, and a suspicion of this worker's own, which stops it
-    /// having the hold until it is granted again.
-    pub(crate) fn member_event(&self, mesh: &Arc<Mesh>, event: &MemberEvent) {
-        match *event {
-            MemberEvent::Joined(id) | MemberEvent::Recovered(id) => {
-                self.desk.verdict(id, Verdict::Alive);
-            }
-            MemberEvent::Suspected(id) => self.desk.verdict(id, Verdict::Suspect),
-            MemberEvent::Died(id) | MemberEvent::Left(id) => {
-                self.desk.verdict(id, Verdict::Dead);
-            }
-            MemberEvent::Refuted { .. } => {
-                let mut st = self.lock();
-                if let Some(c) = st.candidate_mut() {
-                    let out = c.suspected();
-                    self.run(mesh, &mut st, out);
-                }
-            }
-            MemberEvent::Updated(_) => {}
-        }
-    }
-
     /// Takes in that worker `member` runs incarnation `incarnation` now, as
     /// its handshake said.
     pub(crate) fn lifetime(&self, member: WorkerId, incarnation: Incarnation) {
@@ -1194,7 +1154,10 @@ impl HoldRt {
         if !st.stopped {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
-            self.gone(mesh, &mut st);
+            // A release is asked again each round until it ends.
+            if (st.candidate.as_ref()).is_some_and(HoldCandidate::waits_for_release) {
+                self.tell_reach(mesh, &mut st);
+            }
             self.let_go_unwanted(mesh, &mut st);
             let contends = st.contends();
             match st.candidate_mut() {
@@ -1237,36 +1200,6 @@ impl HoldRt {
             None => c.abandon(),
         };
         self.run(mesh, st, out);
-    }
-
-    /// Tells a release under way which voters membership declared dead or
-    /// departed: one that those left can no longer finish ends.
-    fn gone(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
-        let releasing = st
-            .candidate
-            .as_ref()
-            .is_some_and(|c| c.is_releasing() && !c.is_handing_over());
-        let Some(voters) = st.voters.as_ref().filter(|_| releasing) else {
-            return;
-        };
-        let gone: BTreeSet<WorkerId> = voters
-            .iter()
-            .copied()
-            .filter(|&w| {
-                w != self.me
-                    && matches!(
-                        mesh.with_membership(|ms| ms.status(w)).flatten(),
-                        Some(Status::Dead | Status::Left)
-                    )
-            })
-            .collect();
-        if gone.is_empty() {
-            return;
-        }
-        if let Some(c) = st.candidate_mut() {
-            let out = c.voters_gone(&gone);
-            self.run(mesh, st, out);
-        }
     }
 
     /// Starts the attempt a `try_acquire` waits for, once there is a
@@ -1332,6 +1265,7 @@ impl HoldRt {
             }
             st.cand_voters = voters;
             st.candidate = Some(candidate);
+            self.tell_reach(mesh, st);
         } else if let Some(c) = st.candidate_mut() {
             c.set_rank(rank);
         }
@@ -1435,7 +1369,7 @@ impl HoldRt {
         };
         let mesh = mesh.clone();
         mesh.driver.clone().spawn(async move {
-            let Some(answer) = rt.answer(&mesh, rt.me, &voters, &request).await else {
+            let Some(answer) = rt.answer(&mesh, rt.me, 0, &voters, &request).await else {
                 return;
             };
             let mut st = rt.lock();
@@ -1444,7 +1378,7 @@ impl HoldRt {
             }
             match answer {
                 Answer::Reply(reply) => rt.take_reply(&mesh, &mut st, rt.me, reply),
-                Answer::Voters(set) => rt.adopt(&mesh, &mut st, set),
+                Answer::Voters(set) => rt.adopt(&mesh, &mut st, rt.me, set),
             }
         });
     }
@@ -1584,8 +1518,9 @@ impl HoldRt {
             MachineEvent::Confirmed { token } => {
                 st.confirmed += 1;
                 let _ = self.events.send(HoldEvent::Confirmed(token));
-                let certificate = st.candidate.as_ref().and_then(|c| c.certificate().cloned());
-                self.announce(mesh, token, certificate.as_ref());
+            }
+            MachineEvent::Unconfirmed { token } => {
+                let _ = self.events.send(HoldEvent::Unconfirmed(token));
             }
             MachineEvent::Stopped { token, reason } => {
                 self.lost(st, reason.into());
@@ -1613,28 +1548,40 @@ impl HoldRt {
 
     /// Tells every other member in scope that this worker holds the hold
     /// under `token`, by `certificate`, or, without one, that it stopped.
+    /// One that comes later, or whose link was down, is told when it is
+    /// [back](Self::back).
     fn announce(&self, mesh: &Arc<Mesh>, token: Token, certificate: Option<&Certificate>) {
         for w in self.scoped(mesh).members() {
             if *w != self.me {
-                self.send(
-                    mesh,
-                    *w,
-                    HoldMessage::Holder {
-                        token: token_to_wire(token),
-                        holding: certificate.is_some(),
-                        certificate: certificate.map(certificate_to_wire),
-                    },
-                );
+                self.tell_holder(mesh, *w, token, certificate);
             }
         }
     }
 
-    /// The voter's answer to `request` from `from`, which names `voters`,
+    /// Tells `worker` what [`announce`](Self::announce) tells all.
+    fn tell_holder(
+        &self,
+        mesh: &Arc<Mesh>,
+        worker: WorkerId,
+        token: Token,
+        certificate: Option<&Certificate>,
+    ) {
+        let message = HoldMessage::Holder {
+            token: token_to_wire(token),
+            holding: certificate.is_some(),
+            certificate: certificate.map(certificate_to_wire),
+        };
+        self.send(mesh, worker, message);
+    }
+
+    /// The voter's answer to `request` from `from`, over link `link` (0 for
+    /// this worker's own candidate), which names `voters`,
     /// once any change it makes is stored; `None` means no answer.
     async fn answer(
         &self,
         mesh: &Arc<Mesh>,
         from: WorkerId,
+        link: u64,
         voters: &[WorkerId],
         request: &HoldRequest,
     ) -> Option<Answer> {
@@ -1642,7 +1589,11 @@ impl HoldRt {
             return None;
         }
         self.seed(mesh);
-        let reply = match self.desk.vote(&mesh.driver, from, voters, request).await {
+        let reply = match self
+            .desk
+            .vote(&mesh.driver, (from, link), voters, request)
+            .await
+        {
             Decision::Reply { reply, pinned } => {
                 if let Some(set) = pinned {
                     *self.advert.lock().expect("advert lock") = Some(set.clone());
@@ -1703,7 +1654,7 @@ impl HoldRt {
                     return;
                 };
                 mesh.driver.clone().spawn(async move {
-                    let answer = match rt.answer(&mesh, from, &voters, &request).await {
+                    let answer = match rt.answer(&mesh, from, link.id, &voters, &request).await {
                         Some(Answer::Reply(signed)) => HoldMessage::Reply {
                             reply: reply_to_wire(signed.reply),
                             seal: HoldSeal {
@@ -1741,7 +1692,7 @@ impl HoldRt {
                 let mut st = self.lock();
                 self.take_reply(mesh, &mut st, from, signed);
             }
-            HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), set),
+            HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), from, set),
             HoldMessage::Peer { voters, message } => {
                 let Some(message) = peer_from_wire(message) else {
                     return;
@@ -1849,9 +1800,21 @@ impl HoldRt {
         self.wake.notify_one();
     }
 
-    /// A voter said it is pinned to `set`: use it, unless this worker's own
-    /// voter is pinned to another one.
-    fn adopt(&self, mesh: &Arc<Mesh>, st: &mut RtState, set: Vec<WorkerId>) {
+    /// Voter `from` said that it is pinned to `set`: use that, or go on
+    /// without its vote.
+    fn adopt(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, set: Vec<WorkerId>) {
+        self.take_set(mesh, st, set.clone());
+        if st.cand_voters != set
+            && let Some(c) = st.candidate_mut()
+        {
+            let out = c.abstains(from);
+            self.run(mesh, st, out);
+        }
+    }
+
+    /// Uses the voter set `set`, unless this worker's own voter is pinned
+    /// to another one.
+    fn take_set(&self, mesh: &Arc<Mesh>, st: &mut RtState, set: Vec<WorkerId>) {
         if st.voters.as_ref() == Some(&set) {
             return;
         }
@@ -2324,15 +2287,6 @@ mod tests {
         assert!(HoldOptions::new().voters(4).check().is_err());
         assert!(HoldOptions::new().voters(0).check().is_err());
         assert!(HoldOptions::new().pace(Duration::ZERO).check().is_err());
-        assert!(HoldOptions::new().confirm_every(20).check().is_err());
-        assert!(HoldOptions::new().confirm_every(0).check().is_err());
-        assert!(
-            HoldOptions::new()
-                .confirm_every(0)
-                .stop_after(0)
-                .check()
-                .is_ok()
-        );
     }
 
     #[test]

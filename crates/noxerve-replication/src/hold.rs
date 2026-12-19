@@ -38,12 +38,19 @@
 //!   answer with the holder's own epoch;
 //! - a newer epoch from elsewhere ([`HoldCandidate::observe`]): the new
 //!   holder's announcement, or a sink's refusal;
-//! - a suspicion of its own lifetime ([`HoldCandidate::suspected`]); it
-//!   holds again only under a new grant.
 //!
-//! A holder also stops after [`HoldConfig::stop_after`] of its own rounds
-//! without a successful confirm. That rule is local and serves liveness
-//! only: a holder cut off from the voters stops acting on its own.
+//! A holder asks the voters for a reason only: its program asks, its own
+//! lifetime was suspected ([`HoldCandidate::suspected`]), a voter that missed
+//! the grant is back ([`HoldCandidate::voter_back`]), or too few voters are
+//! in reach. A suspicion ends nothing by itself: the answers decide.
+//!
+//! A confirm round that cannot reach a quorum ends nothing either, however
+//! long: the hold is **unconfirmed** ([`HoldEvent::Unconfirmed`]) until
+//! voters are back. The holder stops on its own only if membership, too,
+//! counts fewer voters than a quorum in reach
+//! ([`HoldCandidate::voters_out_of_reach`]). That rule is local and serves
+//! liveness: nobody who is cut off with a minority of the voters goes on as
+//! the holder for good. No count of rounds decides any of it.
 //!
 //! # Signed answers and certificates
 //!
@@ -72,8 +79,7 @@
 //! A candidate's only notion of time is its own **round**: the caller calls
 //! [`HoldCandidate::tick`] at whatever pace it likes, and every wait is a
 //! count of ticks: the rank's wait before an attempt, the wait after a
-//! failed one, resends, and the holder's confirm rounds. Voters have no
-//! timers at all. Rounds pace one member's own loop; no message carries
+//! failed one, and resends. Voters and holders have no timers at all. Rounds pace one member's own loop; no message carries
 //! them, and no member compares them with another's.
 //!
 //! # Durable state
@@ -93,6 +99,7 @@ use noxerve_placement::{GroupSalt, View, WorkerId, place};
 
 use crate::{Error, Incarnation, Stamp};
 
+mod keep;
 mod signed;
 mod votes;
 
@@ -120,9 +127,6 @@ pub struct HoldConfig {
     step: u64,
     retry: u64,
     resend: u64,
-    renew: u64,
-    confirm_every: u64,
-    stop_after: u64,
 }
 
 impl HoldConfig {
@@ -144,9 +148,6 @@ impl HoldConfig {
             step: 2,
             retry: 4,
             resend: 2,
-            renew: 10,
-            confirm_every: 5,
-            stop_after: 20,
         })
     }
 
@@ -180,30 +181,6 @@ impl HoldConfig {
     pub fn with_resend(mut self, resend: u64) -> Self {
         self.resend = resend.max(1);
         self
-    }
-
-    /// Sets the rounds after which a holder replaces a confirm round that
-    /// has no result yet by a new one, sent to every voter. An attempt, a
-    /// handover and a release have no such count: they end by their votes.
-    pub fn with_renew(mut self, renew: u64) -> Self {
-        self.renew = renew.max(1);
-        self
-    }
-
-    /// Sets how often the holder confirms its epoch, and after how many
-    /// rounds without a successful confirm it stops. `stop_after = 0`: the
-    /// holder never stops on its own; `confirm_every = 0` as well: it
-    /// confirms only when asked.
-    pub fn with_confirm(mut self, confirm_every: u64, stop_after: u64) -> Result<Self, Error> {
-        if stop_after > 0 && (confirm_every == 0 || confirm_every >= stop_after) {
-            return Err(Error::HoldRounds {
-                confirm_every,
-                stop_after,
-            });
-        }
-        self.confirm_every = confirm_every;
-        self.stop_after = stop_after;
-        Ok(self)
     }
 
     /// The voters, sorted.
@@ -245,22 +222,6 @@ impl HoldConfig {
     /// Rounds between resends.
     pub fn resend(&self) -> u64 {
         self.resend
-    }
-
-    /// Rounds before a confirm round without a result is replaced.
-    pub fn renew(&self) -> u64 {
-        self.renew
-    }
-
-    /// Rounds between the holder's confirm rounds; 0 for none.
-    pub fn confirm_every(&self) -> u64 {
-        self.confirm_every
-    }
-
-    /// Rounds without a successful confirm after which the holder stops; 0
-    /// for never.
-    pub fn stop_after(&self) -> u64 {
-        self.stop_after
     }
 }
 
@@ -501,10 +462,8 @@ pub enum StopReason {
     /// A voter knows a newer state version than the holder's own: the
     /// holder's state is behind.
     Behind,
-    /// Membership suspects this member.
-    Suspected,
-    /// No confirm round succeeded in [`HoldConfig::stop_after`] rounds.
-    Unconfirmed,
+    /// Too few voters are in reach for any confirm round to succeed.
+    OutOfReach,
     /// It released the hold.
     Released,
     /// It is handing the hold over to `successor`.
@@ -528,6 +487,15 @@ pub enum HoldEvent {
     /// A majority of the voters answered that `token` is still their newest
     /// and this member's.
     Confirmed {
+        /// The epoch.
+        token: Stamp,
+    },
+    /// This member still has the hold under `token`, as far as it knows,
+    /// but too few voters can be asked now to confirm it: another may have
+    /// a newer epoch. It is said once, until a confirm succeeds. For work
+    /// that no fence protects, which may pause until
+    /// [`Confirmed`](Self::Confirmed).
+    Unconfirmed {
         /// The epoch.
         token: Stamp,
     },
@@ -965,8 +933,6 @@ impl HoldVoter {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Round {
     id: RoundId,
-    /// Rounds since it started.
-    age: u64,
     /// Rounds since it was last sent.
     quiet: u64,
     yes: BTreeSet<WorkerId>,
@@ -984,7 +950,6 @@ impl Round {
     fn new(id: RoundId) -> Self {
         Self {
             id,
-            age: 0,
             quiet: 0,
             yes: BTreeSet::new(),
             no: BTreeSet::new(),
@@ -1007,14 +972,15 @@ enum State {
     PreVote { round: Round },
     /// Asking a majority to grant `token`.
     Grant { round: Round, token: Stamp },
-    /// Holding `token` under `certificate`; `unconfirmed` rounds since the
-    /// grant or the last successful confirm; a confirm round, if one is
-    /// under way.
+    /// Holding `token` under `certificate`; whether the program was told
+    /// that the hold is unconfirmed; a confirm round, if one is under way,
+    /// and whether another has to follow it.
     Holding {
         token: Stamp,
         certificate: Certificate,
-        unconfirmed: u64,
+        unconfirmed: bool,
         confirm: Option<Round>,
+        again: bool,
     },
     /// Releasing `token`, or handing it over to `successor`; then idle for
     /// `then` rounds.
@@ -1062,6 +1028,8 @@ pub struct HoldCandidate {
     /// Keys whose owners a proof shows to have lied: their answers count
     /// for nothing.
     evicted: BTreeSet<VoterKey>,
+    /// The voters out of reach, as membership last said.
+    gone: BTreeSet<WorkerId>,
     next_round: u64,
     state: State,
 }
@@ -1089,6 +1057,7 @@ impl HoldCandidate {
             handed: None,
             keys: BTreeMap::new(),
             evicted: BTreeSet::new(),
+            gone: BTreeSet::new(),
             next_round: 0,
             state: State::Idle { wait },
         }
@@ -1164,6 +1133,7 @@ impl HoldCandidate {
             self.keys.entry(w).or_insert(k);
         }
         self.evicted.extend(earlier.evicted.iter().copied());
+        self.gone.clone_from(&earlier.gone);
     }
 
     /// Says how much the member wants the hold. One that wants nothing
@@ -1334,8 +1304,9 @@ impl HoldCandidate {
 
     fn start_confirm(&mut self) -> Vec<Output> {
         let round = self.new_round();
-        if let State::Holding { confirm, .. } = &mut self.state {
+        if let State::Holding { confirm, again, .. } = &mut self.state {
             *confirm = Some(round);
+            *again = false;
         }
         self.send_round()
     }
@@ -1487,7 +1458,6 @@ impl HoldCandidate {
     /// things happen.
     pub fn tick(&mut self) -> Vec<Output> {
         let resend = self.config.resend;
-        let renew = self.config.renew;
         if self.able() < self.config.quorum() {
             return self.tally(false);
         }
@@ -1505,35 +1475,8 @@ impl HoldCandidate {
             State::PreVote { .. } | State::Grant { .. } | State::Releasing { .. } => {
                 self.resend_due(resend)
             }
-            State::Holding {
-                token,
-                unconfirmed,
-                confirm,
-                ..
-            } => {
-                let token = *token;
-                *unconfirmed += 1;
-                let stop_after = self.config.stop_after;
-                if stop_after > 0 && *unconfirmed > stop_after {
-                    let then = self.after_failure();
-                    return self.stop(token, StopReason::Unconfirmed, then);
-                }
-                let every = self.config.confirm_every;
-                if let Some(round) = confirm {
-                    // A voter that refused may answer otherwise now, such
-                    // as one that named a holder which has since released:
-                    // after an attempt's rounds, every voter is asked again.
-                    round.age += 1;
-                    if round.age >= renew {
-                        return self.start_confirm();
-                    }
-                    self.resend_due(resend)
-                } else if every > 0 && *unconfirmed >= every {
-                    self.start_confirm()
-                } else {
-                    Vec::new()
-                }
-            }
+            // A holder acts on events: see `keep`.
+            State::Holding { .. } => Vec::new(),
         }
     }
 
@@ -1787,9 +1730,12 @@ impl HoldCandidate {
                 }
             }
             State::Holding {
-                token, certificate, ..
+                token,
+                certificate,
+                again,
+                ..
             } => {
-                let (token, mut certificate) = (*token, certificate.clone());
+                let (token, mut certificate, again) = (*token, certificate.clone(), *again);
                 if behind {
                     let then = self.after_failure();
                     self.stop(token, StopReason::Behind, then)
@@ -1800,15 +1746,17 @@ impl HoldCandidate {
                     self.state = State::Holding {
                         token,
                         certificate,
-                        unconfirmed: 0,
+                        unconfirmed: false,
                         confirm: None,
+                        again: false,
                     };
-                    vec![Output::Event(HoldEvent::Confirmed { token })]
-                } else if able < quorum {
-                    let then = self.after_failure();
-                    self.stop(token, StopReason::Superseded, then)
+                    let mut out = vec![Output::Event(HoldEvent::Confirmed { token })];
+                    if again {
+                        out.extend(self.start_confirm());
+                    }
+                    out
                 } else {
-                    Vec::new()
+                    self.weigh()
                 }
             }
             State::Releasing {
@@ -1863,8 +1811,9 @@ impl HoldCandidate {
         self.state = State::Holding {
             token,
             certificate: certificate.clone(),
-            unconfirmed: 0,
+            unconfirmed: false,
             confirm: None,
+            again: false,
         };
         vec![Output::Event(HoldEvent::Acquired { token, certificate })]
     }
@@ -2059,29 +2008,6 @@ impl HoldCandidate {
         self.observe(certificate.token)
     }
 
-    /// Takes in that membership suspects this member, or declared it dead.
-    /// A holder stops at once and asks again at once: it holds again only
-    /// under a new grant, which the voters give it unless they declared it
-    /// dead and granted another meanwhile.
-    pub fn suspected(&mut self) -> Vec<Output> {
-        match self.state {
-            State::Holding { token, .. } => self.stop(token, StopReason::Suspected, 0),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Starts a confirm round now, dropping one under way: once a majority
-    /// answers that the token is still theirs, [`HoldEvent::Confirmed`]
-    /// follows. Narrows, before an effect on a sink that cannot check
-    /// tokens, the time in which a newer holder may exist unknown to this
-    /// one; it cannot close it. Does nothing unless holding.
-    pub fn confirm(&mut self) -> Vec<Output> {
-        if self.holding().is_none() {
-            return Vec::new();
-        }
-        self.start_confirm()
-    }
-
     fn give_up(&mut self, successor: Option<Holder>) -> Vec<Output> {
         let State::Holding { token, .. } = self.state else {
             return Vec::new();
@@ -2112,32 +2038,6 @@ impl HoldCandidate {
     pub fn hand_over(&mut self, successor: Holder) -> Vec<Output> {
         self.answers_back = false;
         self.give_up(Some(successor))
-    }
-
-    /// Takes in the voters whose lifetimes have ended, as membership
-    /// declared. A release that the voters left can no longer bring to a
-    /// quorum, counting those that took it, ends unfinished: the member is
-    /// idle, and a voter that comes back with a grant of the token for it
-    /// is cleared as for any member that holds nothing.
-    pub fn voters_gone(&mut self, gone: &BTreeSet<WorkerId>) -> Vec<Output> {
-        let quorum = self.config.quorum();
-        let State::Releasing {
-            round,
-            successor: None,
-            ..
-        } = &self.state
-        else {
-            return Vec::new();
-        };
-        let lied = self.liars();
-        let voters = self.config.voters.iter();
-        let able = voters
-            .filter(|v| round.yes.contains(v) || !(gone.contains(v) || lied.contains(v)))
-            .count();
-        if able >= quorum {
-            return Vec::new();
-        }
-        self.release_failed()
     }
 
     /// Releases the token an idle member kept after an attempt that ended

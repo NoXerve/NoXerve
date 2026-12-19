@@ -144,7 +144,7 @@ with c.hold("scheduler") as hold:              # waits until granted
         run_one_job(hold.token, hold.certificate)
 ```
 
-The worker releases the hold as soon as the program's connection closes, so a killed program frees it at once, and when the program stops asking for a number of the worker's rounds.
+The worker releases the hold as soon as the program's connection closes, so a killed program frees it at once.
 
 See [docs/architecture.md](docs/architecture.md#the-runtime-library) for the whole API, and [`examples/`](examples) for complete programs.
 
