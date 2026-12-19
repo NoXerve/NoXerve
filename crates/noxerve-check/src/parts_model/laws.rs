@@ -16,33 +16,22 @@ impl PartsModel {
     /// one, and it was handed the part.
     pub(super) fn is_present(&self, w: &World, d: &Deciders) -> bool {
         match d.members[..] {
-            [one] => w.installed(d) == 1 && self.was_handed(w, one, d.number),
+            [_] => w.installed(d) == 1 && self.is_handed(w, d),
             _ => w.installed(d) >= d.majority(),
         }
     }
 
-    /// Whether a majority of the deciders before `number` stored that `one`
-    /// decides alone under that number: from then on nobody else can say
-    /// what it did.
-    fn was_handed(&self, w: &World, one: WorkerId, number: u64) -> bool {
-        let before = number.checked_sub(1).and_then(|n| w.sets.get(&n));
-        let Some(before) = before.map(|m| Deciders::new(number - 1, m.iter().copied())) else {
+    /// Whether a majority of those before the single deciders `d` stored
+    /// the hand-over to it, at some time, so that it may have opened.
+    fn is_handed(&self, w: &World, d: &Deciders) -> bool {
+        let before = d.number.checked_sub(1).and_then(|n| w.sets.get(&n));
+        let Some(before) = before.map(|m| Deciders::new(d.number - 1, m.iter().copied())) else {
             return true;
         };
-        let stored = |&&o: &&WorkerId| {
-            let Some(n) = self.node(o).filter(|_| o != one) else {
-                return false;
-            };
-            let decider = &w.nodes[n].decider;
-            let later = decider
-                .place()
-                .deciders()
-                .is_some_and(|d| d.number >= number);
-            let handed = |h: &Held| h.deciders.number + 1 == number && h.handed_over.is_some();
-            later || decider.held().is_some_and(handed)
-        };
-        let others = before.members.iter().filter(stored).count();
-        others + usize::from(before.holds(one)) >= before.majority()
+        let stored =
+            (w.handed.iter()).filter(|&&(number, o)| number == d.number && o != d.members[0]);
+        let stored = stored.filter(|&&(_, o)| before.holds(o)).count();
+        stored + usize::from(before.holds(d.members[0])) >= before.majority()
     }
 
     /// The deciders in use: those that any worker is one of, and those of a
@@ -66,7 +55,9 @@ impl PartsModel {
                 return true;
             }
             if d.members.len() == 1 {
-                return *d != w.present && !self.was_handed(w, id, d.number);
+                // Once a majority stored the hand-over, it may have opened,
+                // whoever still knows of the hand-over.
+                return *d != w.present && !self.is_handed(w, d);
             }
             let others = d.members.iter().filter(|&&o| o != id);
             let others = others.filter(|&&o| self.holds_state(w, o));
@@ -76,18 +67,16 @@ impl PartsModel {
     }
 
     /// Whether a part waits for an operator: its only decider lost its
-    /// state, and those before it stored that it has the part. It can lose
-    /// the state only before that, and did not open; but who finds the
-    /// hand-over later can't tell.
+    /// state, and a majority of those before it stored, at some time, that
+    /// it has the part. It can lose the state only before that, and did not
+    /// open; but who finds the hand-over later can't tell.
     pub(super) fn waits_for_good(&self, w: &World) -> bool {
         let lost = (1..=self.workers).filter(|&id| !self.holds_state(w, id));
         let alone = |id| {
-            let next = Self::in_use(w)
-                .into_iter()
-                .filter(move |d| d.members == [id]);
-            next.map(move |d| (id, d.number))
+            let in_use = Self::in_use(w).into_iter();
+            in_use.filter(move |d| d.members == [id])
         };
-        (lost.flat_map(alone)).any(|(id, number)| number > 0 && self.was_handed(w, id, number))
+        (lost.flat_map(alone)).any(|d| d.number > 0 && self.is_handed(w, &d))
     }
 
     /// Whether workers `a` and `b` play the same part so far: with their
@@ -145,7 +134,13 @@ impl PartsModel {
     /// off. Returns whether all that is under way ends.
     pub(super) fn runs_on(&self, w: &mut World, cut: Option<WorkerId>) -> bool {
         for round in 0..SETTLES {
+            // Requests that beget requests without end are a livelock.
+            let mut most = 100_000;
             while let Some((_, e)) = w.net.first().cloned() {
+                most -= 1;
+                if most == 0 {
+                    return false;
+                }
                 w.net.remove(0);
                 if cut.is_none_or(|c| e.from != c && e.to != c) {
                     self.deliver(w, e, false);
@@ -200,6 +195,9 @@ impl PartsModel {
         for n in 0..w.nodes.len() {
             let id = n as WorkerId + 1;
             let node = &mut w.nodes[n];
+            if !node.decider.is_recovering() {
+                continue;
+            }
             if let Some(kept) = node.kept.take() {
                 let incarnation = node.decider.incarnation() + 1;
                 node.decider = Decider::from_durable(id, incarnation, kept);
@@ -211,9 +209,12 @@ impl PartsModel {
     }
 
     /// Whether the part can still be installed and open: with every user
-    /// and mover gone, and all their messages, one new user decides a name
-    /// never used. So it does while any one worker is cut off without which
-    /// the others are a majority of all deciders in use.
+    /// and mover gone, and all their messages, one new user that starts from
+    /// the newest set it may hear of decides a name never used. So it does
+    /// while any one worker is cut off without which the others are a
+    /// majority of all deciders in use, and of the deciders that decide a
+    /// majority still holds the part: a member that never got it can only
+    /// read it from those.
     pub fn opens(&self, w: &World) -> bool {
         let in_use = Self::in_use(w);
         let spared = |&c: &WorkerId| {
@@ -221,7 +222,15 @@ impl PartsModel {
                 let rest = d.members.iter().filter(|&&o| o != c);
                 rest.filter(|&&o| self.holds_state(w, o)).count() >= d.majority()
             };
-            in_use.iter().all(enough)
+            let present = &w.present;
+            let holds = |&&o: &&WorkerId| {
+                let n = self.node(o).map(|n| &w.nodes[n].decider);
+                n.and_then(Decider::held)
+                    .is_some_and(|h| h.deciders.number >= present.number)
+            };
+            let rest = present.members.iter().filter(|&&o| o != c);
+            let held = rest.filter(holds).count() >= present.majority();
+            held && in_use.iter().all(enough)
         };
         let cuts = (1..=self.workers).filter(spared).map(Some);
         cuts.chain([None]).all(|cut| {
@@ -231,7 +240,10 @@ impl PartsModel {
             let probe = self.tasks.len();
             let newest = self.newest(&w);
             self.start(&mut w, probe, newest);
-            self.runs_on(&mut w, cut)
+            // A hand-over may reach a majority of those before after the
+            // only next decider lost its state, before they heard of it:
+            // then the part waits for an operator, as after a later loss.
+            self.runs_on(&mut w, cut) || self.waits_for_good(&w) && self.returns(&w)
         })
     }
 }

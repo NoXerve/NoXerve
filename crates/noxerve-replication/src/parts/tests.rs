@@ -827,3 +827,76 @@ fn one_frozen_and_one_down_block_until_the_move_is_completed() {
     net.run(p.retarget(&next), |w, reply| p.handle(w, reply));
     assert_eq!(p.outcome().cloned(), first(&[5]));
 }
+
+/// The part moved from 1, 2, 3 to 1, 3, 5, and on to 3, 4, 5, where only 5 is
+/// installed, and 5 is cut off. A user of the newest deciders completes the
+/// move from the oldest that 3 still belongs to, and then the next one.
+#[test]
+fn a_user_completes_the_moves_one_after_another() {
+    let mut net = Net::new(5, &[1, 2, 3]);
+    let (d0, d1, d2) = (at(0, &[1, 2, 3]), at(1, &[1, 3, 5]), at(2, &[3, 4, 5]));
+    net.cut.insert(3);
+    assert_eq!(net.moves(&d0, &d1.members), d1);
+    net.cut.clear();
+    let plan = Plan {
+        to: d2.members.clone(),
+        must: true,
+    };
+    let (mut gone, out) = Move::start((70, 1), net.op(), d1.clone(), plan);
+    let out = run_until(&mut net, &mut gone, out, |a| {
+        matches!(a, Ask::Install { .. })
+    });
+    let (_, install) = out.iter().find(|(w, _)| *w == 5).expect("asked");
+    net.deciders
+        .get_mut(&5)
+        .unwrap()
+        .handle(70, install.clone());
+    net.cut.insert(5);
+    let mut p = net.propose(&d2, &[7]);
+    let mut steps = 0;
+    while p.outcome().is_none() {
+        steps += 1;
+        assert!(steps < 5, "{p:?}");
+        net.run(p.tick(), |w, reply| p.handle(w, reply));
+        let Some(from) = p.unfinished().cloned() else {
+            continue;
+        };
+        let op = net.op();
+        let (mut m, out) = Move::complete(ME, op, from);
+        net.run(out, |w, reply| m.handle(w, reply));
+        // 3 missed the install of 1, 3, 5 and catches up from 1.
+        if m.done().is_none() {
+            let (mut r, out) = Recovery::behind((3, 1), 50, d1.clone());
+            net.run(out, |w, reply| r.handle(w, reply));
+            let found = r.done().expect("1 is installed").clone();
+            net.deciders.get_mut(&3).unwrap().recover(found);
+            net.run(m.tick(), |w, reply| m.handle(w, reply));
+        }
+        let done = m.done().expect("a majority of each is up").clone();
+        net.run(p.retarget(&done), |w, reply| p.handle(w, reply));
+    }
+    assert_eq!(p.outcome().cloned(), first(&[7]));
+}
+
+/// A mover from {1} hears from 3 that it holds a later set, {3, 4}. The
+/// move it began was completed, but 1 may be in the set between and still
+/// hold the only copy beside 3: nobody is told to forget the part.
+#[test]
+fn a_mover_that_hears_of_a_later_set_tells_nobody_to_forget() {
+    let mut net = Net::new(4, &[1]);
+    let plan = Plan {
+        to: vec![1, 3],
+        must: true,
+    };
+    let (mut m, out) = Move::start((70, 1), net.op(), at(0, &[1]), plan);
+    let (to, request) = out.into_iter().next().unwrap();
+    assert_eq!(to, 3);
+    let reply = Reply {
+        id: request.id,
+        incarnation: 1,
+        recovered: Vec::new(),
+        answer: Answer::Moved(at(2, &[3, 4])),
+    };
+    assert_eq!(m.handle(3, reply), Vec::new());
+    assert_eq!(m.done(), Some(&at(2, &[3, 4])));
+}

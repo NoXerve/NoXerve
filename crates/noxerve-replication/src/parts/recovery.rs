@@ -44,6 +44,9 @@ pub struct Recovery {
     next: Option<(Deciders, Heard<Place>)>,
     /// The number of deciders of whom enough others were not installed.
     nobody: Option<u64>,
+    /// It went back from those since the last round of the caller's loop,
+    /// and does not go to them again before the next.
+    turned: bool,
     found: Option<Durable>,
 }
 
@@ -78,6 +81,7 @@ impl Recovery {
             answered: Heard::default(),
             next: None,
             nobody: None,
+            turned: false,
             found: None,
         };
         let out = this.ask(false);
@@ -94,10 +98,11 @@ impl Recovery {
         &self.deciders
     }
 
-    /// The requests to send again after a round of the caller's loop, to all:
+    /// A round of the caller's loop has passed: the requests to send again, to all:
     /// a message may be lost, and one that answered may be installed
     /// elsewhere by now.
-    pub fn resend(&self) -> Outgoing {
+    pub fn resend(&mut self) -> Outgoing {
+        self.turned = false;
         self.ask(true)
     }
 
@@ -143,7 +148,7 @@ impl Recovery {
         let later = deciders.number > self.deciders.number;
         let earlier = deciders.number < self.deciders.number;
         self.found.is_none()
-            && (later && self.nobody != Some(deciders.number)
+            && (later && !(self.turned && self.nobody == Some(deciders.number))
                 || earlier && self.lost && self.finds_nobody())
     }
 
@@ -264,6 +269,7 @@ impl Recovery {
                 return Vec::new();
             }
             self.nobody = Some(number);
+            self.turned = self.lost;
             let before = self.answered.answers().filter_map(Place::deciders);
             let before = before.max_by_key(|d| d.number).cloned();
             return match before.filter(|_| self.lost) {

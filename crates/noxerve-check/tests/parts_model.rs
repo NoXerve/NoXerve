@@ -5,7 +5,8 @@
 //! states it has, and fails if it was cut off. Longer runs, with several
 //! changes of the deciders, losses one after another, kills and lost
 //! messages, are random walks: `NOXERVE_MODEL_STATES` states each (the
-//! nightly run takes more), and 300,000 by default. From where a walk ends,
+//! nightly run takes more), and 300,000 by default; `NOXERVE_MODEL_SEED`
+//! moves their seeds, so that each night walks others. From where a walk ends,
 //! and from some of its states, everything has to end without further
 //! faults, and the part has to open also with a worker cut off.
 //!
@@ -108,6 +109,7 @@ fn check(what: &str, m: &PartsModel, reached: &[&'static str]) {
 
 /// Explores `m` by random walks from a fixed seed: no law fails.
 fn walk(what: &str, m: &PartsModel, seed: u64, reached: &[&'static str]) {
+    let seed = seed + 16 * env("NOXERVE_MODEL_SEED").unwrap_or(0) as u64;
     let start = Instant::now();
     let c = m
         .clone()

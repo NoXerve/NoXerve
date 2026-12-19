@@ -204,11 +204,16 @@ impl Decision {
     /// Goes on among `deciders`, if they came after the ones it asks: the
     /// part moved there. A vote among the old ones may or may not have been
     /// carried over, so the operation starts over. If they are the ones it
-    /// asks, their install was completed, and it asks on.
+    /// asks, their install was completed, and it asks on. If they came
+    /// before, the move from them is the next to complete.
     pub fn retarget(&mut self, deciders: &Deciders) -> Outgoing {
         if deciders.number == self.deciders.number {
             self.older = None;
             return self.resend();
+        }
+        if deciders.number < self.deciders.number {
+            self.older = (self.phase != Phase::Done).then(|| (deciders.clone(), true));
+            return Vec::new();
         }
         if self.phase == Phase::Done || deciders.number <= self.deciders.number {
             return Vec::new();
@@ -222,6 +227,12 @@ impl Decision {
     /// The requests of the current phase, for the deciders that have not
     /// answered it. Messages may be lost; call it to send them again.
     pub fn resend(&self) -> Outgoing {
+        self.requests(false)
+    }
+
+    /// The requests of the current phase, for those that have not answered
+    /// it; or for `all`: one that answered may have moved on since.
+    fn requests(&self, all: bool) -> Outgoing {
         let name = self.name.clone();
         let ask = match (self.phase, &self.kind) {
             (Phase::Done, _) => return Vec::new(),
@@ -242,7 +253,7 @@ impl Decision {
             },
             (Phase::Report, _) => return Vec::new(),
         };
-        self.ask(&ask, |w| !self.heard.has(w))
+        self.ask(&ask, |w| all || !self.heard.has(w))
     }
 
     fn ask(&self, ask: &Ask, whom: impl Fn(WorkerId) -> bool) -> Outgoing {
@@ -258,7 +269,7 @@ impl Decision {
     }
 
     /// One round of the caller's loop has passed: the current phase goes
-    /// again to those that have not answered, and an operation that waits
+    /// again to all, as one that answered may have moved on since, and an operation that waits
     /// for another round looks again, or goes on.
     pub fn tick(&mut self) -> Outgoing {
         if let Some((_, waited)) = &mut self.older {
@@ -270,7 +281,7 @@ impl Decision {
             _ => Next::Wait,
         };
         match next {
-            Next::Wait => self.resend(),
+            Next::Wait => self.requests(true),
             Next::Poll => {
                 self.id.attempt += 1;
                 self.enter(Phase::Wait)

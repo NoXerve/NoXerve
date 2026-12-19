@@ -251,6 +251,9 @@ pub struct World {
     sets: BTreeMap<u64, Vec<WorkerId>>,
     /// The newest deciders of which a majority was installed.
     present: Deciders,
+    /// Who stored a hand-over to a single decider, by its number, at any
+    /// time: the decider may open once these are a majority.
+    handed: Vec<(u64, WorkerId)>,
     unlinearizable: bool,
     two_firsts: bool,
     two_sets: bool,
@@ -415,6 +418,7 @@ impl PartsModel {
             first: None,
             sets: BTreeMap::from([(0, deciders.members.clone())]),
             present: deciders,
+            handed: Vec::new(),
             unlinearizable: false,
             two_firsts: false,
             two_sets: false,
@@ -512,10 +516,10 @@ impl PartsModel {
         };
         match &mut w.runs[i] {
             Run::Moving { op, help, ops } => {
-                if help.as_ref().is_some_and(|h| h.done().is_some()) {
+                if let Some(done) = help.as_ref().and_then(|h| h.done()).cloned() {
                     w.marks.helped = true;
                     *help = None;
-                    out.extend(op.goes_on());
+                    out.extend(op.goes_on(&done));
                 }
                 match op.unfinished().cloned() {
                     Some(from) if help.is_none() => *help = complete(ops, &from, &mut out),
@@ -622,9 +626,12 @@ impl PartsModel {
         if !behind || !deciders.holds(me) || node.decider.is_recovering() {
             return;
         }
+        // It catches up one move at a time: the first that it missed may
+        // have to be completed before the next one.
+        let earlier = |r: &Recovery| r.deciders().number > deciders.number;
         let out = match &mut node.recovery {
-            Some(r) => r.retarget(deciders),
-            None => {
+            Some(r) if !earlier(r) => r.retarget(deciders),
+            _ => {
                 node.ops += 1;
                 let me = (me, node.decider.incarnation());
                 let (r, out) = Recovery::behind(me, node.ops, deciders.clone());
@@ -651,7 +658,11 @@ impl PartsModel {
             let lost = node.decider.is_recovering();
             node.decider.recover(found);
             node.recovery = None;
-            node.kept = None;
+            // Gone back as the only next decider that never opened, it may
+            // lose its state again: an old copy still holds what it lost.
+            if node.decider.held().is_some() {
+                node.kept = None;
+            }
             w.marks.recovered |= lost;
             w.marks.caught_up |= !lost;
             self.notice(w, n);
@@ -722,6 +733,29 @@ impl PartsModel {
 
     /// Takes in what worker `n` holds now: the laws on what is installed.
     fn notice(&self, w: &mut World, n: usize) {
+        // A catch-up that the worker got ahead of ends: it was installed.
+        let node = &mut w.nodes[n];
+        let ahead = |r: &Recovery| {
+            let place = node.decider.place().deciders();
+            place.is_some_and(|d| d.number >= r.deciders().number)
+        };
+        if !node.decider.is_recovering() && node.recovery.as_ref().is_some_and(ahead) {
+            node.recovery = None;
+        }
+        // Who stored a hand-over to a single decider, at any time: once a
+        // majority of those before did, it may open.
+        let id = n as WorkerId + 1;
+        let held = w.nodes[n].decider.held();
+        let stored = held.filter(|h| h.handed_over.is_some());
+        let single = stored
+            .and_then(|h| h.sealed.as_ref())
+            .filter(|s| s.to.len() == 1);
+        if let Some(h) = stored.filter(|_| single.is_some()) {
+            let entry = (h.deciders.number + 1, id);
+            if let Err(at) = w.handed.binary_search(&entry) {
+                w.handed.insert(at, entry);
+            }
+        }
         let Some(held) = w.nodes[n].decider.held().cloned() else {
             return;
         };
@@ -750,7 +784,14 @@ impl PartsModel {
         let node = &mut w.nodes[n];
         let incarnation = node.decider.incarnation() + 1;
         let closed = node.decider.held().is_some_and(|h| h.closed.is_some());
-        node.kept = closed.then(|| node.decider.durable().clone());
+        // Lost again before it recovered: what it lost first is still what
+        // an old copy holds.
+        let kept = node.kept.take();
+        node.kept = if closed {
+            Some(node.decider.durable().clone())
+        } else {
+            kept
+        };
         node.decider = Decider::recovering(id, incarnation);
         node.ops += 1;
         let (recovery, out) = Recovery::lost((id, incarnation), node.ops, deciders);
@@ -786,7 +827,7 @@ impl PartsModel {
     /// One round of the loop of `id`.
     fn tick(&self, w: &mut World, id: WorkerId) {
         if let Some(n) = self.node(id) {
-            let out = w.nodes[n].recovery.as_ref().map(|r| r.resend());
+            let out = w.nodes[n].recovery.as_mut().map(|r| r.resend());
             w.send(id, out.unwrap_or_default());
         } else if let Some(i) = self.runner(id) {
             let out = match &mut w.runs[i] {

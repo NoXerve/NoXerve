@@ -2,8 +2,9 @@
 # counter and register models with a larger fault budget, how an attempt for
 # a hold ends, every order in which three workers pin a first set while one
 # may go down, or four while links are cut, groups that grow and lose state
-# on fresh seeds, the joins of workers that start together with a cut link or
-# a crash, and a sweep of the simulation bus over fresh seeds, in shards.
+# on fresh seeds, random walks of the parts model on fresh seeds, the joins
+# of workers that start together with a cut link or a crash, and a sweep of
+# the simulation bus over fresh seeds, in shards.
 # Every change already runs the models at a smaller budget and a fixed set
 # of seeds in the tests of ci.yml; these checks have a workflow of their
 # own so that their status badge shows them alone. A failing seed
@@ -53,6 +54,7 @@ jobs:
           - cut worker_3_last_through_2
           - cut worker_3_last_through_3
           - growth
+          - parts model
           - joins
           - calls
           - seeds 0
@@ -128,6 +130,15 @@ jobs:
             cargo test --release --locked -p noxerve-runtime --lib machines::sim::growth::a_group_that_grows -- --nocapture
           NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 1000 )) NOXERVE_SIM_SEEDS=40 \
             cargo test --release --locked -p noxerve-runtime --lib sim::growths -- --nocapture
+      - name: Parts model, 30 million states of random walks each, on fresh seeds
+        if: ${{ matrix.check == 'parts model' }}
+        env:
+          NOXERVE_MODEL_STATES: "30000000"
+          NOXERVE_MODEL_SEED: ${{ github.run_number }}
+        run: |
+          cargo test --release --locked -p noxerve-check --test parts_model --no-run
+          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test parts_model -- \
+            --nocapture --test-threads 1 random_runs
       - name: Joins, every order of events with a cut link or a crash, and a million random orders
         if: ${{ matrix.check == 'joins' }}
         env:

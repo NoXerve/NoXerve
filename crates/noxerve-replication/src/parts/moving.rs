@@ -1,6 +1,8 @@
 //! Giving a part its next deciders: one move, from its first request to its
 //! end.
 
+use std::collections::BTreeSet;
+
 use noxerve_placement::WorkerId;
 
 use super::heard::Heard;
@@ -72,8 +74,8 @@ pub struct Move {
     ballot: Ballot,
     ranking: Ranking,
     waiting: Option<Wait<Ballot>>,
-    /// One of the next deciders answered that it is not installed.
-    behind: bool,
+    /// The next deciders that answered that they are not installed.
+    behind: BTreeSet<WorkerId>,
     /// The deciders that one of `from` which missed its install is still
     /// one of, and whether a round of the caller's loop has passed since.
     older: Option<(Deciders, bool)>,
@@ -128,7 +130,7 @@ impl Move {
             ballot: Ballot::default(),
             ranking: Ranking::default(),
             waiting: None,
-            behind: false,
+            behind: BTreeSet::new(),
             older: None,
             since: Incarnation::default(),
             told: Vec::new(),
@@ -152,8 +154,9 @@ impl Move {
         &self.from
     }
 
-    /// The part's next deciders, once a majority of them is installed: for
-    /// the part map.
+    /// The part's next deciders, once a majority of them is installed; or a
+    /// later set that one decider holds, once the move it began is complete
+    /// as a later one began: for the part map, a hint like any view.
     pub fn done(&self) -> Option<&Deciders> {
         (self.phase == Phase::Done).then_some(&self.to)
     }
@@ -175,9 +178,15 @@ impl Move {
         }
     }
 
-    /// The move before this one was completed.
-    pub fn goes_on(&mut self) -> Outgoing {
+    /// A move before this one was completed, to `done`. If that is not yet
+    /// the deciders this one starts from, the move from `done` is the next
+    /// to complete.
+    pub fn goes_on(&mut self, done: &Deciders) -> Outgoing {
         self.older = None;
+        if done.number < self.from.number && self.done().is_none() {
+            self.older = Some((done.clone(), true));
+            return Vec::new();
+        }
         self.resend()
     }
 
@@ -210,6 +219,12 @@ impl Move {
     /// The requests of the current phase, for those that have not answered
     /// it.
     pub fn resend(&self) -> Outgoing {
+        self.requests(false)
+    }
+
+    /// The requests of the current phase, for those that have not answered
+    /// it; or for `all`: one that answered may have moved on since.
+    fn requests(&self, all: bool) -> Outgoing {
         let ask = match self.phase {
             Phase::Done | Phase::Refused => return Vec::new(),
             Phase::Join => Ask::Join { must: self.must },
@@ -242,7 +257,7 @@ impl Move {
             Phase::HandOver => !self.to.holds(w),
             _ => true,
         };
-        let whom = (whom.iter().copied()).filter(|&w| joins(w) && !self.heard.has(w));
+        let whom = (whom.iter().copied()).filter(|&w| joins(w) && (all || !self.heard.has(w)));
         self.ask(&ask, whom)
     }
 
@@ -268,11 +283,13 @@ impl Move {
         let next = match (self.phase, &mut self.waiting) {
             (Phase::Wait, Some(w)) => w.tick(),
             // The installed one may have lost its state since.
-            (Phase::Settle, _) if self.behind => Next::Bid,
+            // So many missed it that no majority can be installed: the one
+            // installed lost its state. Fewer catch up from the others.
+            (Phase::Settle, _) if self.behind.len() >= self.to.majority() => Next::Bid,
             _ => Next::Wait,
         };
         match next {
-            Next::Wait => self.resend(),
+            Next::Wait => self.requests(true),
             Next::Poll => self.enter(Phase::Wait),
             Next::Bid => self.freeze(),
         }
@@ -281,7 +298,7 @@ impl Move {
     fn enter(&mut self, phase: Phase) -> Outgoing {
         self.id.attempt += 1;
         self.phase = phase;
-        self.behind = false;
+        self.behind.clear();
         self.older = None;
         self.heard.clear();
         self.resend()
@@ -369,7 +386,7 @@ impl Move {
                 return self.enter(Phase::Wait);
             }
             (Phase::Settle, Answer::Behind { .. }) => {
-                self.behind = true;
+                self.behind.insert(from);
                 return Vec::new();
             }
             (_, Answer::Behind { from: Some(from) }) if from.number < self.from.number => {
@@ -437,7 +454,9 @@ impl Move {
 
     /// Another mover completed the move, at least to one decider. Waits for
     /// a majority of the next deciders, before it tells the old ones to
-    /// forget the part. If the part moved on since, they were a majority.
+    /// forget the part. If the part moved on since, they were a majority;
+    /// but one decider of the later set says nothing of a majority there,
+    /// and an old one may be in the sets between: none is told to forget.
     fn moved(&mut self, to: Deciders) -> Outgoing {
         let next = self.from.number + 1;
         if to.number < next {
@@ -445,7 +464,8 @@ impl Move {
         }
         self.to = to;
         if self.to.number > next {
-            return self.finish();
+            self.phase = Phase::Done;
+            return Vec::new();
         }
         match self.phase {
             Phase::Settle => Vec::new(),
