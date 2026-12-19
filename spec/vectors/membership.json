@@ -1012,7 +1012,7 @@
         {
           "rounds": 1,
           "then": {
-            "degraded": false,
+            "degraded": true,
             "events": [
               {
                 "suspected": 2
@@ -1045,6 +1045,355 @@
     },
     {
       "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 6,
+        "statuses": {
+          "2": "dead",
+          "3": "alive",
+          "4": "alive",
+          "5": "dead"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "name": "two of five are lost at once: the two others that are left are witnesses enough",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ],
+              [
+                2,
+                0,
+                "suspect",
+                4
+              ],
+              [
+                2,
+                0,
+                "suspect",
+                1
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 0,
+            "updates": [
+              [
+                5,
+                0,
+                "suspect",
+                3
+              ],
+              [
+                5,
+                0,
+                "suspect",
+                4
+              ],
+              [
+                5,
+                0,
+                "suspect",
+                1
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 5
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "beat_rounds": {
+            "count": 4,
+            "from": [
+              3
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 4
+          }
+        },
+        {
+          "beat_rounds": {
+            "count": 1,
+            "from": [
+              3,
+              4
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              },
+              {
+                "died": 5
+              }
+            ],
+            "progress": 6
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 40,
+        "statuses": {
+          "2": "suspect",
+          "3": "alive"
+        }
+      },
+      "members": [
+        2,
+        3
+      ],
+      "name": "a member that joins during a suspicion gives no verdict in the place of the first members",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ],
+              [
+                2,
+                0,
+                "suspect",
+                1
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 1,
+            "updates": [
+              [
+                4,
+                0,
+                "alive"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "joined": 4
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "beat_rounds": {
+            "count": 40,
+            "from": [
+              4
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 40
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 11,
+        "statuses": {
+          "2": "dead",
+          "3": "alive",
+          "4": "left"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4
+      ],
+      "name": "a third accuser is missing in a group of four, until the member that did not accuse leaves",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ],
+              [
+                2,
+                0,
+                "suspect",
+                1
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "beat_rounds": {
+            "count": 5,
+            "from": [
+              3,
+              4
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 10
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 9,
+            "updates": [
+              [
+                4,
+                0,
+                "left"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "left": 4
+              }
+            ],
+            "progress": 11
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              }
+            ],
+            "progress": 11
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 1,
+        "statuses": {
+          "2": "alive",
+          "3": "alive"
+        }
+      },
+      "members": [
+        2,
+        3
+      ],
+      "name": "a suspect that this member first hears of now is in its view, suspected",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                4,
+                0,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "joined": 4
+              },
+              {
+                "suspected": 4
+              }
+            ],
+            "progress": 1
+          }
+        }
+      ]
+    },
+    {
+      "after": {
         "degraded": true,
         "incarnation": 0,
         "progress": 0,
@@ -1059,10 +1408,10 @@
         3,
         4
       ],
-      "name": "a member that hears no fresh heartbeat for five rounds is degraded, and accuses nobody",
+      "name": "a member whose first three probes nobody answers, neither target nor helper, is degraded, and accuses nobody",
       "steps": [
         {
-          "rounds": 4,
+          "rounds": 6,
           "then": {
             "degraded": false,
             "events": [],
@@ -1274,7 +1623,7 @@
   "config": {
     "alone_misses": 3,
     "confirmations": 3,
-    "degraded_rounds": 5,
+    "degraded_probes": 3,
     "suspicion_rounds_8": 4,
     "suspicion_rounds_8_unconfirmed": 24,
     "tombstone_heartbeats": 240,

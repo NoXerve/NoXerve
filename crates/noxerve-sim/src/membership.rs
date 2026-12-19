@@ -28,6 +28,13 @@ pub fn crash_bound(config: &Config, n: u64) -> f64 {
     4.0 + config.suspicion_rounds(n as usize) as f64 + spread
 }
 
+/// The bound for the slowest of many runs: two more probes. One or two
+/// crashes of a hundred in a group of 4 to 10 take longer than
+/// [`crash_bound`], the slowest of 2,000 by 6 rounds.
+pub fn slowest_bound(config: &Config, n: u64) -> f64 {
+    crash_bound(config, n) + 8.0
+}
+
 /// The longest a cluster of `n` members may take to converge after the
 /// last join, in rounds: 20 per decimal digit of `n`.
 pub fn convergence_bound(n: u64) -> u32 {

@@ -266,6 +266,8 @@ pub struct Sim {
     nodes: BTreeMap<WorkerId, Node>,
     gone: BTreeSet<WorkerId>,
     suspected: BTreeSet<(WorkerId, u64)>,
+    /// The paths cut on their own, each with the smaller id first.
+    paths_cut: BTreeSet<(WorkerId, WorkerId)>,
     by_addr: BTreeMap<String, WorkerId>,
     queue: BinaryHeap<Reverse<Scheduled>>,
     seq: u64,
@@ -284,6 +286,7 @@ impl Sim {
             nodes: BTreeMap::new(),
             gone: BTreeSet::new(),
             suspected: BTreeSet::new(),
+            paths_cut: BTreeSet::new(),
             by_addr: BTreeMap::new(),
             queue: BinaryHeap::new(),
             seq: 0,
@@ -449,6 +452,12 @@ impl Sim {
         for node in self.nodes.values_mut() {
             node.side = 0;
         }
+    }
+
+    /// Cuts the path between workers `a` and `b` alone: every message
+    /// between them is lost from now on, while both reach the others.
+    pub fn cut(&mut self, a: WorkerId, b: WorkerId) {
+        self.paths_cut.insert((a.min(b), a.max(b)));
     }
 
     /// Changes the loss rate from now on.
@@ -725,7 +734,8 @@ impl Sim {
         };
         let ingress = self.nodes.get(&to).map_or(0.0, |n| n.ingress_loss);
         let lost = lost || self.rng.chance(ingress);
-        let cut = self.nodes.get(&to).is_some_and(|n| n.side != side);
+        let cut = self.nodes.get(&to).is_some_and(|n| n.side != side)
+            || self.paths_cut.contains(&(from.min(to), from.max(to)));
         let clusters = (self.cluster(from), self.cluster(to));
         let cross = matches!(clusters, (Some(a), Some(b)) if a != b);
         if cross {

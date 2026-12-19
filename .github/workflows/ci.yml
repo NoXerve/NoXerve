@@ -328,7 +328,7 @@ jobs:
   # The scale checks of noxerve-sim (crates/noxerve-sim). Every result is
   # counted in protocol periods, rounds, hops, messages or keys, and a seed
   # fixes it, so the limits are not relaxed on slower machines. The quick
-  # checks run 1,000 members on every change, in four parallel parts.
+  # checks run 1,000 members on every change, in five parallel parts.
   scale:
     name: Scale checks, 1,000 members (${{ matrix.only }})
     if: ${{ github.event_name != 'schedule' }}
@@ -337,7 +337,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: ["placement,routing,balance,fanout,relays,membership", heterogeneous, partition, stress]
+        only: ["placement,routing,balance,fanout,relays,membership", heterogeneous, partition, "crashes,joins", stress]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -380,6 +380,8 @@ jobs:
           - { only: membership, members: "5,000" }
           - { only: heterogeneous, members: "2,000" }
           - { only: partition, members: "2,000" }
+          - { only: crashes, members: "3,000" }
+          - { only: joins, members: "3,000" }
           - { only: stress-starved, members: "5,000" }
           - { only: stress-lossy, members: "5,000" }
           - { only: stress-slowed, members: "5,000" }
