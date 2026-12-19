@@ -234,7 +234,9 @@
           "rounds": 20,
           "then": {
             "degraded": true,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 0
           }
         },
@@ -247,7 +249,9 @@
           },
           "then": {
             "degraded": false,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 12
           }
         },
@@ -268,7 +272,9 @@
           },
           "then": {
             "degraded": false,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 20
           }
         },
@@ -283,6 +289,8 @@
           "then": {
             "degraded": false,
             "events": [
+              "reach",
+              "reach",
               {
                 "died": 2
               }
@@ -383,7 +391,9 @@
           "rounds": 200,
           "then": {
             "degraded": true,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 0
           }
         }
@@ -630,7 +640,9 @@
           "rounds": 30,
           "then": {
             "degraded": true,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 73
           }
         }
@@ -1245,7 +1257,9 @@
           },
           "then": {
             "degraded": false,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 40
           }
         }
@@ -1422,7 +1436,9 @@
           "rounds": 1,
           "then": {
             "degraded": true,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 0
           }
         },
@@ -1591,7 +1607,9 @@
           "rounds": 300,
           "then": {
             "degraded": true,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 1
           }
         },
@@ -1605,7 +1623,9 @@
           },
           "then": {
             "degraded": false,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 241
           }
         },
