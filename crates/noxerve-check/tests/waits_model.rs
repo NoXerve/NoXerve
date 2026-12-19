@@ -68,15 +68,10 @@ fn holds(m: &WaitsModel) -> u32 {
     most
 }
 
-/// With every link up, one candidate gets the hold.
+/// Candidates that reach too few voters to win make way for one that can:
+/// the stall of the planted bug resolves.
 #[test]
-fn with_every_link_up_one_candidate_holds() {
-    holds(&WaitsModel::full());
-}
-
-/// The stall pattern alone.
-#[test]
-fn the_stall_pattern() {
+fn candidates_that_cannot_win_make_way() {
     holds(&stall());
 }
 
@@ -88,24 +83,8 @@ fn one_pattern() {
     }
 }
 
-/// Candidates that reach too few voters to win make way for one that can.
-#[test]
-fn candidates_that_cannot_win_make_way() {
-    holds(&stall());
-    holds(&WaitsModel::new(&[
-        (10, &[1]),
-        (20, &[1, 2]),
-        (30, &[2, 3]),
-    ]));
-    holds(&WaitsModel::new(&[
-        (10, &[1, 2]),
-        (20, &[2, 3]),
-        (30, &[1, 3]),
-    ]));
-}
-
-/// Every reach pattern of three candidates and three voters, with
-/// `NOXERVE_WAITS=all` (the nightly run).
+/// Every reach pattern of three candidates and three voters, every link up
+/// among them, with `NOXERVE_WAITS=all` (the nightly run).
 #[test]
 fn every_reach_pattern() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {

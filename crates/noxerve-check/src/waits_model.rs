@@ -127,11 +127,6 @@ impl WaitsModel {
         Self { reach, beats: 0 }
     }
 
-    /// Every link up.
-    pub fn full() -> Self {
-        Self::new(&[(10, &VOTERS), (20, &VOTERS), (30, &VOTERS)])
-    }
-
     /// Reach pattern `bits`: bit `3c + v` set when candidate `c` reaches
     /// voter `v`, both counted from 0.
     pub fn pattern(bits: u16) -> Self {
