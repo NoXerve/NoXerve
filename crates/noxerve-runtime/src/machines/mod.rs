@@ -17,6 +17,8 @@ pub(crate) mod view;
 #[cfg(test)]
 mod first_set;
 #[cfg(test)]
+mod lost_set;
+#[cfg(test)]
 mod sim;
 
 use std::collections::BTreeMap;
