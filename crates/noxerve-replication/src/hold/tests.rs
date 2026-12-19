@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod votes;
+
 /// A cheap signature scheme for tests: a key names its worker in its first
 /// 8 bytes, and a signature is a keyed hash of the message. Nothing here
 /// forges another worker's signature, so it stands in for Ed25519.
@@ -76,16 +78,19 @@ fn config() -> HoldConfig {
         .with_step(2)
         .with_retry(3)
         .with_resend(2)
-        .with_attempt(6)
+        .with_renew(6)
         .with_confirm(3, 10)
         .unwrap()
 }
 
 /// Three voters (1, 2, 3) and some candidates. Every message is delivered
-/// at once, except to and from voters that are down.
+/// at once, except to and from voters that are down or slow.
 struct World {
     voters: BTreeMap<WorkerId, HoldVoter>,
+    /// Voters to which there is no way.
     down: BTreeSet<WorkerId>,
+    /// Voters that do not answer.
+    slow: BTreeSet<WorkerId>,
     cands: BTreeMap<WorkerId, HoldCandidate>,
     events: Vec<(WorkerId, HoldEvent)>,
 }
@@ -98,6 +103,7 @@ impl World {
                 .map(|v| (v, HoldVoter::new()))
                 .collect(),
             down: BTreeSet::new(),
+            slow: BTreeSet::new(),
             cands: cands
                 .iter()
                 .map(|&(id, rank)| (id, HoldCandidate::new(id, 1, config(), rank)))
@@ -112,8 +118,14 @@ impl World {
         while !queue.is_empty() {
             let (from, o) = queue.remove(0);
             let (by, next) = match o {
+                Output::Request(v, _) if self.slow.contains(&v) => continue,
                 Output::Request(v, req) => {
                     if self.down.contains(&v) {
+                        // No way to the voter: the links say so.
+                        if let Some(c) = self.cands.get_mut(&from) {
+                            let out = c.unreachable(v, req.round());
+                            queue.extend(out.into_iter().map(|o| (from, o)));
+                        }
                         continue;
                     }
                     let reply = self.voters.get_mut(&v).unwrap().handle(from, &req);
@@ -767,9 +779,6 @@ fn a_handover_without_a_quorum_becomes_a_release_and_the_successor_asks() {
     w.down.insert(3);
     let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(20));
     w.run(10, out);
-    for _ in 0..12 {
-        w.tick(10);
-    }
     let events = w.take_events();
     assert!(events.contains(&(
         10,
@@ -825,7 +834,7 @@ fn a_contender_keeps_its_epoch_for_the_handover_it_asks_for() {
     // 10 hands it the next epoch, which 30 does not release under it.
     w.take_events();
     w.run(30, grants);
-    for _ in 0..config().attempt {
+    for _ in 0..6 {
         w.tick(30);
         w.tick(10);
     }
@@ -953,9 +962,10 @@ fn a_late_handover_is_taken_once_enough_voters_answered() {
         })
         .expect("handed over");
     let next = next_token(old);
-    // Then voter 3 is cut off instead. 30 asks: voter 1 says yes, voter 2
+    // Then voter 3 is slow instead. 30 asks: voter 1 says yes, voter 2
     // names 10, and the attempt waits for voter 3.
-    w.down = BTreeSet::from([3]);
+    w.down.clear();
+    w.slow.insert(3);
     let mut c = HoldCandidate::new(30, 1, config(), 0);
     let asked = c.tick();
     w.cands.insert(30, c);
@@ -1618,6 +1628,7 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
     // gave the round up, and its first releases were lost too.
     let mut w = World::new(&[(10, 0)]);
     let mut c20 = HoldCandidate::new(20, 1, config(), 1);
+    let mut asked = RoundId::default();
     let out = c20.handle_peer(
         30,
         PeerMessage::TakeOver {
@@ -1631,23 +1642,36 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
         if let Output::Request(v, req) = o {
             let reply = w.voters.get_mut(&v).unwrap().handle(20, &req);
             for o in c20.handle(v, sign(v, 20, reply)) {
-                if let Output::Request(v, req @ HoldRequest::Grant { .. }) = o
-                    && v != 1
-                {
-                    w.voters.get_mut(&v).unwrap().handle(20, &req);
+                if let Output::Request(v, req @ HoldRequest::Grant { .. }) = o {
+                    asked = req.round();
+                    if v != 1 {
+                        w.voters.get_mut(&v).unwrap().handle(20, &req);
+                    }
                 }
             }
         }
     }
-    while c20.is_attempting() {
-        c20.tick();
+    // No answer comes back, and then there is no way to the voters.
+    for v in [1, 2, 3] {
+        c20.unreachable(v, asked);
     }
+    assert!(!c20.is_attempting());
     w.cands.insert(20, c20);
     // 10 asks, is held up by 20 at two voters, and tells 20 it is back;
     // 20's release, asked again, reaches them, and 10 holds.
     w.rounds(20);
     assert_eq!(w.holders().len(), 1);
     assert_eq!(w.holders()[0].0, 10);
+}
+
+/// The requests among `out`, by voter.
+fn requests(out: Vec<Output>) -> BTreeMap<WorkerId, HoldRequest> {
+    out.into_iter()
+        .filter_map(|o| match o {
+            Output::Request(v, req) => Some((v, req)),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]

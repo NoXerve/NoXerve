@@ -170,7 +170,7 @@ impl Ranked {
             message,
         };
         let to = self.workers[to].id();
-        self.workers[from].mesh().send_hold(to, frame);
+        self.workers[from].mesh().send_hold(to, frame, None);
     }
 }
 

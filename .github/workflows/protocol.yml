@@ -1,12 +1,12 @@
 # The protocol checks, each night and on demand: the hold, epoch counter,
-# register and reconciliation models with a larger fault budget, the joins of workers that
-# start together with a cut link or a crash, and a sweep of the
-# simulation bus over fresh seeds, in shards. Every change already runs the
-# models at a smaller budget and a fixed set of seeds in the tests of ci.yml; these
-# checks have a workflow of their own so that their status badge shows
-# them alone. A failing seed reproduces with
-# NOXERVE_SIM_SEEDS=<seed>..<seed + 1>; add it to the regressions in
-# crates/noxerve-check/tests/bus.rs.
+# register and reconciliation models with a larger fault budget, how an
+# attempt for a hold ends, the joins of workers that start together with a
+# cut link or a crash, and a sweep of the simulation bus over fresh seeds,
+# in shards. Every change already runs the models at a smaller budget and a
+# fixed set of seeds in the tests of ci.yml; these checks have a workflow of
+# their own so that their status badge shows them alone. A failing seed
+# reproduces with NOXERVE_SIM_SEEDS=<seed>..<seed + 1>; add it to the
+# regressions in crates/noxerve-check/tests/bus.rs.
 name: Protocol checks
 
 on:
@@ -47,6 +47,11 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "4"
         run: cargo test --release --locked -p noxerve-check --test hold_model -- --nocapture
+      - name: How an attempt for a hold ends, two faults
+        if: ${{ matrix.check == 'model' }}
+        env:
+          NOXERVE_MODEL_FAULTS: "2"
+        run: cargo test --release --locked -p noxerve-check --test votes_model -- --nocapture
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:

@@ -50,7 +50,10 @@
 //! at its own pace, which changes at random over a wide range. A server
 //! loses its epoch and register state in some crashes, and recovers both
 //! from the others before it answers. A server's store fails now and then:
-//! the replica keeps its state as it was and sends no reply.
+//! the replica keeps its state as it was and sends no reply. The links tell
+//! a candidate, after a while, that they found no way to a voter that is
+//! down or cut off in either direction; a message lost by chance, they do
+//! not report.
 //!
 //! Membership's verdicts come from an oracle. A voter learns a client's
 //! current incarnation from each message the client sends it, as from the
@@ -105,6 +108,8 @@
 //! its event log, so that two runs of one seed can be compared byte for
 //! byte.
 
+mod links;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -116,8 +121,8 @@ use noxerve_replication::epoch::{
 };
 use noxerve_replication::hold::{
     Certificate, Faults, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest,
-    HoldVoter, Holder, Instance, Output, PeerMessage, Proof, SignedReply, SinkFence, SinkRefusal,
-    StopReason, Verdict, VoteSeal, VoterDurable, VoterKey, VoterSet, next_token,
+    HoldVoter, Holder, Instance, Output, PeerMessage, Proof, RoundId, SignedReply, SinkFence,
+    SinkRefusal, StopReason, Verdict, VoteSeal, VoterDurable, VoterKey, VoterSet, next_token,
 };
 use noxerve_replication::register::{
     self, Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply,
@@ -320,6 +325,9 @@ enum Ev {
         to: WorkerId,
         msg: Msg,
     },
+    /// The links of a client found no way to a voter for a request of this
+    /// round.
+    NoWay(WorkerId, WorkerId, RoundId),
     Wake(WorkerId),
     /// A client's next hold round.
     Round(WorkerId),
@@ -546,7 +554,7 @@ impl Bus {
                     .with_step(2)
                     .with_retry(4)
                     .with_resend(2)
-                    .with_attempt(10)
+                    .with_renew(10)
             })
             .and_then(|c| c.with_confirm(5, 40))
             .expect("valid hold rounds");
@@ -819,56 +827,6 @@ impl Bus {
         self.wake_client(id);
     }
 
-    fn cut(&self, from: WorkerId, to: WorkerId) -> bool {
-        let Some((side, one_way)) = &self.partition else {
-            return false;
-        };
-        let (a, b) = (side.contains(&from), side.contains(&to));
-        if *one_way { a && !b } else { a != b }
-    }
-
-    fn send(&mut self, from: WorkerId, to: WorkerId, msg: Msg) {
-        self.report.messages += 1;
-        // Once healed, the core's links lose and duplicate nothing; the
-        // servers outside it are down.
-        let healthy = self.healed.is_some();
-        let cut = self.cut(from, to);
-        let p = self.p;
-        let rng = match msg {
-            Msg::Epoch(_) | Msg::EpochReply(_) => &mut self.erng,
-            Msg::Register(_) | Msg::RegisterReply(_) => &mut self.rrng,
-            _ => &mut self.rng,
-        };
-        if !healthy && (cut || rng.chance(p.loss)) {
-            return;
-        }
-        let copies = if !healthy && rng.chance(p.duplicate) {
-            2
-        } else {
-            1
-        };
-        let mut delays = [0; 2];
-        for d in delays.iter_mut().take(copies) {
-            let (lo, hi) = p.delay;
-            *d = if rng.chance(p.slow_share) {
-                rng.range(lo, p.slow)
-            } else {
-                rng.range(lo, hi)
-            };
-        }
-        for &delay in &delays[..copies] {
-            let t = self.now + delay;
-            self.at(
-                t,
-                Ev::Deliver {
-                    from,
-                    to,
-                    msg: msg.clone(),
-                },
-            );
-        }
-    }
-
     fn outputs(&mut self, id: WorkerId, out: Vec<Output>) {
         for o in out {
             match o {
@@ -1092,7 +1050,9 @@ impl Bus {
                     self.evicted.push(key);
                     for id in self.members() {
                         if let Some(c) = self.client(id) {
-                            c.candidate.evict(key);
+                            let out = c.candidate.evict(key);
+                            self.outputs(id, out);
+                            self.wake_client(id);
                         }
                     }
                 }
@@ -1147,6 +1107,20 @@ impl Bus {
                 }
                 self.log(format_args!("{from}->{to} {msg:?}"));
                 self.deliver(from, to, msg);
+            }
+            Ev::NoWay(id, voter, round) => {
+                let node = &self.nodes[&id];
+                if !node.up {
+                    return;
+                }
+                if node.paused_until > self.now {
+                    let t = node.paused_until;
+                    self.at(t, Ev::NoWay(id, voter, round));
+                    return;
+                }
+                let Some(c) = self.client(id) else { return };
+                let out = c.candidate.unreachable(voter, round);
+                self.outputs(id, out);
             }
             Ev::Wake(id) => {
                 let node = self.nodes.get_mut(&id).unwrap();
