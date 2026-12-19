@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 82a97f37c4d8f365b8ea2e3d4122b19a5131922930afa3911c5ecb3f64e49cb7 # shrinks to held = {}, sure = {0, 1, 2, 3, 4, 5}, gives = {}, piece = 1000
+cc c3c7810b7ee833f7dec072dcfc5b944383aa3999a8205c4cb732d70a2da4dad2 # shrinks to pair = ({19: Write { version: 0, weight: 69 }, 20: Write { version: 0, weight: 40 }}, {0: Write { version: 0, weight: 40 }}), parts = 2, eager = 0, piece = 300, seed = 0

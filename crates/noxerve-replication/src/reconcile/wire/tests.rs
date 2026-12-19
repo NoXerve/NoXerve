@@ -80,31 +80,54 @@ fn items(r: &Range<u64>) -> BoxedStrategy<Vec<(u64, Text)>> {
         .boxed()
 }
 
+/// The names of `items`, each with a rank drawn from `ranks`.
+fn ranked(items: &[(u64, Text)], ranks: &[u128]) -> Vec<(u64, u128)> {
+    let rank = |at: usize| ranks.get(at).copied().unwrap_or(0);
+    items
+        .iter()
+        .enumerate()
+        .map(|(at, (n, _))| (*n, rank(at)))
+        .collect()
+}
+
+fn ranks() -> impl Strategy<Value = Vec<u128>> {
+    prop::collection::vec(any::<u128>(), 4)
+}
+
 fn ask() -> impl Strategy<Value = Ask<u64, Text>> {
-    (range(), digest(), any::<bool>(), any::<bool>()).prop_flat_map(|(range, d, few, cover)| {
-        items(&range).prop_map(move |items| Ask {
-            range: range.clone(),
-            claim: if few {
-                Claim::Items(items)
-            } else {
-                Claim::Digest(d)
-            },
-            cover,
-        })
-    })
+    (range(), digest(), 0..4, any::<bool>(), ranks()).prop_flat_map(
+        |(range, d, which, cover, ranks)| {
+            items(&range).prop_map(move |items| Ask {
+                range: range.clone(),
+                claim: match which {
+                    0 => Claim::Items(items),
+                    1 => Claim::Ranks(ranked(&items, &ranks)),
+                    2 => {
+                        let named = ranked(&items, &ranks).into_iter();
+                        let none = |(at, (n, r))| (n, (at % 2 == 0).then_some(r));
+                        Claim::Named(named.enumerate().map(none).collect())
+                    }
+                    _ => Claim::Digest(d),
+                },
+                cover,
+            })
+        },
+    )
 }
 
 fn reply() -> impl Strategy<Value = Reply<u64, Text>> {
     let parts = prop::collection::vec((prop::option::of(any::<u64>()), digest()), 0..4);
     let covers = prop::sample::select(vec![Cover::No, Cover::MayLack, Cover::Yes]);
-    (range(), parts, covers, 0..5).prop_flat_map(|(range, parts, covers, which)| {
-        items(&range).prop_map(move |items| Reply {
+    (range(), parts, covers, 0..7, ranks()).prop_flat_map(|(range, parts, covers, which, ranks)| {
+        (items(&range), items(&range)).prop_map(move |(items, wanted)| Reply {
             range: range.clone(),
             body: match which {
                 0 => Body::Equal,
                 1 => Body::Items(items),
                 2 => Body::Lacks(items),
                 3 => Body::Parts(parts.clone()),
+                4 => Body::Ranks(ranked(&items, &ranks)),
+                5 => Body::Ranked(items, wanted.into_iter().map(|(n, _)| n).collect()),
                 _ => Body::Later,
             },
             covers,
@@ -177,6 +200,13 @@ fn what_no_copy_sends_is_refused() {
         }])
     };
     let text = |n: u64| (n, String::new());
+    let ranks = |ranks| {
+        Frame::Answer(vec![Replied {
+            range: some(2, 9),
+            covers: Covers::Yes,
+            holds: Holds::Ranks(ranks),
+        }])
+    };
     for (frame, good) in [
         (compare(some(2, 9), vec![some(3, 4)]), true),
         (compare(some(2, 2), vec![]), false),
@@ -186,6 +216,9 @@ fn what_no_copy_sends_is_refused() {
         (answer(vec![text(8), text(2)]), false),
         (answer(vec![text(2), text(2)]), false),
         (answer(vec![text(9)]), false),
+        (ranks(vec![(2, 7), (8, 1)]), true),
+        (ranks(vec![(8, 7), (2, 1)]), false),
+        (ranks(vec![(9, 7)]), false),
     ] {
         assert_eq!(M::read(frame.clone()).is_some(), good, "{frame:?}");
     }

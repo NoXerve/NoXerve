@@ -109,6 +109,11 @@ impl Item<u64> for Record {
     fn counts(&self) -> bool {
         !self.dead
     }
+
+    fn rank(&self) -> Option<u128> {
+        let tail = u128::from(self.dead) << 1 | u128::from(self.blind);
+        Some(u128::from(self.version) << 64 | tail)
+    }
 }
 
 /// A live record.
@@ -288,7 +293,18 @@ impl ReconcileModel {
                     if doubted && r.covers == Cover::Yes {
                         r.covers = Cover::MayLack;
                     }
-                    if let Body::Items(items) | Body::Lacks(items) = &mut r.body {
+                    if let Body::Ranks(ranks) = &mut r.body {
+                        // The rank of a dead record has bit 1 set.
+                        if self.mutant == ReconcileMutant::DeadLeftOut {
+                            ranks.retain(|(_, rank)| rank & 2 == 0);
+                        }
+                        if self.mutant == ReconcileMutant::BoundaryLeftOut {
+                            ranks.retain(|(n, _)| Some(*n) != r.range.from);
+                        }
+                    }
+                    if let Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, _) =
+                        &mut r.body
+                    {
                         keep(items);
                         if self.mutant == ReconcileMutant::BoundaryLeftOut {
                             items.retain(|(n, _)| Some(*n) != r.range.from);

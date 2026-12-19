@@ -8,6 +8,10 @@ use noxerve_placement::WorkerId;
 use super::message::{Ask, Body, Claim, Cover, ENTRY, Message, Reply, least, weight_of};
 use super::{Content, Digest, Item, Limits, Name, Range, Ranges};
 
+mod answer;
+
+use answer::above;
+
 /// One input of a [`Reconciler`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Input<N, I> {
@@ -109,6 +113,9 @@ struct Task<N> {
     theirs: Option<Digest>,
     /// The sources that keep this question.
     kept_by: BTreeSet<WorkerId>,
+    /// The names that the other copy named by rank: this copy claims the
+    /// ranks of what it holds of them.
+    named: Option<Vec<N>>,
 }
 
 impl<N> Task<N> {
@@ -117,6 +124,7 @@ impl<N> Task<N> {
             range,
             theirs,
             kept_by: BTreeSet::new(),
+            named: None,
         }
     }
 }
@@ -194,9 +202,6 @@ where
     degraded: bool,
     stopped: bool,
 }
-
-/// A range to answer about, with the asker's claim if it is known.
-type Asked<'a, N, I> = (Range<N>, Option<&'a Claim<N, I>>);
 
 impl<N: Name, I: Item<N>> Reconciler<N, I> {
     /// The copy of the worker that founds the group: whole from the start.
@@ -353,143 +358,6 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
-    // ----- answering -------------------------------------------------------
-
-    /// What it holds in `range` that `theirs` lacks: all of it, or what
-    /// fits in `room`, at least one item, and the first name left out.
-    fn lacks(&self, range: &Range<N>, theirs: &[(N, I)], room: u64) -> (Vec<(N, I)>, Option<N>) {
-        let theirs: BTreeMap<&N, &I> = theirs.iter().map(|(n, i)| (n, i)).collect();
-        let mut lacks = Vec::new();
-        let mut weight = 0;
-        for (name, item) in self.content.iter(range) {
-            if theirs.get(name).is_some_and(|t| !(*t).clone().join(item)) {
-                continue;
-            }
-            weight += item.weight(name);
-            if weight > room && !lacks.is_empty() {
-                return (lacks, Some(name.clone()));
-            }
-            lacks.push((name.clone(), item.clone()));
-        }
-        (lacks, None)
-    }
-
-    /// The answer about `range` to an asker that claims `claim`, in `room`
-    /// bytes. The first of an answer takes what it needs for one item, so
-    /// that every question is answered in some part.
-    fn body(
-        &self,
-        range: &Range<N>,
-        claim: Option<&Claim<N, I>>,
-        room: u64,
-        first: bool,
-    ) -> Body<N, I> {
-        let digest = self.content.digest(range);
-        let (held, weight) = self.content.size(range);
-        match claim {
-            Some(Claim::Digest(theirs)) if *theirs == digest => return Body::Equal,
-            Some(Claim::Items(theirs)) => {
-                let (lacks, left) = self.lacks(range, theirs, room);
-                if left.is_none() && (first || weight_of(&lacks) <= room) {
-                    return Body::Lacks(lacks);
-                }
-            }
-            _ if (held <= 1 || weight <= self.limits.eager) && (first || weight <= room) => {
-                let items = self.content.iter(range);
-                return Body::Items(items.map(|(n, i)| (n.clone(), i.clone())).collect());
-            }
-            _ => {}
-        }
-        let mut parts = self.limits.parts;
-        loop {
-            let cut = self.content.cut(range, parts);
-            let cut = Body::Parts(cut.into_iter().map(|(r, d)| (r.from, d)).collect());
-            if cut.weight() <= room || (first && parts == 2) {
-                return cut;
-            }
-            if parts == 2 {
-                // Asked again, this range comes first.
-                return Body::Parts(vec![(range.from.clone(), digest)]);
-            }
-            parts = (parts / 2).max(2);
-        }
-    }
-
-    /// The answers about `asked`, which fit one message.
-    fn replies(&self, asked: Vec<Asked<'_, N, I>>, later: Vec<Range<N>>) -> Vec<Reply<N, I>> {
-        // Each answer has room for at least a digest.
-        let frame = |r: &Range<N>| ENTRY + r.weight();
-        let mut reserved: u64 =
-            asked.iter().map(|(r, _)| least(r)).sum::<u64>() + later.iter().map(frame).sum::<u64>();
-        let mut used = 0;
-        let mut replies = Vec::with_capacity(asked.len() + later.len());
-        for (range, claim) in asked {
-            reserved -= least(&range);
-            let taken = used + reserved + frame(&range);
-            let room = self.limits.piece.saturating_sub(taken);
-            let body = self.body(&range, claim, room, replies.is_empty());
-            used += frame(&range) + body.weight();
-            replies.push(Reply {
-                covers: self.covers(&range),
-                range,
-                body,
-            });
-        }
-        replies.extend(later.into_iter().map(|range| Reply {
-            range,
-            body: Body::Later,
-            covers: Cover::No,
-        }));
-        replies
-    }
-
-    fn answer(&mut self, from: WorkerId, asks: &[Ask<N, I>]) -> Vec<Reply<N, I>> {
-        let mut asked = Vec::new();
-        let mut later = Vec::new();
-        for a in asks.iter().filter(|a| !a.range.is_empty()) {
-            if !a.cover || self.covered.covers(&a.range) {
-                asked.push((a.range.clone(), Some(&a.claim)));
-                continue;
-            }
-            // What the asker claimed of the whole range says nothing of a
-            // part of it, unless it named its items.
-            let claim = Some(&a.claim).filter(|c| matches!(c, Claim::Items(_)));
-            let within = self.covered.within(&a.range);
-            asked.extend(within.into_iter().map(|r| (r, claim)));
-            later.extend(self.covered.missing(&a.range));
-        }
-        if !later.is_empty() {
-            let kept = self.kept.entry(from).or_default();
-            for r in &later {
-                kept.insert(r.clone());
-            }
-            if kept.len() > self.limits.kept
-                && let Some(span) = kept.span()
-            {
-                kept.insert(span);
-            }
-        }
-        self.replies(asked, later)
-    }
-
-    /// Answers the questions it kept, as far as it covers them now.
-    fn answer_kept(&mut self, out: &mut Vec<Output<N, I>>) {
-        for (to, mut kept) in std::mem::take(&mut self.kept) {
-            let ready: Vec<_> = kept.iter().flat_map(|r| self.covered.within(r)).collect();
-            if !ready.is_empty() {
-                for r in &ready {
-                    kept.remove(r);
-                }
-                let asked = ready.into_iter().map(|r| (r, None)).collect();
-                let replies = self.replies(asked, Vec::new());
-                out.push(Output::Send(to, Message::Answer(replies)));
-            }
-            if !kept.is_empty() {
-                self.kept.insert(to, kept);
-            }
-        }
-    }
-
     // ----- asking ----------------------------------------------------------
 
     /// Takes `range` from the question that `from` has not answered yet. If
@@ -571,16 +439,55 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 Body::Lacks(items) => self.take(items, changed),
                 Body::Items(theirs) => {
                     self.take(theirs.clone(), changed);
-                    let (lacks, left) = self.lacks(&range, &theirs, room);
+                    let lacks = self.lacks(&range, &theirs, room);
+                    Self::offer(lacks, &range, &mut give, &mut rest, &mut room);
+                }
+                Body::Ranked(lacks, wants) => {
+                    self.take(lacks, changed);
+                    let held = wants.iter().filter(|n| range.contains(n));
+                    let items =
+                        held.filter_map(|n| Some((n.clone(), self.content.get(n)?.clone())));
+                    Self::offer(
+                        (items.collect(), None),
+                        &range,
+                        &mut give,
+                        &mut rest,
+                        &mut room,
+                    );
+                }
+                Body::Ranks(theirs) => {
+                    let ranks: BTreeMap<&N, &u128> = theirs.iter().map(|(n, r)| (n, r)).collect();
+                    let (lacks, left) =
+                        self.newer(&range, room, |n, i| above(i, ranks.get(n).copied()));
                     let weight = weight_of(&lacks);
-                    if weight > room && !give.is_empty() {
-                        rest.insert(range.clone());
-                    } else {
+                    let fits = weight <= room || give.is_empty();
+                    if fits {
                         room = room.saturating_sub(weight);
                         give.extend(lacks);
-                        if let Some(left) = left {
-                            rest.insert(Range::new(Some(left), range.to.clone()));
+                    }
+                    let behind = theirs.iter().any(|(name, rank)| {
+                        self.content
+                            .get(name)
+                            .is_none_or(|mine| mine.rank().is_none_or(|m| m < *rank))
+                    });
+                    // What it could not give is given once it asks again,
+                    // and what the other copy holds more of, it asks for by
+                    // the ranks it holds of those names. Each item crosses
+                    // once: the other copy asks nothing of this range.
+                    if !fits || left.is_some() || behind {
+                        let mut task = Task::new(range, None);
+                        if fits && left.is_none() {
+                            task.named = Some(theirs.into_iter().map(|(n, _)| n).collect());
                         }
+                        if covers != Cover::No
+                            && self.phase == Phase::Listed
+                            && !self.covered.covers(&task.range)
+                        {
+                            self.shared.push_front(task);
+                        } else {
+                            self.peers.entry(from).or_default().tasks.push_front(task);
+                        }
+                        continue;
                     }
                 }
                 Body::Parts(_) => {
@@ -609,6 +516,28 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
+    /// Adds `lacks`, what the other copy of `range` lacks, to what is given
+    /// it, if it fits `room` or nothing is given yet; else the other copy is
+    /// to ask for it.
+    fn offer(
+        (lacks, left): (Vec<(N, I)>, Option<N>),
+        range: &Range<N>,
+        give: &mut Vec<(N, I)>,
+        rest: &mut Ranges<N>,
+        room: &mut u64,
+    ) {
+        let weight = weight_of(&lacks);
+        if weight > *room && !give.is_empty() {
+            rest.insert(range.clone());
+        } else {
+            *room = room.saturating_sub(weight);
+            give.extend(lacks);
+            if let Some(left) = left {
+                rest.insert(Range::new(Some(left), range.to.clone()));
+            }
+        }
+    }
+
     /// The next range to ask `of` about, and whether any source could be
     /// asked instead.
     fn next_task(&mut self, of: WorkerId, source: bool) -> Option<(Task<N>, bool)> {
@@ -634,6 +563,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 theirs: task.theirs.filter(|_| range == task.range),
                 range,
                 kept_by: task.kept_by.clone(),
+                named: task.named.clone(),
             };
             for r in missing.into_iter().rev() {
                 self.shared.push_front(part(r));
@@ -650,15 +580,23 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             && let Some((task, cover)) = self.next_task(of, source)
         {
             let (_, weight) = self.content.size(&task.range);
-            let claim = if weight <= self.limits.eager {
-                let items = self.content.iter(&task.range);
-                Claim::Items(items.map(|(n, i)| (n.clone(), i.clone())).collect())
+            let claim = if let Some(named) = &task.named {
+                let within = named.iter().filter(|n| task.range.contains(n));
+                let rank = |n: &N| self.content.get(n).and_then(Item::rank);
+                Claim::Named(within.map(|n| (n.clone(), rank(n))).collect())
+            } else if weight <= self.limits.eager {
+                match self.ranks(&task.range) {
+                    Some(ranks) => Claim::Ranks(ranks),
+                    None => {
+                        let items = self.content.iter(&task.range);
+                        Claim::Items(items.map(|(n, i)| (n.clone(), i.clone())).collect())
+                    }
+                }
             } else {
                 Claim::Digest(self.content.digest(&task.range))
             };
             let piece = self.limits.piece;
-            question +=
-                ENTRY + task.range.weight() + weight.min(self.limits.eager).max(Digest::WEIGHT);
+            question += ENTRY + task.range.weight() + Self::claim_weight(&claim);
             // To a copy that holds nothing here comes all there is, and to
             // another one a few items, or the digests of the parts.
             let most = if weight == 0 {

@@ -7,7 +7,8 @@
 //! one compared. Who reads such a message closes the link it came on, as
 //! for bytes that don't decode.
 //!
-//! A range is an array of its two bounds, `null` for none. A digest is one
+//! A range is an array of its two bounds, `null` for none. A rank is an
+//! array of a name and an unsigned integer. A digest is one
 //! byte string: the count and the length in 8 bytes each and the hash in
 //! 16, most significant byte first.
 
@@ -79,7 +80,7 @@ fn none<T>() -> Option<T> {
 #[serde(rename_all = "kebab-case")]
 pub struct Asked<N, E> {
     range: Span<N>,
-    claim: Claimed<E>,
+    claim: Claimed<N, E>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cover: bool,
 }
@@ -87,11 +88,15 @@ pub struct Asked<N, E> {
 /// The form of a [`Claim`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Claimed<E> {
+pub enum Claimed<N, E> {
     /// [`Claim::Digest`].
     Digest(Sum),
     /// [`Claim::Items`].
     Entries(Vec<E>),
+    /// [`Claim::Ranks`].
+    Ranks(Vec<(N, u128)>),
+    /// [`Claim::Named`].
+    Named(Vec<(N, Option<u128>)>),
 }
 
 /// The form of a [`Reply`].
@@ -119,6 +124,8 @@ enum Holds<N, E> {
     Equal,
     Entries(Vec<E>),
     Lacks(Vec<E>),
+    Ranks(Vec<(N, u128)>),
+    Ranked(Vec<E>, Vec<N>),
     Parts(Vec<(Option<N>, Sum)>),
     Later,
 }
@@ -193,6 +200,10 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                         claim: match &a.claim {
                             Claim::Digest(d) => Claimed::Digest((*d).into()),
                             Claim::Items(items) => Claimed::Entries(entries(items)),
+                            Claim::Ranks(ranks) => Claimed::Ranks(rank_forms::<N, I>(ranks)),
+                            Claim::Named(named) => Claimed::Named(
+                                named.iter().map(|(n, r)| (I::name(n), *r)).collect(),
+                            ),
                         },
                         cover: a.cover,
                     })
@@ -238,6 +249,10 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                     let claim = match a.claim {
                         Claimed::Digest(d) => Claim::Digest(d.into()),
                         Claimed::Entries(e) => Claim::Items(read_entries(e, Some(&range))?),
+                        Claimed::Ranks(r) => Claim::Ranks(read_ranks::<N, I, _>(r, &range)?),
+                        Claimed::Named(named) => {
+                            Claim::Named(read_ranks::<N, I, _>(named, &range)?)
+                        }
                     };
                     let cover = a.cover;
                     Some(Ask {
@@ -255,6 +270,13 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                         Holds::Equal => Body::Equal,
                         Holds::Entries(e) => Body::Items(read_entries(e, Some(&range))?),
                         Holds::Lacks(e) => Body::Lacks(read_entries(e, Some(&range))?),
+                        Holds::Ranks(r) => Body::Ranks(read_ranks::<N, I, _>(r, &range)?),
+                        Holds::Ranked(e, wants) => {
+                            let lacks = read_entries(e, Some(&range))?;
+                            let wants: Vec<_> = wants.into_iter().map(|n| (n, ())).collect();
+                            let wants = read_ranks::<N, I, _>(wants, &range)?;
+                            Body::Ranked(lacks, wants.into_iter().map(|(n, _)| n).collect())
+                        }
                         // Whether they are in order is for the copy to say:
                         // it knows what it asked.
                         Holds::Parts(parts) => Body::Parts(
@@ -303,12 +325,34 @@ fn holds<N: Name, I: Encoded<N>>(body: &Body<N, I>) -> Holds<I::Name, I::Entry> 
         Body::Equal => Holds::Equal,
         Body::Items(items) => Holds::Entries(entries(items)),
         Body::Lacks(items) => Holds::Lacks(entries(items)),
+        Body::Ranks(ranks) => Holds::Ranks(rank_forms::<N, I>(ranks)),
+        Body::Ranked(items, wants) => {
+            Holds::Ranked(entries(items), wants.iter().map(I::name).collect())
+        }
         Body::Parts(parts) => {
             let part = |(from, d): &(Option<N>, Digest)| (from.as_ref().map(I::name), (*d).into());
             Holds::Parts(parts.iter().map(part).collect())
         }
         Body::Later => Holds::Later,
     }
+}
+
+fn rank_forms<N: Name, I: Encoded<N>>(ranks: &[(N, u128)]) -> Vec<(I::Name, u128)> {
+    ranks.iter().map(|(n, r)| (I::name(n), *r)).collect()
+}
+
+/// Names with ranks, in order and within `range`.
+fn read_ranks<N: Name, I: Encoded<N>, R>(
+    forms: Vec<(I::Name, R)>,
+    range: &Range<N>,
+) -> Option<Vec<(N, R)>> {
+    let ranks: Vec<(N, R)> = forms
+        .into_iter()
+        .map(|(n, r)| Some((I::read_name(n)?, r)))
+        .collect::<Option<_>>()?;
+    let placed =
+        ranks.iter().all(|(n, _)| range.contains(n)) && ranks.is_sorted_by(|a, b| a.0 < b.0);
+    placed.then_some(ranks)
 }
 
 /// A bound: nothing if its name can't be read, and no bound if it has none.

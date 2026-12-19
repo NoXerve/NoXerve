@@ -35,6 +35,9 @@
 //!   the end of all of it, however many others join or leave.
 //! - **Both get the join.** A comparison of the copies `x` and `y`, while
 //!   nobody writes to either, ends with `x ⊔ y` in both.
+//! - **Each item crosses once.** If the items of every name form a chain
+//!   and have ranks that weigh less than they do ([`Item::rank`]), such a
+//!   comparison sends no item to a copy that holds it, or more, already.
 //! - **Bounded.** A message weighs at most [`Limits::piece`], unless it
 //!   carries one item, or the names of one range, that weighs more. One
 //!   difference among `k` items is settled within `⌈log k⌉ + 1` questions,
@@ -48,7 +51,13 @@
 //! [`Reconciler`] is the state machine of one copy. It asks about ranges,
 //! each with the digest of what it holds there, or with the items
 //! themselves if they are few. The other copy answers with the items that
-//! are lacking, or with the digests of the parts it cut the range into. An
+//! are lacking, or with the digests of the parts it cut the range into.
+//! Where items have ranks, a few of them are named by rank instead of sent:
+//! the answer then carries the items the asker lacks and names those it
+//! holds more of, which the asker sends; or, to an asker that claimed a
+//! digest, it names its own by rank, and the asker sends what it holds more
+//! of and asks for the rest by its ranks of the names it was told. This
+//! takes one crossing more than sending the items. An
 //! **answer is a fact** about the copy that gave it: one that comes late,
 //! twice or unasked does no harm, whatever the asker did since. Two kinds,
 //! [`Body::Equal`] and [`Body::Lacks`], speak of what the asker claimed to
@@ -144,6 +153,15 @@ pub trait Item<N>: Clone + Debug + PartialEq {
     /// did not would differ for ever.
     fn counts(&self) -> bool {
         true
+    }
+
+    /// Its place among the items a name can hold, if those form a chain:
+    /// one is below another exactly when its rank is, and two are equal
+    /// exactly when their ranks are. Where a comparison comes down to a few
+    /// names, a copy then names its items by rank, and each item crosses
+    /// only toward the copy that lacks it.
+    fn rank(&self) -> Option<u128> {
+        None
     }
 }
 

@@ -12,7 +12,7 @@ use noxerve_replication::reconcile::{
 };
 use proptest::prelude::*;
 
-use crate::reconcile_net::{Copy, Long, Net, Write};
+use crate::reconcile_net::{Copy, Long, Net, Plant, Write};
 
 const NAMES: u64 = 60;
 
@@ -32,6 +32,37 @@ fn pair() -> impl Strategy<Value = (Items, Items)> {
         let with = |x: Items| base.clone().into_iter().chain(x).collect();
         (with(a), with(b))
     })
+}
+
+/// Two contents that share most items, of items that weigh more than their
+/// ranks.
+fn heavy_pair() -> impl Strategy<Value = (Items, Items)> {
+    let heavy = || {
+        let write = (0u64..4, 40u64..120).prop_map(|(version, weight)| Write { version, weight });
+        prop::collection::btree_map(0..NAMES, write, 0..20)
+    };
+    (heavy(), heavy(), heavy()).prop_map(|(base, a, b)| {
+        let with = |x: Items| base.clone().into_iter().chain(x).collect();
+        (with(a), with(b))
+    })
+}
+
+/// Two whole copies compare until they hold the same. Returns whether they
+/// do, and how many items crossed toward a copy that held them already.
+fn compared_whole((x, y): &(Items, Items), limits: Limits, seed: u64, plant: Plant) -> (bool, u64) {
+    let mut rng = Rng::new(seed);
+    let mut net = Net::default();
+    net.plant = plant;
+    net.found(1, limits, x);
+    net.found(2, limits, y);
+    for _ in 0..20 {
+        if net.items(1) == net.items(2) {
+            break;
+        }
+        net.compare(1, 2, true);
+        net.run(&mut rng);
+    }
+    (net.items(1) == net.items(2), net.sent.in_vain)
 }
 
 fn limits() -> impl Strategy<Value = Limits> {
@@ -128,6 +159,24 @@ proptest! {
 proptest! {
     // Each case runs whole exchanges.
     #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Every item crosses at most once, toward the copy that lacks it: two
+    /// copies whose items form a chain, and weigh more than their ranks,
+    /// come to hold the same, and no item reaches a copy that held it, or
+    /// more, already.
+    #[test]
+    fn between_chains_an_item_crosses_only_toward_a_copy_that_lacks_it(
+        pair in heavy_pair(),
+        parts in 2usize..5,
+        eager in 0u64..400,
+        piece in 300u64..900,
+        seed: u64,
+    ) {
+        let limits = Limits { parts, eager, piece, ..Limits::default() };
+        let (same, in_vain) = compared_whole(&pair, limits, seed, Plant::None);
+        prop_assert!(same);
+        prop_assert_eq!(in_vain, 0);
+    }
 
     /// Covered: at every step of a catch-up from several sources, one of
     /// which crashes and one of whose links closes, a worker holds at least
@@ -460,10 +509,16 @@ fn held() -> impl Strategy<Value = Vec<(u64, Write)>> {
     prop::collection::vec((0u64..12, write()), 0..4)
 }
 
+fn ranks() -> impl Strategy<Value = Vec<(u64, u128)>> {
+    prop::collection::vec((0u64..12, 0u128..8), 0..4)
+}
+
 fn message() -> impl Strategy<Value = Message<u64, Write>> {
     let claim = prop_oneof![
         digest().prop_map(Claim::Digest),
-        held().prop_map(Claim::Items)
+        held().prop_map(Claim::Items),
+        ranks().prop_map(Claim::Ranks),
+        prop::collection::vec((0u64..12, prop::option::of(0u128..8)), 0..4).prop_map(Claim::Named),
     ];
     let ask = (range(), claim, any::<bool>()).prop_map(|(range, claim, cover)| Ask {
         range,
@@ -476,6 +531,8 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
         Just(Body::Later),
         held().prop_map(Body::Items),
         held().prop_map(Body::Lacks),
+        ranks().prop_map(Body::Ranks),
+        (held(), prop::collection::vec(0u64..12, 0..3)).prop_map(|(h, w)| Body::Ranked(h, w)),
         parts.prop_map(Body::Parts),
     ];
     let covers = prop::sample::select(vec![Cover::No, Cover::MayLack, Cover::Yes]);
@@ -529,4 +586,25 @@ proptest! {
         prop_assert_eq!(law::determinism(build, &inputs), Ok(()));
         prop_assert_eq!(law::whole_state(build(), &inputs), Ok(()));
     }
+}
+
+/// The law above finds a planted bug: answers that carry the items the
+/// asker holds as well.
+#[test]
+fn sending_equal_items_breaks_the_law() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let found = (0..64).any(|seed| {
+        let pair = heavy_pair()
+            .new_tree(&mut runner)
+            .expect("a pair")
+            .current();
+        let limits = Limits {
+            eager: 400,
+            ..Limits::default()
+        };
+        let (same, in_vain) = compared_whole(&pair, limits, seed, Plant::EqualItems);
+        !same || in_vain > 0
+    });
+    assert!(found, "no case sent an equal item");
 }
