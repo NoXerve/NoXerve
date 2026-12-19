@@ -1,0 +1,468 @@
+//! Tests of the deciders over scripted orders: the four orders in which a
+//! first set that was only guessed came back, and the rules of the moves.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use super::seats::{Around, Plan, Seats, bound};
+use super::*;
+
+const ME: (WorkerId, Incarnation) = (90, 1);
+
+/// Workers, each with what it knows of one part, and those that are cut off.
+struct Net {
+    deciders: BTreeMap<WorkerId, Decider>,
+    cut: BTreeSet<WorkerId>,
+    op: u64,
+}
+
+fn k() -> Name {
+    b"k".to_vec()
+}
+
+impl Net {
+    /// Workers 1 to `n`, of which `first` decide.
+    fn new(n: u64, first: &[WorkerId]) -> Self {
+        let deciders = Deciders::new(0, first.iter().copied());
+        let of = |w: WorkerId| {
+            let place = match deciders.holds(w) {
+                true => Place::Held(Held {
+                    deciders: deciders.clone(),
+                    ..Held::default()
+                }),
+                false => Place::None,
+            };
+            let recovered = Vec::new();
+            (w, Decider::from_durable(w, 1, Durable { place, recovered }))
+        };
+        Self {
+            deciders: (1..=n).map(of).collect(),
+            cut: BTreeSet::new(),
+            op: 0,
+        }
+    }
+
+    fn op(&mut self) -> u64 {
+        self.op += 1;
+        self.op
+    }
+
+    /// Delivers `out` and all that follows, until nothing is in flight.
+    fn run(&mut self, mut out: Outgoing, mut take: impl FnMut(WorkerId, Reply) -> Outgoing) {
+        while !out.is_empty() {
+            let mut next = Vec::new();
+            for (to, request) in out {
+                if !self.cut.contains(&to) {
+                    let decider = self.deciders.get_mut(&to).expect("a worker");
+                    next.extend(take(to, decider.handle(ME.0, request)));
+                }
+            }
+            out = next;
+        }
+    }
+
+    fn propose(&mut self, from: &Deciders, set: &[WorkerId]) -> Decision {
+        let op = self.op();
+        let set = set.iter().copied();
+        let (mut d, out) = Decision::propose(ME, op, from.clone(), k(), set);
+        self.run(out, |w, reply| d.handle(w, reply));
+        d
+    }
+
+    /// A proposer on worker `by` has every decider promise, and then only
+    /// `voter` vote for `set`: it stops there.
+    fn lone_vote(&mut self, by: WorkerId, from: &Deciders, voter: WorkerId, set: &[WorkerId]) {
+        let op = self.op();
+        let set = set.iter().copied();
+        let (mut d, mut out) = Decision::propose((by, 1), op, from.clone(), k(), set);
+        while !out.is_empty() {
+            let mut next = Vec::new();
+            for (to, request) in out {
+                let accept = matches!(request.ask, Ask::Accept { .. });
+                let decider = self.deciders.get_mut(&to).expect("a worker");
+                if !accept {
+                    next.extend(d.handle(to, decider.handle(by, request)));
+                } else if to == voter {
+                    assert_eq!(decider.handle(by, request).answer, Answer::Accepted);
+                }
+            }
+            out = next;
+        }
+        assert_eq!(d.outcome(), None, "it was not decided");
+    }
+
+    /// As [`lone_vote`](Self::lone_vote), while `out` is cut off.
+    fn vote_without(
+        &mut self,
+        by: WorkerId,
+        from: &Deciders,
+        out: WorkerId,
+        voter: WorkerId,
+        set: &[WorkerId],
+    ) {
+        let away = self.deciders.remove(&out).expect("a worker");
+        let stand_in = Decider::recovering(out, away.incarnation());
+        self.deciders.insert(out, stand_in);
+        self.lone_vote(by, from, voter, set);
+        self.deciders.insert(out, away);
+    }
+
+    /// Who voted for a set, and for which.
+    fn votes(&self) -> Vec<(WorkerId, Vec<WorkerId>)> {
+        let vote = |d: &Decider| d.held()?.table.0.get(&k())?.vote.clone();
+        let all = self.deciders.iter();
+        all.filter_map(|(&w, d)| Some((w, vote(d)?.set))).collect()
+    }
+
+    fn find(&mut self, from: &Deciders) -> Option<Outcome> {
+        let op = self.op();
+        let (mut d, out) = Decision::find(ME, op, from.clone(), k());
+        self.run(out, |w, reply| d.handle(w, reply));
+        d.outcome().cloned()
+    }
+
+    fn mover(&mut self, from: &Deciders, to: &[WorkerId]) -> Move {
+        let op = self.op();
+        let plan = Plan {
+            to: to.to_vec(),
+            must: true,
+        };
+        let (mut m, out) = Move::start(ME, op, from.clone(), plan);
+        self.run(out, |w, reply| m.handle(w, reply));
+        m
+    }
+
+    fn moves(&mut self, from: &Deciders, to: &[WorkerId]) -> Deciders {
+        let m = self.mover(from, to);
+        m.done().expect("the move completes").clone()
+    }
+
+    /// Worker `w` loses its state and reads the others, starting from
+    /// `known`. Returns whether it recovered.
+    fn lose(&mut self, w: WorkerId, known: &Deciders) -> bool {
+        let incarnation = self.deciders[&w].incarnation() + 1;
+        self.deciders.insert(w, Decider::recovering(w, incarnation));
+        let op = self.op();
+        let (mut r, mut out) = Recovery::lost((w, incarnation), op, known.clone());
+        while !out.is_empty() {
+            let mut next = Vec::new();
+            for (to, request) in out {
+                if !self.cut.contains(&to) {
+                    let decider = self.deciders.get_mut(&to).expect("a worker");
+                    next.extend(r.handle(to, decider.handle(w, request)));
+                }
+            }
+            out = next;
+        }
+        let found = r.done().cloned();
+        if let Some(found) = &found {
+            let decider = self.deciders.get_mut(&w).expect("a worker");
+            decider.recover(found.clone());
+        }
+        found.is_some()
+    }
+}
+
+fn first(set: &[WorkerId]) -> Option<Outcome> {
+    Some(Outcome::First {
+        first: set.to_vec(),
+        newest: None,
+    })
+}
+
+fn at(number: u64, members: &[WorkerId]) -> Deciders {
+    Deciders::new(number, members.iter().copied())
+}
+
+#[test]
+fn a_name_has_one_first_set() {
+    let mut net = Net::new(3, &[1, 2, 3]);
+    let d = at(0, &[1, 2, 3]);
+    assert_eq!(net.find(&d), Some(Outcome::Never));
+    assert_eq!(
+        net.propose(&d, &[7, 5, 5]).outcome().cloned(),
+        first(&[5, 7])
+    );
+    assert_eq!(net.propose(&d, &[8]).outcome().cloned(), first(&[5, 7]));
+    assert_eq!(net.find(&d), first(&[5, 7]));
+}
+
+#[test]
+fn a_read_of_a_name_never_used_leaves_nothing() {
+    let mut net = Net::new(1, &[1]);
+    net.find(&at(0, &[1]));
+    let held = net.deciders[&1].held().expect("it decides");
+    assert!(held.table.0.is_empty());
+}
+
+/// The growth that revived a first set: worker 1 alone voted for it, and
+/// the part then moved to deciders among which two know nothing of it.
+#[test]
+fn a_lone_vote_goes_with_the_part() {
+    let mut net = Net::new(4, &[1, 2]);
+    net.lone_vote(80, &at(0, &[1, 2]), 1, &[1, 2]);
+    assert_eq!(net.votes(), [(1, vec![1, 2])]);
+    let next = net.moves(&at(0, &[1, 2]), &[1, 3, 4]);
+    assert_eq!(next, at(1, &[1, 3, 4]));
+    net.cut.insert(1);
+    let d = net.propose(&next, &[3, 4]);
+    assert_eq!(d.outcome().cloned(), first(&[1, 2]), "the vote was carried");
+}
+
+/// The recovery that revived a first set: worker 1 alone voted for it, and
+/// the others decided another while worker 1 was cut off.
+#[test]
+fn a_recovery_does_not_complete_a_lone_vote() {
+    let mut net = Net::new(3, &[1, 2, 3]);
+    let d = at(0, &[1, 2, 3]);
+    net.lone_vote(80, &d, 1, &[1]);
+    net.cut = [1].into();
+    assert_eq!(net.propose(&d, &[2, 3]).outcome().cloned(), first(&[2, 3]));
+    assert!(!net.lose(2, &d), "only worker 3 answers");
+    net.cut.clear();
+    assert!(net.lose(2, &d));
+    net.cut.insert(3);
+    assert_eq!(net.find(&d), first(&[2, 3]));
+}
+
+/// The stray pins that blocked a key for ever: each decider voted for
+/// another set.
+#[test]
+fn three_lone_votes_block_nothing() {
+    let mut net = Net::new(3, &[1, 2, 3]);
+    let d = at(0, &[1, 2, 3]);
+    // Each proposer hears of no vote before its own: the deciders that
+    // voted are cut off from the next. So the second and third differ from
+    // the first only where the prepare misses them.
+    net.lone_vote(80, &d, 1, &[1]);
+    net.vote_without(81, &d, 1, 2, &[2]);
+    net.vote_without(82, &d, 2, 3, &[2]);
+    assert_eq!(net.votes().len(), 3);
+    let d = net.propose(&d, &[9]);
+    assert!(matches!(d.outcome(), Some(Outcome::First { .. })));
+}
+
+#[test]
+fn a_move_whose_mover_is_gone_is_completed_by_any_worker() {
+    let mut net = Net::new(4, &[1, 2]);
+    let d = at(0, &[1, 2]);
+    net.propose(&d, &[2]);
+    // It seals, and never installs.
+    net.cut.insert(3);
+    net.cut.insert(4);
+    let op = net.op();
+    let ballot = Ballot {
+        round: 1,
+        worker: 70,
+        ..Ballot::default()
+    };
+    let table = net.deciders[&1].held().unwrap().table.clone();
+    let seal = Seal {
+        ballot,
+        to: vec![3, 4],
+        table,
+    };
+    for w in [1, 2] {
+        let request = Request {
+            id: RequestId {
+                op,
+                ..RequestId::default()
+            },
+            deciders: d.clone(),
+            ask: Ask::Seal(seal.clone()),
+        };
+        let reply = net.deciders.get_mut(&w).unwrap().handle(70, request);
+        assert_eq!(reply.answer, Answer::Sealed);
+    }
+    net.cut.clear();
+    let other = b"other".to_vec();
+    let op = net.op();
+    let (mut p, out) = Decision::propose(ME, op, d.clone(), other, [1]);
+    net.run(out, |w, reply| p.handle(w, reply));
+    assert!(p.is_blocked(), "the part is moving");
+    let op = net.op();
+    let (mut m, out) = Move::complete(ME, op, d.clone());
+    net.run(out, |w, reply| m.handle(w, reply));
+    assert_eq!(m.done(), Some(&at(1, &[3, 4])));
+    let out = p.retarget(&at(1, &[3, 4]));
+    net.run(out, |w, reply| p.handle(w, reply));
+    assert!(p.outcome().is_some());
+    assert_eq!(net.deciders[&1].place(), &Place::Moved(at(1, &[3, 4])));
+    assert_eq!(net.find(&d), first(&[2]), "the old deciders name the new");
+}
+
+/// One of two leaves in good order: the other decides alone. The last one
+/// has nobody to hand the part to.
+#[test]
+fn a_leave_takes_the_seat_with_it() {
+    let mut net = Net::new(2, &[1, 2]);
+    let d = at(0, &[1, 2]);
+    net.propose(&d, &[1, 2]);
+    let next = net.moves(&d, &[1]);
+    net.cut.insert(2);
+    assert_eq!(net.find(&next), first(&[1, 2]));
+    let fresh = Decision::propose(ME, 99, next.clone(), b"new".to_vec(), [1]);
+    let (mut p, out) = fresh;
+    net.run(out, |w, reply| p.handle(w, reply));
+    assert!(p.outcome().is_some(), "the last one uses a new name");
+}
+
+#[test]
+fn a_decider_that_was_installed_and_lost_its_state_does_not_go_back() {
+    let mut net = Net::new(3, &[1, 2]);
+    let d = at(0, &[1, 2]);
+    // The install reaches 1 and 3, not 2.
+    let m = net.mover(&d, &[1, 2, 3]);
+    let next = m.done().unwrap().clone();
+    let stale = Place::Held(Held {
+        deciders: d.clone(),
+        sealed: Some(Seal {
+            ballot: Ballot {
+                round: 1,
+                ..Ballot::default()
+            },
+            to: next.members.clone(),
+            table: Table::default(),
+        }),
+        ..Held::default()
+    });
+    let recovered = Vec::new();
+    let place = stale;
+    net.deciders
+        .insert(2, Decider::from_durable(2, 1, Durable { place, recovered }));
+    net.cut.insert(2);
+    assert_eq!(net.propose(&next, &[3]).outcome().cloned(), first(&[3]));
+    net.cut.clear();
+    // It hears of the old deciders only, and finds the new ones by the seal.
+    assert!(net.lose(1, &d));
+    assert_eq!(net.deciders[&1].held().map(|h| &h.deciders), Some(&next));
+    net.cut.insert(3);
+    // 2 missed the install, and takes it from 1.
+    let (mut r, out) = Recovery::behind((2, 1), 50, next.clone());
+    net.run(out, |w, reply| r.handle(w, reply));
+    let found = r.done().expect("one answer is enough").clone();
+    net.deciders.get_mut(&2).unwrap().recover(found);
+    assert_eq!(net.find(&next), first(&[3]));
+}
+
+#[test]
+fn the_newest_report_wins() {
+    let mut net = Net::new(4, &[1, 2, 3]);
+    let d = at(0, &[1, 2, 3]);
+    net.propose(&d, &[1]);
+    for moves in [2, 1] {
+        let newest = Newest {
+            moves,
+            set: vec![moves, 9],
+        };
+        let op = net.op();
+        let (mut r, out) = Decision::report(ME, op, d.clone(), k(), [1], newest);
+        net.run(out, |w, reply| r.handle(w, reply));
+        assert_eq!(r.outcome(), Some(&Outcome::Reported));
+    }
+    let next = net.moves(&d, &[1, 2, 4]);
+    let Some(Outcome::First { first, newest }) = net.find(&next) else {
+        panic!("it is decided")
+    };
+    assert_eq!(first, [1]);
+    assert_eq!(newest.map(|n| n.set), Some(vec![2, 9]));
+}
+
+#[test]
+fn a_replayed_run_takes_the_same_steps() {
+    let inputs = |w| {
+        let d = at(0, &[1]);
+        let (_, out) = Decision::propose((w, 1), 1, d, k(), [w]);
+        let of = move |(_, request)| DeciderInput { from: w, request };
+        out.into_iter().map(of)
+    };
+    let all: Vec<_> = inputs(5).chain(inputs(6)).collect();
+    let run = |d: &mut Decider| noxerve_machine::run(d, all.clone());
+    let (mut a, mut b) = (Decider::founding(1, 1), Decider::founding(1, 1));
+    assert_eq!(run(&mut a), run(&mut b));
+}
+
+fn parts(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).unwrap()
+}
+
+#[test]
+fn doubling_the_parts_splits_each_in_two() {
+    for i in 0..500u32 {
+        let name = i.to_be_bytes();
+        let (one, two) = (part_of(&name, parts(64)), part_of(&name, parts(128)));
+        assert!(two == one || two == one + 64);
+    }
+}
+
+#[test]
+fn the_bound_is_below_twice_the_mean() {
+    for n in 3..6_000usize {
+        let seats = 3 * 1024;
+        assert!(bound(parts(1024), n) * n >= seats, "there is room for all");
+        assert!(bound(parts(1024), n) * n < 2 * seats, "{n}");
+    }
+}
+
+#[test]
+fn a_seat_is_planned_in_the_order_of_the_rules() {
+    let none = BTreeSet::new();
+    let gone = BTreeSet::from([3]);
+    let mut seats = Seats::new(1, parts(4));
+    for p in 0..4 {
+        seats.settled(p, &at(0, &[1, 2, 3]));
+    }
+    let around = |ranked, gone| Around {
+        ranked,
+        gone,
+        refused: &none,
+    };
+    let plan = |s: &Seats, part, d: &Deciders, a, load: usize| {
+        let plan = s.plan(part, d, a, |_| load);
+        plan.map(|p| (p.to, p.must))
+    };
+    let three = at(0, &[1, 2, 3]);
+    // Nothing to do; a decider gone without anyone to take its seat.
+    assert_eq!(plan(&seats, 0, &three, around(&[1, 2, 3], &none), 0), None);
+    assert_eq!(plan(&seats, 0, &three, around(&[1, 2], &gone), 0), None);
+    // With one, also if it has no room.
+    let four = [4, 1, 2];
+    let to = Some((vec![1, 2, 4], false));
+    assert_eq!(plan(&seats, 0, &three, around(&four, &gone), 0), to);
+    let to = Some((vec![1, 2, 4], true));
+    assert_eq!(plan(&seats, 0, &three, around(&four, &gone), 9), to);
+    // Fewer than three, and a worker to add.
+    let to = Some((vec![1, 2, 4], false));
+    assert_eq!(
+        plan(&seats, 0, &at(0, &[1, 2]), around(&four, &none), 0),
+        to
+    );
+    // Four seats where three are enough: the last part is given away.
+    let all = [4, 3, 2, 1];
+    assert_eq!(plan(&seats, 0, &three, around(&all, &none), 0), None);
+    let to = Some((vec![2, 3, 4], false));
+    assert_eq!(plan(&seats, 3, &three, around(&all, &none), 0), to);
+    assert_eq!(plan(&seats, 3, &three, around(&all, &none), 3), None);
+    // It leaves: with someone to follow, and without.
+    seats.leave();
+    let to = Some((vec![2, 3], false));
+    assert_eq!(plan(&seats, 0, &three, around(&[2, 3], &none), 0), to);
+    assert_eq!(plan(&seats, 0, &at(0, &[1]), around(&[], &none), 0), None);
+    let to = Some((vec![4], true));
+    assert_eq!(plan(&seats, 0, &at(0, &[1]), around(&[4], &none), 12), to);
+}
+
+#[test]
+fn a_worker_counts_the_seats_it_agreed_to() {
+    let mut seats = Seats::new(1, parts(4));
+    // Among twelve workers each has one seat.
+    assert!(seats.takes(0, 5, false, 12));
+    assert!(seats.takes(0, 5, false, 12), "asked again");
+    assert!(!seats.takes(1, 0, false, 12));
+    assert!(seats.takes(1, 0, true, 12), "nobody else has room");
+    seats.settled(0, &at(6, &[2, 3, 4]));
+    seats.settled(1, &at(1, &[2, 3, 4]));
+    assert!(seats.takes(2, 0, false, 12));
+    seats.leave();
+    assert!(!seats.takes(3, 0, true, 12) && seats.is_vacated());
+}

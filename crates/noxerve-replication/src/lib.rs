@@ -16,6 +16,8 @@
 //!   unique and ordered in real time: the epochs that fence registers.
 //! - [`hold`]: leaderless quorum. A hold held by a majority of voters,
 //!   fenced by epochs, succession by placement and planned handover.
+//! - [`parts`]: leaderless consensus. The first set of every register key
+//!   and hold, decided once by the deciders of its part.
 //! - [`watch`]: read-only replicas of a projection of `map` or `log`
 //!   state, fed by optimal deltas from any replica, with portable cursors.
 //!
@@ -53,6 +55,7 @@ pub mod log;
 pub mod machine;
 pub mod map;
 pub mod partition;
+pub mod parts;
 pub mod query;
 pub mod register;
 pub mod sets;
