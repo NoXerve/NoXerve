@@ -33,7 +33,8 @@ pub enum Input<N, I> {
     /// A round of the worker's loop.
     Round,
     /// Compares a range with another worker's copy. Ignored while an
-    /// exchange with it is under way.
+    /// exchange that this copy asks in is under way with any: two at once
+    /// could bring the same item twice. Answering others doesn't count.
     Compare {
         /// The other worker.
         with: WorkerId,
@@ -890,7 +891,7 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
                 range,
                 differs,
             } => {
-                if !self.peers.contains_key(&with) {
+                if self.is_idle() && !self.peers.contains_key(&with) {
                     if differs {
                         let peer = self.peers.entry(with).or_default();
                         peer.tasks.push_back(Task::new(range, None));
