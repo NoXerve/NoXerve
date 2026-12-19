@@ -1,7 +1,7 @@
 //! Model checks of reconciliation with Stateright, over the real state
 //! machine: every order of every message between whole copies that compare,
 //! and between joining workers and their sources, with closed links,
-//! crashes and writes; and eight planted bugs, each of which must be found
+//! crashes and writes; and nine planted bugs, each of which must be found
 //! by the property that names its harm.
 //!
 //! `NOXERVE_MODEL_FAULTS` at 1 or more (the nightly run) adds a fault to the
@@ -13,17 +13,19 @@ use std::time::Instant;
 use noxerve_check::reconcile_model::{Action, ReconcileModel, ReconcileMutant, World, alive, dead};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
-const SAFETY: [&str; 6] = [
+const SAFETY: [&str; 7] = [
     "a covered name lacks nothing old",
     "nobody says too early what it may lack",
     "a write is newer than what the group held",
     "every joining worker ends whole",
     "no program waits for ever",
     "all copies end with the same",
+    "no doubt outlasts a copy without one",
 ];
 
 const KEPT: &str = "a source keeps a question";
 const MAY_LACK: &str = "a copy says what it may lack";
+const DOUBT_ENDS: &str = "a doubt ends";
 const WRITES: &str = "a program writes";
 
 fn more_faults() -> u8 {
@@ -43,17 +45,31 @@ fn trace(path: Path<World, Action>) -> String {
     steps.collect()
 }
 
-/// Explores `m` in full: no safety property fails, and these happen.
-fn holds(name: &str, m: ReconcileModel, reached: &[&'static str]) {
-    let start = Instant::now();
+/// The shortest way to break `property`, if there is one.
+fn shortest(m: ReconcileModel, property: &'static str) -> (Option<Path<World, Action>>, usize) {
     let checker = m
         .checker()
         .threads(threads())
-        .finish_when(HasDiscoveries::AnyFailures)
+        .finish_when(HasDiscoveries::AnyOf([property].into()))
         .spawn_bfs()
         .join();
+    (checker.discovery(property), checker.unique_state_count())
+}
+
+/// Explores `m` in full: no safety property fails, and these happen. Depth
+/// first, which keeps far fewer states in memory.
+fn holds(name: &str, m: ReconcileModel, reached: &[&'static str]) {
+    let start = Instant::now();
+    let checker = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .finish_when(HasDiscoveries::AnyFailures)
+        .spawn_dfs()
+        .join();
     for property in SAFETY {
-        if let Some(path) = checker.discovery(property) {
+        if checker.discovery(property).is_some() {
+            let path = shortest(m, property).0.expect("it was found");
             panic!("{name}: {property}: counterexample\n{}", trace(path));
         }
     }
@@ -73,21 +89,10 @@ fn holds(name: &str, m: ReconcileModel, reached: &[&'static str]) {
 /// The planted bug breaks `property`.
 fn finds(mut m: ReconcileModel, mutant: ReconcileMutant, property: &'static str) {
     m.mutant = mutant;
-    let checker = m
-        .checker()
-        .threads(threads())
-        .finish_when(HasDiscoveries::AnyOf([property].into()))
-        .spawn_bfs()
-        .join();
-    let path = checker.discovery(property);
-    let steps = path
-        .unwrap_or_else(|| panic!("{mutant:?} was not found"))
-        .into_vec()
-        .len();
-    println!(
-        "{mutant:?}: found in {steps} steps, {} states",
-        checker.unique_state_count()
-    );
+    let (path, states) = shortest(m, property);
+    let path = path.unwrap_or_else(|| panic!("{mutant:?} was not found"));
+    let steps = path.into_vec().len();
+    println!("{mutant:?}: found in {steps} steps, {states} states");
 }
 
 /// Three whole copies that differ: one lacks a name, one holds an older
@@ -101,6 +106,7 @@ fn comparing(differs: bool) -> ReconcileModel {
         ],
         joining: vec![],
         faults: 0,
+        returns: false,
         writes: 0,
         compare: Some(differs),
         mutant: ReconcileMutant::None,
@@ -121,6 +127,7 @@ fn joining(two: bool, faults: u8, writes: u8) -> ReconcileModel {
         ],
         joining,
         faults,
+        returns: false,
         writes,
         compare: None,
         mutant: ReconcileMutant::None,
@@ -157,6 +164,22 @@ fn joining_and_comparing_at_once_is_safe() {
     holds("joining and comparing, one write", m, &[WRITES]);
 }
 
+/// One whole copy that is cut off and returns, and one or two workers that
+/// join, the second with the first as a source.
+fn returning(two: bool) -> ReconcileModel {
+    let mut m = joining(two, 1, 0);
+    m.whole.truncate(1);
+    m.joining[0].1 = vec![1];
+    m.returns = true;
+    m.compare = Some(false);
+    m
+}
+
+#[test]
+fn a_member_that_returns_ends_every_doubt() {
+    holds("a member returns", returning(true), &[MAY_LACK, DOUBT_ENDS]);
+}
+
 #[test]
 fn every_planted_bug_is_found() {
     use ReconcileMutant::*;
@@ -179,6 +202,11 @@ fn every_planted_bug_is_found() {
         joining(true, 2, 0),
         DoubtUnsaid,
         "a covered name lacks nothing old",
+    );
+    finds(
+        returning(false),
+        ReturnDoubted,
+        "no doubt outlasts a copy without one",
     );
     finds(
         joining(true, 2, 0),

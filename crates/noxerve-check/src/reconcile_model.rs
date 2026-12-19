@@ -8,7 +8,8 @@
 //! - **Network.** A link delivers in order, and which link delivers next is
 //!   free, so every interleaving is explored. A link can close: what was
 //!   on it is lost, and each side hears of it at some later step. A worker
-//!   can crash, which every other one hears at some later step.
+//!   can crash, which every other one hears at some later step. In some
+//!   runs it was cut off instead, and returns with its copy.
 //! - **The program** of a joining worker may write a name. It waits until
 //!   the name is covered, then writes a version above the one it finds.
 //! - **Comparisons.** Once a worker has nothing under way, it compares with
@@ -23,10 +24,11 @@
 //! - always: it says so only once all its listed members are gone;
 //! - always: what its program writes is newer than what the group held;
 //! - in every state where nothing more can happen: every joining worker is
-//!   whole, no program waits, and all copies hold the same, with nothing
-//!   dead alive again;
-//! - sometimes: a source keeps a question for later, a copy says what it
-//!   may lack, and a program writes (the model is not vacuous).
+//!   whole, no program waits, all copies hold the same, with nothing dead
+//!   alive again, and none may lack items if one lacks nothing;
+//! - sometimes: a source keeps a question for later, a copy says that it
+//!   may lack items and that it lacks nothing any more, and a program
+//!   writes (the model is not vacuous).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -50,6 +52,8 @@ pub enum ReconcileMutant {
     FalseCover,
     /// A copy that may lack items does not tell those that take them from it.
     DoubtUnsaid,
+    /// A member that returned says that it may lack items too.
+    ReturnDoubted,
     /// A worker takes what it asked of a source as covered when that source
     /// is gone.
     CoverOfTheGone,
@@ -138,12 +142,14 @@ struct Node {
     copy: Copy,
     /// It joined, and did not start whole.
     joined: bool,
-    /// It said that it may lack something.
+    /// It said that it may lack something, and not yet that it does not.
     may_lack: bool,
     /// A link closed, and no round came since.
     closed: bool,
     /// The name its program waits to write.
     writes: Option<u64>,
+    /// It was cut off, and returned.
+    returned: bool,
 }
 
 /// A state of the model.
@@ -151,12 +157,15 @@ struct Node {
 pub struct World {
     nodes: BTreeMap<WorkerId, Node>,
     links: BTreeMap<(WorkerId, WorkerId), VecDeque<Frame>>,
+    /// Workers that are cut off, and will return.
+    away: BTreeMap<WorkerId, Node>,
     /// Pairs that compared since either last changed.
     compared: Vec<(WorkerId, WorkerId)>,
     faults: u8,
     writes: u8,
     /// What happened so far.
     kept_for_later: bool,
+    doubt_ended: bool,
     said_too_early: bool,
     wrote: bool,
     wrote_below: bool,
@@ -171,6 +180,8 @@ pub enum Action {
     Close(WorkerId, WorkerId),
     /// A worker crashes.
     Crash(WorkerId),
+    /// A worker that was cut off returns with its copy.
+    Return(WorkerId),
     /// A round, after a link closed.
     Round(WorkerId),
     /// The program of a joining worker is to write a name.
@@ -188,6 +199,8 @@ pub struct ReconcileModel {
     pub joining: Vec<(WorkerId, Vec<WorkerId>)>,
     /// Links that close, and whole workers that crash.
     pub faults: u8,
+    /// A whole worker does not crash, but is cut off and returns.
+    pub returns: bool,
     /// Names that programs of joining workers write.
     pub writes: u8,
     /// Whether the copies compare, and whether they know that they differ.
@@ -224,8 +237,9 @@ impl ReconcileModel {
         }
     }
 
-    /// What the planted bug makes of a message of `copy`.
-    fn mutate(&self, copy: &Copy, message: Message<u64, Record>) -> Message<u64, Record> {
+    /// What the planted bug makes of a message of `node`.
+    fn mutate(&self, node: &Node, message: Message<u64, Record>) -> Message<u64, Record> {
+        let doubted = self.mutant == ReconcileMutant::ReturnDoubted && node.returned;
         let keep = |items: &mut Vec<(u64, Record)>| {
             if self.mutant == ReconcileMutant::DeadLeftOut {
                 items.retain(|(_, r)| !r.dead);
@@ -247,12 +261,15 @@ impl ReconcileModel {
             Message::Answer(mut replies) => {
                 for r in &mut replies {
                     if self.mutant == ReconcileMutant::FalseCover && r.body == Body::Later {
-                        let held = copy.content().iter(&r.range);
+                        let held = node.copy.content().iter(&r.range);
                         r.body = Body::Lacks(held.map(|(n, i)| (*n, i.clone())).collect());
                         r.covers = Cover::Yes;
                     }
                     if self.mutant == ReconcileMutant::DoubtUnsaid && r.covers == Cover::MayLack {
                         r.covers = Cover::Yes;
+                    }
+                    if doubted && r.covers == Cover::Yes {
+                        r.covers = Cover::MayLack;
                     }
                     if let Body::Items(items) | Body::Lacks(items) = &mut r.body {
                         keep(items);
@@ -263,6 +280,9 @@ impl ReconcileModel {
                 }
                 Message::Answer(replies)
             }
+            Message::Compare(range, digest, _) if doubted => {
+                Message::Compare(range, digest, Some(Range::all()))
+            }
             m => m,
         }
     }
@@ -272,11 +292,15 @@ impl ReconcileModel {
         let Some(node) = w.nodes.get_mut(&id) else {
             return;
         };
+        let doubtful = node.copy.doubtful().clone();
         node.copy.step(input, &mut out);
+        if doubtful != *node.copy.doubtful() {
+            w.compared.retain(|(a, b)| *a != id && *b != id);
+        }
         for o in out {
             match o {
                 Output::Send(to, message) => {
-                    let message = self.mutate(&w.nodes[&id].copy, message);
+                    let message = self.mutate(&w.nodes[&id], message);
                     if let Message::Answer(replies) = &message {
                         w.kept_for_later |= replies.iter().any(|r| r.body == Body::Later);
                     }
@@ -295,8 +319,14 @@ impl ReconcileModel {
                     if let Cause::Gone(_) = cause {
                         let listed = self.joining.iter().find(|(j, _)| *j == id);
                         let (_, listed) = listed.expect("only a joining worker says so");
-                        w.said_too_early |= listed.iter().any(|l| w.nodes.contains_key(l));
+                        // One that returned was gone for a while.
+                        let left = |l| w.nodes.get(l).is_some_and(|n| !n.returned);
+                        w.said_too_early |= listed.iter().any(left);
                     }
+                }
+                Output::LacksNothing => {
+                    w.nodes.get_mut(&id).expect("it stepped").may_lack = false;
+                    w.doubt_ended = true;
                 }
                 Output::Covered(name) => self.write(w, id, name),
                 Output::Unavailable(_) | Output::Whole => {}
@@ -371,10 +401,12 @@ impl Model for ReconcileModel {
         let mut w = World {
             nodes: BTreeMap::new(),
             links: BTreeMap::new(),
+            away: BTreeMap::new(),
             compared: Vec::new(),
             faults: self.faults,
             writes: self.writes,
             kept_for_later: false,
+            doubt_ended: false,
             said_too_early: false,
             wrote: false,
             wrote_below: false,
@@ -385,6 +417,7 @@ impl Model for ReconcileModel {
             may_lack: false,
             closed: false,
             writes: None,
+            returned: false,
         };
         for (id, items) in &self.whole {
             w.nodes.insert(*id, node(Copy::founded(limits()), false));
@@ -423,6 +456,12 @@ impl Model for ReconcileModel {
                 actions.extend([1, 2, 3].map(|name| Action::Write(id, name)));
             }
         }
+        for &id in w.away.keys() {
+            // Once all heard that it was gone.
+            if !w.links.keys().any(|(from, _)| *from == id) {
+                actions.push(Action::Return(id));
+            }
+        }
         if w.faults > 0 {
             for (a, b) in Self::pairs(w).into_iter().filter(|(a, b)| a < b) {
                 // Two whole copies that never compare have no link to lose.
@@ -457,11 +496,25 @@ impl Model for ReconcileModel {
             }
             Action::Crash(id) => {
                 w.faults -= 1;
-                w.nodes.remove(&id);
+                let lost = w.nodes.remove(&id)?;
                 w.compared.retain(|(a, b)| *a != id && *b != id);
                 w.links.retain(|(a, b), _| *a != id && *b != id);
                 for other in w.nodes.keys() {
                     w.links.insert((id, *other), VecDeque::from([Frame::Left]));
+                }
+                if self.returns {
+                    w.away.insert(id, lost);
+                }
+            }
+            Action::Return(id) => {
+                let mut node = w.away.remove(&id)?;
+                node.returned = true;
+                let others: Vec<WorkerId> = w.nodes.keys().copied().collect();
+                w.nodes.insert(id, node);
+                for other in others {
+                    self.step(&mut w, id, Input::Left(other));
+                    self.step(&mut w, id, Input::Entered(other));
+                    self.step(&mut w, other, Input::Entered(id));
                 }
             }
             Action::Round(id) => {
@@ -522,6 +575,12 @@ impl Model for ReconcileModel {
             Property::always("all copies end with the same", |m, w: &World| {
                 m.compare.is_none() || w.agrees() || !m.is_over(w)
             }),
+            Property::always("no doubt outlasts a copy without one", |m, w: &World| {
+                let sure = |n: &Node| n.copy.covers(&Range::all()) == Cover::Yes && !n.may_lack;
+                let one = m.compare.is_some() && w.nodes.values().any(sure);
+                !one || w.nodes.values().all(sure) || !m.is_over(w)
+            }),
+            Property::sometimes("a doubt ends", |_, w: &World| w.doubt_ended),
             Property::sometimes("a source keeps a question", |_, w: &World| w.kept_for_later),
             Property::sometimes("a copy says what it may lack", |_, w: &World| {
                 w.nodes.values().any(|n| n.may_lack)
@@ -559,7 +618,7 @@ impl World {
                 .map(|(name, r)| format!("{name}:{}{}", r.version, if r.dead { "x" } else { "" }))
                 .collect();
             let covered = if n.copy.is_whole() {
-                "whole".to_string()
+                format!("whole, in doubt of {:?}", n.copy.doubtful())
             } else {
                 format!("{:?}", n.copy.covered())
             };

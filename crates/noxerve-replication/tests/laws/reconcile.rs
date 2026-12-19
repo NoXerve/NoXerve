@@ -189,6 +189,79 @@ proptest! {
         }
     }
 
+    /// A doubt ends: copies that joined after every member they could take
+    /// the content from was lost tell so once, and go on telling it to those
+    /// that join later; once the lost member is back, comparisons alone end
+    /// the doubt in all of them, and each tells that once.
+    #[test]
+    fn a_doubt_ends_with_a_copy_that_lacks_nothing(
+        x in items(60),
+        late in items(6),
+        limits in limits(),
+        joining in 1u64..5,
+        taken in 0usize..8,
+        returns: bool,
+        differs: bool,
+        seed: u64,
+    ) {
+        let mut rng = Rng::new(seed);
+        let mut net = Net::default();
+        net.found(1, limits, &x);
+        let ids: Vec<u64> = (2..2 + joining).collect();
+        for &id in &ids {
+            net.add(id, Copy::joining(limits));
+            if id == 2 {
+                // The first loses its source with a part of the content.
+                net.step(2, Input::Entered(1));
+                net.step(2, Input::CatchUp(vec![1]));
+                for _ in 0..taken {
+                    net.deliver(&mut rng);
+                }
+                let lost = net.lose(1);
+                net.run(&mut rng);
+                net.away = Some(lost);
+            } else {
+                net.step(id, Input::CatchUp((2..id).collect()));
+                net.run(&mut rng);
+            }
+        }
+        for (n, i) in late {
+            net.step(2, Input::Join(n, i));
+        }
+        let count = |net: &Net, id, what: fn(&Output<u64, Write>) -> bool| {
+            net.told.iter().filter(|(w, o)| *w == id && what(o)).count()
+        };
+        let doubts = |net: &Net, id| count(net, id, |o| matches!(o, Output::MayLack(_)));
+        let ends = |net: &Net, id| count(net, id, |o| *o == Output::LacksNothing);
+        let doubted = doubts(&net, 2) == 1;
+        if returns {
+            let back = net.away.take().expect("the lost member");
+            net.add(1, back);
+        }
+        // Every copy compares with every other, round by round.
+        for _ in 0..=joining {
+            for &a in net.ids().iter() {
+                for &b in net.ids().iter().filter(|b| **b != a) {
+                    net.compare(a, b, differs);
+                    net.run(&mut rng);
+                }
+            }
+        }
+        for &id in &ids {
+            let sure = net.copies[&id].covers(&Range::all()) == Cover::Yes;
+            prop_assert_eq!(doubts(&net, id), usize::from(doubted), "worker {}", id);
+            prop_assert_eq!(ends(&net, id), usize::from(doubted && returns), "worker {}", id);
+            prop_assert_eq!(sure, returns || !doubted, "worker {}", id);
+            if sure {
+                let held = net.items(id);
+                let lacks = |(n, i): (&u64, &Write)| {
+                    held.get(n).is_none_or(|h| h.version < i.version)
+                };
+                prop_assert!(!x.iter().any(lacks));
+            }
+        }
+    }
+
     /// Both get the join: whoever compares, and also when both do at once.
     #[test]
     fn a_comparison_ends_with_the_join_in_both(
@@ -295,7 +368,8 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
         covers,
     });
     prop_oneof![
-        (range(), digest()).prop_map(|(r, d)| Message::Compare(r, d)),
+        (range(), digest(), prop::option::of(range()))
+            .prop_map(|(r, d, unsure)| Message::Compare(r, d, unsure)),
         prop::collection::vec(ask, 0..3).prop_map(Message::Question),
         prop::collection::vec(reply, 0..3).prop_map(Message::Answer),
         (held(), prop::option::of(range())).prop_map(|(i, r)| Message::Give(i, r)),

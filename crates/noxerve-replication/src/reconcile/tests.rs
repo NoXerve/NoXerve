@@ -133,8 +133,9 @@ proptest! {
     /// Unions of ranges are the sets of their names, in one form for each.
     #[test]
     fn ranges_are_sets(
-        steps in prop::collection::vec((any::<bool>(), 0u64..20, 0u64..=20), 0..12),
-        probe in (0u64..20, 0u64..=20),
+        // No range ends at 0: whether names lie below a bound, no range knows.
+        steps in prop::collection::vec((any::<bool>(), 0u64..20, 1u64..=20), 0..12),
+        probe in (0u64..20, 1u64..=20),
     ) {
         let r = |a: u64, b: u64| Range::new((a > 0).then_some(a), (b < 20).then_some(b));
         let names = |x: &Range<u64>| -> BTreeSet<u64> { (0..20).filter(|n| x.contains(n)).collect() };
@@ -336,7 +337,8 @@ fn a_doubt_travels_with_the_names() {
     let out = step(&mut new, Input::Received(4, reply(Cover::MayLack)));
     assert_eq!(out, [Output::MayLack(Cause::Source(4)), Output::Whole]);
     assert_eq!(new.covers(&Range::one(5)), Cover::MayLack);
-    assert_eq!(step(&mut new, Input::Received(1, reply(Cover::Yes))), []);
+    let out = step(&mut new, Input::Received(1, reply(Cover::Yes)));
+    assert_eq!(out, [Output::LacksNothing]);
     assert_eq!(new.covers(&Range::one(5)), Cover::Yes);
     step(&mut new, Input::Received(4, reply(Cover::MayLack)));
     assert_eq!(new.covers(&Range::one(5)), Cover::Yes);
@@ -362,6 +364,41 @@ fn a_question_kept_before_a_link_closed_is_asked_again() {
     step(&mut new, Input::Closed(4));
     step(&mut new, Input::Round);
     assert!(asks(&step(&mut new, Input::Left(1)), 4));
+}
+
+/// Two equal copies end a doubt whichever of them compares, and say no more
+/// than before once it ended, or while both have it.
+#[test]
+fn equal_copies_end_a_doubt_with_one_message_more() {
+    let doubtful = || {
+        let mut copy = Copy::joining(Limits::default());
+        let out = step(&mut copy, Input::CatchUp(vec![]));
+        let gone = Output::MayLack(Cause::Gone(vec![]));
+        assert_eq!(out, [gone, Output::Whole]);
+        copy
+    };
+    let compare = |a: &mut Copy, b: &mut Copy| {
+        let start = Input::Compare {
+            with: 2,
+            range: Range::all(),
+            differs: false,
+        };
+        let Some(Output::Send(2, message)) = step(a, start).pop() else {
+            panic!("it compares");
+        };
+        step(b, Input::Received(1, message))
+    };
+    let mut sure = Copy::founded(Limits::default());
+    let (mut a, mut b) = (doubtful(), doubtful());
+    assert_eq!(compare(&mut a, &mut b), []);
+    assert_eq!(compare(&mut sure, &mut b), [Output::LacksNothing]);
+    let answer = compare(&mut a, &mut b);
+    let [Output::Send(1, message)] = answer.as_slice() else {
+        panic!("{answer:?}");
+    };
+    let out = step(&mut a, Input::Received(2, message.clone()));
+    assert_eq!(out, [Output::LacksNothing]);
+    assert_eq!(compare(&mut a, &mut b), []);
 }
 
 /// What the tree adds to each item is its hash and its weight, and 1/16 of

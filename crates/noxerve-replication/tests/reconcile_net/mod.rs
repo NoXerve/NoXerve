@@ -58,6 +58,8 @@ pub struct Net {
     pub copies: BTreeMap<WorkerId, Copy>,
     links: BTreeMap<(WorkerId, WorkerId), VecDeque<Message<u64, Write>>>,
     pub sent: Sent,
+    /// The copy of a member that is lost, and may return.
+    pub away: Option<Copy>,
     pub told: Vec<(WorkerId, Output<u64, Write>)>,
 }
 
@@ -134,11 +136,19 @@ impl Net {
 
     /// A worker is gone, and every other one hears it.
     pub fn crash(&mut self, id: WorkerId) {
-        self.copies.remove(&id);
+        self.lose(id);
+    }
+
+    /// A worker is cut off: every other one hears that it is gone, and it
+    /// that they are. Returns its copy, which may be added again.
+    pub fn lose(&mut self, id: WorkerId) -> Copy {
+        let mut copy = self.copies.remove(&id).expect("a worker");
         self.links.retain(|(a, b), _| *a != id && *b != id);
         for other in self.ids() {
             self.step(other, Input::Left(id));
+            copy.step(Input::Left(other), &mut Vec::new());
         }
+        copy
     }
 
     pub fn ids(&self) -> BTreeSet<WorkerId> {

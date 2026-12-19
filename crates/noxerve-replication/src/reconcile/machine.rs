@@ -68,8 +68,15 @@ pub enum Output<N, I> {
     Unavailable(u64),
     /// The copy covers names of which it may lack items that the group held.
     /// The program must hear of it. Given once, at the first of them, and
-    /// before any wait for them ends.
+    /// before any wait for them ends. Reads go on as usual: the program
+    /// waits for the members that are gone to return, until
+    /// [`Output::LacksNothing`], or goes on and accepts that entries may be
+    /// missing.
     MayLack(Cause),
+    /// After [`Output::MayLack`]: the copy now holds all that a copy holds
+    /// which lacks nothing, such as that of a member that returned. Given
+    /// once.
+    LacksNothing,
     /// The copy is whole. Given once, to a copy that did not start so.
     Whole,
 }
@@ -158,7 +165,7 @@ where
     covered: Ranges<N>,
     /// The covered names of which it may lack items.
     doubtful: Ranges<N>,
-    /// Its program heard of them.
+    /// Its program heard of them, and not yet that they are none.
     told: bool,
     phase: Phase,
     view: BTreeSet<WorkerId>,
@@ -223,6 +230,11 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         &self.covered
     }
 
+    /// The covered names of which it may lack items.
+    pub fn doubtful(&self) -> &Ranges<N> {
+        &self.doubtful
+    }
+
     /// Whether it is whole.
     pub fn is_whole(&self) -> bool {
         self.phase == Phase::Whole
@@ -242,6 +254,18 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         } else {
             Cover::MayLack
         }
+    }
+
+    /// The names of `range` that it covers without a doubt.
+    fn sure(&self, range: &Range<N>) -> Ranges<N> {
+        let mut sure = Ranges::none();
+        for r in self.covered.within(range) {
+            sure.insert(r);
+        }
+        for r in self.doubtful.within(range) {
+            sure.remove(&r);
+        }
+        sure
     }
 
     /// Covers `range`, as a copy covered it that this one took it from. What
@@ -692,6 +716,11 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             self.gone.clear();
             out.push(Output::Whole);
         }
+        // A whole copy covers no more names, so no doubt comes again.
+        if self.phase == Phase::Whole && self.told && self.doubtful.is_empty() {
+            self.told = false;
+            out.push(Output::LacksNothing);
+        }
     }
 
     fn fail_waits(&mut self, out: &mut Vec<Output<N, I>>) {
@@ -707,8 +736,26 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         out: &mut Vec<Output<N, I>>,
     ) {
         match message {
-            Message::Compare(range, digest) => {
-                if self.content.digest(&range) != digest {
+            Message::Compare(range, digest, unsure) => {
+                if self.content.digest(&range) == digest {
+                    let Some(unsure) = unsure else {
+                        self.cover(range, Cover::Yes, || Cause::Source(from), out);
+                        return;
+                    };
+                    let sure = self.sure(&unsure.meet(&range));
+                    let replies: Vec<_> = sure
+                        .iter()
+                        .take(self.limits.parts)
+                        .map(|r| Reply {
+                            range: r.clone(),
+                            body: Body::Equal,
+                            covers: Cover::Yes,
+                        })
+                        .collect();
+                    if !replies.is_empty() {
+                        out.push(Output::Send(from, Message::Answer(replies)));
+                    }
+                } else {
                     let claim = Claim::Digest(digest);
                     let replies = self.replies(vec![(range, Some(&claim))], Vec::new());
                     out.push(Output::Send(from, Message::Answer(replies)));
@@ -796,7 +843,9 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
                         peer.tasks.push_back(Task::new(range, None));
                     } else {
                         let digest = self.content.digest(&range);
-                        out.push(Output::Send(with, Message::Compare(range, digest)));
+                        let unsure = self.sure(&range).missing(&range).into_iter().next();
+                        let compare = Message::Compare(range, digest, unsure);
+                        out.push(Output::Send(with, compare));
                     }
                 }
             }

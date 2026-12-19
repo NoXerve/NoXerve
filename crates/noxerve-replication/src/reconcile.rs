@@ -26,6 +26,10 @@
 //!   covers `R`; covered ranges join by union ([`Ranges`]), and the copy is
 //!   **whole** once they are all names. The copy of the worker that founded
 //!   the group is whole.
+//! - **A doubt ends.** A copy that may lack items of names it covers (see
+//!   below) lacks nothing once it compared with a copy that lacks nothing
+//!   there. Its program hears of the doubt once, and once of its end,
+//!   however many others join or leave.
 //! - **Both get the join.** A comparison of the copies `x` and `y`, while
 //!   nobody writes to either, ends with `x ⊔ y` in both.
 //! - **Bounded.** A message weighs at most [`Limits::piece`], unless it
@@ -53,7 +57,10 @@
 //! never wait in a circle. If none of the listed members is left, it takes
 //! what every member of its view holds, and says that it **may lack**
 //! something ([`Cover::MayLack`]): to its program, and to every copy that
-//! takes those names from it.
+//! takes those names from it. Ordinary comparisons end the doubt: one that
+//! brought a copy to all that another holds, which lacks nothing, leaves the
+//! first lacking nothing either. So a member that was gone and returns with
+//! its copy ends it in every copy, from one to the next.
 
 mod content;
 mod machine;

@@ -48,7 +48,8 @@ pub enum Cover {
     No,
     /// It does, but every member it could have taken some of it from was
     /// gone, or said this itself: it may lack items that the group held.
-    /// A copy that takes the range from it may lack them too.
+    /// A copy that takes the range from it may lack them too. This ends
+    /// once it holds all that a copy holds which answers `Yes`.
     MayLack,
     /// It does.
     Yes,
@@ -70,8 +71,10 @@ pub struct Reply<N, I> {
 pub enum Message<N, I> {
     /// Asks whether the receiver holds in this range what has this digest.
     /// It says nothing if it does, so this is all that two equal copies
-    /// send.
-    Compare(Range<N>, Digest),
+    /// send, unless the sender names a range here: the first it does not
+    /// cover, or may lack items of. An equal copy that is sure of names
+    /// there says so.
+    Compare(Range<N>, Digest, Option<Range<N>>),
     /// Questions. An asker has one under way with each copy.
     Question(Vec<Ask<N, I>>),
     /// Answers.
@@ -110,7 +113,10 @@ impl<N: Name, I: Item<N>> Message<N, I> {
     /// About the bytes it takes in a frame.
     pub fn weight(&self) -> u64 {
         match self {
-            Message::Compare(range, _) => ENTRY + range.weight() + Digest::WEIGHT,
+            Message::Compare(range, _, unsure) => {
+                let unsure = unsure.as_ref().map_or(0, Range::weight);
+                ENTRY + range.weight() + Digest::WEIGHT + unsure
+            }
             Message::Question(asks) => asks
                 .iter()
                 .map(|a| {
