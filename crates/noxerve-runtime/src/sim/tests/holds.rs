@@ -1,11 +1,13 @@
 //! What an attempt to acquire a hold says when it fails.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use noxerve_replication::hold::{HoldReply, Instance, RoundId, SignedReply, succession};
 
 use super::*;
 use crate::hold::{HoldError, HoldEvent, PeerSigner, Refusal, Token, reply_to_wire};
 use crate::serve::worker_id;
-use crate::wire::{HoldFrame, HoldMessage, HoldSeal};
+use crate::wire::{Frame, HoldFrame, HoldMessage, HoldSeal};
 
 /// An attempt that no voter refuses fails as one that no majority answered,
 /// also when a refusal of an earlier round arrives while it is under way,
@@ -290,6 +292,60 @@ fn an_attempt_reaches_voters_through_another_worker() {
             assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
         });
     }
+}
+
+/// A link takes no more frames, and does not count as closed yet: a request
+/// to a voter that comes just then goes over a new link, and only a voter
+/// that no link reaches is reported.
+#[test]
+fn a_request_goes_over_a_new_link_when_its_link_closes() {
+    let announcement = || HoldFrame {
+        name: "lead".into(),
+        key: None,
+        message: HoldMessage::Holder {
+            token: Default::default(),
+            holding: false,
+            certificate: None,
+        },
+    };
+    let mut met = 0;
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        met += world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let one = group.worker(1).unwrap();
+            let two = group.worker(2).unwrap().id();
+            let hold = one.hold("lead").unwrap();
+            let failed = Arc::new(AtomicBool::new(false));
+            let mut met = 0;
+            for _ in 0..20 {
+                let link = one.mesh().member_link(two).await.unwrap();
+                group.world.break_way(1, 2);
+                // The link hears of it as it sends.
+                link.post(&Frame::Hold(announcement())).unwrap();
+                while !link.is_closed() {
+                    if link.post(&Frame::Hold(announcement())).is_err() && !link.is_closed() {
+                        met += 1;
+                        let failed = failed.clone();
+                        let told = move || failed.store(true, Ordering::Relaxed);
+                        (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let got = hold.try_acquire().await;
+                assert!(got.is_ok(), "seed {seed}: {got:?}");
+                hold.release().await.unwrap();
+                assert!(!failed.load(Ordering::Relaxed), "seed {seed}");
+            }
+            met
+        });
+    }
+    assert!(met > 0, "no request came while a link was closing");
 }
 
 /// While every worker contends, the hold ends with the one that ranks

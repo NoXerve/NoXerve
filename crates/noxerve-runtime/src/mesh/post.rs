@@ -16,7 +16,7 @@
 use noxerve_membership::Message;
 
 use super::*;
-use crate::wire::{BlobMessage, HoldMessage, StateMessage};
+use crate::wire::{BlobFrame, BlobMessage, HoldFrame, HoldMessage, StateMessage};
 
 /// What a frame keeps free for what goes with one entry of a program:
 /// names, tags, the digest of a map, the lineage of a register value.
@@ -286,6 +286,108 @@ impl Mesh {
         let so = format!("worker {to} cannot join");
         self.oversized.refused(LIST, to, Vec::new(), bytes, &so);
         Err(too_large(LIST, bytes))
+    }
+}
+
+/// What to do about a frame that no link took.
+pub(crate) type Failed = Box<dyn FnOnce() + Send>;
+
+/// Sending to a worker of this service by its id. A frame goes over the
+/// pooled link, or over a new one, relayed if need be, if there is none or
+/// the pooled one closes. One that is too large for a frame fits no link,
+/// so no other is opened for it.
+impl Mesh {
+    /// Sends a state frame to worker `to`, if a link takes it.
+    pub(crate) fn send_state(self: &Arc<Self>, to: WorkerId, frame: StateFrame) {
+        self.send_frame(to, Frame::State(frame));
+    }
+
+    /// Sends `frame` to worker `to`, if a link takes it.
+    pub(crate) fn send_frame(self: &Arc<Self>, to: WorkerId, frame: Frame) {
+        let mesh = self.clone();
+        self.driver.spawn(async move {
+            let _ = mesh.deliver(to, &frame, None).await;
+        });
+    }
+
+    /// Sends a state frame to worker `to`, and calls `failed` when no link
+    /// takes it.
+    pub(crate) fn send_state_or(self: &Arc<Self>, to: WorkerId, frame: StateFrame, failed: Failed) {
+        let mesh = self.clone();
+        self.driver.spawn(async move {
+            if mesh.deliver(to, &Frame::State(frame), None).await.is_err() {
+                failed();
+            }
+        });
+    }
+
+    /// Sends a hold frame to worker `to`, as [`send_to`](Self::send_to)
+    /// does.
+    pub(crate) fn send_hold(
+        self: &Arc<Self>,
+        to: WorkerId,
+        frame: HoldFrame,
+        failed: Option<Failed>,
+    ) {
+        self.send_to(to, Frame::Hold(frame), failed);
+    }
+
+    /// Sends a blob frame to worker `to`, as [`send_to`](Self::send_to)
+    /// does.
+    pub(crate) fn send_blob(
+        self: &Arc<Self>,
+        to: WorkerId,
+        frame: BlobFrame,
+        failed: Option<Failed>,
+    ) {
+        self.send_to(to, Frame::Blob(frame), failed);
+    }
+
+    /// Sends `frame` to worker `to`: at once over the pooled link, or from
+    /// a task. A task calls `failed`, if given, when no link takes the
+    /// frame: never the caller, which may hold a lock that it needs.
+    fn send_to(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Option<Failed>) {
+        let pooled = self.pool.lock().expect("pool lock").get(&to).cloned();
+        let pooled = pooled.filter(|l| !l.is_closed());
+        let refused = match pooled.map(|link| (link.post(&frame), link)) {
+            Some((Ok(()), _)) => return,
+            Some((Err(why), link)) => Some((why, link)),
+            None => None,
+        };
+        let mesh = self.clone();
+        self.driver.spawn(async move {
+            if mesh.deliver(to, &frame, refused).await.is_err()
+                && let Some(failed) = failed
+            {
+                failed();
+            }
+        });
+    }
+
+    /// Posts `frame` on a link to worker `to`. `refused` is the link that
+    /// did not take it already, and why.
+    async fn deliver(
+        self: &Arc<Self>,
+        to: WorkerId,
+        frame: &Frame,
+        refused: Option<(Failure, Arc<Link>)>,
+    ) -> Result<(), Failure> {
+        let (why, link) = match refused {
+            Some(refused) => refused,
+            None => {
+                let link = self.member_link(to).await?;
+                match link.post(frame) {
+                    Ok(()) => return Ok(()),
+                    Err(why) => (why, link),
+                }
+            }
+        };
+        if why.kind != FailureKind::Unavailable {
+            return Err(why);
+        }
+        // The link closes: once it is gone, a new one is opened.
+        link.gone().await;
+        self.member_link(to).await?.post(frame)
     }
 }
 

@@ -1,6 +1,7 @@
 //! The frames a hold sends to other workers.
 
 use super::*;
+use crate::mesh::post::Failed;
 
 impl HoldRt {
     pub(super) fn send(&self, mesh: &Arc<Mesh>, to: WorkerId, message: HoldMessage) {
@@ -36,7 +37,7 @@ impl HoldRt {
         mesh: &Arc<Mesh>,
         to: WorkerId,
         message: HoldMessage,
-        failed: Option<Box<dyn FnOnce() + Send>>,
+        failed: Option<Failed>,
     ) {
         let frame = HoldFrame {
             name: self.name.clone(),
