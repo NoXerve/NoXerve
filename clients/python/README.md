@@ -63,7 +63,7 @@ fence.raise_to(token, certificate)                 # a new holder raises the fen
 fence.accept(token, certificate, effect_id)        # raises Stale, Duplicate or Uncertified
 ```
 
-A second valid certificate for an epoch the fence took, naming another holder, raises `Equivocation` with the keys of the voters that signed both; `fence.liars` keeps them. `SinkFence` fences by the epoch alone, for a sink that cannot check signatures: it trusts whoever can reach it.
+A second valid certificate for an epoch the fence took, naming another holder, raises `Equivocation` with the keys of the voters that signed both; `fence.liars` keeps them. If the hold moved to other voters, its certificate brings the signed moves with it: the fence checks each from the set it is at, and then takes certificates of the new set (`fence.workers`). `SinkFence` fences by the epoch alone, for a sink that cannot check signatures: it trusts whoever can reach it.
 
 ## asyncio
 
