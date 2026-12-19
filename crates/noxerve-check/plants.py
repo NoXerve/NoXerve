@@ -21,6 +21,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPLICATION = "crates/noxerve-replication/src/"
+EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
 REGISTER = REPLICATION + "register.rs"
 
@@ -129,9 +130,31 @@ PLANTS = {
             "            || self.phase == Phase::Done\n            || self.config.replicas",
         )
     ],
+    "ignores-claims": [
+        (
+            EPOCH,
+            "claim.precedes(&self.claim())",
+            f"!{on('ignores-claims')} && claim.precedes(&self.claim())",
+        )
+    ],
+    "waits-for-false-claims": [
+        (
+            EPOCH,
+            "claim.is_possible()",
+            f"(claim.is_possible() || {on('waits-for-false-claims')})",
+        )
+    ],
+    "ballot-without-operation": [
+        (
+            EPOCH,
+            "incarnation: maker.1,\n                op,\n            },",
+            "incarnation: maker.1,\n"
+            f"                op: if {on('ballot-without-operation')} {{ 0 }} else {{ op }},\n            }},",
+        )
+    ],
     "largest-epoch-for-value": [
         (
-            REPLICATION + "epoch/operation.rs",
+            EPOCH,
             ".max()\n            .unwrap_or_default();\n        let with",
             f".max_by_key(|&(a, e)| if {on('largest-epoch-for-value')} {{ (e, a) }} else {{ (a, e) }})\n"
             "            .unwrap_or_default();\n        let with",
@@ -153,11 +176,19 @@ TESTS = {
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
     "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",
+    "ignores-claims": "epoch::tests::the_operation_that_contends_for_longer_goes_first",
+    "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
+    "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
-SEEDED = ["never-yield", "heeds-older-refusal", "largest-epoch-for-value"]
+SEEDED = [
+    "ignores-claims",
+    "ballot-without-operation",
+    "heeds-older-refusal",
+    "largest-epoch-for-value",
+]
 
 SWITCH = '''
 /// Whether the planted bug `name` is on: see crates/noxerve-check/plants.py.

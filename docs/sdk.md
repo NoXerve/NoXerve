@@ -466,7 +466,7 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | a raw call through `peer` | ``could not find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 
-Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are not in the platform interface yet, so that rule has no case here.
+Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are not in the platform interface yet, so that rule has no case here. Epochs grow, but not always by one: a sink compares them, and nothing may count on the next number.
 
 ## Planned
 

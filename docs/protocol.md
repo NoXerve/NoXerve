@@ -908,20 +908,20 @@ The reference implementation uses a timeout of 2 s, back-offs from 250 ms to 30 
 
 ### 7.8 Epochs (version 0, provisional)
 
-An **epoch counter** is a monotone counter kept by a replica set with read quorum `r` and write quorum `w`, `r + w > n` and `2w > n` (section 7.4); the runtime library uses majorities. Its values are **epochs** `(number, maker, incarnation)`: three unsigned 64-bit integers, ordered lexicographically, where `maker` is the worker id of the worker that made the epoch and `incarnation` that worker's incarnation (section 2.5). The zero epoch `(0, 0, 0)` is the value of a counter never incremented. An epoch fences: a sink that has taken an epoch refuses every smaller one, with no clock.
+An **epoch counter** is a monotone counter kept by a replica set with read quorum `r` and write quorum `w`, `r + w > n` and `2w > n` (section 7.4); the runtime library uses majorities. Its values are **epochs** `(number, maker, incarnation, op)`: four unsigned 64-bit integers, ordered lexicographically, where `maker` is the worker id of the worker that made the epoch, `incarnation` that worker's incarnation (section 2.5) and `op` the number of the operation that made it, unique within the incarnation. The zero epoch `(0, 0, 0, 0)` is the value of a counter never incremented. The numbers grow, but not always by one: nothing may rely on an epoch one above another. An epoch fences: a sink that has taken an epoch refuses every smaller one, with no clock.
 
-Every change of the counter's value is a round of single-value Paxos whose ballot is an epoch: a round prepares its ballot on a read quorum, then stores a value under it on a write quorum. The **value** of the counter is the epoch accepted under the largest ballot.
+Every change of the counter's value is a round of single-value Paxos whose ballot is an epoch: a round prepares its ballot on a read quorum, then stores a value under it on a write quorum. A ballot names its operation, and the ballots of one operation grow, so no two rounds ever share one, as long as every start of a worker has an incarnation of its own. So a `prepare` that arrives twice asks for the same round, and a replica promises it again, also after it accepted under that ballot, and after a restart. The **value** of the counter is the epoch accepted under the largest ballot.
 
-**Replica state.** A replica keeps `epoch`, the epoch it accepted last; `accepted`, the ballot it accepted `epoch` under; `adopted`, true when it took `epoch` and `accepted` from other replicas in a recovery (below) and has not accepted an epoch since; `promised`, the largest ballot it promised, never below `accepted`; and `recovered`, for each replica that recovered from it, the latest incarnation it recovered in. All start empty, at zero or false. A replica MUST store a change to them on stable storage before the reply that follows from it leaves.
+**Replica state.** A replica keeps `epoch`, the epoch it accepted last; `accepted`, the ballot it accepted `epoch` under; `adopted`, true when it took `epoch` and `accepted` from other replicas in a recovery (below) and has not accepted an epoch since; `promised`, the largest ballot it promised, never below `accepted`; and `recovered`, for each replica that recovered from it, the latest incarnation it recovered in. All start empty, at zero or false. A replica MUST store a change to them on stable storage before the reply that follows from it leaves. Beside them it keeps, in memory only, `claim`: what the round it promised last claims (below), or none.
 
 **Requests.** Each carries an `id` as register requests do (section 9.5): the sender's incarnation, an operation number unique within it, and an attempt.
 
 | Request | Fields | Answer |
 |---|---|---|
-| `query` | `id` | `query` with `epoch`, `accepted`, `adopted` and `promised` |
+| `query` | `id` | `query` with `epoch`, `accepted`, `adopted`, `promised` and `claim` |
 | `recover` | `id`, whose incarnation is the recovering replica's | the replica first sets `recovered[sender]` to at least that incarnation, then answers as `query` |
-| `prepare` | `id`, `ballot` | if `ballot` is above `promised`: sets `promised = ballot` and answers `promise` with `epoch`, `accepted` and `adopted`; otherwise `rejected` with `promised` |
-| `store` | `id`, `epoch`, `ballot` | if `ballot` is below `promised`: `rejected` with `promised`; otherwise sets `promised` and `accepted` to `ballot`, `epoch` to the request's `epoch` and `adopted` to false, and answers `stored` |
+| `prepare` | `id`, `ballot`, `since`, `bids` | if `ballot` is below `promised`: `rejected` with `promised` and `claim`; otherwise sets `promised = ballot`, sets `claim` to the request's `since` and `bids` if `bids > 1` and to none if not, and answers `promise` with `epoch`, `accepted` and `adopted` |
+| `store` | `id`, `epoch`, `ballot` | if `ballot` is below `promised`: `rejected` with `promised` and `claim`; otherwise sets `claim` to none if `ballot` is above `promised`, sets `promised` and `accepted` to `ballot`, `epoch` to the request's `epoch` and `adopted` to false, and answers `stored` |
 
 Every reply carries the request's `id`, the replica's incarnation and its `recovered` list. A replica that lost its state answers every request with `recovering` until it has recovered (below).
 
@@ -930,10 +930,20 @@ Every reply carries the request's `id`, the replica's incarnation and its `recov
 In each phase below, `f` is the `epoch` of the answer with the largest `accepted`, and `a` that `accepted`. A write quorum **reported** `a` when a write quorum of answers carry `accepted = a` with `adopted` false: an epoch a replica adopted shows a value that some replica accepted, but this replica did not accept it. Before it lost its state, it may have promised a larger ballot that it had accepted nothing, and the round of that ballot may go on to store another value from the promises it got; counting the adopted epoch would let a read return an epoch that never was the value.
 
 - **Read**: `query` a read quorum. If a write quorum reported `a`, return `f`; otherwise `store` `f` under ballot `a` on a write quorum, then return `f`. If that store is `rejected`, the read goes on as a round: `prepare` a ballot above everything seen, then `store` the `f` of the promises under it unless a write quorum reported its `a`, and return it.
-- **Increment**: `query` a read quorum; let `n` be the largest `number` among the `accepted` and `promised` reported. `prepare` the ballot `e = (n + 1, me, my incarnation)` on a read quorum, then `store` `e` under `e` on a write quorum, and return `e`. A store under a ballot that no read quorum promised could pass a round of a smaller ballot that runs at the same time, so an increment always prepares.
-- **Compare-and-set** from `expected`: `prepare` a ballot `b` above everything seen (at first `expected` with the number raised by one, maker and incarnation the client's) on a read quorum. If `f = expected`, `store` `b` under `b` on a write quorum and return **swapped** `b`. If `f` is an epoch the operation stored as its own in an earlier round, it took: write it back under `b` unless a write quorum reported it, and return **swapped** `f`. Otherwise, if the operation stored no epoch of its own yet, write `f` back under `b` unless a write quorum reported it, and return **mismatch** `f`; if it did, return **conflict**: it may or may not take effect, also later.
+- **Increment**: `query` a read quorum; let `n` be the largest `number` among the `accepted` and `promised` reported. `prepare` the ballot `e = (n + 1, me, my incarnation, op)` on a read quorum, then `store` `e` under `e` on a write quorum, and return `e`. A store under a ballot that no read quorum promised could pass a round of a smaller ballot that runs at the same time, so an increment always prepares.
+- **Compare-and-set** from `expected`: `prepare` a ballot `b` above everything seen (at first `expected` with the number raised by one, and the client's own `maker`, `incarnation` and `op`) on a read quorum. If `f = expected`, `store` `b` under `b` on a write quorum and return **swapped** `b`. If `f` is an epoch the operation stored as its own in an earlier round, it took: write it back under `b` unless a write quorum reported it, and return **swapped** `f`. Otherwise, if the operation stored no epoch of its own yet, write `f` back under `b` unless a write quorum reported it, and return **mismatch** `f`; if it did, return **conflict**: it may or may not take effect, also later.
 
-An increment whose promises show an epoch it stored as its own in an earlier round returns that epoch, after writing it back under its ballot unless a write quorum reported it. A phase that gets `rejected` starts the operation over, in a new attempt, as a round with a ballot above everything it has seen. A client MUST run at most one increment or compare-and-set of a counter at a time; reads may run alongside. Since its next one reads its last one, an epoch it makes is never made twice.
+An increment whose promises show an epoch it stored as its own in an earlier round returns that epoch, after writing it back under its ballot unless a write quorum reported it. A phase that gets `rejected` starts the operation over, in a new attempt, as a round with a ballot above everything it has seen, unless another operation goes first. A worker may run any number of operations of a counter at once, as long as their operation numbers differ.
+
+**Who goes first.** Rounds that reject each other could do so without end, and an operation of a slow worker could be passed without end. So the operation that contends for longer goes first, in an order that every worker computes alike:
+
+1. An operation counts the rounds it has started, `bids`, and keeps `since`, the largest `number` it saw when it began: in the answers to its `query`, or, for a compare-and-set, in the first `rejected` that its first `prepare` gets. Its prepares carry both. Until then, the `since` of a compare-and-set is the `number` of `expected`.
+2. From its second round on, an operation **claims** the counter. Its claim has the ballot of its last round, `since` and `bids`; in an answer, the ballot is the `promised` that the claim comes with. Claims are ordered by `since`, then by the ballot's `maker`, `incarnation` and `op`, and the smaller goes first. Since numbers only grow, only finitely many operations go before any one. A claim with `since + bids²` above the `number` of its ballot is false, by rule 4, and MUST be ignored. A false claim that passes this check has `bids` of at most the square root of that `number`, which bounds the wait of rule 3.
+3. An increment before its first round, and any operation whose phase gets `rejected`, waits if an answer names a claim that goes before its own. It sends `query` to the replicas once at first and then once per tick of its client's loop. When a read quorum has answered, it turns to the claim that goes first among those named and the one it waited for, leaving out those that are done: a claim is done once a write quorum of answers have `accepted` at or above its ballot, with `adopted` false. If none is left that goes before its own, it starts its round. It also stops waiting for a claim after `3 + (bids - 2)` ticks spent on that claim's ballot, with the claim's `bids`, so that a worker that stopped holds nobody up for good, while one that is slow is waited for longer each time it claims. It then turns to the next claim in the same answers, if one is left that goes before its own.
+4. The `k`-th round of an operation takes a `number` that is `k²` above the largest one it has seen: 1 above in its first round, as given above. So an operation whose messages are slow still gets above the rounds that start meanwhile.
+5. An operation that has started more than one round and ends without a store of its own, since a write quorum already reported the epoch it returns, still sends the `store` of that epoch under its ballot, and waits for no answer. Its claim is then done too.
+
+What a replica promises and accepts does not depend on claims: they decide when an operation starts a round, and no law but the last below needs them. An operation that nobody contends with claims nothing: an increment sends `query`, `prepare` and `store`, and nothing more. The counter relies on its proposers keeping these rules, for ballots and claims alike.
 
 **Recovery.** A replica that restarts with its stored state goes on at once. A replica that lost its state takes a new incarnation and answers `recovering` until it has sent `recover` to the other replicas and received `query` answers from `n + 1 - min(r, w)` of them, other than replicas that answered `recovering`; with majorities, that is a majority of the whole set. It then takes the `epoch` and `accepted` of the answer with the largest `accepted`, the largest `promised` and, per replica, the largest `recovered` incarnation among the answers, sets `adopted` to true unless `accepted` is zero, stores them, and answers again.
 
@@ -944,7 +954,8 @@ An increment whose promises show an epoch it stored as its own in an earlier rou
 3. an increment that completes before another starts returns a smaller epoch, with a smaller number;
 4. a read that starts after an increment completed returns that epoch or a larger one;
 5. only a side of a partition that holds a quorum completes an increment or a read;
-6. a replica that lost its state answers nothing but `recovering` until it holds every epoch completed before its recovery started.
+6. a replica that lost its state answers nothing but `recovering` until it holds every epoch completed before its recovery started;
+7. while a quorum answers and no message is delayed for ever, every operation completes, also when others never stop starting new ones.
 
 The vectors in `spec/vectors/epoch.json` give the order of epochs and a replica's answers. Section 9.5 gives the encoding of the messages, and how registers use one counter per key.
 
@@ -1329,7 +1340,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 6. It is not the version of this document |
+| `version` | unsigned integer | the envelope version: 7. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -1641,18 +1652,18 @@ A worker that lost its state (above) recovers its counter replicas before they a
 
 A client's loop ticks every 300 ms in the reference implementation: an operation sends its current phase again to the replicas that have not answered, and a waiting operation polls. An operation fails with `timeout` after 5 seconds, increment included.
 
-`request` and `reply` of the epoch frames carry the messages of section 7.8. An epoch is a map of `number`, `maker` and `incarnation`; `id` is as above.
+`request` and `reply` of the epoch frames carry the messages of section 7.8. An epoch is a map of `number`, `maker`, `incarnation` and `op`; `id` is as above.
 
 | Message | Fields |
 |---|---|
 | request `{"query": {...}}` | `id` |
 | request `{"recover": {...}}` | `id` |
-| request `{"prepare": {...}}` | `id`, `ballot`: an epoch |
+| request `{"prepare": {...}}` | `id`, `ballot`: an epoch; `since`, `bids` |
 | request `{"store": {...}}` | `id`, `epoch`, `ballot`: epochs |
 | reply | a map of `id`; `incarnation`: the replica's; `recovered`: an array of maps of `worker` and `incarnation`, absent when empty; `answer` |
-| answer `{"query": {...}}` | `epoch`, `accepted`, `promised`: epochs; `adopted`: a bool, absent when false |
+| answer `{"query": {...}}` | `epoch`, `accepted`, `promised`: epochs; `adopted`: a bool, absent when false; `claim`: a map of `since` and `bids`, absent when there is none |
 | answer `{"promise": {...}}` | `epoch`, `accepted`; `adopted`: a bool, absent when false |
-| answer `{"rejected": {...}}` | `above` |
+| answer `{"rejected": {...}}` | `above`: an epoch; `claim`: as in `query` |
 | answer `{"stored": {}}`, `{"recovering": {}}` | |
 
 **Hold.** A declared hold (section 7.5) named `name` is carried by `hold` frames: `{"hold": {"name": name, "message": message}}`, between workers of the group. A `key` field, bytes, names the instance of a hold declared per key; it is absent otherwise, and a worker ignores a frame with a `key` for a hold it does not declare per key. Every worker in the instance's scope runs a voter, and a candidate while its program contends for the hold.
@@ -2128,7 +2139,7 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `fencing.json` | tag order, stamped writes, freshest reads, quorum validity (section 7) |
 | `effects.json` | effect key and argument hashes, slots and their register keys, root and child request ids, slot values byte for byte (sections 9.3 and 9.11) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
-| `epoch.json` | epoch order, an epoch counter replica's answers, recoveries recorded and answers while recovering (section 7.8) |
+| `epoch.json` | epoch order, an epoch counter replica's answers and the claims they name, recoveries recorded and answers while recovering (section 7.8) |
 | `state.json` | `hello` frames with an incarnation, `map` entries with their digests, `register`, `epoch`, `effect-wait`, `effect-done` and `invoke` frames byte for byte (sections 2.5, 9.1, 9.4, 9.5 and 9.11) |
 | `map.json` | `map` entries that name a premise, with their buckets and hashes and the digest of a map that holds them; which of two entries of one key a merge keeps; and the outcomes of writes that name a premise or none, written or superseded (section 9.5) |
 | `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
