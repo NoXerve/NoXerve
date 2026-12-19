@@ -55,6 +55,7 @@ fn event_json(e: &Event) -> Json {
         Event::Died(id) => ("died", id),
         Event::Left(id) => ("left", id),
         Event::Refuted { incarnation } => return json!({ "refuted": incarnation }),
+        Event::Reach => return json!("reach"),
     };
     json!({ kind: id })
 }

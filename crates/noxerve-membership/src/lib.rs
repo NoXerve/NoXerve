@@ -141,6 +141,7 @@ mod config;
 mod exchange;
 pub mod machine;
 mod probe;
+mod reach;
 mod record;
 mod rng;
 mod rumors;
@@ -208,6 +209,10 @@ pub enum Event {
         /// The new incarnation.
         incarnation: u64,
     },
+    /// Which members are [out of reach](Membership::is_out_of_reach) may
+    /// have changed, with no other event that says so: this member no
+    /// longer hears enough others to decide anything, or does again.
+    Reach,
 }
 
 /// What a call produced: messages to send and events to handle.
@@ -265,6 +270,14 @@ pub struct Membership {
     recent: BTreeMap<WorkerId, u64>,
     /// The member that sent the last fresh heartbeat.
     last_heard: Option<WorkerId>,
+    /// The members heard last, oldest first, each with the round it was
+    /// last heard in: as many as any verdict needs witnesses.
+    latest: VecDeque<(u64, WorkerId)>,
+    /// The round in which a member last came into the view.
+    grown: u64,
+    /// What [`Event::Reach`] last told: `None` while this member decides,
+    /// and otherwise the members it still hears.
+    cut_off: Option<Vec<WorkerId>>,
     /// How many of this member's own probes in a row ended without an
     /// answer from anybody: no ack, no nack, and no fresh heartbeat.
     unanswered: u32,
@@ -368,6 +381,9 @@ impl Membership {
             last_fresh: 0,
             recent: BTreeMap::new(),
             last_heard: None,
+            latest: VecDeque::new(),
+            grown: 0,
+            cut_off: None,
             unanswered: 0,
             missed: 0,
             hears_nobody: false,

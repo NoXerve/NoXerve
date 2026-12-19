@@ -30,6 +30,7 @@ impl Membership {
             } else {
                 self.in_view += 1;
                 self.arrivals += 1;
+                self.grown = self.round;
                 r.arrival = self.arrivals;
                 self.add_to_order(id);
             }
@@ -444,6 +445,7 @@ impl Membership {
             match u.status {
                 Status::Alive | Status::Suspect => {
                     self.arrivals += 1;
+                    self.grown = self.round;
                     let mut r = Record::new(&Update {
                         status: Status::Alive,
                         ..u.clone()
