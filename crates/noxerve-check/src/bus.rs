@@ -747,7 +747,7 @@ impl Bus {
         let node = self.nodes.get_mut(&id).unwrap();
         if node.register_lost {
             node.replica = RegisterReplica::learned(id, register.replicas(), &[], true, boot);
-            let (rec, out) = register::Recovery::start(id, &node.replica, 1);
+            let (rec, out) = register::Recovery::start(id, &node.replica, register.replicas(), 1);
             node.register_recovery = Some(rec);
             self.log(format_args!("{id} recovers its register state"));
             for (to, req) in out {

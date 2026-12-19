@@ -595,7 +595,8 @@ impl RegisterModel {
     fn recover(&self, w: &mut World, r: usize) {
         let id = r as WorkerId + 1;
         let node = &mut w.replicas[r];
-        let (rec, out) = Recovery::start(id, &node.replica, 1);
+        let first = node.replica.set().to_vec();
+        let (rec, out) = Recovery::start(id, &node.replica, &first, 1);
         let set = rec.set().to_vec();
         node.recovery = Some(rec);
         w.net.retain(|(_, e)| e.from != id);

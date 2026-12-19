@@ -820,9 +820,13 @@ impl Mesh {
                 _ => {}
             }
         }
+        let changed = (view.iter()).any(|o| matches!(o, view::Output::ViewChanged(_)));
         self.apply_view(view);
         for o in pins {
             self.state.pins_output(self, o);
+        }
+        if changed {
+            self.state.look_again(self);
         }
         leave::carry(self, leave);
         for blob in blobs {

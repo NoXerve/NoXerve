@@ -62,7 +62,8 @@ impl Group {
         if !self.ws[&me].is_recovering() || self.ws[&me].set().is_empty() {
             return;
         }
-        let (mut r, mut out) = Recovery::start(me, &self.ws[&me], 1);
+        let first = self.ws[&me].set().to_vec();
+        let (mut r, mut out) = Recovery::start(me, &self.ws[&me], &first, 1);
         while !out.is_empty() {
             let mut next = Vec::new();
             for (to, q) in out {

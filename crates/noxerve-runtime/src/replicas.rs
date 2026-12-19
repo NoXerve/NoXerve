@@ -710,7 +710,7 @@ impl Replicas {
             };
             let learned = pins::Learned {
                 lost: others || pin.holds(mesh.state.me),
-                rivals: Vec::new(),
+                rivals: pin.rivals.clone(),
                 pin,
             };
             Some(((name, key), learned))
@@ -939,8 +939,11 @@ impl Replicas {
         if let Some(set) = self.pins.lock().expect("pins lock").get(&k) {
             return set.clone();
         }
+        // A first set that a replica without its state was told of may have
+        // no quorum.
         if let Some(r) = self.registers.lock().expect("registers lock").get(&k)
             && !r.register.set().is_empty()
+            && !(r.register.is_recovering() && r.register.durable().from.is_empty())
         {
             return r.register.set().to_vec();
         }
@@ -1623,14 +1626,9 @@ impl Replicas {
         };
         match self.decide(&mesh.driver, &k, from, set, request).await {
             Ok(reply) => {
-                if matches!(
-                    reply.answer,
-                    Answer::Recovering
-                        | Answer::Record {
-                            resolved: false,
-                            ..
-                        }
-                ) {
+                // Not for a recovery that reads it: two that cannot tell
+                // their set would make each other look for ever.
+                if matches!(reply.answer, Answer::Recovering) {
                     self.resolve(mesh, &k);
                 }
                 Some(reply)

@@ -1081,8 +1081,9 @@ impl Model for HoldModel {
                 if self.mutant == Mutant::AmnesicVoter {
                     w.voters[v] = Voter::Up(HoldVoter::new());
                 } else {
-                    let (recovery, ask) =
-                        VoterRecovery::start(id, self.voters().to_vec(), self.config.faults(), 1);
+                    let set = self.voters();
+                    let faults = self.config.faults();
+                    let (recovery, ask) = VoterRecovery::start(id, set.to_vec(), set, faults, 1);
                     w.voters[v] = Voter::Recovering(recovery);
                     self.ask(&mut w, v, ask);
                 }

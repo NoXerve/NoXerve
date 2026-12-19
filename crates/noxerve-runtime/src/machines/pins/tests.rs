@@ -433,6 +433,45 @@ fn a_pin_named_again_counts_once() {
     assert_eq!(out, [Output::Learned(BTreeMap::new())]);
 }
 
+/// Workers 3 and 4 pinned a set of five, and worker 2 may have been the
+/// third. It lost its state, was told of that set and of one that worker 5
+/// took alone, and cannot tell: a joiner counts it for both, and knows the
+/// set that may be in use. If it named one as if it were sure, the joiner
+/// would drop the other.
+#[test]
+fn a_worker_that_cannot_tell_its_set_counts_for_each_it_was_told_of() {
+    let seen = [1, 2, 3, 4, 5, 6, 7];
+    let (used, stray) = (vec![2, 3, 4, 5, 6], vec![2, 3, 5, 6, 7]);
+    let learns = |two: PinnedSet| {
+        let mut m = Pins::new(1, 7);
+        m.restore([2, 3, 4, 5, 6, 7], true);
+        let mut out = Vec::new();
+        m.step(Input::View(seen.to_vec()), &mut out);
+        m.step(Input::Complete, &mut out);
+        m.step(catch_up(vec![], false), &mut out);
+        let of = |from, pin| named(from, &seen, vec![(at_key(b"k"), pin)]);
+        for (from, pin) in [
+            (2, two),
+            (3, first(used.clone())),
+            (4, first(used.clone())),
+            (5, first(stray.clone())),
+        ] {
+            m.step(of(from, pin), &mut out);
+        }
+        out.clear();
+        for from in [6, 7] {
+            m.step(answer(from, &seen, true), &mut out);
+        }
+        let Some(Output::Learned(learned)) = out.pop() else {
+            panic!("{out:?}");
+        };
+        learned.into_values().next().map(|l| l.pin.set)
+    };
+    let unsure = PinnedSet::told(stray.clone(), Some(vec![used.clone()]));
+    assert_eq!(learns(unsure), Some(used.clone()));
+    assert_eq!(learns(first(stray.clone())), None);
+}
+
 /// The voters a worker names are seen: one that comes back without its
 /// state is known by them.
 #[test]
@@ -664,6 +703,7 @@ fn inputs(seed: u64, n: usize) -> Vec<Input> {
                     from: vec![1; next(2) as usize],
                     pinned: next(2) == 1,
                     sealed: vec![1; next(2) as usize],
+                    ..PinnedSet::default()
                 };
                 let at = [at_key(&[next(2) as u8]), at_hold()];
                 Input::Listed {

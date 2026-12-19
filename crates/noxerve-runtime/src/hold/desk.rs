@@ -530,7 +530,7 @@ impl Desk {
             &Stored::new(
                 self.me,
                 recovered.durable.clone(),
-                Some(recovered.set.clone()),
+                Some(recovered.set.clone()).filter(|set| !set.is_empty()),
                 &recovered.moving,
             )
             .recovered(&recorded),
@@ -547,7 +547,7 @@ impl Desk {
         let mut st = self.lock();
         st.voter.stored(recovered.durable);
         st.voter.stored_moving(recovered.moving);
-        st.pinned = Some(recovered.set);
+        st.pinned = Some(recovered.set).filter(|set| !set.is_empty());
         st.awaits = None;
         st.recorded = recorded;
         st.lost = false;

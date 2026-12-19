@@ -103,7 +103,7 @@ enum Answer {
     /// that out, and the digests of whom it knows.
     Pins {
         after: Option<Place>,
-        set: Option<PinnedSet>,
+        set: Option<Box<PinnedSet>>,
         knows: Digests,
         complete: bool,
     },
@@ -448,6 +448,7 @@ impl World {
                 let in_view = |v| rules.leave_out || (v != from && n.pins.sees(v));
                 let out = !all && leaves_out(to, &set.set, &[], in_view);
                 let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);
+                let set = set.map(Box::new);
                 let answer = match rules.name_nobody {
                     true => Answer::Pins {
                         after,
@@ -489,7 +490,7 @@ impl World {
                         from,
                         after,
                         pins: set
-                            .map(|s| ((object(), Vec::new()), s))
+                            .map(|s| ((object(), Vec::new()), *s))
                             .into_iter()
                             .collect(),
                         more: false,

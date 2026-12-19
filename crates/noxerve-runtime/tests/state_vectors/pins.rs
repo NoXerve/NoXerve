@@ -64,6 +64,7 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                         set: vec![10],
                         from: Vec::new(),
                         sealed: vec![10, 20, 30],
+                        unsure: None,
                     }],
                 }],
                 more: true,
@@ -97,6 +98,7 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                             set: vec![10, 20, 30],
                             from: vec![10],
                             sealed: Vec::new(),
+                            unsure: None,
                         }],
                     },
                     ObjectPins::Hold {
@@ -104,6 +106,37 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                         voters: vec![10, 20, 30],
                         from: vec![10],
                         pinned: true,
+                        unsure: None,
+                    },
+                ],
+                more: false,
+                knows: knows(),
+                complete: true,
+                lost: false,
+            },
+        ),
+        (
+            "pins answer of a worker that cannot tell its sets yet",
+            PinsMessage::Answer {
+                id: 7,
+                after: None,
+                pins: vec![
+                    ObjectPins::Register {
+                        name: "counter".into(),
+                        keys: vec![KeyPin {
+                            key: b"k".to_vec(),
+                            set: vec![10, 20, 30],
+                            from: Vec::new(),
+                            sealed: Vec::new(),
+                            unsure: Some(vec![vec![20, 30, 40]]),
+                        }],
+                    },
+                    ObjectPins::Hold {
+                        name: "leader".into(),
+                        voters: vec![10, 20, 30],
+                        from: Vec::new(),
+                        pinned: false,
+                        unsure: Some(Vec::new()),
                     },
                 ],
                 more: false,

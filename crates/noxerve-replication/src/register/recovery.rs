@@ -25,10 +25,11 @@ impl<V> Placed for RegisterDurable<V> {
         self.sealed.as_ref().map(|s| (s.ballot, s.to.as_slice()))
     }
 
-    fn is_used(&self) -> bool {
-        // The epoch is the counter's: an increment raises it where it is
-        // stored.
-        self.tag != Tag::default() || self.sealed.is_some() || self.epoch > 0
+    fn proves_quorum(&self) -> bool {
+        // A value is stored once a query or a prepare of the set had its
+        // quorum, and a seal once a freeze had. A promise and an epoch come
+        // with a first request.
+        self.tag != Tag::default() || self.sealed.is_some()
     }
 }
 
@@ -67,11 +68,18 @@ impl<V: Clone> Recovery<V> {
     /// Starts the recovery of `replica` on worker `me`, which is
     /// [recovering](RegisterReplica::recovering_from) and knows a set. `op`
     /// must differ from the numbers of the worker's operations in this
-    /// incarnation. Returns the requests to send, as
-    /// [`resend`](Self::resend) does.
-    pub fn start(me: WorkerId, replica: &RegisterReplica<V>, op: u64) -> (Self, Outgoing<V>) {
+    /// incarnation. `placed` is the first set that placement gives the key
+    /// over everyone the worker knows ([`Search::places`]). Returns the
+    /// requests to send, as [`resend`](Self::resend) does.
+    pub fn start(
+        me: WorkerId,
+        replica: &RegisterReplica<V>,
+        placed: &[WorkerId],
+        op: u64,
+    ) -> (Self, Outgoing<V>) {
         let d = replica.durable();
         let mut search = Search::new(me, d.set.clone(), d.from.clone());
+        search.places(placed);
         for set in &replica.rivals {
             search.name(set, &[]);
         }
@@ -111,11 +119,20 @@ impl<V: Clone> Recovery<V> {
         (this, out)
     }
 
-    /// Takes in that others said the key's first set is `set`. Returns the
-    /// requests to send, if it goes on to read another set.
-    pub fn name(&mut self, set: &[WorkerId]) -> Outgoing<V> {
+    /// Takes in that others said the key's first set is `set`, and that
+    /// placement gives `placed` with its members. Returns the requests to
+    /// send, if it goes on to read another set.
+    pub fn name(&mut self, set: &[WorkerId], placed: &[WorkerId]) -> Outgoing<V> {
         self.search.name(set, &[]);
+        self.search.places(placed);
         self.follow()
+    }
+
+    /// Whether everyone it asks has answered, and it still cannot tell which
+    /// set the replica belongs to: only a new recovery, after one of them
+    /// has taken a set, can.
+    pub fn is_stuck(&self) -> bool {
+        matches!(self.search.next(quorum), Next::Read { of, .. } if of.is_empty())
     }
 
     /// The set it reads now, which its requests are sent for.
@@ -176,7 +193,8 @@ impl<V: Clone> Recovery<V> {
     }
 
     /// What the replica recovers, once enough replicas answered
-    /// ([`RegisterReplica::recover`]).
+    /// ([`RegisterReplica::recover`]). Without a set if the key has none
+    /// that the replica belonged to: it is then one that was never pinned.
     pub fn done(&self) -> Option<RegisterDurable<V>> {
         let Next::Found(found) = self.search.next(quorum) else {
             return None;

@@ -936,6 +936,12 @@ struct RtState {
     looked: Option<u64>,
 }
 
+/// The first sets of those named for a hold.
+pub(crate) fn first_sets(named: impl IntoIterator<Item = NamedSet>) -> Vec<Vec<WorkerId>> {
+    let first = named.into_iter().filter(|(_, from)| from.is_empty());
+    first.map(|(set, _)| set).collect()
+}
+
 impl RtState {
     /// The set that the one this worker uses grew from; none for a first
     /// set.
@@ -1678,6 +1684,7 @@ impl HoldRt {
                 for (set, from) in self.desk.named() {
                     ask.extend(r.name(&set, &from));
                 }
+                ask.extend(r.places(&self.placed_first(mesh, r.sets())));
                 ask.extend(r.tick());
                 ask
             }
@@ -1690,16 +1697,37 @@ impl HoldRt {
                     return;
                 };
                 let (mut r, _) =
-                    VoterRecovery::start(self.me, set, config.faults(), RECOVERY_RESEND);
+                    VoterRecovery::start(self.me, set, &[], config.faults(), RECOVERY_RESEND);
                 for (set, from) in self.desk.named() {
                     r.name(&set, &from);
                 }
+                r.places(&self.placed_first(mesh, r.sets()));
                 let ask = r.unanswered();
                 st.recovery = Some(r);
                 ask
             }
         };
         self.ask_recovery(mesh, st, ask);
+    }
+
+    /// The first set that placement gives the hold over everyone this worker
+    /// knows, with the members of `sets`.
+    fn placed_first(&self, mesh: &Mesh, sets: Vec<&[WorkerId]>) -> Vec<WorkerId> {
+        self.placed(mesh, &sets.concat()).unwrap_or_default()
+    }
+
+    /// Lets the voter's recovery start over if it could not tell which set
+    /// the voter belongs to: the view changed, or a candidate asks for a
+    /// vote, so the others may have settled on one.
+    pub(crate) fn look_again(&self, mesh: &Arc<Mesh>) {
+        if !self.desk.is_lost() {
+            return;
+        }
+        let mut st = self.lock();
+        if st.recovery.as_ref().is_some_and(VoterRecovery::is_stuck) {
+            st.recovery = None;
+            self.recovery_round(mesh, &mut st, None);
+        }
     }
 
     fn ask_recovery(&self, mesh: &Arc<Mesh>, st: &RtState, ask: Vec<WorkerId>) {
@@ -1829,7 +1857,7 @@ impl HoldRt {
             let mut st = rt.lock();
             st.storing_recovery = false;
             if stored {
-                if st.voters.is_none() || st.chosen {
+                if !set.is_empty() && (st.voters.is_none() || st.chosen) {
                     st.voters = Some(set);
                     st.chosen = false;
                 }
@@ -2081,6 +2109,7 @@ impl HoldRt {
         if self.desk.is_lost() && self.desk.pinned().is_none() && agreed == Some(voters) {
             self.recovery_round(mesh, &mut self.lock(), Some(voters.to_vec()));
         }
+        self.look_again(mesh);
         let reply = match self
             .desk
             .vote(&mesh.driver, from, voters, request, agreed, |set, moves| {
@@ -2148,9 +2177,11 @@ impl HoldRt {
         // store ends before the pin is read.
         drop(self.firsts.write().await);
         if let Some((set, from)) = self.desk.named_pin() {
+            let lost = self.desk.is_lost();
+            let rivals = lost.then(|| first_sets(self.desk.named()));
             return Some(PinnedSet {
                 from,
-                ..PinnedSet::first(set)
+                ..PinnedSet::told(set, rivals)
             });
         }
         // A set this worker chose alone is no pin: it places that one

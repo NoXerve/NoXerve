@@ -73,18 +73,29 @@
 //! those whose answers are missing.
 //!
 //! 1. One that a quorum belongs to without `c` is the object's.
-//! 2. So is the only possible one, if those that belong to it are a quorum
-//!    with `c`. If none is possible, none was ever the object's, and the
-//!    widest serves as well as another.
-//! 3. Else `c` waits for those that have not answered: they can tell the
-//!    candidates apart, or belong to one that nobody named. If those left all lost their state too, they go one
-//!    after another, in the order of their ids, so that each sees what the
-//!    one before it took. The first takes the one candidate in which a
-//!    member holds what an operation stored ([`Placed::is_used`]), or the
-//!    widest if nobody holds anything. An operation that completed in a
-//!    candidate with `c` in its quorum left its mark on a member that was
-//!    read, so none is lost. If there are marks in several, the search does
-//!    not end: an answer could be wrong.
+//! 2. So is a possible one of which a copy **proves** a quorum
+//!    ([`Placed::proves_quorum`]): it holds what an operation stores only
+//!    once a quorum of the set let it through. A write that completed left
+//!    such a copy in every quorum, so the set it completed on is found.
+//! 3. If none is possible, the object has no set that `c` voted for, and
+//!    `c` belongs to none of them: it is as free as a worker that never had
+//!    a request.
+//! 4. If one alone is possible, and it is the one that placement gives over
+//!    everyone `c` knows ([`Search::places`]), `c` belongs to it: it would
+//!    accept that set from any first request.
+//! 5. Else `c` waits, and answers nothing, until it finds one of the above.
+//!
+//! Rule 5 is for a **stray** set: too few workers belonged to it, and those
+//! that joined since found that and dropped it. To `c` it looks like a set
+//! that a quorum belonged to with a vote of `c`'s own. If `c` took it, its
+//! vote could complete a set while the object is used on another. Once a
+//! quorum belongs to another set, the stray one never was the object's: a
+//! worker of that quorum joined after the stray set was first placed, asked
+//! everyone who may have voted for it, and found no quorum possible.
+//!
+//! So a search completes no set by a vote that nobody can vouch for. What
+//! that costs is an object that waits: one that no write completed on, and
+//! that placement gives another set since.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -148,10 +159,10 @@ pub trait Placed {
     /// the ballot and the new set.
     fn sealed(&self) -> Option<(Self::Ballot, &[WorkerId])>;
 
-    /// Whether the copy holds anything that an operation stores before it
-    /// completes: every operation that completed on the copy's set with the
-    /// copy in its quorum shows here, reads of an unused object excepted.
-    fn is_used(&self) -> bool;
+    /// Whether the copy shows that a quorum belonged to
+    /// [`set`](Self::set), a first set: it holds something that is stored
+    /// only once a quorum of the set answered.
+    fn proves_quorum(&self) -> bool;
 }
 
 /// One worker's answer to a search.
@@ -182,7 +193,8 @@ pub enum Basis {
 /// What a [`Search`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found<'a, P> {
-    /// The object's set, as far as anyone read knows.
+    /// The object's set, as far as anyone read knows; empty if it has none
+    /// that this worker's copy belonged to.
     pub set: Vec<WorkerId>,
     /// The set it grew from; empty for a first set.
     pub from: Vec<WorkerId>,
@@ -220,6 +232,8 @@ pub struct Search<P> {
     grown: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
     /// The first sets named.
     firsts: BTreeSet<Vec<WorkerId>>,
+    /// The first set that placement gives over everyone this worker knows.
+    placed: Vec<WorkerId>,
     /// The search began with a set that only a request named: a first set
     /// counts once a quorum belongs to it.
     claimed: bool,
@@ -237,6 +251,7 @@ impl<P: Placed> Search<P> {
             me,
             grown: None,
             firsts: BTreeSet::new(),
+            placed: Vec::new(),
             claimed: false,
             read: BTreeMap::new(),
             lost: BTreeSet::new(),
@@ -264,6 +279,12 @@ impl<P: Placed> Search<P> {
         } else if (self.grown.as_ref()).is_none_or(|(known, _)| precedes(known, set)) {
             self.grown = Some((set.to_vec(), from.to_vec()));
         }
+    }
+
+    /// Says which first set placement gives the object over everyone this
+    /// worker knows, the members of the sets named among them, sorted.
+    pub fn places(&mut self, set: &[WorkerId]) {
+        self.placed = set.to_vec();
     }
 
     /// The sets the object may be on, as far as is known: the widest
@@ -397,12 +418,19 @@ impl<P: Placed> Search<P> {
             let left = all.iter().copied().find(|s| !open(s).is_empty());
             return Err(self.rest(left.map_or_else(|| widest(&all), Vec::as_slice)));
         }
-        let with_mine = |s: &Vec<WorkerId>| votes(s) + usize::from(s.contains(&self.me));
+        let mine = |s: &Vec<WorkerId>| usize::from(s.contains(&self.me));
         let mut possible = all.clone();
-        possible.retain(|s| with_mine(s) + open(s).len() >= quorum(s.len()));
-        match possible.as_slice() {
-            [] => return Ok(widest(&all)),
-            [one] if with_mine(one) >= quorum(one.len()) => return Ok(one),
+        possible.retain(|s| votes(s) + mine(s) + open(s).len() >= quorum(s.len()));
+        let proven = |set: &&Vec<WorkerId>| {
+            let copies = others(set).into_iter().flat_map(|w| self.heard(w));
+            let mut of_set = copies.filter(|p| p.set() == *set && p.from().is_empty());
+            of_set.any(Placed::proves_quorum)
+        };
+        let decided: Vec<_> = all.iter().copied().filter(proven).collect();
+        let completes = |s: &Vec<WorkerId>| votes(s) + mine(s) >= quorum(s.len());
+        match (decided.as_slice(), possible.as_slice()) {
+            ([set], _) if possible.contains(set) => return Ok(set),
+            ([], [set]) if **set == self.placed && completes(set) => return Ok(set),
             _ => {}
         }
         // Those that lost their state too wait for the first of them.
@@ -410,15 +438,10 @@ impl<P: Placed> Search<P> {
         if let Some(set) = possible.iter().find(|s| open(s).iter().any(waits)) {
             return Err(self.rest(set));
         }
-        let used = |set: &Vec<WorkerId>| {
-            let copies = others(set).into_iter().flat_map(|w| self.heard(w));
-            copies.filter(|p| p.set() == set).any(Placed::is_used)
-        };
-        let marked: Vec<_> = possible.iter().copied().filter(|s| used(s)).collect();
-        match marked.as_slice() {
-            [] => Ok(widest(&possible)),
-            [one] => Ok(one),
-            _ => Err(self.rest(widest(&possible))),
+        match (decided.as_slice(), possible.as_slice()) {
+            ([], []) => Ok(&[]),
+            ([], [set]) if **set == self.placed => Ok(set),
+            _ => Err(self.rest(widest(&all))),
         }
     }
 
@@ -433,6 +456,9 @@ impl<P: Placed> Search<P> {
             },
         };
         let at = (set, from);
+        if set.is_empty() {
+            return self.found(at, Basis::Outside, Vec::new());
+        }
         if let Some(read) = self.missing(set, quorum(set.len())) {
             return read;
         }
