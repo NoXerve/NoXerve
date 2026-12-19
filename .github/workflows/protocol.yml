@@ -47,6 +47,7 @@ jobs:
           - register loss walks
           - first set
           - first set downs
+          - lost set
           - cut worker_1_last_through_1
           - cut worker_1_last_through_2
           - cut worker_3_last_through_1
@@ -114,6 +115,9 @@ jobs:
       - name: First sets, every order with workers that go down
         if: ${{ matrix.check == 'first set downs' }}
         run: cargo test --release --locked -p noxerve-runtime --lib no_worker_down -- --nocapture --ignored
+      - name: One key with a loss of state as a worker joins or is down, every order
+        if: ${{ matrix.check == 'lost set' }}
+        run: cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2
       - name: First sets, every order with links cut as a fourth worker joins
         if: ${{ startsWith(matrix.check, 'cut') }}
         run: |
