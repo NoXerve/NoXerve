@@ -1,0 +1,133 @@
+//! What two copies say to each other, and what it weighs.
+
+use super::{Digest, Item, Name, Range};
+
+/// What an asker says it holds in a range.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Claim<N, I> {
+    /// Items with this digest.
+    Digest(Digest),
+    /// Exactly these.
+    Items(Vec<(N, I)>),
+}
+
+/// A question about one range.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Ask<N, I> {
+    /// The range.
+    pub range: Range<N>,
+    /// What the asker holds there.
+    pub claim: Claim<N, I>,
+    /// The asker wants to cover the range, so only a copy that covers it
+    /// can answer.
+    pub cover: bool,
+}
+
+/// What a copy says about a range.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Body<N, I> {
+    /// It holds what the asker claimed.
+    Equal,
+    /// It holds exactly these items.
+    Items(Vec<(N, I)>),
+    /// These items are all that the asker's claim lacks.
+    Lacks(Vec<(N, I)>),
+    /// The digests of the parts of the range, in order. Each part starts at
+    /// its name and ends at the next one's; the first starts where the
+    /// range does, whatever its name.
+    Parts(Vec<(Option<N>, Digest)>),
+    /// It does not cover the range. It keeps the question, and answers once
+    /// it does.
+    Later,
+}
+
+/// Whether a copy covers a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cover {
+    /// It does not, or not all of it.
+    No,
+    /// It does, but every member it could have taken some of it from was
+    /// gone, or said this itself: it may lack items that the group held.
+    /// A copy that takes the range from it may lack them too.
+    MayLack,
+    /// It does.
+    Yes,
+}
+
+/// An answer about one range: a fact about the copy that gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Reply<N, I> {
+    /// The range, or a part of the one asked about.
+    pub range: Range<N>,
+    /// What the copy says about it.
+    pub body: Body<N, I>,
+    /// Whether the copy covers the range.
+    pub covers: Cover,
+}
+
+/// A message between two copies of a content.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Message<N, I> {
+    /// Asks whether the receiver holds in this range what has this digest.
+    /// It says nothing if it does, so this is all that two equal copies
+    /// send.
+    Compare(Range<N>, Digest),
+    /// Questions. An asker has one under way with each copy.
+    Question(Vec<Ask<N, I>>),
+    /// Answers.
+    Answer(Vec<Reply<N, I>>),
+    /// Items the receiver lacks, and a range in which the sender holds more
+    /// of them than it sent: the receiver asks for those itself.
+    Give(Vec<(N, I)>, Option<Range<N>>),
+}
+
+/// The weight of one range's frame within a message, beside its names.
+pub(super) const ENTRY: u64 = 4;
+
+/// The least that an answer about `range` takes: its digest.
+pub(super) fn least<N: Name>(range: &Range<N>) -> u64 {
+    2 * (ENTRY + range.weight()) + Digest::WEIGHT
+}
+
+pub(super) fn weight_of<N: Name, I: Item<N>>(items: &[(N, I)]) -> u64 {
+    items.iter().map(|(n, i)| i.weight(n)).sum()
+}
+
+impl<N: Name, I: Item<N>> Body<N, I> {
+    pub(super) fn weight(&self) -> u64 {
+        match self {
+            Body::Equal | Body::Later => 0,
+            Body::Items(items) | Body::Lacks(items) => weight_of(items),
+            Body::Parts(parts) => parts
+                .iter()
+                .map(|(from, _)| from.as_ref().map_or(1, Name::weight) + Digest::WEIGHT)
+                .sum(),
+        }
+    }
+}
+
+impl<N: Name, I: Item<N>> Message<N, I> {
+    /// About the bytes it takes in a frame.
+    pub fn weight(&self) -> u64 {
+        match self {
+            Message::Compare(range, _) => ENTRY + range.weight() + Digest::WEIGHT,
+            Message::Question(asks) => asks
+                .iter()
+                .map(|a| {
+                    let claim = match &a.claim {
+                        Claim::Digest(_) => Digest::WEIGHT,
+                        Claim::Items(items) => weight_of(items),
+                    };
+                    ENTRY + a.range.weight() + claim
+                })
+                .sum(),
+            Message::Answer(replies) => replies
+                .iter()
+                .map(|r| ENTRY + r.range.weight() + r.body.weight())
+                .sum(),
+            Message::Give(items, rest) => {
+                ENTRY + weight_of(items) + rest.as_ref().map_or(1, Range::weight)
+            }
+        }
+    }
+}

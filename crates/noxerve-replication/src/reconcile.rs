@@ -57,6 +57,7 @@
 
 mod content;
 mod machine;
+mod message;
 mod range;
 
 #[cfg(test)]
@@ -65,7 +66,8 @@ mod tests;
 use std::fmt::Debug;
 
 pub use content::Content;
-pub use machine::{Ask, Body, Cause, Claim, Cover, Input, Message, Output, Reconciler, Reply};
+pub use machine::{Cause, Input, Output, Reconciler};
+pub use message::{Ask, Body, Claim, Cover, Message, Reply};
 pub use range::{Range, Ranges};
 
 /// A name in a content: an element of a chain, with the next one after it.
