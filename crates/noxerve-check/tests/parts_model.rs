@@ -93,7 +93,10 @@ fn check(what: &str, m: &PartsModel, reached: &[&'static str]) {
     for name in reached {
         assert!(c.discovery(name).is_some(), "{what}, never: {name}");
     }
-    assert!(c.state_count() < MOST_STATES, "{what}: more states than that");
+    assert!(
+        c.state_count() < MOST_STATES,
+        "{what}: more states than that"
+    );
 }
 
 /// Explores `m` by random walks from a fixed seed: no law fails.
