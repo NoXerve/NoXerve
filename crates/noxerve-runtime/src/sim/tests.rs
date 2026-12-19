@@ -21,6 +21,7 @@ mod moves;
 mod passed;
 mod sizes;
 mod starts;
+mod strays;
 mod twice;
 
 const SERVICE: &str = "org.example.world";

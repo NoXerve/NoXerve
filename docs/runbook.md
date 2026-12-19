@@ -144,7 +144,7 @@ In a group of three workers with short records, only the maps and the values a p
 
 **Add a worker only while every other one is up, restored and in the view of all the others, and keep them so until it is restored. This holds for a group of any size.** Before starting the next worker, or starting again a newcomer that went down before it was restored, check on every worker of the group, except that newcomer:
 
-1. `peers()` lists every one of them. A process that runs is not enough: a worker that started again counts only once the others list it.
+1. Every one of them runs, and `peers()` lists it. Neither is enough alone: a worker that started again counts only once the others list it, and one that went down is listed until the group has declared it dead.
 2. `restored()` has returned, or `Event::Restored` was sent: `is_catching_up()` is `false`, `unresolved()` is 0 and `unheard()` is empty.
 
 Then start it, and stop none of them until it is restored too.

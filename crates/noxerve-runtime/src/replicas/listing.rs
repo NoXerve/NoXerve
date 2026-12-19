@@ -395,7 +395,7 @@ impl Replicas {
                 worker: link.worker,
                 incarnation,
             });
-            if !this.record_losses(&mesh, of.as_slice()).await {
+            if !this.record_losses(&mesh, of.as_slice()).await || !this.keeps_lists(&mesh) {
                 return;
             }
             // A worker that lost its state may have held pins it cannot

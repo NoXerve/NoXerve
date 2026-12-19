@@ -2072,14 +2072,15 @@ impl HoldRt {
         }
         self.seed(mesh);
         // Only the first votes of a voter take it: see [`HoldRt::firsts`].
-        let _first = match self.desk.pinned() {
+        let first = match self.desk.pinned() {
             None => Some(self.firsts.read().await),
             Some(_) => None,
         };
         // A voter without a pin grants nothing while this worker catches
-        // up, nor on a set that those it has not heard since it lost its
-        // state may know.
-        let silent = mesh.pins(|p| p.is_catching_up() || p.withholds(voters));
+        // up or cannot store its universe, nor on a set that those it has
+        // not heard since it lost its state may know.
+        let silent = mesh.pins(|p| p.is_catching_up() || p.withholds(voters))
+            || first.is_some() && !mesh.state.keeps_lists(mesh);
         let agreed = (!silent).then(|| self.placed(mesh, voters));
         let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
         // A voter that lost its state and is not pinned recovers on the

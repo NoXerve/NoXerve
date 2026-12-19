@@ -82,6 +82,9 @@ pub(crate) enum Step {
 /// frame on, which is about to be sent.
 type Holds = Box<dyn FnMut(u64, u64, &wire::Frame) -> bool + Send>;
 
+/// Whether a machine's write of a file fails.
+type Fails = Box<dyn Fn(u64, &Path) -> bool + Send>;
+
 /// Called whenever the clock moves.
 type Looks = Box<dyn FnMut() + Send>;
 
@@ -145,6 +148,8 @@ struct State {
     files: BTreeMap<u64, BTreeMap<PathBuf, Vec<u8>>>,
     /// The most that work on a machine's disk takes.
     disk: Duration,
+    /// Which writes fail ([`World::fail_writes`]).
+    fails: Fails,
     /// The files that are locked, by machine and path.
     locks: BTreeSet<(u64, PathBuf)>,
     /// The homes whose worker was shut down.
@@ -217,6 +222,7 @@ impl World {
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
                 disk: Duration::from_millis(5),
+                fails: Box::new(|_, _| false),
                 locks: BTreeSet::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
@@ -439,6 +445,12 @@ impl World {
         self.lock().disk = most;
     }
 
+    /// From now on, writes of files whose names `fails` picks fail on that
+    /// machine's disk.
+    pub(crate) fn fail_writes(&self, fails: impl Fn(u64, &Path) -> bool + Send + 'static) {
+        self.lock().fails = Box::new(fails);
+    }
+
     /// Cuts machines `a` and `b` off from each other, until
     /// [`World::heal`].
     pub(crate) fn cut(&self, a: u64, b: u64) {
@@ -651,6 +663,9 @@ impl Storage for Home {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut s = self.world.lock();
+        if (s.fails)(self.machine, path) {
+            return Err(std::io::Error::other("the disk is full"));
+        }
         s.heard(self.id, &format!("wrote {}", path.display()));
         let files = s.files.entry(self.machine).or_default();
         files.insert(path.to_path_buf(), bytes.to_vec());

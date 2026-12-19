@@ -38,3 +38,42 @@ jobs:
         with:
           shared-key: pinjoin-${{ matrix.check }}
       - run: ${{ matrix.run }}
+
+  # How many keys a stray first set harms, here and on master: the same
+  # tests, with none expected to fail.
+  strays:
+    name: strays on ${{ matrix.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [pinjoin, master]
+    env:
+      TESTS: crates/noxerve-runtime/src/sim/tests
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: branch
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: tree
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tree
+          shared-key: strays-${{ matrix.ref }}
+      - name: Put the tests in
+        run: |
+          sed -e '/should_panic/d' -e 's/RUNS: u64 = [0-9]*/RUNS: u64 = 10/' \
+            branch/$TESTS/strays.rs > tree/$TESTS/strays.rs
+          if ! grep -q '^mod strays;' tree/$TESTS.rs; then
+            sed -i 's/^mod starts;/mod starts;\nmod strays;/' tree/$TESTS.rs
+            sed -i 's/w\.is_restored()/!w.is_catching_up()/' tree/$TESTS/strays.rs
+          fi
+      - name: Count
+        run: |
+          cd tree
+          cargo test --release -p noxerve-runtime --lib --no-fail-fast -- strays 2>&1 | tee out.txt || true
+          grep -E '^test |went wrong|panicked' out.txt

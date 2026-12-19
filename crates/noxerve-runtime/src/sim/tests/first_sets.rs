@@ -81,11 +81,50 @@ impl Group {
         }
     }
 
+    /// Worker 2 cannot store that it has seen worker 3, as the key is first
+    /// used on the three of them.
+    async fn a_full_disk(self) {
+        let world = &self.world;
+        let pinned = |m| {
+            let replica = self
+                .worker(m)
+                .unwrap()
+                .mesh()
+                .state
+                .replica_of("marks", b"k");
+            replica.map_or(0, |r| r.set().len())
+        };
+        self.start_wide(1).await;
+        self.start_wide(2).await;
+        self.see(&[1, 2], 2).await;
+        self.know_the_pins(&[1, 2]).await;
+        world.fail_writes(|machine, file| machine == 2 && file.ends_with("universe"));
+        self.start_wide(3).await;
+        self.see(&[1, 2, 3], 3).await;
+        let marks = |m| self.worker(m).unwrap().register("marks").unwrap();
+        let _ = marks(2).put(b"k", &Value::Int(1), vec![]).await;
+        assert_eq!(pinned(2), 0, "seed {}: it would forget worker 3", self.seed);
+        world.fail_writes(|_, _| false);
+        self.know_the_pins(&[1, 2, 3]).await;
+        marks(2).put(b"k", &Value::Int(2), vec![]).await.unwrap();
+        assert_eq!(pinned(2), 3, "seed {}", self.seed);
+    }
+
     /// Waits until each of `machines` has caught up.
     async fn know_the_pins(&self, machines: &[u64]) {
         let knows = |m: &u64| self.worker(*m).is_some_and(|w| !w.is_catching_up());
         self.until("they have caught up", || machines.iter().all(knows))
             .await;
+    }
+}
+
+#[test]
+fn a_worker_that_cannot_store_whom_it_knows_accepts_no_first_set() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(group.a_full_disk());
     }
 }
 
