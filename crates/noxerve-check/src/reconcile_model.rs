@@ -13,7 +13,8 @@
 //! - **The program** of a joining worker may write a name. It waits until
 //!   the name is covered, then writes a version above the one it finds.
 //! - **Comparisons.** Once a worker has nothing under way, it compares with
-//!   another, until each pair did since either last changed.
+//!   another, until each pair did since either last changed, or their link
+//!   closed.
 //! - **Bound.** Closed links and crashes count against one budget, writes
 //!   against another. Limits are so small that three items need cuts.
 //!
@@ -162,7 +163,7 @@ pub struct World {
     links: BTreeMap<(WorkerId, WorkerId), VecDeque<Frame>>,
     /// Workers that are cut off, and will return.
     away: BTreeMap<WorkerId, Node>,
-    /// Pairs that compared since either last changed.
+    /// Pairs that compared since either last changed, or their link closed.
     compared: Vec<(WorkerId, WorkerId)>,
     faults: u8,
     writes: u8,
@@ -393,6 +394,9 @@ impl ReconcileModel {
             Frame::Message(m) => self.step(w, to, Input::Received(from, m)),
             Frame::Closed => {
                 w.nodes.get_mut(&to).expect("the receiver").closed = true;
+                // It may have cut off a comparison of the two.
+                let both = [(from, to), (to, from)];
+                w.compared.retain(|pair| !both.contains(pair));
                 self.step(w, to, Input::Closed(from));
             }
             Frame::Left => self.step(w, to, Input::Left(from)),
