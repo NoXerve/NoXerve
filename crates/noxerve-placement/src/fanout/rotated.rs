@@ -8,12 +8,13 @@
 //!    score of their id, the same for the whole view.
 //! 2. **Turn.** A message's key gives each site an offset, and its order
 //!    starts there and goes round. The sender is left out of the order.
-//! 3. **Lay out.** In the sender's site, the sender and then the turned order
-//!    are read as a heap: the sender has the next [`FIRST`] as children, and
-//!    each following member the next [`INNER`]. The first of every other
-//!    site's turned order is its **head** for this message, and the root of a
-//!    heap over its site. The heads form a heap under the sender, in which
-//!    each has up to [`BETWEEN`] children.
+//! 3. **Lay out.** In the sender's site, the turned order fills a tree under
+//!    the sender level by level: the sender has [`FIRST`] children, and every
+//!    other member [`INNER`]. The places of a level go to the parents above
+//!    in turn, so a last level that isn't full is shared out evenly. The
+//!    first of every other site's turned order is its **head** for this
+//!    message, and the root of such a tree over its site. The heads form one
+//!    under the sender, in which each has up to [`BETWEEN`] children.
 //!
 //! # Guarantees
 //!
@@ -26,9 +27,11 @@
 //! - **Bounded fan-out.** The sender has at most [`FIRST`] children, so that
 //!   one that sends all the time sends about twice the mean, and any other
 //!   member at most [`INNER`].
+//! - **Equal parts.** Within a site, the parts below the sender's children
+//!   are equal in size, within one member.
 //! - **Few crossings.** A message enters each site but the sender's once.
 //! - **Balance.** The offsets are uniform, so each member stands at each
-//!   place of its site's heap equally often.
+//!   place of its site's tree equally often.
 //! - **Cost.** An order costs one hash per member and view. The children of
 //!   a member cost a few steps, whatever the size of the view.
 
@@ -101,22 +104,22 @@ impl RotatedTrees {
         if member == sender {
             tree.heads_under(0, &mut out);
             let first = FIRST - out.len();
-            let heap = kids(0, first, INNER, tree.len(tree.home) + 1);
-            out.extend(heap.map(|p| tree.at(tree.home, p - 1)));
+            let below = kids(0, first, INNER, tree.len(tree.home) + 1);
+            out.extend(below.map(|p| tree.at(tree.home, p - 1)));
         } else if let Some((site, place)) = self.place(member) {
             let p = tree.turned(site, place);
             if site == tree.home {
                 let first = FIRST - tree.heads_of_sender();
-                let heap = kids(p + 1, first, INNER, tree.len(site) + 1);
-                out.extend(heap.map(|p| tree.at(site, p - 1)));
+                let below = kids(p + 1, first, INNER, tree.len(site) + 1);
+                out.extend(below.map(|p| tree.at(site, p - 1)));
             } else {
                 let mut heads = Vec::new();
                 tree.heads_under(tree.head(site), &mut heads);
-                let heap = kids(p, INNER - heads.len(), INNER, tree.len(site));
+                let below = kids(p, INNER - heads.len(), INNER, tree.len(site));
                 if p == 0 {
                     out.append(&mut heads);
                 }
-                out.extend(heap.map(|p| tree.at(site, p)));
+                out.extend(below.map(|p| tree.at(site, p)));
             }
         }
         out
@@ -209,14 +212,21 @@ impl Tree<'_> {
     }
 }
 
-/// The places of the children of place `p` in a heap of `n`, in which place
-/// 0 has `first` children and every other one `inner`.
-fn kids(p: usize, first: usize, inner: usize, n: usize) -> std::ops::Range<usize> {
-    let (from, count) = match p {
-        0 => (1, first),
-        _ => (1 + first + (p - 1) * inner, inner),
-    };
-    from.min(n)..(from + count).min(n)
+/// The places of the children of place `p` in a tree of `n`, in which place
+/// 0 has `first` children and every other one `inner`. The places go level
+/// by level, and those of a level go to the parents above in turn, so that
+/// a last level that isn't full is shared out evenly.
+fn kids(p: usize, first: usize, inner: usize, n: usize) -> impl Iterator<Item = usize> {
+    let (mut start, mut size, mut count) = (0, 1, first);
+    while p >= start + size {
+        start += size;
+        size *= count;
+        count = inner;
+    }
+    let below = p + size;
+    (0..count)
+        .map(move |turn| below + turn * size)
+        .take_while(move |q| *q < n)
 }
 
 /// One step of SplitMix64: spreads the bits of `x`.
