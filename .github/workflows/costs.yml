@@ -60,7 +60,7 @@ jobs:
       # 1,000 workers need most of a runner's 16 GB, so one seed counts them.
       matrix:
         include: >-
-          ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
+          ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly || github.ref == 'refs/heads/forms')
           && '[{"members":"3,30","seeds":"1,2,3,4,5"},{"members":"300","seeds":"1,2,3"},{"members":"1000","seeds":"1"}]'
           || '[{"members":"3,30","seeds":"1,2,3,4,5"},{"members":"300","seeds":"1,2,3"}]') }}
     steps:
