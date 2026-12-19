@@ -93,10 +93,12 @@
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Write as _};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noxerve_placement::WorkerId;
+use noxerve_replication::Incarnation;
 use noxerve_replication::register::{
     Answer, Config, Operation, Outcome, Outgoing, Recovery, RegisterClient, RegisterDurable,
     RegisterReplica, Request, Tag,
@@ -326,7 +328,7 @@ pub struct World {
     outbid: bool,
     /// The replicas that sealed, each with the ballot, the new set and the
     /// value, and the first move decided.
-    votes: Vec<(WorkerId, Tag, Move)>,
+    votes: Vec<Vote>,
     decided: Option<Move>,
     /// Two moves were decided.
     torn: bool,
@@ -343,17 +345,35 @@ pub struct World {
 /// What a growth moves: the new set, and the value's tag.
 type Move = (Vec<WorkerId>, Tag);
 
+/// A replica's seal of a growth.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Vote {
+    ballot: Tag,
+    by: WorkerId,
+    incarnation: Incarnation,
+    to: Move,
+    /// The recoveries the replica had recorded: they make the votes of
+    /// earlier incarnations void, as those replicas may have lost them.
+    recovered: Vec<(WorkerId, Incarnation)>,
+}
+
 impl World {
-    /// Replica `id` sealed `to` under `ballot`: the growth is decided once a
-    /// write quorum of the `n` old replicas did under one ballot.
-    fn sealed(&mut self, id: WorkerId, ballot: Tag, to: Move, n: usize) {
-        let vote = (id, ballot, to.clone());
+    /// Takes a replica's seal: the growth is decided once a write quorum of
+    /// the `n` old replicas sealed under one ballot, none of whose votes
+    /// another of them makes void.
+    fn sealed(&mut self, vote: Vote, n: usize) {
+        let (ballot, to) = (vote.ballot, vote.to.clone());
         if !self.votes.contains(&vote) {
             self.votes.push(vote);
             self.votes.sort_unstable();
         }
-        let same = self.votes.iter().filter(|(_, b, _)| *b == ballot).count();
-        if 2 * same > n {
+        let round = || self.votes.iter().filter(|v| v.ballot == ballot);
+        let is_void = |v: &Vote| {
+            let mut known = round().flat_map(|u| &u.recovered);
+            known.any(|&(w, i)| w == v.by && i > v.incarnation)
+        };
+        let by: BTreeSet<WorkerId> = round().filter(|v| !is_void(v)).map(|v| v.by).collect();
+        if 2 * by.len() > n {
             match &self.decided {
                 Some(first) if *first != to => self.torn = true,
                 _ => self.decided = Some(to),
@@ -431,6 +451,9 @@ pub enum Action {
     /// A replica restarts without its state, and learns the key's set from
     /// what the other one named says.
     Forget(WorkerId, WorkerId),
+    /// A replica that recovers hears from the other one named that a growth
+    /// moved the key.
+    Hear(WorkerId, WorkerId),
     /// A client that runs a growth is gone for good
     /// ([`RegisterModel::kills`]).
     Kill(WorkerId),
@@ -604,6 +627,21 @@ impl RegisterModel {
         self.recovered(w, r);
     }
 
+    /// Replica `r`, which recovers, hears of the set that `told` is on.
+    fn hear(&self, w: &mut World, r: usize, told: usize) {
+        let d = w.replicas[told].replica.durable();
+        let (set, from) = (d.set.clone(), d.from.clone());
+        let node = &mut w.replicas[r];
+        node.replica.name(&set, &from);
+        let Some(rec) = &mut node.recovery else {
+            return;
+        };
+        let out = rec.name(&set, &from, &[]);
+        let set = rec.set().to_vec();
+        Self::send(w, r as WorkerId + 1, &set, out);
+        self.recovered(w, r);
+    }
+
     /// Replica `r` takes what its recovery found, once it ended.
     fn recovered(&self, w: &mut World, r: usize) {
         let node = &mut w.replicas[r];
@@ -742,7 +780,14 @@ impl RegisterModel {
                     let now = moved(to.clone(), tag, value, lineage);
                     node.replica = RegisterReplica::from_durable(now, node.incarnation);
                 }
-                w.sealed(e.to, ballot, (to, tag), set.len());
+                let vote = Vote {
+                    ballot,
+                    by: e.to,
+                    incarnation: reply.incarnation,
+                    to: (to, tag),
+                    recovered: reply.recovered.clone(),
+                };
+                w.sealed(vote, set.len());
             }
         }
         // Judged after the seal, which a planted bug may have taken for an

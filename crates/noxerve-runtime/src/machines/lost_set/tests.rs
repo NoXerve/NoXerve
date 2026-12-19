@@ -11,7 +11,10 @@ const JOIN: Rules = Rules {
     losses: 1,
     downs: 0,
     one_at_a_time: true,
+    lose_while_down: false,
     completes: false,
+    keeps_answers: false,
+    takes_any: false,
 };
 
 /// A group of two that a third worker joins: the set grows.
@@ -25,9 +28,19 @@ const GROWTH: Rules = Rules {
 /// over all four, instead of worker 1 or of worker 3.
 const RANKS: [&[WorkerId]; 2] = [&[4, 2, 3, 1], &[4, 1, 2, 3]];
 
-/// A worker joins, loses its state or goes down while another does.
+/// A worker goes down and comes back as well.
+const DOWN: Rules = Rules { downs: 1, ..JOIN };
+
+/// A worker loses its state while another is down, which comes back.
+const SILENT: Rules = Rules {
+    lose_while_down: true,
+    ..DOWN
+};
+
+/// A worker loses its state while another joins, against the rule for
+/// operators. The worker it starts through may not have heard of the
+/// newcomer, so it can end its search with an outdated view.
 const AT_ONCE: Rules = Rules {
-    downs: 1,
     one_at_a_time: false,
     ..JOIN
 };
@@ -46,14 +59,16 @@ fn walks_miss_no_write() {
     for rules in [
         JOIN,
         GROWTH,
+        DOWN,
+        SILENT,
         AT_ONCE,
         Rules {
-            group: 2,
-            ..AT_ONCE
+            one_at_a_time: false,
+            ..GROWTH
         },
     ] {
         for (rank, seed) in RANKS.into_iter().zip(1..) {
-            shows(&walks(rank, rules, seed, LENGTH, 20_000));
+            shows(&walks(rank, rules, seed, LENGTH, walk_states()));
         }
     }
 }
@@ -61,15 +76,40 @@ fn walks_miss_no_write() {
 /// A worker that lost its state completes a set that the others dropped.
 #[test]
 fn a_search_that_completes_a_set_is_found() {
-    let rules = Rules {
+    finds(Rules {
         completes: true,
         ..JOIN
-    };
+    });
+}
+
+/// Worker 4 asked worker 2, which forgot that as it lost its state, and
+/// takes a set placed without worker 4.
+#[test]
+fn an_answer_from_before_a_loss_is_found() {
+    finds(Rules {
+        keeps_answers: true,
+        ..AT_ONCE
+    });
+}
+
+/// An operation goes over to a set that one replica alone took, as that one
+/// names it. It completes there if the others take a set that placement
+/// does not give them, while the key is on another.
+#[test]
+fn an_operation_that_completes_on_a_stray_set_is_found() {
+    finds(Rules {
+        takes_any: true,
+        losses: 0,
+        ..JOIN
+    });
+}
+
+/// Walks from one seed after another, ten at most, find a missed write.
+fn finds(rules: Rules) {
     for rank in RANKS {
-        let found = walks(rank, rules, 7, LENGTH, 400_000);
-        eprintln!("{} states", found.states);
-        let way = found.wrong.expect("a write that is missed");
-        eprintln!("{way:?}");
+        let mut found = (1..=10).map(|seed| walks(rank, rules, seed, LENGTH, 200_000));
+        let way = found.find_map(|f| f.wrong);
+        eprintln!("{:?}", way.expect("a write that is missed"));
     }
 }
 
@@ -93,6 +133,30 @@ fn no_join_and_loss_miss_a_write_if_worker_3_ranks_last() {
 
 #[test]
 #[ignore = "millions of states"]
+fn no_loss_during_a_join_misses_a_write_if_worker_1_ranks_last() {
+    every_state(AT_ONCE, RANKS[0]);
+}
+
+#[test]
+#[ignore = "millions of states"]
+fn no_loss_during_a_join_misses_a_write_if_worker_3_ranks_last() {
+    every_state(AT_ONCE, RANKS[1]);
+}
+
+#[test]
+#[ignore = "millions of states"]
+fn no_loss_misses_a_write_while_another_worker_is_down() {
+    every_state(SILENT, RANKS[0]);
+}
+
+#[test]
+#[ignore = "millions of states"]
 fn no_growth_and_loss_miss_a_write() {
     every_state(GROWTH, RANKS[0]);
+}
+
+/// How many states each walk sees; more if `NOXERVE_WALK_STATES` says so.
+fn walk_states() -> usize {
+    let states = std::env::var("NOXERVE_WALK_STATES").ok();
+    states.map_or(20_000, |s| s.parse().expect("a number"))
 }

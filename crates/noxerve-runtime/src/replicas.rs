@@ -236,6 +236,10 @@ pub(crate) struct Replicas {
     waiting: Mutex<BTreeMap<RegisterKey, Asked>>,
     /// The keys that are being resolved now.
     restoring: Mutex<BTreeSet<(String, Vec<u8>)>>,
+    /// The register keys that a replica looks for a set of that a request
+    /// named ([`Self::confirm`]), each with the set that the last request
+    /// named since it began to.
+    confirming: Mutex<BTreeMap<(String, Vec<u8>), Option<Vec<WorkerId>>>>,
     /// The watches this worker serves and runs.
     pub(crate) watches: Watches,
 }
@@ -359,6 +363,7 @@ impl Replicas {
             turns: Mutex::new(BTreeMap::new()),
             waiting: Mutex::default(),
             restoring: Mutex::new(BTreeSet::new()),
+            confirming: Mutex::new(BTreeMap::new()),
             growths: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             growing: Default::default(),
@@ -450,7 +455,9 @@ impl Replicas {
                 let replicas = KeyReplicas {
                     register: if d.recovering {
                         let mut r = RegisterReplica::recovering_from(register, self.incarnation);
-                        d.rivals.iter().for_each(|set| r.name(set));
+                        for set in &d.rivals {
+                            r.name(set, &[]);
+                        }
                         r
                     } else {
                         RegisterReplica::from_durable(register, self.incarnation)
@@ -549,20 +556,20 @@ impl Replicas {
 
     /// Records that these workers lost their state, as far as this one does
     /// not know yet. Returns whether that is stored.
-    pub(crate) async fn record_losses(&self, mesh: &Mesh, of: &[Recovered]) -> bool {
+    pub(crate) async fn record_losses(&self, mesh: &Arc<Mesh>, of: &[Recovered]) -> bool {
         let _one = self.recording.lock().await;
-        let next = {
-            let losses = self.losses.lock().expect("losses lock");
-            let mut next = losses.clone();
-            for r in of {
-                let known = next.entry(r.worker).or_default();
-                *known = r.incarnation.max(*known);
+        let mut next = self.losses.lock().expect("losses lock").clone();
+        let mut new = Vec::new();
+        for r in of {
+            let known = next.entry(r.worker).or_default();
+            if r.incarnation > *known {
+                *known = r.incarnation;
+                new.push(pins::Input::Lost(r.worker, r.incarnation));
             }
-            if next == *losses {
-                return true;
-            }
-            next
-        };
+        }
+        if new.is_empty() {
+            return true;
+        }
         if let Some(root) = self.dir.get() {
             let file = root.join(LOSSES);
             let bytes = wire::to_cbor(&named_losses(&next));
@@ -573,6 +580,10 @@ impl Replicas {
             }
         }
         *self.losses.lock().expect("losses lock") = next;
+        // What such a worker told this one before its loss is void.
+        for lost in new {
+            mesh.step_pins(lost);
+        }
         true
     }
 
@@ -827,12 +838,11 @@ impl Replicas {
                 .cloned();
             if let Some(mut known) = held.clone().filter(|r| !r.register.set().is_empty()) {
                 // One that still looks for its set reads this one too.
-                let before = known.register.rivals().len();
-                let first = pin.from.is_empty().then_some(&pin.set);
-                for set in first.into_iter().chain(rivals) {
-                    known.register.name(set);
+                let mut new = known.register.name(&pin.set, &pin.from);
+                for set in rivals {
+                    new |= known.register.name(set, &[]);
                 }
-                if known.register.rivals().len() > before && !this.commit(mesh, k, known).await {
+                if new && !this.commit(mesh, k, known).await {
                     return false;
                 }
                 continue;
@@ -850,7 +860,7 @@ impl Replicas {
                 counter.record(w, i);
             }
             for set in rivals {
-                register.name(set);
+                register.name(set, &[]);
             }
             let next = KeyReplicas { register, counter };
             if !this.commit(mesh, k, next).await {
@@ -1626,6 +1636,10 @@ impl Replicas {
         };
         match self.decide(&mesh.driver, &k, from, set, request).await {
             Ok(reply) => {
+                // Its set may be one that too few replicas took.
+                if matches!(reply.answer, Answer::Pinned { .. }) {
+                    self.confirm(mesh, &k, set);
+                }
                 // Not for a recovery that reads it: two that cannot tell
                 // their set would make each other look for ever.
                 if matches!(reply.answer, Answer::Recovering) {

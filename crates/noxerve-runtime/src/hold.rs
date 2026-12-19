@@ -188,7 +188,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
 use self::calls::{Calls, Waiting};
-use self::desk::{Decision, Desk, FileStore, NamedSet, Stored, VoterStore};
+pub(crate) use self::desk::NamedSet;
+use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
 use crate::machines::pins::{PinnedSet, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::storage::StoragePath;

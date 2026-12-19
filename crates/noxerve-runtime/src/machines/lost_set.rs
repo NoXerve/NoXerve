@@ -53,9 +53,17 @@ struct Rules {
     /// None joins while a worker is down, catches up or recovers, and none
     /// goes down or loses its state while one joins.
     one_at_a_time: bool,
+    /// A worker may lose its state while another is down: that one is not
+    /// there to say what it pinned.
+    lose_while_down: bool,
     /// The placement takes any set for the one it gives: a worker that lost
     /// its state completes the only set that it may have voted for.
     completes: bool,
+    /// A worker that catches up counts what another told it before that one
+    /// lost its state.
+    keeps_answers: bool,
+    /// A replica without a set takes any that an operation names.
+    takes_any: bool,
 }
 
 /// What a replica holds of the key.
@@ -151,8 +159,9 @@ enum Step {
     Join(WorkerId),
     /// A worker that catches up asks another for its pins.
     Ask(WorkerId, WorkerId),
-    /// A worker loses its state and starts again.
-    Lose(WorkerId),
+    /// A worker loses its state and starts again, through another one: it
+    /// sees whom that one sees, who may not have heard of a newcomer yet.
+    Lose(WorkerId, WorkerId),
     Down(WorkerId),
     Back(WorkerId),
     /// A worker that looks for its set reads another's copy.
@@ -165,7 +174,8 @@ enum Step {
     Turn(usize, Vec<WorkerId>),
     /// A replica answers it.
     Serve(usize, WorkerId),
-    /// A worker that refused a set finds that a quorum belongs to it.
+    /// A worker that refused a set, and holds no value of another, finds
+    /// that a quorum belongs to it.
     Confirm(WorkerId, Vec<WorkerId>),
     /// The members of a set that is too small seal a wider one.
     Grow(WorkerId),
@@ -217,6 +227,22 @@ impl World {
         }
     }
 
+    /// Worker `id` records losses of state, with the start after each.
+    fn record(&mut self, id: WorkerId, losses: &BTreeMap<WorkerId, u8>, rules: Rules) {
+        for (&w, &start) in losses {
+            let n = self.node(id);
+            let known = n.losses.entry(w).or_default();
+            if start > *known {
+                *known = start;
+                if rules.keeps_answers {
+                    continue;
+                }
+                let lost = Input::Lost(w, start.into());
+                n.pins.step(lost, &mut Vec::new());
+            }
+        }
+    }
+
     fn node(&mut self, id: WorkerId) -> &mut Node {
         self.nodes.get_mut(&id).expect("a worker that started")
     }
@@ -265,7 +291,7 @@ impl World {
                         losses: (lists.contains(&List::Losses)).then(|| losses(from)),
                     };
                     let known = from.losses.clone();
-                    self.node(id).record(&known);
+                    self.record(id, &known, rules);
                     self.input(id, answer, rank, rules);
                 }
                 Output::Learned(listed) => {
@@ -365,14 +391,22 @@ impl World {
                 steps.push(Step::Again(id));
             }
             let may_go = !rules.one_at_a_time || !catching_up;
-            if self.lost < rules.losses && may_go && !self.nodes.values().any(|n| !n.serves()) {
-                steps.push(Step::Lose(id));
+            let joins = |n: &Node| n.start == 1 && n.pins.is_catching_up();
+            let silent = |n: &Node| n.down && rules.lose_while_down;
+            let spared =
+                (self.nodes.values()).all(|n| n.serves() || silent(n) || (may_go && joins(n)));
+            if self.lost < rules.losses && n.serves() && spared {
+                let by = self.nodes.iter().filter(|(w, n)| **w != id && n.serves());
+                steps.extend(by.map(|(by, _)| Step::Lose(id, *by)));
             }
             if self.downs < rules.downs && may_go {
                 steps.push(Step::Down(id));
             }
-            if n.serves() && n.copy.set.is_empty() && n.pins.is_settled() {
-                let of = sets.iter().filter(|s| s.contains(&id) && self.chosen(s));
+            let c = &n.copy;
+            let stray = c.from.is_empty() && !c.awaiting && !c.proves_quorum();
+            if n.serves() && (c.set.is_empty() || stray) && n.pins.is_settled() {
+                let other = |s: &&Vec<WorkerId>| s.contains(&id) && **s != c.set;
+                let of = sets.iter().filter(other).filter(|s| self.chosen(s));
                 steps.extend(of.map(|s| Step::Confirm(id, s.clone())));
             }
             let grows = |n: &Node| {
@@ -420,10 +454,10 @@ impl World {
             self.input(to, Input::View(view), rank, rules);
         }
         let start = self.nodes[&from].start;
-        let n = self.node(to);
         if start > 1 {
-            n.record(&BTreeMap::from([(from, start)]));
+            self.record(to, &BTreeMap::from([(from, start)]), rules);
         }
+        let n = &self.nodes[&to];
         let lost = n.start > 1 && n.pins.is_catching_up();
         let complete = !lost && !n.pins.awaits_newcomer(from);
         let pin = (!n.copy.set.is_empty() && after.is_none()).then(|| {
@@ -445,6 +479,7 @@ impl World {
         let answer = Input::Listed {
             id,
             from: to,
+            start: u64::from(n.start),
             after,
             pins: pin
                 .into_iter()
@@ -492,14 +527,14 @@ impl World {
     }
 
     /// Replica `w` answers operation `i`.
-    fn serve(&mut self, i: usize, w: WorkerId, rank: &[WorkerId]) {
+    fn serve(&mut self, i: usize, w: WorkerId, rank: &[WorkerId], rules: Rules) {
         let Op {
             set, seen, stores, ..
         } = self.ops[i].clone();
         let n = self.node(w);
         if n.copy.set.is_empty() {
             n.pins.step(Input::Seen(set.clone()), &mut Vec::new());
-            let agreed = placed(rank, &n.pins.base(&set)) == set;
+            let agreed = rules.takes_any || placed(rank, &n.pins.base(&set)) == set;
             if !n.pins.is_settled() || n.pins.withholds(&set) || !agreed {
                 return;
             }
@@ -548,11 +583,13 @@ impl World {
                     down: false,
                 };
                 w.nodes.insert(id, node);
-                w.enter(id, false, rank, rules);
+                let view = w.up();
+                w.enter(id, view, false, rank, rules);
             }
             Step::Ask(from, to) => w.ask(from, to, rank, rules),
-            Step::Lose(id) => {
+            Step::Lose(id, by) => {
                 w.lost += 1;
+                let view = w.nodes[&by].pins.view();
                 let n = w.node(id);
                 let mut pins = Pins::new(id, LISTING);
                 pins.restore([], true);
@@ -561,7 +598,7 @@ impl World {
                 n.search = None;
                 n.start += 1;
                 n.losses.clear();
-                w.enter(id, true, rank, rules);
+                w.enter(id, view, true, rank, rules);
             }
             Step::Down(id) => {
                 w.downs += 1;
@@ -588,12 +625,12 @@ impl World {
             }
             Step::Read(id, from) => {
                 let start = w.nodes[&id].start;
-                let n = w.node(from);
-                n.record(&BTreeMap::from([(id, start)]));
+                w.record(from, &BTreeMap::from([(id, start)]), rules);
+                let n = &w.nodes[&from];
                 let (known, resolved) = (n.losses.clone(), n.search.is_none());
                 let copy = n.copy.clone();
+                w.record(id, &known, rules);
                 let n = w.node(id);
-                n.record(&known);
                 if let Some((search, _)) = &mut n.search {
                     let set = match search.next(majority) {
                         Next::Read { set, .. } => set,
@@ -622,7 +659,7 @@ impl World {
                 op.from.clear();
                 op.stores = false;
             }
-            Step::Serve(i, id) => w.serve(i, id, rank),
+            Step::Serve(i, id) => w.serve(i, id, rank, rules),
             Step::Confirm(id, set) => {
                 let on = || w.on(&set).into_iter().map(|m| &w.nodes[&m].copy);
                 let copy = Copy {
@@ -657,21 +694,21 @@ impl World {
         w
     }
 
-    /// Worker `id`, which started without state, joins the view of the
-    /// workers that are up and catches up.
-    fn enter(&mut self, id: WorkerId, lost: bool, rank: &[WorkerId], rules: Rules) {
-        let up = self.up();
-        self.input(id, Input::View(up.clone()), rank, rules);
+    /// Worker `id`, which started without state, joins the workers of `view`
+    /// and catches up.
+    fn enter(
+        &mut self,
+        id: WorkerId,
+        view: Vec<WorkerId>,
+        lost: bool,
+        rank: &[WorkerId],
+        rules: Rules,
+    ) {
+        self.input(id, Input::View(view.clone()), rank, rules);
         self.input(id, Input::Complete, rank, rules);
-        let everyone = self.nodes.keys().copied().filter(|w| *w != id);
-        let members = match lost {
-            true => everyone.collect(),
-            false => up.into_iter().filter(|w| *w != id).collect(),
-        };
-        let declares = true;
         let input = Input::CatchUp {
-            declares,
-            members,
+            declares: true,
+            members: view.into_iter().filter(|w| *w != id).collect(),
             lost,
         };
         self.input(id, input, rank, rules);
@@ -714,15 +751,6 @@ impl World {
             && self.ops.len() == rules.ops
             && self.ops.iter().all(|op| op.done)
             && self.nodes.values().all(Node::serves)
-    }
-}
-
-impl Node {
-    fn record(&mut self, losses: &BTreeMap<WorkerId, u8>) {
-        for (&w, &start) in losses {
-            let known = self.losses.entry(w).or_default();
-            *known = (*known).max(start);
-        }
     }
 }
 

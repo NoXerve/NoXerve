@@ -59,6 +59,7 @@ fn way(action: &Action) -> Option<(WorkerId, WorkerId)> {
     match action {
         Action::Start(id) | Action::Tick(id) | Action::Copy(id) => Some((*id, *id)),
         Action::Deliver(e) => Some((e.from, e.to)),
+        Action::Hear(id, told) => Some((*told, *id)),
         _ => None,
     }
 }
@@ -73,7 +74,8 @@ fn kind(action: &Action) -> u8 {
         Action::Restart(_) => 5,
         Action::Forget(..) => 6,
         Action::Kill(_) => 7,
-        Action::Start(_) | Action::Tick(_) | Action::Copy(_) | Action::Deliver(_) => 0,
+        Action::Start(_) | Action::Tick(_) | Action::Copy(_) => 0,
+        Action::Deliver(_) | Action::Hear(..) => 0,
     }
 }
 

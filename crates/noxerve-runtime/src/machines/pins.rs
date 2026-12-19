@@ -73,6 +73,12 @@
 //! not, B had C in its universe, and every first set B accepts later is
 //! placed with C in view, as C's own are with B in view.
 //!
+//! An answer counts until its worker loses its state: the next start knows
+//! nothing of who asked. If B asked D, D lost its state, and a worker that
+//! B asks later heard of the new start, then it names the loss, and B asks
+//! D again ([`Input::Lost`]). If that worker had not heard of it, it had B
+//! in its universe when the new start asked it, and names B to D.
+//!
 //! What this does not cover: a pin only workers that are down hold. A
 //! worker that left the view is named, and placed over, but not waited for:
 //! one that is gone for good would keep every later worker from settling.
@@ -97,6 +103,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
+use noxerve_replication::Incarnation;
 use noxerve_replication::sets::digest;
 
 use super::pacer::Every;
@@ -105,6 +112,7 @@ pub(crate) use named::{
     Digest, Digests, Key, Learned, List, NamedSet, Object, PinnedSet, Place, leaves_out,
 };
 
+mod choice;
 mod named;
 
 /// The ticks of the pacer between two askings of a catch-up's listings:
@@ -124,6 +132,9 @@ pub(crate) enum Input {
     Asked(WorkerId),
     /// The last link to this worker closed.
     Gone(WorkerId),
+    /// This worker lost its state, and started again in this incarnation:
+    /// the driver recorded that, as another worker said so.
+    Lost(WorkerId, Incarnation),
     /// The first view is complete.
     Complete,
     /// Catch up. Given once, to a worker that started without state.
@@ -149,6 +160,8 @@ pub(crate) enum Input {
         id: u64,
         /// Who answered.
         from: WorkerId,
+        /// In which incarnation.
+        start: Incarnation,
         /// The place that the question named ([`Output::Ask`]).
         after: Option<Place>,
         /// Its pins after that place, in order; the first of them if there
@@ -247,6 +260,8 @@ struct Answer {
     whole: bool,
     /// Of a worker that lost its state, as this one did.
     lost: bool,
+    /// The incarnation that the worker answered in.
+    start: Incarnation,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -275,8 +290,8 @@ pub(crate) struct Pins {
     catch_up: Option<CatchUp>,
     /// The workers it asked as it caught up.
     asked: BTreeSet<WorkerId>,
-    /// Of those, the ones that answered in full.
-    heard: BTreeSet<WorkerId>,
+    /// Of those, the ones that answered in full, and in which incarnation.
+    heard: BTreeMap<WorkerId, Incarnation>,
     /// This worker lost the state it had before it caught up.
     lost: bool,
     /// It declares an object that is pinned.
@@ -286,6 +301,8 @@ pub(crate) struct Pins {
     all: bool,
     /// The workers it has not heard since it lost its state.
     unheard: BTreeSet<WorkerId>,
+    /// The losses it heard of as it ran: no answer from before one counts.
+    losses: BTreeMap<WorkerId, Incarnation>,
     /// The answers that do not count yet, by worker.
     answers: BTreeMap<WorkerId, Answer>,
     /// The lists of workers it took in, by digest.
@@ -313,11 +330,12 @@ impl Pins {
             newcomers: BTreeSet::new(),
             catch_up: None,
             asked: BTreeSet::new(),
-            heard: BTreeSet::new(),
+            heard: BTreeMap::new(),
             lost: false,
             declares: false,
             all: false,
             unheard: BTreeSet::new(),
+            losses: BTreeMap::new(),
             answers: BTreeMap::new(),
             taken: BTreeSet::new(),
             wanted: BTreeMap::new(),
@@ -424,6 +442,7 @@ impl Pins {
             self.named.clear();
             self.asked.clear();
             self.heard.clear();
+            self.losses.clear();
             self.answers.clear();
             self.taken.clear();
             self.wanted.clear();
@@ -642,7 +661,7 @@ impl Pins {
         if answer.lost {
             return;
         }
-        self.heard.insert(from);
+        self.heard.insert(from, answer.start);
         if c.again.remove(&from) {
             for named in c.listed.values_mut() {
                 named.retain(|(w, _)| *w != from);
@@ -686,7 +705,7 @@ impl Pins {
         c.learned = true;
         if self.lost && self.declares {
             let others = self.universe.iter().copied().filter(|w| *w != self.me);
-            self.unheard = others.filter(|w| !self.heard.contains(w)).collect();
+            self.unheard = others.filter(|w| !self.heard.contains_key(w)).collect();
         }
         let Some(c) = self.catch_up.as_ref() else {
             return;
@@ -701,98 +720,6 @@ impl Pins {
             })
             .collect();
         out.push(Output::Learned(sets));
-    }
-
-    /// The set an object is pinned to, of those `named` for it as this
-    /// worker caught up, each by a worker pinned to it or that used it.
-    ///
-    /// A set a growth reached is newer than every set it did not, and the
-    /// widest is the newest. Among first sets, more than one can be named:
-    /// a member pins the set it grants itself before it learns of another,
-    /// and then uses the other. One that a majority of its own members named
-    /// is the object's; two of those are the object's before and after a
-    /// move, and the widest is the newest. Else, one that a majority of its
-    /// members may be pinned to, counting those that were not heard, those
-    /// that cannot tell, and this worker if it lost its state, may be in use: one without this
-    /// worker first, since a wrong choice counts in no quorum of it.
-    ///
-    /// A set that only this worker's own vote could bring to a majority is
-    /// not in use, and no pin: this worker accepts a first set by rule 3,
-    /// with everyone it heard of in view. Taking one here could complete a
-    /// set placed without some of them, while they complete another.
-    pub(crate) fn set_of(&self, named: &[NamedSet]) -> Option<PinnedSet> {
-        let widest = |sets: Vec<&PinnedSet>| {
-            sets.into_iter()
-                .max_by(|a, b| {
-                    let by = |p: &PinnedSet| p.set.len();
-                    by(a).cmp(&by(b)).then_with(|| b.set.cmp(&a.set))
-                })
-                .cloned()
-        };
-        if let Some(p) = widest(
-            named
-                .iter()
-                .map(|(_, p)| p)
-                .filter(|p| p.is_grown())
-                .collect(),
-        ) {
-            return Some(p);
-        }
-        let pinned = |p: &PinnedSet| {
-            named
-                .iter()
-                .filter(|(w, n)| n.pinned && n.set == p.set && p.set.contains(w))
-                .count()
-        };
-        let unsure = |w: WorkerId| named.iter().any(|(n, p)| *n == w && p.unsure);
-        let unknown = |p: &PinnedSet| {
-            p.set
-                .iter()
-                .filter(|&&w| match w == self.me {
-                    true => self.lost,
-                    false => !self.heard.contains(&w) || unsure(w),
-                })
-                .count()
-        };
-        let majority = |p: &PinnedSet, n: usize| n > p.set.len() / 2;
-        let of = |keep: &dyn Fn(&PinnedSet) -> bool| {
-            widest(named.iter().map(|(_, p)| p).filter(|p| keep(p)).collect())
-        };
-        let possible = |p: &PinnedSet| majority(p, pinned(p) + unknown(p));
-        of(&|p| majority(p, pinned(p)))
-            .or_else(|| of(&|p| possible(p) && !p.set.contains(&self.me)))
-            .or_else(|| of(&possible))
-    }
-
-    /// The voter set of hold `name`, of those the workers `scope` takes
-    /// named as this worker caught up.
-    pub(crate) fn hold_set(
-        &self,
-        name: &str,
-        scope: impl Fn(WorkerId) -> bool,
-    ) -> Option<PinnedSet> {
-        let mut named = self.named(name).to_vec();
-        named.retain(|(w, _)| scope(*w));
-        self.set_of(&named)
-    }
-
-    /// The workers that named `set` for hold `name`.
-    pub(crate) fn hold_namers(&self, name: &str, set: &[WorkerId]) -> Vec<WorkerId> {
-        let named = self.named(name).iter();
-        let named = named.filter(|(_, p)| p.set == set);
-        named.map(|(w, _)| *w).collect()
-    }
-
-    /// Every set that the workers `scope` takes named for hold `name`.
-    pub(crate) fn hold_named(
-        &self,
-        name: &str,
-        scope: impl Fn(WorkerId) -> bool,
-    ) -> BTreeSet<(Vec<WorkerId>, Vec<WorkerId>)> {
-        let named = self.named(name).iter().filter(|(w, _)| scope(*w));
-        named
-            .map(|(_, p)| (p.set.clone(), p.from.clone()))
-            .collect()
     }
 
     fn settle(&mut self, out: &mut Vec<Output>) {
@@ -845,6 +772,23 @@ impl Machine for Pins {
                 }
                 self.count(out);
             }
+            Input::Lost(worker, start) => {
+                self.losses.insert(worker, start);
+                let answer = self.answers.get(&worker).map(|a| a.start);
+                let heard = self.heard.get(&worker).copied().or(answer);
+                if heard.is_some_and(|h| h < start)
+                    && let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned)
+                    && let Some(pending) = c.pending.as_mut()
+                {
+                    self.heard.remove(&worker);
+                    self.answers.remove(&worker);
+                    self.wanted.retain(|_, w| *w != worker);
+                    if pending.insert(worker) {
+                        c.again.insert(worker);
+                    }
+                    self.ask_each([worker].iter(), out);
+                }
+            }
             Input::Seen(workers) => {
                 let before = self.universe.len();
                 self.universe.extend(workers);
@@ -891,6 +835,7 @@ impl Machine for Pins {
             Input::Listed {
                 id,
                 from,
+                start,
                 after,
                 pins,
                 more,
@@ -898,7 +843,8 @@ impl Machine for Pins {
                 complete,
                 lost,
             } => {
-                if id != self.listing || !self.waits_for(from) {
+                let past = self.losses.get(&from).is_some_and(|s| start < *s);
+                if id != self.listing || !self.waits_for(from) || past {
                     return;
                 }
                 let lost_too = lost && self.lost && self.catch_up.is_some();
@@ -907,6 +853,12 @@ impl Machine for Pins {
                     return;
                 }
                 let answer = self.answers.entry(from).or_default();
+                if answer.start < start {
+                    *answer = Answer {
+                        start,
+                        ..Answer::default()
+                    };
+                }
                 // Two answers to one question count once.
                 if answer.whole || answer.after != after {
                     return;

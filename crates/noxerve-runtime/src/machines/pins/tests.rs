@@ -33,6 +33,7 @@ fn named(from: WorkerId, seen: &[WorkerId], pins: Vec<(Place, PinnedSet)>) -> In
     Input::Listed {
         id: 7,
         from,
+        start: 1,
         after: None,
         pins,
         more: false,
@@ -115,6 +116,7 @@ fn a_joiner_takes_the_set_a_majority_of_its_members_named() {
             Input::Listed {
                 id: 7,
                 from,
+                start: 1,
                 after: None,
                 pins: vec![],
                 more: false,
@@ -353,6 +355,7 @@ fn an_answer_waits_for_every_list_it_names() {
     let part = |after: Option<&[u8]>, key: &[u8], more, knows| Input::Listed {
         id: 7,
         from: 2,
+        start: 1,
         after: after.map(at_key),
         pins: vec![(at_key(key), first(vec![2]))],
         more,
@@ -472,6 +475,46 @@ fn a_worker_that_cannot_tell_its_set_counts_for_each_it_was_told_of() {
     assert_eq!(learns(first(stray.clone())), None);
 }
 
+/// Worker 2 answered, and then lost its state. Worker 3 says so: worker 2 is
+/// asked again, an answer from before the loss counts no more, and the
+/// new start is waited for.
+#[test]
+fn an_answer_from_before_a_loss_does_not_count() {
+    let seen = [1, 2, 3];
+    let of = |start| {
+        let mut of_start = answer(2, &seen, true);
+        if let Input::Listed { start: s, .. } = &mut of_start {
+            *s = start;
+        }
+        of_start
+    };
+    let mut m = Pins::new(1, 7);
+    m.restore([2, 3], true);
+    let mut out = Vec::new();
+    m.step(Input::View(seen.to_vec()), &mut out);
+    m.step(Input::Complete, &mut out);
+    m.step(catch_up(vec![], false), &mut out);
+    m.step(of(1), &mut out);
+    assert!(!m.asks(2));
+    out.clear();
+    m.step(Input::Lost(2, 5), &mut out);
+    assert_eq!(asks(&out), [2]);
+    out.clear();
+    m.step(answer(3, &seen, true), &mut out);
+    m.step(of(1), &mut out);
+    assert!(m.asks(2) && out.is_empty(), "{out:?}");
+    m.step(of(5), &mut out);
+    assert_eq!(out, [Output::Learned(BTreeMap::new())]);
+    // Heard of after it answered, the loss changes nothing.
+    let mut m2 = Pins::new(1, 7);
+    m2.restore([2, 3], true);
+    m2.step(Input::View(seen.to_vec()), &mut out);
+    m2.step(catch_up(vec![], false), &mut out);
+    m2.step(of(5), &mut out);
+    m2.step(Input::Lost(2, 5), &mut out);
+    assert!(!m2.asks(2));
+}
+
 /// The voters a worker names are seen: one that comes back without its
 /// state is known by them.
 #[test]
@@ -494,6 +537,7 @@ fn a_list_of_pins_comes_in_parts() {
     let part = |after: Option<&[u8]>, keys: &[&[u8]], more, complete, lost| Input::Listed {
         id: 7,
         from: 2,
+        start: 1,
         after: after.map(at_key),
         pins: (keys.iter().map(|k| (at_key(k), first(vec![2])))).collect(),
         more,
@@ -678,7 +722,7 @@ fn inputs(seed: u64, n: usize) -> Vec<Input> {
         (x >> 33) % m
     };
     (0..n)
-        .map(|_| match next(16) {
+        .map(|_| match next(17) {
             0 => Input::Seen(vec![next(5) + 1, next(5) + 1]),
             7 => Input::View(vec![1, next(5) + 1]),
             1 => Input::Complete,
@@ -691,6 +735,7 @@ fn inputs(seed: u64, n: usize) -> Vec<Input> {
             9 => Input::Gone(next(5) + 1),
             3 => Input::Tick,
             10 => Input::Took(next(5) + 1),
+            11 => Input::Lost(next(5) + 1, 1 + next(3)),
             4 => Input::Stored,
             _ => {
                 let from = next(5) + 1;
@@ -709,6 +754,7 @@ fn inputs(seed: u64, n: usize) -> Vec<Input> {
                 Input::Listed {
                     id: 6 + next(2),
                     from,
+                    start: 1 + next(2),
                     after: (next(3) == 0).then(|| at_key(&[next(2) as u8])),
                     pins: vec![(at[next(2) as usize].clone(), set)],
                     more: next(3) == 0,

@@ -138,6 +138,7 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                     } => pins::Input::Listed {
                         id,
                         from: to,
+                        start: 1,
                         after: None,
                         pins: pins_of(pins, None).unwrap(),
                         more: false,

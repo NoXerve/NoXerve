@@ -90,6 +90,13 @@ impl Model for RegisterModel {
             if node.recovery.is_some() && w.waits_on_nothing(id) {
                 actions.push(Action::Tick(id));
             }
+            for (t, told) in w.replicas.iter().enumerate() {
+                let (mut mine, said) = (node.replica.clone(), told.replica.durable());
+                let grew = !told.replica.is_recovering() && !said.from.is_empty();
+                if grew && mine.name(&said.set, &said.from) {
+                    actions.push(Action::Hear(id, t as WorkerId + 1));
+                }
+            }
             if w.faults > 0 {
                 actions.push(Action::Restart(id));
                 if w.amnesia > 0 && !node.replica.is_recovering() && self.spares(w, id) {
@@ -296,6 +303,9 @@ impl Model for RegisterModel {
                     }
                 }
             }
+            Action::Hear(id, told) => {
+                self.hear(&mut w, Self::replica(id)?, Self::replica(told)?);
+            }
             Action::Forget(id, told) => {
                 w.faults -= 1;
                 w.amnesia -= 1;
@@ -388,8 +398,10 @@ impl RegisterModel {
         for _ in 0..ROUNDS_TO_END {
             let mut actions = Vec::new();
             self.actions(&w, &mut actions);
-            actions
-                .retain(|a| matches!(a, Action::Start(_) | Action::Deliver(_) | Action::Tick(_)));
+            actions.retain(|a| {
+                use Action::{Deliver, Hear, Start, Tick};
+                matches!(a, Start(_) | Deliver(_) | Tick(_) | Hear(..))
+            });
             if actions.is_empty() {
                 return w.clients.iter().all(|c| c.running.is_none());
             }

@@ -910,7 +910,9 @@ impl GrowSim {
                         self.awaited += usize::from(set.contains(&to) && !lost);
                         s.replica = RegisterReplica::learned(to, &set, &from, lost, s.incarnation);
                         if lost {
-                            rivals.iter().for_each(|set| s.replica.name(set));
+                            for set in &rivals {
+                                s.replica.name(set, &[]);
+                            }
                             self.start_recovery(to);
                             self.at(self.resend_after, GrowEvent::RecoverTimer(to));
                         }
