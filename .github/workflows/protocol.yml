@@ -2,17 +2,28 @@
 # register and reconciliation models with a larger fault budget, how an
 # attempt for a hold ends, the joins of workers that start together with a
 # cut link or a crash, and a sweep of the simulation bus over fresh seeds,
-# in shards. Every change already runs the models at a smaller budget and a
-# fixed set of seeds in the tests of ci.yml; these checks have a workflow of
-# their own so that their status badge shows them alone. A failing seed
-# reproduces with NOXERVE_SIM_SEEDS=<seed>..<seed + 1>; add it to the
-# regressions in crates/noxerve-check/tests/bus.rs.
+# in shards.
+# Every change already runs the models at a smaller budget and a fixed set
+# of seeds in the tests of ci.yml; these checks have a workflow of their
+# own so that their status badge shows them alone. A failing seed
+# reproduces with NOXERVE_SIM_SEEDS=<seed>..<seed + 1>. Once its bug is
+# fixed, write a test that finds it for sure, and name both in
+# crates/noxerve-check/plants.py: one job plants each bug again and checks
+# that its test finds it, and so do the seeds kept in
+# crates/noxerve-check/tests/bus.rs.
 name: Protocol checks
 
 on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      repeat:
+        description: "Only repeat one test of noxerve-runtime: its target and its name, such as: hold five_workers_hold_one_per_epoch"
+        default: ""
+      times:
+        description: How many times
+        default: "300"
 
 concurrency:
   group: protocol-${{ github.ref }}
@@ -29,13 +40,14 @@ env:
 
 jobs:
   protocol:
+    if: ${{ !inputs.repeat }}
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, reconcile model, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, epoch model, register model, reconcile model, joins, calls, planted bugs, suspicions, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,6 +110,30 @@ jobs:
           echo "seeds $start..$(( start + 20000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 20000 ))" \
             cargo test --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
+      - name: How soon a member that waits suspects a crashed one, up to 3,000 members
+        if: ${{ matrix.check == 'suspicions' }}
+        env:
+          NOXERVE_MEMBERS: "3000"
+        run: cargo test --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
+      - name: Every bug planted again is found, by its test and by its seeds
+        if: ${{ matrix.check == 'planted bugs' }}
+        run: |
+          python3 crates/noxerve-check/plants.py
+          cargo test --release --locked -p noxerve-replication --lib --no-run
+          cargo test --release --locked -p noxerve-check --test bus --no-run
+          python3 crates/noxerve-check/plants.py --tests > tests.txt
+          blind=
+          while read -r bug test; do
+            echo "== $bug: $test"
+            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-replication --lib \
+              "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
+          done < tests.txt
+          for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
+            echo "== $bug"
+            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test bus \
+              a_planted_bug_is_found -- --ignored --exact || blind="$blind seeds($bug)"
+          done
+          [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
       - name: Simulation bus, 50,000 seeds
         if: ${{ startsWith(matrix.check, 'seeds') }}
         # Seeds of this night and shard: day number × 10⁶ + shard × 50,000.
@@ -114,3 +150,33 @@ jobs:
           path: failed-seeds.txt
           if-no-files-found: ignore
           retention-days: 90
+
+  # A test of real threads and links fails now and then, if at all. This
+  # counts how often, with more runs at once than the machine has cores.
+  repeat:
+    name: Repeat ${{ inputs.repeat }}
+    if: ${{ inputs.repeat }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - env:
+          REPEAT: ${{ inputs.repeat }}
+          TIMES: ${{ inputs.times }}
+        run: |
+          read -r target test <<< "$REPEAT"
+          bin=$(cargo test --locked -p noxerve-runtime --test "$target" --no-run --message-format json \
+            | jq -r 'select(.executable and .profile.test) | .executable' | tail -1)
+          mkdir runs
+          cd crates/noxerve-runtime
+          once() { "$1" "$2" --exact > "$3/$4" 2>&1 || mv "$3/$4" "$3/$4.failed"; }
+          export -f once
+          seq "$TIMES" | xargs -P 12 -I{} bash -c 'once "$@"' _ "$bin" "$test" ../../runs {}
+          cd ../../runs
+          ran=$(grep -l '1 passed\|1 failed' ./* | wc -l)
+          failed=$(find . -name '*.failed' | wc -l)
+          grep -h 'panicked' -A 3 ./*.failed | sort | uniq -c | sort -rn | head -20 || true
+          echo "$test: $failed of $ran runs failed, $TIMES asked for"
+          [ "$failed" = 0 ] && [ "$ran" = "$TIMES" ]

@@ -109,6 +109,8 @@ pub(super) struct Field {
     pinning: BTreeMap<(WorkerId, u8), BTreeSet<u64>>,
     /// The number of the last such write.
     writes: u64,
+    /// The blobs that a program wrote to the end.
+    written: BTreeSet<u8>,
     /// The workers on which a collection is under way: a write waits.
     collecting: BTreeSet<WorkerId>,
     /// The starts of workers so far.
@@ -158,6 +160,7 @@ impl Field {
             writing: BTreeMap::new(),
             pinning: BTreeMap::new(),
             writes: 0,
+            written: BTreeSet::new(),
             collecting: BTreeSet::new(),
             starts: 0,
             step: 1 + (seed % 8) as usize,
@@ -396,6 +399,30 @@ impl Bus {
         self.blobs_input(id, again);
     }
 
+    /// Writes each blob that programs pinned and that none wrote to the end,
+    /// as every one that began ended with its worker: a pin may be older than
+    /// the blob, which nobody can have before it was written once.
+    fn write_the_unwritten(&mut self) {
+        for n in (0..BLOBS)
+            .filter(|n| !self.blobs.written.contains(n))
+            .collect::<Vec<_>>()
+        {
+            let ids: Vec<WorkerId> = self.workers.keys().copied().collect();
+            if !ids.iter().any(|&id| self.pins(id, n)) {
+                continue;
+            }
+            self.blobs.saw("a blob was written after its pins");
+            let free = |id: &&WorkerId| !self.blobs.collecting.contains(id);
+            let id = *ids
+                .iter()
+                .find(free)
+                .expect("a worker that collects nothing");
+            *self.blobs.writing.entry(id).or_default() += 1;
+            let at = self.start(id);
+            self.blob_event(Event::Write(at, n, 0));
+        }
+    }
+
     /// The manifest of a blob in worker `id`'s storage.
     fn blob_manifest(&self, id: WorkerId, blob: BlobId) -> Option<Manifest> {
         let bytes = self.blobs.disks[&id].items.get(&blob.0)?;
@@ -515,6 +542,7 @@ impl Bus {
         disk.items.insert(manifest.id().0, manifest.encode());
         self.blobs_input(id, Input::Stored(manifest.id().0));
         self.blobs.writes += 1;
+        self.blobs.written.insert(n);
         let write = self.blobs.writes;
         let writes = self.blobs.pinning.entry((id, n)).or_default();
         writes.insert(write);
@@ -787,6 +815,8 @@ fn runs() -> &'static [Bus] {
             let mut bus = Bus::new(seed, 5, CALM);
             let ids: Vec<WorkerId> = bus.workers.keys().copied().collect();
             // Once the programs stop, they unpin two blobs everywhere.
+            bus.run(CALM);
+            bus.write_the_unwritten();
             bus.run(CALM + 3_000);
             for n in [seed, seed + 3].map(|n| (n % u64::from(BLOBS)) as u8) {
                 for &id in &ids {
@@ -919,6 +949,7 @@ fn the_bus_meets_every_fault_of_blobs() {
         "a corrupt item came",
         "a collection waited for a write",
         "a write to storage failed",
+        "a blob was written after its pins",
         "a stored item was damaged",
         "a damaged item was found",
         "a message took a second link",

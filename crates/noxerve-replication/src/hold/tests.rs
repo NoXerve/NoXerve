@@ -1147,6 +1147,57 @@ fn a_holder_gives_way_only_to_a_claim() {
 }
 
 #[test]
+fn a_holder_gives_way_to_no_claim_from_behind_its_state_version() {
+    for (version, gives_way) in [(4, false), (5, true)] {
+        let mut w = World::new(&[(20, 1)]);
+        w.cands.get_mut(&20).unwrap().set_version(5);
+        w.rounds(5);
+        let holder = w.cands.get_mut(&20).unwrap();
+        assert!(holder.holding().is_some());
+        let back = PeerMessage::Back {
+            rank: 0,
+            version,
+            incarnation: 1,
+            token: token(1),
+            claims: true,
+        };
+        holder.handle_peer(10, back);
+        assert_eq!(holder.is_handing_over(), gives_way, "version {version}");
+    }
+}
+
+/// Voter 3 missed the handover from 10 to 30 and still names 10. A
+/// contender that 10 blocks this way tells it the epoch which voter 3 keeps
+/// for it, and not the newest it knows: that one is 30's.
+#[test]
+fn a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells() {
+    let mut w = World::new(&[(10, 0), (30, 2)]);
+    w.rounds(3);
+    let (_, old) = w.holders()[0];
+    w.down.insert(3);
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    assert_eq!(w.holders(), vec![(30, next_token(old))]);
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    c.set_wish(Wish::Hold);
+    let mut told = BTreeMap::new();
+    let mut out = c.ask_now();
+    while let Some(o) = out.pop() {
+        match o {
+            Output::Request(v, request) => {
+                let reply = w.voters.get_mut(&v).unwrap().handle(20, &request);
+                out.extend(c.handle(v, sign(v, 20, reply)));
+            }
+            Output::Peer(to, PeerMessage::Back { token, .. }) => {
+                told.insert(to, token);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(told, BTreeMap::from([(10, old), (30, next_token(old))]));
+}
+
+#[test]
 fn a_refused_attempt_claims_only_what_its_program_waits_for() {
     for wish in [Wish::Nothing, Wish::Attempt, Wish::Hold] {
         let mut w = World::new(&[(20, 1)]);
@@ -2210,7 +2261,8 @@ fn a_confirm_round_asks_every_voter_again() {
     w.rounds(3);
     let (_, held) = w.holders()[0];
     // Voters 2 and 3 are cut off; voter 1 refuses while it names another
-    // holder, then lets go of it.
+    // holder, then lets go of it. Voter 3 stays away, so that the round
+    // needs the vote of the one that refused.
     w.down.extend([2, 3]);
     let mut d = w.voters[&1].durable();
     d.holder = Some(lifetime(20));
@@ -2220,7 +2272,7 @@ fn a_confirm_round_asks_every_voter_again() {
     let mut d = w.voters[&1].durable();
     d.holder = Some(lifetime(10));
     *w.voters.get_mut(&1).unwrap() = HoldVoter::from_durable(d);
-    w.down.clear();
+    w.down.remove(&2);
     w.take_events();
     // Within its rounds, the holder asks voter 1 again and is confirmed.
     for _ in 0..8 {

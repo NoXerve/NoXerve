@@ -413,6 +413,13 @@ impl Sim {
         self.gone.insert(id);
     }
 
+    /// Worker `id` waits for an answer of `other` and checks on it.
+    pub fn check_on(&mut self, id: WorkerId, other: WorkerId) {
+        let node = self.nodes.get_mut(&id).expect("known worker");
+        let out = node.m.check_on(other);
+        self.handle(id, out);
+    }
+
     /// Makes worker `id` leave gracefully. It keeps answering probes.
     pub fn leave(&mut self, id: WorkerId) {
         let node = self.nodes.get_mut(&id).expect("known worker");
