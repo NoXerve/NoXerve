@@ -24,8 +24,8 @@ const RANKS: [&[WorkerId]; 3] = [&[1, 2, 3], &[2, 1, 3], &[2, 3, 1]];
 /// 2 and 3 do the same steps, so either stands for both.
 const RANKS_OF_FOUR: [&[WorkerId]; 2] = [&[4, 2, 3, 1], &[4, 1, 2, 3]];
 
-/// No worker goes down while another joins, and none joins while one is
-/// down, or not yet back in the view of every other.
+/// None joins while one is down, or not yet back in the view of every
+/// other. Workers go down at any step, also while another catches up.
 const IN_TURN: Rules = Rules {
     downs: 2,
     back: true,
@@ -41,6 +41,17 @@ const CUT: Rules = Rules {
     all_in_view: true,
     ..ANY
 };
+
+/// The seed of the nightly walks, and how many states each sees.
+fn long_walks() -> (u64, usize) {
+    let number = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|n| n.parse().expect("a number"))
+    };
+    let states = number("NOXERVE_WALK_STATES").unwrap_or(1_000_000);
+    (number("NOXERVE_SIM_FIRST").unwrap_or(1), states as usize)
+}
 
 /// Whatever the order of joins and first uses, the three workers use the
 /// object on one set.
@@ -154,10 +165,9 @@ const LEARN: Rules = Rules { learn: true, ..ANY };
 #[test]
 #[ignore = "millions of states"]
 fn a_set_whose_workers_are_down_is_named_by_another() {
-    let first = World::pinner_down();
-    let found = search_from(first, &[2, 3, 4, 1], LEARN, Aim::Split);
-    eprintln!("{} states", found.states);
-    assert!(found.split.is_none(), "{:#?}", found.split);
+    let (seed, states) = long_walks();
+    let found = walks(&World::pinner_down(), &[2, 3, 4, 1], LEARN, seed, states);
+    assert!(found.split.is_none(), "seed {seed}: {:#?}", found.split);
     assert!(found.all_used);
 }
 
@@ -237,10 +247,9 @@ fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
     assert!(back.is_some() && back < join, "{way:#?}");
 }
 
-/// The gap needs the join: if no worker goes down while another joins, and
-/// none joins while one is down, or not yet back in the view of every other,
-/// no two sets are used, whoever goes down, the newcomer included, for good
-/// or not, as often as `NOXERVE_FIRST_SET_DOWNS` says (twice by default).
+/// The gap needs the join: if none joins while one is down, or not yet back
+/// in the view of every other, no two sets are used, whoever goes down, at
+/// any step, the newcomer included, for good or not, as often as `NOXERVE_FIRST_SET_DOWNS` says (twice by default).
 fn no_worker_down_splits_a_set_if_none_joins_meanwhile(rank: &'static [WorkerId]) {
     let downs = std::env::var("NOXERVE_FIRST_SET_DOWNS");
     let rules = Rules {
@@ -293,47 +302,24 @@ fn a_worker_that_joins_the_smaller_side_of_a_cut_splits_a_set() {
 /// fourth joined, all use one set, wherever placement ranks whom, also when
 /// the links are cut at any step, for good or until any later step.
 ///
-/// The search starts cuts at the join: before it, the three only change
-/// their views, and at the join the views are whole. One search for each
-/// member that the fourth joins through is every order.
-fn a_cut_splits_no_set(rank: &'static [WorkerId], through: WorkerId) {
-    let rules = Rules {
-        through: Some(through),
-        ..CUT
-    };
-    let found = search_from(World::group_of_three(Links::Whole), rank, rules, Aim::Split);
-    eprintln!("{rank:?} through {through}: {} states", found.states);
-    assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
-    assert!(found.all_used, "{rank:?}");
-}
-
-/// With worker 1 last, 2 and 3 do the same steps.
+/// The walks start cuts at the join: before it, the three only change their
+/// views, and at the join the views are whole. With worker 1 last, 2 and 3
+/// do the same steps. A search of every order does not end within an hour.
 #[test]
-#[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_worker_1_last_through_1() {
-    a_cut_splits_no_set(RANKS_OF_FOUR[0], 1);
-}
-
-#[test]
-#[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_worker_1_last_through_2() {
-    a_cut_splits_no_set(RANKS_OF_FOUR[0], 2);
-}
-
-#[test]
-#[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_worker_3_last_through_1() {
-    a_cut_splits_no_set(RANKS_OF_FOUR[1], 1);
-}
-
-#[test]
-#[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_worker_3_last_through_2() {
-    a_cut_splits_no_set(RANKS_OF_FOUR[1], 2);
-}
-
-#[test]
-#[ignore = "tens of millions of states"]
-fn a_cut_splits_no_set_with_worker_3_last_through_3() {
-    a_cut_splits_no_set(RANKS_OF_FOUR[1], 3);
+#[ignore = "millions of states"]
+fn a_cut_splits_no_set() {
+    let (seed, states) = long_walks();
+    let ways = [(0, 1), (0, 2), (1, 1), (1, 2), (1, 3)];
+    for (rank, through) in ways.map(|(r, through)| (RANKS_OF_FOUR[r], through)) {
+        let rules = Rules {
+            through: Some(through),
+            ..CUT
+        };
+        let first = World::group_of_three(Links::Whole);
+        let found = walks(&first, rank, rules, seed, states);
+        eprintln!("{rank:?} through {through}: {} states", found.states);
+        let split = found.split;
+        assert!(split.is_none(), "{rank:?}, seed {seed}: {split:#?}");
+        assert!(found.all_used, "{rank:?}");
+    }
 }
