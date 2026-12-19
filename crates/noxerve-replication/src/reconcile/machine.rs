@@ -19,8 +19,9 @@ pub enum Input<N, I> {
     /// ([`Item::counts`]).
     Forget(N),
     /// Takes the content from the members that were listed as this worker
-    /// was admitted, in the order in which it ranks them. Given once, to a
-    /// copy that does not start whole.
+    /// was admitted, in the order in which it ranks them: those whose copy
+    /// is whole first, each part in a drawn order. Given once, to a copy that
+    /// does not start whole.
     CatchUp(Vec<WorkerId>),
     /// A worker entered the view.
     Entered(WorkerId),
