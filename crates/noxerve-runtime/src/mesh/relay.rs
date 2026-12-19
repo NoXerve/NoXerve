@@ -401,6 +401,10 @@ pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
     FORBIDDEN.lock().expect("forbidden lock").push((a, b));
 }
 
+fn not_in_view(id: WorkerId) -> Failure {
+    Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
+}
+
 /// The failure a caller sees when no relay opened a stream.
 fn refusal_failure((reason, message): Refusal, relay: WorkerId) -> Failure {
     let kind = match reason {
@@ -439,12 +443,18 @@ impl Mesh {
     }
 
     /// A link to worker `id` of this service: the pooled one, a direct
-    /// one, or one through relays when no direct link can be opened.
+    /// one, or one through relays when no direct link can be opened. Fails
+    /// at once for a worker that membership declared dead or gone: nobody
+    /// is asked for a way to it.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
             && !link.is_closed()
         {
             return Ok(link.clone());
+        }
+        let status = self.with_membership(|m| m.status(id)).flatten();
+        if status.is_some_and(|s| !s.in_view()) {
+            return Err(not_in_view(id));
         }
         let tries = matches!(
             self.step_links(links::Input::Direct(id))[..],
@@ -596,9 +606,7 @@ impl Mesh {
                     .map(|m| m.addr.to_string())
             })
             .flatten();
-        let addr = addr.ok_or_else(|| {
-            Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
-        })?;
+        let addr = addr.ok_or_else(|| not_in_view(id))?;
         let link = self.dial(&addr).await?;
         if link.worker != id {
             return Err(Failure::new(

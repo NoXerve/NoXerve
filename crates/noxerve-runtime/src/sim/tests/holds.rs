@@ -348,6 +348,34 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
     assert!(met > 0, "no request came while a link was closing");
 }
 
+/// Membership declares a voter dead: a request to it ends at once, though
+/// other workers could be asked for a way to it.
+#[test]
+fn no_way_is_looked_for_to_a_worker_that_is_dead() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let one = group.worker(1).unwrap();
+            let two = group.worker(2).unwrap().id();
+            group.crash(2);
+            // Tries fail until it is dead, so no direct one is due then.
+            while one.view().contains(two) {
+                let _ = one.mesh().member_link(two).await;
+                group.world.sleep(millis(100)).await;
+            }
+            let before = group.world.now();
+            let why = one.mesh().member_link(two).await.err().map(|f| f.kind);
+            assert_eq!(why, Some(FailureKind::NotFound), "seed {seed}");
+            assert_eq!(group.world.now(), before, "seed {seed}");
+        });
+    }
+}
+
 /// While every worker contends, the hold ends with the one that ranks
 /// first, and each epoch has one holder. On quick disks it moves only to
 /// workers that rank earlier. On slow ones a handover may find too few
