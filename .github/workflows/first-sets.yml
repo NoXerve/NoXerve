@@ -1,11 +1,10 @@
-# The model of how a first set is decided, on pushes to the branch
+# The model of how a first set is decided, on demand, for the branch
 # first-sets alone. It goes when the branch lands: the model's tests then run
 # in ci.yml and protocol.yml.
 name: First sets
 
 on:
-  push:
-    branches: [first-sets]
+  workflow_dispatch:
 
 concurrency:
   group: first-sets
