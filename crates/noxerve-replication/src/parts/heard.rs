@@ -55,6 +55,11 @@ impl<T> Heard<T> {
         self.current.contains_key(&from)
     }
 
+    /// Who gave the answers that stand, and in which incarnation.
+    pub(super) fn by(&self) -> Vec<(WorkerId, Incarnation)> {
+        self.current.iter().map(|(&w, (i, _))| (w, *i)).collect()
+    }
+
     /// How many answers stand.
     pub(super) fn count(&self) -> usize {
         self.current.len()

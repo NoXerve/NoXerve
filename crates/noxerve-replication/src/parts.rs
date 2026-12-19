@@ -51,6 +51,29 @@
 //! An installed table came through a decided move, so every entry of it is
 //! decided, also one that had a single vote.
 //!
+//! # A part with a single next decider
+//!
+//! Of two or three deciders that lose a state, another one can say what they
+//! may have done. A single one has nobody to ask: if a move to it is sealed
+//! and it lost its state, was it installed, and did it decide names? So it
+//! is installed **closed**, and opens once a majority of the deciders before
+//! it stored that it was handed the part ([`Ask::HandOver`]); those keep the
+//! part until it is open.
+//!
+//! **Law (it goes back only if it was never open).** Let it recover. It
+//! reads so many of the deciders before it that a majority that was handed
+//! over would hold one of them. If none of these stored the hand-over, it
+//! was never open. If one did, it may have been: it waits, for good, for an
+//! operator, as a decider alone that lost its state always does.
+//!
+//! - The hand-over and the permission to open name its incarnation, so a
+//!   late one, for a state that is gone, opens nothing.
+//! - The permission names those that stored the hand-over, and their
+//!   incarnations. One that lost its state since no longer knows of it, so
+//!   the permission is void. Who reads to recover asks the closed decider if
+//!   it was one of the deciders before, which then refuses; or finds the
+//!   hand-over at another one.
+//!
 //! Everything here is sans-IO: deciders and operations take messages and
 //! return messages, and nothing reads a clock. A decider's state is stored
 //! before a reply that follows from a change to it leaves ([`Durable`]).
@@ -223,6 +246,25 @@ pub enum Ask {
         /// What was decided before them.
         table: Table,
     },
+    /// "You are to decide for the part alone: keep this, closed." The
+    /// request names the deciders before it.
+    Close(Seal),
+    /// "The only next decider keeps the part, closed, since its incarnation
+    /// `since`: store that, and the move, until it is open."
+    HandOver {
+        /// The move, with the only next decider.
+        seal: Seal,
+        /// The incarnation in which that decider was installed.
+        since: Incarnation,
+    },
+    /// "A majority of the deciders before you stored that you keep the part
+    /// since your incarnation `since`: decide for it."
+    Open {
+        /// The incarnation in which it was installed.
+        since: Incarnation,
+        /// Who stored it, and in which incarnation.
+        by: Vec<(WorkerId, Incarnation)>,
+    },
     /// "A majority of `to` is installed: forget the part, but for them."
     Retire {
         /// The next deciders.
@@ -289,8 +331,17 @@ pub enum Answer {
     },
     /// The answer to [`Ask::Seal`].
     Sealed,
-    /// The answer to [`Ask::Install`].
+    /// The answer to [`Ask::Install`] and [`Ask::Open`]: it decides for the
+    /// part.
     Installed,
+    /// The answer to [`Ask::Close`], and to an [`Ask::Open`] that does not
+    /// hold: it keeps the part, closed.
+    Closed {
+        /// The incarnation in which it was installed.
+        since: Incarnation,
+    },
+    /// The answer to [`Ask::HandOver`].
+    HandedOver,
     /// The answer to [`Ask::Recover`] and [`Ask::Pull`].
     State(Place),
 }

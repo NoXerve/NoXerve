@@ -18,6 +18,8 @@ use crate::register::RequestId;
 /// never counts itself. If one of them sealed a move to deciders that the
 /// worker is one of, it may also have been installed there and have voted:
 /// then it asks those deciders too, before it goes back to the old ones.
+/// If it was to be the only one there, it goes back once enough of the old
+/// ones say that they did not hand the part over.
 ///
 /// A worker that **missed an install** never voted among the new deciders,
 /// so it may start from what any one of them holds.
@@ -175,6 +177,8 @@ impl Recovery {
         // If a move was decided, one of those read sealed it, and no seal
         // has a larger ballot and other deciders.
         match last_seal(&all) {
+            Some(seal) if seal.to == [self.me] && !self.was_never_open(&all) => Vec::new(),
+            Some(seal) if seal.to == [self.me] => self.finish(&all),
             Some(seal) if seal.to.contains(&self.me) => {
                 let to = Deciders::new(number + 1, seal.to);
                 self.next = Some((to, BTreeMap::new()));
@@ -183,6 +187,17 @@ impl Recovery {
             }
             _ => self.finish(&all),
         }
+    }
+
+    /// Whether the worker, as the only next decider, can't have been open:
+    /// then a majority of the deciders had stored that it has the part. It
+    /// hears a majority, or all others if it is one of two; so many of them
+    /// know nothing of it that the rest are no majority, also with itself.
+    fn was_never_open(&self, all: &[Held]) -> bool {
+        let others = (self.deciders.members.iter()).filter(|&&w| w != self.me);
+        let heard = self.deciders.majority().min(others.count());
+        let unaware = all.iter().filter(|h| h.handed_over.is_none()).count();
+        self.answered.len() >= heard && unaware >= self.deciders.others_to_read()
     }
 
     fn finish(&mut self, all: &[Held]) -> Outgoing {
@@ -196,6 +211,7 @@ impl Recovery {
         if self.lost {
             found.promised = all.iter().map(|h| h.promised).max().unwrap_or_default();
             found.sealed = last_seal(all);
+            found.handed_over = all.iter().filter_map(|h| h.handed_over).max();
         }
         let place = match self.deciders.holds(self.me) {
             true => Place::Held(found),

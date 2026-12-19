@@ -570,3 +570,98 @@ fn a_worker_stays_until_no_mover_can_seat_it() {
     net.run(out, |w, reply| slow.handle(w, reply));
     assert_eq!(slow.done(), Some(&closed), "the slow mover seats nobody");
 }
+
+/// Runs `m` until it would send what `stop` picks; that stays unsent.
+fn run_until(
+    net: &mut Net,
+    m: &mut Move,
+    mut out: Outgoing,
+    stop: impl Fn(&Ask) -> bool,
+) -> Outgoing {
+    while !out.is_empty() && !out.iter().any(|(_, r)| stop(&r.ask)) {
+        let mut next = Vec::new();
+        for (to, request) in out {
+            let reply = net.deciders.get_mut(&to).unwrap().handle(70, request);
+            next.extend(m.handle(to, reply));
+        }
+        out = next;
+    }
+    out
+}
+
+fn hands_to(net: &mut Net, from: &Deciders, to: WorkerId) -> (Move, Outgoing) {
+    let plan = Plan {
+        to: vec![to],
+        must: true,
+    };
+    Move::start((70, 1), net.op(), from.clone(), plan)
+}
+
+fn opens(ask: &Ask) -> bool {
+    matches!(ask, Ask::Open { .. })
+}
+
+/// The part that moved to one worker for good: the move was sealed, and
+/// the worker lost its state. The one before it knows that it was not open.
+#[test]
+fn a_single_next_decider_that_lost_its_state_goes_back() {
+    let froms = [vec![1], vec![1, 2], vec![1, 2, 3]];
+    let cases = froms.iter().flat_map(|from| [(from, 1), (from, 4)]);
+    for (from, to) in cases.filter(|(from, to)| **from != [*to]) {
+        let mut net = Net::new(4, from);
+        let d = at(0, from);
+        let (mut gone, out) = hands_to(&mut net, &d, to);
+        let hand = |a: &Ask| matches!(a, Ask::HandOver { .. });
+        let out = run_until(&mut net, &mut gone, out, hand);
+        assert!(!out.is_empty() && gone.done().is_none());
+        assert!(net.deciders[&to].held().unwrap().closed.is_some());
+        assert!(net.lose(to, &d), "{from:?} to {to}");
+        // A late hand-over for the state that is gone is refused.
+        for (w, request) in out {
+            let reply = net.deciders.get_mut(&w).unwrap().handle(70, request);
+            assert_eq!(reply.answer, Answer::Behind);
+        }
+        let op = net.op();
+        let (mut m, out) = Move::complete(ME, op, d.clone());
+        net.run(out, |w, reply| m.handle(w, reply));
+        assert_eq!(m.done(), Some(&at(1, &[to])), "{from:?}");
+    }
+}
+
+/// Once the deciders before it stored that it has the part, it may have
+/// been open. It does not go back, also if it never was.
+#[test]
+fn a_single_decider_that_may_have_been_open_waits() {
+    let mut net = Net::new(2, &[1, 2]);
+    let d = at(0, &[1, 2]);
+    let (mut gone, out) = hands_to(&mut net, &d, 1);
+    run_until(&mut net, &mut gone, out, opens);
+    assert!(!net.lose(1, &d));
+}
+
+/// The permission to open is void after the worker that stored the
+/// hand-over lost it, and one for an earlier incarnation opens nothing.
+#[test]
+fn a_permission_that_came_late_opens_nothing() {
+    let mut net = Net::new(2, &[1, 2]);
+    let d = at(0, &[1, 2]);
+    let (mut first, out) = hands_to(&mut net, &d, 1);
+    let late = run_until(&mut net, &mut first, out, opens);
+    let open = |net: &mut Net, (w, request): &(WorkerId, Request)| {
+        let decider = net.deciders.get_mut(w).unwrap();
+        decider.handle(70, request.clone()).answer
+    };
+    assert!(net.lose(2, &d));
+    assert_eq!(open(&mut net, &late[0]), Answer::Closed { since: 1 });
+    // Now worker 1 may go back as well, and it is installed again.
+    assert!(net.lose(1, &d));
+    let (mut second, out) = hands_to(&mut net, &d, 1);
+    let out = run_until(&mut net, &mut second, out, opens);
+    assert_eq!(open(&mut net, &late[0]), Answer::Closed { since: 2 });
+    let (w, request) = &out[0];
+    let reply = net.deciders.get_mut(w).unwrap().handle(70, request.clone());
+    let out = second.handle(1, reply);
+    net.run(out, |w, reply| second.handle(w, reply));
+    assert_eq!(second.done(), Some(&at(1, &[1])));
+    assert_eq!(net.deciders[&2].place(), &Place::Moved(at(1, &[1])));
+}

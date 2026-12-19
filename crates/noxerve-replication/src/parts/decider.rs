@@ -30,6 +30,24 @@ pub struct Held {
     pub promised: Ballot,
     /// The move it voted for last.
     pub sealed: Option<Seal>,
+    /// It is the only next decider of that move, installed in this
+    /// incarnation, and not open yet: until it is, the part is with
+    /// `deciders`, which it need not be one of.
+    pub closed: Option<Incarnation>,
+    /// The only next decider of that move was installed in this
+    /// incarnation, and may be open.
+    pub handed_over: Option<Incarnation>,
+}
+
+impl Held {
+    /// Takes in a move that was decided: whoever moves the part later
+    /// adopts it.
+    fn keep(&mut self, seal: Seal) {
+        self.promised = self.promised.max(seal.ballot);
+        if self.sealed.as_ref().is_none_or(|s| s.ballot < seal.ballot) {
+            self.sealed = Some(seal);
+        }
+    }
 }
 
 /// What a worker knows of a part.
@@ -67,6 +85,12 @@ pub struct Durable {
 }
 
 impl Durable {
+    /// Whether `worker` is known to have lost the state that it had in
+    /// `incarnation`.
+    fn lost_after(&self, worker: WorkerId, incarnation: Incarnation) -> bool {
+        (self.recovered.iter()).any(|&(w, since)| w == worker && since > incarnation)
+    }
+
     fn record(&mut self, worker: WorkerId, incarnation: Incarnation) {
         match self.recovered.binary_search_by_key(&worker, |&(w, _)| w) {
             Ok(i) => self.recovered[i].1 = self.recovered[i].1.max(incarnation),
@@ -209,6 +233,20 @@ impl Decider {
             Ask::Recover | Ask::Pull => Answer::State(self.durable.place.clone()),
             Ask::Join { .. } => Answer::Ready(self.open || self.held().is_some()),
             Ask::Install { to, table } => self.install(to, table),
+            Ask::Close(seal) => self.close(request.deciders, seal),
+            Ask::Open { since, by } => self.open_up(number, since, &by),
+            Ask::HandOver { seal, since } => {
+                // It lost that state since, and will be installed again.
+                let gone = seal.to.iter().any(|&w| self.durable.lost_after(w, since));
+                if gone {
+                    return Answer::Behind;
+                }
+                self.moving(number, |h| {
+                    h.keep(seal);
+                    h.handed_over = h.handed_over.max(Some(since));
+                    Answer::HandedOver
+                })
+            }
             Ask::Retire { to } => self.retire(to),
             Ask::Learn {
                 name,
@@ -334,6 +372,65 @@ impl Decider {
                 });
                 Answer::Installed
             }
+        }
+    }
+
+    /// Takes the part from the deciders `from` as the only next one, and
+    /// decides nothing yet.
+    fn close(&mut self, from: Deciders, seal: Seal) -> Answer {
+        let next = from.number + 1;
+        let since = self.incarnation;
+        match &mut self.durable.place {
+            Place::Held(h) if h.deciders.number == next => Answer::Installed,
+            Place::Held(Held { deciders: to, .. }) | Place::Moved(to) if to.number >= next => {
+                Answer::Moved(to.clone())
+            }
+            _ if seal.to != [self.me] => Answer::Behind,
+            Place::Held(h) if h.deciders == from => {
+                h.keep(seal);
+                Answer::Closed {
+                    since: *h.closed.get_or_insert(since),
+                }
+            }
+            place => {
+                *place = Place::Held(Held {
+                    deciders: from,
+                    promised: seal.ballot,
+                    sealed: Some(seal),
+                    closed: Some(since),
+                    ..Held::default()
+                });
+                Answer::Closed { since }
+            }
+        }
+    }
+
+    /// Opens what it keeps closed since its incarnation `since`, if `by`
+    /// still know that it was handed over.
+    fn open_up(
+        &mut self,
+        number: u64,
+        since: Incarnation,
+        by: &[(WorkerId, Incarnation)],
+    ) -> Answer {
+        let void = by.iter().any(|&(w, i)| self.durable.lost_after(w, i));
+        let Place::Held(h) = &mut self.durable.place else {
+            return self.moving(number + 1, |_| Answer::Behind);
+        };
+        if h.deciders.number != number {
+            return self.moving(number + 1, |_| Answer::Installed);
+        }
+        match (h.closed, &h.sealed) {
+            (Some(closed), _) if closed != since || void => Answer::Closed { since: closed },
+            (Some(_), Some(seal)) => {
+                self.durable.place = Place::Held(Held {
+                    deciders: Deciders::new(number + 1, seal.to.iter().copied()),
+                    table: seal.table.clone().installed(),
+                    ..Held::default()
+                });
+                Answer::Installed
+            }
+            _ => Answer::Behind,
         }
     }
 

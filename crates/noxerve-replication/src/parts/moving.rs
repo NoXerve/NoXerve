@@ -20,6 +20,12 @@ enum Phase {
     Seal,
     /// Gives a majority of the next deciders the table.
     Install,
+    /// The next decider is alone: gives it the table, closed.
+    Close,
+    /// Has a majority of the deciders store that it has the part.
+    HandOver,
+    /// Lets it decide.
+    Open,
     /// Another mover installed some of the next deciders: waits for a
     /// majority of them. Those that missed the install take it from any
     /// that is installed; if there is none left, the move has to be
@@ -46,6 +52,9 @@ struct Seen {
 /// workers that join said they will decide, nothing changes; from the
 /// freeze on, the part decides nothing until the move is complete, which
 /// any worker can do ([`complete`](Self::complete)).
+///
+/// A single next decider is installed closed, and opens after a majority of
+/// the deciders stored that it has the part: see [`parts`](super).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Move {
     me: (WorkerId, Incarnation),
@@ -65,6 +74,10 @@ pub struct Move {
     waiting: Option<Wait<Ballot>>,
     /// One of the next deciders answered that it is not installed.
     behind: bool,
+    /// The incarnation in which the only next decider was installed.
+    since: Incarnation,
+    /// Who stored that, and in which incarnation.
+    told: Vec<(WorkerId, Incarnation)>,
 }
 
 impl Move {
@@ -113,6 +126,8 @@ impl Move {
             ranking: Ranking::default(),
             waiting: None,
             behind: false,
+            since: Incarnation::default(),
+            told: Vec::new(),
         }
     }
 
@@ -152,7 +167,23 @@ impl Move {
     }
 
     fn installing(&self) -> bool {
-        matches!(self.phase, Phase::Install | Phase::Settle)
+        use Phase::{Close, Install, Open, Settle};
+        matches!(self.phase, Install | Settle | Close | Open)
+    }
+
+    fn seal(&self) -> Seal {
+        Seal {
+            ballot: self.ballot,
+            to: self.to.members.clone(),
+            table: self.table.clone(),
+        }
+    }
+
+    /// How many of the deciders, besides the only next one, have to store
+    /// that it has the part: with it, if it is one of them, a majority.
+    fn others_to_tell(&self) -> usize {
+        let one_of_them = self.from.holds(self.to.members[0]);
+        self.from.majority() - usize::from(one_of_them)
     }
 
     /// The requests of the current phase, for those that have not answered
@@ -164,11 +195,16 @@ impl Move {
             Phase::Freeze => Ask::Freeze {
                 ballot: self.ballot,
             },
-            Phase::Seal => Ask::Seal(Seal {
-                ballot: self.ballot,
-                to: self.to.members.clone(),
-                table: self.table.clone(),
-            }),
+            Phase::Seal => Ask::Seal(self.seal()),
+            Phase::Close => Ask::Close(self.seal()),
+            Phase::HandOver => Ask::HandOver {
+                seal: self.seal(),
+                since: self.since,
+            },
+            Phase::Open => Ask::Open {
+                since: self.since,
+                by: self.told.clone(),
+            },
             Phase::Install => Ask::Install {
                 to: self.to.clone(),
                 table: self.table.clone(),
@@ -180,7 +216,11 @@ impl Move {
             _ if self.installing() => &self.to.members,
             _ => &self.from.members,
         };
-        let joins = |w: WorkerId| self.phase != Phase::Join || !self.from.holds(w);
+        let joins = |w: WorkerId| match self.phase {
+            Phase::Join => !self.from.holds(w),
+            Phase::HandOver => !self.to.holds(w),
+            _ => true,
+        };
         let whom = (whom.iter().copied()).filter(|&w| joins(w) && !self.heard.has(w));
         self.ask(&ask, whom)
     }
@@ -258,6 +298,7 @@ impl Move {
             Phase::Done | Phase::Refused => return Vec::new(),
             Phase::Join => self.wanted.contains(&from),
             _ if self.installing() => self.to.holds(from),
+            Phase::HandOver => self.from.holds(from) && !self.to.holds(from),
             _ => self.from.holds(from),
         };
         if reply.id != self.id || !asked || !self.heard.learn(from, &reply) {
@@ -275,8 +316,15 @@ impl Move {
                 sealed,
                 peeked: Default::default(),
             },
+            (Phase::Close | Phase::Open, Answer::Closed { since }) => {
+                self.since = since;
+                return self.enter(Phase::HandOver);
+            }
+            // The next decider lost its state, and is installed again.
+            (Phase::HandOver | Phase::Open, Answer::Behind) => return self.enter(Phase::Close),
             (Phase::Seal, Answer::Sealed)
-            | (Phase::Install, Answer::Installed)
+            | (Phase::HandOver, Answer::HandedOver)
+            | (Phase::Install | Phase::Close | Phase::Open, Answer::Installed)
             | (Phase::Settle, Answer::Peeked { .. }) => Seen::default(),
             (Phase::Wait, Answer::Peeked { promised, sealed }) => {
                 self.above = self.above.max(promised);
@@ -307,6 +355,7 @@ impl Move {
                 .filter(|&&w| !self.from.holds(w))
                 .count(),
             _ if self.installing() => self.to.majority(),
+            Phase::HandOver => self.others_to_tell(),
             _ => self.from.majority(),
         };
         if self.heard.count() < enough {
@@ -318,8 +367,15 @@ impl Move {
                 self.adopt();
                 self.enter(Phase::Seal)
             }
+            Phase::Seal if self.to.members.len() == 1 && self.others_to_tell() > 0 => {
+                self.enter(Phase::Close)
+            }
             Phase::Seal => self.enter(Phase::Install),
-            Phase::Install | Phase::Settle => self.finish(),
+            Phase::HandOver => {
+                self.told = self.heard.by();
+                self.enter(Phase::Open)
+            }
+            Phase::Install | Phase::Settle | Phase::Close | Phase::Open => self.finish(),
             Phase::Wait => self.polled(),
             Phase::Done | Phase::Refused => Vec::new(),
         }
