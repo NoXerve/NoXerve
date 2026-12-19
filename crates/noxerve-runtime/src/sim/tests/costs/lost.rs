@@ -1,6 +1,10 @@
 //! What it costs to replace the worker that has a hold, while every worker
-//! waits for it: its process crashes, its machine loses power, or it hands
-//! the hold over by plan.
+//! waits for it: its process crashes, its machine loses power, it is cut
+//! off from every other worker, or it hands the hold over by plan.
+//!
+//! A holder that is cut off goes on running, and stops once membership
+//! tells it that too few voters are in reach. How long it and the next
+//! holder both believed that they held is counted too, in rounds.
 //!
 //! Counted are the messages and files of holds, from the loss until the next
 //! worker has the hold. The announcement of the new holder to the group
@@ -18,17 +22,20 @@ pub(super) enum Loss {
     Crash,
     /// Its machine stops, and no link says so.
     Power,
+    /// Every link between it and the others breaks, and it goes on.
+    Cut,
     /// It hands the hold over to the next in order, and goes on.
     Plan,
 }
 
 impl Loss {
-    pub(super) const ALL: [Loss; 3] = [Loss::Crash, Loss::Power, Loss::Plan];
+    pub(super) const ALL: [Loss; 4] = [Loss::Crash, Loss::Power, Loss::Cut, Loss::Plan];
 
     pub(super) const fn cost(self) -> &'static str {
         match self {
             Loss::Crash => "hold, replaced after a crash",
             Loss::Power => "hold, replaced after a power loss",
+            Loss::Cut => "hold, replaced after a cut",
             Loss::Plan => "hold, replaced by plan",
         }
     }
@@ -100,6 +107,13 @@ impl Counted {
         match loss {
             Loss::Crash => self.world.crash(&home),
             Loss::Power => self.world.lose_power(&home),
+            Loss::Cut => {
+                for (other, _) in self.workers() {
+                    if other.id != home.id {
+                        self.world.cut(home.machine, other.machine);
+                    }
+                }
+            }
             Loss::Plan => {
                 let next = order[1];
                 let holder = holder.clone();
@@ -119,9 +133,28 @@ impl Counted {
             let know = votes.filter(|w| !w.view().members().contains(&order[0]));
             loss == Loss::Plan || know.count() > voters.len() / 2
         };
-        let known = self.until(known).await;
+        let begun = self.world.now();
+        // When the lost holder stopped believing that it held.
+        let stopped = Mutex::new(None);
+        let stops = || {
+            let mut stopped = stopped.lock().unwrap();
+            if stopped.is_none() && !has(&holder) {
+                *stopped = Some(self.world.now() - begun);
+            }
+        };
+        let known = self.until(|| (stops(), known()).1).await;
         let waited = self.world.so_far_without(&home);
-        let held = self.until(|| others.iter().any(has)).await;
+        let held = self.until(|| (stops(), others.iter().any(has)).1).await;
+        // Rounds in which both believed that they held: none if it had
+        // stopped before.
+        let mut both = None;
+        if loss == Loss::Cut {
+            self.until(|| (stops(), stopped.lock().unwrap().is_some()).1)
+                .await;
+            let stopped = stopped.lock().unwrap().expect("it stopped").as_secs_f64();
+            let stopped = stopped / ROUND.as_secs_f64();
+            both = Some((stopped, (stopped - known - held).max(0.0)));
+        }
         let next = others.iter().find(|w| has(w)).expect("a holder").id();
         // Until the announcement is sent.
         self.world.sleep(millis(100)).await;
@@ -145,6 +178,10 @@ impl Counted {
             "share": {"out of order": u64::from(next != order[1])},
             "kinds": kinds(&count, 1.0),
         });
+        if let Some((stopped, both)) = both {
+            cost["rounds"]["stopped"] = json!(stopped);
+            cost["rounds"]["both"] = json!(both);
+        }
         if loss != Loss::Plan {
             cost["rounds"]["known"] = json!(known);
             // Asked before anybody could be granted the hold, and after.
@@ -162,6 +199,15 @@ impl Counted {
     /// with the others.
     async fn restore(&self, loss: Loss, home: &Home, lost: &Worker) {
         let mut back = (home.clone(), lost.clone());
+        if loss == Loss::Cut {
+            // It still waits for the hold, and asks again once in reach.
+            for (other, _) in self.workers() {
+                if other.id != home.id {
+                    self.world.heal(home.machine, other.machine);
+                }
+            }
+            return;
+        }
         if loss != Loss::Plan {
             // Until every worker has dropped it, so that the next count
             // does not begin amid the news of this one.
@@ -204,6 +250,14 @@ fn the_next_in_order_replaces_a_lost_holder() {
     });
     for (name, cost) in costs {
         assert_eq!(cost["share"]["out of order"], 0, "{name}: {cost}");
+        // A cut-off holder is told, and stops.
+        let stopped = cost["rounds"]["stopped"].as_f64();
+        assert_eq!(
+            stopped.is_some(),
+            name == Loss::Cut.cost(),
+            "{name}: {cost}"
+        );
+        println!("LOST {name}: {}", cost["rounds"]);
         let known = cost["rounds"]["known"].as_f64();
         assert_eq!(known.is_none(), name == Loss::Plan.cost());
     }

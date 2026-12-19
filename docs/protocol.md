@@ -808,7 +808,7 @@ A voter that restarts with its stored state goes on at once. A voter that has no
    - more than `n - q` voters refused a confirm round or were proved to lie (`superseded`);
    - a voter refuses with `behind` and a version above the holder's own: its state is behind;
    - it learns of an epoch newer than its own, from another holder's certified announcement or from a sink's refusal;
-   - its confirm round can't succeed for now, and the voters that answered it and those still in reach, without those proved to lie, are fewer than `q`. This rule is local and serves liveness: a holder cut off with a minority of the voters stops on its own.
+   - membership says that fewer than `q` voters are in reach (section 9.2), counting those that answered the round under way and not those proved to lie. It stops at once, and waits for no request to fail: it is the one cut off, and the voters on the other side may soon grant the hold to another worker. This rule is local and serves liveness and a short overlap; the fences are the guarantee.
 
    The confirms of a successor are never refused after a handover by more than `n - q` voters, unless the successor's lifetime ended or it let go: the `q` voters whose votes are its certificate stored its epoch before they voted.
 5. Replies to other rounds, repeated replies, replies whose signature does not verify, and replies from workers that are not voters or were proved to lie MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.

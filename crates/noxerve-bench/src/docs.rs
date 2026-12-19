@@ -142,6 +142,7 @@ fn title(d: &Declared) -> String {
         Some(("asked", metric)) => format!("{metric} but for the announcement"),
         Some(("asked after", metric)) => format!("{metric} once the loss is known"),
         Some(("rounds", "known")) => "rounds until the loss is known".into(),
+        Some(("rounds", "both")) => "rounds in which both believed that they held".into(),
         Some(("share", "out of order")) => {
             "share of runs where another than the next in order got it".into()
         }

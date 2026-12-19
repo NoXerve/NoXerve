@@ -200,7 +200,7 @@ These are conditions, not scores: a benchmark result is valid only for code that
 | States checked | distinct states explored by each model, with its budget of faults | how much of the protocol was searched | `noxerve-check`, models of the hold, the epoch counter and `register` | no counterexample | Each change; [larger nightly](foundations.md#how-the-laws-are-tested) |
 | Seeds run | runs of the simulation bus and the calls bus | rare orders of events | 64 and 200 on each change, 200,000 and 20,000 nightly | every seed passes | Each change |
 | Planted faults found | faults put in on purpose that the checks find ÷ all planted | a check that finds nothing may be blind | the `finds_a_bug` tests and their like | all | Each change |
-| Time both holders believed | the longest real time in which two holders of one hold overlapped, and the effects the fence refused | shows that the fence does the work | the simulation bus | none: the [fence](replication.md) decides | Each change |
+| Time both holders believed | the longest real time in which two holders of one hold overlapped, and the effects the fence refused; and, in rounds, how long a holder cut off from every other worker went on after the next one held | shows that the fence does the work, and that a cut-off holder stops on its own | the simulation bus; the cut in [what it costs to replace a holder](#replacing-a-lost-holder) at 3, 30 and 300 workers, and 1,000 nightly | 0 rounds from 30 workers; the fence decides. In a group of three a cut-off worker learns that it is degraded later than the two others convict it (#165) | Each change |
 | Inputs fuzzed | runs of each fuzz target | hostile bytes must not crash a worker | [`fuzz.yml`](../.github/workflows/fuzz.yml) | no crash | Nightly |
 | Line coverage | lines run by the tests ÷ all | finds code that nothing tests | CI job "Coverage" | none | Each change on `master` |
 
@@ -292,7 +292,7 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 ### Replacing a lost holder
 
-[One worker may do a job, but nothing depends on that worker](zero-center.md): if it is lost, the next one is deterministic, cheap to find, and correct. Here every worker of the group waits for one hold, and the worker that has it is lost: its process crashes, so that its links close, or its machine loses power, so that they say nothing. For comparison, the holder hands the hold over by plan.
+[One worker may do a job, but nothing depends on that worker](zero-center.md): if it is lost, the next one is deterministic, cheap to find, and correct. Here every worker of the group waits for one hold, and the worker that has it is lost: its process crashes, so that its links close; its machine loses power, so that they say nothing; or every link between it and the others breaks, and it goes on running. A holder that is cut off stops once membership tells it that too few voters are in reach, and the last row says how long it still believed that it held after the next one did. For comparison, the holder hands the hold over by plan.
 
 <!-- counted: replaced -->
 

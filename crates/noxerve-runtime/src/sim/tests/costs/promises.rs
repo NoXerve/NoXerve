@@ -14,8 +14,10 @@ use super::{CONTESTED, EFFECT_KEPT, IDLE, KEYS_LEARNT, MAP_WRITE};
 enum Bound {
     Grows(&'static str),
     AtMost(u32),
+    /// At most this in groups of at least so many workers.
+    AtMostFrom(u32, u64),
 }
-use Bound::{AtMost, Grows};
+use Bound::{AtMost, AtMostFrom, Grows};
 
 const CONSTANT: Bound = Grows("constant");
 const LOG: Bound = Grows("log n");
@@ -27,6 +29,7 @@ const GOSSIP: Bound = Grows("log n, in steps");
 
 const CRASH: &str = Loss::Crash.cost();
 const POWER: &str = Loss::Power.cost();
+const CUT: &str = Loss::Cut.cost();
 const PLAN: &str = Loss::Plan.cost();
 
 /// What has to change before a promise holds.
@@ -78,6 +81,7 @@ const PROMISES: &[Promise] = &[
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
+    (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165)", None),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
@@ -102,6 +106,10 @@ pub(super) fn promises() -> Vec<Value> {
         match bound {
             Grows(how) => promise["grows"] = json!(how),
             AtMost(most) => promise["at most"] = json!(most),
+            AtMostFrom(most, from) => {
+                promise["at most"] = json!(most);
+                promise["from"] = json!(from);
+            }
         }
         if let Some(known) = known {
             promise["known"] = json!(known);

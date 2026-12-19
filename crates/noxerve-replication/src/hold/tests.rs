@@ -440,15 +440,22 @@ fn a_round_goes_on_without_a_voter_of_another_set() {
 fn a_holder_stops_once_a_quorum_neither_answers_nor_is_in_reach() {
     let mut w = holder();
     let two = BTreeSet::from([2, 3]);
-    // Voters that answer are in reach, whatever membership says.
-    act(&mut w, |c| c.voters_out_of_reach(two.clone()));
-    assert_eq!(said(&mut w), vec!["confirmed"]);
-    // Said again, it is no news.
+    // One voter out of reach: two are left, and nothing is asked.
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::from([3])));
+    assert!(said(&mut w).is_empty());
+    // A voter that answered the round under way counts as in reach.
+    w.slow.extend([1, 3]);
+    act(&mut w, HoldCandidate::confirm);
     act(&mut w, |c| c.voters_out_of_reach(two.clone()));
     assert!(said(&mut w).is_empty());
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    // Membership says that it reaches one voter of three, and no round
+    // has a vote: it stops at once, though no request failed yet.
+    w.slow.clear();
+    act(&mut w, |c| c.link_closed(1));
+    act(&mut w, |c| c.link_closed(3));
+    assert_eq!(said(&mut w), vec!["confirmed"]);
     act(&mut w, |c| c.voters_out_of_reach(BTreeSet::new()));
-    // Cut off from both, it stops with the requests that find no way.
-    w.down.extend([2, 3]);
     act(&mut w, |c| c.voters_out_of_reach(two.clone()));
     assert_eq!(said(&mut w), vec!["out of reach"]);
     assert!(w.holders().is_empty());

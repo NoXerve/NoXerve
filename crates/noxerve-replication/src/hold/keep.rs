@@ -149,18 +149,20 @@ impl HoldCandidate {
     ///   comes back with a grant of the token for it is cleared as for any
     ///   member that holds nothing;
     /// - a handover becomes a release;
-    /// - a holder asks the voters, and stops once its requests can no
-    ///   longer bring a quorum. One that a quorum answers goes on, whatever
-    ///   membership says.
+    /// - a holder stops at once ([`StopReason::OutOfReach`]): it is the one
+    ///   cut off, and the voters on the other side may grant the hold to
+    ///   another member soon. It waits for no request to fail first. A
+    ///   round under way that a quorum answered already confirms it.
     pub fn voters_out_of_reach(&mut self, gone: BTreeSet<WorkerId>) -> Vec<Output> {
-        let news = self.gone != gone;
         self.gone = gone;
         if self.in_reach() >= self.config.quorum() {
             return Vec::new();
         }
         match self.state {
-            State::Holding { confirm: None, .. } if news => self.start_confirm(),
-            State::Holding { .. } => self.weigh(),
+            State::Holding { token, .. } => {
+                let then = self.after_failure();
+                self.stop(token, StopReason::OutOfReach, then)
+            }
             State::Releasing { .. } => self.release_failed(),
             _ => Vec::new(),
         }
