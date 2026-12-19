@@ -9,6 +9,12 @@ pub enum Claim<N, I> {
     Digest(Digest),
     /// Exactly these.
     Items(Vec<(N, I)>),
+    /// Items of exactly these ranks ([`Item::rank`]).
+    Ranks(Vec<(N, u128)>),
+    /// Of these names alone, items of these ranks, or none; nothing is
+    /// claimed of the rest of the range. It follows an answer that named
+    /// ranks, for the names it named.
+    Named(Vec<(N, Option<u128>)>),
 }
 
 /// A question about one range.
@@ -32,6 +38,11 @@ pub enum Body<N, I> {
     Items(Vec<(N, I)>),
     /// These items are all that the asker's claim lacks.
     Lacks(Vec<(N, I)>),
+    /// It holds items of exactly these ranks ([`Item::rank`]).
+    Ranks(Vec<(N, u128)>),
+    /// These items are all that the asker's claim of ranks lacks, and the
+    /// asker holds more than this copy under these names: it sends them.
+    Ranked(Vec<(N, I)>, Vec<N>),
     /// The digests of the parts of the range, in order. Each part starts at
     /// its name and ends at the next one's; the first starts where the
     /// range does, whatever its name.
@@ -90,6 +101,22 @@ pub enum Message<N, I> {
 /// The weight of one range's frame within a message, beside its names.
 pub(super) const ENTRY: u64 = 4;
 
+/// About the bytes a rank takes, beside its name: up to 128 bits.
+pub(super) const RANK: u64 = 19;
+
+/// About the bytes that `ranks` take.
+pub(super) fn weight_of_ranks<N: Name>(ranks: &[(N, u128)]) -> u64 {
+    ranks.iter().map(|(n, _)| n.weight() + RANK).sum()
+}
+
+/// About the bytes that `named` take.
+pub(super) fn weight_of_named<N: Name>(named: &[(N, Option<u128>)]) -> u64 {
+    named
+        .iter()
+        .map(|(n, r)| n.weight() + if r.is_some() { RANK } else { 1 })
+        .sum()
+}
+
 /// The least that an answer about `range` takes: its digest.
 pub(super) fn least<N: Name>(range: &Range<N>) -> u64 {
     2 * (ENTRY + range.weight()) + Digest::WEIGHT
@@ -104,6 +131,10 @@ impl<N: Name, I: Item<N>> Body<N, I> {
         match self {
             Body::Equal | Body::Later => 0,
             Body::Items(items) | Body::Lacks(items) => weight_of(items),
+            Body::Ranks(ranks) => weight_of_ranks(ranks),
+            Body::Ranked(items, wants) => {
+                weight_of(items) + wants.iter().map(Name::weight).sum::<u64>()
+            }
             Body::Parts(parts) => parts
                 .iter()
                 .map(|(from, _)| from.as_ref().map_or(1, Name::weight) + Digest::WEIGHT)
@@ -126,6 +157,8 @@ impl<N: Name, I: Item<N>> Message<N, I> {
                     let claim = match &a.claim {
                         Claim::Digest(_) => Digest::WEIGHT,
                         Claim::Items(items) => weight_of(items),
+                        Claim::Ranks(ranks) => weight_of_ranks(ranks),
+                        Claim::Named(named) => weight_of_named(named),
                     };
                     ENTRY + a.range.weight() + claim
                 })
