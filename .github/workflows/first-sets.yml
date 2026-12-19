@@ -1,0 +1,62 @@
+# The model of how a first set is decided, on pushes to the branch
+# first-sets alone. It goes when the branch lands: the model's tests then run
+# in ci.yml and protocol.yml.
+name: First sets
+
+on:
+  push:
+    branches: [first-sets]
+
+concurrency:
+  group: first-sets
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: short
+
+jobs:
+  lint:
+    name: Format, clippy and the machine's tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: first-sets-lint
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p noxerve-replication -p noxerve-check --all-targets -- -D warnings
+      - run: cargo test --locked -p noxerve-replication --lib parts::
+
+  model:
+    name: ${{ matrix.test }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [two_users, part_that_grows, founder, good_order, is_replaced, random_runs, found]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: first-sets-model
+      - run: cargo test --release --locked -p noxerve-check --test parts_model --no-run
+      # With the memory in use: a search that outgrows the runner ends it
+      # without a message.
+      - name: Search
+        run: |
+          while sleep 60; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
+          trap "kill $!" EXIT
+          timeout 50m cargo test --release --locked -p noxerve-check --test parts_model -- \
+            --nocapture --test-threads 1 "${{ matrix.test }}"
