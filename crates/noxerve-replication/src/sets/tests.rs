@@ -77,11 +77,11 @@ fn search(
     (set, from): (&[WorkerId], &[WorkerId]),
     held: &[(WorkerId, Copy)],
 ) -> Option<(Vec<WorkerId>, Basis, Vec<Copy>)> {
-    let mut s = Search::new(me, set.to_vec(), from.to_vec());
+    let mut s: Search<Copy> = Search::new(me, set.to_vec(), from.to_vec());
     loop {
         let (set, of) = match s.next(majority) {
             Next::Found(f) => {
-                let mut copies: Vec<Copy> = f.copies.into_iter().cloned().collect();
+                let mut copies: Vec<Copy> = f.copies.into_iter().map(|(_, c)| c.clone()).collect();
                 copies.sort_by_key(|c| (c.set.len(), c.sealed.clone()));
                 copies.dedup();
                 return Some((f.set, f.basis, copies));
@@ -379,7 +379,7 @@ fn settle(held: &Held, lost: &[WorkerId], down: &[WorkerId], mute: bool) -> (Hel
             let found = loop {
                 let (set, ask) = match s.next(majority) {
                     Next::Found(f) => {
-                        break Some((f.set, f.basis, f.copies.iter().any(|c| c.used)));
+                        break Some((f.set, f.basis, f.copies.iter().any(|(_, c)| c.used)));
                     }
                     Next::Read { set, of } => (set, of),
                 };

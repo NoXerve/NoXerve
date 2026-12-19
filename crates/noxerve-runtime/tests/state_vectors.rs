@@ -13,7 +13,8 @@ use ed25519_dalek::SigningKey;
 use noxerve_runtime::Value;
 use noxerve_runtime::replication::Stamp;
 use noxerve_runtime::replication::hold::{
-    self as machine, Ballot, Holder, Instance, MoveSeal, RoundId, SignedReply, SignedVote, Signer,
+    self as machine, Ballot, Holder, Instance, MoveOf, MoveSeal, RoundId, SealedState, SignedReply,
+    SignedVote, Signer, Tenure,
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
@@ -21,9 +22,9 @@ use noxerve_runtime::wire::{
     Frame, Hello, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
     HoldMoveCertificate, HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof,
     HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
-    HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
-    Recovered, RegisterAnswer, RegisterId, RegisterRecord, RegisterReply, RegisterRequest,
-    RegisterSeal, RegisterTag, Root, StateFrame, StateMessage, Target,
+    HoldTenure, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp,
+    LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterRecord, RegisterReply,
+    RegisterRequest, RegisterSeal, RegisterTag, Root, StateFrame, StateMessage, Target,
 };
 use serde_json::{Value as Json, json};
 
@@ -82,7 +83,7 @@ fn hold(message: HoldMessage) -> Frame {
 }
 
 /// A grant's token: an epoch, and sequence 0.
-fn grant(epoch: u64) -> HoldToken {
+const fn grant(epoch: u64) -> HoldToken {
     HoldToken { epoch, sequence: 0 }
 }
 
@@ -540,6 +541,60 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 round: ROUND,
                 token: grant(5),
                 version: 2,
+                certificate: None,
+            }),
+        ),
+        (
+            "hold confirm showing the certificate, to a voter that asked for it",
+            ask(HoldRequest::Confirm {
+                round: ROUND,
+                token: grant(5),
+                version: 2,
+                certificate: Some(certificate()),
+            }),
+        ),
+        (
+            "hold reply confirmed: yes without a vote, signed by voter 2",
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Confirmed {
+                    round: ROUND,
+                    token: grant(5),
+                    holder: HOLDER,
+                },
+                seal: signed(
+                    2,
+                    machine::HoldReply::Confirmed {
+                        round: machine_round(),
+                        token: Stamp {
+                            epoch: 5,
+                            sequence: 0,
+                        },
+                        holder: holder(),
+                    },
+                ),
+                recovered: Vec::new(),
+            }),
+        ),
+        (
+            "hold reply refused: the voter asks for the certificate",
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Refused {
+                    round: ROUND,
+                    refusal: HoldRefusal::Unproven,
+                    highest: grant(5),
+                },
+                seal: signed(
+                    2,
+                    machine::HoldReply::Refused {
+                        round: machine_round(),
+                        refusal: machine::Refusal::Unproven,
+                        highest: Stamp {
+                            epoch: 5,
+                            sequence: 0,
+                        },
+                    },
+                ),
+                recovered: Vec::new(),
             }),
         ),
         (
@@ -674,8 +729,6 @@ fn frames() -> Vec<(&'static str, Frame)> {
             hold(HoldMessage::MoveReply {
                 reply: HoldMoveReply::Promised {
                     ballot: BALLOT,
-                    highest: grant(5),
-                    holder: Some(HOLDER),
                     sealed: None,
                     moves: Vec::new(),
                 },
@@ -695,10 +748,26 @@ fn frames() -> Vec<(&'static str, Frame)> {
             hold(HoldMessage::MoveReply {
                 reply: HoldMoveReply::Sealed {
                     ballot: BALLOT,
-                    seal: move_seal(1),
+                    seal: move_seal(1, false, &[]),
                 },
                 recovered: Vec::new(),
             }),
+        ),
+        (
+            "hold move-reply sealed: released, with an epoch that may be held",
+            hold(HoldMessage::MoveReply {
+                reply: HoldMoveReply::Sealed {
+                    ballot: BALLOT,
+                    seal: move_seal(1, true, &[OPEN]),
+                },
+                recovered: Vec::new(),
+            }),
+        ),
+        (
+            "hold move install without moves: which do you know?",
+            hold(HoldMessage::Move(HoldMoveRequest::Install {
+                chain: Vec::new(),
+            })),
         ),
         (
             "hold move install",
@@ -749,13 +818,31 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 highest: grant(5),
                 holder: Some(HOLDER),
                 released: false,
+                open: vec![OPEN],
                 version: 2,
                 moving: None,
                 voters: vec![10, 20, 30],
+                awaits: Vec::new(),
                 recovered: vec![HoldRecovery {
                     worker: 20,
                     incarnation: 3,
                 }],
+            })),
+        ),
+        (
+            "hold recovery from a voter that awaits the moves to its set",
+            hold(HoldMessage::Recovery(HoldRecoveryAnswer {
+                asked: vec![10, 20, 30],
+                lost: false,
+                highest: HoldToken::default(),
+                holder: None,
+                released: false,
+                open: Vec::new(),
+                version: 0,
+                moving: None,
+                voters: vec![10, 20, 30],
+                awaits: vec![10],
+                recovered: Vec::new(),
             })),
         ),
         (
@@ -766,9 +853,11 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 highest: grant(0),
                 holder: None,
                 released: false,
+                open: vec![],
                 version: 0,
                 moving: None,
                 voters: vec![],
+                awaits: vec![],
                 recovered: vec![],
             })),
         ),
@@ -799,11 +888,27 @@ fn frames() -> Vec<(&'static str, Frame)> {
             "hold peer back",
             hold(HoldMessage::Peer {
                 voters: vec![10, 20, 30],
+                from: Vec::new(),
                 message: HoldPeer::Back {
                     rank: 1,
                     version: 2,
                     incarnation: 4,
                     token: grant(5),
+                    claims: false,
+                },
+            }),
+        ),
+        (
+            "hold peer back that claims the hold",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                from: Vec::new(),
+                message: HoldPeer::Back {
+                    rank: 1,
+                    version: 2,
+                    incarnation: 4,
+                    token: grant(5),
+                    claims: true,
                 },
             }),
         ),
@@ -811,10 +916,39 @@ fn frames() -> Vec<(&'static str, Frame)> {
             "hold peer take-over with the certificate",
             hold(HoldMessage::Peer {
                 voters: vec![10, 20, 30],
+                from: Vec::new(),
                 message: HoldPeer::TakeOver {
                     token: grant(5),
                     certificate: Some(certificate()),
                     version: 6,
+                    back: false,
+                },
+            }),
+        ),
+        (
+            "hold peer back, naming a set that a move made",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                from: vec![10],
+                message: HoldPeer::Back {
+                    rank: 1,
+                    version: 2,
+                    incarnation: 4,
+                    token: grant(5),
+                    claims: false,
+                },
+            }),
+        ),
+        (
+            "hold peer take-over that answers a back, without a certificate",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                from: Vec::new(),
+                message: HoldPeer::TakeOver {
+                    token: grant(5),
+                    certificate: None,
+                    version: 6,
+                    back: true,
                 },
             }),
         ),

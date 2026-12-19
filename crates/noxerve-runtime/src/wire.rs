@@ -62,7 +62,7 @@ mod relay;
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -1514,11 +1514,16 @@ pub enum HoldPeer {
         /// The newest epoch that a voter which named the receiver as
         /// holder keeps for it.
         token: HoldToken,
+        /// The sender's program waits for the hold: a holder that ranks
+        /// later gives way. Left out when false: the program made one
+        /// attempt, and a holder keeps the hold.
+        #[serde(default, skip_serializing_if = "is_false")]
+        claims: bool,
     },
     /// "The hold is yours under `token`, by this certificate"; without one,
     /// "ask now".
     TakeOver {
-        /// The epoch handed over, or the newest the sender knows.
+        /// The epoch after the one the sender held.
         token: HoldToken,
         /// The certificate of the epoch's grant to the receiver.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1526,6 +1531,9 @@ pub enum HoldPeer {
         /// The sender's state version; the receiver holds only at this
         /// version or a newer one.
         version: u64,
+        /// It answers the receiver's `back`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        back: bool,
     },
 }
 
@@ -1677,7 +1685,8 @@ pub enum LocalHoldOp {
     /// hold for this client, or the client sends `release`, or its
     /// connection closes.
     Acquire,
-    /// "Try once to have the hold for me": one attempt.
+    /// "Try once to have the hold for me": one attempt, to which no holder
+    /// gives way.
     Try,
     /// "Do I still hold it?"
     Held,
@@ -2334,6 +2343,7 @@ mod tests {
                         sequence: 0,
                     },
                     version: 3,
+                    certificate: Some(certificate()),
                 },
             },
         }));
@@ -2423,6 +2433,7 @@ mod tests {
             key: None,
             message: HoldMessage::Peer {
                 voters: vec![1, 2, 3],
+                from: vec![1],
                 message: HoldPeer::TakeOver {
                     token: HoldToken {
                         epoch: 5,
@@ -2430,6 +2441,7 @@ mod tests {
                     },
                     certificate: Some(certificate()),
                     version: 6,
+                    back: true,
                 },
             },
         }));
@@ -2438,11 +2450,13 @@ mod tests {
             key: None,
             message: HoldMessage::Peer {
                 voters: vec![1, 2, 3],
+                from: vec![1],
                 message: HoldPeer::Back {
                     rank: 0,
                     version: 0,
                     incarnation: 4,
                     token: HoldToken::default(),
+                    claims: true,
                 },
             },
         }));

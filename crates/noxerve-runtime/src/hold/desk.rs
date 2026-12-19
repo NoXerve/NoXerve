@@ -572,6 +572,28 @@ impl Desk {
         self.lock().pinned.clone()
     }
 
+    /// The set the voter is pinned to, with the moves that led to it.
+    pub(crate) fn pinned_moves(&self) -> Option<(Vec<WorkerId>, Vec<MoveCertificate>)> {
+        let st = self.lock();
+        Some((st.pinned.clone()?, st.voter.moving().moves.clone()))
+    }
+
+    /// The set the voter is pinned to, with the set it grew from.
+    pub(crate) fn named_pin(&self) -> Option<NamedSet> {
+        let st = self.lock();
+        let set = st.pinned.clone()?;
+        let last = st.voter.moving().moves.last().filter(|m| m.to == set);
+        Some((set, last.map(|m| m.from.clone()).unwrap_or_default()))
+    }
+
+    /// The workers whose lifetimes the voter's state names: its newest
+    /// vote's and those that may hold besides.
+    pub(crate) fn holders(&self) -> BTreeSet<WorkerId> {
+        let d = self.durable();
+        let open = d.open.iter().map(|o| o.tenure.holder);
+        d.holder.into_iter().chain(open).map(|h| h.worker).collect()
+    }
+
     /// The set whose moves the voter awaits, with the set it grew from.
     pub(crate) fn awaits(&self) -> Option<NamedSet> {
         self.lock().awaits.clone()

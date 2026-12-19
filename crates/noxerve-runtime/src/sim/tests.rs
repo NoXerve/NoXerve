@@ -14,8 +14,10 @@ mod roots;
 
 mod first_sets;
 mod gone;
+mod grown;
 mod holds;
 mod joins;
+mod moves;
 mod passed;
 mod sizes;
 mod starts;

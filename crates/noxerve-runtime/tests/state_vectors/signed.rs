@@ -70,30 +70,55 @@ pub(super) const BALLOT: HoldBallot = HoldBallot {
     mover: 10,
 };
 
+/// The epoch before the newest one: worker 30 may hold it still.
+pub(super) const OPEN: HoldTenure = HoldTenure {
+    token: grant(4),
+    holder: HoldHolder {
+        worker: 30,
+        incarnation: 2,
+    },
+};
+
 /// Voter `i`'s seal of the move of `[10]` to `[10, 20, 30]` under
-/// [`BALLOT`]: its newest epoch 5, kept for worker 10.
-pub(super) fn move_seal(i: u8) -> HoldMoveSeal {
-    let s = MoveSeal::sign(
-        &instance(),
-        0,
-        Ballot {
+/// [`BALLOT`]: its newest epoch 5, granted to worker 10, which released it
+/// if `released`, and the open tenures `open`.
+pub(super) fn move_seal(i: u8, released: bool, open: &[HoldTenure]) -> HoldMoveSeal {
+    let of = MoveOf {
+        instance: &instance(),
+        ballot: Ballot {
             round: BALLOT.round,
             mover: BALLOT.mover,
         },
-        &[10],
-        &[10, 20, 30],
-        Stamp {
+        from: &[10],
+        to: &[10, 20, 30],
+    };
+    let tenure = |t: &HoldTenure| Tenure {
+        token: Stamp {
+            epoch: t.token.epoch,
+            sequence: t.token.sequence,
+        },
+        holder: Holder {
+            worker: t.holder.worker,
+            incarnation: t.holder.incarnation,
+        },
+    };
+    let state = SealedState {
+        highest: Stamp {
             epoch: 5,
             sequence: 0,
         },
-        Some(holder()),
-        &voter(i),
-    );
+        holder: Some(holder()),
+        released,
+        open: open.iter().map(tenure).collect(),
+    };
+    let s = MoveSeal::sign(of, 0, state, &voter(i));
     HoldMoveSeal {
         key: voter(i).key().to_vec(),
         trust: 0,
         highest: grant(5),
         holder: Some(HOLDER),
+        released,
+        open: open.to_vec(),
         signature: s.signature.to_vec(),
     }
 }
@@ -104,7 +129,7 @@ pub(super) fn hold_move() -> HoldMoveCertificate {
         ballot: BALLOT,
         from: vec![10],
         to: vec![10, 20, 30],
-        seals: vec![move_seal(1)],
+        seals: vec![move_seal(1, false, &[])],
     }
 }
 

@@ -15,6 +15,18 @@ fn grant(from_incarnation: u64, epoch: u64) -> HoldRequest {
     }
 }
 
+/// What `desk` answers to a request that shows no certificate.
+async fn vote(
+    desk: &Desk,
+    from: WorkerId,
+    voters: &[WorkerId],
+    request: &HoldRequest,
+    agreed: Option<&[WorkerId]>,
+) -> Decision {
+    desk.vote(&os(), from, voters, request, agreed, |_, _| false)
+        .await
+}
+
 /// A store that fails, or blocks each write until the test lets it go.
 struct Hook {
     fail: bool,
@@ -60,14 +72,14 @@ async fn a_failed_write_changes_nothing_and_answers_nothing() {
     let (store, _entered, _go) = hook(true);
     let desk = Desk::new(7, Some(store.clone()), None);
     for _ in 0..2 {
-        let d = desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await;
+        let d = vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(matches!(d, Decision::Failed(_)), "{d:?}");
         assert_eq!(desk.durable(), VoterDurable::default());
         assert_eq!(desk.pinned(), None);
     }
     // Another candidate is not refused for a grant that was never
     // stored.
-    let d = desk.vote(&os(), 20, &[7], &grant(1, 1), Some(&[7])).await;
+    let d = vote(&desk, 20, &[7], &grant(1, 1), Some(&[7])).await;
     assert!(matches!(d, Decision::Failed(_)));
 }
 
@@ -77,7 +89,7 @@ async fn a_slow_write_holds_the_answer_and_the_next_decision_but_no_thread() {
     let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
     let first = tokio::spawn({
         let desk = desk.clone();
-        async move { desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await }
+        async move { vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await }
     });
     // The write is under way, on another thread.
     while entered.try_recv().is_err() {
@@ -90,7 +102,7 @@ async fn a_slow_write_holds_the_answer_and_the_next_decision_but_no_thread() {
     // A rival's request waits for its turn.
     let second = tokio::spawn({
         let desk = desk.clone();
-        async move { desk.vote(&os(), 20, &[7], &grant(1, 1), Some(&[7])).await }
+        async move { vote(&desk, 20, &[7], &grant(1, 1), Some(&[7])).await }
     });
     for _ in 0..100 {
         tokio::task::yield_now().await;
@@ -123,8 +135,7 @@ async fn a_slow_write_holds_the_answer_and_the_next_decision_but_no_thread() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_voter_without_storage_answers_recovering() {
     let desk = Desk::new(7, None, None);
-    let Decision::Reply { reply, pinned } =
-        desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await
+    let Decision::Reply { reply, pinned } = vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await
     else {
         panic!()
     };
@@ -148,7 +159,7 @@ async fn a_pinned_voter_names_its_set() {
             ..Loaded::default()
         }),
     );
-    let d = desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await;
+    let d = vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await;
     assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
 }
 
@@ -169,8 +180,8 @@ impl VoterStore for Kept {
 #[tokio::test(flavor = "current_thread")]
 async fn a_voter_a_move_installed_names_the_moves_and_votes() {
     use noxerve_replication::hold::{
-        Ballot, Faults, MoveCertificate, MoveContext, MoveRequest, MoveSeal, Scheme, Signer,
-        worker_of_key,
+        Ballot, Faults, MoveCertificate, MoveContext, MoveOf, MoveRequest, MoveSeal, Scheme,
+        SealedState, Signer, worker_of_key,
     };
     let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
     let first = worker_of_key(&key.key());
@@ -190,14 +201,51 @@ async fn a_voter_a_move_installed_names_the_moves_and_votes() {
         worker: first,
         incarnation: 1,
     };
-    let seal = MoveSeal::sign(&instance, 0, ballot, &from, &to, held, Some(holder), &key);
+    let of = MoveOf {
+        instance: &instance,
+        ballot,
+        from: &from,
+        to: &to,
+    };
+    let state = SealedState {
+        highest: held,
+        holder: Some(holder),
+        ..SealedState::default()
+    };
+    let seal = MoveSeal::sign(of, 0, state, &key);
     let chain = vec![MoveCertificate {
         ballot,
         from: from.clone(),
         to: to.clone(),
         seals: vec![seal],
     }];
-    let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
+    let kept = Arc::new(Kept::default());
+    let desk = Desk::new(7, Some(kept.clone()), None);
+    // Its worker learned the set by name alone: the voter waits for the
+    // moves, also after its worker starts again, votes on nothing, and
+    // says so to one that recovers.
+    assert!(desk.learn(&os(), to.clone(), from.clone()).await);
+    assert_eq!((desk.pinned(), desk.named_pin()), (None, None));
+    let d = vote(&desk, 10, &to, &grant(1, 1), Some(&to)).await;
+    assert!(
+        matches!(
+            d,
+            Decision::Reply {
+                reply: HoldReply::Refused {
+                    refusal: Refusal::Recovering,
+                    ..
+                },
+                pinned: None,
+            }
+        ),
+        "{d:?}"
+    );
+    let asked = desk.answer_recovery(&os(), 9, 2, &to).await;
+    let answer = asked.unwrap().unwrap();
+    assert_eq!((&answer.set, &answer.awaits), (&to, &from));
+    let stored: Stored = wire::from_cbor(kept.0.lock().unwrap().last().unwrap()).unwrap();
+    let desk = Desk::new(7, Some(kept), stored.loaded());
+    assert_eq!(desk.awaits(), Some((to.clone(), from.clone())));
     let mine = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
     let install = MoveRequest::Install {
         chain: chain.clone(),
@@ -222,11 +270,13 @@ async fn a_voter_a_move_installed_names_the_moves_and_votes() {
     assert_eq!(desk.pinned(), Some(to.clone()));
     assert_eq!(desk.durable().highest, held);
     assert_eq!(desk.moves(), chain);
+    assert_eq!(desk.awaits(), None);
+    assert_eq!(desk.named_pin(), Some((to.clone(), from.clone())));
     // A request for the old set gets the moves.
-    let d = desk.vote(&os(), 10, &from, &grant(1, 5), None).await;
+    let d = vote(&desk, 10, &from, &grant(1, 5), None).await;
     assert!(matches!(&d, Decision::Moved(c) if *c == chain), "{d:?}");
     // One for the new set is voted on, though the worker catches up.
-    let d = desk.vote(&os(), 10, &to, &grant(1, 5), None).await;
+    let d = vote(&desk, 10, &to, &grant(1, 5), None).await;
     assert!(
         matches!(
             d,
@@ -257,9 +307,9 @@ async fn a_voter_that_lost_its_state_votes_on_nothing() {
     let named = BTreeSet::from([(vec![5, 7], vec![]), (vec![5, 7, 9], vec![])]);
     assert!(desk.keep_lost(&os(), named.clone()).await);
     assert_eq!(desk.named(), named);
-    assert!(desk.pin(&os(), vec![5, 7, 9]).await);
+    assert!(desk.learn(&os(), vec![5, 7, 9], Vec::new()).await);
     for agreed in [None, Some(&[5, 7, 9][..])] {
-        let d = desk.vote(&os(), 10, &[5, 7, 9], &grant(1, 1), agreed).await;
+        let d = vote(&desk, 10, &[5, 7, 9], &grant(1, 1), agreed).await;
         assert!(
             matches!(
                 d,
@@ -312,22 +362,32 @@ async fn a_voter_that_lost_its_state_votes_on_nothing() {
 async fn a_voter_that_lost_its_state_recovers_from_the_others() {
     let kept = Arc::new(Kept::default());
     let other = Desk::new(5, Some(kept.clone()), None);
-    let d = other
-        .vote(&os(), 10, &[5, 7, 9], &grant(1, 4), Some(&[5, 7, 9]))
-        .await;
+    let d = vote(&other, 10, &[5, 7, 9], &grant(1, 4), Some(&[5, 7, 9])).await;
     assert!(matches!(d, Decision::Reply { .. }), "{d:?}");
-    let answer = other.answer_recovery(&os(), 7, 3).await.unwrap().unwrap();
+    let answer = other
+        .answer_recovery(&os(), 7, 3, &[5, 7, 9])
+        .await
+        .unwrap()
+        .unwrap();
     let stored: Stored = wire::from_cbor(kept.0.lock().unwrap().last().unwrap()).unwrap();
     assert_eq!(stored.recovered, [(7, 3)]);
     assert_eq!(answer.recorded, [(7, 3)]);
     assert_eq!(other.recorded(), [(7, 3)]);
+    // Only a voter of the set had votes to lose: of another worker's
+    // recovery the voter keeps nothing.
+    let asked = other.answer_recovery(&os(), 30, 1, &[5, 7, 9]).await;
+    assert_eq!(asked.unwrap().unwrap().recorded, [(7, 3)]);
     assert_eq!(answer.set, [5, 7, 9]);
     assert_eq!(answer.durable.highest.epoch, 4);
 
     let lost = Desk::new(7, Some(Arc::new(Kept::default())), None);
     lost.lose();
     // It knows nothing yet, and says so.
-    let unknown = lost.answer_recovery(&os(), 9, 2).await.unwrap().unwrap();
+    let unknown = lost
+        .answer_recovery(&os(), 9, 2, &[5, 7, 9])
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!unknown.resolved && unknown.set.is_empty());
     let recovered = Recovered {
         durable: VoterDurable {
@@ -343,7 +403,7 @@ async fn a_voter_that_lost_its_state_recovers_from_the_others() {
     assert_eq!(lost.pinned(), Some(vec![5, 7, 9]));
     assert_eq!(lost.recorded(), [(7, 3)]);
     // Epoch 4 is never granted again; epoch 5 is.
-    let d = lost.vote(&os(), 11, &[5, 7, 9], &grant(1, 4), None).await;
+    let d = vote(&lost, 11, &[5, 7, 9], &grant(1, 4), None).await;
     assert!(
         matches!(
             d,
@@ -354,7 +414,7 @@ async fn a_voter_that_lost_its_state_recovers_from_the_others() {
         ),
         "{d:?}"
     );
-    let d = lost.vote(&os(), 11, &[5, 7, 9], &grant(1, 5), None).await;
+    let d = vote(&lost, 11, &[5, 7, 9], &grant(1, 5), None).await;
     assert!(
         matches!(
             d,
@@ -370,8 +430,7 @@ async fn a_voter_that_lost_its_state_recovers_from_the_others() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_voter_answers_recovering_while_its_worker_catches_up() {
     let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
-    let Decision::Reply { reply, pinned } = desk.vote(&os(), 10, &[7], &grant(1, 1), None).await
-    else {
+    let Decision::Reply { reply, pinned } = vote(&desk, 10, &[7], &grant(1, 1), None).await else {
         panic!()
     };
     assert_eq!(pinned, None);
@@ -389,14 +448,10 @@ async fn a_voter_answers_recovering_while_its_worker_catches_up() {
 async fn an_unpinned_voter_votes_only_for_the_set_placement_gives() {
     let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
     let agreed = [5, 7, 9];
-    let d = desk
-        .vote(&os(), 10, &[7], &grant(1, 1), Some(&agreed))
-        .await;
+    let d = vote(&desk, 10, &[7], &grant(1, 1), Some(&agreed)).await;
     assert!(matches!(d, Decision::Disagree), "{d:?}");
     assert_eq!(desk.pinned(), None);
-    let d = desk
-        .vote(&os(), 10, &agreed, &grant(1, 1), Some(&agreed))
-        .await;
+    let d = vote(&desk, 10, &agreed, &grant(1, 1), Some(&agreed)).await;
     assert!(
         matches!(&d, Decision::Reply { pinned: Some(p), .. } if *p == agreed),
         "{d:?}"
@@ -408,17 +463,17 @@ async fn an_unpinned_voter_votes_only_for_the_set_placement_gives() {
 async fn a_voter_pinned_as_its_worker_caught_up_names_that_set() {
     let store = Arc::new(Kept::default());
     let desk = Desk::new(7, Some(store.clone()), None);
-    assert!(desk.pin(&os(), vec![1]).await);
+    assert!(desk.learn(&os(), vec![1], Vec::new()).await);
     let stored: Stored = wire::from_cbor(&store.0.lock().unwrap()[0]).unwrap();
     assert_eq!(stored.voters, Some(vec![1]));
     // A voter set the worker learned is a pin: placement no longer
     // counts, and a later pin changes nothing.
-    let d = desk.vote(&os(), 10, &[7], &grant(1, 1), Some(&[7])).await;
+    let d = vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await;
     assert!(
         matches!(&d, Decision::Voters(set) if *set == vec![1]),
         "{d:?}"
     );
-    assert!(desk.pin(&os(), vec![7]).await);
+    assert!(desk.learn(&os(), vec![7], Vec::new()).await);
     assert_eq!(desk.pinned(), Some(vec![1]));
 }
 
@@ -455,7 +510,7 @@ fn a_short_record_takes_the_next_epoch() {
     );
     assert!(d.released);
     assert_eq!(d.version, 4);
-    let mut voter = HoldVoter::from_durable(d);
+    let mut voter = HoldVoter::from_durable(d.clone());
     let next = noxerve_replication::hold::next_token(d.highest);
     assert_eq!(
         next,

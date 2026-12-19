@@ -498,7 +498,10 @@ fn a_contender_gets_past_every_open_tenure_that_nobody_holds() {
     assert_eq!(held.len(), 2, "two sealed, and each names its vote");
     for (id, c) in &mut w.cands {
         c.moved(chain.clone());
-        c.set_contending(*id == 4);
+        c.set_wish(match *id == 4 {
+            true => Wish::Hold,
+            false => Wish::Nothing,
+        });
     }
     for _ in 0..200 {
         let out = w.cands.get_mut(&4).unwrap().tick();

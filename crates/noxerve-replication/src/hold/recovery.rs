@@ -273,13 +273,21 @@ impl VoterRecovery {
             floor = floor.max(a.durable.highest);
             version = version.max(a.durable.version);
         }
-        let open: Vec<Vec<Tenure>> = (found.copies.iter())
-            .map(|a| a.durable.open_tenures())
-            .collect();
-        let words: Vec<Word<'_>> = (found.copies.iter().zip(&open))
-            .map(|(a, open)| Word {
-                vote: a.durable.vote(),
-                released: a.durable.released,
+        // A voter that was read for several sets has one word, its newest:
+        // its epochs only grow, and a release is never taken back.
+        let mut said: BTreeMap<WorkerId, &VoterDurable> = BTreeMap::new();
+        for (w, a) in &found.copies {
+            let newest = said.entry(*w).or_insert(&a.durable);
+            let age = |d: &VoterDurable| (d.highest, d.released);
+            if age(&a.durable) > age(newest) {
+                *newest = &a.durable;
+            }
+        }
+        let open: Vec<Vec<Tenure>> = said.values().map(|d| d.open_tenures()).collect();
+        let words: Vec<Word<'_>> = (said.values().zip(&open))
+            .map(|(d, open)| Word {
+                vote: d.vote(),
+                released: d.released,
                 open,
             })
             .collect();
@@ -298,7 +306,7 @@ impl VoterRecovery {
                 moving.moves.clone_from(&a.moving.moves);
             }
         }
-        for a in &found.copies {
+        for (_, a) in &found.copies {
             moving.promised = moving.promised.max(a.moving.promised);
             if a.moving.sealed.as_ref().map(|s| s.0) > moving.sealed.as_ref().map(|s| s.0) {
                 moving.sealed.clone_from(&a.moving.sealed);
@@ -394,6 +402,49 @@ mod tests {
         // One outside the set reads it as well.
         assert_eq!(needed(&[2, 3, 4], 1), Some(2));
         assert_eq!(needed(&[2], 1), Some(1));
+    }
+
+    /// Voter 3 reads voter 1 for the set before the move and for the one
+    /// after it, and voter 2, which voted for the holder, once: voter 1
+    /// counts once, so the epoch may be held with the vote that voter 3
+    /// forgot.
+    #[test]
+    fn a_voter_that_was_read_twice_counts_once() {
+        let holder = super::super::Holder {
+            worker: 10,
+            incarnation: 1,
+        };
+        let token = Stamp {
+            epoch: 2,
+            sequence: 0,
+        };
+        let answer = |durable: VoterDurable| RecoveryAnswer {
+            resolved: true,
+            durable,
+            moving: moved(),
+            set: vec![1, 2, 3],
+            awaits: Vec::new(),
+            recorded: Vec::new(),
+        };
+        let voted = VoterDurable {
+            highest: token,
+            holder: Some(holder),
+            ..VoterDurable::default()
+        };
+        let mut r = of_moved();
+        let (old, new) = (vec![1, 2], vec![1, 2, 3]);
+        for (from, asked, durable) in [
+            (1, &old, VoterDurable::default()),
+            (1, &new, VoterDurable::default()),
+            (2, &new, voted),
+        ] {
+            let (instance, scheme) = (Instance::default(), Scheme::ED25519);
+            r.handle(from, asked, answer(durable), &instance, scheme);
+        }
+        let done = r.done().expect("two of three voters answered");
+        assert_eq!(done.durable.highest, token);
+        let held: Vec<Tenure> = done.durable.open_tenures();
+        assert_eq!(held, [Tenure { token, holder }]);
     }
 
     /// The move from `{1, 2}` to `{1, 2, 3}`, as a voter it installed keeps

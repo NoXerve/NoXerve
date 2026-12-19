@@ -457,9 +457,10 @@ pub fn recovering(request: &HoldRequest) -> HoldReply {
 pub enum PeerMessage {
     /// From a candidate to a member that a voter named as holder: "I am
     /// back, at this rank and state version, in this lifetime". A holder
-    /// hands the hold over to the sender if the sender ranks earlier and is
-    /// not behind; a member that does not hold the hold releases whatever
-    /// token a voter may still keep for it, up to `token`.
+    /// hands the hold over to the sender if the sender claims it, ranks
+    /// earlier and is not behind; a member that does not hold the hold
+    /// releases whatever token a voter may still keep for it, up to
+    /// `token`.
     Back {
         /// The sender's rank.
         rank: u32,
@@ -470,19 +471,39 @@ pub enum PeerMessage {
         /// The newest epoch that a voter which named the receiver as holder
         /// keeps for it.
         token: Stamp,
+        /// The sender wants the hold until it has it ([`Wish::Hold`]): a
+        /// holder that ranks later gives way. Without it, the holder keeps
+        /// the hold.
+        claims: bool,
     },
     /// To a successor, from the former holder: with a certificate, "you
     /// hold this epoch"; without one, the handover did not gather a
     /// quorum: "ask now".
     TakeOver {
-        /// The successor's epoch, or the newest token the sender knows.
+        /// The epoch after the one the sender held: the successor's, if a
+        /// quorum voted for it.
         token: Stamp,
         /// The certificate of the successor's epoch.
         certificate: Option<Certificate>,
         /// The sender's state version: the successor holds only at this
         /// version or a newer one.
         version: u64,
+        /// It answers the receiver's [`Back`](Self::Back): a receiver that
+        /// no longer wants the hold lets it go.
+        back: bool,
     },
+}
+
+/// How much a member wants the hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Wish {
+    /// It does not want the hold, and releases what a voter keeps for it.
+    Nothing,
+    /// It makes one attempt: it takes the hold if nobody has it.
+    Attempt,
+    /// It wants the hold until it has it: a holder that ranks later gives
+    /// way to it.
+    Hold,
 }
 
 /// What membership says about a member's current lifetime.
@@ -1283,16 +1304,19 @@ pub struct HoldCandidate {
     /// A voter may keep a token for this member, up to this one, that it
     /// does not hold: once idle, it releases it.
     stray: Option<Stamp>,
-    /// The member wants the hold: a voter that names it asks it to
-    /// claim the hold, not to release it.
-    contends: bool,
+    /// How much the member wants the hold.
+    wish: Wish,
     /// A handover that reached it while its pre-vote was reading the
     /// voters: it is taken once enough of them answered to show no newer
     /// epoch.
     pending: Option<(Stamp, Certificate)>,
+    /// The newest epoch it has held.
+    held: Option<Stamp>,
     /// The newest token it released or gave up: a handover of this token
     /// or an older one, arriving late, is not taken.
     let_go: Option<Stamp>,
+    /// The handover under way answers a `back`.
+    answers_back: bool,
     /// The newest epoch it handed to a successor: the successor's, never
     /// this member's to release.
     handed: Option<Stamp>,
@@ -1325,9 +1349,11 @@ impl HoldCandidate {
             highest: Stamp::default(),
             last: None,
             stray: None,
-            contends: true,
+            wish: Wish::Hold,
             pending: None,
+            held: None,
             let_go: None,
+            answers_back: false,
             handed: None,
             keys: BTreeMap::new(),
             evicted: BTreeSet::new(),
@@ -1391,14 +1417,16 @@ impl HoldCandidate {
     /// Takes over what an earlier candidate of the same lifetime knew: its
     /// round numbers, so that a late reply to one of its rounds never
     /// matches one of this candidate's, the newest token it saw, the last
-    /// token it asked for, which it releases when asked to, the tokens it
-    /// let go, the voters' keys and the keys it evicted.
+    /// token it asked for, which it releases when asked to, the newest
+    /// epoch it held, the tokens it let go, the voters' keys and the keys
+    /// it evicted.
     pub fn continue_from(&mut self, earlier: &HoldCandidate) {
         self.next_round = self.next_round.max(earlier.next_round);
         self.highest = self.highest.max(earlier.highest);
         self.last = self.last.max(earlier.last);
         self.stray = self.stray.max(earlier.stray);
-        self.contends = earlier.contends;
+        self.wish = earlier.wish;
+        self.held = self.held.max(earlier.held);
         self.let_go = self.let_go.max(earlier.let_go);
         self.handed = self.handed.max(earlier.handed);
         self.version = self.version.max(earlier.version);
@@ -1484,11 +1512,11 @@ impl HoldCandidate {
         self.send_round()
     }
 
-    /// Says whether the member wants the hold. One that does not releases
-    /// what a voter keeps for it when a contender says so; one that does
-    /// asks for the hold instead.
-    pub fn set_contending(&mut self, contends: bool) {
-        self.contends = contends;
+    /// Says how much the member wants the hold. One that wants nothing
+    /// releases what a voter keeps for it when a contender says so; any
+    /// other asks for the hold instead.
+    pub fn set_wish(&mut self, wish: Wish) {
+        self.wish = wish;
     }
 
     /// The token under which this member may act, if it has the hold.
@@ -1753,26 +1781,30 @@ impl HoldCandidate {
         // keep for it: if it does not hold, it releases that epoch, and
         // never a newer one that a voter which missed a handover would
         // take from it in the successor's way.
-        let mut backed = false;
-        for (&h, &kept) in round.held_by.iter().filter(|&(&h, _)| h != self.id) {
+        // A member that gave up meanwhile says nothing.
+        let claims = self.wish == Wish::Hold;
+        let mut claimed = false;
+        let named = round.held_by.iter().filter(|&(&h, _)| h != self.id);
+        for (&h, &kept) in named.filter(|_| self.wish > Wish::Nothing) {
             let back = PeerMessage::Back {
                 rank: self.rank,
                 version: self.version,
                 incarnation: self.incarnation,
                 token: kept,
+                claims,
             };
             out.push(Output::Peer(h, back));
-            backed = true;
+            claimed = claims;
         }
         match (token, self.stray) {
-            // A holder that takes the back hands over the epoch after its
+            // A holder that takes the claim hands over the epoch after its
             // own, which is the one asked for here as a rule: released now,
             // it would void the handover at every voter it reaches. It is
             // kept instead, and released when an attempt fails again or the
             // member no longer wants the hold; a take-over of it, or of a
             // newer epoch, makes it this member's own. One kept before is
             // released now, with this one.
-            (Some(token), None) if backed => {
+            (Some(token), None) if claimed => {
                 self.stray = Some(self.release_token(token));
             }
             (Some(token), _) => {
@@ -1903,9 +1935,10 @@ impl HoldCandidate {
                     Output::Peer(
                         s.worker,
                         PeerMessage::TakeOver {
-                            token: self.highest.max(next_token(token)),
+                            token: next_token(token),
                             certificate: None,
                             version: self.version,
+                            back: self.answers_back,
                         },
                     ),
                 ];
@@ -2280,6 +2313,7 @@ impl HoldCandidate {
                                         token: next,
                                         certificate: Some(certificate.clone()),
                                         version: self.version,
+                                        back: self.answers_back,
                                     },
                                 ),
                                 Output::Event(HoldEvent::HandedOver {
@@ -2311,6 +2345,7 @@ impl HoldCandidate {
         self.stray = self.stray.filter(|&s| s > token);
         self.last = self.last.max(Some(token));
         self.highest = self.highest.max(token);
+        self.held = self.held.max(Some(token));
         self.state = State::Holding {
             token,
             certificate: certificate.clone(),
@@ -2363,6 +2398,7 @@ impl HoldCandidate {
                 version,
                 incarnation,
                 token,
+                claims,
             } => {
                 if from == self.id {
                     return Vec::new();
@@ -2370,18 +2406,22 @@ impl HoldCandidate {
                 self.highest = self.highest.max(token);
                 let mine = self.release_token(token);
                 match self.state {
-                    State::Holding { .. } if rank < self.rank && version >= self.version => self
-                        .hand_over(Holder {
+                    State::Holding { .. }
+                        if claims && rank < self.rank && version >= self.version =>
+                    {
+                        self.answers_back = true;
+                        self.give_up(Some(Holder {
                             worker: from,
                             incarnation,
-                        }),
+                        }))
+                    }
                     State::Holding { .. } => Vec::new(),
                     // A voter names this member as holder while it does not
                     // hold, as when a take-over to it is late or lost. If it
                     // wants the hold it asks at once: those voters grant it,
                     // a late take-over finds it attempting and is taken, and
                     // an attempt it loses releases what the voters keep.
-                    State::Idle { .. } if self.contends => {
+                    State::Idle { .. } if self.wish > Wish::Nothing => {
                         self.stray = self.stray.max(Some(mine));
                         self.start_attempt()
                     }
@@ -2403,6 +2443,7 @@ impl HoldCandidate {
                 token,
                 certificate,
                 version,
+                back,
             } => {
                 // An epoch newer than the one handed over supersedes it: the
                 // votes for it were gathered while another holder was
@@ -2455,13 +2496,28 @@ impl HoldCandidate {
                         _ => Vec::new(),
                     };
                 }
-                if self.is_idle() {
-                    self.start_attempt()
-                } else {
-                    Vec::new()
+                if self.has_held(token) || (back && self.wish == Wish::Nothing) {
+                    return Vec::new();
                 }
+                self.ask_now()
             }
         }
+    }
+
+    /// Starts an attempt at once, without the rank's wait, if idle.
+    pub fn ask_now(&mut self) -> Vec<Output> {
+        if self.is_idle() {
+            self.start_attempt()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether this member has held the epoch `token` or a newer one. A
+    /// take-over of such an epoch comes from a holder before that: it
+    /// arrives late, and says nothing about what the member wants now.
+    pub fn has_held(&self, token: Stamp) -> bool {
+        self.held.is_some_and(|held| held >= token)
     }
 
     /// Takes in a token learned outside the voters' replies, with no
@@ -2541,6 +2597,7 @@ impl HoldCandidate {
     /// the votes of a quorum this member sends the successor its
     /// certificate. Does nothing unless holding.
     pub fn hand_over(&mut self, successor: Holder) -> Vec<Output> {
+        self.answers_back = false;
         self.give_up(Some(successor))
     }
 

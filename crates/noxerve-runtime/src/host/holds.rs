@@ -74,7 +74,9 @@ fn error(e: HoldError) -> WitError {
         HoldError::Refused(r) => WitError::Unavailable(format!("the voters refused: {r:?}")),
         HoldError::NoMajority => WitError::Unavailable(e.to_string()),
         HoldError::Stopped => WitError::Unavailable(e.to_string()),
-        HoldError::NotHeld | HoldError::Assigned => WitError::Denied(e.to_string()),
+        HoldError::NotHeld | HoldError::Ended(..) | HoldError::Assigned => {
+            WitError::Denied(e.to_string())
+        }
         HoldError::UnknownSuccessor => WitError::NotFound(e.to_string()),
     }
 }
@@ -160,9 +162,12 @@ impl hold::HostHolding for WorkerState {
                 Refusal::Recovering => hold::Refusal::Recovering,
                 Refusal::Stale => hold::Refusal::Stale,
                 Refusal::Superseded => hold::Refusal::Superseded,
-                // The voter set is moving: nobody granted it this time.
-                Refusal::Moving => hold::Refusal::NoMajority,
+                // The voter set is moving: nobody granted it this time. No
+                // attempt is refused for a certificate.
+                Refusal::Moving | Refusal::Unproven => hold::Refusal::NoMajority,
             })),
+            // It had the hold, and a newer epoch may have come since.
+            Err(HoldError::Ended(..)) => Ok(Err(hold::Refusal::Superseded)),
             // Too few answered, or the worker is stopping: nobody granted
             // it this time.
             Err(_) => Ok(Err(hold::Refusal::NoMajority)),

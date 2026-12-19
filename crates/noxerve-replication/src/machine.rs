@@ -17,7 +17,7 @@ use crate::blob::{BlobId, BlobMessage, BlobOutput, BlobStore, Hash, Manifest, St
 use crate::epoch::{EpochDurable, EpochReplica, EpochReply, EpochRequest};
 use crate::hold::{
     Certificate, HoldCandidate, HoldReply, HoldRequest, HoldVoter, Holder, Output, PeerMessage,
-    SignedReply, Verdict, VoterDurable, VoterKey,
+    SignedReply, Verdict, VoterDurable, VoterKey, Wish,
 };
 use crate::register::{RegisterDurable, RegisterReplica, Reply, Request};
 use crate::{Incarnation, Stamp};
@@ -119,8 +119,8 @@ pub enum CandidateInput {
     /// The version of the state this candidate has:
     /// [`HoldCandidate::set_version`].
     SetVersion(u64),
-    /// Whether this candidate contends: [`HoldCandidate::set_contending`].
-    SetContending(bool),
+    /// How much this candidate wants the hold: [`HoldCandidate::set_wish`].
+    SetWish(Wish),
 }
 
 impl Machine for HoldCandidate {
@@ -154,8 +154,8 @@ impl Machine for HoldCandidate {
                 self.set_version(version);
                 Vec::new()
             }
-            CandidateInput::SetContending(contends) => {
-                self.set_contending(contends);
+            CandidateInput::SetWish(wish) => {
+                self.set_wish(wish);
                 Vec::new()
             }
         });

@@ -183,9 +183,9 @@ impl<V: Clone> Recovery<V> {
         };
         let mut d = self.known.clone();
         match found.basis {
-            Basis::Installed => found.copies.iter().for_each(|c| d.join(c)),
+            Basis::Installed => found.copies.iter().for_each(|(_, c)| d.join(c)),
             Basis::Sealed => {
-                if let Some(seal) = found.copies.iter().find_map(|c| c.sealed.as_ref()) {
+                if let Some(seal) = found.copies.iter().find_map(|(_, c)| c.sealed.as_ref()) {
                     d.tag = seal.tag;
                     d.value.clone_from(&seal.value);
                     d.lineage.clone_from(&seal.lineage);

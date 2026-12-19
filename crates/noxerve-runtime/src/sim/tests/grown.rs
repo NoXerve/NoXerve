@@ -1,0 +1,220 @@
+//! A hold whose voter set grew from one worker to three, while workers
+//! crash around the move, start again, or lose their state.
+//!
+//! Workers name a hold's set to each other by its members. One that learns
+//! so the set that a move made knows neither the epochs granted before the
+//! move nor the certificates that lead a sink to it: it has to get the moves
+//! first.
+
+use super::*;
+use crate::hold::{Certificate, Fence, HoldError, HoldEvent, HoldRt, Token};
+use crate::wire::{Frame, HoldMessage, HoldMoveRequest};
+
+/// Whether the frame installs a move.
+fn installs(f: &Frame) -> bool {
+    let Frame::Hold(h) = f else { return false };
+    let HoldMessage::Move(HoldMoveRequest::Install { chain }) = &h.message else {
+        return false;
+    };
+    !chain.is_empty()
+}
+
+impl Group {
+    /// The hold `lead` on worker `m`.
+    fn lead(&self, m: u64) -> Arc<HoldRt> {
+        self.worker(m).unwrap().mesh().holds["lead"].clone()
+    }
+
+    /// The number of voters that worker `m`'s voter is pinned among.
+    fn voters(&self, m: u64) -> usize {
+        self.lead(m).pinned_set().map_or(0, |p| p.len())
+    }
+
+    /// Worker `m` asks for the hold up to `n` times.
+    async fn asks(&self, m: u64, n: usize) -> Result<(Token, Certificate), Vec<HoldError>> {
+        let hold = self.worker(m).unwrap().hold("lead").unwrap();
+        let mut told = Vec::new();
+        for _ in 0..n {
+            match hold.try_acquire().await {
+                Ok(t) => return Ok((t, hold.certificate().unwrap())),
+                Err(e) => told.push(e),
+            }
+            self.world.sleep(millis(500)).await;
+        }
+        Err(told)
+    }
+}
+
+/// Worker 1 alone holds. As 2 and 3 join, it moves the hold to all three,
+/// and crashes once it installed the move on itself, with the installs to
+/// the others lost. Back again, it is the only one that asks for the hold:
+/// it knows the moves from its voter, completes the move and gets the hold.
+#[test]
+fn a_mover_that_crashed_gets_its_hold_again() {
+    for seed in 1..=4 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.start(1).await;
+            let hold = group.worker(1).unwrap().hold("lead").unwrap();
+            hold.acquire().await.unwrap();
+            group.world.hold(|from, _, f| from == 1 && installs(f));
+            group.start(2).await;
+            group.start(3).await;
+            for _ in 0..2000 {
+                if group.voters(1) == 3 {
+                    break;
+                }
+                group.world.sleep(millis(10)).await;
+            }
+            assert_eq!(group.voters(1), 3, "seed {seed}: the move was installed");
+            group.crash(1);
+            group.world.hold(|_, _, _| false);
+            for m in [2, 3] {
+                group.world.pass(1, m);
+            }
+            group.start(1).await;
+            let got = group.asks(1, 60).await;
+            assert!(got.is_ok(), "seed {seed}: {got:?}");
+        });
+    }
+}
+
+/// The move completes, and every worker starts again, one after another. A
+/// sink that pinned the first voter takes the certificate of a new epoch:
+/// it carries the moves.
+#[test]
+fn a_certificate_carries_the_moves_after_every_worker_started_again() {
+    let world = World::new(3);
+    let group = Group::new(3, &world);
+    world.run(async move {
+        group.start(1).await;
+        let hold = group.worker(1).unwrap().hold("lead").unwrap();
+        let t = hold.acquire().await.unwrap();
+        while hold.voter_set().is_none() {
+            group.world.sleep(millis(50)).await;
+        }
+        let mut fence: Fence<u32> = Fence::new(hold.voter_set().unwrap());
+        fence.accept(t, &hold.certificate().unwrap(), 1).unwrap();
+        group.start(2).await;
+        group.start(3).await;
+        group.world.sleep(Duration::from_secs(30)).await;
+        assert_eq!((hold.held(), group.voters(1)), (Some(t), 3));
+        for m in 1..=3 {
+            group.crash(m);
+            group.world.sleep(Duration::from_secs(5)).await;
+            group.start(m).await;
+            group.world.sleep(Duration::from_secs(30)).await;
+        }
+        let (t, c) = group.asks(1, 100).await.unwrap();
+        assert_eq!(fence.accept(t, &c, 2), Ok(()));
+    });
+}
+
+/// Worker 1 alone granted six epochs, and moves the hold to the three as 2
+/// and 3 join. It crashes just after it installed the move on itself, with
+/// the installs to the others lost if `lost`, starts again, and crashes for
+/// good once the others learned of the set. Worker 2 gets the hold only
+/// under a new epoch: its voter and worker 3's know the set by name before
+/// they know the epochs granted on the one before. Returns whether it got
+/// it.
+fn an_epoch_is_granted_once(seed: u64, lost: bool) -> bool {
+    let world = World::new(seed);
+    let group = Group::new(seed, &world);
+    world.run(async move {
+        group.start(1).await;
+        let hold = group.worker(1).unwrap().hold("lead").unwrap();
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            held.push(hold.acquire().await.unwrap());
+            hold.release().await.unwrap();
+        }
+        held.push(hold.acquire().await.unwrap());
+        if lost {
+            group.world.hold(|from, _, f| from == 1 && installs(f));
+        }
+        for m in [2, 3] {
+            let joins = group.clone();
+            group.world.spawn(async move { joins.start(m).await });
+        }
+        for _ in 0..4000 {
+            if group.voters(1) == 3 {
+                break;
+            }
+            group.world.sleep(millis(5)).await;
+        }
+        group.crash(1);
+        group.world.hold(|_, _, _| false);
+        for m in [2, 3] {
+            group.world.pass(1, m);
+        }
+        group.world.sleep(millis(group.world.draw(400))).await;
+        group.start(1).await;
+        for _ in 0..200 {
+            group.world.sleep(millis(100)).await;
+            let up = |m| group.worker(m).is_some_and(|w| !w.is_catching_up());
+            if up(2) && up(3) {
+                break;
+            }
+        }
+        group.crash(1);
+        let got = group.asks(2, 60).await.ok().map(|(t, _)| t);
+        for t in got.iter() {
+            assert!(!held.contains(t), "seed {seed}: {t:?} was granted before");
+        }
+        got.is_some()
+    })
+}
+
+#[test]
+fn a_grown_set_grants_no_epoch_of_the_set_before() {
+    // With the old set's only voter gone, nobody may know the moves, and
+    // then nobody gets the hold: an epoch could be granted twice.
+    let got = (1..=20).filter(|&seed| an_epoch_is_granted_once(seed, true));
+    let lost = got.count();
+    let got = (1..=20).filter(|&seed| an_epoch_is_granted_once(seed, false));
+    let sent = got.count();
+    assert!(
+        sent > 0,
+        "nobody ever got the hold: {lost} and {sent} of 20"
+    );
+}
+
+/// Worker 1 holds and stays up, while 2 loses its state and recovers, and
+/// then 3 does. Neither recovered voter granted the epoch, and it keeps the
+/// hold all the same: they confirm it by its certificate.
+#[test]
+fn a_holder_keeps_its_hold_while_voters_recover_one_by_one() {
+    for seed in 1..=4 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for m in 1..=3 {
+                group.start(m).await;
+            }
+            group.whole().await;
+            let hold = group.worker(1).unwrap().hold("lead").unwrap();
+            let t = hold.acquire().await.unwrap();
+            group.world.sleep(Duration::from_secs(5)).await;
+            let mut news = hold.watch();
+            for m in [2, 3] {
+                group.crash(m);
+                group.world.set_files(m, BTreeMap::new());
+                group.start(m).await;
+                for _ in 0..600 {
+                    if group.worker(m).unwrap().is_restored() {
+                        break;
+                    }
+                    group.world.sleep(millis(100)).await;
+                }
+                assert!(group.worker(m).unwrap().is_restored(), "seed {seed}: {m}");
+                group.world.sleep(Duration::from_secs(5)).await;
+            }
+            while let Ok(e) = news.try_recv() {
+                let ended = matches!(e, HoldEvent::Lost(..) | HoldEvent::Held(_));
+                assert!(!ended, "seed {seed}: {e:?}");
+            }
+            assert_eq!(hold.held(), Some(t), "seed {seed}");
+        });
+    }
+}

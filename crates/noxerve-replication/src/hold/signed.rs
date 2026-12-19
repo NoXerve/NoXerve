@@ -682,6 +682,17 @@ impl Certificate {
 }
 
 impl HoldRequest {
+    /// Whether the request carries a certificate, valid or not.
+    pub fn shows_certificate(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirm {
+                certificate: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Whether this is a confirm from `from` with a valid certificate of its
     /// token, for a voter on the set `voters` that `moves` led to: what
     /// [`HoldVoter::vote`](super::HoldVoter::vote) takes as proven.
