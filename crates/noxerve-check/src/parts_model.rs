@@ -218,11 +218,30 @@ pub struct World {
     two_firsts: bool,
     two_sets: bool,
     answered_lost: bool,
+    marks: Marks,
+}
+
+/// What happened on the way to a state, for the report alone. Two states
+/// that differ in nothing else are one.
+#[derive(Clone, Copy, Debug, Default)]
+struct Marks {
     carried: bool,
     recovered: bool,
     caught_up: bool,
     helped: bool,
     never: bool,
+}
+
+impl PartialEq for Marks {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Marks {}
+
+impl Hash for Marks {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 /// An action of the model.
@@ -349,11 +368,7 @@ impl PartsModel {
             two_firsts: false,
             two_sets: false,
             answered_lost: false,
-            carried: false,
-            recovered: false,
-            caught_up: false,
-            helped: false,
-            never: false,
+            marks: Marks::default(),
         }
     }
 
@@ -434,7 +449,7 @@ impl PartsModel {
                 ops,
             } => {
                 if let Some(to) = help.as_ref().and_then(|h| h.done()).cloned() {
-                    w.helped = true;
+                    w.marks.helped = true;
                     *help = None;
                     out.extend(op.retarget(&to));
                 }
@@ -455,7 +470,7 @@ impl PartsModel {
             w.runs[i] = Run::Over;
             self.end(w, i, outcome, call);
         }
-        w.prune();
+        w.prune(self.mutant);
     }
 
     /// A user knows the name's set, or that it has none: it does what it
@@ -483,7 +498,7 @@ impl PartsModel {
             (op, _) => op,
         };
         *op = RegisterOp::Read(value);
-        w.never |= value.is_none() && !matches!(self.task(i), Task::Use(_));
+        w.marks.never |= value.is_none() && !matches!(self.task(i), Task::Use(_));
         w.returned(call);
     }
 
@@ -547,12 +562,12 @@ impl PartsModel {
             let lost = node.decider.is_recovering();
             node.decider.recover(found);
             node.recovery = None;
-            w.recovered |= lost;
-            w.caught_up |= !lost;
+            w.marks.recovered |= lost;
+            w.marks.caught_up |= !lost;
             self.notice(w, n);
         }
         w.send(me, out);
-        w.prune();
+        w.prune(self.mutant);
     }
 
     /// Hands a reply to the operation of runner `i` that asked.
@@ -621,7 +636,7 @@ impl PartsModel {
         w.two_sets |= *known != members;
         for entry in held.table.0.values() {
             if let Some(first) = entry.first() {
-                w.carried |= number > 0 && w.first.is_none();
+                w.marks.carried |= number > 0 && w.first.is_none();
                 w.learned(first);
             }
         }
@@ -772,31 +787,58 @@ impl World {
         self.net.retain(|(_, x)| x != e);
     }
 
-    /// Drops the requests that change nothing and that nobody waits for.
-    fn prune(&mut self) {
-        let runs = &self.runs;
-        self.net.retain(|(_, e)| {
-            let asks = matches!(
+    /// Drops the requests that nobody waits for and that can change nothing
+    /// any more.
+    fn prune(&mut self, mutant: PartsMutant) {
+        // A worker that loses its state may promise again what it promised
+        // before, and a planted bug may act on what the protocol ignores.
+        let settled = self.losses == 0
+            && mutant == PartsMutant::None
+            && !self.nodes.iter().any(|n| n.decider.is_recovering());
+        let net = std::mem::take(&mut self.net);
+        let lives = |e: &Envelope| {
+            let reads = matches!(
                 e.request.ask,
                 Ask::Lookup { .. } | Ask::Peek | Ask::Join { .. }
             );
-            if !asks || e.from < RUNNERS {
-                return true;
+            e.from < RUNNERS || self.is_awaited(e) || !(reads || settled && self.is_spent(e))
+        };
+        let net = net.into_iter().filter(|(_, e)| lives(e)).collect();
+        self.net = net;
+    }
+
+    /// Whether its sender still takes the reply to `e`.
+    fn is_awaited(&self, e: &Envelope) -> bool {
+        let run = usize::try_from(e.from - RUNNERS).ok();
+        match run.and_then(|i| self.runs.get(i)) {
+            Some(Run::Moving(op)) => op.id() == e.request.id,
+            Some(Run::Deciding { op, help, .. }) => {
+                op.id() == e.request.id || help.as_ref().is_some_and(|h| h.id() == e.request.id)
             }
-            let waits = match usize::try_from(e.from - RUNNERS)
-                .ok()
-                .and_then(|i| runs.get(i))
-            {
-                Some(Run::Moving(op)) => vec![op.id()],
-                Some(Run::Deciding { op, help, .. }) => {
-                    let mut ids = vec![op.id()];
-                    ids.extend(help.as_ref().map(Move::id));
-                    ids
-                }
-                _ => Vec::new(),
-            };
-            waits.contains(&e.request.id)
-        });
+            _ => false,
+        }
+    }
+
+    /// Whether `e` changes nothing at its worker, and never will while
+    /// nobody loses a state: the worker is as far as the request or further,
+    /// and what it promised and decided there only grows.
+    fn is_spent(&self, e: &Envelope) -> bool {
+        let number = match &e.request.ask {
+            Ask::Install { to, .. } | Ask::Retire { to } => to.number,
+            _ => e.request.deciders.number,
+        };
+        let Some(node) = usize::try_from(e.to - 1)
+            .ok()
+            .and_then(|n| self.nodes.get(n))
+        else {
+            return true;
+        };
+        let place = node.decider.place().deciders();
+        place.is_some_and(|d| d.number >= number) && {
+            let mut after = node.decider.clone();
+            after.handle(e.from, e.request.clone());
+            after == node.decider
+        }
     }
 
     fn waits_on_nothing(&self, id: WorkerId) -> bool {

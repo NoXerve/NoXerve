@@ -82,7 +82,7 @@ impl Model for PartsModel {
             Action::Kill(i) => {
                 w.kills -= 1;
                 w.runs[i] = Run::Killed;
-                w.prune();
+                w.prune(self.mutant);
             }
         }
         Some(w)
@@ -126,11 +126,13 @@ impl Model for PartsModel {
                 };
                 w.first.is_some() && w.nodes.iter().any(carried)
             }),
-            Property::sometimes("a move decides a lone vote", |_, w: &World| w.carried),
-            Property::sometimes("a decider recovers", |_, w: &World| w.recovered),
-            Property::sometimes("a decider catches up", |_, w: &World| w.caught_up),
-            Property::sometimes("a user completes a move", |_, w: &World| w.helped),
-            Property::sometimes("a read finds a name never used", |_, w: &World| w.never),
+            Property::sometimes("a move decides a lone vote", |_, w: &World| w.marks.carried),
+            Property::sometimes("a decider recovers", |_, w: &World| w.marks.recovered),
+            Property::sometimes("a decider catches up", |_, w: &World| w.marks.caught_up),
+            Property::sometimes("a user completes a move", |_, w: &World| w.marks.helped),
+            Property::sometimes("a read finds a name never used", |_, w: &World| {
+                w.marks.never
+            }),
             Property::sometimes("a user finds the value of another", |_, w: &World| {
                 let found = |o: &Op| {
                     let RegisterOp::Cas { result, .. } = o.op else {

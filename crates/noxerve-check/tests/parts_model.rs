@@ -25,7 +25,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The most states of an exhaustive check: more don't fit the memory of a
 /// CI runner, and a check that was cut off says nothing.
-const MOST_STATES: usize = 60_000_000;
+const MOST_STATES: usize = 600_000_000;
 
 const LINEAR: &str = "the name's history is linearizable";
 const PROGRESS: &str = "everything under way can end";
@@ -344,14 +344,31 @@ fn an_install_before_the_decision_is_found() {
     );
 }
 
+/// One of three deciders took no part in the move that added the third. The
+/// second voted with the third, and goes back without its state.
 #[test]
 fn a_recovery_that_misses_a_seal_is_found() {
-    finds(long(), PartsMutant::UnreadSeal, LINEAR);
+    let tasks = vec![uses(&[1]), uses(&[2]), moves(Change::Add(3))];
+    let m = PartsModel {
+        losses: 1,
+        max_round: 6,
+        ..PartsModel::new(3, &[1, 2], tasks)
+    };
+    finds(m, PartsMutant::UnreadSeal, LINEAR);
 }
 
+/// The only next decider that was installed loses its state, and the one
+/// that sealed the move has forgotten the part.
 #[test]
 fn a_part_forgotten_too_early_is_found() {
-    finds(long(), PartsMutant::EarlyRetire, PROGRESS);
+    let tasks = vec![uses(&[1]), moves(Change::Swap(2, 4))];
+    let m = PartsModel {
+        losses: 1,
+        max_round: 6,
+        progress_every: 1,
+        ..PartsModel::new(4, &[1, 2, 3], tasks)
+    };
+    finds(m, PartsMutant::EarlyRetire, PROGRESS);
 }
 
 #[test]
