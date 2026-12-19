@@ -1,0 +1,144 @@
+//! The member list as a content of reconciliation: what one member's record
+//! is as an [`Item`], so that two lists are compared by digests of ranges
+//! of worker ids, and only the records that differ are sent.
+//!
+//! # The object
+//!
+//! Names are worker ids. An [`Entry`] is an element of a chain: the larger
+//! incarnation wins; of one incarnation, left wins over dead, and dead over
+//! alive; and of two entries that differ in address or metadata alone, the
+//! one that is larger as a pair of strings and pairs. Members make no two
+//! such entries, and the last rule makes the order total for any input.
+//!
+//! - **Digests count members that are alive.** A member that is dead or left
+//!   is forgotten by each copy at its own count. It still travels with a
+//!   range that differs, so that an old list can't bring it back.
+//! - **A suspicion is not in the list.** A suspected member is alive there;
+//!   gossip carries the suspicion, and its verdict enters the list.
+//!
+//! The list is what members said, and not the view. One that the view holds
+//! alive and a list calls dead is suspected, as the verdict may come from
+//! the other side of a cut; the member refutes it with a larger incarnation,
+//! which wins in the list too, or a verdict follows.
+
+mod machine;
+
+use std::sync::Arc;
+
+use noxerve_placement::WorkerId;
+use noxerve_replication::reconcile::Item;
+
+pub use machine::{Input, List, Output};
+
+use crate::wire::{Meta, Status, Update};
+
+/// What the list says of a member's state, from the least to the greatest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum State {
+    /// It belongs to the group, suspected or not.
+    Alive,
+    /// It was declared failed.
+    Dead,
+    /// It left on purpose.
+    Left,
+}
+
+/// The record of one member in the list.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Entry {
+    // The order of the fields is the order of the chain.
+    incarnation: u64,
+    state: State,
+    about: Arc<(String, Meta)>,
+}
+
+impl Entry {
+    /// The entry that `update` gives its member. Who accuses whom stays out.
+    pub fn new(update: &Update) -> Self {
+        Self {
+            incarnation: update.incarnation,
+            state: match update.status {
+                Status::Alive | Status::Suspect => State::Alive,
+                Status::Dead => State::Dead,
+                Status::Left => State::Left,
+            },
+            about: Arc::new((update.addr.clone(), update.meta.clone())),
+        }
+    }
+
+    /// The update that tells of it, about member `id`.
+    pub fn update(&self, id: WorkerId) -> Update {
+        Update {
+            id,
+            incarnation: self.incarnation,
+            status: match self.state {
+                State::Alive => Status::Alive,
+                State::Dead => Status::Dead,
+                State::Left => Status::Left,
+            },
+            addr: self.about.0.clone(),
+            meta: self.about.1.clone(),
+            accuser: None,
+        }
+    }
+
+    /// The member's incarnation.
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    /// What the list says of its state.
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Its strings: the address, then each key and value.
+    fn strings(&self) -> impl Iterator<Item = &String> {
+        let (addr, meta) = &*self.about;
+        std::iter::once(addr).chain(meta.iter().flat_map(|(k, v)| [k, v]))
+    }
+}
+
+impl Item<WorkerId> for Entry {
+    fn join(&mut self, other: &Self) -> bool {
+        let larger = other > self;
+        if larger {
+            self.clone_from(other);
+        }
+        larger
+    }
+
+    /// The hash of the id, the incarnation, the state, and each string after
+    /// its length, so that no two entries give the same bytes.
+    fn hash128(&self, id: &WorkerId) -> u128 {
+        let mut h = blake3::Hasher::new_derive_key("noxerve 2026 member list entry");
+        h.update(&id.to_be_bytes());
+        h.update(&self.incarnation.to_be_bytes());
+        h.update(&[self.state as u8]);
+        for s in self.strings() {
+            h.update(&(s.len() as u64).to_be_bytes());
+            h.update(s.as_bytes());
+        }
+        let hash = *h.finalize().as_bytes();
+        u128::from_be_bytes(hash[..16].try_into().expect("16 of 32 bytes"))
+    }
+
+    /// About its size in CBOR: field names, two numbers and the strings.
+    fn weight(&self, _: &WorkerId) -> u64 {
+        const FIXED: u64 = 64;
+        // A string's length takes 1 byte below 24, and 2 below 256.
+        let string = |s: &String| match s.len() as u64 {
+            n @ 0..24 => n + 1,
+            n @ 24..256 => n + 2,
+            n => n + 5,
+        };
+        FIXED + self.strings().map(string).sum::<u64>()
+    }
+
+    fn counts(&self) -> bool {
+        self.state == State::Alive
+    }
+}
+
+#[cfg(test)]
+mod tests;
