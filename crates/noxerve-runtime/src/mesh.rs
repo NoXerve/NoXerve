@@ -1683,6 +1683,7 @@ impl Mesh {
         let deadline = self.driver.deadline(CALL_DEADLINE);
         let repeat = self.may_repeat(function);
         let presenting = caller.map(Caller::presenting);
+        let mut sent = false;
         let call = self.call_member(
             target,
             function,
@@ -1692,6 +1693,7 @@ impl Mesh {
             deadline,
             repeat,
             Some(&pedigree),
+            &mut sent,
         );
         self.counted(target, call).await
     }

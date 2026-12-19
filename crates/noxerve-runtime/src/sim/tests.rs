@@ -39,8 +39,8 @@ struct Ledger {
     /// Calls that were answered, and calls that failed.
     answered: u64,
     failed: u64,
-    /// The runs of `w.where`.
-    asked: u64,
+    /// The runs of `w.where`, by worker.
+    ran: BTreeMap<WorkerId, u64>,
     /// The runs of the keyed function, by key.
     runs: BTreeMap<String, u64>,
     /// The keys of the map whose write was told done, but for those that
@@ -92,9 +92,20 @@ impl Group {
         let home = self.world.home(machine, &key);
         let ledger = self.ledger.clone();
         let (asked, world) = (self.ledger.clone(), self.world.clone());
+        let tallied = self.ledger.clone();
         let functions = Functions::new()
+            .add("w.tally", move |req| {
+                let tallied = tallied.clone();
+                async move {
+                    let call = req.text(0)?.to_string();
+                    *tallied.lock().unwrap().runs.entry(call).or_default() += 1;
+                    Ok(Reply::new(Value::Text(req.worker.id().to_string())))
+                }
+            })
             .add_with("w.where", Law::ReadOnly, move |req| {
-                asked.lock().unwrap().asked += 1;
+                let mut ledger = asked.lock().unwrap();
+                *ledger.ran.entry(req.worker.id()).or_default() += 1;
+                drop(ledger);
                 let world = world.clone();
                 async move {
                     // It may be told how many milliseconds to take.

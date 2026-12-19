@@ -60,11 +60,19 @@ impl Drop for UnderWay<'_> {
     }
 }
 
-/// An attempt, with the worker it went to.
-type Attempt = BoxFuture<'static, (WorkerId, Answer)>;
+/// How an attempt ended.
+struct Ended {
+    target: WorkerId,
+    answer: Answer,
+    /// Whether it went out: not if no link to the worker opened.
+    sent: bool,
+}
+
+/// An attempt that is under way.
+type Attempt = BoxFuture<'static, Ended>;
 
 /// The next of `attempts` that ends.
-async fn ends(attempts: &mut Vec<Attempt>) -> (WorkerId, Answer) {
+async fn ends(attempts: &mut Vec<Attempt>) -> Ended {
     poll_fn(|cx| {
         let mut all = attempts.iter_mut().enumerate();
         let ended = all.find_map(|(i, a)| match a.as_mut().poll(cx) {
@@ -80,20 +88,6 @@ async fn ends(attempts: &mut Vec<Attempt>) -> (WorkerId, Answer) {
         }
     })
     .await
-}
-
-/// The handles for one attempt of a call: copies when more attempts may
-/// follow, the originals for the last one. Callables in the arguments go to
-/// the first worker tried; a retry passes copies.
-fn take_handles(handles: &mut Option<Vec<Handle>>, more: bool) -> Vec<Handle> {
-    if more {
-        handles
-            .as_ref()
-            .map(|h| h.iter().map(Handle::duplicate).collect())
-    } else {
-        handles.take()
-    }
-    .unwrap_or_default()
 }
 
 impl Mesh {
@@ -114,7 +108,7 @@ impl Mesh {
     /// loads); with no worker overloaded, the first in rank. If the
     /// function's law allows it (`read-only` or `idempotent`), a failed
     /// attempt is tried on the next workers of that order. A `once`
-    /// function is sent to one worker only, whatever the caller's hint
+    /// function goes out to one worker only, whatever the caller's hint
     /// says.
     pub(crate) async fn route(
         self: &Arc<Self>,
@@ -125,9 +119,18 @@ impl Mesh {
         deadline: Deadline,
         from: Origin,
     ) -> Answer {
-        let how = calls::How::Key(self.key_order(&key, true, calls::TRIES));
-        self.routed(how, function, args, handles, deadline, from)
-            .await
+        let order = self.key_order(&key, true, calls::TRIES);
+        self.routed(
+            Some(order),
+            true,
+            0,
+            function,
+            args,
+            handles,
+            deadline,
+            from,
+        )
+        .await
     }
 
     /// Runs a call without a key on one worker chosen by load: the
@@ -135,8 +138,8 @@ impl Mesh {
     /// the view and, when `here` is true, this one (the power of two
     /// choices). Forwarded once if that is another worker. If the
     /// function's law allows it, a failed attempt is tried on a new choice
-    /// among the workers not tried yet; a `once` function is sent to one
-    /// worker only.
+    /// among the workers not tried yet; a `once` function goes out to
+    /// one worker only.
     pub(crate) async fn route_any(
         self: &Arc<Self>,
         function: String,
@@ -146,28 +149,21 @@ impl Mesh {
         from: Origin,
         here: bool,
     ) -> Answer {
-        let (pedigree, _root) = match from.pedigree {
-            Some(p) => (p, None),
-            None => self.begin(None, &function, &args),
-        };
-        let how = calls::How::Any {
-            here,
-            request: pedigree.request,
-            own: self.own(),
-        };
-        let from = Origin {
-            pedigree: Some(pedigree),
-            ..from
-        };
-        self.routed(how, function, args, handles, deadline, from)
+        self.routed(None, here, 0, function, args, handles, deadline, from)
             .await
     }
 
     /// Drives a call the `calls` state machine routes: each attempt it
-    /// asks for, until it gives the answer.
-    async fn routed(
+    /// asks for, until it gives the answer. Each takes copies of the
+    /// callables in the arguments. It goes to the workers of
+    /// `order` first, or by load without one, and runs on this worker only
+    /// if it may (`here`). `first` is the number of its first attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn routed(
         self: &Arc<Self>,
-        how: calls::How,
+        order: Option<Vec<WorkerId>>,
+        here: bool,
+        first: u32,
         function: String,
         args: Vec<Value>,
         handles: Vec<Handle>,
@@ -175,7 +171,6 @@ impl Mesh {
         from: Origin,
     ) -> Answer {
         let repeat = self.may_repeat(&function);
-        let any = matches!(how, calls::How::Any { .. });
         let (pedigree, _root) = match from.pedigree {
             Some(p) => (p, None),
             None => self.begin(None, &function, &args),
@@ -185,27 +180,30 @@ impl Mesh {
             ..from
         };
         let route = calls::Input::Route {
-            how,
+            how: calls::How {
+                order,
+                here,
+                request: pedigree.request,
+                first,
+            },
+            own: self.own(),
             repeat,
             deadline: deadline.tick(),
             now: self.driver.now(),
         };
         let (mut call, mut next) = self.begin_route(route)?;
         let (function, args): (Arc<str>, Arc<[Value]>) = (function.into(), args.into());
-        let mut handles = Some(handles);
         let mut attempts: Vec<Attempt> = Vec::new();
         let mut answer = None;
         loop {
             match next.take() {
-                Some(calls::Output::Send { target, more, .. }) => {
-                    let these = take_handles(&mut handles, more);
+                Some(calls::Output::Send { target, .. }) => {
+                    let these = handles.iter().map(Handle::duplicate).collect();
                     let (mesh, from) = (self.clone(), from.clone());
                     let (function, args) = (function.clone(), args.clone());
                     attempts.push(Box::pin(async move {
-                        let got = mesh
-                            .attempt(target, &function, &args, these, from, deadline, repeat)
-                            .await;
-                        (target, got)
+                        mesh.attempt(target, &function, &args, these, from, deadline, repeat)
+                            .await
                     }));
                 }
                 Some(calls::Output::Return(_)) => {
@@ -219,15 +217,16 @@ impl Mesh {
             }
             tokio::select! {
                 biased;
-                (target, got) = ends(&mut attempts), if !attempts.is_empty() => {
-                    let failure = got.as_ref().err().cloned();
-                    answer = Some(got);
+                ended = ends(&mut attempts), if !attempts.is_empty() => {
+                    let failure = ended.answer.as_ref().err().cloned();
+                    answer = Some(ended.answer);
                     let ended = calls::Input::Attempted {
                         id: call.id,
-                        target,
+                        target: ended.target,
                         failure,
+                        sent: ended.sent,
                         now: self.driver.now(),
-                        own: any.then(|| self.own()),
+                        own: self.own(),
                     };
                     next = self.step_calls(ended).pop();
                 }
@@ -277,7 +276,7 @@ impl Mesh {
     /// One attempt of a routed call on `target`, this worker or another,
     /// counted in what this worker knows of `target`'s load.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn attempt(
+    async fn attempt(
         self: &Arc<Self>,
         target: WorkerId,
         function: &str,
@@ -286,12 +285,18 @@ impl Mesh {
         from: Origin,
         deadline: Deadline,
         repeat: bool,
-    ) -> Answer {
+    ) -> Ended {
         if target == self.me {
             let call =
                 self.call_local(function.to_string(), args.to_vec(), handles, from, deadline);
-            return self.counted(target, call).await;
+            let answer = self.counted(target, call).await;
+            return Ended {
+                target,
+                answer,
+                sent: true,
+            };
         }
+        let mut sent = false;
         let presenting = from.caller.as_deref().map(Caller::presenting);
         let call = self.call_member(
             target,
@@ -302,8 +307,14 @@ impl Mesh {
             deadline,
             repeat,
             from.pedigree.as_ref(),
+            &mut sent,
         );
-        self.counted(target, call).await
+        let answer = self.counted(target, call).await;
+        Ended {
+            target,
+            answer,
+            sent,
+        }
     }
 
     /// Waits for `call` to worker `target`, and counts it in what this

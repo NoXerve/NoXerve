@@ -28,6 +28,7 @@ use super::view::{self, ViewMachine};
 use super::{Core, Input, Output, links};
 use crate::pedigree::Known;
 use crate::wire::{Failure, FailureKind, Stored};
+use crate::worker::Health;
 
 mod blobs;
 
@@ -351,7 +352,13 @@ impl Bus {
         let repeat = self.rng.chance(500);
         let now = w.ticks;
         let input = calls::Input::Route {
-            how: How::Key(ranked),
+            how: How {
+                order: Some(ranked),
+                here: false,
+                request: [key; 16],
+                first: 0,
+            },
+            own: Self::own(id),
             repeat,
             deadline: now + CALL_TICKS,
             now,
@@ -366,6 +373,14 @@ impl Bus {
         });
         self.input(id, Input::Calls(input));
         self.routing = None;
+    }
+
+    /// Worker `id`, which serves as usual.
+    fn own(id: WorkerId) -> calls::Own {
+        calls::Own {
+            me: (id, Health::Serving),
+            clock: std::time::Duration::ZERO,
+        }
     }
 
     fn calls_output(&mut self, id: WorkerId, o: calls::Output) {
@@ -430,7 +445,7 @@ impl Bus {
                 }
             }
             // This bus has no membership messages: suspicions come from it.
-            calls::Output::CheckOn(_) | calls::Output::Order(_) | calls::Output::Chosen(_) => {}
+            calls::Output::CheckOn(_) | calls::Output::Order(_) => {}
         }
     }
 
@@ -888,8 +903,9 @@ impl Bus {
                 id: call,
                 target,
                 failure,
+                sent: true,
                 now,
-                own: None,
+                own: Self::own(at.0),
             }),
         );
     }

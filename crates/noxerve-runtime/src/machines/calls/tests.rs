@@ -14,6 +14,25 @@ fn own() -> Own {
     }
 }
 
+/// To `order`, and not to this worker.
+fn by_key(order: &[WorkerId]) -> How {
+    How {
+        order: Some(order.to_vec()),
+        here: false,
+        request: [3; 16],
+        first: 0,
+    }
+}
+
+fn by_load(here: bool, request: RequestId) -> How {
+    How {
+        order: None,
+        here,
+        request,
+        first: 0,
+    }
+}
+
 /// The view `members`, all serving but `unwell`.
 fn view(members: &[WorkerId], unwell: &[(WorkerId, Health)]) -> Input {
     Input::View {
@@ -29,9 +48,11 @@ fn unavailable() -> Failure {
 #[test]
 fn a_call_that_may_repeat_tries_the_next_worker_in_rank_up_to_three() {
     let mut c = calls();
+    c.step(view(&[1, 2, 3, 4], &[]), &mut Vec::new());
     let mut out = Vec::new();
     let route = |repeat| Input::Route {
-        how: How::Key(vec![4, 2, 3]),
+        how: by_key(&[4, 2, 3]),
+        own: own(),
         repeat,
         deadline: 100,
         now: 0,
@@ -41,8 +62,9 @@ fn a_call_that_may_repeat_tries_the_next_worker_in_rank_up_to_three() {
         id,
         target,
         failure: Some(unavailable()),
+        sent: true,
         now: 1,
-        own: None,
+        own: own(),
     };
     c.step(attempted(1, 4), &mut out);
     c.step(attempted(1, 2), &mut out);
@@ -50,21 +72,9 @@ fn a_call_that_may_repeat_tries_the_next_worker_in_rank_up_to_three() {
     assert_eq!(
         out,
         [
-            Output::Send {
-                id: 1,
-                target: 4,
-                more: true
-            },
-            Output::Send {
-                id: 1,
-                target: 2,
-                more: true
-            },
-            Output::Send {
-                id: 1,
-                target: 3,
-                more: false
-            },
+            Output::Send { id: 1, target: 4 },
+            Output::Send { id: 1, target: 2 },
+            Output::Send { id: 1, target: 3 },
             Output::Return(1),
         ]
     );
@@ -73,17 +83,7 @@ fn a_call_that_may_repeat_tries_the_next_worker_in_rank_up_to_three() {
     out.clear();
     c.step(route(false), &mut out);
     c.step(attempted(2, 4), &mut out);
-    assert_eq!(
-        out,
-        [
-            Output::Send {
-                id: 2,
-                target: 4,
-                more: false
-            },
-            Output::Return(2)
-        ]
-    );
+    assert_eq!(out, [Output::Send { id: 2, target: 4 }, Output::Return(2)]);
 }
 
 #[test]
@@ -102,7 +102,8 @@ fn a_retry_stops_at_the_deadline_and_a_draining_worker_goes_last() {
     assert_eq!(out.pop(), Some(Output::Order(Some(vec![2, 4]))));
     c.step(
         Input::Route {
-            how: How::Key(vec![2, 4]),
+            how: by_key(&[2, 4]),
+            own: own(),
             repeat: true,
             deadline: 10,
             now: 0,
@@ -114,22 +115,13 @@ fn a_retry_stops_at_the_deadline_and_a_draining_worker_goes_last() {
             id: 1,
             target: 2,
             failure: Some(unavailable()),
+            sent: true,
             now: 10,
-            own: None,
+            own: own(),
         },
         &mut out,
     );
-    assert_eq!(
-        out,
-        [
-            Output::Send {
-                id: 1,
-                target: 2,
-                more: true
-            },
-            Output::Return(1)
-        ]
-    );
+    assert_eq!(out, [Output::Send { id: 1, target: 2 }, Output::Return(1)]);
 }
 
 #[test]
@@ -139,11 +131,8 @@ fn a_call_without_a_key_never_tries_a_worker_twice() {
     c.step(view(&[1, 2, 3, 4, 5], &[]), &mut out);
     c.step(
         Input::Route {
-            how: How::Any {
-                here: false,
-                request: [7; 16],
-                own: own(),
-            },
+            how: by_load(false, [7; 16]),
+            own: own(),
             repeat: true,
             deadline: 100,
             now: 0,
@@ -159,8 +148,9 @@ fn a_call_without_a_key_never_tries_a_worker_twice() {
                 id: 1,
                 target,
                 failure: Some(unavailable()),
+                sent: true,
                 now: 1,
-                own: Some(own()),
+                own: own(),
             },
             &mut out,
         );
@@ -185,7 +175,8 @@ fn routed(repeat: bool) -> Calls {
     let mut c = calls();
     c.step(view(&[1, 2, 3, 4], &[]), &mut Vec::new());
     let route = Input::Route {
-        how: How::Key(vec![4, 2, 3]),
+        how: by_key(&[4, 2, 3]),
+        own: own(),
         repeat,
         deadline: 100,
         now: 0,
@@ -205,22 +196,114 @@ fn ended(target: WorkerId, failure: Option<Failure>) -> Input {
         id: 1,
         target,
         failure,
+        sent: true,
         now: 1,
-        own: None,
+        own: own(),
     }
 }
 
-fn send(target: WorkerId, more: bool) -> Vec<Output> {
-    vec![Output::Send {
-        id: 1,
-        target,
-        more,
-    }]
+fn send(target: WorkerId) -> Vec<Output> {
+    vec![Output::Send { id: 1, target }]
+}
+
+/// The machine, and the first attempt of a call that goes to 4, 2 and 3
+/// first and may run on worker 1, its own, if `here`.
+fn routed_in(members: &[WorkerId], heard: &[WorkerId], here: bool) -> Calls {
+    let mut c = calls();
+    step(&mut c, view(members, &[]));
+    step(&mut c, Input::Round(heard.to_vec()));
+    let route = Input::Route {
+        how: How {
+            here,
+            ..by_key(&[4, 2, 3])
+        },
+        own: own(),
+        repeat: true,
+        deadline: 100,
+        now: 0,
+    };
+    assert_eq!(step(&mut c, route), send(4));
+    c
+}
+
+#[test]
+fn the_last_attempt_goes_to_a_worker_that_surely_lives() {
+    let members: Vec<WorkerId> = (1..=9).collect();
+    // The worker itself, if it may run the call.
+    let mut c = routed_in(&members, &[7], true);
+    let moved = step(&mut c, Input::Doubted(vec![4]));
+    assert_eq!(moved, [send(2), send(1)].concat());
+    let mut c = routed_in(&members, &[7], true);
+    let next = step(&mut c, ended(4, Some(unavailable())));
+    assert_eq!(next, send(2));
+    let next = step(&mut c, ended(2, Some(unavailable())));
+    assert_eq!(next, send(1));
+    // Or one just heard, but not one that failed, came into doubt or left.
+    let mut c = routed_in(&members, &[2, 4, 6, 7, 12], false);
+    step(&mut c, ended(4, Some(unavailable())));
+    step(&mut c, Input::Doubted(vec![6]));
+    let next = step(&mut c, ended(2, Some(unavailable())));
+    assert_eq!(next, send(7));
+    let last = step(&mut c, ended(7, Some(unavailable())));
+    assert_eq!(last, [Output::Return(1)]);
+}
+
+#[test]
+fn an_attempt_that_never_went_out_does_not_count() {
+    let unsent = |target| match ended(target, Some(unavailable())) {
+        Input::Attempted {
+            id,
+            target,
+            failure,
+            now,
+            own,
+            ..
+        } => Input::Attempted {
+            id,
+            target,
+            failure,
+            sent: false,
+            now,
+            own,
+        },
+        _ => unreachable!(),
+    };
+    let members: Vec<WorkerId> = (1..=40).collect();
+    let mut c = routed_in(&members, &[], false);
+    let mut at = 4;
+    let mut tried = vec![at];
+    // It goes on beyond the order, to each worker once, but not for ever.
+    while let [Output::Send { target, .. }] = step(&mut c, unsent(at))[..] {
+        at = target;
+        tried.push(at);
+    }
+    assert_eq!(tried[..3], [4, 2, 3]);
+    assert_eq!(tried.len(), PICKS);
+    tried.sort_unstable();
+    tried.dedup();
+    assert_eq!(tried.len(), PICKS);
+    // The last of them is this worker, if it may run the call.
+    let mut c = routed_in(&members, &[], true);
+    let mut tried = vec![4];
+    while let [Output::Send { target, .. }] = step(&mut c, unsent(tried[tried.len() - 1]))[..] {
+        tried.push(target);
+    }
+    assert_eq!(tried.len(), PICKS);
+    assert!(tried.contains(&1), "{tried:?}");
+    // Among such, three attempts still go out.
+    let mut c = routed_in(&members, &[], false);
+    assert_eq!(step(&mut c, unsent(4)), send(2));
+    assert_eq!(step(&mut c, ended(2, Some(unavailable()))), send(3));
+    let [Output::Send { target, .. }] = step(&mut c, ended(3, Some(unavailable())))[..] else {
+        panic!("a third");
+    };
+    let last = step(&mut c, ended(target, Some(unavailable())));
+    assert_eq!(last, [Output::Return(1)]);
 }
 
 #[test]
 fn a_call_moves_on_from_a_worker_in_doubt_and_takes_the_first_answer() {
-    let both = || [send(2, true), send(3, false)].concat();
+    let both = || [send(2), send(3)].concat();
     // Whichever of the three answers first.
     for first in [4, 2, 3] {
         let mut c = routed(true);
@@ -249,10 +332,10 @@ fn a_call_stays_when_it_may_not_repeat_or_only_workers_in_doubt_are_left() {
     let mut c = routed(true);
     assert_eq!(step(&mut c, Input::Doubted(vec![2, 3, 4])), []);
     // One of them is heard again: the call goes to that one.
-    assert_eq!(step(&mut c, Input::Doubted(vec![2, 4])), send(3, true));
+    assert_eq!(step(&mut c, Input::Doubted(vec![2, 4])), send(3));
     // A failure is tried elsewhere, also on a worker in doubt.
     let failed = step(&mut c, ended(3, Some(unavailable())));
-    assert_eq!(failed, send(2, false));
+    assert_eq!(failed, send(2));
     // Nobody waits for it any more: no news sends anything.
     let mut c = routed(true);
     step(&mut c, Input::Dropped(1));
@@ -263,24 +346,24 @@ fn a_call_stays_when_it_may_not_repeat_or_only_workers_in_doubt_are_left() {
 fn a_worker_is_checked_on_while_a_call_waits_for_it_that_can_go_elsewhere() {
     let mut c = routed(true);
     // The call began within the first round.
-    assert_eq!(step(&mut c, Input::Round), []);
-    assert_eq!(step(&mut c, Input::Round), [Output::CheckOn(4)]);
-    assert_eq!(step(&mut c, Input::Round), [Output::CheckOn(4)]);
+    assert_eq!(step(&mut c, Input::Round(vec![])), []);
+    assert_eq!(step(&mut c, Input::Round(vec![])), [Output::CheckOn(4)]);
+    assert_eq!(step(&mut c, Input::Round(vec![])), [Output::CheckOn(4)]);
     // The next attempt has its own rounds, and the last one needs none.
     step(&mut c, ended(4, Some(unavailable())));
-    assert_eq!(step(&mut c, Input::Round), []);
-    assert_eq!(step(&mut c, Input::Round), [Output::CheckOn(2)]);
+    assert_eq!(step(&mut c, Input::Round(vec![])), []);
+    assert_eq!(step(&mut c, Input::Round(vec![])), [Output::CheckOn(2)]);
     step(&mut c, ended(2, Some(unavailable())));
-    step(&mut c, Input::Round);
-    assert_eq!(step(&mut c, Input::Round), []);
+    step(&mut c, Input::Round(vec![]));
+    assert_eq!(step(&mut c, Input::Round(vec![])), []);
     // Nor does a call that may not repeat, or a worker in doubt already.
     let mut c = routed(false);
-    step(&mut c, Input::Round);
-    assert_eq!(step(&mut c, Input::Round), []);
+    step(&mut c, Input::Round(vec![]));
+    assert_eq!(step(&mut c, Input::Round(vec![])), []);
     let mut c = routed(true);
     step(&mut c, Input::Doubted(vec![2, 3, 4]));
-    step(&mut c, Input::Round);
-    assert_eq!(step(&mut c, Input::Round), []);
+    step(&mut c, Input::Round(vec![]));
+    assert_eq!(step(&mut c, Input::Round(vec![])), []);
 }
 
 #[test]
@@ -329,14 +412,11 @@ fn the_calls_machine_obeys_the_laws_of_state_machines() {
             },
             2 => Input::Route {
                 how: if (x >> 30).is_multiple_of(2) {
-                    How::Key(vec![2, 3, 4])
+                    by_key(&[2, 3, 4])
                 } else {
-                    How::Any {
-                        here: true,
-                        request: [(x >> 50) as u8; 16],
-                        own: own(),
-                    }
+                    by_load(true, [(x >> 50) as u8; 16])
                 },
+                own: own(),
                 repeat: (x >> 33).is_multiple_of(2),
                 deadline: now + 20,
                 now,
@@ -352,13 +432,14 @@ fn the_calls_machine_obeys_the_laws_of_state_machines() {
             5 => Input::Doubted((2..=4).filter(|w| x >> (20 + w) & 1 == 1).collect()),
             6 => Input::Dropped(1 + (x >> 45) % 8),
             7 => Input::Abandoned(w),
-            8 => Input::Round,
+            8 => Input::Round(vec![2, 5]),
             _ => Input::Attempted {
                 id: 1 + (x >> 45) % 8,
                 target: w,
                 failure: (x >> 35).is_multiple_of(2).then(unavailable),
+                sent: !(x >> 36).is_multiple_of(4),
                 now,
-                own: Some(own()),
+                own: own(),
             },
         });
     }
@@ -439,4 +520,70 @@ fn a_choice_is_the_one_from_the_whole_list() {
         assert_eq!(c.choose(here, &tried, &request, attempt, &own), expected);
     }
     assert!(unequal > 5_000, "{unequal}");
+}
+
+/// A call that may not repeat, and whose attempt never went out, has surely
+/// not run: it goes on until one goes out.
+#[test]
+fn a_call_that_may_not_repeat_goes_on_until_an_attempt_goes_out() {
+    let mut c = calls();
+    step(&mut c, view(&[1, 2, 3, 4], &[]));
+    let route = Input::Route {
+        how: by_key(&[4, 2, 3]),
+        own: own(),
+        repeat: false,
+        deadline: 100,
+        now: 0,
+    };
+    assert_eq!(step(&mut c, route), send(4));
+    let unsent = Input::Attempted {
+        id: 1,
+        target: 4,
+        failure: Some(unavailable()),
+        sent: false,
+        now: 1,
+        own: own(),
+    };
+    assert_eq!(step(&mut c, unsent), send(2));
+    // That one went out, so no doubt moves the call.
+    assert_eq!(step(&mut c, Input::Doubted(vec![2])), []);
+    let last = step(&mut c, ended(2, Some(unavailable())));
+    assert_eq!(last, [Output::Return(1)]);
+}
+
+/// A worker that left the view is not tried, and a call that waits for one
+/// moves on at once; a call to one that left as it went out passes on.
+#[test]
+fn a_call_passes_over_workers_that_left_the_view() {
+    let mut c = routed_in(&[1, 2, 3, 4, 5], &[5], false);
+    // 4 is lost, with 2, the next in order.
+    let left = step(&mut c, view(&[1, 3, 5], &[]));
+    assert_eq!(left, [send(3), send(5)].concat());
+    let gone = Input::Attempted {
+        id: 1,
+        target: 3,
+        failure: Some(Failure::new(
+            FailureKind::NotFound,
+            "no worker 3 in the view",
+        )),
+        sent: false,
+        now: 1,
+        own: own(),
+    };
+    assert_eq!(step(&mut c, gone), []);
+    assert_eq!(step(&mut c, ended(5, None)), [Output::Return(1)]);
+}
+
+/// With all the workers of its key's order in doubt, a call goes to others.
+#[test]
+fn a_call_goes_beyond_the_workers_of_its_key_when_they_are_in_doubt() {
+    let mut c = routed_in(&[1, 2, 3, 4, 5, 6], &[6], false);
+    let moved = step(&mut c, Input::Doubted(vec![2, 3, 4]));
+    let to = |o: &Output| match o {
+        Output::Send { target, .. } => *target,
+        o => panic!("{o:?}"),
+    };
+    let mut to: Vec<WorkerId> = moved.iter().map(to).collect();
+    to.sort_unstable();
+    assert_eq!(to, [5, 6]);
 }

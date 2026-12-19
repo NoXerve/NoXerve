@@ -154,6 +154,10 @@ impl Core {
             .collect();
         let unwell = (!changed.is_empty()).then(|| view.unwell());
         let round = o.contains(&view::Output::Round);
+        let heard: Vec<_> = match round {
+            true => view.membership().heard_lately().collect(),
+            false => Vec::new(),
+        };
         let quiet = view.membership().hears_nobody();
         let news = quiet != self.quiet || o.iter().any(|o| matches!(o, view::Output::Member(_)));
         self.quiet = quiet;
@@ -179,7 +183,7 @@ impl Core {
         }
         if round {
             let mut overdue = Vec::new();
-            self.calls.step(calls::Input::Round, &mut overdue);
+            self.calls.step(calls::Input::Round(heard), &mut overdue);
             for o in overdue {
                 match o {
                     calls::Output::CheckOn(w) => self.view(view::Input::CheckOn(w), out),

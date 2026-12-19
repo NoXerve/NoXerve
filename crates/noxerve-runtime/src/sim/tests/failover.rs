@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::Failure;
+use crate::host::tests::call_as_component;
 use crate::machines::view::ROUND;
 
 /// What became of a call: the worker that answered, or the failure, and
@@ -15,6 +16,18 @@ impl Group {
             self.start(machine).await;
         }
         self.whole().await;
+    }
+
+    /// The runs of `w.where` so far.
+    fn runs(&self) -> u64 {
+        self.ledger.lock().unwrap().ran.values().sum()
+    }
+
+    /// The machine that worker `id` runs on.
+    fn machine_of(&self, id: WorkerId) -> u64 {
+        let up = self.up.lock().unwrap();
+        let found = up.iter().find(|(_, (_, w))| w.id() == id);
+        *found.expect("a worker that is up").0
     }
 
     /// The machine of `machine` loses its power: no link says so.
@@ -186,7 +199,7 @@ fn calls_go_back_to_a_worker_once_its_suspicion_is_refuted() {
             let key = group.key_of_two().await;
             let (one, two) = (group.worker(1).unwrap(), group.worker(2).unwrap().id());
             let link = one.mesh().member_link(two).await.unwrap().id;
-            let asked = group.ledger.lock().unwrap().asked;
+            let asked = group.runs();
             group.stall(2, millis(6_500));
             let (who, rounds) = group.ask(&key).await;
             assert_ne!(who.unwrap(), two);
@@ -203,7 +216,7 @@ fn calls_go_back_to_a_worker_once_its_suspicion_is_refuted() {
             assert_eq!(who.unwrap(), two);
             assert!(rounds < 0.2, "seed {seed}: {rounds} rounds");
             assert_eq!(one.mesh().member_link(two).await.unwrap().id, link);
-            let asked = group.ledger.lock().unwrap().asked - asked;
+            let asked = group.runs() - asked;
             // The first call ran on two workers or on all three.
             assert!((4..=5).contains(&asked), "seed {seed}: {asked} runs");
         });
@@ -258,7 +271,7 @@ fn calls_do_not_wander_when_every_worker_is_overloaded() {
                     }
                     group.world.sleep(millis(10_000)).await;
                     let one = group.worker(1).unwrap();
-                    let before = group.ledger.lock().unwrap().asked;
+                    let before = group.runs();
                     let mut doubted = 0;
                     for call in 0..40u64 {
                         let (who, _) = group.ask(&call.to_be_bytes()).await;
@@ -267,7 +280,7 @@ fn calls_do_not_wander_when_every_worker_is_overloaded() {
                     }
                     // Attempts that the calls moved on from run late.
                     group.world.sleep(millis(2 * still)).await;
-                    let runs = group.ledger.lock().unwrap().asked - before;
+                    let runs = group.runs() - before;
                     group.befell(&format!(
                         "WORK {n} workers, frames {most} ms, still {still} ms: {runs} attempts \
                          of 40 calls, workers in doubt after {doubted} of them"
@@ -360,6 +373,228 @@ fn no_call_fails_when_workers_are_lost_that_others_can_stand_in_for() {
                 waits.len(),
                 spread(&waits)
             );
+            // A call waits for a round before its worker is probed, and the
+            // probe takes a round, two until its helpers answer, and what
+            // the messages take. If the second worker is lost meanwhile and
+            // was a helper, the probe starts again.
+            let limit = if power && second { 9.0 } else { 6.0 };
+            let most = waits.iter().copied().fold(0.0, f64::max);
+            assert!(most <= limit, "{n} workers, {times} by {what}: {most}");
         }
     }
+}
+
+/// Five workers of 30 lose their power together, as when a site does, and
+/// they are the first five for the key of the calls that are under way.
+/// Calls of programs and of components are all answered.
+#[test]
+fn no_call_fails_when_a_site_is_lost_that_comes_first_for_its_key() {
+    for seed in seeds().0.take(3) {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.of(30).await;
+            let one = group.worker(1).unwrap();
+            let key = (0..u64::MAX).map(|n| n.to_be_bytes().to_vec());
+            let first = |key: &Vec<u8>| one.mesh().key_order(key, true, 5);
+            let key = key
+                .into_iter()
+                .find(|k| !first(k).contains(&one.id()))
+                .unwrap();
+            let site = first(&key);
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let (calls, callers) = (90, 25);
+            let workers: Vec<Worker> = (1..=30)
+                .map(|m| group.worker(m).unwrap())
+                .filter(|w| !site.contains(&w.id()))
+                .collect();
+            for call in 0..calls {
+                let (world, answers) = (group.world.clone(), answers.clone());
+                let (caller, key) = (workers[call % callers].clone(), key.clone());
+                let begins = millis(group.world.draw(300));
+                let takes = vec![Value::Int(group.world.draw(400) as i64)];
+                group.world.spawn(async move {
+                    world.sleep(begins).await;
+                    let began = world.now();
+                    let got = if call % 2 == 0 {
+                        let got = caller.call_key(&key, "w.where", takes, vec![]).await;
+                        got.map(|r| r.value).map_err(|f| format!("{f:?}"))
+                    } else {
+                        call_as_component(caller.mesh(), Some(key), "w.where", takes).await
+                    };
+                    let rounds = (world.now() - began).as_secs_f64() / ROUND.as_secs_f64();
+                    answers.lock().unwrap().push((rounds, got));
+                });
+            }
+            group.world.sleep(millis(200)).await;
+            for &id in &site {
+                group.lose_power(group.machine_of(id));
+            }
+            while answers.lock().unwrap().len() < calls {
+                group.world.sleep(millis(50)).await;
+            }
+            let answers = answers.lock().unwrap();
+            let failed: Vec<_> = answers.iter().filter(|(_, got)| got.is_err()).collect();
+            let waits: Vec<f64> = answers.iter().map(|&(rounds, _)| rounds).collect();
+            group.befell(&format!(
+                "WAITS 5 of 30 by power, by rounds: {}",
+                spread(&waits)
+            ));
+            assert_eq!(
+                failed,
+                Vec::<&(f64, Result<Value, String>)>::new(),
+                "seed {seed}"
+            );
+            let most = waits.iter().copied().fold(0.0, f64::max);
+            assert!(most <= 6.0, "seed {seed}: {most}");
+        });
+    }
+}
+
+/// A busy worker loses its power, and all the calls that wait for it move
+/// on in the same rounds: the others share them about evenly.
+#[test]
+fn the_calls_of_a_lost_worker_spread_over_the_others() {
+    for seed in seeds().0.take(3) {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.of(30).await;
+            let one = group.worker(1).unwrap();
+            let two = group.worker(2).unwrap().id();
+            let keys = (0..u64::MAX).map(|n| n.to_be_bytes().to_vec());
+            let first = |key: &Vec<u8>| one.mesh().key_order(key, true, 1) == [two];
+            let keys: Vec<Vec<u8>> = keys.into_iter().filter(first).take(290).collect();
+            group.ledger.lock().unwrap().ran.clear();
+            let calls = keys.len();
+            let done = Arc::new(Mutex::new(Vec::new()));
+            group.lose_power(2);
+            for (call, key) in keys.into_iter().enumerate() {
+                let caller = [1, 3][usize::from(call % 29 > 0)] + (call % 29) as u64;
+                let caller = group.worker(caller.min(30)).unwrap();
+                let done = done.clone();
+                group.world.spawn(async move {
+                    let got = caller.call_key(&key, "w.where", vec![Value::Int(5)], vec![]);
+                    let got = got.await;
+                    done.lock().unwrap().push(got.err());
+                });
+            }
+            while done.lock().unwrap().len() < calls {
+                group.world.sleep(millis(50)).await;
+            }
+            group.world.sleep(millis(1_000)).await;
+            assert!(done.lock().unwrap().iter().all(Option::is_none), "seed {seed}");
+            let ledger = group.ledger.lock().unwrap();
+            let runs: u64 = ledger.ran.values().sum();
+            let (mean, most) = (runs as f64 / 29.0, *ledger.ran.values().max().unwrap());
+            group.befell(&format!(
+                "SHARE {calls} calls of a lost worker: {runs} runs, {mean:.1} a worker, {most} on the busiest"
+            ));
+            assert!(most as f64 <= 2.0 * mean, "seed {seed}: {most} of {mean}");
+        });
+    }
+}
+
+/// The worker that a component's call goes to loses its power. By the law
+/// of the function, another worker answers, or the component is told that
+/// the outcome is not known.
+#[test]
+fn a_call_of_a_component_moves_on_by_the_law_of_its_function() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.of(3).await;
+            let key = group.key_of_two().await;
+            let (one, two) = (group.worker(1).unwrap(), group.worker(2).unwrap().id());
+            group.lose_power(2);
+            let began = group.world.now();
+            let may_repeat = call_as_component(one.mesh(), Some(key.clone()), "w.where", vec![]);
+            let once = call_as_component(one.mesh(), Some(key), "w.echo", vec![Value::Int(1)]);
+            let moved = async {
+                let got = may_repeat.await;
+                (
+                    got,
+                    (group.world.now() - began).as_secs_f64() / ROUND.as_secs_f64(),
+                )
+            };
+            let ((answer, rounds), once) = tokio::join!(moved, once);
+            let Ok(Value::Text(who)) = answer else {
+                panic!("seed {seed}: {answer:?}");
+            };
+            assert_ne!(who, two.to_string());
+            assert!(rounds < 8.0, "seed {seed}: {rounds} rounds");
+            let failed = once.unwrap_err();
+            assert!(
+                failed.contains("whether the call ran is not known"),
+                "{failed}"
+            );
+        });
+    }
+}
+
+/// Calls that may not repeat, while a link to their worker opens, directly
+/// or through a relay, and the worker ends. A call goes on only if none of
+/// it left: each that is answered ran once, and none ran twice.
+#[test]
+fn a_once_call_goes_on_only_if_its_link_broke_before_it_left() {
+    let totals = Arc::new(Mutex::new([0; 3]));
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let totals = totals.clone();
+        world.run(async move {
+            group.of(5).await;
+            let key = group.key_of_two().await;
+            let (one, two) = (group.worker(1).unwrap(), group.worker(2).unwrap().id());
+            // The link between the two breaks.
+            group.world.cut(1, 2);
+            group.world.sleep(millis(3_100)).await;
+            if group.world.draw(2) == 0 {
+                group.world.heal(1, 2);
+            }
+            group.world.slow_links(millis(40));
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let calls = 30;
+            for call in 0..calls {
+                let (world, answers) = (group.world.clone(), answers.clone());
+                let (one, key) = (one.clone(), key.clone());
+                let begins = millis(group.world.draw(150));
+                group.world.spawn(async move {
+                    world.sleep(begins).await;
+                    let name = format!("tally {call}");
+                    let args = vec![Value::Text(name.clone())];
+                    let got = one.call_key(&key, "w.tally", args, vec![]).await;
+                    answers.lock().unwrap().push((name, got));
+                });
+            }
+            let ends = millis(group.world.draw(250));
+            group.world.sleep(ends).await;
+            group.crash(2);
+            while answers.lock().unwrap().len() < calls {
+                group.world.sleep(millis(50)).await;
+            }
+            group.world.sleep(millis(500)).await;
+            let mut totals = totals.lock().unwrap();
+            for (name, got) in answers.lock().unwrap().iter() {
+                let ran = group.ledger.lock().unwrap().runs.get(name).copied();
+                let ran = ran.unwrap_or(0);
+                match got {
+                    Ok(reply) => {
+                        assert_eq!(ran, 1, "seed {seed}: {name}");
+                        let there = reply.value == Value::Text(two.to_string());
+                        totals[usize::from(!there)] += 1;
+                    }
+                    Err(f) => {
+                        assert!(ran <= 1, "seed {seed}: {name} ran {ran} times: {f:?}");
+                        totals[2] += 1;
+                    }
+                }
+            }
+        });
+    }
+    // Each end is met: answered there, gone on, and not known.
+    let totals = totals.lock().unwrap();
+    println!("ONCE there, elsewhere, not known: {totals:?}");
+    assert!(totals.iter().all(|&n| n > 0), "{totals:?}");
 }

@@ -484,7 +484,8 @@ impl Mesh {
     /// Calls `function` on worker `target` of this service, with no key.
     /// If the link is relayed and a relay fails during the call, a
     /// function whose law allows it (`repeat`) is called again through the
-    /// next relay; a `once` function is not.
+    /// next relay; a `once` function is not. `sent` is set as soon as the
+    /// call goes out on a link: until then it has surely not run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_member(
         self: &Arc<Self>,
@@ -496,6 +497,7 @@ impl Mesh {
         deadline: Deadline,
         repeat: bool,
         pedigree: Option<&crate::pedigree::Pedigree>,
+        sent: &mut bool,
     ) -> Answer {
         let mut handles = Some(handles);
         let mut tries = 0;
@@ -509,6 +511,7 @@ impl Mesh {
                     ));
                 }
             };
+            *sent = true;
             tries += 1;
             let again = repeat && link.relayed && tries < RELAY_TRIES;
             // Callables in the arguments go with the last attempt; the
