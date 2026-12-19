@@ -84,7 +84,7 @@ use noxerve_replication::hold::{
     Ballot, Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldReply,
     HoldRequest, HoldVoter, Holder, Instance, MoveCertificate, MoveContext, MoveDurable,
     MoveOutcome, MoveReply, MoveRequest, Mover, Output, PeerMessage, RecoveryAnswer, SignedReply,
-    StopReason, VoterDurable, VoterRecovery, VoterSet, recovering,
+    StopReason, VoterDurable, VoterRecovery, VoterSet, Wish, recovering,
 };
 use stateright::{Model, Property};
 
@@ -633,6 +633,8 @@ impl MoveModel {
         let node = &mut w.movers[i];
         node.starts -= 1;
         let ballot = Ballot::above(node.seen, *id);
+        // As a worker counts its moves: no two of its movers share a ballot.
+        node.seen = ballot;
         let config = self.config();
         let (mover, out) = Mover::start(
             config.instance().clone(),

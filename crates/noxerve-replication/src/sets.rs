@@ -188,9 +188,11 @@ pub struct Found<'a, P> {
     pub from: Vec<WorkerId>,
     /// What the copy takes.
     pub basis: Basis,
-    /// The copies it takes that from: those installed in `set`, or the one
-    /// whose seal it takes. Empty if it takes nothing.
-    pub copies: Vec<&'a P>,
+    /// The copies it takes that from, each with the worker that holds it:
+    /// those installed in `set`, or the one whose seal it takes. Empty if it
+    /// takes nothing. A worker that was read for several sets is here with
+    /// each of its answers.
+    pub copies: Vec<(WorkerId, &'a P)>,
 }
 
 /// What a [`Search`] does next.
@@ -327,7 +329,7 @@ impl<P: Placed> Search<P> {
         &self,
         (set, from): (&[WorkerId], &[WorkerId]),
         basis: Basis,
-        copies: Vec<&'a P>,
+        copies: Vec<(WorkerId, &'a P)>,
     ) -> Next<'a, P> {
         let (set, from) = (set.to_vec(), from.to_vec());
         let (basis, copies) = match set.binary_search(&self.me) {
@@ -443,10 +445,10 @@ impl<P: Placed> Search<P> {
                 && set.binary_search(w).is_ok()
         };
         let copies = self.read.values().flatten().filter(belongs);
-        let installed: Vec<&P> = copies.map(|(_, p)| p).collect();
+        let installed: Vec<(WorkerId, &P)> = copies.map(|(w, p)| (*w, p)).collect();
         if !installed.is_empty() || from.is_empty() {
             let newest = newest_seal(installed.iter().copied());
-            if let Some((_, to)) = newest.and_then(Placed::sealed)
+            if let Some((_, to)) = newest.and_then(|(_, p)| p.sealed())
                 && precedes(set, to)
                 && let Some(read) = self.missing(to, quorum(to.len()))
             {
@@ -460,9 +462,10 @@ impl<P: Placed> Search<P> {
         if let Some(read) = self.missing(from, quorum(from.len())) {
             return read;
         }
-        match newest_seal(self.answers(from).filter(|p| p.set() == from)) {
-            Some(p) if p.sealed().is_some_and(|(_, to)| to == set) => {
-                self.found(at, Basis::Sealed, vec![p])
+        let of_from = self.read.get(from).into_iter().flatten();
+        match newest_seal((of_from.map(|(w, p)| (*w, p))).filter(|(_, p)| p.set() == from)) {
+            Some((w, p)) if p.sealed().is_some_and(|(_, to)| to == set) => {
+                self.found(at, Basis::Sealed, vec![(w, p)])
             }
             _ => self.rest(from),
         }
@@ -476,10 +479,12 @@ fn widest<'a>(sets: &[&'a Vec<WorkerId>]) -> &'a [WorkerId] {
 }
 
 /// Of `copies`, the one that keeps the seal with the largest ballot.
-fn newest_seal<'a, P: Placed>(copies: impl Iterator<Item = &'a P>) -> Option<&'a P> {
+fn newest_seal<'a, P: Placed>(
+    copies: impl Iterator<Item = (WorkerId, &'a P)>,
+) -> Option<(WorkerId, &'a P)> {
     copies
-        .filter(|p| p.sealed().is_some())
-        .max_by_key(|p| p.sealed().map(|(ballot, _)| ballot))
+        .filter(|(_, p)| p.sealed().is_some())
+        .max_by_key(|(_, p)| p.sealed().map(|(ballot, _)| ballot))
 }
 
 #[cfg(test)]

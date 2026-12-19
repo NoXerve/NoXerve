@@ -378,6 +378,7 @@ fn joining() -> [MoveModel; 3] {
         ..MoveModel::new(&[1, 2, 3], 16, 4)
     };
     let of_two = MoveModel {
+        voters: vec![1, 2, 3, 4],
         movers: vec![(20, vec![1, 2, 3]), (21, vec![1, 2, 4])],
         ..of_one.clone()
     };
@@ -396,8 +397,9 @@ fn joining() -> [MoveModel; 3] {
 #[test]
 fn a_hold_moves_while_its_workers_join_and_start_again() {
     for m in joining() {
-        let broken = walks(&m, 400);
-        assert_eq!(broken, None, "{:?}", m.movers);
+        if let Some((seed, broken, at)) = walks(&m, 400) {
+            panic!("{:?}, seed {seed}: {broken}\n{at}", m.movers);
+        }
     }
 }
 

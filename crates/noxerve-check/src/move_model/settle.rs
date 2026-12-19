@@ -28,13 +28,10 @@ impl MoveModel {
             return (false, w);
         };
         for (i, node) in w.candidates.iter_mut().enumerate() {
-            node.candidate.set_contending(i == c);
-        }
-        for i in (0..self.candidates.len()).filter(|&i| i != c) {
-            if w.candidates[i].candidate.holding().is_some() {
-                let out = w.candidates[i].candidate.release();
-                self.outputs(&mut w, i, out);
-            }
+            node.candidate.set_wish(match i == c {
+                true => Wish::Hold,
+                false => Wish::Nothing,
+            });
         }
         for _ in 0..SETTLES {
             self.new_round(&mut w);
@@ -46,8 +43,11 @@ impl MoveModel {
             for i in 0..self.candidates.len() {
                 let node = &mut w.candidates[i];
                 let active = i == c || !node.candidate.is_idle();
+                // One that does not want the hold lets it go, also one that
+                // an attempt under way has won since.
                 let out = match (node.awaits.is_some(), active) {
                     (true, _) => continue,
+                    _ if i != c && node.candidate.holding().is_some() => node.candidate.release(),
                     (false, true) => node.candidate.tick(),
                     (false, false) => node.candidate.release_kept(),
                 };

@@ -251,11 +251,14 @@ interface hold {
         /// instance of a hold declared per key; for any other hold it is
         /// `none`, and a key is refused with `invalid`.
         open: static func(name: string, key: option<list<u8>>) -> result<holding, error>;
-        /// Contends until this worker holds it. The worker runs no other
+        /// Contends until this worker holds it; a holder that ranks after
+        /// this worker gives way to it. The worker runs no other
         /// call while it waits, so a worker that must keep serving uses
         /// `try-acquire`, or lets the runtime library assign the hold.
         acquire: func() -> result<token, error>;
-        /// One attempt: granted now, or refused with the reason.
+        /// Gets the hold if it is free, or is refused with the reason. No
+        /// holder gives way to it: to take the hold over from a worker that
+        /// ranks later, use `acquire`.
         try-acquire: func() -> result<token, refusal>;
         /// This worker's token, if it holds the hold. Sends no message.
         held: func() -> option<token>;

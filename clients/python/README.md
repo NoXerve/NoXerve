@@ -41,7 +41,7 @@ with c.hold("scheduler") as hold:   # waits until granted
         do_work(hold.token, hold.certificate)   # send both with every effect
 ```
 
-- `c.hold(name)` waits until the worker has the hold for this program. `wait=0` makes one attempt and raises `HoldRefused` with the voters' reason; another `wait` gives up after that many seconds of this program's own, tells the worker to stop contending for it, and raises `HoldTimeout`. The wait is the program's patience; nothing in the hold depends on it.
+- `c.hold(name)` waits until the worker has the hold for this program. `wait=0` gets the hold if it is free, in one attempt, and otherwise raises `HoldRefused` with the voters' reason; another `wait` gives up after that many seconds of this program's own, tells the worker to stop contending for it, and raises `HoldTimeout`. The wait is the program's patience; nothing in the hold depends on it.
 - `hold.held()` asks the worker whether this program still has the hold. `held(refresh=False)` answers from the worker's last answer, without asking.
 - `hold.confirm()` has the worker ask a majority of the voters whether the epoch is still their newest and this worker's, and returns True once they answer yes, False if the hold was lost. Use it before an effect on a sink that cannot check epochs: it narrows the time in which a newer holder may exist unknown to the worker; it cannot close it.
 - `hold.token` is the hold's epoch, a `Token(epoch, 0)` with a newer epoch for every grant, and `hold.certificate` the certificate of its grant: the signed votes of a majority of the voters for that epoch and the lending worker. Send both with every effect, so that the receiver's `Fence` refuses a former holder's effects and any epoch nobody granted.

@@ -42,6 +42,11 @@
 //! rounds at the pace [`HoldOptions::pace`] sets, feeds the voter
 //! membership's verdicts, and stores each voter's durable state.
 //!
+//! A hold excludes other workers, not other tasks of the same worker: the
+//! worker has it, so every task that waits in `acquire` gets the same
+//! token, and one that releases it ends it for all. A program that needs
+//! one task at a time keeps a lock of its own beside the hold.
+//!
 //! # Epochs, not time
 //!
 //! Every grant names a new **epoch**. A holder keeps
@@ -152,6 +157,8 @@
 //! [`WorkerBuilder::node`]: crate::WorkerBuilder::node
 //! [`Worker::hold`]: crate::Worker::hold
 
+mod awaits;
+mod calls;
 pub(crate) mod desk;
 mod order;
 
@@ -168,9 +175,9 @@ use noxerve_replication::Incarnation;
 use noxerve_replication::hold::{
     Ballot, HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Holder,
     Instance, MoveCertificate, MoveContext, MoveDurable, MoveOutcome, MoveReply, MoveRequest,
-    MoveSeal, Mover, Output, PeerMessage, RecoveryAnswer, RoundId, Scheme, Sealed, Signature,
-    SignedReply, SignedVote, Signer, StopReason, Verdict, VoteSeal, VoterDurable, VoterKey,
-    VoterRecovery, follow, succession, worker_of_key,
+    MoveSeal, Mover, OpenTenure, Output, PeerMessage, RecoveryAnswer, RoundId, Scheme, Sealed,
+    SealedState, Signature, SignedReply, SignedVote, Signer, StopReason, Tenure, Verdict, VoteSeal,
+    VoterDurable, VoterKey, VoterRecovery, Wish, follow, succession, worker_of_key,
 };
 pub use noxerve_replication::hold::{
     Certificate, CertificateError, Fence, FenceRefusal, Proof, Refusal, SinkFence, SinkRefusal,
@@ -179,14 +186,16 @@ pub use noxerve_replication::hold::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
-use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
+use self::calls::{Calls, Waiting};
+use self::desk::{Decision, Desk, FileStore, NamedSet, Stored, VoterStore};
 use crate::machines::pins::{PinnedSet, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::storage::StoragePath;
 use crate::wire::{
     self, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldMessage, HoldMoveCertificate,
     HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldMoveState, HoldPeer, HoldProof, HoldRecovery,
-    HoldRecoveryAnswer, HoldRefusal, HoldRound, HoldSeal, HoldSealedMove, HoldToken, HoldVote,
+    HoldRecoveryAnswer, HoldRefusal, HoldRound, HoldSeal, HoldSealedMove, HoldTenure, HoldToken,
+    HoldVote,
 };
 use crate::worker::WorkerError;
 
@@ -407,6 +416,10 @@ pub enum HoldError {
     /// This worker does not have the hold.
     #[error("this worker does not have the hold")]
     NotHeld,
+    /// The worker got the hold under this token, and the epoch ended
+    /// before the call that waited for it heard of it.
+    #[error("epoch {epoch} ended before the call heard of it: {1:?}", epoch = .0.epoch)]
+    Ended(Token, LostReason),
     /// The successor's lifetime is not known: no link to it has opened.
     #[error("the successor is not known")]
     UnknownSuccessor,
@@ -445,58 +458,66 @@ impl Hold {
         &self.rt.name
     }
 
-    /// Contends for the hold until this worker holds it, and returns its
-    /// token. The worker stays a contender until it releases or hands over
-    /// the hold: if it loses the hold, it asks again. To give up waiting,
-    /// drop the future: the worker stops contending unless something else
-    /// keeps it a contender.
+    /// Contends for the hold until this worker holds it, and returns the
+    /// token under which it holds it now. The worker stays a contender
+    /// until it releases or hands over the hold: if it loses the hold, it
+    /// asks again. A holder that ranks after this worker gives way to it.
+    /// To give up waiting, drop the future: the worker stops contending
+    /// unless something else keeps it a contender, and lets go of a hold
+    /// that it gets all the same.
+    ///
+    /// Fails with [`HoldError::Ended`] if the worker got the hold, and
+    /// another part of the program let it go before this call heard of it.
+    /// It does not ask again by itself, as that would claim the hold back
+    /// from the next holder.
     pub async fn acquire(&self) -> Result<Token, HoldError> {
-        {
+        let waiting = {
             let mut st = self.rt.lock();
             if st.stopped || self.mesh.leaving.begun() {
                 return Err(HoldError::Stopped);
             }
-            st.contend = true;
             if let Some(t) = HoldRt::holding(&st) {
+                st.calls.want();
                 return Ok(t);
             }
-            st.acquiring += 1;
-        }
-        let _busy = Busy {
-            rt: &self.rt,
-            trying: false,
+            Waiting::begin(&self.rt, &mut st.calls, false)
         };
         self.rt.wake.notify_one();
-        self.wait_until(|_| None).await
+        self.wait_until(waiting, |_| None).await
     }
 
-    /// Makes one attempt at once, and returns the token if it succeeds; why
-    /// the voters refused; or [`HoldError::NoMajority`] if no majority
-    /// answered within the attempt's rounds. The worker contends only for
-    /// this attempt, unless it is already a contender.
+    /// Gets the hold if it is free, or fails: makes one attempt at once,
+    /// and returns the token if it succeeds; why the voters refused; or
+    /// [`HoldError::NoMajority`] if no majority answered within the
+    /// attempt's rounds. The worker contends only for this attempt, unless
+    /// it is already a contender, and no holder gives way to it: to take the
+    /// hold over from a worker that ranks later, use
+    /// [`acquire`](Self::acquire).
+    ///
+    /// Fails with [`HoldError::Ended`] if the worker got the hold and the
+    /// epoch ended, for whatever reason, before this call heard of it.
+    ///
+    /// A refused attempt tells the workers that the voters named. One that
+    /// does not hold releases what the voters still keep for it, so a later
+    /// attempt can succeed.
     pub async fn try_acquire(&self) -> Result<Token, HoldError> {
-        let failures = {
+        let (waiting, failures) = {
             let mut st = self.rt.lock();
             if st.stopped || self.mesh.leaving.begun() {
                 return Err(HoldError::Stopped);
             }
             if let Some(t) = HoldRt::holding(&st) {
+                st.calls.want();
                 return Ok(t);
             }
-            st.keep |= st.contend;
-            st.contend = true;
-            st.trying += 1;
+            let waiting = Waiting::begin(&self.rt, &mut st.calls, true);
             st.kick = true;
             self.rt.refresh(&self.mesh, &mut st);
             self.rt.kick(&self.mesh, &mut st);
-            st.failures
-        };
-        let _busy = Busy {
-            rt: &self.rt,
-            trying: true,
+            (waiting, st.failures)
         };
         self.rt.wake.notify_one();
-        self.wait_until(move |st| {
+        self.wait_until(waiting, move |st| {
             (st.failures > failures).then_some(match st.last_failure {
                 Some(r) => HoldError::Refused(r),
                 None => HoldError::NoMajority,
@@ -505,9 +526,10 @@ impl Hold {
         .await
     }
 
-    /// Waits until this worker has the hold, or `fail` says why not.
+    /// Waits until this worker gets the hold, or `fail` says why not.
     async fn wait_until(
         &self,
+        waiting: Waiting<'_>,
         fail: impl Fn(&RtState) -> Option<HoldError>,
     ) -> Result<Token, HoldError> {
         loop {
@@ -515,12 +537,12 @@ impl Hold {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let st = self.rt.lock();
+                let mut st = self.rt.lock();
                 if st.stopped {
                     return Err(HoldError::Stopped);
                 }
-                if let Some(t) = HoldRt::holding(&st) {
-                    return Ok(t);
+                if let Some(result) = waiting.result(&mut st.calls) {
+                    return result;
                 }
                 if let Some(e) = fail(&st) {
                     return Err(e);
@@ -538,6 +560,13 @@ impl Hold {
         HoldRt::holding(&self.rt.lock())
     }
 
+    /// The last epoch in which this worker had the hold and has it no
+    /// more, and why it ended; `None` if none has ended since the worker
+    /// started.
+    pub fn ended(&self) -> Option<(Token, LostReason)> {
+        self.rt.lock().ended
+    }
+
     /// Asks a majority of the voters now whether this worker's token is
     /// still their newest and this worker's; returns the token once they
     /// answer yes. Narrows, before an effect on a sink that cannot check
@@ -550,7 +579,7 @@ impl Hold {
             let Some(token) = HoldRt::holding(&st) else {
                 return Err(HoldError::NotHeld);
             };
-            let out = st.candidate.as_mut().map(HoldCandidate::confirm);
+            let out = st.candidate_mut().map(HoldCandidate::confirm);
             let confirmed = st.confirmed;
             self.rt.run(&self.mesh, &mut st, out.unwrap_or_default());
             (token, confirmed)
@@ -593,7 +622,7 @@ impl Hold {
     /// ([`LostReason::Superseded`]).
     pub fn observe(&self, token: Token) {
         let mut st = self.rt.lock();
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             let out = c.observe(token);
             self.rt.run(&self.mesh, &mut st, out);
         }
@@ -686,17 +715,18 @@ impl Hold {
         }
         let (let_go, handed, not_handed) = {
             let mut st = self.rt.lock();
-            st.contend = false;
+            let holds = HoldRt::holding(&st).is_some();
+            st.calls.let_go(holds);
             if HoldRt::holding(&st).is_none() {
                 // An attempt still under way is given up, so that it
                 // cannot win a hold this worker no longer wants.
-                if let Some(c) = st.candidate.as_mut() {
+                if let Some(c) = st.candidate_mut() {
                     let out = c.abandon();
                     self.rt.run(&self.mesh, &mut st, out);
                 }
                 return Err(HoldError::NotHeld);
             }
-            let c = st.candidate.as_mut().expect("a holder has a candidate");
+            let c = st.candidate_mut().expect("a holder has a candidate");
             let out = match to {
                 Some(to) => c.hand_over(to),
                 None => c.release(),
@@ -799,9 +829,6 @@ pub(crate) struct HoldRt {
     state: Mutex<RtState>,
     /// The members in scope, as last ranked.
     ranked: Mutex<Option<Arc<order::Ranked>>>,
-    /// The pinned set, advertised in membership metadata. Kept apart from
-    /// `state`, so that reading the metadata never waits for the hold.
-    advert: Mutex<Option<Vec<WorkerId>>>,
     /// Rounds this worker ran.
     rounds: AtomicU64,
     /// Notified after every round.
@@ -813,13 +840,13 @@ pub(crate) struct HoldRt {
     wake: Notify,
     events: broadcast::Sender<HoldEvent>,
     /// What others asked the voter while it did not know its state.
-    waiting: Mutex<BTreeMap<WorkerId, Waiting>>,
+    waiting: Mutex<BTreeMap<WorkerId, Unanswered>>,
 }
 
 /// What a worker asked a voter that could not answer yet, to be answered
 /// once it can: whoever asked does not have to find that out by asking.
 #[derive(Default)]
-struct Waiting {
+struct Unanswered {
     /// A recovery: the link it came over, and the set it named.
     recovery: Option<(Weak<Link>, Vec<WorkerId>)>,
     /// A move's look.
@@ -837,10 +864,10 @@ struct RtState {
     candidate: Option<HoldCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
-    contend: bool,
-    acquiring: usize,
-    trying: usize,
-    keep: bool,
+    /// The program's calls that wait for the hold.
+    calls: Calls,
+    /// The worker leaves: it wants no hold any more.
+    leaving: bool,
     /// The worker lends the hold to a client now: it keeps it until the
     /// lending ends, and hands it to no better-ranked candidate meanwhile.
     lent: bool,
@@ -860,6 +887,8 @@ struct RtState {
     /// Confirm rounds a majority answered.
     confirmed: u64,
     held: Option<Token>,
+    /// The last epoch this worker held that ended, and why.
+    ended: Option<(Token, LostReason)>,
     conflict: bool,
     /// Handovers a majority took, and those it did not.
     handed: u64,
@@ -874,6 +903,12 @@ struct RtState {
     probe_in: u64,
     /// The moves that brought the hold to `voters`, oldest first.
     moves: Vec<MoveCertificate>,
+    /// The set that others named for the hold, which a move made, with the
+    /// set it grew from, while this worker knows no moves to it: its
+    /// candidate waits for them (see the module `awaits`).
+    awaits: Option<NamedSet>,
+    /// Rounds until it asks for them again.
+    ask_in: u64,
     /// The move of the voter set this worker runs, if any.
     mover: Option<Mover>,
     /// The largest ballot round of a move this worker used or was refused
@@ -894,40 +929,37 @@ struct RtState {
 }
 
 impl RtState {
-    fn busy(&self) -> usize {
-        self.acquiring + self.trying
+    /// The set that the one this worker uses grew from; none for a first
+    /// set.
+    fn grew_from(&self) -> Vec<WorkerId> {
+        let last = self.moves.last();
+        let last = last.filter(|m| self.voters.as_ref() == Some(&m.to));
+        last.map(|m| m.from.clone()).unwrap_or_default()
     }
-}
 
-/// Counts a waiting `acquire` or `try_acquire`. When the last one ends
-/// without the hold, the worker stops contending, unless it was a
-/// contender before.
-struct Busy<'a> {
-    rt: &'a HoldRt,
-    trying: bool,
-}
+    /// How much this worker wants the hold now.
+    fn wish(&self) -> Wish {
+        match self.leaving {
+            true => Wish::Nothing,
+            false => self.calls.wish(),
+        }
+    }
 
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        let mut st = self.rt.lock();
-        if self.trying {
-            st.trying -= 1;
-        } else {
-            st.acquiring -= 1;
+    fn contends(&self) -> bool {
+        self.wish() > Wish::Nothing
+    }
+
+    /// The candidate, told how much this worker wants the hold now. Every
+    /// step of it goes through here; it takes none while it awaits the
+    /// moves to its set.
+    fn candidate_mut(&mut self) -> Option<&mut HoldCandidate> {
+        if self.awaits.is_some() {
+            return None;
         }
-        if HoldRt::holding(&st).is_none()
-            && st.busy() == 0
-            && !st.keep
-            && self.rt.options.assign == Assign::Contend
-        {
-            st.contend = false;
-            // Between rounds, it releases an epoch it kept for a handover.
-            self.rt.wake.notify_one();
-        }
-        if st.trying == 0 {
-            st.keep = false;
-            st.kick = false;
-        }
+        let wish = self.wish();
+        let candidate = self.candidate.as_mut()?;
+        candidate.set_wish(wish);
+        Some(candidate)
     }
 }
 
@@ -974,10 +1006,12 @@ pub(crate) fn store_voter(
     let stored = Stored {
         worker: me,
         voters: Some(voters.to_vec()),
+        awaits: None,
         highest: (epoch, 0),
         holder: None,
         holder_incarnation: None,
         released: None,
+        open: Vec::new(),
         version: 0,
         moving: None,
         lost: false,
@@ -1029,9 +1063,13 @@ impl HoldRt {
             Some(dir) => load_evidence(dir)?,
             None => BTreeSet::new(),
         };
-        let contend = options.assign == Assign::Runtime;
+        let mut calls = Calls::default();
+        if options.assign == Assign::Runtime {
+            calls.want();
+        }
         let (events, _) = broadcast::channel(256);
         let desk = Desk::new(me, store, stored);
+        let moves = desk.moves();
         if lost {
             desk.lose();
         }
@@ -1053,10 +1091,8 @@ impl HoldRt {
                 rechoose: false,
                 candidate: None,
                 cand_voters: Vec::new(),
-                contend,
-                acquiring: 0,
-                trying: 0,
-                keep: false,
+                calls,
+                leaving: false,
                 lent: false,
                 kick: false,
                 stopped: false,
@@ -1068,6 +1104,7 @@ impl HoldRt {
                 let_go: 0,
                 confirmed: 0,
                 held: None,
+                ended: None,
                 conflict: false,
                 handed: 0,
                 not_handed: 0,
@@ -1075,7 +1112,9 @@ impl HoldRt {
                 known: BTreeMap::new(),
                 evicted,
                 probe_in: 0,
-                moves: Vec::new(),
+                moves,
+                awaits: None,
+                ask_in: 0,
                 mover: None,
                 move_round: 0,
                 move_wait: 0,
@@ -1084,7 +1123,6 @@ impl HoldRt {
                 storing_recovery: false,
                 looked: None,
             }),
-            advert: Mutex::new(pinned),
             rounds: AtomicU64::new(0),
             ticked: Notify::new(),
             changed: Notify::new(),
@@ -1143,10 +1181,10 @@ impl HoldRt {
 
     /// The membership metadata entry that advertises the pinned set.
     pub(crate) fn advert(&self) -> Option<(String, String)> {
-        let pinned = self.advert.lock().expect("advert lock").clone()?;
+        let named = self.desk.named_pin()?;
         Some((
             format!("{}{}", wire::META_HOLD, self.name),
-            ids_text(&pinned),
+            awaits::set_text(&named),
         ))
     }
 
@@ -1162,9 +1200,7 @@ impl HoldRt {
     pub(crate) fn stop(&self) {
         let mut st = self.lock();
         st.stopped = true;
-        if let Some(t) = st.held.take() {
-            let _ = self.events.send(HoldEvent::Lost(t, LostReason::Stopped));
-        }
+        self.lost(&mut st, LostReason::Stopped);
         st.candidate = None;
         drop(st);
         self.changed.notify_waiters();
@@ -1185,7 +1221,7 @@ impl HoldRt {
             }
             MemberEvent::Refuted { .. } => {
                 let mut st = self.lock();
-                if let Some(c) = st.candidate.as_mut() {
+                if let Some(c) = st.candidate_mut() {
                     let out = c.suspected();
                     self.run(mesh, &mut st, out);
                 }
@@ -1237,12 +1273,12 @@ impl HoldRt {
             if Self::holding(&st).is_none() {
                 return;
             }
-            st.contend = false;
+            st.leaving = true;
             let successor = match self.options.assign {
                 Assign::Runtime => self.successor(mesh, &st),
                 Assign::Contend => None,
             };
-            let c = st.candidate.as_mut().expect("a holder has a candidate");
+            let c = st.candidate_mut().expect("a holder has a candidate");
             let out = match successor {
                 Some(s) => c.hand_over(s),
                 None => c.release(),
@@ -1288,8 +1324,8 @@ impl HoldRt {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
             self.gone(mesh, &mut st);
-            let active = st.contend || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
-            match st.candidate.as_mut() {
+            let active = st.contends() || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
+            match st.candidate_mut() {
                 Some(c) if active => {
                     let out = c.tick();
                     self.run(mesh, &mut st, out);
@@ -1306,6 +1342,7 @@ impl HoldRt {
             self.probe(mesh, &mut st);
             self.move_round(mesh, &mut st);
             self.recovery_round(mesh, &mut st, None);
+            self.awaits_round(mesh, &mut st);
         }
         drop(st);
         self.ticked.notify_waiters();
@@ -1319,10 +1356,14 @@ impl HoldRt {
         }
         self.refresh(mesh, &mut st);
         self.kick(mesh, &mut st);
-        if !st.contend
-            && let Some(c) = st.candidate.as_mut()
+        if !st.contends()
+            && let Some(c) = st.candidate_mut()
         {
-            let out = c.release_kept();
+            let out = if c.holding().is_some() {
+                c.release()
+            } else {
+                c.release_kept()
+            };
             self.run(mesh, &mut st, out);
         }
         self.after(&mut st);
@@ -1352,7 +1393,7 @@ impl HoldRt {
         if gone.is_empty() {
             return;
         }
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             let out = c.voters_gone(&gone);
             self.run(mesh, st, out);
         }
@@ -1361,20 +1402,14 @@ impl HoldRt {
     /// Starts the attempt a `try_acquire` waits for, once there is a
     /// candidate free to make it.
     fn kick(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        st.kick &= st.calls.tries();
         if !st.kick {
             return;
         }
-        let out = match st.candidate.as_mut() {
+        let out = match st.candidate_mut() {
             // Ask now, as a successor does, rather than after the rank's
             // wait.
-            Some(c) if c.is_idle() => c.handle_peer(
-                self.me,
-                PeerMessage::TakeOver {
-                    token: Token::default(),
-                    certificate: None,
-                    version: 0,
-                },
-            ),
+            Some(c) if c.is_idle() => c.ask_now(),
             _ => return,
         };
         st.kick = false;
@@ -1389,15 +1424,22 @@ impl HoldRt {
         // the set its requests name.
         let open =
             st.voters.is_none() || (st.chosen && st.candidate.as_ref().is_none_or(|c| c.is_idle()));
-        if open && let Some(set) = self.known_set(mesh, st) {
+        if open && let Some((set, moves)) = self.desk.pinned_moves() {
+            st.moves = moves;
+            st.awaits = None;
             st.voters = Some(set);
             st.chosen = false;
+        } else if open && let Some((set, from)) = self.known_set(mesh, st) {
+            self.learn_name(st, set, from);
+        }
+        if st.awaits.is_some() {
+            return;
         }
         let ranked = self.ranked(mesh);
         let open = open && (st.voters.is_none() || st.chosen);
         // Chosen on the `pins` state machine's events: once it settled, and
         // again as the universe grows, never on a count of rounds.
-        if open && st.rechoose && st.contend && mesh.pins(Pins::is_settled) {
+        if open && st.rechoose && st.contends() && mesh.pins(Pins::is_settled) {
             st.rechoose = false;
             if let Some(set) = self.placed(mesh, &[]) {
                 st.voters = Some(set);
@@ -1426,7 +1468,7 @@ impl HoldRt {
             candidate.moved(st.moves.clone());
             st.cand_voters = voters;
             st.candidate = Some(candidate);
-        } else if let Some(c) = st.candidate.as_mut() {
+        } else if let Some(c) = st.candidate_mut() {
             c.set_rank(rank);
         }
     }
@@ -1468,13 +1510,13 @@ impl HoldRt {
     /// Whether the voter lost its state, and with it the set it is pinned
     /// to: the worker catches up, to learn that set from the others.
     pub(crate) fn lost_pin(&self) -> bool {
-        self.desk.is_lost() && self.desk.pinned().is_none()
+        self.desk.is_lost() && self.desk.pinned().is_none() && self.desk.awaits().is_none()
     }
 
     /// Whether the voter lost its state, and has not read yet what it held
     /// on its set.
     pub(crate) fn is_unresolved(&self) -> bool {
-        self.desk.is_lost() && self.desk.pinned().is_some()
+        self.desk.is_lost() && (self.desk.pinned().is_some() || self.desk.awaits().is_some())
     }
 
     /// The voter set this worker's voter is pinned to.
@@ -1484,8 +1526,8 @@ impl HoldRt {
     }
 
     /// Pins the voter to the voter set the workers in scope named as this
-    /// worker caught up, if they named one; returns whether that is
-    /// stored. Run by [`crate::replicas::Replicas::catch_up`] before it
+    /// worker caught up, if they named one, or has it await the moves to
+    /// that set if a move made it; returns whether that is stored. Run by [`crate::replicas::Replicas::catch_up`] before it
     /// ends.
     pub(crate) async fn learned(&self, mesh: &Mesh) -> bool {
         // A voter that lost its state keeps knowing it once the worker's
@@ -1495,22 +1537,19 @@ impl HoldRt {
         if !self.desk.keep_lost(&mesh.driver, named).await {
             return false;
         }
-        let Some(set) = self.listed(mesh) else {
+        let Some(PinnedSet { set, from, .. }) = self.listed(mesh) else {
             return true;
         };
-        if !self.desk.pin(&mesh.driver, set.clone()).await {
+        let (driver, learned) = (&mesh.driver, (set.clone(), from.clone()));
+        if !self.desk.learn(driver, learned.0, learned.1).await {
             return false;
         }
-        let mut st = self.lock();
-        if st.voters.is_none() || st.chosen {
-            st.voters = Some(set);
-            st.chosen = false;
-        }
+        self.learn_name(&mut self.lock(), set, from);
         true
     }
 
     /// The voter set the workers in scope named as this worker caught up.
-    fn listed(&self, mesh: &Mesh) -> Option<Vec<WorkerId>> {
+    fn listed(&self, mesh: &Mesh) -> Option<PinnedSet> {
         let near = self.in_scope(mesh);
         mesh.pins(|p| p.hold_set(&self.name, near))
     }
@@ -1523,25 +1562,28 @@ impl HoldRt {
         self.wake.notify_one();
     }
 
-    /// The voter set this worker learned as it caught up, or else the one
-    /// another member in scope advertises, the one most of them name if
-    /// they disagree. What they advertise is read again once this worker's
-    /// knowledge of them changed.
-    fn known_set(&self, mesh: &Mesh, st: &mut RtState) -> Option<Vec<WorkerId>> {
-        let own = self.desk.pinned().or_else(|| self.listed(mesh));
+    /// The voter set this worker learned as it caught up, with the one it
+    /// grew from, or else the one another member in scope advertises: one
+    /// that a move made before a first set, and the one most of them name
+    /// if they disagree. What they advertise is read again once this
+    /// worker's knowledge of them changed.
+    fn known_set(&self, mesh: &Mesh, st: &mut RtState) -> Option<NamedSet> {
+        let listed = || self.listed(mesh).map(|p| (p.set, p.from));
+        let own = self.desk.awaits().or_else(listed);
         let changes = mesh.changes();
         if own.is_some() || st.looked == Some(changes) {
             return own;
         }
         st.looked = Some(changes);
-        let key = format!("{}{}", wire::META_HOLD, self.name);
-        let ranked = self.ranked(mesh);
-        let advertised = mesh
-            .peer_meta_of(&key)
-            .into_iter()
-            .filter(|(w, _)| ranked.view.contains(*w))
-            .filter_map(|(w, text)| Some((w, parse_ids(&text)?)));
-        most_named(advertised).into_iter().next()
+        let (grown, first): (Vec<_>, Vec<_>) =
+            (self.advertised(mesh).into_iter()).partition(|(_, (_, from))| !from.is_empty());
+        let grown = grown.into_iter().map(|(_, named)| named);
+        if let Some(widest) = grown.max_by_key(|(set, _)| set.len()) {
+            return Some(widest);
+        }
+        let first = first.into_iter().map(|(w, (set, _))| (w, set));
+        let set = most_named(first).into_iter().next()?;
+        Some((set, Vec::new()))
     }
 
     /// Carries out what the candidate asked for: sends requests and
@@ -1566,14 +1608,6 @@ impl HoldRt {
                         );
                     }
                 }
-                // A worker that no longer contends does not claim the
-                // hold from a holder that ranks later, though an attempt
-                // of its own may still be under way.
-                Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {
-                    if let Some(c) = st.candidate.as_mut() {
-                        queue.extend(c.release_kept());
-                    }
-                }
                 Output::Peer(to, message) => {
                     // A holder that ranks before this worker does not hand
                     // it the hold: the epoch its attempt asked for is
@@ -1583,13 +1617,13 @@ impl HoldRt {
                         let ranked = self.ranked(mesh);
                         let place = |w| ranked.rank(w);
                         if place(to).is_some_and(|h| place(self.me).is_none_or(|me| h < me))
-                            && let Some(c) = st.candidate.as_mut()
+                            && let Some(c) = st.candidate_mut()
                         {
                             queue.extend(c.release_kept());
                         }
                     }
                     if to == self.me {
-                        if let Some(c) = st.candidate.as_mut() {
+                        if let Some(c) = st.candidate_mut() {
                             queue.extend(c.handle_peer(self.me, message));
                         }
                     } else {
@@ -1599,17 +1633,18 @@ impl HoldRt {
                             to,
                             HoldMessage::Peer {
                                 voters,
+                                from: st.grew_from(),
                                 message: peer_to_wire(message),
                             },
                         );
                     }
                 }
                 Output::Event(event) => {
-                    let unwanted = matches!(event, MachineEvent::Acquired { .. }) && !st.contend;
+                    let unwanted = matches!(event, MachineEvent::Acquired { .. }) && !st.contends();
                     self.event(mesh, st, event);
                     // An attempt that began while the worker contended won
                     // after it stopped: it lets the hold go at once.
-                    if unwanted && let Some(c) = st.candidate.as_mut() {
+                    if unwanted && let Some(c) = st.candidate_mut() {
                         queue.extend(c.release());
                     }
                 }
@@ -1644,7 +1679,8 @@ impl HoldRt {
                 ask
             }
             None => {
-                let Some(set) = self.desk.pinned().or(asked) else {
+                let awaited = || self.desk.awaits().map(|(set, _)| set);
+                let Some(set) = self.desk.pinned().or_else(awaited).or(asked) else {
                     return;
                 };
                 let Ok(config) = self.options.config(set.clone(), self.instance(mesh)) else {
@@ -1693,7 +1729,7 @@ impl HoldRt {
             let incarnation = link_incarnation(&link);
             let answer = match rt
                 .desk
-                .answer_recovery(&mesh.driver, link.worker, incarnation)
+                .answer_recovery(&mesh.driver, link.worker, incarnation, &asked)
                 .await
             {
                 Ok(Some(a)) => a,
@@ -1718,7 +1754,7 @@ impl HoldRt {
     }
 
     /// Changes what `from` waits for.
-    fn waits(&self, from: WorkerId, change: impl FnOnce(&mut Waiting)) {
+    fn waits(&self, from: WorkerId, change: impl FnOnce(&mut Unanswered)) {
         let mut waiting = self.waiting.lock().expect("waiting lock");
         let of = waiting.entry(from).or_default();
         change(of);
@@ -1732,7 +1768,7 @@ impl HoldRt {
     /// the one who asked.
     pub(crate) fn answer_waiting(&self, mesh: &Arc<Mesh>) {
         let waiting = std::mem::take(&mut *self.waiting.lock().expect("waiting lock"));
-        for (from, Waiting { recovery, look }) in waiting {
+        for (from, Unanswered { recovery, look }) in waiting {
             if let Some((link, asked)) = recovery
                 && let Some(link) = link.upgrade()
             {
@@ -1786,7 +1822,6 @@ impl HoldRt {
                     format!("hold {}: cannot store the voter's recovered state", rt.name),
                 );
             }
-            *rt.advert.lock().expect("advert lock") = Some(set.clone());
             mesh.publish_meta();
             let mut st = rt.lock();
             st.storing_recovery = false;
@@ -1833,7 +1868,7 @@ impl HoldRt {
     }
 
     fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: SignedReply) {
-        match st.candidate.as_mut() {
+        match st.candidate_mut() {
             Some(c) => {
                 let out = c.handle(from, reply);
                 self.run(mesh, st, out);
@@ -1853,7 +1888,7 @@ impl HoldRt {
             return;
         }
         st.probe_in = PROBE_ROUNDS;
-        let out = st.candidate.as_mut().map(HoldCandidate::probe);
+        let out = st.candidate_mut().map(HoldCandidate::probe);
         self.run(mesh, st, out.unwrap_or_default());
     }
 
@@ -1869,7 +1904,7 @@ impl HoldRt {
             return;
         }
         self.remember(mesh, st, certificate.clone());
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             let out = c.observe_certified(&certificate);
             self.run(mesh, st, out);
         }
@@ -1908,7 +1943,7 @@ impl HoldRt {
             return;
         }
         let liar = worker_of_key(&key);
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             c.evict(key);
         }
         let wire = proof_to_wire(&proof);
@@ -1958,6 +1993,7 @@ impl HoldRt {
         match event {
             MachineEvent::Acquired { token, certificate } => {
                 st.held = Some(token);
+                st.calls.granted(token);
                 self.remember(mesh, st, certificate.clone());
                 let _ = self.events.send(HoldEvent::Held(token));
                 self.announce(mesh, token, Some(&certificate));
@@ -1969,9 +2005,7 @@ impl HoldRt {
                 self.announce(mesh, token, certificate.as_ref());
             }
             MachineEvent::Stopped { token, reason } => {
-                if st.held.take().is_some() {
-                    let _ = self.events.send(HoldEvent::Lost(token, reason.into()));
-                }
+                self.lost(st, reason.into());
                 self.announce(mesh, token, None);
             }
             MachineEvent::Released { .. } => st.let_go += 1,
@@ -1983,6 +2017,15 @@ impl HoldRt {
             MachineEvent::NotHandedOver { .. } => st.not_handed += 1,
             MachineEvent::Moving => st.frozen = true,
             MachineEvent::Refused { refusal, highest } => st.refusals.push((refusal, highest)),
+        }
+    }
+
+    /// The epoch this worker held has ended.
+    fn lost(&self, st: &mut RtState, why: LostReason) {
+        if let Some(token) = st.held.take() {
+            st.ended = Some((token, why));
+            st.calls.ended(why);
+            let _ = self.events.send(HoldEvent::Lost(token, why));
         }
     }
 
@@ -2046,7 +2089,12 @@ impl HoldRt {
         }
         match self
             .desk
-            .vote(&mesh.driver, from, voters, request, agreed)
+            .vote(&mesh.driver, from, voters, request, agreed, |set, moves| {
+                request.shows_certificate()
+                    && (self.options.config(voters.to_vec(), self.instance(mesh))).is_ok_and(|c| {
+                        request.proves(from, c.instance(), set, moves, c.faults(), c.scheme())
+                    })
+            })
             .await
         {
             Decision::Reply { reply, pinned } => {
@@ -2058,7 +2106,6 @@ impl HoldRt {
                     &PeerSigner(mesh.peer_key()),
                 );
                 if let Some(set) = pinned {
-                    *self.advert.lock().expect("advert lock") = Some(set.clone());
                     mesh.publish_meta();
                     let mut st = self.lock();
                     st.chosen = false;
@@ -2083,23 +2130,22 @@ impl HoldRt {
         }
     }
 
-    /// Tells the voter what membership knows of the holder its state
-    /// names: whether its lifetime is over. A worker that membership does
-    /// not know, once the view has settled, counts as gone. A voter that
-    /// restarted learns this way of deaths that happened before it.
+    /// Tells the voter what membership knows of the lifetimes that its
+    /// state names, its newest vote's and those that may hold besides:
+    /// whether they are over. A worker that membership does not know, once
+    /// the view has settled, counts as gone. A voter that restarted learns
+    /// this way of deaths that happened before it.
     fn seed(&self, mesh: &Arc<Mesh>) {
-        let d = self.desk.durable();
-        let Some(w) = d.holder.map(|h| h.worker).filter(|&w| w != self.me) else {
-            return;
-        };
-        let status = mesh.with_membership(|ms| ms.status(w)).flatten();
-        let gone = match status {
-            Some(Status::Dead | Status::Left) => true,
-            None => mesh.pins(Pins::is_settled),
-            Some(Status::Alive | Status::Suspect) => false,
-        };
-        if gone {
-            self.desk.verdict(w, Verdict::Dead);
+        for w in self.desk.holders().into_iter().filter(|&w| w != self.me) {
+            let status = mesh.with_membership(|ms| ms.status(w)).flatten();
+            let gone = match status {
+                Some(Status::Dead | Status::Left) => true,
+                None => mesh.pins(Pins::is_settled),
+                Some(Status::Alive | Status::Suspect) => false,
+            };
+            if gone {
+                self.desk.verdict(w, Verdict::Dead);
+            }
         }
     }
 
@@ -2110,21 +2156,27 @@ impl HoldRt {
         // A first set checked without the asker in the base is named: its
         // store ends before the pin is read.
         drop(self.firsts.write().await);
-        if let Some(set) = self.desk.pinned() {
-            let moves = self.desk.moves();
-            let last = moves.last().filter(|m| m.to == set);
+        if let Some((set, from)) = self.desk.named_pin() {
             return Some(PinnedSet {
-                from: last.map(|m| m.from.clone()).unwrap_or_default(),
+                from,
                 ..PinnedSet::first(set)
             });
         }
         // A set this worker chose alone is no pin: it places that one
-        // again, with the asker in the base.
+        // again, with the asker in the base. One it awaits the moves to, or
+        // a candidate follows, it names by what it knows.
         let st = self.lock();
-        let learned = st.voters.clone().filter(|_| !st.chosen)?;
+        let of_candidate = || {
+            let set = st.voters.clone().filter(|_| !st.chosen)?;
+            Some((set, st.grew_from()))
+        };
+        let (set, from) = (self.desk.awaits())
+            .or_else(|| st.awaits.clone())
+            .or_else(of_candidate)?;
         Some(PinnedSet {
             pinned: false,
-            ..PinnedSet::first(learned)
+            from,
+            ..PinnedSet::first(set)
         })
     }
 
@@ -2136,11 +2188,11 @@ impl HoldRt {
         }
         match message {
             HoldMessage::Request { voters, request } => {
-                let request = request_from_wire(request);
-                let (Some(rt), link, mesh) = (self.this.upgrade(), link.clone(), mesh.clone())
+                let (Some(rt), Some(request)) = (self.this.upgrade(), request_from_wire(request))
                 else {
                     return;
                 };
+                let (link, mesh) = (link.clone(), mesh.clone());
                 mesh.driver.clone().spawn(async move {
                     let answer = match rt.answer(&mesh, from, &voters, &request).await {
                         Some(Answer::Reply(signed)) => HoldMessage::Reply {
@@ -2196,7 +2248,7 @@ impl HoldRt {
             HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), from, set),
             HoldMessage::Moved(chain) => {
                 if let Some(chain) = chain_from_wire(chain) {
-                    self.take_moves(mesh, &mut self.lock(), chain);
+                    self.named_moves(mesh, &mut self.lock(), from, chain);
                 }
             }
             HoldMessage::Move(request) => {
@@ -2215,7 +2267,12 @@ impl HoldRt {
                             &recoveries_from_wire(&recovered),
                         );
                     }
-                    self.take_move_reply(mesh, &mut st, from, reply);
+                    match reply {
+                        MoveReply::Moved { chain } if st.mover.is_none() => {
+                            self.told(mesh, &mut st, from, chain);
+                        }
+                        reply => self.take_move_reply(mesh, &mut st, from, reply),
+                    }
                 }
             }
             HoldMessage::Recover { voters } => {
@@ -2229,18 +2286,42 @@ impl HoldRt {
                 }
                 return;
             }
-            HoldMessage::Peer { voters, message } => {
+            HoldMessage::Peer {
+                voters,
+                from: grew_from,
+                message,
+            } => {
                 let Some(message) = peer_from_wire(message) else {
                     return;
                 };
                 let mut st = self.lock();
-                if (st.voters.is_none() || st.chosen) && !voters.is_empty() {
-                    st.voters = Some(voters);
-                    st.chosen = false;
+                // A handover brings the moves with its certificate.
+                if let PeerMessage::TakeOver {
+                    certificate: Some(c),
+                    ..
+                } = &message
+                {
+                    self.take_moves(mesh, &mut st, c.moves.clone());
                 }
-                if let PeerMessage::TakeOver { certificate, .. } = &message {
-                    // The hold was handed to this worker: it takes it.
-                    st.contend = true;
+                if !voters.is_empty() {
+                    self.learn_name(&mut st, voters, grew_from);
+                }
+                if let PeerMessage::TakeOver {
+                    token,
+                    certificate,
+                    back,
+                    ..
+                } = &message
+                {
+                    // The hold was handed to this worker: it takes it. One
+                    // that has had the hold since is told of an earlier
+                    // handover, and does not ask for it again. One that
+                    // claimed it with a `back` takes it if its program
+                    // still wants it, and else lets it go.
+                    let late = (st.candidate.as_ref()).is_some_and(|c| c.has_held(*token));
+                    if !late && !*back {
+                        st.calls.want();
+                    }
                     self.refresh(mesh, &mut st);
                     if let Some(c) = certificate
                         && st.candidate.as_ref().is_some_and(|cand| cand.certified(c))
@@ -2256,6 +2337,7 @@ impl HoldRt {
                         version,
                         incarnation,
                         token,
+                        claims,
                         ..
                     } => {
                         self.refresh(mesh, &mut st);
@@ -2267,6 +2349,7 @@ impl HoldRt {
                             version,
                             incarnation,
                             token,
+                            claims,
                         }
                     }
                     other => other,
@@ -2276,11 +2359,9 @@ impl HoldRt {
                 let lent_away = st.lent
                     && matches!(message, PeerMessage::Back { .. })
                     && Self::holding(&st).is_some();
-                let contend = st.contend;
-                if let Some(c) = st.candidate.as_mut()
+                if let Some(c) = st.candidate_mut()
                     && !lent_away
                 {
-                    c.set_contending(contend);
                     let out = c.handle_peer(from, message);
                     self.run(mesh, &mut st, out);
                 }
@@ -2476,6 +2557,12 @@ impl HoldRt {
             let Ok(config) = rt.options.config(vec![rt.me], instance.clone()) else {
                 return;
             };
+            // A voter that is pinned to nothing knows no moves to name: an
+            // answer without any would be taken for a first set.
+            let asks = matches!(&request, MoveRequest::Install { chain } if chain.is_empty());
+            if asks && rt.desk.pinned().is_none() {
+                return;
+            }
             let looks = matches!(request, MoveRequest::Look { .. });
             if let MoveRequest::Look { from: set } = &request {
                 rt.waits(from, |w| w.look = Some(request.clone()));
@@ -2514,8 +2601,7 @@ impl HoldRt {
             if looks {
                 rt.waits(from, |w| w.look = None);
             }
-            if let Some(set) = pin {
-                *rt.advert.lock().expect("advert lock") = Some(set);
+            if pin.is_some() {
                 mesh.publish_meta();
                 let chain = rt.desk.moves();
                 let mut st = rt.lock();
@@ -2544,8 +2630,9 @@ impl HoldRt {
     /// Takes moves of the voter set that a voter named or a move
     /// installed, if they are longer than the ones this worker knows and
     /// pass through its set: its candidate follows them to the set they end
-    /// at, and its own voter, pinned to a set they moved on from, or not
-    /// pinned and in the end set, is installed.
+    /// at, and its own voter, pinned to a set they moved on from or not
+    /// pinned, is installed, and so keeps them, whether the end set holds it
+    /// or not.
     fn take_moves(&self, mesh: &Arc<Mesh>, st: &mut RtState, chain: Vec<MoveCertificate>) {
         let Some(first) = chain.first() else {
             return;
@@ -2560,6 +2647,8 @@ impl HoldRt {
             .as_ref()
             .is_some_and(|v| !st.chosen && !through(v))
         {
+            let end = chain.last().map(|m| m.to.clone()).unwrap_or_default();
+            self.conflict(mesh, st, &end);
             return;
         }
         let Ok(config) = self.options.config(first.from.clone(), self.instance(mesh)) else {
@@ -2575,6 +2664,7 @@ impl HoldRt {
             return;
         };
         st.moves.clone_from(&chain);
+        st.awaits = None;
         st.voters = Some(end.clone());
         st.chosen = false;
         // A refusal for the set the moves left says nothing of the new one.
@@ -2596,10 +2686,11 @@ impl HoldRt {
                 }
             }
         }
-        let pinned = self.desk.pinned();
-        let behind = match &pinned {
-            Some(p) => *p != end && chain.iter().any(|m| m.from == *p),
-            None => end.contains(&self.me),
+        let behind = match self.desk.pinned_moves() {
+            Some((set, moves)) => {
+                moves.len() < chain.len() && chain.iter().any(|m| m.from == set || m.to == set)
+            }
+            None => true,
         };
         if behind {
             self.vote_move(mesh, self.me, MoveRequest::Install { chain });
@@ -2607,7 +2698,26 @@ impl HoldRt {
         self.wake.notify_one();
     }
 
-    /// A voter said it is pinned to `set`: use it, unless this worker's own
+    /// Reports, once, that the voters are pinned to sets that no moves
+    /// connect: this worker's and `other`.
+    fn conflict(&self, mesh: &Arc<Mesh>, st: &mut RtState, other: &[WorkerId]) {
+        if st.conflict {
+            return;
+        }
+        st.conflict = true;
+        let own = self.desk.pinned().or_else(|| st.voters.clone());
+        fault(
+            mesh,
+            format!(
+                "hold {}: voters pinned to different sets: {} and {}",
+                self.name,
+                ids_text(&own.unwrap_or_default()),
+                ids_text(other)
+            ),
+        );
+    }
+
+    /// A voter said it is pinned to `set`, a first set: use it, unless this worker's own
     /// voter is pinned to another one.
     fn adopt(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, set: Vec<WorkerId>) {
         if st.voters.as_ref() == Some(&set) {
@@ -2630,21 +2740,11 @@ impl HoldRt {
         if set.is_empty() {
             return;
         }
-        if let Some(pinned) = self.desk.pinned()
-            && pinned != set
-        {
-            if !st.conflict {
-                st.conflict = true;
-                fault(
-                    mesh,
-                    format!(
-                        "hold {}: voters pinned to different sets: {} and {}",
-                        self.name,
-                        ids_text(&pinned),
-                        ids_text(&set)
-                    ),
-                );
-            }
+        if st.awaits.is_some() {
+            return;
+        }
+        if self.desk.pinned().is_some_and(|pinned| pinned != set) {
+            self.conflict(mesh, st, &set);
             return;
         }
         st.voters = Some(set);
@@ -2658,7 +2758,7 @@ impl HoldRt {
             st.candidate = None;
             st.attempting = false;
             self.refresh(mesh, st);
-            if let Some(c) = st.candidate.as_mut() {
+            if let Some(c) = st.candidate_mut() {
                 c.continue_from(&earlier);
             }
         }
@@ -3349,27 +3449,31 @@ fn reply_from_wire(r: wire::HoldReply) -> HoldReply {
     }
 }
 
-fn peer_to_wire(m: PeerMessage) -> HoldPeer {
+pub(crate) fn peer_to_wire(m: PeerMessage) -> HoldPeer {
     match m {
         PeerMessage::Back {
             rank,
             version,
             incarnation,
             token,
+            claims,
         } => HoldPeer::Back {
             rank,
             version,
             incarnation,
             token: token_to_wire(token),
+            claims,
         },
         PeerMessage::TakeOver {
             token,
             certificate,
             version,
+            back,
         } => HoldPeer::TakeOver {
             token: token_to_wire(token),
             certificate: certificate.as_ref().map(certificate_to_wire),
             version,
+            back,
         },
     }
 }
@@ -3383,16 +3487,19 @@ fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
             version,
             incarnation,
             token,
+            claims,
         } => PeerMessage::Back {
             rank,
             version,
             incarnation,
             token: token_from_wire(token),
+            claims,
         },
         HoldPeer::TakeOver {
             token,
             certificate,
             version,
+            back,
         } => PeerMessage::TakeOver {
             token: token_from_wire(token),
             certificate: match certificate {
@@ -3400,6 +3507,7 @@ fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
                 None => None,
             },
             version,
+            back,
         },
     })
 }
