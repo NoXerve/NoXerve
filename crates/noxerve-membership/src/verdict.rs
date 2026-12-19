@@ -4,7 +4,7 @@
 use noxerve_placement::WorkerId;
 
 use super::probe::{CHECKS, tries};
-use super::record::{Lost, Record, Suspicion};
+use super::record::{First, Lost, Record, Suspicion};
 use super::rumors::Class;
 use super::{Event, Membership, Outgoing, mix};
 use crate::wire::{Message, Status, Update};
@@ -23,8 +23,14 @@ impl Membership {
         if was_in != status.in_view() {
             if was_in {
                 self.in_view -= 1;
+                let arrival = r.arrival;
+                for first in self.suspects.values_mut().filter_map(|s| s.first.as_mut()) {
+                    first.members -= usize::from(arrival <= first.arrivals);
+                }
             } else {
                 self.in_view += 1;
+                self.arrivals += 1;
+                r.arrival = self.arrivals;
                 self.add_to_order(id);
             }
             self.view_changed(id);
@@ -59,8 +65,10 @@ impl Membership {
     }
 
     /// `id` missed a probe of this member's: this member accuses it, tells
-    /// its observers, or counts a failed check of its own.
-    pub(super) fn miss(&mut self, id: WorkerId) {
+    /// its observers, or counts a failed check of its own. A probe that went
+    /// out before the check began asked other helpers: it is no `check`, and
+    /// the check follows it.
+    pub(super) fn miss(&mut self, id: WorkerId, check: bool) {
         let Some(r) = self.members.get(&id) else {
             return;
         };
@@ -70,8 +78,8 @@ impl Membership {
         if let Some(s) = self.suspects.get_mut(&id)
             && s.checking
         {
-            s.failed_checks += 1;
-            if s.failed_checks >= CHECKS {
+            s.checks -= u32::from(check);
+            if s.checks == 0 {
                 self.confirm_dead(id);
             } else {
                 self.urgent.push_back(id);
@@ -120,17 +128,14 @@ impl Membership {
         };
         if fresh {
             self.set_status(id, incarnation, Status::Suspect);
-            self.suspects.insert(
-                id,
-                Suspicion {
-                    accusers: accuser.into_iter().collect(),
-                    ..Suspicion::default()
-                },
-            );
+            let mut s = Suspicion::new(accuser);
+            s.inherited = !self.joined;
+            self.suspects.insert(id, s);
+            self.unsettled = true;
             if status == Status::Alive {
                 self.out.events.push(Event::Suspected(id));
             }
-            if accuser != Some(self.id) {
+            if accuser != Some(self.id) && self.joined {
                 self.maybe_observe(id);
             }
             return true;
@@ -144,32 +149,98 @@ impl Membership {
         s.accusers.insert(accuser)
     }
 
-    /// Gives the verdict on suspect `id`, at this member's own round, once
-    /// the others made enough progress while the suspicion stood: dead if it is confirmed;
-    /// otherwise this member probes the suspect itself first, and declares
-    /// it dead only if [`CHECKS`] such probes in a row miss. A suspect that
-    /// refuted the suspicion answers the probe with its new incarnation,
-    /// which reaches members that missed the refutation.
+    /// Gives the verdict on suspect `id`, at this member's own round.
+    ///
+    /// Due and confirmed in the view of now, with the accusers that are
+    /// still in it, the suspect is dead. Otherwise the verdict is also due
+    /// once the progress is enough for the suspicion's first members alone,
+    /// so that those that join during a suspicion do not hold it up. Then
+    /// this member probes the suspect itself first, once if the first
+    /// members confirm the suspicion and [`CHECKS`] times in a row if not,
+    /// and as many members as a verdict needs witnesses have to find it
+    /// silent as well: see [`check`](Self::check). A suspect that refuted the
+    /// suspicion answers the probe with its new incarnation, which reaches
+    /// members that missed the refutation.
     pub(super) fn verdict(&mut self, id: WorkerId) {
         let n = self.len();
         let Some(s) = self.suspects.get(&id) else {
             return;
         };
-        if s.checking || s.witnesses.len() < self.config.witnesses_in(n) {
-            return;
-        }
-        let confirmations = s.accusers.len().saturating_sub(1);
-        if s.progress < self.config.suspicion_rounds_after(n, confirmations) {
-            return;
-        }
-        if s.accusers.len() >= self.config.confirmations_in(n) {
+        let accusers = self.accusers_of(s);
+        let due_now = s.due_now(n, accusers, &self.config);
+        if due_now && !s.inherited && accusers >= self.config.confirmations_in(n) {
             self.confirm_dead(id);
             return;
         }
+        let first = s.first.map_or(n, |f| f.members);
+        let due_first = first < n && s.waited_in(first, accusers, &self.config);
+        if s.checking || !(due_now || due_first) {
+            return;
+        }
+        let confirmed =
+            due_first && !s.inherited && accusers >= self.config.confirmations_in(first);
         let s = self.suspects.get_mut(&id).expect("a suspicion");
         s.checking = true;
-        s.failed_checks = 0;
+        s.checks = if confirmed { 1 } else { CHECKS };
         self.urgent.push_back(id);
+    }
+
+    /// The accusers of a suspicion among its first members. One that left
+    /// meanwhile cannot tell that it found the suspect since, and the
+    /// suspect may not know a newcomer yet, and so not answer it.
+    fn accusers_of(&self, s: &Suspicion) -> usize {
+        let arrivals = s.first.map_or(u64::MAX, |f| f.arrivals);
+        let here = |&&id: &&WorkerId| {
+            id == self.id
+                || self
+                    .members
+                    .get(&id)
+                    .is_some_and(|r| r.status.in_view() && r.arrival <= arrivals)
+        };
+        s.accusers.iter().filter(here).count()
+    }
+
+    /// Who has to find suspect `id` silent besides this member, while this
+    /// member checks it before a verdict: how many, and the last arrival
+    /// that counts. As many as a verdict needs witnesses, at least one:
+    /// any members if the verdict is due in the view of now, and only first
+    /// members otherwise. A member that is cut off and lets a newcomer in
+    /// would otherwise decide with it about all the others.
+    pub(super) fn check(&self, id: WorkerId) -> Option<(usize, u64)> {
+        let s = self.suspects.get(&id).filter(|s| s.checking)?;
+        let n = self.len();
+        if s.due_now(n, self.accusers_of(s), &self.config) {
+            return Some((self.config.witnesses_in(n).max(1), u64::MAX));
+        }
+        let first = s.first?;
+        Some(match self.config.witnesses_in(first.members) {
+            0 => (1, u64::MAX),
+            need => (need, first.arrivals),
+        })
+    }
+
+    /// Whether a member that is not suspected is in the view besides this
+    /// one.
+    pub(super) fn others_to_hear(&self) -> bool {
+        self.in_view > self.suspects.len()
+    }
+
+    /// Settles the first members of the suspicions that began in the call
+    /// that ends: all that are in the view now, so that a member list that
+    /// is half applied is no view. A newcomer has no view before it has the
+    /// list.
+    pub(super) fn settle_first(&mut self) {
+        if !self.unsettled || !self.joined {
+            return;
+        }
+        self.unsettled = false;
+        let first = First {
+            arrivals: self.arrivals,
+            members: self.len(),
+        };
+        for s in self.suspects.values_mut() {
+            s.first.get_or_insert(first);
+        }
     }
 
     /// Declares a suspect dead.
@@ -187,8 +258,14 @@ impl Membership {
         self.out.events.push(Event::Died(id));
     }
 
+    /// Merges gossip. The end of a member this one never knew is passed on
+    /// as any other: members that just joined would otherwise swallow the
+    /// news that the others wait for.
     pub(super) fn apply_all(&mut self, updates: Vec<Update>) {
         for u in updates {
+            if u.id != self.id && !u.status.in_view() && !self.members.contains_key(&u.id) {
+                self.rumors.push(u.clone(), Class::Failure);
+            }
             self.apply(u);
         }
     }
@@ -293,14 +370,26 @@ impl Membership {
         }
         let Some(r) = self.members.get(&u.id) else {
             match u.status {
-                Status::Alive => {
-                    self.members.insert(u.id, Record::new(&u));
+                Status::Alive | Status::Suspect => {
+                    self.arrivals += 1;
+                    let mut r = Record::new(&Update {
+                        status: Status::Alive,
+                        ..u.clone()
+                    });
+                    r.arrival = self.arrivals;
+                    self.members.insert(u.id, r);
                     self.lost.remove(&u.id);
                     self.in_view += 1;
                     self.view_changed(u.id);
                     self.add_to_order(u.id);
                     self.out.events.push(Event::Joined(u.id));
-                    if !self.quiet {
+                    // A suspect is in every view until its verdict, so also
+                    // in that of a member that first hears of it now: with a
+                    // smaller view than the others it would decide too soon.
+                    if u.status == Status::Suspect {
+                        self.accuse(u.id, u.incarnation, u.accuser);
+                        self.rumors.push(u, Class::Failure);
+                    } else if !self.quiet {
                         self.rumors.push(u, Class::News);
                     }
                 }
@@ -312,9 +401,6 @@ impl Membership {
                     }
                     self.members.insert(u.id, Record::new(&u));
                 }
-                // Not enough to add a member; its alive update or the next
-                // full-list exchange will bring it.
-                Status::Suspect => {}
             }
             return;
         };
