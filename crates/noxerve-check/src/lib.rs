@@ -28,6 +28,11 @@
 //!   that loses, duplicates and reorders messages, with restarts that keep
 //!   or lose a replica's state, and checks the counter's laws.
 //!
+//! - [`reconcile_model`]: a Stateright model of reconciliation. It explores
+//!   every order in which whole copies compare, and workers that join take
+//!   the content from several sources, while links close, sources crash and
+//!   the joining worker's program writes.
+//!
 //! [`linearizable`] checks the register and epoch counter histories the bus
 //! and the models record.
 //!
@@ -44,6 +49,7 @@ pub mod epoch_model;
 pub mod hold_model;
 pub mod linearizable;
 pub mod move_model;
+pub mod reconcile_model;
 pub mod register_model;
 pub mod votes_model;
 
