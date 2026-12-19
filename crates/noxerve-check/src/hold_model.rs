@@ -853,9 +853,13 @@ impl Model for HoldModel {
                         voter.lifetime(id, c.incarnation);
                     }
                 }
+                // Every voter is in reach and back, as the links say.
                 for c in 0..w.candidates.len() {
                     let none = BTreeSet::new();
-                    let out = w.candidates[c].candidate.voters_out_of_reach(none);
+                    let mut out = w.candidates[c].candidate.voters_out_of_reach(none);
+                    for &v in self.voters() {
+                        out.extend(w.candidates[c].candidate.voter_back(v));
+                    }
                     self.outputs(&mut w, c, out);
                 }
             }
@@ -982,6 +986,11 @@ impl Model for HoldModel {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
                 w.voters[v] = Voter::Up(HoldVoter::from_durable(d));
+                // The candidates' links to it open again.
+                for c in 0..w.candidates.len() {
+                    let out = w.candidates[c].candidate.voter_back(id);
+                    self.outputs(&mut w, c, out);
+                }
             }
             Action::HandOver(id, to) => {
                 w.handed = true;

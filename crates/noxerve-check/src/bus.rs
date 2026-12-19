@@ -1306,6 +1306,7 @@ impl Bus {
             }
             Ev::Unpartition => {
                 self.partition = None;
+                self.voters_back(self.servers());
                 let t = self.now + self.rng.range(1, 2 * self.p.partition_every);
                 self.at(t, Ev::Partition);
             }
@@ -1322,7 +1323,10 @@ impl Bus {
                 let t = self.now + self.rng.range(1, 2 * self.p.pause_every);
                 self.at(t, Ev::Pause);
             }
-            Ev::Heal => self.heal(),
+            Ev::Heal => {
+                self.heal();
+                self.voters_back(self.servers());
+            }
             Ev::Forge => self.forge(),
         }
     }
@@ -1407,6 +1411,28 @@ impl Bus {
         self.log(format_args!("restart {id} boot {boot}"));
         let register = RegisterConfig::majority(self.servers()).expect("servers");
         self.start(id, &register);
+        if !Self::is_client(id) {
+            self.voters_back(vec![id]);
+        }
+    }
+
+    /// The clients' links to `servers` may open again: each client that is
+    /// up hears that they are back.
+    fn voters_back(&mut self, servers: Vec<WorkerId>) {
+        let clients: Vec<WorkerId> = (self.nodes.iter())
+            .filter(|&(&c, n)| Self::is_client(c) && n.up && n.paused_until <= self.now)
+            .map(|(&c, _)| c)
+            .collect();
+        for client in clients {
+            let Some(c) = self.client(client) else {
+                continue;
+            };
+            let out: Vec<Output> = (servers.iter())
+                .flat_map(|&s| c.candidate.voter_back(s))
+                .collect();
+            self.outputs(client, out);
+            self.wake_client(client);
+        }
     }
 
     /// Ends the fault phase: a majority of the servers and every client form
@@ -1810,6 +1836,11 @@ impl Bus {
                 effect = Some((token, certificate));
                 if chance < 500 {
                     c.candidate.set_version(version + 1);
+                }
+                // Before some effects the program asks whether it still
+                // has the hold, as one does before a sink without a fence.
+                if chance < 3_000 {
+                    out.extend(c.candidate.confirm());
                 }
             }
         } else if chance < 1_000 {

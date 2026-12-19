@@ -116,7 +116,10 @@ fn the_missed_grant_bug_is_found() {
     let path = c.discovery(name).expect("the planted bug is found");
     let trace = trace(&m, path);
     eprintln!("{name}, with the missed-grant bug:\n{trace}");
-    assert!(trace.contains("LOSE") && trace.contains("Confirm"));
+    // The grant is lost or comes late, and the confirm finds the voter
+    // without it.
+    let missed = trace.contains("LOSE") || trace.contains("POSTPONE");
+    assert!(missed && trace.contains("Confirm"), "{trace}");
 }
 
 /// Safety properties that must hold in `m`, and what is printed for each
