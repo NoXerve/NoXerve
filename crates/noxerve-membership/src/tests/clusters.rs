@@ -121,7 +121,9 @@ fn bounds_grow_with_log_n() {
     assert_eq!(c.retransmit_limit(1000), 16);
     assert_eq!(c.sync_rounds_for(10), 30);
     assert_eq!(c.sync_rounds_for(1000), 150);
-    assert_eq!(c.witnesses_in(2), 0);
+    // With this member, a majority of a small view.
+    let small: Vec<usize> = (2..=9).map(|n| c.witnesses_in(n)).collect();
+    assert_eq!(small, [0, 1, 2, 2, 3, 3, 3, 3]);
     assert_eq!(c.witnesses_in(1000), 3);
     assert_eq!(c.confirmations_in(2), 1);
 }
