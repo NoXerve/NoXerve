@@ -123,6 +123,10 @@ impl Counts {
                 match d.bound {
                     Bound::Grows(g) => entry["grows"] = g.to_string().into(),
                     Bound::AtMost(most) => entry["at most"] = most.into(),
+                    Bound::AtMostFrom(most, from) => {
+                        entry["at most"] = most.into();
+                        entry["from"] = from.into();
+                    }
                 }
                 if let Some(known) = &d.known {
                     entry["known"] = known.clone().into();
@@ -160,9 +164,10 @@ fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
             Ok(Declared {
                 cost: text(v, "cost")?,
                 metric: text(v, "metric")?,
-                bound: match v["at most"].as_f64() {
-                    Some(most) => Bound::AtMost(most),
-                    None => Bound::Grows(Growth::named(&text(v, "grows")?)?),
+                bound: match (v["at most"].as_f64(), v["from"].as_u64()) {
+                    (Some(most), Some(from)) => Bound::AtMostFrom(most, from),
+                    (Some(most), None) => Bound::AtMost(most),
+                    (None, _) => Bound::Grows(Growth::named(&text(v, "grows")?)?),
                 },
                 why: text(v, "why")?,
                 known: v["known"].as_str().map(str::to_string),
@@ -226,6 +231,7 @@ mod tests {
         let declared = json!([
             {"cost": "a call", "metric": "frames", "grows": "log n", "why": "it does"},
             {"cost": "a call", "metric": "busiest/frames", "at most": 2.0, "why": "shared", "known": "t"},
+            {"cost": "a call", "metric": "both", "at most": 0.0, "from": 30, "why": "stops"},
         ]);
         json!({"runs": runs, "declared": declared}).to_string()
     }
@@ -243,6 +249,7 @@ mod tests {
         assert_eq!(counts.series("a call", "kinds/x/frames"), [(3, 0.0)].into());
         assert_eq!(counts.declared[0].bound, Bound::Grows(Growth::Log));
         assert_eq!(counts.declared[1].known.as_deref(), Some("t"));
+        assert_eq!(counts.declared[2].bound, Bound::AtMostFrom(0.0, 30));
     }
 
     #[test]

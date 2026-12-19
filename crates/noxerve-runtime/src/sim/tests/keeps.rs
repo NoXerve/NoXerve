@@ -165,7 +165,13 @@ fn a_holder_that_is_cut_off_stops() {
                     .until("the holder stops", || hold.held().is_none())
                     .await;
                 let stopped = group.world.now() - since;
-                println!("KEEPS {size} workers, seed {seed}: taken {taken:?}, stopped {stopped:?}");
+                // Rounds of membership in which both believed that they held.
+                let both = stopped.saturating_sub(taken).as_secs_f64();
+                println!(
+                    "KEEPS {size} workers, seed {seed}: taken after {:.1} rounds, stopped after {:.1}, both {both:.1}",
+                    taken.as_secs_f64(),
+                    stopped.as_secs_f64()
+                );
                 let mut said = Vec::new();
                 while let Ok(event) = news.try_recv() {
                     said.push(event);
