@@ -205,8 +205,10 @@ impl Losses {
             world.sleep(millis(world.draw(2_500))).await;
             self.start(loses, true, time).await;
             self.cut_short(loses, time, &mut met).await;
-            let other = 1 + world.draw(size);
-            if other != loses && world.draw(2) == 0 {
+            // Another worker crashes after every second loss, before the
+            // group is restored.
+            if size > 1 && met.lost % 2 == 1 {
+                let other = 1 + (loses + world.draw(size - 1)) % size;
                 world.sleep(millis(world.draw(200))).await;
                 met.crossed += 1;
                 self.bounce(other, time).await;
@@ -266,8 +268,14 @@ fn lose_one_at_a_time(first: u64, usual: u64) {
             all.epochs += met.epochs;
         }
     }
-    assert!(all.lost > 5 && all.crossed > 1 && all.cut > 1, "{all:?}");
-    assert!(all.done > 500 && all.epochs > 25, "{all:?}");
+    let enough = |case: &str, met: u64, least: u64| {
+        assert!(met >= least, "{case}: {met}, of {least} at least; {all:?}");
+    };
+    enough("losses of state", all.lost, 5);
+    enough("crashes of a second worker after a loss", all.crossed, 2);
+    enough("crashes of a worker as it catches up", all.cut, 2);
+    enough("additions told done", all.done.unsigned_abs(), 501);
+    enough("epochs held", all.epochs as u64, 26);
 }
 
 #[test]
