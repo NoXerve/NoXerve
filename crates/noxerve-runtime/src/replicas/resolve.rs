@@ -16,12 +16,13 @@
 use std::collections::VecDeque;
 
 use super::*;
+use crate::hold::NamedSet;
 
 /// How many keys this worker resolves at a time.
 const AT_ONCE: usize = 16;
 
-/// How many times a replica that was never pinned asks again whether a set
-/// is the key's. The next request that names the set starts over.
+/// How many times a replica asks those that did not answer whether a set is
+/// the key's. The next request that names the set starts over.
 const ASK_AGAIN: u32 = 3;
 
 /// How the reading of what a register replica is to hold went.
@@ -250,31 +251,60 @@ impl Replicas {
     }
 
     /// Asks, in a task, the members of `set` whether it is the set of key
-    /// `k`, for a replica that was never pinned and refused it: this worker
-    /// did not see the key's first use, and learned of other workers since,
-    /// so placement gives it another set than it gave then. Once a quorum of
-    /// `set` belongs to it, the replica does too. Without this the key's
-    /// set would have one member fewer than it counts on.
+    /// `k`, for a replica that refused it and
+    /// [may go over](RegisterReplica::may_go_over): this worker did not see
+    /// the key's first use, and learned of other workers since, so placement
+    /// gives it another set than it gave then; or it took a set that too few
+    /// others took. Once a quorum of `set` belongs to it, the replica does
+    /// too. Without this the key's set would have one member fewer than it
+    /// counts on.
+    ///
+    /// It may ask before the others took the set, so a request that comes in
+    /// while it asks makes it ask once more.
     pub(super) fn confirm(&self, mesh: &Arc<Mesh>, k: &RegisterKey, set: &[WorkerId]) {
-        if !set.contains(&self.me) || !self.restores(k) {
+        if !set.contains(&self.me) || !self.may_go_over(k) {
             return;
         }
+        let mut confirming = self.confirming.lock().expect("confirming lock");
+        if let Some(next) = confirming.get_mut(k) {
+            *next = Some(set.to_vec());
+            return;
+        }
+        confirming.insert(k.clone(), None);
+        drop(confirming);
         let (mesh, k, set) = (mesh.clone(), k.clone(), set.to_vec());
         mesh.driver.clone().spawn(async move {
-            let this = &mesh.state;
-            let op_no = this.next.fetch_add(1, Ordering::Relaxed) + 1;
-            let started = register::Recovery::confirm(this.me, this.incarnation, set, op_no);
-            let found = this.read(&mesh, &k, op_no, started, Some(ASK_AGAIN)).await;
-            if let Read::Found(found) = found {
-                this.settle(&mesh, &k, |r| {
-                    if r.register.set().is_empty() {
-                        r.register.recover(&found);
-                    }
-                })
-                .await;
+            let mut next = Some(set);
+            while let Some(set) = next {
+                mesh.state.confirm_once(&mesh, &k, set).await;
+                let mut confirming = mesh.state.confirming.lock().expect("confirming lock");
+                next = confirming.get_mut(&k).and_then(Option::take);
+                if next.is_none() {
+                    confirming.remove(&k);
+                }
             }
-            this.restoring.lock().expect("restoring lock").remove(&k);
         });
+    }
+
+    async fn confirm_once(&self, mesh: &Arc<Mesh>, k: &RegisterKey, set: Vec<WorkerId>) {
+        if !self.may_go_over(k) {
+            return;
+        }
+        let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let started = register::Recovery::confirm(self.me, self.incarnation, set, op_no);
+        if let Read::Found(found) = self.read(mesh, k, op_no, started, Some(ASK_AGAIN)).await {
+            self.settle(mesh, k, |r| {
+                if r.register.may_go_over() {
+                    r.register.recover(&found);
+                }
+            })
+            .await;
+        }
+    }
+
+    fn may_go_over(&self, k: &RegisterKey) -> bool {
+        let registers = self.registers.lock().expect("registers lock");
+        (registers.get(k)).is_none_or(|r| r.register.may_go_over())
     }
 
     /// The widest first set that holds this worker, of those its replica of
@@ -287,17 +317,28 @@ impl Replicas {
         mine.max_by_key(|set| set.len()).map(<[WorkerId]>::to_vec)
     }
 
-    /// The other first sets that workers named for key `k`, whose replica
-    /// recovers, and the one that placement gives with their members.
-    fn rivals(&self, mesh: &Mesh, k: &RegisterKey) -> (Vec<Vec<WorkerId>>, Vec<WorkerId>) {
+    /// The sets that workers named for key `k` so far, each with the one it
+    /// grew from, and the first set that placement gives with their members.
+    /// None if its replica does not recover, or knows one first set alone.
+    fn named(&self, mesh: &Mesh, k: &RegisterKey) -> (Vec<NamedSet>, Vec<WorkerId>) {
         let replica = {
             let registers = self.registers.lock().expect("registers lock");
             registers.get(k).map(|r| r.register.clone())
         };
-        replica.filter(|r| !r.rivals().is_empty()).map_or_else(
-            || (Vec::new(), Vec::new()),
-            |r| (r.rivals().to_vec(), self.placed_first(mesh, k, &r)),
-        )
+        let Some(r) = replica.filter(RegisterReplica::is_recovering) else {
+            return (Vec::new(), Vec::new());
+        };
+        let firsts = r.rivals().iter().map(|set| (set.clone(), Vec::new()));
+        let mut named: Vec<NamedSet> = firsts.collect();
+        let from = &r.durable().from;
+        if !from.is_empty() {
+            named.push((r.set().to_vec(), from.clone()));
+        }
+        let placed = match named.is_empty() {
+            true => Vec::new(),
+            false => self.placed_first(mesh, k, &r),
+        };
+        (named, placed)
     }
 
     /// Runs a recovery that started as operation `op_no` until it ends or is
@@ -337,7 +378,7 @@ impl Replicas {
             if let Some(found) = recovery.done() {
                 break Read::Found(Box::new(found));
             }
-            if again.is_none() && recovery.is_stuck() {
+            if recovery.is_stuck() {
                 break Read::Stuck;
             }
             tokio::select! {
@@ -354,9 +395,9 @@ impl Replicas {
                         break Read::Ended;
                     }
                     again = again.map(|n| n - 1);
-                    let (rivals, placed) = self.rivals(mesh, k);
-                    for set in rivals {
-                        recovery.name(&set, &placed);
+                    let (named, placed) = self.named(mesh, k);
+                    for (set, from) in named {
+                        recovery.name(&set, &from, &placed);
                     }
                     send(recovery.set(), recovery.resend());
                 }

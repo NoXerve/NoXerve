@@ -488,6 +488,7 @@ impl World {
                     } => Input::Listed {
                         id: 1,
                         from,
+                        start: 1,
                         after,
                         pins: set
                             .map(|s| ((object(), Vec::new()), *s))

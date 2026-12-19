@@ -3,14 +3,13 @@
 //! that set, and the workers that join later place the key over more
 //! workers, on another one.
 //!
-//! Nothing says yet that the first one is void. No write is lost for that,
-//! but a key may stop: the tests that expect a failure hold how; each fails
-//! once that is repaired, and then expects none.
+//! A replica on the first one that holds nothing of it goes over once a
+//! quorum belongs to the second. Nothing else says yet that the first one is
+//! void. No write is lost for that, but a key may stop: the test that
+//! expects a failure holds how; it fails once that is repaired, and then
+//! expects none.
 
 use super::*;
-
-/// The replicas of a key, if the group has as many workers.
-const REPLICAS: usize = 3;
 
 /// The keys of a run, each used first by one worker alone.
 const KEYS: u8 = 40;
@@ -27,6 +26,8 @@ struct Wrong {
     lost: usize,
     /// A read failed.
     unread: usize,
+    /// A read failed, though the write was told done.
+    stopped: usize,
 }
 
 impl Wrong {
@@ -34,7 +35,9 @@ impl Wrong {
     fn count(&mut self, done: bool, reads: &[Read]) {
         self.unwritten += usize::from(!done);
         self.lost += usize::from(done && reads.contains(&Read::Missed));
-        self.unread += usize::from(reads.contains(&Read::Failed));
+        let failed = reads.contains(&Read::Failed);
+        self.unread += usize::from(failed);
+        self.stopped += usize::from(done && failed);
     }
 }
 
@@ -50,15 +53,31 @@ enum Read {
 #[derive(Clone)]
 struct Strays {
     seed: u64,
+    /// The replicas of a key, if the group has as many workers.
+    replicas: usize,
     world: World,
     up: Arc<Mutex<BTreeMap<u64, (Home, Worker)>>>,
 }
 
 impl Strays {
+    fn new(seed: u64, world: &World, replicas: usize) -> Self {
+        Self {
+            seed,
+            replicas,
+            world: world.clone(),
+            up: Arc::default(),
+        }
+    }
+
     /// Starts a machine with the data directory `dir`, and waits until
     /// every worker sees all of them and has caught up. Another directory
     /// than it had is a loss of its state.
     async fn start_from(&self, machine: u64, dir: &str) {
+        self.begin(machine, dir).await;
+        self.becomes_whole().await;
+    }
+
+    async fn begin(&self, machine: u64, dir: &str) {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let mut builder = Worker::builder("org.example.strays")
@@ -66,7 +85,7 @@ impl Strays {
             .admit_any()
             .listen(format!("quic://127.0.0.1:{machine}"))
             .data_dir(dir)
-            .replicas(REPLICAS)
+            .replicas(self.replicas)
             .register("sums")
             .driver(home.driver());
         let others: Vec<u64> = self.up.lock().unwrap().keys().copied().collect();
@@ -75,13 +94,20 @@ impl Strays {
         }
         let worker = builder.start().await.expect("a start");
         self.up.lock().unwrap().insert(machine, (home, worker));
+    }
+
+    async fn becomes_whole(&self) {
+        self.until("the group is whole", || self.is_whole()).await;
+    }
+
+    async fn until(&self, what: &str, holds: impl Fn() -> bool) {
         for _ in 0..1200 {
-            if self.is_whole() {
+            if holds() {
                 return;
             }
             self.world.sleep(millis(100)).await;
         }
-        panic!("seed {}: not whole after two minutes", self.seed);
+        panic!("seed {}: not within two minutes: {what}", self.seed);
     }
 
     fn is_whole(&self) -> bool {
@@ -164,15 +190,12 @@ where
     let mut all = Wrong::default();
     for seed in 1..=RUNS {
         let world = World::new(seed);
-        let group = Strays {
-            seed,
-            world: world.clone(),
-            up: Arc::default(),
-        };
+        let group = Strays::new(seed, &world, 3);
         let wrong = world.run(scenario(group));
         all.unwritten += wrong.unwritten;
         all.lost += wrong.lost;
         all.unread += wrong.unread;
+        all.stopped += wrong.stopped;
     }
     let keys = RUNS * u64::from(KEYS);
     eprintln!("of {keys} keys went wrong: {all:?}");
@@ -276,7 +299,8 @@ async fn one_down(g: Strays) -> Wrong {
     g.world.sleep(millis(10_000)).await;
     let mut wrong = Wrong::default();
     for (k, done) in (0..KEYS).zip(done) {
-        wrong.count(done, &g.all_read(3, k).await);
+        let reads = g.all_read(3, k).await;
+        wrong.count(done, &reads);
     }
     wrong
 }
@@ -309,11 +333,7 @@ async fn wait_after_a_loss(g: Strays, size: u64, joins: u64) -> usize {
 fn waiting(size: u64, joins: u64) -> usize {
     let runs = (1..=RUNS).map(|seed| {
         let world = World::new(seed);
-        let group = Strays {
-            seed,
-            world: world.clone(),
-            up: Arc::default(),
-        };
+        let group = Strays::new(seed, &world, 3);
         world.run(wait_after_a_loss(group, size, joins))
     });
     let waiting = runs.sum();
@@ -341,32 +361,160 @@ fn only_keys_never_written_wait_after_a_join_and_a_loss() {
     );
 }
 
+/// Worker 1 alone writes each key, two more join, and then worker 1 loses
+/// its state. Every worker reads some of the keys, twice.
+async fn the_only_replica_is_lost(g: Strays) -> Vec<Read> {
+    g.start(1).await;
+    for k in 0..KEYS {
+        assert!(g.puts(1, k).await, "key {k}");
+    }
+    for m in 2..=3 {
+        g.start(m).await;
+    }
+    g.crash(1);
+    g.start_from(1, "empty").await;
+    g.world.sleep(millis(10_000)).await;
+    assert_eq!(g.one(1).unresolved(), usize::from(KEYS));
+    let mut reads = Vec::new();
+    for k in [0, 1, 2, 0, 1, 2] {
+        reads.extend(g.all_read(3, k).await);
+    }
+    reads
+}
+
+/// The value is gone with the only replica, and everyone is told: the
+/// workers that joined learned the key's set of one. No read finds the key
+/// as if it was never written.
+#[test]
+fn the_loss_of_an_only_replica_is_told() {
+    for replicas in [1, 3] {
+        let world = World::new(1);
+        let group = Strays::new(1, &world, replicas);
+        let reads = world.run(the_only_replica_is_lost(group));
+        assert!(reads.iter().all(|r| *r == Read::Failed), "{reads:?}");
+    }
+}
+
+/// With `replicas = 1`, a key first used after everyone joined is known to
+/// its replica alone. Once that one lost its state, nobody can tell that
+/// the key was ever written, and it reads as a new one.
+#[test]
+fn a_key_that_only_its_lost_replica_knew_reads_as_new() {
+    let world = World::new(1);
+    let g = Strays::new(1, &world, 1);
+    let reads = world.run(async move {
+        for m in 1..=3 {
+            g.start(m).await;
+        }
+        for k in 0..KEYS {
+            assert!(g.puts(3, k).await, "key {k}");
+        }
+        g.crash(2);
+        g.start_from(2, "empty").await;
+        let mut reads = Vec::new();
+        for k in 0..KEYS {
+            reads.extend(g.all_read(3, k).await);
+        }
+        reads
+    });
+    let missed = reads.iter().filter(|r| **r == Read::Missed).count();
+    eprintln!("{missed} of {} reads missed the write", reads.len());
+    assert!(missed > 0 && !reads.contains(&Read::Failed));
+}
+
 /// No write is lost. Some are not told done: worker 3 cannot reach worker
-/// 2, and worker 1's replica does not count in the key's set yet, as in
-/// [`a_stray_replica_never_counts`].
+/// 2, and worker 1's replica counts in the key's set only once a quorum
+/// belongs to that set without it.
 #[test]
 fn a_growth_does_not_revive_a_stray_first_set() {
     let wrong = all_runs(a_growth);
     assert!(wrong.lost == 0 && wrong.unread == 0, "{wrong:?}");
 }
 
-/// No write is lost. A key stops whose set over all five holds both worker
-/// 1, which is on the stray set, and worker 2, which waits for a quorum of
-/// the others.
+/// No write is lost, and every worker reads every key that was written. A
+/// key stops before its first write whose set over all five holds both
+/// worker 1, which is on the stray set, and worker 2, which waits for a
+/// quorum of the others.
 #[test]
 fn a_recovery_does_not_revive_a_stray_first_set() {
     let wrong = all_runs(a_recovery);
-    assert!(wrong.lost == 0, "{wrong:?}");
+    assert!(wrong.lost == 0 && wrong.stopped == 0, "{wrong:?}");
 }
 
+/// A replica goes over to the key's set only if a quorum belongs to it
+/// without that replica. With two replicas on two stray sets, one is left.
 #[test]
 #[should_panic(expected = "keys went wrong")]
 fn two_stray_first_sets_block_a_key() {
     expect_none(two_strays);
 }
 
+/// Worker 1's replica holds nothing of the stray set, so it goes over to
+/// the key's set as soon as a request names that one, and counts there once
+/// worker 4 is down.
 #[test]
-#[should_panic(expected = "keys went wrong")]
-fn a_stray_replica_never_counts() {
+fn a_replica_leaves_a_stray_first_set() {
     expect_none(one_down);
+}
+
+/// Each key grows from three workers to five while worker 2 is cut off, and
+/// the others go down one by one. Workers 1 and 3 come back without their
+/// state while only worker 2 is up, which says the key is on the first
+/// three. Two of those three cannot tell, so each key is read again only if
+/// workers 1 and 3 take in the wider set once workers 4 and 5 are back.
+async fn a_growth_heard_of_late(g: Strays) -> Wrong {
+    for m in 1..=3 {
+        g.start(m).await;
+    }
+    for k in 0..3 {
+        assert!(g.puts(3, k).await, "seed {}: key {k}", g.seed);
+    }
+    for m in 4..=5 {
+        g.start(m).await;
+    }
+    for m in [1, 3, 4, 5] {
+        g.world.cut(2, m);
+    }
+    for k in 0..3 {
+        assert_eq!(g.reads(4, k).await, Read::Found, "seed {}", g.seed);
+    }
+    for m in [1, 3, 4, 5] {
+        g.world.heal(2, m);
+    }
+    for m in [4, 5, 3, 1] {
+        g.crash(m);
+        let (two, left) = (g.one(2), g.up.lock().unwrap().len().max(2));
+        g.until("worker 2 sees it gone", || two.peers().len() == left)
+            .await;
+    }
+    for m in [1, 3] {
+        g.begin(m, "empty").await;
+        let worker = g.one(m);
+        let waits = || !worker.is_catching_up() && worker.unresolved() > 0;
+        g.until("a worker cannot tell its sets", waits).await;
+    }
+    for m in [4, 5] {
+        g.start(m).await;
+    }
+    g.world.sleep(millis(10_000)).await;
+    let mut wrong = Wrong::default();
+    for k in 0..3 {
+        wrong.count(true, &g.all_read(5, k).await);
+    }
+    for m in [1, 3] {
+        assert_eq!(g.one(m).unresolved(), 0, "seed {}: worker {m}", g.seed);
+    }
+    wrong
+}
+
+#[test]
+fn a_recovery_takes_in_a_growth_it_hears_of_late() {
+    let runs = (1..=RUNS).map(|seed| {
+        let world = World::new(seed);
+        let group = Strays::new(seed, &world, 5);
+        world.run(a_growth_heard_of_late(group))
+    });
+    for wrong in runs {
+        assert_eq!(wrong, Wrong::default());
+    }
 }

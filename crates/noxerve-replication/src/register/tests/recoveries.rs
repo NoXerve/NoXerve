@@ -162,3 +162,30 @@ fn an_answer_lost_in_a_recovery_does_not_count() {
         Some(Outcome::Read { value: Some(5), .. })
     ));
 }
+
+/// A recovery that was told of the first set alone goes on to the set that
+/// a growth decided, once it hears of it, and a first set named later does
+/// not bring it back.
+#[test]
+fn a_recovery_goes_on_to_a_growth_heard_of_later() {
+    let (first, grown) = (vec![1, 2, 3], vec![1, 2, 3, 4, 5]);
+    let mut replica = RegisterReplica::<u8>::learned(1, &first, &[], true, 2);
+    let (mut recovery, out) = Recovery::start(1, &replica, &first, 1);
+    assert_eq!(out.iter().map(|(w, _)| *w).collect::<Vec<_>>(), [2, 3]);
+    assert!(replica.name(&grown, &first));
+    assert!(!replica.name(&grown, &first));
+    assert!(!replica.name(&[1, 2, 3, 4], &first));
+    assert_eq!(replica.set(), grown);
+    let out = recovery.name(&grown, &first, &first);
+    assert_eq!(recovery.set(), grown);
+    assert_eq!(
+        out.iter().map(|(w, _)| *w).collect::<Vec<_>>(),
+        [2, 3, 4, 5]
+    );
+    recovery.name(&[1, 2, 4], &[], &first);
+    assert_eq!(recovery.set(), grown);
+
+    let mut settled = RegisterReplica::<u8>::learned(1, &first, &[], false, 2);
+    assert!(!settled.name(&grown, &first));
+    assert_eq!(settled.set(), first);
+}

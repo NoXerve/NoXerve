@@ -798,7 +798,8 @@ impl WorkerBuilder {
 
     /// How many workers hold each key of declared state, at most (3 by
     /// default, and no more than [`noxerve_pkg::MAX_REPLICAS`]). A hosted
-    /// component's manifest sets it.
+    /// component's manifest sets it. With 1, a key is gone if its worker
+    /// loses its data, and can then read as one never written.
     pub fn replicas(mut self, replicas: usize) -> Self {
         self.replicas = replicas;
         self

@@ -576,3 +576,36 @@ fn a_growth_that_was_outbid_is_shown_the_decided_one() {
         assert_eq!(bids, 1 + u32::from(hidden));
     }
 }
+
+/// Too few replicas took `S`: worker 1 did, worker 2 cannot tell, and the
+/// key is on another set, as worker 3 says. An operation of worker 1 goes
+/// there after a round, and not at once, as worker 2 may answer yet. Sent
+/// back, it waits on `S`.
+#[test]
+fn an_operation_leaves_a_set_that_one_replica_took() {
+    let other = [3, 4, 5];
+    let (mut op, out) = Operation::<u32>::read((1, 1), majority(&S), 0, 1);
+    let mut ws: Workers = BTreeMap::from([(1, pinned(&S)), (3, pinned(&other))]);
+    let mut serve = |op: &mut Operation<u32>, out: Outgoing<u32>| {
+        for (to, request) in out {
+            if let Some(w) = ws.get_mut(&to) {
+                let set = op.config().replicas().to_vec();
+                op.handle(to, w.handle(1, &set, request));
+            }
+        }
+    };
+    serve(&mut op, out);
+    assert_eq!(op.outcome(), None);
+    op.tick();
+    let there = Outcome::Pinned { set: other.into() };
+    assert_eq!(op.outcome(), Some(&there));
+    let out = op.retarget(majority(&other), 0);
+    serve(&mut op, out);
+    op.refuse(4, Refusal::Pinned(S.into()), false);
+    op.refuse(5, Refusal::Pinned(S.into()), false);
+    assert_eq!(op.outcome(), Some(&Outcome::Pinned { set: S.into() }));
+    let out = op.retarget(majority(&S), 0);
+    serve(&mut op, out);
+    op.tick();
+    assert_eq!(op.outcome(), None);
+}

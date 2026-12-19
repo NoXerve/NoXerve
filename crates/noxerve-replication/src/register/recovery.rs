@@ -119,11 +119,17 @@ impl<V: Clone> Recovery<V> {
         (this, out)
     }
 
-    /// Takes in that others said the key's first set is `set`, and that
-    /// placement gives `placed` with its members. Returns the requests to
-    /// send, if it goes on to read another set.
-    pub fn name(&mut self, set: &[WorkerId], placed: &[WorkerId]) -> Outgoing<V> {
-        self.search.name(set, &[]);
+    /// Takes in that others said the key is on `set`, which grew from `from`
+    /// (empty for a first set), and that placement gives `placed` with the
+    /// members of the first sets named. Returns the requests to send, if it
+    /// goes on to read another set.
+    pub fn name(
+        &mut self,
+        set: &[WorkerId],
+        from: &[WorkerId],
+        placed: &[WorkerId],
+    ) -> Outgoing<V> {
+        self.search.name(set, from);
         self.search.places(placed);
         self.follow()
     }

@@ -333,6 +333,7 @@ impl Replicas {
                     mesh.step_pins(pins::Input::Listed {
                         id,
                         from,
+                        start: link.incarnation().unwrap_or_default(),
                         after,
                         pins,
                         more,

@@ -738,14 +738,32 @@ impl<V: Clone> RegisterReplica<V> {
         }
     }
 
-    /// While it recovers, takes in that a worker took `set` for the key's
-    /// first set too. Its [`Recovery`] reads that set as well, to tell which
-    /// of them the key was on.
-    pub fn name(&mut self, set: &[WorkerId]) {
-        let known = set.is_empty() || self.durable.set == set;
-        if self.recovering && !known && !self.rivals.iter().any(|r| r == set) {
+    /// While it recovers, takes in that a worker said the key is on `set`,
+    /// which grew from `from` (empty for a first set). Returns whether that
+    /// was new.
+    ///
+    /// - Another first set is a rival: its [`Recovery`] reads that set as
+    ///   well, to tell which of them the key was on.
+    /// - A set that a growth decided takes the place of the first set and of
+    ///   a narrower one: the old set may have no quorum left to ask.
+    pub fn name(&mut self, set: &[WorkerId], from: &[WorkerId]) -> bool {
+        let d = &mut self.durable;
+        if !self.recovering || set.is_empty() || d.set == set {
+            return false;
+        }
+        if !from.is_empty() {
+            let wider = d.from.is_empty() || precedes(&d.set, set);
+            if wider {
+                d.set = set.to_vec();
+                d.from = from.to_vec();
+            }
+            return wider;
+        }
+        let new = !self.rivals.iter().any(|r| r == set);
+        if new {
             self.rivals.push(set.to_vec());
         }
+        new
     }
 
     /// The sets given to [`name`](Self::name) so far. Store them with the
@@ -787,6 +805,17 @@ impl<V: Clone> RegisterReplica<V> {
     /// Whether the replica still waits to recover.
     pub fn is_recovering(&self) -> bool {
         self.recovering
+    }
+
+    /// Whether the replica may go over to another first set of the key, once
+    /// a quorum belongs to that one ([`Recovery::confirm`]): it has no set,
+    /// or is on a first set and holds no value and no seal of it. Every
+    /// write that completed on a quorum with this replica left it a value,
+    /// so a quorum of the set it leaves misses nothing.
+    pub fn may_go_over(&self) -> bool {
+        let d = &self.durable;
+        let holds = d.tag != Tag::default() || d.sealed.is_some();
+        !self.recovering && (d.set.is_empty() || (d.from.is_empty() && !d.awaiting && !holds))
     }
 
     /// Records that `worker` lost its state and started again at
@@ -1368,6 +1397,8 @@ pub struct Operation<V> {
     outcome: Option<Outcome<V>>,
     /// The replicas that refused the current phase, and why.
     refused: BTreeMap<WorkerId, Refusal>,
+    /// The sets it ran on before this one.
+    tried: BTreeSet<Vec<WorkerId>>,
     /// Replicas of the operation's set that hold nothing of it: they missed
     /// a growth's install. Each gets one, sent again every round until it
     /// answers, once an installed replica answered.
@@ -1429,6 +1460,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             looked: BTreeMap::new(),
             outcome: None,
             refused: BTreeMap::new(),
+            tried: BTreeSet::new(),
             lagging: BTreeSet::new(),
             installed: None,
             ready: BTreeSet::new(),
@@ -1527,7 +1559,8 @@ impl<V: Clone + PartialEq> Operation<V> {
         ) {
             return Vec::new();
         }
-        self.config = config;
+        let left = std::mem::replace(&mut self.config, config);
+        self.tried.insert(left.replicas);
         self.epoch = self.epoch.max(epoch);
         self.outcome = None;
         self.lagging.clear();
@@ -1762,8 +1795,11 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// installs do not count as refusing.
     ///
     /// After a `round` without the quorum, replicas that froze, or that
-    /// missed the install, are enough: the others may be down. Before, it
-    /// waits for every replica if only those that missed the install
+    /// missed the install, are enough: the others may be down. So is one
+    /// that names a set of another chain, if the operation has not been on
+    /// that one: too few replicas may have taken the set it runs on, and
+    /// the key is on the other. It goes there once, and then waits. Before,
+    /// it waits for every replica if only those that missed the install
     /// refused, since one that has it may answer yet.
     fn blocked(&mut self, round: bool) {
         let quorum = match self.phase {
@@ -1780,15 +1816,16 @@ impl<V: Clone + PartialEq> Operation<V> {
             Refusal::Moving(to) => Some(to.clone()),
             _ => None,
         });
-        if !short && !(round && moving.is_some()) {
-            return;
-        }
         let named = || {
             self.refused.values().filter_map(|r| match r {
                 Refusal::Pinned(set) => Some(set.clone()),
                 _ => None,
             })
         };
+        let new = |set: &Vec<WorkerId>| !precedes(set, mine) && !self.tried.contains(set);
+        if !short && !(round && (moving.is_some() || named().any(|set| new(&set)))) {
+            return;
+        }
         let behind = self.refused.values().all(|r| match r {
             Refusal::Pinned(set) => precedes(set, mine),
             Refusal::Awaiting => true,
@@ -1805,7 +1842,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             }
             // Replicas that await an install name no set: the operation
             // waits for one that names where the growth came from.
-            match named().max_by_key(Vec::len) {
+            match named().filter(|set| short || new(set)).max_by_key(Vec::len) {
                 Some(set) => Outcome::Pinned { set },
                 None => return,
             }

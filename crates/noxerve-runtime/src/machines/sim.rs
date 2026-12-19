@@ -993,6 +993,7 @@ impl Bus {
                         Input::Pins(pins::Input::Listed {
                             id,
                             from,
+                            start: 1,
                             after,
                             pins: set.map(|s| (at, s)).into_iter().collect(),
                             more: false,

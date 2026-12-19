@@ -22,6 +22,53 @@ struct Swept {
     stopped: usize,
 }
 
+/// Runs `sim` until `until`, and checks what a recovery relies on at every
+/// step: a replica holds a value or a seal of a first set only if a quorum
+/// of the set was pinned to it. That covers a value of a write, of a read
+/// or a compare-and-set that stores what it found, one taken in a growth or
+/// in a recovery, and one that a replica had before it lost its state.
+fn run_checked(sim: &mut GrowSim, until: u64) {
+    let mut pinned: BTreeMap<Vec<u64>, BTreeSet<u64>> = BTreeMap::new();
+    while sim.now < until && sim.step() {
+        for (id, s) in (1..).zip(&sim.servers) {
+            let d = s.replica.durable();
+            if d.set.is_empty() || !d.from.is_empty() || s.replica.is_recovering() {
+                continue;
+            }
+            if !pinned.contains_key(&d.set) {
+                pinned.insert(d.set.clone(), BTreeSet::new());
+            }
+            let on = pinned.get_mut(&d.set).expect("just inserted");
+            if d.set.contains(&id) {
+                on.insert(id);
+            }
+            let holds = d.tag != Tag::default() || d.sealed.is_some();
+            assert!(
+                !holds || on.len() > d.set.len() / 2,
+                "server {id} holds a value of {:?}, which only {on:?} pinned",
+                d.set
+            );
+        }
+    }
+}
+
+/// Whether the key of `sim` stopped before its first value was stored: some
+/// operations never end, and no write, swap or value was ever told to a
+/// client. A replica that lost its state cannot tell a first set that no
+/// value was stored on from one that too few replicas took (task #107).
+fn stopped_unwritten(sim: &GrowSim) -> bool {
+    let told = |h: &HistOp| {
+        h.response.is_some()
+            && match h.action {
+                Action::Write(_) => true,
+                Action::Read(value) => value.is_some(),
+                Action::Cas { found, .. } => !matches!(found, Some(None)),
+            }
+    };
+    let unwritten = |s: &Server| s.replica.durable().tag == Tag::default();
+    !sim.all_done() && sim.servers.iter().all(unwritten) && !sim.history.iter().any(told)
+}
+
 fn grow_sweep(first: usize, total: usize, replicas: usize, crash_one: bool) -> Swept {
     grow_sweep_with(first, total, replicas, crash_one, 0)
 }
@@ -64,11 +111,9 @@ fn grow_sweep_with(
             let at = sim.rng.below(1_500);
             sim.at(at, GrowEvent::Lose);
         }
-        sim.run(2_000_000);
-        // A replica that lost its state cannot tell a first set that no
-        // value was stored on from one that too few replicas took.
-        let unwritten = |s: &Server| s.replica.durable().tag == Tag::default();
-        let stops = losses > 0 && !sim.all_done() && sim.servers.iter().all(unwritten);
+        run_checked(&mut sim, 2_000_000);
+        // Only for losses, and only until task #107 is done.
+        let stops = losses > 0 && stopped_unwritten(&sim);
         swept.stopped += usize::from(stops);
         assert!(
             sim.all_done() || stops,
@@ -128,7 +173,8 @@ fn a_grown_set_survives_a_crashed_joiner() {
 /// Workers lose their state one after another while the group grows, each
 /// as soon as every set in use can spare it. A key may stop only before its
 /// first value is stored, and then in few of the runs, though every loss
-/// here comes within seconds of its first use.
+/// here comes within seconds of its first use. Task #107 ends that: then no
+/// key may stop.
 #[test]
 fn a_growing_set_survives_states_lost_one_after_another() {
     for (first, total) in [(1, 3), (2, 5), (3, 5)] {
