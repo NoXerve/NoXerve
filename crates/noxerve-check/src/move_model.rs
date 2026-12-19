@@ -4,7 +4,13 @@
 //! # What is modelled
 //!
 //! - **Voters.** Every voter starts pinned to the old set `V`, as the
-//!   voters of workers that joined later are once they have caught up.
+//!   voters of workers that joined later are once they have caught up. Or
+//!   those that join ([`MoveModel::newcomers`]) are pinned to nothing at
+//!   first, and catch up at any time: each then learns the newest set that
+//!   a voter which is up names, by its name alone. It is pinned to a first
+//!   set, and **awaits** the moves to a set that a move made: it asks the
+//!   voters of that set, and of the one before it, for them in every round,
+//!   and votes on nothing until it has them.
 //!   A candidate's request reaches a voter's [`HoldVoter`] only if both use
 //!   one set, as the runtime library's pin check lets it. A voter pinned to
 //!   a set that the request's set moved to names the moves to the
@@ -13,7 +19,10 @@
 //! - **Candidates.** Each is the real [`HoldCandidate`] over `V`. The first
 //!   holds the hold at the start, under a certificate of `V`; the other
 //!   contends. A candidate learns the moves from a voter or from a mover
-//!   that ended, and follows them ([`HoldCandidate::moved`]).
+//!   that ended, and follows them ([`HoldCandidate::moved`]). It may start
+//!   again ([`MoveModel::restarts`]): in a new incarnation, it knows the
+//!   moves it had learned, which its worker keeps, and else catches up and
+//!   awaits moves as a voter does.
 //! - **Movers.** Each is the real [`Mover`] of `V` to a set of its own,
 //!   started at any point between rounds, under ballots that compete. A
 //!   mover refused by a larger ballot, or that gave up, moves once more
@@ -39,7 +48,13 @@
 //!
 //! # Properties
 //!
-//! - always: each epoch is acquired by one candidate at most;
+//! - always: each epoch is acquired by one lifetime at most;
+//! - always: a lifetime that holds keeps its epoch, until it releases it or
+//!   gives way, unless no quorum confirmed it for long: no voter counts it
+//!   as over, since none does in this model while it runs;
+//! - always: no voter signs votes for two lifetimes in one epoch, which
+//!   would prove that it lied;
+//! - always: a holder on a set that a move made has the moves to show;
 //! - always: a voter frozen by a move grants and confirms nothing on its
 //!   old set: a holder's confirm during the freeze is refused (`Moving`),
 //!   never a success on `V`;
@@ -55,6 +70,10 @@
 //!   holder's confirm was refused with `Moving`; the holder confirmed its
 //!   epoch on the new set; a new epoch was acquired on the new set; the
 //!   sink refused a certificate of the new set and took one later.
+//!
+//! [`MoveModel::settles`] checks progress: from a state, with no more
+//! faults, every voter up and one candidate that wants the hold, that one
+//! gets it, and the sink takes its effects.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -63,13 +82,18 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Ballot, Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldReply,
-    HoldRequest, HoldVoter, Instance, MoveCertificate, MoveContext, MoveDurable, MoveOutcome,
-    MoveReply, MoveRequest, Mover, Output, PeerMessage, RecoveryAnswer, SignedReply, VoterDurable,
-    VoterRecovery, VoterSet, recovering,
+    HoldRequest, HoldVoter, Holder, Instance, MoveCertificate, MoveContext, MoveDurable,
+    MoveOutcome, MoveReply, MoveRequest, Mover, Output, PeerMessage, RecoveryAnswer, SignedReply,
+    StopReason, VoterDurable, VoterRecovery, VoterSet, recovering,
 };
 use stateright::{Model, Property};
 
 use crate::{MODEL, ModelKey, Mutant, answer};
+
+mod losses;
+mod names;
+mod search;
+mod settle;
 
 /// The recoveries a voter recorded, with the incarnation of each.
 type Recorded = Vec<(WorkerId, u64)>;
@@ -197,13 +221,20 @@ enum Voter {
     Down(VoterDurable, MoveDurable, Vec<WorkerId>),
     /// Back without its state.
     Recovering(VoterRecovery),
+    /// It caught up, and knows by name alone a set that a move made, and
+    /// the set that one grew from.
+    Awaiting {
+        voter: HoldVoter,
+        set: Vec<WorkerId>,
+        from: Vec<WorkerId>,
+    },
 }
 
 impl Voter {
     fn set(&self) -> &[WorkerId] {
         match self {
             Self::Up(_, s) | Self::Down(_, _, s) => s,
-            Self::Recovering(_) => &[],
+            Self::Recovering(_) | Self::Awaiting { .. } => &[],
         }
     }
 
@@ -211,15 +242,15 @@ impl Voter {
         match self {
             Self::Up(v, _) => v.moving(),
             Self::Down(_, m, _) => m,
-            Self::Recovering(_) => &NOTHING,
+            Self::Recovering(_) | Self::Awaiting { .. } => &NOTHING,
         }
     }
 
     fn durable(&self) -> VoterDurable {
         match self {
             Self::Up(v, _) => v.durable(),
-            Self::Down(d, _, _) => *d,
-            Self::Recovering(_) => VoterDurable::default(),
+            Self::Down(d, _, _) => d.clone(),
+            Self::Recovering(_) | Self::Awaiting { .. } => VoterDurable::default(),
         }
     }
 
@@ -231,6 +262,10 @@ impl Voter {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CandidateNode {
     candidate: HoldCandidate,
+    /// It started again, and knows by name alone a set that a move made,
+    /// and the set that one grew from: it asks for the moves, and for
+    /// nothing else.
+    awaits: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
     /// It has taken its round in this model round.
     ticked: bool,
     /// The epochs and sets it sent an effect under, with its
@@ -271,11 +306,24 @@ pub struct World {
     /// The voters without state that do not ask for it yet.
     asleep: BTreeSet<WorkerId>,
     crashed: bool,
+    restarts: u8,
     released: bool,
-    /// The holder of each epoch acquired.
-    pub epochs: BTreeMap<Stamp, WorkerId>,
-    /// Two candidates acquired one epoch.
+    /// The voters that have not caught up yet.
+    newcomers: BTreeSet<WorkerId>,
+    /// The lifetime that acquired each epoch.
+    pub epochs: BTreeMap<Stamp, Holder>,
+    /// Two lifetimes acquired one epoch.
     pub shared: bool,
+    /// The epoch of a holder that ran was declared over.
+    pub ousted: bool,
+    /// A holder on a set that a move made had no moves to show.
+    pub bare: bool,
+    /// Whom each voter signed a vote for, by epoch.
+    signed: BTreeMap<(WorkerId, Stamp), Holder>,
+    /// A voter signed votes for two lifetimes in one epoch.
+    pub lied: bool,
+    /// A voter or a candidate that awaited moves got them.
+    pub heard: bool,
     /// A voter frozen by a move voted on its old set.
     pub frozen_voted: bool,
     /// A voter froze its set for a set of which no quorum ever could vote.
@@ -346,6 +394,10 @@ pub enum Action {
     Forget(WorkerId),
     /// The voters that join begin to recover.
     Wake,
+    /// A voter that joins catches up.
+    CatchUp(WorkerId),
+    /// A candidate starts again.
+    Again(WorkerId),
 }
 
 /// The move model: the sets, the movers, the bounds and the fault budget.
@@ -367,6 +419,10 @@ pub struct MoveModel {
     pub losses: u8,
     /// The voters that join the hold's set start without their state.
     pub joiners_lost: bool,
+    /// They are pinned to nothing at first, and catch up at any time.
+    pub newcomers: bool,
+    /// Restarts of a candidate per run.
+    pub restarts: u8,
     /// A planted bug, or none.
     pub mutant: Mutant,
 }
@@ -387,6 +443,8 @@ impl MoveModel {
             faults,
             losses: 0,
             joiners_lost: false,
+            newcomers: false,
+            restarts: 0,
             mutant: Mutant::None,
         }
     }
@@ -405,7 +463,12 @@ impl MoveModel {
     }
 
     fn config(&self) -> HoldConfig {
-        HoldConfig::new(self.from.iter().copied())
+        Self::config_on(&self.from)
+    }
+
+    /// A candidate's configuration with the voters `set`.
+    fn config_on(set: &[WorkerId]) -> HoldConfig {
+        HoldConfig::new(set.iter().copied())
             .map(|c| {
                 c.with_scheme(MODEL)
                     .with_step(1)
@@ -438,18 +501,27 @@ impl MoveModel {
                 Voter::Up(..) => "",
                 Voter::Down(..) => " down",
                 Voter::Recovering(_) => " recovering",
+                Voter::Awaiting { .. } => " awaiting",
             };
             let holder = d.holder.map(|h| h.worker.to_string()).unwrap_or_default();
             let frozen = if v.moving().frozen() { " frozen" } else { "" };
+            let released = if d.released { " released" } else { "" };
+            let open = d.open_tenures();
+            let open: String = open
+                .iter()
+                .map(|t| format!(" ({}->{})", t.token.epoch, t.holder.worker))
+                .collect();
             out += &format!(
-                " | v{id}{up} {:?} e{}->{holder}{frozen}",
+                " | v{id}{up} {:?} e{}->{holder}{released}{open}{frozen}",
                 v.set(),
                 d.highest.epoch
             );
         }
         for (c, id) in w.candidates.iter().zip(&self.candidates) {
             let h = c.candidate.holding().map(|t| t.epoch);
-            out += &format!(" | c{id} {:?} holds {h:?}", c.candidate.config().voters());
+            let awaits = if c.awaits.is_some() { " awaiting" } else { "" };
+            let set = c.candidate.config().voters();
+            out += &format!(" | c{id}{awaits} {set:?} holds {h:?}");
         }
         for (m, (id, _)) in w.movers.iter().zip(&self.movers) {
             let state = match (&m.mover, m.done) {
@@ -487,7 +559,8 @@ impl MoveModel {
                     msg: Msg::Peer(m),
                 }),
                 Output::Event(HoldEvent::Acquired { token, .. }) => {
-                    if *w.epochs.entry(token).or_insert(from) != from {
+                    let me = w.candidates[i].candidate.lifetime();
+                    if *w.epochs.entry(token).or_insert(me) != me {
                         w.shared = true;
                     }
                     if w.candidates[i].candidate.config().voters() != self.from {
@@ -500,8 +573,18 @@ impl MoveModel {
                     }
                 }
                 Output::Event(HoldEvent::Moving) => w.refused_moving = true,
+                Output::Event(HoldEvent::Stopped {
+                    reason: StopReason::Superseded | StopReason::Behind,
+                    ..
+                }) => w.ousted = true,
                 Output::Event(_) => {}
             }
+        }
+        let c = &w.candidates[i].candidate;
+        if let Some(held) = c.certificate() {
+            let set = c.config().voters();
+            let shows = held.moves.last().is_some_and(|m| m.to == set);
+            w.bare |= set != self.from && !shows;
         }
     }
 
@@ -599,6 +682,9 @@ impl MoveModel {
             Msg::Move(request) => self.move_request(w, from, to, &request),
             Msg::Recover(life, asked) => self.recover(w, from, to, life, asked),
             Msg::Recovery(life, asked, answer) => self.recovered(w, from, to, life, &asked, answer),
+            Msg::MoveReply(MoveReply::Moved { chain }, ..) if self.mover_index(to).is_none() => {
+                self.told(w, from, to, chain);
+            }
             Msg::MoveReply(reply, life, recorded) => {
                 if let Some(m) = self.mover_index(to)
                     && let Some(mover) = w.movers[m].mover.as_mut()
@@ -612,8 +698,7 @@ impl MoveModel {
                 if to == SINK {
                     let _ = w.sink.moved(&chain);
                 } else if let Some(c) = self.candidate_index(to) {
-                    let out = w.candidates[c].candidate.moved(chain);
-                    self.outputs(w, c, out);
+                    self.follow(w, c, from, chain);
                 }
             }
             Msg::Effect(certificate) => self.effect(w, &certificate),
@@ -625,121 +710,6 @@ impl MoveModel {
     fn names(w: &World, v: usize) -> (u64, Recorded) {
         let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
         (w.lives[v], recorded)
-    }
-
-    /// Voter `v` comes back without its state, and asks those of the old
-    /// set, the one it is told of.
-    fn forget(&self, w: &mut World, v: usize) {
-        w.lives[v] += 1;
-        w.recorded[v].clear();
-        let (recovery, ask) = self.recovery(v);
-        self.ask(w, v, &recovery, ask);
-        w.voters[v] = Voter::Recovering(recovery);
-    }
-
-    /// The recovery of voter `v`, told of the old set, and whom it asks.
-    fn recovery(&self, v: usize) -> (VoterRecovery, Vec<WorkerId>) {
-        let faults = self.config().faults();
-        VoterRecovery::start(self.voters[v], self.from.clone(), faults, RESEND)
-    }
-
-    fn ask(&self, w: &mut World, v: usize, recovery: &VoterRecovery, ask: Vec<WorkerId>) {
-        for to in ask {
-            w.net.insert(Envelope {
-                from: self.voters[v],
-                to,
-                msg: Msg::Recover(w.lives[v], recovery.set().to_vec()),
-            });
-        }
-    }
-
-    /// A recovery read at a voter: it records the recovery, and answers.
-    fn recover(&self, w: &mut World, from: WorkerId, to: WorkerId, life: u64, asked: Vec<u64>) {
-        let Some(v) = self.voter_index(to) else {
-            return;
-        };
-        let Voter::Up(voter, set) = &w.voters[v] else {
-            return;
-        };
-        let (durable, mut moving, set) = (voter.durable(), voter.moving().clone(), set.clone());
-        if self.mutant == Mutant::UnreadSeal {
-            moving.sealed = None;
-        }
-        let known = w.recorded[v].entry(from).or_default();
-        *known = (*known).max(life);
-        let answer = RecoveryAnswer {
-            resolved: true,
-            durable,
-            moving,
-            set,
-            recorded: Self::names(w, v).1,
-        };
-        w.net.insert(Envelope {
-            from: to,
-            to: from,
-            msg: Msg::Recovery(life, asked, answer),
-        });
-    }
-
-    /// The answer to a recovery read.
-    fn recovered(
-        &self,
-        w: &mut World,
-        from: WorkerId,
-        to: WorkerId,
-        life: u64,
-        asked: &[WorkerId],
-        answer: RecoveryAnswer,
-    ) {
-        let Some(v) = self.voter_index(to).filter(|&v| w.lives[v] == life) else {
-            return;
-        };
-        let Voter::Recovering(recovery) = &w.voters[v] else {
-            return;
-        };
-        let mut recovery = recovery.clone();
-        let ask = recovery.handle(from, asked, answer, &Instance::default(), MODEL);
-        let Some(done) = recovery.done() else {
-            self.ask(w, v, &recovery, ask);
-            w.voters[v] = Voter::Recovering(recovery);
-            return;
-        };
-        for (worker, inc) in done.recorded.into_iter().chain([(to, life)]) {
-            let known = w.recorded[v].entry(worker).or_default();
-            *known = (*known).max(inc);
-        }
-        let voter = HoldVoter::from_durable(done.durable).with_moving(done.moving);
-        w.voters[v] = Voter::Up(voter, done.set);
-        w.resolved.insert(to);
-        w.recovered = true;
-    }
-
-    /// Whether voter `v` may lose its state: the hold bears one more voter
-    /// without state in each set that counts.
-    fn bears(&self, w: &World, v: WorkerId) -> bool {
-        let faults = self.config().faults();
-        let lost = |set: &[WorkerId]| {
-            let lost =
-                |(voter, id): &(&Voter, &WorkerId)| voter.is_recovering() && set.contains(id);
-            w.voters.iter().zip(&self.voters).filter(lost).count()
-        };
-        let installed = |set: &[WorkerId]| {
-            let on = |(voter, id): &(&Voter, &WorkerId)| voter.set() == set && set.contains(id);
-            w.voters.iter().zip(&self.voters).filter(on).count() >= faults.quorum(set.len())
-        };
-        let moved = w.targets.iter().find(|set| installed(set));
-        let sets: Vec<&Vec<WorkerId>> = match moved {
-            Some(set) => vec![set],
-            None => self
-                .movers
-                .iter()
-                .map(|(_, to)| to)
-                .chain([&self.from])
-                .collect(),
-        };
-        sets.iter()
-            .filter(|set| set.contains(&v))
-            .all(|set| lost(set) < set.len() - faults.quorum(set.len()))
     }
 
     /// A candidate's request at a voter, through the pin check.
@@ -756,7 +726,7 @@ impl MoveModel {
             return;
         };
         let (life, recorded) = Self::names(w, v);
-        if w.voters[v].is_recovering() {
+        if w.voters[v].is_recovering() || matches!(w.voters[v], Voter::Awaiting { .. }) {
             let reply = recovering(&request);
             let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
             w.net.insert(Envelope {
@@ -770,25 +740,26 @@ impl MoveModel {
             return;
         };
         if *pinned != set {
-            // A set that moved to the voter's: it names the moves.
-            let moves = &voter.moving().moves;
-            if let Some(i) = moves.iter().position(|m| m.from == set) {
+            // A set that a move made is named with its moves: the
+            // candidate follows them, or has more of them and installs the
+            // voter.
+            let moves = voter.moving().moves.clone();
+            if !moves.is_empty() {
                 w.net.insert(Envelope {
                     from: to,
                     to: from,
-                    msg: Msg::Moved(moves[i..].to_vec()),
+                    msg: Msg::Moved(moves),
                 });
                 return;
             }
-            // A voter behind the candidate's moves takes them.
-            let known = w.candidates[c].candidate.moves();
-            if known.iter().any(|m| m.from == *pinned) {
+            // One on the first set, or on none, is installed as well.
+            let behind = pinned.is_empty() || *pinned == self.from;
+            let chain = w.candidates[c].candidate.moves().to_vec();
+            if behind && !chain.is_empty() {
                 w.net.insert(Envelope {
                     from,
                     to,
-                    msg: Msg::Move(MoveRequest::Install {
-                        chain: known.to_vec(),
-                    }),
+                    msg: Msg::Move(MoveRequest::Install { chain }),
                 });
             }
             return;
@@ -802,12 +773,18 @@ impl MoveModel {
                 promised: Ballot::default(),
                 ..voter.moving().clone()
             });
-            let reply = answer(Mutant::None, &mut thawed, from, &request);
+            let reply = answer(Mutant::None, &mut thawed, from, &request, false);
             voter.stored(thawed.durable());
             reply
         } else {
-            answer(Mutant::None, voter, from, &request)
+            let (moves, config) = (&voter.moving().moves, self.config());
+            let at = config.instance();
+            let proven = request.proves(from, at, pinned, moves, config.faults(), MODEL);
+            answer(Mutant::None, voter, from, &request, proven)
         };
+        if let HoldReply::Granted { token, holder, .. } = reply {
+            w.lied |= *w.signed.entry((to, token)).or_insert(holder) != holder;
+        }
         if frozen && matches!(reply, HoldReply::Granted { .. }) {
             w.frozen_voted = true;
         }
@@ -837,9 +814,31 @@ impl MoveModel {
             return;
         }
         let resolved = w.resolved.clone();
+        // One that awaits the moves can say that it will vote, and takes an
+        // install; it has nothing to promise, seal or name.
+        if let Voter::Awaiting { voter, .. } = &w.voters[v]
+            && match request {
+                MoveRequest::Look { .. } => true,
+                MoveRequest::Install { chain } => !chain.is_empty(),
+                _ => false,
+            }
+        {
+            let up = Voter::Up(voter.clone(), Vec::new());
+            let awaiting = std::mem::replace(&mut w.voters[v], up);
+            self.move_request(w, from, to, request);
+            match w.voters[v].set().is_empty() {
+                true => w.voters[v] = awaiting,
+                false => w.heard = true,
+            }
+            return;
+        }
         let Voter::Up(voter, set) = &mut w.voters[v] else {
             return;
         };
+        let asks = matches!(request, MoveRequest::Install { chain } if chain.is_empty());
+        if asks && set.is_empty() {
+            return;
+        }
         let key = ModelKey(to);
         let config = self.config();
         let cx = MoveContext {
@@ -868,6 +867,10 @@ impl MoveModel {
                 // An install that leaves the new voter's epochs as they
                 // were.
                 voter.stored(before);
+            } else if self.mutant == Mutant::OneCarried && voter.durable().open.len() > 1 {
+                let mut one = voter.durable();
+                one.open.clear();
+                voter.stored(one);
             }
             if pin != *set {
                 w.moved = true;
@@ -882,7 +885,7 @@ impl MoveModel {
                 w.targets.insert(m.to.clone());
             }
         }
-        if self.mover_index(from).is_some() {
+        if self.mover_index(from).is_some() || asks {
             w.net.insert(Envelope {
                 from: to,
                 to: from,
@@ -956,6 +959,7 @@ impl MoveModel {
                 w.voters[v] = Voter::Recovering(recovery);
             }
         }
+        self.ask_for_moves(w);
     }
 
     /// The first candidate acquires the hold on the old set, with nothing
@@ -978,5 +982,3 @@ impl MoveModel {
         );
     }
 }
-
-mod search;

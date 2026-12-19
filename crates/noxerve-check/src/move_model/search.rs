@@ -30,6 +30,7 @@ impl Model for MoveModel {
                         config.clone(),
                         u32::try_from(rank).expect("few candidates"),
                     ),
+                    awaits: None,
                     ticked: false,
                     acted: BTreeSet::new(),
                 })
@@ -51,9 +52,16 @@ impl Model for MoveModel {
             losses: self.losses,
             asleep: BTreeSet::new(),
             crashed: false,
+            restarts: self.restarts,
             released: false,
+            newcomers: BTreeSet::new(),
             epochs: BTreeMap::new(),
             shared: false,
+            ousted: false,
+            bare: false,
+            signed: BTreeMap::new(),
+            lied: false,
+            heard: false,
             frozen_voted: false,
             frozen_unready: false,
             recovered: false,
@@ -77,8 +85,12 @@ impl Model for MoveModel {
             if self.joiners_lost && !self.from.contains(id) {
                 w.voters[v] = Voter::Recovering(self.recovery(v).0);
                 w.asleep.insert(*id);
-            } else {
-                w.resolved.insert(*id);
+                continue;
+            }
+            w.resolved.insert(*id);
+            if self.newcomers && !self.from.contains(id) {
+                w.voters[v] = Voter::Up(HoldVoter::new(), Vec::new());
+                w.newcomers.insert(*id);
             }
         }
         vec![w]
@@ -134,11 +146,17 @@ impl Model for MoveModel {
         if !w.asleep.is_empty() {
             actions.push(Action::Wake);
         }
+        for &id in &w.newcomers {
+            actions.push(Action::CatchUp(id));
+        }
+        if w.restarts > 0 {
+            actions.extend(self.candidates.iter().map(|&id| Action::Again(id)));
+        }
         let crash = w.faults > 0 && !w.crashed;
         for (v, &id) in w.voters.iter().zip(&self.voters) {
             match v {
                 Voter::Up(..) if crash => actions.push(Action::Crash(id)),
-                Voter::Up(..) | Voter::Recovering(_) => {}
+                Voter::Up(..) | Voter::Recovering(_) | Voter::Awaiting { .. } => {}
                 Voter::Down(..) => actions.push(Action::Restart(id)),
             }
             if w.losses > 0 && matches!(v, Voter::Up(..)) && self.bears(w, id) {
@@ -170,8 +188,10 @@ impl Model for MoveModel {
             Action::Tick(id) => {
                 let c = self.candidate_index(id)?;
                 w.candidates[c].ticked = true;
-                let out = w.candidates[c].candidate.tick();
-                self.outputs(&mut w, c, out);
+                if w.candidates[c].awaits.is_none() {
+                    let out = w.candidates[c].candidate.tick();
+                    self.outputs(&mut w, c, out);
+                }
             }
             Action::TickMover(id) => {
                 let m = self.mover_index(id)?;
@@ -232,13 +252,22 @@ impl Model for MoveModel {
                     self.ask(&mut w, v, &recovery, ask);
                 }
             }
+            Action::CatchUp(id) => {
+                let v = self.voter_index(id)?;
+                self.catch_up(&mut w, v);
+            }
+            Action::Again(id) => {
+                w.restarts -= 1;
+                let c = self.candidate_index(id)?;
+                self.again(&mut w, c);
+            }
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
                 let Voter::Down(d, m, set) = &w.voters[v] else {
                     return None;
                 };
                 w.voters[v] = Voter::Up(
-                    HoldVoter::from_durable(*d).with_moving(m.clone()),
+                    HoldVoter::from_durable(d.clone()).with_moving(m.clone()),
                     set.clone(),
                 );
             }
@@ -249,6 +278,13 @@ impl Model for MoveModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always("each epoch has one holder", |_, w: &World| !w.shared),
+            Property::always("a holder that runs keeps its epoch", |_, w: &World| {
+                !w.ousted
+            }),
+            Property::always("no voter signs two votes in one epoch", |_, w: &World| {
+                !w.lied
+            }),
+            Property::always("a holder has the moves to show", |_, w: &World| !w.bare),
             Property::always("a frozen voter votes on nothing", |_, w: &World| {
                 !w.frozen_voted
             }),
@@ -269,6 +305,7 @@ impl Model for MoveModel {
                 |_, w: &World| !w.sink_unmoved,
             ),
             Property::sometimes("the hold moved", |_, w: &World| w.moved),
+            Property::sometimes("one that awaits moves gets them", |_, w: &World| w.heard),
             Property::sometimes("a voter recovered", |_, w: &World| w.recovered),
             Property::sometimes(
                 "a voter frozen on the old set is installed on the new one",
