@@ -4,119 +4,31 @@
 //! `NOXERVE_SIM_FAILED=<file>` writes the failing seeds to a file;
 //! `NOXERVE_SIM_LOG=<file>` writes the event log of a failing seed.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use noxerve_check::Mutant;
 use noxerve_check::bus::{self, Bus, Params};
 
-/// Seeds that once failed, each with what it found. They run first, on
-/// every change.
-const REGRESSIONS: &[(u64, &str)] = &[
+/// Bugs that the bus once found and still finds: the name of each in
+/// `plants.py`, what it was, and seeds that find it. The seeds run on every
+/// change, and have to pass; CI plants each bug and checks that its seeds
+/// still fail ([`a_planted_bug_is_found`]).
+const ONCE: &[(&str, &str, &[u64])] = &[
     (
-        20804061086,
+        "never-yield",
         "two epoch rounds passed each other's ballots hundreds of times: neither yielded",
+        &[20804061086],
     ),
     (
-        20805005227,
-        "a tenure handed over by a handover begun before healing was taken for one asked after",
-    ),
-    (
-        20804071531,
-        "an attempt took a late handover of an epoch older than one granted before it began",
-    ),
-    (
-        20804118198,
-        "an attempt took a late handover of an epoch older than one granted before it began",
-    ),
-    (
-        20804168415,
-        "a contender released an epoch handed to another at a voter that missed the handover",
-    ),
-    (
-        20804081919,
-        "a contender released an epoch handed to another at a voter that missed the handover",
-    ),
-    (
-        20803111432,
-        "a holder handed the hold to a successor behind the state version",
-    ),
-    (
-        20804007776,
-        "a successor took a handed-over epoch older than one granted meanwhile",
-    ),
-    (
-        20804106868,
-        "a successor took a handed-over epoch older than one granted meanwhile",
-    ),
-    (
-        20804181805,
-        "a successor behind the former holder's state version took the hold",
-    ),
-    (
-        20804015576,
-        "a successor behind the former holder's state version took the hold",
-    ),
-    (
-        20804035065,
-        "a former holder released its successor's epoch at a voter that missed the handover",
-    ),
-    (
-        20804129356,
-        "a former holder released its successor's epoch at a voter that missed the handover",
-    ),
-    (
-        20804182556,
-        "a holder never asked again a voter that had refused its confirm",
-    ),
-    (
-        20804004250,
-        "a holder never asked again a voter that had refused its confirm",
-    ),
-    (
-        20803142292,
+        "heeds-older-refusal",
         "a holder stopped on a refusal of its own older confirm",
+        &[101436, 103484, 106904, 108127],
     ),
     (
-        20803154077,
-        "a holder stopped on a refusal of its own older confirm",
-    ),
-    (
-        20803124072,
-        "a holder stopped on a refusal of its own older confirm",
-    ),
-    (
-        20803019308,
-        "a holder stopped on a newer token from a rival that never won",
-    ),
-    (
-        20803049260,
-        "a holder stopped on a newer token from a rival that never won",
-    ),
-    (
-        20803063639,
-        "a holder stopped on a newer token from a rival that never won",
-    ),
-    (
-        20803187659,
-        "a restarted register writer stored a second value under a tag it had used",
-    ),
-    (
-        20803059406,
-        "a restarted register writer stored a second value under a tag it had used",
-    ),
-    (
-        20803102875,
-        "a restarted register writer stored a second value under a tag it had used",
-    ),
-    (
-        20803163662,
-        "a restarted register client took a reply to its earlier lifetime for its own",
-    ),
-    (
-        20803099951,
+        "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
-    ),
-    (
-        20803149977,
-        "an epoch round took its own epoch for the value when a larger ballot had passed it",
+        &[100164, 100388, 100477, 101930],
     ),
 ];
 
@@ -127,9 +39,8 @@ const MISSED_GRANT: &[u64] = &[43, 44, 62];
 
 #[test]
 fn seeds_pass() {
-    let seeds: Vec<u64> = REGRESSIONS
-        .iter()
-        .map(|&(s, _)| s)
+    let seeds: Vec<u64> = (ONCE.iter())
+        .flat_map(|&(_, _, seeds)| seeds.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
@@ -188,6 +99,47 @@ fn a_seed_gives_the_same_log_every_time() {
     assert!(a == b, "two runs of one seed differ");
     let c = Bus::new(p, 8, true).run().unwrap().log.unwrap();
     assert!(a != c, "two seeds gave the same log");
+}
+
+/// With the bugs of `plants.py` in the code, and the one that
+/// `NOXERVE_PLANTED` names turned on: each of its seeds finds it. If one
+/// does not any more, the test looks for others, names them, and fails.
+#[test]
+#[ignore = "needs the bugs of plants.py in the code"]
+fn a_planted_bug_is_found() {
+    let name = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
+    let finds = |seed| bus::run(Params::for_seed(seed), seed).err();
+    let bug = ONCE.iter().find(|(n, ..)| *n == name);
+    let (_, what, seeds) = bug.expect("a bug with seeds in ONCE");
+    let blind: Vec<u64> = (seeds.iter().copied())
+        .filter(|&s| finds(s).is_none())
+        .collect();
+    if blind.is_empty() {
+        return;
+    }
+    let range = bus::seeds(100_000..120_000);
+    let next = AtomicU64::new(range.start);
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            s.spawn(|| {
+                while found.lock().unwrap().len() < 4 {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= range.end {
+                        break;
+                    }
+                    if let Some(e) = finds(seed) {
+                        found.lock().unwrap().push((seed, e));
+                    }
+                }
+            });
+        }
+    });
+    let found = found.into_inner().unwrap();
+    let ran = next.into_inner().min(range.end) - range.start;
+    panic!(
+        "{name} ({what}): seeds {blind:?} do not find it; of {ran} others, these do: {found:#?}"
+    );
 }
 
 #[test]

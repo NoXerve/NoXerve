@@ -5,8 +5,11 @@
 # Every change already runs the models at a smaller budget and a fixed set
 # of seeds in the tests of ci.yml; these checks have a workflow of their
 # own so that their status badge shows them alone. A failing seed
-# reproduces with NOXERVE_SIM_SEEDS=<seed>..<seed + 1>; add it to the
-# regressions in crates/noxerve-check/tests/bus.rs.
+# reproduces with NOXERVE_SIM_SEEDS=<seed>..<seed + 1>. Once its bug is
+# fixed, write a test that finds it for sure, and name both in
+# crates/noxerve-check/plants.py: one job plants each bug again and checks
+# that its test finds it, and so do the seeds kept in
+# crates/noxerve-check/tests/bus.rs.
 name: Protocol checks
 
 on:
@@ -35,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, epoch model, register model, joins, calls, planted bugs, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -82,6 +85,25 @@ jobs:
           echo "seeds $start..$(( start + 20000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 20000 ))" \
             cargo test --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
+      - name: Every bug planted again is found, by its test and by its seeds
+        if: ${{ matrix.check == 'planted bugs' }}
+        run: |
+          python3 crates/noxerve-check/plants.py
+          cargo test --release --locked -p noxerve-replication --lib --no-run
+          cargo test --release --locked -p noxerve-check --test bus --no-run
+          python3 crates/noxerve-check/plants.py --tests > tests.txt
+          blind=
+          while read -r bug test; do
+            echo "== $bug: $test"
+            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-replication --lib \
+              "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
+          done < tests.txt
+          for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
+            echo "== $bug"
+            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test bus \
+              a_planted_bug_is_found -- --ignored --exact || blind="$blind seeds($bug)"
+          done
+          [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
       - name: Simulation bus, 50,000 seeds
         if: ${{ startsWith(matrix.check, 'seeds') }}
         # Seeds of this night and shard: day number × 10⁶ + shard × 50,000.
