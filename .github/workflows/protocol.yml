@@ -81,6 +81,11 @@ jobs:
           while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
           trap "kill $!" EXIT
           /usr/bin/time -v cargo test --release --locked -p noxerve-check --test reconcile_model -- --nocapture --test-threads 1
+      - name: Bursts of up to 1,000 joining workers, and what reconciliation sends
+        if: ${{ matrix.check == 'reconcile model' }}
+        env:
+          NOXERVE_BURSTS: full
+        run: cargo test --release --locked -p noxerve-replication --test reconcile_bursts --test reconcile_costs -- --nocapture --test-threads 1
       - name: Joins, every order of events with a cut link or a crash, and a million random orders
         if: ${{ matrix.check == 'joins' }}
         env:

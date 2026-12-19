@@ -51,7 +51,9 @@ pub enum Cover {
     /// A copy that takes the range from it may lack them too. This ends
     /// once it holds all that a copy holds which answers `Yes`.
     MayLack,
-    /// It does.
+    /// It does, and knows of nothing that it may lack. A write that only
+    /// members held which are gone may be missing all the same, if the copy
+    /// that ended a doubt was away when it was made.
     Yes,
 }
 
@@ -71,10 +73,11 @@ pub struct Reply<N, I> {
 pub enum Message<N, I> {
     /// Asks whether the receiver holds in this range what has this digest.
     /// It says nothing if it does, so this is all that two equal copies
-    /// send, unless the sender names a range here: the first it does not
-    /// cover, or may lack items of. An equal copy that is sure of names
-    /// there says so.
-    Compare(Range<N>, Digest, Option<Range<N>>),
+    /// send, unless the sender names ranges here that it does not cover, or
+    /// may lack items of. An equal copy that is sure of names there says
+    /// so. At most [`Limits::parts`](super::Limits::parts) of them, and none
+    /// only if it is sure of the whole range.
+    Compare(Range<N>, Digest, Vec<Range<N>>),
     /// Questions. An asker has one under way with each copy.
     Question(Vec<Ask<N, I>>),
     /// Answers.
@@ -114,7 +117,7 @@ impl<N: Name, I: Item<N>> Message<N, I> {
     pub fn weight(&self) -> u64 {
         match self {
             Message::Compare(range, _, unsure) => {
-                let unsure = unsure.as_ref().map_or(0, Range::weight);
+                let unsure: u64 = unsure.iter().map(Range::weight).sum();
                 ENTRY + range.weight() + Digest::WEIGHT + unsure
             }
             Message::Question(asks) => asks

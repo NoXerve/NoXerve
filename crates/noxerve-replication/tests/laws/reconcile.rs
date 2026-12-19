@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use noxerve_machine::law;
+use noxerve_machine::{Machine, law};
 use noxerve_placement::balance::Rng;
 use noxerve_replication::reconcile::{
     Ask, Body, Claim, Content, Cover, Digest, Input, Limits, Message, Output, Range, Ranges, Reply,
@@ -262,6 +262,67 @@ proptest! {
         }
     }
 
+    /// A doubt ends name by name: of copies that are sure of some ranges
+    /// each, all become sure of what any of them was sure of, by comparisons
+    /// alone, also if a comparison can't name all the ranges in doubt. Then
+    /// they send no more than copies without a doubt.
+    #[test]
+    fn a_doubt_ends_wherever_another_copy_is_sure(
+        sure in prop::collection::vec(
+            prop::collection::vec((0..NAMES, 1..NAMES / 4), 0..20), 2..5),
+        limits in limits(),
+        seed: u64,
+    ) {
+        let mut rng = Rng::new(seed);
+        let mut net = Net::default();
+        let mut any = Ranges::none();
+        let mut most = 0;
+        for (id, sure) in (1..).zip(&sure) {
+            let mut copy = Copy::joining(limits);
+            copy.step(Input::CatchUp(vec![9]), &mut Vec::new());
+            for &(from, len) in sure {
+                let range = Range::new(Some(from), Some(from + len));
+                any.insert(range.clone());
+                let reply = Reply { range, body: Body::Equal, covers: Cover::Yes };
+                let answer = Message::Answer(vec![reply]);
+                copy.step(Input::Received(9, answer), &mut Vec::new());
+            }
+            copy.step(Input::Left(9), &mut Vec::new());
+            most = most.max(copy.doubtful().len());
+            net.add(id, copy);
+        }
+        let ids = net.ids();
+        // Each range in doubt is named once in so many comparisons with the
+        // same copy, and a message may hold one answer only.
+        let turns = most.div_ceil(limits.parts) * ids.len() * 21;
+        let mut frames = 0;
+        for turn in 0..=turns {
+            frames = net.sent.frames;
+            for &a in &ids {
+                for &b in ids.iter().filter(|b| **b != a) {
+                    net.compare(a, b, false);
+                    net.run(&mut rng);
+                }
+            }
+            let one = |c: &Copy| c.doubtful() == net.copies[&1].doubtful();
+            if turn + 1 < turns && net.copies.values().all(one) {
+                break;
+            }
+        }
+        let rest = any.missing(&Range::all());
+        for copy in net.copies.values() {
+            prop_assert_eq!(copy.doubtful().iter().cloned().collect::<Vec<_>>(), rest.clone());
+        }
+        for &a in &ids {
+            for &b in ids.iter().filter(|b| **b != a) {
+                net.compare(a, b, false);
+            }
+        }
+        frames = net.sent.frames.max(frames);
+        net.run(&mut rng);
+        prop_assert_eq!(net.sent.frames, frames);
+    }
+
     /// Both get the join: whoever compares, and also when both do at once.
     #[test]
     fn a_comparison_ends_with_the_join_in_both(
@@ -368,7 +429,7 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
         covers,
     });
     prop_oneof![
-        (range(), digest(), prop::option::of(range()))
+        (range(), digest(), prop::collection::vec(range(), 0..3))
             .prop_map(|(r, d, unsure)| Message::Compare(r, d, unsure)),
         prop::collection::vec(ask, 0..3).prop_map(Message::Question),
         prop::collection::vec(reply, 0..3).prop_map(Message::Answer),

@@ -37,7 +37,8 @@ pub enum Input<N, I> {
     Compare {
         /// The other worker.
         with: WorkerId,
-        /// The range.
+        /// The range. The same for every comparison with this worker, or a
+        /// doubt that has more ranges than one message names may stay.
         range: Range<N>,
         /// The two copies are known to differ there, so it asks at once.
         differs: bool,
@@ -67,16 +68,23 @@ pub enum Output<N, I> {
     /// This wait fails: the worker is degraded or stops.
     Unavailable(u64),
     /// The copy covers names of which it may lack items that the group held.
-    /// The program must hear of it. Given once, at the first of them, and
+    /// The program must hear of it. Not given for what nobody knows of: a
+    /// write that only members held that are gone, when a member listed for
+    /// this copy never had it. Given once, at the first of them, and
     /// before any wait for them ends. Reads go on as usual: the program
     /// waits for the members that are gone to return, until
     /// [`Output::LacksNothing`], or goes on and accepts that entries may be
     /// missing.
     MayLack(Cause),
     /// After [`Output::MayLack`]: the copy now holds all that a copy holds
-    /// which lacks nothing, such as that of a member that returned. Given
-    /// once.
+    /// which is not in doubt, such as that of a member that returned. Given
+    /// once. A write may still be missing that this other copy never had:
+    /// one made while the member was away, and held only by members that
+    /// are gone now. No copy that is left knows of such a write.
     LacksNothing,
+    /// This worker's answer makes no sense, so the link to it must be closed.
+    /// What was asked of it stays asked until [`Input::Closed`] says so.
+    Broken(WorkerId),
     /// The copy is whole. Given once, to a copy that did not start so.
     Whole,
 }
@@ -165,6 +173,9 @@ where
     covered: Ranges<N>,
     /// The covered names of which it may lack items.
     doubtful: Ranges<N>,
+    /// Per other copy, where the last range starts that a comparison with it
+    /// named of those this copy is not sure of, while one can't name all.
+    named: BTreeMap<WorkerId, Option<N>>,
     /// Its program heard of them, and not yet that they are none.
     told: bool,
     phase: Phase,
@@ -206,6 +217,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             },
             covered: Ranges::none(),
             doubtful: Ranges::none(),
+            named: BTreeMap::new(),
             told: false,
             phase: Phase::Waiting,
             view: BTreeSet::new(),
@@ -266,6 +278,25 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             sure.remove(&r);
         }
         sure
+    }
+
+    /// Names of `range` that it is not sure of, for a comparison with `with`:
+    /// as many ranges as one message names. The next comparison with the same
+    /// copy goes on after the last of them, so that it hears of each in turn,
+    /// whatever others are compared with in between.
+    fn unsure(&mut self, with: WorkerId, range: &Range<N>) -> Vec<Range<N>> {
+        let mut unsure = self.sure(range).missing(range);
+        let last = self.named.remove(&with);
+        if unsure.len() > self.limits.parts {
+            if let Some(last) = last {
+                let next = unsure.partition_point(|r| r.from <= last) % unsure.len();
+                unsure.rotate_left(next);
+            }
+            unsure.truncate(self.limits.parts);
+            let last = unsure.last().and_then(|r| r.from.clone());
+            self.named.insert(with, last);
+        }
+        unsure
     }
 
     /// Covers `range`, as a copy covered it that this one took it from. What
@@ -480,15 +511,15 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     }
 
     /// The parts of `range` that an answer named, if they are in order.
-    fn parts_of(range: &Range<N>, parts: Vec<(Option<N>, Digest)>) -> Option<Vec<Task<N>>> {
+    fn parts_of(range: &Range<N>, parts: &[(Option<N>, Digest)]) -> Option<Vec<Task<N>>> {
         let mut tasks: Vec<Task<N>> = Vec::with_capacity(parts.len());
-        for (at, (from, digest)) in parts.into_iter().enumerate() {
-            let from = if at == 0 { range.from.clone() } else { from };
+        for (at, (from, digest)) in parts.iter().enumerate() {
+            let from = if at == 0 { &range.from } else { from }.clone();
             if let Some(last) = tasks.last_mut() {
                 last.range.to = Some(from.clone()?);
             }
             let part = Range::new(from, range.to.clone());
-            tasks.push(Task::new(part, Some(digest)));
+            tasks.push(Task::new(part, Some(*digest)));
         }
         let placed = |t: &Task<N>| !t.range.is_empty() && range.covers(&t.range);
         (!tasks.is_empty() && tasks.iter().all(placed)).then_some(tasks)
@@ -511,6 +542,16 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             covers,
         } in replies
         {
+            let parts = match &body {
+                Body::Parts(parts) => {
+                    let Some(parts) = Self::parts_of(&range, parts) else {
+                        out.push(Output::Broken(from));
+                        break;
+                    };
+                    parts
+                }
+                _ => Vec::new(),
+            };
             self.answered(from, &range, body == Body::Later);
             match body {
                 Body::Later => continue,
@@ -530,10 +571,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                         }
                     }
                 }
-                Body::Parts(parts) => {
-                    let Some(parts) = Self::parts_of(&range, parts) else {
-                        continue;
-                    };
+                Body::Parts(_) => {
                     // The first of them is asked first: what is left to ask
                     // stays small.
                     for part in parts.into_iter().rev() {
@@ -738,20 +776,28 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         match message {
             Message::Compare(range, digest, unsure) => {
                 if self.content.digest(&range) == digest {
-                    let Some(unsure) = unsure else {
+                    if unsure.is_empty() {
                         self.cover(range, Cover::Yes, || Cause::Source(from), out);
                         return;
-                    };
-                    let sure = self.sure(&unsure.meet(&range));
-                    let replies: Vec<_> = sure
-                        .iter()
-                        .take(self.limits.parts)
-                        .map(|r| Reply {
-                            range: r.clone(),
-                            body: Body::Equal,
-                            covers: Cover::Yes,
-                        })
-                        .collect();
+                    }
+                    // Each of them is news to the sender, so what does not
+                    // fit one message comes after a later comparison.
+                    let mut room = self.limits.piece;
+                    let mut replies: Vec<Reply<N, I>> = Vec::new();
+                    for u in &unsure {
+                        for r in self.sure(&u.meet(&range)).iter() {
+                            let weight = ENTRY + r.weight();
+                            if weight > room && !replies.is_empty() {
+                                break;
+                            }
+                            room = room.saturating_sub(weight);
+                            replies.push(Reply {
+                                range: r.clone(),
+                                body: Body::Equal,
+                                covers: Cover::Yes,
+                            });
+                        }
+                    }
                     if !replies.is_empty() {
                         out.push(Output::Send(from, Message::Answer(replies)));
                     }
@@ -791,8 +837,14 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
     fn step(&mut self, input: Input<N, I>, out: &mut Vec<Output<N, I>>) {
         let mut changed = Vec::new();
         match input {
-            Input::Need(id, _) if self.stopped || self.degraded => {
-                out.push(Output::Unavailable(id));
+            Input::Need(id, range) if self.stopped || self.degraded => {
+                // Cut off from all others, it still has what it covers.
+                let covered = !self.stopped && self.covered.covers(&range);
+                out.push(if covered {
+                    Output::Covered(id)
+                } else {
+                    Output::Unavailable(id)
+                });
             }
             _ if self.stopped => return,
             Input::Join(name, item) => self.take(vec![(name, item)], &mut changed),
@@ -815,6 +867,7 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
             }
             Input::Left(w) => {
                 self.view.remove(&w);
+                self.named.remove(&w);
                 self.close(w);
                 if let Some(at) = self.sources.iter().position(|s| *s == w) {
                     self.gone.push(self.sources.remove(at));
@@ -843,7 +896,7 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
                         peer.tasks.push_back(Task::new(range, None));
                     } else {
                         let digest = self.content.digest(&range);
-                        let unsure = self.sure(&range).missing(&range).into_iter().next();
+                        let unsure = self.unsure(with, &range);
                         let compare = Message::Compare(range, digest, unsure);
                         out.push(Output::Send(with, compare));
                     }

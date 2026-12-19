@@ -25,7 +25,8 @@
 //! - always: what its program writes is newer than what the group held;
 //! - in every state where nothing more can happen: every joining worker is
 //!   whole, no program waits, all copies hold the same, with nothing dead
-//!   alive again, and none may lack items if one lacks nothing;
+//!   alive again, and none is in doubt of a name that another one is sure
+//!   of;
 //! - sometimes: a source keeps a question for later, a copy says that it
 //!   may lack items and that it lacks nothing any more, and a program
 //!   writes (the model is not vacuous).
@@ -52,6 +53,8 @@ pub enum ReconcileMutant {
     FalseCover,
     /// A copy that may lack items does not tell those that take them from it.
     DoubtUnsaid,
+    /// A comparison names the first range in doubt alone, every time.
+    FirstDoubtOnly,
     /// A member that returned says that it may lack items too.
     ReturnDoubted,
     /// A worker takes what it asked of a source as covered when that source
@@ -190,6 +193,17 @@ pub enum Action {
     Compare(WorkerId, WorkerId),
 }
 
+/// A worker that is sure of a part of the names alone.
+#[derive(Clone, Debug)]
+pub struct Partly {
+    /// The worker.
+    pub id: WorkerId,
+    /// The ranges it is sure of. It may lack items of all others.
+    pub sure: Vec<Range<u64>>,
+    /// What it holds.
+    pub items: Vec<(u64, Record)>,
+}
+
 /// The model's bounds.
 #[derive(Clone, Debug)]
 pub struct ReconcileModel {
@@ -197,6 +211,8 @@ pub struct ReconcileModel {
     pub whole: Vec<(WorkerId, Vec<(u64, Record)>)>,
     /// The workers that join, with the members listed for each, best first.
     pub joining: Vec<(WorkerId, Vec<WorkerId>)>,
+    /// Workers that joined before, and whose sources were gone by then.
+    pub partly: Vec<Partly>,
     /// Links that close, and whole workers that crash.
     pub faults: u8,
     /// A whole worker does not crash, but is cut off and returns.
@@ -281,7 +297,13 @@ impl ReconcileModel {
                 Message::Answer(replies)
             }
             Message::Compare(range, digest, _) if doubted => {
-                Message::Compare(range, digest, Some(Range::all()))
+                Message::Compare(range, digest, vec![Range::all()])
+            }
+            Message::Compare(range, digest, mut unsure)
+                if self.mutant == ReconcileMutant::FirstDoubtOnly =>
+            {
+                unsure.truncate(1);
+                Message::Compare(range, digest, unsure)
             }
             m => m,
         }
@@ -329,6 +351,8 @@ impl ReconcileModel {
                     w.doubt_ended = true;
                 }
                 Output::Covered(name) => self.write(w, id, name),
+                // Every copy here follows the protocol.
+                Output::Broken(from) => panic!("{id} takes an answer of {from} for a bad one"),
                 Output::Unavailable(_) | Output::Whole => {}
             }
         }
@@ -425,6 +449,27 @@ impl Model for ReconcileModel {
                 let record = self.record(r);
                 self.step(&mut w, *id, Input::Join(*name, record));
             }
+        }
+        for Partly { id, sure, items } in &self.partly {
+            let mut copy = Copy::joining(limits());
+            let replies = sure.iter().map(|range| Reply {
+                range: range.clone(),
+                body: Body::Equal,
+                covers: Cover::Yes,
+            });
+            let mut before = vec![Input::CatchUp(vec![0])];
+            before.push(Input::Received(0, Message::Answer(replies.collect())));
+            before.extend(items.iter().map(|(n, r)| Input::Join(*n, self.record(r))));
+            before.push(Input::Left(0));
+            for input in before {
+                copy.step(input, &mut Vec::new());
+            }
+            let may_lack = !copy.doubtful().is_empty();
+            let node = Node {
+                may_lack,
+                ..node(copy, false)
+            };
+            w.nodes.insert(*id, node);
         }
         for (id, _) in &self.joining {
             w.nodes.insert(*id, node(Copy::joining(limits()), true));
@@ -575,10 +620,14 @@ impl Model for ReconcileModel {
             Property::always("all copies end with the same", |m, w: &World| {
                 m.compare.is_none() || w.agrees() || !m.is_over(w)
             }),
-            Property::always("no doubt outlasts a copy without one", |m, w: &World| {
-                let sure = |n: &Node| n.copy.covers(&Range::all()) == Cover::Yes && !n.may_lack;
-                let one = m.compare.is_some() && w.nodes.values().any(sure);
-                !one || w.nodes.values().all(sure) || !m.is_over(w)
+            Property::always("no doubt outlasts a copy without it", |m, w: &World| {
+                let mut nodes = w.nodes.values();
+                let Some(first) = nodes.next().filter(|_| m.compare.is_some()) else {
+                    return true;
+                };
+                let told = |n: &Node| n.may_lack != n.copy.doubtful().is_empty();
+                let same = |n: &Node| n.copy.doubtful() == first.copy.doubtful() && told(n);
+                (told(first) && nodes.all(same)) || !m.is_over(w)
             }),
             Property::sometimes("a doubt ends", |_, w: &World| w.doubt_ended),
             Property::sometimes("a source keeps a question", |_, w: &World| w.kept_for_later),

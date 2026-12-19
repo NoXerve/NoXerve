@@ -1,7 +1,7 @@
 //! Model checks of reconciliation with Stateright, over the real state
 //! machine: every order of every message between whole copies that compare,
 //! and between joining workers and their sources, with closed links,
-//! crashes and writes; and nine planted bugs, each of which must be found
+//! crashes and writes; and ten planted bugs, each of which must be found
 //! by the property that names its harm.
 //!
 //! `NOXERVE_MODEL_FAULTS` at 1 or more (the nightly run) adds a fault to the
@@ -10,7 +10,10 @@
 
 use std::time::Instant;
 
-use noxerve_check::reconcile_model::{Action, ReconcileModel, ReconcileMutant, World, alive, dead};
+use noxerve_check::reconcile_model::{
+    Action, Partly, ReconcileModel, ReconcileMutant, World, alive, dead,
+};
+use noxerve_replication::reconcile::Range;
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 const SAFETY: [&str; 7] = [
@@ -20,7 +23,7 @@ const SAFETY: [&str; 7] = [
     "every joining worker ends whole",
     "no program waits for ever",
     "all copies end with the same",
-    "no doubt outlasts a copy without one",
+    "no doubt outlasts a copy without it",
 ];
 
 const KEPT: &str = "a source keeps a question";
@@ -105,6 +108,7 @@ fn comparing(differs: bool) -> ReconcileModel {
             (3, vec![(2, alive(2))]),
         ],
         joining: vec![],
+        partly: vec![],
         faults: 0,
         returns: false,
         writes: 0,
@@ -126,6 +130,7 @@ fn joining(two: bool, faults: u8, writes: u8) -> ReconcileModel {
             (2, vec![(1, alive(2)), (2, alive(1)), (3, alive(1))]),
         ],
         joining,
+        partly: vec![],
         faults,
         returns: false,
         writes,
@@ -180,6 +185,33 @@ fn a_member_that_returns_ends_every_doubt() {
     holds("a member returns", returning(true), &[MAY_LACK, DOUBT_ENDS]);
 }
 
+/// Three workers whose sources were gone before they had taken everything:
+/// each is sure of other names, the first of names between two doubts, and
+/// nobody is sure of the first name.
+fn partly_in_doubt() -> ReconcileModel {
+    let partly = |id, (from, to), items| Partly {
+        id,
+        sure: vec![Range::new(from, to)],
+        items,
+    };
+    let (two, three) = ((2, alive(1)), (3, alive(1)));
+    let mut m = comparing(false);
+    m.whole.clear();
+    m.partly = vec![
+        partly(4, (Some(2), Some(3)), vec![two.clone()]),
+        partly(5, (Some(2), None), vec![two, three.clone()]),
+        partly(6, (Some(3), Some(4)), vec![three]),
+    ];
+    m
+}
+
+#[test]
+fn a_doubt_ends_name_by_name() {
+    let mut m = partly_in_doubt();
+    m.faults = 1 + more_faults();
+    holds("partly in doubt, a closed link", m, &[]);
+}
+
 #[test]
 fn every_planted_bug_is_found() {
     use ReconcileMutant::*;
@@ -204,9 +236,14 @@ fn every_planted_bug_is_found() {
         "a covered name lacks nothing old",
     );
     finds(
+        partly_in_doubt(),
+        FirstDoubtOnly,
+        "no doubt outlasts a copy without it",
+    );
+    finds(
         returning(false),
         ReturnDoubted,
-        "no doubt outlasts a copy without one",
+        "no doubt outlasts a copy without it",
     );
     finds(
         joining(true, 2, 0),

@@ -126,6 +126,18 @@ impl Net {
         true
     }
 
+    /// Delivers all that is under way, but nothing that is sent meanwhile:
+    /// one way across every link. Returns whether there was anything.
+    pub fn deliver_all(&mut self) -> bool {
+        let links = std::mem::take(&mut self.links);
+        for (&(from, to), queue) in &links {
+            for message in queue {
+                self.step(to, Input::Received(from, message.clone()));
+            }
+        }
+        !links.is_empty()
+    }
+
     /// Closes the link between two workers, with what was on it.
     pub fn close(&mut self, a: WorkerId, b: WorkerId) {
         for (x, y) in [(a, b), (b, a)] {

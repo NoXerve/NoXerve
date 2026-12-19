@@ -242,7 +242,7 @@ fn kept_questions_are_bounded() {
 }
 
 /// A wait ends when its name is covered, and fails when the worker is
-/// degraded or stops.
+/// degraded or stops. What is covered is read while degraded too.
 #[test]
 fn waits_end_by_events() {
     let mut new = Copy::joining(Limits::default());
@@ -273,7 +273,7 @@ fn waits_end_by_events() {
     assert!(step(&mut new, Input::Degraded(true)).contains(&Output::Unavailable(3)));
     assert_eq!(
         step(&mut new, Input::Need(4, Range::one(5))),
-        [Output::Unavailable(4)]
+        [Output::Covered(4)]
     );
     step(&mut new, Input::Degraded(false));
     step(&mut new, Input::Need(5, Range::one(6)));
@@ -399,6 +399,156 @@ fn equal_copies_end_a_doubt_with_one_message_more() {
     let out = step(&mut a, Input::Received(2, message.clone()));
     assert_eq!(out, [Output::LacksNothing]);
     assert_eq!(compare(&mut a, &mut b), []);
+}
+
+/// A copy that holds nothing and is sure of these ranges alone: it took them
+/// from member 9, which was gone before it gave the rest.
+fn partly_sure(limits: Limits, sure: &[Range<u64>]) -> Copy {
+    let mut copy = Copy::joining(limits);
+    step(&mut copy, Input::CatchUp(vec![9]));
+    let replies = sure.iter().map(|r| Reply {
+        range: r.clone(),
+        body: Body::Equal,
+        covers: Cover::Yes,
+    });
+    step(
+        &mut copy,
+        Input::Received(9, Message::Answer(replies.collect())),
+    );
+    step(&mut copy, Input::Left(9));
+    assert!(copy.is_whole());
+    copy
+}
+
+/// `a` (worker 1) compares with `b` (worker 2), and all that follows.
+fn compared(a: &mut Copy, b: &mut Copy) -> usize {
+    compared_with(2, a, b)
+}
+
+/// The same, where `b` is worker `id`.
+fn compared_with(id: u64, a: &mut Copy, b: &mut Copy) -> usize {
+    let start = Input::Compare {
+        with: id,
+        range: Range::all(),
+        differs: false,
+    };
+    let mut frames = 0;
+    let (mut to_b, mut to_a) = (step(a, start), Vec::new());
+    while !to_b.is_empty() || !to_a.is_empty() {
+        let mut sent = |out: Vec<Output<u64, Write>>, by| {
+            let messages = out.into_iter().filter_map(|o| match o {
+                Output::Send(_, m) => Some(Input::Received(by, m)),
+                _ => None,
+            });
+            let messages: Vec<_> = messages.collect();
+            frames += messages.len();
+            messages
+        };
+        for m in sent(std::mem::take(&mut to_b), 1) {
+            to_a.extend(step(b, m));
+        }
+        for m in sent(std::mem::take(&mut to_a), id) {
+            to_b.extend(step(a, m));
+        }
+    }
+    frames
+}
+
+/// A copy in doubt of two stretches hears of the second, though the other
+/// is in doubt of the first as well.
+#[test]
+fn a_doubt_in_two_stretches_ends_where_the_other_is_sure() {
+    let r = |a, b| Range::new(Some(a), Some(b));
+    let limits = Limits::default();
+    let mut a = partly_sure(limits, &[r(2, 3)]);
+    let mut b = partly_sure(limits, &[Range::new(Some(2), None)]);
+    for _ in 0..3 {
+        compared(&mut a, &mut b);
+    }
+    assert_eq!(a.covers(&Range::new(Some(2), None)), Cover::Yes);
+    assert_eq!(a.covers(&Range::one(1)), Cover::MayLack);
+}
+
+/// More ranges in doubt than one comparison names are named in turn to each
+/// other copy, whatever the order in which it compares with them.
+#[test]
+fn each_copy_hears_of_every_range_in_doubt() {
+    let limits = Limits {
+        parts: 2,
+        ..Limits::default()
+    };
+    let halves = [[2, 4], [6, 8]];
+    for (second, third) in [(0, 1), (1, 0)] {
+        let range = |from, to| Range::new(from, Some(to));
+        let sure = [range(None, 2), Range::one(3), Range::one(5), Range::one(7)];
+        let mut a = partly_sure(limits, &sure);
+        let mut b = partly_sure(limits, &halves[second].map(Range::one));
+        let mut c = partly_sure(limits, &halves[third].map(Range::one));
+        for _ in 0..4 {
+            compared_with(2, &mut a, &mut b);
+            compared_with(3, &mut a, &mut c);
+        }
+        assert_eq!(a.covers(&range(None, 9)), Cover::Yes);
+    }
+}
+
+/// A known limit: member 2 is away while member 1 writes, worker 4 joins
+/// with 1 alone as its source, and 1 is gone before it gave anything. 2
+/// returns, and ends the doubt, as it was in none itself. The write is lost,
+/// and no copy that is left knows of it.
+#[test]
+fn a_write_that_only_lost_members_held_is_missing_without_a_doubt() {
+    let mut written = Copy::founded(Limits::default());
+    step(&mut written, Input::Join(5, write(1)));
+    let mut returned = Copy::founded(Limits::default());
+    let mut new = Copy::joining(Limits::default());
+    step(&mut new, Input::CatchUp(vec![1]));
+    drop(written);
+    let out = step(&mut new, Input::Left(1));
+    assert!(out.contains(&Output::MayLack(Cause::Gone(vec![1]))));
+    compared(&mut new, &mut returned);
+    assert_eq!(new.covers(&Range::all()), Cover::Yes);
+    assert!(new.content().get(&5).is_none());
+}
+
+/// A worker that is cut off still reads what its copy covers.
+#[test]
+fn a_degraded_worker_reads_what_it_covers() {
+    let mut whole = Copy::founded(Limits::default());
+    step(&mut whole, Input::Degraded(true));
+    let out = step(&mut whole, Input::Need(1, Range::all()));
+    assert_eq!(out, [Output::Covered(1)]);
+
+    let mut new = Copy::joining(Limits::default());
+    step(&mut new, Input::CatchUp(vec![9]));
+    let reply = Reply {
+        range: Range::one(5),
+        body: Body::Equal,
+        covers: Cover::Yes,
+    };
+    step(&mut new, Input::Received(9, Message::Answer(vec![reply])));
+    step(&mut new, Input::Degraded(true));
+    let out = step(&mut new, Input::Need(1, Range::one(5)));
+    assert_eq!(out, [Output::Covered(1)]);
+    let out = step(&mut new, Input::Need(2, Range::one(6)));
+    assert_eq!(out, [Output::Unavailable(2)]);
+}
+
+/// An answer that makes no sense loses no range: once its link is closed,
+/// another source is asked.
+#[test]
+fn a_bad_answer_loses_no_range() {
+    let mut new = Copy::joining(Limits::default());
+    step(&mut new, Input::CatchUp(vec![9, 8]));
+    let bad = Reply {
+        range: Range::all(),
+        body: Body::Parts(vec![]),
+        covers: Cover::Yes,
+    };
+    step(&mut new, Input::Received(9, Message::Answer(vec![bad])));
+    let out = step(&mut new, Input::Closed(9));
+    let asks = |o: &Output<u64, Write>| matches!(o, Output::Send(8, Message::Question(_)));
+    assert!(out.iter().any(asks), "{out:?}");
 }
 
 /// What the tree adds to each item is its hash and its weight, and 1/16 of

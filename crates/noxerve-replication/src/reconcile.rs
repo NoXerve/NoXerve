@@ -26,10 +26,13 @@
 //!   covers `R`; covered ranges join by union ([`Ranges`]), and the copy is
 //!   **whole** once they are all names. The copy of the worker that founded
 //!   the group is whole.
-//! - **A doubt ends.** A copy that may lack items of names it covers (see
-//!   below) lacks nothing once it compared with a copy that lacks nothing
-//!   there. Its program hears of the doubt once, and once of its end,
-//!   however many others join or leave.
+//! - **A doubt ends.** A copy may be in doubt of names it covers (see
+//!   below): it may lack items there. This ends name by name, once it
+//!   compared with a copy that covers the name without a doubt, whatever
+//!   else either is in doubt of. One comparison speaks of up to
+//!   [`Limits::parts`] ranges in doubt, and the next one with the same copy
+//!   goes on after them. The program hears of the doubt once, and once of
+//!   the end of all of it, however many others join or leave.
 //! - **Both get the join.** A comparison of the copies `x` and `y`, while
 //!   nobody writes to either, ends with `x ⊔ y` in both.
 //! - **Bounded.** A message weighs at most [`Limits::piece`], unless it
@@ -46,8 +49,18 @@
 //! each with the digest of what it holds there, or with the items
 //! themselves if they are few. The other copy answers with the items that
 //! are lacking, or with the digests of the parts it cut the range into. An
-//! **answer is a fact** about the copy that gave it, true whatever was
-//! asked: one that comes late, twice or unasked does no harm.
+//! **answer is a fact** about the copy that gave it: one that comes late,
+//! twice or unasked does no harm, whatever the asker did since. Two kinds,
+//! [`Body::Equal`] and [`Body::Lacks`], speak of what the asker claimed to
+//! hold. They stay true while the asker runs, as a copy only grows, and not
+//! beyond: an asker that started again may hold less.
+//!
+//! So whoever carries the messages keeps two promises. **No message crosses
+//! from one start of a worker to the next**, neither one sent to the
+//! earlier start nor one sent by it. And **a message is taken or its link
+//! closes**: one that can't be decoded closes it, as does an answer that
+//! makes no sense ([`Output::Broken`]), and what was asked on the link is
+//! then asked again.
 //!
 //! A worker that joins holds nothing, and takes the content from several
 //! **sources**, members that were listed as it was admitted. A source that
@@ -58,9 +71,13 @@
 //! what every member of its view holds, and says that it **may lack**
 //! something ([`Cover::MayLack`]): to its program, and to every copy that
 //! takes those names from it. Ordinary comparisons end the doubt: one that
-//! brought a copy to all that another holds, which lacks nothing, leaves the
-//! first lacking nothing either. So a member that was gone and returns with
-//! its copy ends it in every copy, from one to the next.
+//! brought a copy to all that another holds, which is in no doubt there,
+//! leaves the first in none either. So a member that was gone and returns
+//! with its copy ends it in every copy, from one to the next.
+//!
+//! No doubt is not the same as nothing lost. A write that was made while a
+//! member was away, and that only members now gone held, is missing from
+//! the copy it returns with as from every other, and nobody can tell.
 
 mod content;
 mod machine;
