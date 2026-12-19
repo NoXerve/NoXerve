@@ -23,8 +23,36 @@ use noxerve_replication::reconcile::{self, Item, Limits, Message, Range};
 use noxerve_replication::spread::{self, Spreader};
 use reconcile_net::{Copy, Write as Entry};
 
-/// About what the frame around a message takes.
-const FRAME: u64 = 30;
+/// The bytes around the writes of one frame, as today's envelope has them
+/// (protocol.md, sections 3.1 and 9.1) for a map named "orders": the length,
+/// then `{"state": {"name": "orders", "message": {"map-spread": [...]}}}`.
+fn frame() -> u64 {
+    use ciborium::Value::{Array, Map, Text};
+    let message = Map(vec![(Text("map-spread".into()), Array(vec![]))]);
+    let state = Map(vec![
+        (Text("name".into()), Text("orders".into())),
+        (Text("message".into()), message),
+    ]);
+    encoded(Map(vec![(Text("state".into()), state)])) + 4
+}
+
+/// The same with small integers for the kinds and fields, the declared
+/// state object by its index, and a length of one or two bytes.
+fn compact_frame() -> u64 {
+    use ciborium::Value::{Array, Integer, Map};
+    let message = Map(vec![(Integer(7.into()), Array(vec![]))]);
+    let state = Map(vec![
+        (Integer(1.into()), Integer(0.into())),
+        (Integer(2.into()), message),
+    ]);
+    encoded(Map(vec![(Integer(12.into()), state)])) + 2
+}
+
+fn encoded(value: ciborium::Value) -> u64 {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&value, &mut bytes).expect("it encodes");
+    bytes.len() as u64
+}
 
 type Spread = spread::Write<u64, Entry>;
 
@@ -70,12 +98,12 @@ impl Group {
         let weight = match &carried {
             Carried::Writes(writes) => {
                 self.writes_sent[from] += writes.len() as u64;
-                writes.iter().map(Spread::weight).sum()
+                spread::weight(writes)
             }
             Carried::Compared(message) => message.weight(),
         };
         self.frames += 1;
-        self.sent[from] += FRAME + weight;
+        self.sent[from] += frame() + weight;
         self.links.push((from, to as usize, carried));
     }
 
@@ -109,8 +137,7 @@ impl Group {
         let item = Entry { version: 1, weight };
         self.written += Item::<u64>::weight(&item, &name);
         self.copy(at, reconcile::Input::Join(name, item.clone()));
-        let writer = at as u64;
-        self.spread(at, spread::Input::New(Spread { writer, name, item }));
+        self.spread(at, spread::Input::Own(name, item));
     }
 
     /// Delivers all that is under way. Returns whether there was anything.
@@ -187,18 +214,30 @@ fn report(what: &str, group: &Group, crossings: u64) -> (f64, f64) {
     (bytes, busiest)
 }
 
+/// A write alone in a frame costs `(w + T + H) / w` bytes per byte
+/// delivered, for a write of `w` bytes, `T` bytes that name its tree, and
+/// `H` bytes of frame. So it meets 2 if `w ≥ T + H`, and no smaller write
+/// does.
 #[test]
 fn one_write_reaches_every_copy_once() {
+    let (tree, h, compact) = (spread::TREE, frame(), compact_frame());
+    println!(
+        "a lone write: T = {tree} B, H = {h} B today and {compact} B compact, so 2 bytes per byte \
+         delivered from {} B on, or {} B",
+        tree + h,
+        tree + compact
+    );
     for n in sizes() {
-        for weight in [30, 1024] {
+        for weight in [8, 30, tree + h - 1, tree + h, 1024] {
             let mut group = Group::of(n);
             group.write(n / 2, 7, weight);
             let crossings = group.run();
             let (bytes, _) = report(&format!("one write of {weight} B"), &group, crossings);
             assert_eq!(group.behind(), 0);
             assert_eq!(group.frames, n as u64 - 1);
-            // A small write in a frame of its own is mostly frame.
-            assert!(bytes <= if weight == 30 { 2.5 } else { 1.1 }, "{bytes}");
+            let formula = (weight + tree + h) as f64 / weight as f64;
+            assert!((bytes - formula).abs() < 1e-9, "{bytes} against {formula}");
+            assert_eq!(bytes <= 2.0, weight >= tree + h);
         }
     }
 }
