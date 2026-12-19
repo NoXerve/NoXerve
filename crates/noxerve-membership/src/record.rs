@@ -63,6 +63,8 @@ pub(super) struct Suspicion {
     pub(super) checking: bool,
     /// How many more of those probes the suspect has to miss.
     pub(super) checks: u32,
+    /// The witnesses were asked whether the suspect refuted the suspicion.
+    pub(super) asked: bool,
 }
 
 /// The **first members** of a suspicion: those in the view when it began
@@ -91,7 +93,15 @@ impl Suspicion {
     /// Whether the progress is enough for a verdict in a view of `n`
     /// members, of which `accusers` accuse the suspect.
     pub(super) fn waited_in(&self, n: usize, accusers: usize, config: &Config) -> bool {
-        self.progress >= config.suspicion_rounds_after(n, accusers.saturating_sub(1))
+        self.rounds_left(n, accusers, config) == 0
+    }
+
+    /// The rounds of progress that are missing until a verdict in a view of
+    /// `n` members, of which `accusers` accuse the suspect.
+    pub(super) fn rounds_left(&self, n: usize, accusers: usize, config: &Config) -> u64 {
+        config
+            .suspicion_rounds_after(n, accusers.saturating_sub(1))
+            .saturating_sub(self.progress)
     }
 
     /// Whether a verdict is due in the view of now, of `n` members, as if
@@ -106,6 +116,7 @@ impl Suspicion {
         self.counted = false;
         self.witnesses.clear();
         self.checking = false;
+        self.asked = false;
     }
 }
 

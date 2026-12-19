@@ -185,6 +185,64 @@ impl Membership {
         self.urgent.push_back(id);
     }
 
+    /// Asks the witnesses about the suspects whose verdict is due after one
+    /// more round of progress. The question is a ping that carries the
+    /// suspicion: a witness that knows of a refutation brings it back in its
+    /// ack, and the suspicion ends. The verdict does not wait for answers,
+    /// so witnesses that crashed delay nothing.
+    ///
+    /// All verdicts that are due in one round share the questions, one to
+    /// each witness, so their number does not grow with that of the
+    /// suspects. More suspects than one message holds are divided among
+    /// them; a suspect that finds no room gets its verdict unasked.
+    pub(super) fn ask_witnesses(&mut self) {
+        let n = self.len();
+        let mut due: Vec<(u64, WorkerId)> = Vec::new();
+        for (&id, s) in self.suspects.iter().filter(|(_, s)| !s.asked) {
+            let accusers = self.accusers_of(s);
+            let first = s.first.map_or(n, |f| f.members.min(n));
+            let left = s.rounds_left(first, accusers, &self.config);
+            if left <= 1 {
+                due.push((left, id));
+            }
+        }
+        due.sort_unstable();
+        let mut witnesses: Vec<WorkerId> = Vec::new();
+        for (_, id) in &due {
+            for &w in &self.suspects[id].witnesses {
+                let alive = |r: &Record| r.status == Status::Alive;
+                if !witnesses.contains(&w) && self.members.get(&w).is_some_and(alive) {
+                    witnesses.push(w);
+                }
+            }
+        }
+        witnesses.truncate(self.config.witnesses);
+        let room = self.config.max_piggyback.max(1);
+        for (i, witness) in witnesses.into_iter().enumerate() {
+            let from = if due.len() > room { i * room } else { 0 };
+            let mut gossip = Vec::new();
+            for &(_, id) in due.iter().skip(from).take(room) {
+                gossip.push(self.update_of(id, &self.members[&id]));
+                self.suspects.get_mut(&id).expect("a suspicion").asked = true;
+            }
+            if gossip.is_empty() {
+                break;
+            }
+            let seq = self.next_seq();
+            let digest = self.digest;
+            self.send(
+                witness,
+                Message::Ping {
+                    heartbeat: 0,
+                    seq,
+                    target: witness,
+                    digest,
+                    gossip,
+                },
+            );
+        }
+    }
+
     /// The accusers of a suspicion among its first members. One that left
     /// meanwhile cannot tell that it found the suspect since, and the
     /// suspect may not know a newcomer yet, and so not answer it.

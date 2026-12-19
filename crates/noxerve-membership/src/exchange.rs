@@ -122,6 +122,7 @@ impl Membership {
             for s in self.suspects.values_mut() {
                 s.counted = false;
             }
+            self.ask_witnesses();
             self.run_probes();
             self.start_probes();
             self.rejoin();
