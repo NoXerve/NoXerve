@@ -1,0 +1,270 @@
+//! What whole workers cost, counted in the simulated world of
+//! `noxerve-runtime` (`src/sim/tests/costs.rs`): reads the runs, takes the
+//! median of the seeds, and keeps the result in `counts.json`. Of a metric
+//! under `share/`, it takes the mean: in which part of the runs it was so.
+//!
+//! Each run names a size, a seed, and the costs it counted. A cost is a tree
+//! of numbers; here it is flat, with the path as the metric's name, such as
+//! `busiest bytes` or `kinds/hold.holder/frames`. What each cost promises is
+//! declared next to its scenario, and comes with the runs.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::growth::{Bound, Growth, Series};
+
+/// The numbers of one cost, by metric.
+pub type Metrics = BTreeMap<String, f64>;
+
+/// A promise about one metric of a cost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declared {
+    /// The cost, such as `register, write`.
+    pub cost: String,
+    /// The metric, such as `bytes`.
+    pub metric: String,
+    /// What it promises.
+    pub bound: Bound,
+    /// Why it can.
+    pub why: String,
+    /// What has to change before the promise holds, if it is known not to.
+    pub known: Option<String>,
+}
+
+/// Costs by name and size.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Counts {
+    /// The costs, by name, then size.
+    pub costs: BTreeMap<String, BTreeMap<u64, Metrics>>,
+    /// What they promise, in the order it is declared.
+    pub declared: Vec<Declared>,
+}
+
+impl Counts {
+    /// The metric `metric` of `cost` by size.
+    pub fn series(&self, cost: &str, metric: &str) -> Series {
+        let sizes = self.costs.get(cost).into_iter().flatten();
+        sizes
+            .filter_map(|(&n, metrics)| Some((n, *metrics.get(metric)?)))
+            .collect()
+    }
+
+    /// The median of the runs in `texts`, each a file of runs.
+    pub fn of_runs(texts: &[String]) -> Result<Self, String> {
+        let mut found: BTreeMap<(String, u64), BTreeMap<String, Vec<f64>>> = BTreeMap::new();
+        let mut declared = Vec::new();
+        for text in texts {
+            let file: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            if declared.is_empty() {
+                declared = declarations(&file["declared"])?;
+            }
+            for run in file["runs"].as_array().ok_or("no runs")? {
+                let n = run["members"].as_u64().ok_or("a run without members")?;
+                for (cost, tree) in run["costs"].as_object().ok_or("a run without costs")? {
+                    let metrics = found.entry((cost.clone(), n)).or_default();
+                    for (metric, value) in flat(tree) {
+                        metrics.entry(metric).or_default().push(value);
+                    }
+                }
+            }
+        }
+        let mut costs: BTreeMap<String, BTreeMap<u64, Metrics>> = BTreeMap::new();
+        for ((cost, n), metrics) in found {
+            // A kind of message that only some seeds have counts as none in
+            // the others. Any other number that is missing is not known.
+            let runs = metrics.values().map(Vec::len).max().unwrap_or(0);
+            let medians = metrics.into_iter().map(|(metric, mut values)| {
+                if metric.starts_with("kinds/") {
+                    values.resize(runs, 0.0);
+                }
+                let value = match metric.starts_with("share/") {
+                    true => values.iter().sum::<f64>() / values.len() as f64,
+                    false => median(values),
+                };
+                (metric, rounded(value))
+            });
+            costs.entry(cost).or_default().insert(n, medians.collect());
+        }
+        Ok(Self { costs, declared })
+    }
+
+    /// The counts in a file that [`Counts::json`] wrote.
+    pub fn read(text: &str) -> Result<Self, String> {
+        let file: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut costs: BTreeMap<String, BTreeMap<u64, Metrics>> = BTreeMap::new();
+        for (cost, sizes) in file["costs"].as_object().ok_or("no costs")? {
+            for (n, metrics) in sizes
+                .as_object()
+                .ok_or_else(|| format!("{cost}: no sizes"))?
+            {
+                let n = n.parse().map_err(|e| format!("{cost}, {n}: {e}"))?;
+                let sizes = costs.entry(cost.clone()).or_default();
+                sizes.insert(n, flat(metrics).into_iter().collect());
+            }
+        }
+        let declared = declarations(&file["declared"])?;
+        Ok(Self { costs, declared })
+    }
+
+    /// The file that keeps these counts.
+    pub fn json(&self) -> String {
+        let costs: Map<String, Value> = (self.costs.iter())
+            .map(|(cost, sizes)| {
+                let sizes: Map<String, Value> = (sizes.iter())
+                    .map(|(n, metrics)| (n.to_string(), json!(metrics)))
+                    .collect();
+                (cost.clone(), sizes.into())
+            })
+            .collect();
+        let declared: Vec<Value> = (self.declared.iter())
+            .map(|d| {
+                let mut entry = json!({"cost": d.cost, "metric": d.metric, "why": d.why});
+                match d.bound {
+                    Bound::Grows(g) => entry["grows"] = g.to_string().into(),
+                    Bound::AtMost(most) => entry["at most"] = most.into(),
+                }
+                if let Some(known) = &d.known {
+                    entry["known"] = known.clone().into();
+                }
+                entry
+            })
+            .collect();
+        let file = json!({"costs": costs, "declared": declared});
+        serde_json::to_string_pretty(&file).expect("JSON") + "\n"
+    }
+
+    /// Adds the sizes that only `other` has, and takes its values and
+    /// promises where both have them.
+    pub fn update(&mut self, other: Self) {
+        for (cost, sizes) in other.costs {
+            self.costs.entry(cost).or_default().extend(sizes);
+        }
+        // In the place of the old ones, so that the tables keep their order.
+        let old = |d: &Declared| other.declared.iter().any(|o| o.cost == d.cost);
+        let first = self.declared.iter().position(old);
+        let first = first.unwrap_or(self.declared.len());
+        self.declared.retain(|d| !old(d));
+        self.declared.splice(first..first, other.declared);
+    }
+}
+
+fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
+    let list = list.as_array().ok_or("nothing is declared")?;
+    let text = |v: &Value, name: &str| {
+        let found = v[name].as_str().map(str::to_string);
+        found.ok_or_else(|| format!("a declaration without {name:?}: {v}"))
+    };
+    list.iter()
+        .map(|v| {
+            Ok(Declared {
+                cost: text(v, "cost")?,
+                metric: text(v, "metric")?,
+                bound: match v["at most"].as_f64() {
+                    Some(most) => Bound::AtMost(most),
+                    None => Bound::Grows(Growth::named(&text(v, "grows")?)?),
+                },
+                why: text(v, "why")?,
+                known: v["known"].as_str().map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+/// The numbers in a tree, each named by its path.
+fn flat(tree: &Value) -> Vec<(String, f64)> {
+    fn walk(path: &str, tree: &Value, out: &mut Vec<(String, f64)>) {
+        if let Some(value) = tree.as_f64() {
+            out.push((path.to_string(), value));
+        }
+        for (name, below) in tree.as_object().into_iter().flatten() {
+            let path = match path {
+                "" => name.clone(),
+                path => format!("{path}/{name}"),
+            };
+            walk(&path, below, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk("", tree, &mut out);
+    out
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    match n % 2 {
+        _ if n == 0 => 0.0,
+        1 => values[n / 2],
+        _ => f64::midpoint(values[n / 2 - 1], values[n / 2]),
+    }
+}
+
+/// Five digits that count, so that the file stays small.
+fn rounded(value: f64) -> f64 {
+    format!("{value:.4e}").parse().expect("a number")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(members: u64, seed: u64, frames: f64, extra: Value) -> Value {
+        let mut cost = json!({"frames": frames, "busiest": {"frames": 2.0 * frames}});
+        cost["kinds"] = extra;
+        cost["share"] = json!({"wrong": u64::from(seed == 2)});
+        json!({"members": members, "seed": seed, "costs": {"a call": cost}})
+    }
+
+    fn file() -> String {
+        let runs = [
+            run(3, 1, 4.0, json!({})),
+            run(3, 2, 1.0, json!({})),
+            run(3, 3, 2.0, json!({"x": {"frames": 5}})),
+            run(30, 1, 7.0, json!({})),
+        ];
+        let declared = json!([
+            {"cost": "a call", "metric": "frames", "grows": "log n", "why": "it does"},
+            {"cost": "a call", "metric": "busiest/frames", "at most": 2.0, "why": "shared", "known": "t"},
+        ]);
+        json!({"runs": runs, "declared": declared}).to_string()
+    }
+
+    #[test]
+    fn takes_the_median_of_the_seeds() {
+        let counts = Counts::of_runs(&[file()]).unwrap();
+        let frames = counts.series("a call", "frames");
+        assert_eq!(frames, [(3, 2.0), (30, 7.0)].into());
+        let busiest = counts.series("a call", "busiest/frames");
+        assert_eq!(busiest, [(3, 4.0), (30, 14.0)].into());
+        // One seed of three.
+        assert_eq!(counts.series("a call", "share/wrong")[&3], 0.33333);
+        // Only one seed of three sent any.
+        assert_eq!(counts.series("a call", "kinds/x/frames"), [(3, 0.0)].into());
+        assert_eq!(counts.declared[0].bound, Bound::Grows(Growth::Log));
+        assert_eq!(counts.declared[1].known.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn the_file_is_read_back() {
+        let counts = Counts::of_runs(&[file()]).unwrap();
+        assert_eq!(Counts::read(&counts.json()).unwrap(), counts);
+    }
+
+    #[test]
+    fn an_update_keeps_the_other_sizes() {
+        let mut counts = Counts::of_runs(&[file()]).unwrap();
+        let mut newer = counts.clone();
+        newer.costs.get_mut("a call").unwrap().remove(&30);
+        newer
+            .costs
+            .get_mut("a call")
+            .unwrap()
+            .get_mut(&3)
+            .unwrap()
+            .insert("frames".into(), 9.0);
+        counts.update(newer);
+        let frames = counts.series("a call", "frames");
+        assert_eq!(frames, [(3, 9.0), (30, 7.0)].into());
+    }
+}

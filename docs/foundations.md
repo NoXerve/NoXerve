@@ -1091,23 +1091,9 @@ Performance is checked by counting, never by timing. A count is the same on ever
 
 - **Benchmarks.** [`noxerve-bench`](../crates/noxerve-bench/src/lib.rs) counts the instructions each hot path executes, under Valgrind's Callgrind (with Gungraun). Only the operation is counted, not its setup. A nightly run compares every count with [`baseline.json`](../crates/noxerve-bench/baseline.json) and fails if one is more than 5% above it. Counts depend on the compiler, so the benchmarks are built with the Rust release named in `crates/noxerve-bench/rust-version`. A new release, or an intended change to a hot path, comes with a new baseline: every run uploads its counts as one (`bench-baseline.json`). The baseline is a file in the repository, so a change that moves it shows in review, and the check needs no outside service and no write access to the repository. A count can also move when a change elsewhere alters how the compiler inlines the code it counts, so a failed comparison is a reason to look, not yet a verdict.
 
-  | Benchmark | Instructions |
-  |---|---|
-  | `place` 3 replicas of 3 / 100 / 1,000 / 3,000 / 10,000 workers | 2,708 / 67,413 / 659,433 / 1,973,532 / 6,572,672 |
-  | where a call with a key goes, in a group of 3 / 100 / 1,000 / 3,000 | 3,687 / 74,197 / 698,406 / 2,086,910 |
-  | where a call without a key goes, in a group of 3 / 100 / 1,000 / 3,000 | 4,870 / 5,132 / 5,296 / 5,356 |
-  | the full ranking of 1,000 workers | 1,128,561 |
-  | `place_on` 3 of 1,000 nodes, weighted, with needs | 2,678,433 |
-  | bounded loads over a ranking of 1,000 | 18,562 |
-  | one broadcast tree over 1,000 workers, fan-out 8 | 751,419 |
-  | NoxDataType encode / decode of a record with 1 KiB of bytes | 88,044 / 273,715 |
-  | `map` merge of a delta of 2,000 entries into 10,000 | 25,975,467 |
-  | `map` delta between two replicas of 10,000 entries that differ in 100, exactly / from a digest | 19,274,829 / 34,338,944 |
-  | `register` write / read / compare-and-set, to completion with three replicas | 7,633 / 4,153 / 8,311 |
-  | call frame encode / decode | 86,960 / 274,022 |
-  | reply frame encode / decode | 3,746 / 10,479 |
+  The counts are in [benchmarks.md](benchmarks.md#instructions).
 
-  Counts are for Rust 1.100.1 on x86-64 Linux.
+- **Whole workers.** A test of the runtime library runs groups of 3, 30 and 300 whole workers in a simulated world, 1,000 at night, and counts the frames, bytes and syncs of each operation and of a worker that has nothing to do. Every cost has a declared growth in the size of the group, or a limit, and CI fails if it breaks it. The results are in [benchmarks.md](benchmarks.md#what-an-operation-costs).
 
 ## References
 

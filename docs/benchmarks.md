@@ -4,7 +4,8 @@ What NoXerve measures, how, and what must hold. The first table of each section 
 
 - [Rules of measuring](#rules-of-measuring)
 - [Metrics](#metrics): [speed](#speed), [cost on a node](#cost-on-a-node), [communication](#communication), [coordination](#coordination), [parallelism and scale](#parallelism-and-scale), [balance](#balance), [resilience](#resilience), [correctness under test](#correctness-under-test), [updates and compatibility](#updates-and-compatibility)
-- [Growth](#growth)
+- [What an operation costs](#what-an-operation-costs) and [what an idle worker costs](#what-an-idle-worker-costs)
+- [Growth](#growth), [limits](#limits) and [what breaks its promise today](#what-breaks-its-promise-today)
 - [Balance as a curve](#balance-as-a-curve)
 - [Trade-offs](#trade-offs)
 - [What is not measured yet](#what-is-not-measured-yet)
@@ -13,11 +14,11 @@ What NoXerve measures, how, and what must hold. The first table of each section 
 
 | | Rule | Why | Kept by |
 |---|---|---|---|
-| 1 | **Count before timing.** CI compares instructions, messages, bytes, hops and rounds. | CI machines are shared, so the same code takes a different time on each run. A count does not depend on the machine's load, so a small change in it means a change in the code. | `noxerve-bench` counts instructions; `noxerve-sim` reports no second of the machine it runs on |
+| 1 | **Count before timing.** CI compares instructions, messages, bytes, hops and rounds. | CI machines are shared, so the same code takes a different time on each run. A count does not depend on the machine's load, so a small change in it means a change in the code. | `noxerve-bench` counts instructions; the simulated world counts frames, bytes and syncs; `noxerve-sim` reports no second of the machine it runs on |
 | 2 | **A clock only where nothing else will do:** the latency and throughput of real links and disks, and cold start. | Counts leave out caches, the kernel, the network and the disk. | Such benchmarks run by hand, and their results name the machine |
 | 3 | **NoXerve decides nothing by time**, so a wait is stated in rounds, ticks or messages first. Its length in seconds is that count times the pace. | A count holds on a slow node and on a fast one. | The [time lint](decisions.md#the-time-lint) |
 | 4 | **The same seed gives the same result.** | A result beyond its limit can be repeated and examined. | `the_same_seed_gives_the_same_report` |
-| 5 | **Several sizes, never one:** 3, 30, 300 and 3,000 workers where the metric depends on the size. | A cost can be small at 3 workers and too large at 3,000. | Partly: see [growth](#growth) |
+| 5 | **Several sizes, never one:** 3, 30, 300 and 3,000 workers where the metric depends on the size. | A cost can be small at 3 workers and too large at 3,000. | The [growth check](#growth), from 30 workers up |
 | 6 | **One worker's cost and the whole group's are separate numbers.** | A cost that is constant for each worker is linear for the group. | Review |
 | 7 | **The mean goes with the busiest worker**, as a ratio and as an amount. | The busiest worker is the one that fails first, and a good ratio can hide an amount that is too large. | Review |
 | 8 | **Latency is a distribution**, p50, p99 and p99.9, counted from the moment a call was due and not from when it was sent. The load is open: calls keep arriving while earlier ones wait. | A load that waits for each answer sends less exactly when the system is slow, and so leaves out the worst latencies. | Review. The link benchmark sends one frame at a time, so its figures are round-trip times of an idle link, not latency under load |
@@ -43,6 +44,20 @@ cargo run -p noxerve-bench --bin bench-compare
 # Counts of rounds, messages, hops and keys, for any size from 10 workers
 cargo run --release -p noxerve-sim -- --only membership --members 300
 
+# Wake-ups of one idle worker by thread (Linux), in a group of 30 processes
+cargo run --release -p noxerve-bench --bin idle-wakes -- --workers 30
+
+# Frames, bytes and syncs of whole workers in the simulated world
+NOXERVE_COUNT_MEMBERS=3,30 NOXERVE_COUNT_SEEDS=1,2,3,4,5 NOXERVE_COUNT_TO=runs.json \
+  cargo test --release -p noxerve-runtime --lib count_costs -- --ignored
+
+# Every growth and limit, then the tables and graphs of this page
+cargo run -p noxerve-bench --bin bench-costs -- --runs runs.json
+cargo run -p noxerve-bench --bin bench-costs -- --runs runs.json --write
+
+# The same counts on CI, for a branch: what moved is listed in the run's summary
+gh workflow run costs.yml --ref <branch>
+
 # Latency and throughput of the link drivers
 cargo bench -p noxerve-net --bench links
 
@@ -50,7 +65,7 @@ cargo bench -p noxerve-net --bench links
 cargo test -p noxerve-check
 ```
 
-In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of [`ci.yml`](../.github/workflows/ci.yml), and [`protocol.yml`](../.github/workflows/protocol.yml).
+In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of [`ci.yml`](../.github/workflows/ci.yml), [`costs.yml`](../.github/workflows/costs.yml), and [`protocol.yml`](../.github/workflows/protocol.yml).
 
 ### Speed
 
@@ -61,8 +76,8 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 | Link round trip | one frame there and back on an idle link, p50, p99; µs | the floor of every call between processes | `noxerve-net`, bench `links`; 64 B, 4 KiB, 256 KiB | none | [By hand](platform.md#shared-memory) |
 | Link throughput | bytes a second in one direction over one link; MiB/s | large arguments and blobs | the same | none | [By hand](platform.md#shared-memory) |
 | `register` read, write | time until the result, p50, p99, p99.9; µs | the price of linearizable state | 3 and 5 replicas | none | Not measured yet |
-| `map` write until visible | rounds and time until every copy has the write | how old a local read can be | 3 to 3,000 workers | none | Not measured yet |
-| Hold acquire, handover | rounds and messages from the request to the grant, and from release to the next holder | how long work stands still when a holder changes | 1, 3, 5 voters; 1 to 30 contenders | none | Not measured yet |
+| `map` write until visible | rounds until every worker has the write | how old a local read can be | `count_costs`; 3, 30, 300, nightly 1,000 | grows with log n at most | Each change |
+| Hold acquire, handover | rounds from the request to the grant, and from release to the next holder | how long work stands still when a holder changes | `count_costs`; 3, 30, 300, nightly 1,000 | none | [Each change](#what-an-operation-costs), with one worker that asks. Not measured yet with several |
 | Throughput | completed operations a second at the highest load whose p99 stays within a stated limit | how much one group serves | 3 to 300 workers | none | Not measured yet |
 | Cold start of a worker | time and round trips from process start to the first answered call | how fast a group grows or recovers | alone, and joining 3, 300 | none | Not measured yet |
 | Cold start of a component | compile time, then instantiation time from a compiled component; ms | the first call after an installation | the example component | none | Not measured yet |
@@ -72,11 +87,12 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 | Metric | Definition, unit | Why it matters | Measured by, sizes | Limit | Status |
 |---|---|---|---|---|---|
 | Instructions for each operation | instructions of one operation without its setup | CPU and energy for each call | `noxerve-bench`; placement and routing at 3 to 10,000 workers, frames, values, `map`, `register` | 5% above [`baseline.json`](../crates/noxerve-bench/baseline.json) | Nightly |
+| Wake-ups of an idle worker | times a second that a thread of a worker without calls is woken, by source | a processor that is woken cannot rest, and an event-driven worker is woken only by events | `idle-wakes`; 1, 3, 30 workers, each a process | none | [Nightly](#wake-ups) |
 | Idle CPU | instructions, or ms of CPU a second, of a worker without calls | battery, heat and cost of nodes that mostly wait | 3 to 3,000 workers | none | Not measured yet |
 | Memory for each worker, link, member, key | live heap bytes divided by the count of each | how many workers fit on a small computer | 3 to 3,000 workers | none | Not measured yet |
 | Allocations for each operation | heap allocations and bytes of one operation | a cost that instruction counts understate | the workloads of `noxerve-bench` | none | Not measured yet |
 | Write amplification | bytes written to the disk ÷ bytes of the value | wear and throughput of the disk | values of 64 B, 4 KiB, 1 MiB | none | Not measured yet |
-| Syncs for each write | sync calls for each acknowledged write, at each replica | usually most of a durable write's latency | `register`, hold, blob | none | Not measured yet |
+| Syncs for each write | sync calls for one batch of writes, at each replica | usually most of a durable write's latency | `count_costs`; one `register` write, one hold grant | [1](#limits) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 | Space amplification | bytes on the disk ÷ bytes of live data | disk to buy, for each copy | after many overwrites | none | Not measured yet |
 | Size of the program | bytes of a stripped release build that embeds the runtime library | download and start on small nodes | one build for each platform | none | Not measured yet |
 
@@ -86,9 +102,9 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 |---|---|---|---|---|---|
 | Membership messages | messages one worker sends in a round | the fixed price of belonging to a group | `noxerve-sim --only membership`; 1,000, nightly 5,000 | 3, and 5 at 10% loss | Each change |
 | Membership bytes | bytes one worker sends in a round, right after the joins | the same on slow and metered links | the same. The simulated workers carry almost no metadata, so real records cost more | none | Each change |
-| Idle traffic | frames and bytes one worker sends in a round with nothing to do, all mechanisms together | the same for a whole worker | 3 to 3,000 | none | Not measured yet |
-| Messages, round trips and bytes for each operation | frames sent by everybody on behalf of one operation; its longest chain of request and reply | latency between distant nodes is mostly round trips | call, `register`, `map`, hold, blob | none | Not measured yet |
-| Delivery ratio | bytes sent ÷ (bytes changed × copies that lacked them). 1 is the least possible without compression | the waste of replication | one change among 100 to 100,000 keys | none | Not measured yet |
+| Idle traffic | frames and bytes one worker sends in a round with nothing to do, all mechanisms together, with full member records | the same for a whole worker | `count_costs`; 3, 30, 300, nightly 1,000 | [frames constant, bytes with log n at most](#growth) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
+| Messages, round trips and bytes for each operation | frames sent by everybody on behalf of one operation; its longest chain of messages that wait for one another | latency between distant nodes is mostly round trips | `count_costs`; call, `register`, `map`, hold, blob at 3, 30, 300, nightly 1,000 | [each its declared growth](#growth) | Each change |
+| Delivery ratio | bytes sent ÷ (bytes changed × copies that lacked them). 1 is the least possible without compression | the waste of replication and repair | `count_costs`; one value of 1 KiB in a `map` of 200 | [2](#limits) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 | Broadcast copies | copies of the payload sent for each worker reached | traffic of one message to all | `noxerve-sim --only fanout`; 1,000, nightly 5,000 | 1.5 at 5% loss and 5% crashed; exactly one without faults | Each change. The runtime library still [sends directly](primitives.md#gather) |
 | Cost of a join, a leave, a repair | bytes and messages of the whole group for one event | growing and shrinking should not disturb the service | 3 to 3,000 | none | Not measured yet |
 | Traffic between clusters | share of membership messages that cross clusters | distant links are slow and paid for | `noxerve-sim --only heterogeneous`; 1,000, nightly 2,000 | 0.3 | Each change |
@@ -108,8 +124,8 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 |---|---|---|---|---|---|
 | Speed-up and efficiency | throughput on n workers ÷ on one, and that ÷ n | whether another worker is worth it | 1, 3, 10, 30, with work that is independent, and work on shared keys | none | Not measured yet |
 | σ and κ | contention and coherency of the [cost law](foundations.md#cost-laws), fitted to that curve | they give the size beyond which more workers slow the service down | at least six sizes | none | Not measured yet |
-| Growth of each cost | how a cost changes with n, k, r and s | the limit of a group's size | [growth](#growth) | the declared growth | By hand, from the nightly baseline |
-| Workers needed to beat one process | the least number of workers that outperform a good program in one process on the same task (COST) | what distribution costs where it isn't needed | one computing task, one keyed state task | none | Not measured yet |
+| Growth of each cost | how a cost changes with n | the limit of a group's size | [growth](#growth) | the declared growth | Each change for counts, nightly for instructions. Growth in k, r and s is not measured yet |
+| Workers needed to beat one process | the least number of workers that outperform a good program in one process on the same task (COST) | what distribution costs where it isn't needed | one computing task, one keyed state task | none: published as it is | Not measured yet |
 
 ### Balance
 
@@ -120,14 +136,16 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 | Keys | replicas on the busiest node ÷ mean | disk and memory fill evenly | `noxerve-sim --only placement`; 1,000 nodes, nightly 10,000 | from the spread of random placement: 1.29 at 300 keys a node, 1.91 at 30 | Each change |
 | Keys moved | share of replicas that move when nodes join, leave or are replaced | every moved key is copied | the same | 0.21 when a tenth of the nodes is replaced | Each change |
 | Forwarding | copies forwarded by the busiest worker ÷ mean | no worker becomes the hub of broadcasts | `noxerve-sim --only fanout` | 1.2 | Each change |
-| Traffic and links | bytes, frames and open links of the busiest worker ÷ mean, whole workers, with a contested hold | the holder, a relay or a replica of a hot key | 3 to 3,000 | none | Not measured yet |
+| Traffic | bytes and frames that the busiest worker sends ÷ mean, whole workers, with a contested hold | the holder, a relay or a replica of a hot key | `count_costs`; 3, 30, 300, nightly 1,000 | [2 at every size from 3 to 3,000](#limits) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
+| Links | open links of the busiest worker, and the mean | memory and keep-alives | the same | [with log n at most](#growth) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 
 ### Resilience
 
 | Metric | Definition, unit | Why it matters | Measured by, sizes | Limit | Status |
 |---|---|---|---|---|---|
 | Time until a crash is noticed | rounds from the crash until every worker has dropped the worker | calls and holds wait for the verdict | `noxerve-sim --only crashes`, `membership`; 3, 5, 30, 300, 1,000, nightly 3,000 and 5,000 | [4 + 4 × max(1, log₁₀ n) + 4 × ⌈log₁₀ n⌉](placement.md#gossip-membership), and 8 more in `crashes` | Each change |
-| Many crashes at once | the same when a tenth or almost half of the group crashes | a rack or a power line fails as one | `noxerve-sim --only crashes`; same sizes | 399 rounds | Each change |
+| Replacing a lost holder | frames, bytes and syncs of a hold from the loss of its holder until the next one holds, the rounds that this takes, and whether the next one is the next in order | a job that one worker does must go on cheaply without that worker | `count_costs`; a crash, a power loss and a planned handover at 3, 30, 300, nightly 1,000 | [frames constant but for the announcement](#replacing-a-lost-holder), always the next in order | Each change |
+| Many crashes at once | the same when a tenth or almost half of the group crashes | a rack or a power line fails as one | `noxerve-sim --only crashes`; same sizes | [with log n at most](#growth) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 | Wrong verdicts | running workers declared dead | a healthy worker is thrown out | the same, also with slow workers and loss | 0 | Each change |
 | Wrong suspicions | suspicions of running workers, for each worker and round | the early sign of wrong verdicts | `noxerve-sim --only membership`, 10% loss | none; 0.003 for healthy workers in `heterogeneous` | Each change |
 | Behaviour while split | messages for each worker, and wrong verdicts within each side | a partition should cost nothing extra | `noxerve-sim --only partition`; 1,000, nightly 2,000 | 3 messages, 0 verdicts | Each change |
@@ -195,51 +213,349 @@ These are conditions, not scores: a benchmark result is valid only for code that
 | Versions that work together | pairs of protocol builds that form one group and pass the checks | an update mixes builds | one pair for each release | none | Not measured yet |
 | Test vectors passed | vectors of `spec/vectors` that each implementation reproduces | a second implementation stays compatible | the Rust crates and the Python client library | all | Each change |
 
+## What an operation costs
+
+Counted on whole workers in the simulated world, by its own links and disks: the frames and bytes that all workers together send for one operation, until it returns and after that; the longest chain of messages that wait for one another until it returns, as the mean of the runs; the rounds that this takes, where a frame travels for up to 10 ms and a round is one second; and the syncs of all workers together. A request with its reply is a chain of 2, which is one round trip. Values are at 3, 30 and 300 workers, or one number where they are equal.
+
+<!-- counted: operations -->
+
+| Operation | Frames until it returns | Frames after it | Least possible | Bytes until it returns | Bytes after it | Chain | Shortest possible | Rounds | Syncs |
+|---|---|---|---|---|---|---|---|---|---|
+| blob, put of 1 MiB | 0 | 39.3, 63.7, 62.3 | 32, 46.4, 47.8 | 0 | 2.1 M, 3.15 M, 3.15 M | 0 | – | 0.01, 0, 0 | 22, 41, 48 |
+| blob, put of 4 KiB | 0 | 10, 18, 16.7 | 2, 2.9, 2.99 | 0 | 9,485, 14.5 k, 14.6 k | 0 | – | 0.01, 0.01, 0 | 28, 46.7, 48 |
+| call, any worker | 2 | 0 | 2 | 187, 186, 186 | 0 | 2 | 2 | 0.01 | 0 |
+| call, by key | 2 | 0 | 2 | 187, 186, 186 | 0 | 2 | 2 | 0.01 | 0 |
+| call, with an effect key | 26, 38.2, 40 | 3.23, 6.38, 5.75 | 6, 9.6, 9.96 | 8,812, 12.9 k, 13.5 k | 1,429, 2,912, 2,599 | 13.4, 14.1, 14.2 | 6 | 0.07, 0.08, 0.08 | 29.8, 30.4, 32 |
+| effect key, kept, each round | – | 0.39, 0.58, 0.6 | – | – | 182, 271, 278 | – | – | – | – |
+| hold, acquire | 9, 30.5, 144 | 1, 17.8, 175 | 8, 19.3, 19.9 | 2,017, 9,942, 68.7 k | 380, 9,222, 91.5 k | 4 | 4 | 0.64, 3.12, 24.7 | 6, 10, 10 |
+| hold, confirm | 4.67, 22.2, 166 | 1.33, 16.5, 143 | 4, 9.67, 9.97 | 1,234, 8,642, 83.7 k | 431, 8,671, 74.6 k | 2 | 2 | 0.01 | 0 |
+| hold, first use until every worker knows the voters | 18, 325, 3,060 | 0 | – | 3,616, 69 k, 640 k | 0 | 5, 38, 261 | – | 0.57, 7.33, 53.7 | 0 |
+| hold, handover | 6.5, 39, 309 | 2.5, 29.7, 300 | 5, 10.7, 11 | 1,352, 4,548, 22.8 k | 997, 15.5 k, 156 k | 2 | 2 | 0.01, 0.01, 0.02 | 6, 10, 10 |
+| map, write until every worker has it | 2, 3, 3 | 0, 35.7, 402 | 2, 29, 299 | 2,316, 3,474, 3,474 | 0, 280 k, 3.09 M | – | – | 0.02, 4.49, 8.72 | – |
+| register, compare-and-set | 14.2, 20.3, 20.7 | 0.27, 0.21, 0.19 | 4, 7.6, 7.96 | 3,356, 4,746, 4,838 | 36.8, 28.1, 25.3 | 5.25, 6.83, 6.96 | 4 | 0.03, 0.04, 0.04 | 12 |
+| register, first write of a key | 7.71, 11.4, 11.8 | 0.29, 0.17, 0.25 | 4, 7.6, 7.96 | 1,511, 2,206, 2,269 | 37.4, 22.5, 38.5 | 4 | 4 | 0.02, 0.03, 0.03 | 12.1, 12.6, 14.5 |
+| register, read | 3.65, 5.69, 5.83 | 0.35, 0.15, 0.17 | 2, 3.8, 3.98 | 770, 1,221, 1,250 | 102, 41.2, 47.5 | 2 | 2 | 0.01 | 0 |
+| register, write | 7.69, 11.4, 11.7 | 0.31, 0.23, 0.23 | 4, 7.6, 7.96 | 1,703, 2,497, 2,550 | 42.4, 30.9, 30.9 | 4 | 4 | 0.02 | 6 |
+
+<!-- end -->
+
+**The least possible** follows from the laws of each operation, or from its design where that gives more:
+
+- a call is a request and its reply;
+- a `register` read is one round trip to a majority of three replicas; a write or a compare-and-set takes two, one to learn the newest value and one to store;
+- a call with an effect key is the call, and a majority once for the claim, before the function runs, and once for the outcome;
+- a `map` write is one copy for each other worker, and the writer waits for none;
+- a hold asks each of its voters twice for a grant and once for a confirm or a handover; a group has five voters, or three if it has three workers;
+- a blob is one copy for each other replica, in pieces of 64 KiB.
+
+The caller is drawn from the seed. One that is a replica or a voter itself asks itself without a frame, so a small group needs fewer, and the least possible is that of the mean caller. Every frame above it is either a choice, such as asking all three replicas so that a slow one is not waited for, or waste.
+
+A worker that asks for a hold first waits two rounds of the hold, 0.2 seconds, for each worker before it in the order of succession, also when nobody else wants the hold. So the rounds of an acquire grow with the group.
+
+Calls that the caller serves itself send nothing. The table has the cost of those that travel, and this one how many do not:
+
+<!-- counted: stayed -->
+
+| Call | Served by the caller itself, % |
+|---|---|
+| call, any worker | 41.7, 52.1, 87.5 |
+| call, by key | 33.3, 2.08, 2.08 |
+| call, with an effect key | 0 |
+
+<!-- end -->
+
+What the bytes are, at 300 workers:
+
+<!-- counted: operation-kinds -->
+
+| Operation | Kinds of message, by their share of the bytes |
+|---|---|
+| blob, put of 1 MiB | blob.item 100% |
+| blob, put of 4 KiB | blob.item 89%, blob.pin 5% |
+| call, any worker | call.request 77%, call.reply 23% |
+| call, by key | call.request 77%, call.reply 23% |
+| call, with an effect key | effects.register.reply 55%, effects.register.request 44% |
+| effect key, kept, each round | effects.register.reply 81%, effects.register.request 19% |
+| hold, acquire | hold.holder 97% |
+| hold, confirm | hold.holder 99% |
+| hold, first use until every worker knows the voters | hold.vote 65%, hold.ask 35% |
+| hold, handover | hold.holder 98% |
+| map, write until every worker has it | map.repair 76%, map.delta 24% |
+| register, compare-and-set | register.request 53%, register.reply 47% |
+| register, first write of a key | register.request 58%, register.reply 42% |
+| register, read | register.reply 66%, register.request 34% |
+| register, write | register.request 52%, register.reply 48% |
+
+<!-- end -->
+
+What opens a link or keeps the group together is not in these numbers but in the next ones.
+
+### Replacing a lost holder
+
+[One worker may do a job, but nothing depends on that worker](zero-center.md): if it is lost, the next one is deterministic, cheap to find, and correct. Here every worker of the group waits for one hold, and the worker that has it is lost: its process crashes, so that its links close, or its machine loses power, so that they say nothing. For comparison, the holder hands the hold over by plan.
+
+<!-- counted: replaced -->
+
+| From the loss until the next worker holds | after a crash | after a power loss | by plan |
+|---|---|---|---|
+| rounds until it is known to be lost | 8.01, 10.8, 14.8 | 8.41, 10.1, 14.3 | – |
+| rounds from then until the next one holds | 0.03, 0.05, 0.15 | 0.03, 0.23, 0.06 | 0.02 |
+| frames of the hold until it is known | 43, 904, 2,504 | 85, 1,100, 3,245 | – |
+| frames of the hold after that | 3, 21, 51 | 3, 19, 51 | 7, 29, 40 |
+| bytes of the hold until it is known | 8,575, 189 k, 523 k | 14.5 k, 218 k, 646 k | – |
+| bytes of the hold after that | 672, 4,363, 11.2 k | 672, 3,970, 10 k | 1,683, 6,720, 9,030 |
+| frames to announce the new holder | 1, 28, 298 | 1, 28, 298 | 4, 58, 598 |
+| bytes to announce the new holder | 400, 14.6 k, 156 k | 400, 14.7 k, 156 k | 934, 17.2 k, 177 k |
+| syncs of all workers | 4, 6, 12 | 4, 8, 6 | 6, 10, 10 |
+| runs where the next one is the next in order, % | 100, 60, 33.3 | 100, 40, 33.3 | 100 |
+
+<!-- end -->
+
+The loss is known once a majority of the hold's voters has dropped the holder from its view, since only then may they grant the hold to another worker. The frames of the hold are those of its voters and of the workers that wait for it. The announcement tells every worker who holds now, so it grows with the group and stands apart. Membership's own messages are not in the table but in what an idle worker sends.
+
+### Instructions
+
+What one operation executes on one core, without its setup, with Rust 1.100.1 on x86-64 Linux. `n` is the number of workers; a number after another word is its size. These are the counts of [`baseline.json`](../crates/noxerve-bench/baseline.json), which a new count may exceed by at most 5%.
+
+The three `register` workloads exceed theirs: [CI counts](https://github.com/NoXerve/NoXerve/actions/runs/50450708834) 8,843 instructions for a read, 14,904 for a write and 16,342 for a compare-and-set. The benchmark job fails until either the code or the baseline is corrected.
+
+<!-- counted: instructions -->
+
+| Workload | Instructions |
+|---|---|
+| `any_call` | 4,870 (n = 3); 5,017 (n = 30); 5,173 (n = 300); 5,356 (n = 3000) |
+| `bounded_loads` | 18,554 (n = 1000) |
+| `datatype_decode` | 255,159 (record) |
+| `datatype_encode` | 88,088 (record) |
+| `fanout_tree` | 751,419 (n = 1000) |
+| `frame_decode` | 10,499 (reply); 274,090 (call) |
+| `frame_encode` | 3,725 (reply); 87,098 (call) |
+| `keyed_call` | 3,662 (n = 3); 24,278 (n = 30); 213,689 (n = 300); 2,085,985 (n = 3000) |
+| `map_delta` | 19,514,184 (entries 10000) |
+| `map_delta_since` | 34,520,003 (entries 10000) |
+| `map_merge` | 25,836,660 (entries 10000) |
+| `place_3` | 2,708 (n = 3); 20,935 (n = 30); 199,289 (n = 300); 1,973,532 (n = 3000); 6,572,672 (n = 10000) |
+| `place_on_3` | 2,677,956 (n = 1000) |
+| `rank_all` | 1,128,561 (n = 1000) |
+| `reconcile_cut` | 87,852 (entries 1000); 141,760 (entries 100000) |
+| `reconcile_digest` | 2,462 (entries 1000); 4,268 (entries 100000) |
+| `reconcile_write` | 3,135 (entries 1000); 3,711 (entries 100000) |
+| `register_compare_and_set` | 8,311 (three replicas) |
+| `register_read` | 4,153 (three replicas) |
+| `register_write` | 7,633 (three replicas) |
+
+<!-- end -->
+
+## What an idle worker costs
+
+A round is one second. Every worker has a full member record: a package digest, a node name, the voters of a hold and the workers that link to it. With the hold contested, every worker waits for one hold and one has it.
+
+<!-- counted: idle -->
+
+| One worker in a round | Mean | Busiest | Mean, hold contested | Busiest, hold contested |
+|---|---|---|---|---|
+| frames sent | 2.57, 2.57, 2.52 | 2.58, 2.7, 2.72 | 10.8, 9.08, 5.38 | 13.1, 80.3, 632 |
+| bytes sent | 754, 1,417, 2,455 | 775, 1,980, 6,018 | 2,675, 3,380, 3,675 | 3,660, 36.3 k, 321 k |
+| open links | 2, 29.1, 299 | 2, 30, 300 | 2, 29.1, 299 | 2, 30, 300 |
+
+<!-- end -->
+
+By kind of message, for the mean worker:
+
+<!-- counted: idle-kinds -->
+
+| Kind of message | Frames | Bytes | Frames, hold contested | Bytes, hold contested |
+|---|---|---|---|---|
+| hold.ask | – | – | 1.7, 1.83, 0.37 | 224, 274, 55.4 |
+| hold.back | – | – | 0.85, 0.39, 0.08 | 128, 66.1, 13 |
+| hold.confirm | – | – | 1.33, 0.27, 0.03 | 207, 46.1, 4.64 |
+| hold.holder | – | – | 1.33, 1.93, 1.99 | 533, 1,009, 1,040 |
+| hold.vote | – | – | 3.03, 2.09, 0.4 | 828, 564, 107 |
+| map.digest | 0.5 | 533 | 0.5 | 533 |
+| membership.ack | 1 | 60, 60, 62 | 1 | 60.7, 62, 62 |
+| membership.full list | 0.07, 0.07, 0.02 | 83.9, 747, 1,781 | 0.07, 0.07, 0.02 | 84, 747, 1,781 |
+| membership.ping | 1 | 77, 77, 79 | 1 | 77.7, 79, 79 |
+
+<!-- end -->
+
+### Wake-ups
+
+A processor that is woken cannot rest, so this number shows how far a worker acts only on events. Each worker here is a process with one object of each kind of state and a hold that nobody asks for, and nobody calls it. Linux counts how often each of its threads goes from asleep to awake.
+
+| Group | Times a second that one worker is woken |
+|---|---|
+| 1 worker | 115 |
+| 1 worker, with the WebAssembly engine | 115, and 99 in the engine's own thread |
+| 3 workers | 119 |
+| 30 workers | 126 |
+
+Counted by [CI](https://github.com/NoXerve/NoXerve/actions/runs/50478372078) in one minute of each, after 40 seconds in which the joins settle. The sources, from the code:
+
+| Source | Times a second | Could it rest while there is nothing to do? |
+|---|---|---|
+| The pacer, whose ticks of 10 ms every round and wait is counted in | 100, and probably the 15 that are left for one worker alone: the timer underneath also wakes once every 64 ms to sort a wait that is longer | Yes. Without calls, at most 12 ticks in a second have work: a round of membership, an exchange of digests every other second, and 10 rounds of each hold and each `blob` object, which have nothing to do either while nobody wants the hold and no blob is under way. The pacer could sleep until the next round that has work |
+| The engine's clock, by which a component that runs yields to others | 100 | Yes, while no component runs |
+| Messages of membership and of state | about 5: in a round, a worker sends [2.6 frames](#what-an-idle-worker-costs) and receives as many | Partly. A worker that has gone silent sends no event, so one probe in a round stays. A digest is needed only after a change or a loss |
+| Keep-alives of QUIC, every 10 seconds on a link that has carried nothing since | 0.2 for each link, once the group is so large that a probe reaches a link less often than every 10 rounds: 6 with 30 workers | Yes, by closing links that nobody uses. A worker keeps a link to every other today, so this source grows with the group |
+
+With both timers at rest, an idle worker of a small group would be woken about 6 times a second instead of 120 to 220.
+
 ## Growth
 
 Every cost has a **declared growth** in each size that it depends on: n workers, k keys, r replicas, s bytes, g services on a node. A limit at one size misses a cost that is fine at 3 workers and wrong at 3,000.
 
 The **local exponent** between two sizes a < b with costs c(a) and c(b) is ln(c(b) / c(a)) / ln(b / a). It is 0 for a constant and 1 for a linear cost. From 300 to 3,000 it is 0.15 for log n and 1.15 for n log n, so logarithms show only between sizes that are far apart.
 
+A growth, or a limit, is a **promise**: it is written next to the workload that measures it, with the reason why the cost can keep it. It says what the cost should be, not what it is.
+
+### How CI decides
+
+CI measures each cost at several sizes and checks two things:
+
+1. **Step.** Between neighbouring sizes a < b, the cost c(b) is at most c(a) × f(b) / f(a) for the declared growth f. A constant part of the cost only makes this generous.
+2. **Difference.** Over three sizes a < b < d, c(d) is at most c(b) + (c(b) − c(a)) × (f(d) − f(b)) / (f(b) − f(a)), which is what the first two sizes predict. The constant part cancels, so it cannot hide a growth either.
+
+Both allow 5% for instructions and 10% for seeded counts, where each value is the median of the seeds. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
+
+CI does not choose the curve by fitting: several curves fit a few points about equally well, and the question is only whether the cost stays below the declared one. The local exponent in the table is for readers.
+
+A promise that is known to be broken is listed with [what has to change](#what-breaks-its-promise-today). CI expects it to be broken, and fails once it is kept, so that the list only names what is true. A cost that moves by more than its tolerance from the committed count, up or down, fails too. So a known excess cannot get worse unseen, and the tables and graphs of this page, which a command writes from the committed counts, stay true.
+
 ### Declared growths
 
-The instruction counts are those of [`baseline.json`](../crates/noxerve-bench/baseline.json). The others are from `noxerve-sim` with seed 1: 3 to 1,000 workers in [run 50420053022](https://github.com/NoXerve/NoXerve/actions/runs/50420053022), and 5,000 in [run 50269955937](https://github.com/NoXerve/NoXerve/actions/runs/50269955937) or, for broadcasts and balance, [run 50027170275](https://github.com/NoXerve/NoXerve/actions/runs/50027170275). The runs at 5,000 are of earlier commits, so exponents between 1,000 and 5,000 are indicative.
+<!-- counted: growths -->
 
-| Cost | Declared, one worker | Whole group | Measured | Local exponent |
+| Cost | Declared | Why | Measured, at workers | Local exponent | Holds |
+|---|---|---|---|---|---|
+| choosing a worker for a call without a key: instructions | constant | two workers are drawn and compared, whatever the size | 4,870; 5,017; 5,173; 5,356 at 3; 30; 300; 3,000 | 0.02 | yes |
+| choosing a worker for a call by key, its ranking not kept: instructions | n | one hash for each member | 3,662; 24.3 k; 214 k; 2.09 M at 3; 30; 300; 3,000 | 0.99 | yes |
+| `place` of 3 replicas: instructions | n | one hash for each member | 2,708; 20.9 k; 199 k; 1.97 M; 6.57 M at 3; 30; 300; 3,000; 10 k | 1.00 | yes |
+| call, by key: frames | constant | one request and one reply | 2; 2; 2; 2 at 3; 30; 300; 1,000 | 0.00 | yes |
+| call, by key: bytes | constant | the same | 187; 186; 186; 186 at 3; 30; 300; 1,000 | 0.00 | yes |
+| call, with an effect key: frames | constant | its record has three replicas | 29.2; 44.6; 45.7; 46 at 3; 30; 300; 1,000 | 0.01 | yes |
+| call, with an effect key: bytes | constant | the same | 10.2 k; 15.8 k; 16.1 k; 16.2 k at 3; 30; 300; 1,000 | 0.01 | yes |
+| register, read: frames | constant | a key has three replicas | 4; 5.83; 6; 6 at 3; 30; 300; 1,000 | 0.00 | yes |
+| register, read: bytes | constant | the same | 872; 1,262; 1,298; 1,298 at 3; 30; 300; 1,000 | 0.00 | yes |
+| register, write: frames | constant | the same | 8; 11.7; 11.9; 12 at 3; 30; 300; 1,000 | 0.01 | yes |
+| register, write: bytes | constant | the same | 1,746; 2,528; 2,580; 2,598 at 3; 30; 300; 1,000 | 0.01 | yes |
+| register, compare-and-set: frames | constant | a key has three replicas | 14.5; 20.5; 20.9; 20.5 at 3; 30; 300; 1,000 | −0.02 | yes |
+| register, compare-and-set: bytes | constant | the same | 3,393; 4,774; 4,863; 4,779 at 3; 30; 300; 1,000 | −0.01 | yes |
+| map, write until every worker has it: rounds | log (n ÷ 3) | three replicas get it at once; from then on those that have it double | 0.02; 4.49; 8.72; 10.8 at 3; 30; 300; 1,000 | 0.18 | yes |
+| hold, first use until every worker knows the voters: frames | n | every worker asks each of five voters once | 18; 325; 3,060; 10.9 k at 3; 30; 300; 1,000 | 1.05 | yes |
+| hold, acquire: frames | n | five voters, and every worker hears once who holds it | 10; 48.3; 319; 1,019 at 3; 30; 300; 1,000 | 0.96 | yes |
+| hold, confirm: frames | constant | only the five voters are asked | 6; 38.7; 309; 1,009 at 3; 30; 300; 1,000 | 0.98 | **no** |
+| hold, handover: frames | n | five voters, and every worker hears once who holds it | 9; 68.7; 609; 2,009 at 3; 30; 300; 1,000 | 0.99 | yes |
+| hold, replaced after a crash: rounds until the loss is known | log n, in steps | a probe, the wait for others' progress, then gossip | 8.01; 10.8; 14.8; 16.7 at 3; 30; 300; 1,000 | 0.10 | yes |
+| hold, replaced after a crash: frames but for the announcement | constant | only the hold's voters are asked | 46; 927; 2,555; 3,742 at 3; 30; 300; 1,000 | 0.32 | **no** |
+| hold, replaced after a crash: frames once the loss is known | constant | the same | 3; 21; 51; 30 at 3; 30; 300; 1,000 | −0.44 | **no** |
+| hold, replaced after a power loss: rounds until the loss is known | log n, in steps | a probe, the wait for others' progress, then gossip | 8.41; 10.1; 14.3; 15.9 at 3; 30; 300; 1,000 | 0.09 | yes |
+| hold, replaced after a power loss: frames but for the announcement | constant | only the hold's voters are asked | 88; 1,119; 3,296; 3,680 at 3; 30; 300; 1,000 | 0.09 | **no** |
+| hold, replaced after a power loss: frames once the loss is known | constant | the same | 3; 19; 51; 46 at 3; 30; 300; 1,000 | −0.09 | **no** |
+| hold, replaced by plan: frames but for the announcement | constant | only the hold's voters are asked | 7; 29; 40; 64 at 3; 30; 300; 1,000 | 0.39 | **no** |
+| blob, put of 4 KiB: frames | constant | a blob has three replicas | 10; 18; 16.7; 14 at 3; 30; 300; 1,000 | −0.14 | yes |
+| blob, put of 1 MiB: bytes | constant | the same | 2.1 M; 3.15 M; 3.15 M; 3.15 M at 3; 30; 300; 1,000 | −0.00 | yes |
+| effect key, kept, each round: frames | constant | only the worker that wrote it looks after it | 0.39; 0.58; 0.6; 0.6 at 3; 30; 300; 1,000 | 0.00 | yes |
+| idle worker, each round: frames | constant | one probe, one answer and half a digest in a round | 2.57; 2.57; 2.52; 2.56 at 3; 30; 300; 1,000 | 0.01 | yes |
+| idle worker, each round: bytes | log n | news of members, each passed on about log n times | 754; 1,417; 2,455; 11.7 k at 3; 30; 300; 1,000 | 1.30 | **no** |
+| idle worker, each round: links | log n | links to the workers that it has work with | 2; 29.1; 299; 999 at 3; 30; 300; 1,000 | 1.00 | **no** |
+| idle worker, hold contested, each round: frames | constant | a worker that waits asks nobody | 10.8; 9.08; 5.38; 4.84 at 3; 30; 300; 1,000 | −0.09 | yes |
+| idle worker, hold contested, each round: bytes | log n | as without a hold | 2,675; 3,380; 3,675; 6,520 at 3; 30; 300; 1,000 | 0.48 | **no** |
+| idle worker, hold contested, each round: frames of the busiest | constant | the holder asks five voters | 13.1; 80.3; 632; 2,038 at 3; 30; 300; 1,000 | 0.97 | **no** |
+| one worker crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 9; 8; 11; 16; 21 at 3; 5; 30; 300; 1,000 | 0.23 | yes |
+| a tenth of the group crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 12; 21; 30 at 30; 300; 1,000 | 0.30 | **no** |
+| almost half of the group crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 9; 20; 52; 85 at 5; 30; 300; 1,000 | 0.41 | **no** |
+
+<!-- end -->
+
+Instructions are of one caller. "Log n, in steps" is the number of digits of n: each worker passes a piece of news on a whole number of times for each digit. "Log (n ÷ 3)" is log n for what starts at three replicas at once.
+
+Broadcasts of the runtime library go from the sender to each worker, n − 1 calls. Broadcast trees (planned in the runtime library) have a declared growth of log n for their depth and of a constant for the copies each worker forwards; `noxerve-sim` measures 4 and 5 hops and 1.05 and 1.10 copies at [1,000](https://github.com/NoXerve/NoXerve/actions/runs/50420053022) and [5,000](https://github.com/NoXerve/NoXerve/actions/runs/50027170275) workers. It also measures the rounds until all know that a worker left, 5.6 and 6.9, and until the views agree after the last join, 23 and 29.5, at the same sizes. The rounds until each half of a split group drops the other, 82.5 and 121 at 1,000 and 2,000, have no declared growth yet.
+
+### Graphs
+
+Both axes are logarithmic, so a power of n is a straight line, and its slope is the exponent. The dashed line is the declared growth through the cost at 30 workers. A diamond marks a size where the cost breaks a rule [above](#how-ci-decides). Each step is judged from the size before it, so a point can lie above the line without a diamond.
+
+<!-- counted: graphs -->
+
+<p align="center"><img width="440" src="../imgs/growth/choosing-a-worker-for-a-call-without-a-key-instructions.svg" alt="choosing a worker for a call without a key: instructions: 4,870 at 3, 5,017 at 30, 5,173 at 300, 5,356 at 3,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/choosing-a-worker-for-a-call-by-key-its-ranking-not-kept-instructions.svg" alt="choosing a worker for a call by key, its ranking not kept: instructions: 3,662 at 3, 24.3 k at 30, 214 k at 300, 2.09 M at 3,000 workers. Declared growth: n."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/place-of-3-replicas-instructions.svg" alt="place of 3 replicas: instructions: 2,708 at 3, 20.9 k at 30, 199 k at 300, 1.97 M at 3,000, 6.57 M at 10 k workers. Declared growth: n."/> <img width="440" src="../imgs/growth/call-by-key-frames.svg" alt="call, by key: frames: 2 at 3, 2 at 30, 2 at 300, 2 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/call-by-key-bytes.svg" alt="call, by key: bytes: 187 at 3, 186 at 30, 186 at 300, 186 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/call-with-an-effect-key-frames.svg" alt="call, with an effect key: frames: 29.2 at 3, 44.6 at 30, 45.7 at 300, 46 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/call-with-an-effect-key-bytes.svg" alt="call, with an effect key: bytes: 10.2 k at 3, 15.8 k at 30, 16.1 k at 300, 16.2 k at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-read-frames.svg" alt="register, read: frames: 4 at 3, 5.83 at 30, 6 at 300, 6 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/register-read-bytes.svg" alt="register, read: bytes: 872 at 3, 1,262 at 30, 1,298 at 300, 1,298 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-write-frames.svg" alt="register, write: frames: 8 at 3, 11.7 at 30, 11.9 at 300, 12 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/register-write-bytes.svg" alt="register, write: bytes: 1,746 at 3, 2,528 at 30, 2,580 at 300, 2,598 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-compare-and-set-frames.svg" alt="register, compare-and-set: frames: 14.5 at 3, 20.5 at 30, 20.9 at 300, 20.5 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/register-compare-and-set-bytes.svg" alt="register, compare-and-set: bytes: 3,393 at 3, 4,774 at 30, 4,863 at 300, 4,779 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/map-write-until-every-worker-has-it-rounds.svg" alt="map, write until every worker has it: rounds: 0.02 at 3, 4.49 at 30, 8.72 at 300, 10.8 at 1,000 workers. Declared growth: log (n ÷ 3)."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/hold-first-use-until-every-worker-knows-the-voters-frames.svg" alt="hold, first use until every worker knows the voters: frames: 18 at 3, 325 at 30, 3,060 at 300, 10.9 k at 1,000 workers. Declared growth: n."/> <img width="440" src="../imgs/growth/hold-acquire-frames.svg" alt="hold, acquire: frames: 10 at 3, 48.3 at 30, 319 at 300, 1,019 at 1,000 workers. Declared growth: n."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/hold-confirm-frames.svg" alt="hold, confirm: frames: 6 at 3, 38.7 at 30, 309 at 300, 1,009 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-handover-frames.svg" alt="hold, handover: frames: 9 at 3, 68.7 at 30, 609 at 300, 2,009 at 1,000 workers. Declared growth: n."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a crash: rounds until the loss is known: 8.01 at 3, 10.8 at 30, 14.8 at 300, 16.7 at 1,000 workers. Declared growth: log n, in steps."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-but-for-the-announcement.svg" alt="hold, replaced after a crash: frames but for the announcement: 46 at 3, 927 at 30, 2,555 at 300, 3,742 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-once-the-loss-is-known.svg" alt="hold, replaced after a crash: frames once the loss is known: 3 at 3, 21 at 30, 51 at 300, 30 at 1,000 workers. Declared growth: constant, broken at 300."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a power loss: rounds until the loss is known: 8.41 at 3, 10.1 at 30, 14.3 at 300, 15.9 at 1,000 workers. Declared growth: log n, in steps."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-but-for-the-announcement.svg" alt="hold, replaced after a power loss: frames but for the announcement: 88 at 3, 1,119 at 30, 3,296 at 300, 3,680 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-once-the-loss-is-known.svg" alt="hold, replaced after a power loss: frames once the loss is known: 3 at 3, 19 at 30, 51 at 300, 46 at 1,000 workers. Declared growth: constant, broken at 300."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-by-plan-frames-but-for-the-announcement.svg" alt="hold, replaced by plan: frames but for the announcement: 7 at 3, 29 at 30, 40 at 300, 64 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/blob-put-of-4-kib-frames.svg" alt="blob, put of 4 KiB: frames: 10 at 3, 18 at 30, 16.7 at 300, 14 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/blob-put-of-1-mib-bytes.svg" alt="blob, put of 1 MiB: bytes: 2.1 M at 3, 3.15 M at 30, 3.15 M at 300, 3.15 M at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/effect-key-kept-each-round-frames.svg" alt="effect key, kept, each round: frames: 0.39 at 3, 0.58 at 30, 0.6 at 300, 0.6 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/idle-worker-each-round-frames.svg" alt="idle worker, each round: frames: 2.57 at 3, 2.57 at 30, 2.52 at 300, 2.56 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/idle-worker-each-round-bytes.svg" alt="idle worker, each round: bytes: 754 at 3, 1,417 at 30, 2,455 at 300, 11.7 k at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/idle-worker-each-round-links.svg" alt="idle worker, each round: links: 2 at 3, 29.1 at 30, 299 at 300, 999 at 1,000 workers. Declared growth: log n, broken at 300 and 1,000 and 1,000."/> <img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-frames.svg" alt="idle worker, hold contested, each round: frames: 10.8 at 3, 9.08 at 30, 5.38 at 300, 4.84 at 1,000 workers. Declared growth: constant."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-bytes.svg" alt="idle worker, hold contested, each round: bytes: 2,675 at 3, 3,380 at 30, 3,675 at 300, 6,520 at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000."/> <img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-frames-of-the-busiest.svg" alt="idle worker, hold contested, each round: frames of the busiest: 13.1 at 3, 80.3 at 30, 632 at 300, 2,038 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/one-worker-crashes-all-others-drop-it-rounds.svg" alt="one worker crashes, all others drop it: rounds: 9 at 3, 8 at 5, 11 at 30, 16 at 300, 21 at 1,000 workers. Declared growth: log n, in steps."/> <img width="440" src="../imgs/growth/a-tenth-of-the-group-crashes-all-others-drop-it-rounds.svg" alt="a tenth of the group crashes, all others drop it: rounds: 12 at 30, 21 at 300, 30 at 1,000 workers. Declared growth: log n, in steps, broken at 300."/></p>
+
+<p align="center"><img width="440" src="../imgs/growth/almost-half-of-the-group-crashes-all-others-drop-it-rounds.svg" alt="almost half of the group crashes, all others drop it: rounds: 9 at 5, 20 at 30, 52 at 300, 85 at 1,000 workers. Declared growth: log n, in steps, broken at 300 and 1,000."/></p>
+
+<!-- end -->
+
+## Limits
+
+<!-- counted: limits -->
+
+| Cost | Limit | Why | Measured, at workers | Holds |
 |---|---|---|---|---|
-| Choosing a worker for a call without a key | constant | one caller's cost | 4,870, 5,132, 5,296, 5,356 instructions at 3, 100, 1,000, 3,000 | 0.01 from 1,000 to 3,000 |
-| Choosing a worker for a call with a key, its ranking not kept | n | one caller's cost | 3,687, 74,197, 698,406, 2,086,910 instructions at the same sizes | 1.00 from 1,000 to 3,000 |
-| `place` of 3 replicas | n | one caller's cost | 2,708, 67,413, 659,433, 1,973,532, 6,572,672 instructions at 3, 100, 1,000, 3,000, 10,000 | 1.00 from 1,000 to 10,000 |
-| Membership messages in a round | constant | n | 2.05 and 2.01 at 1,000 and 5,000 | −0.01 |
-| Rounds until one crash is noticed by all | log n | – | median 9, 11, 16, 21 at 3, 30, 300, 1,000 | 0.23 from 300 to 1,000 |
-| Rounds until all know that a worker left | log n | – | 5.6 and 6.9 at 1,000 and 5,000 | 0.13 |
-| Rounds until views agree after the last join | log n | – | 23 and 29.5 at 1,000 and 5,000 | 0.15 |
-| Depth of a broadcast tree | log n, in steps | – | 4 and 5 hops at 1,000 and 5,000 | 0.14 |
-| Payload copies for each worker, in a broadcast tree | constant | n | 1.05 and 1.10 at 1,000 and 5,000 | 0.03 |
-| Broadcast of the runtime library today, at the sender | n | n | n − 1 calls, by its definition | – |
+| call, with an effect key: chain | at most 6 | the call, one round trip to claim its key and one to record its outcome | 13.4; 14.1; 14.2; 14.2 at 3; 30; 300; 1,000 | **not at 3, 30, 300, 1,000** |
+| register, write: syncs at one worker | at most 1 | one sync makes one batch of writes durable | 2; 2; 2; 2 at 3; 30; 300; 1,000 | **not at 3, 30, 300, 1,000** |
+| map, write until every worker has it: bytes for each byte delivered | at most 2 | a repair sends what is missing and little else | 1.13; 9.54; 10.1; 10.1 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| hold, acquire: syncs at one worker | at most 1 | one sync makes one batch of votes durable | 2; 2; 2; 2 at 3; 30; 300; 1,000 | **not at 3, 30, 300, 1,000** |
+| hold, replaced after a crash: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0.4; 0.67; 0 at 3; 30; 300; 1,000 | **not at 30, 300** |
+| hold, replaced after a power loss: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0.6; 0.67; 1 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| hold, replaced by plan: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
+| idle worker, each round: frames, busiest ÷ mean | at most 2 | no worker has a special part | 1.01; 1.05; 1.08; 1.11 at 3; 30; 300; 1,000 | yes |
+| idle worker, each round: bytes, busiest ÷ mean | at most 2 | the same | 1.03; 1.4; 2.45; 2.03 at 3; 30; 300; 1,000 | **not at 300, 1,000** |
+| idle worker, hold contested, each round: frames, busiest ÷ mean | at most 2 | the holder does little more than the others | 1.21; 8.86; 117; 421 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| idle worker, hold contested, each round: bytes, busiest ÷ mean | at most 2 | the same | 1.37; 10.7; 87.4; 163 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
 
-Three costs have no declared growth yet, though CI reports them at several sizes:
+<!-- end -->
 
-| Cost | Measured | Local exponent |
-|---|---|---|
-| Rounds until a tenth of the group, crashed at once, is dropped | median 12, 21, 30 at 30, 300, 1,000 | 0.30 from 300 to 1,000 |
-| Rounds until almost half of the group, crashed at once, is dropped | median 20, 52, 85 at 30, 300, 1,000 | 0.41 from 300 to 1,000 |
-| Rounds until each half of a split group drops the other | 82.5 and 121 at 1,000 and 2,000 | 0.55 |
+Two more limits have no measurement yet: after a crash, no call fails that another worker could answer, and no keyed operation fails where a majority of the key's replicas lives.
 
-### How CI decides (planned)
+## What breaks its promise today
 
-A declared growth f is written next to the workload that measures it, with the size it is in and whether it is for one worker or for the group. CI measures the cost at each size and checks two things, with the tolerance that the metric states:
+<!-- counted: excesses -->
 
-1. **Steps.** Between neighbouring sizes a < b, c(b) / c(a) is at most f(b) / f(a). A constant part of the cost only lowers the left side, so it never causes a false alarm.
-2. **Differences.** Over three sizes, (c(3rd) − c(2nd)) / (c(2nd) − c(1st)) is at most the same expression in f. The constant part cancels, so it cannot hide a growth either.
+| What has to change | Promises it breaks today |
+|---|---|
+| a message has room for 16 updates, so the news of many crashes waits in line | a tenth of the group crashes, all others drop it: rounds: 12; 21; 30 at 30; 300; 1,000, declared log n, in steps<br>almost half of the group crashes, all others drop it: rounds: 9; 20; 52; 85 at 5; 30; 300; 1,000, declared log n, in steps |
+| a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets | map, write until every worker has it: bytes for each byte delivered: 1.13; 9.54; 10.1; 10.1 at 3; 30; 300; 1,000, declared at most 2; mostly map.repair 76%, map.delta 24% |
+| a worker links to every other, and closes no link | idle worker, each round: links: 2; 29.1; 299; 999 at 3; 30; 300; 1,000, declared log n |
+| a worker that waits for a hold asks the voters again and again, also while nothing has changed | hold, replaced after a crash: frames but for the announcement: 46; 927; 2,555; 3,742 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a crash: frames once the loss is known: 3; 21; 51; 30 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a power loss: frames but for the announcement: 88; 1,119; 3,296; 3,680 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a power loss: frames once the loss is known: 3; 19; 51; 46 at 3; 30; 300; 1,000, declared constant<br>hold, replaced by plan: frames but for the announcement: 7; 29; 40; 64 at 3; 30; 300; 1,000, declared constant |
+| each change of an effect record reads its slot first, then writes it with a compare-and-set | call, with an effect key: chain: 13.4; 14.1; 14.2; 14.2 at 3; 30; 300; 1,000, declared at most 6 |
+| each write is a file of its own, synced with its directory | register, write: syncs at one worker: 2; 2; 2; 2 at 3; 30; 300; 1,000, declared at most 1<br>hold, acquire: syncs at one worker: 2; 2; 2; 2 at 3; 30; 300; 1,000, declared at most 1 |
+| once a holder is lost, the voters grant the hold to the waiting worker that asks first, not to the next in order | hold, replaced after a crash: share of runs where another than the next in order got it: 0; 0.4; 0.67; 0 at 3; 30; 300; 1,000, declared at most 0<br>hold, replaced after a power loss: share of runs where another than the next in order got it: 0; 0.6; 0.67; 1 at 3; 30; 300; 1,000, declared at most 0 |
+| the holder tells every worker of each confirm itself | hold, confirm: frames: 6; 38.7; 309; 1,009 at 3; 30; 300; 1,000, declared constant; mostly hold.holder 99%<br>idle worker, hold contested, each round: frames of the busiest: 13.1; 80.3; 632; 2,038 at 3; 30; 300; 1,000, declared constant<br>idle worker, hold contested, each round: frames, busiest ÷ mean: 1.21; 8.86; 117; 421 at 3; 30; 300; 1,000, declared at most 2<br>idle worker, hold contested, each round: bytes, busiest ÷ mean: 1.37; 10.7; 87.4; 163 at 3; 30; 300; 1,000, declared at most 2 |
+| workers exchange whole member lists | idle worker, each round: bytes: 754; 1,417; 2,455; 11.7 k at 3; 30; 300; 1,000, declared log n; mostly membership.full list 73%, map.digest 22%<br>idle worker, each round: bytes, busiest ÷ mean: 1.03; 1.4; 2.45; 2.03 at 3; 30; 300; 1,000, declared at most 2<br>idle worker, hold contested, each round: bytes: 2,675; 3,380; 3,675; 6,520 at 3; 30; 300; 1,000, declared log n; mostly membership.full list 48%, hold.holder 28%, map.digest 15% |
 
-Both hold for keyed calls and `place` in today's baseline. For `place` from 1,000 to 3,000 to 10,000 workers the second gives 3.500 against 3.500 for a linear cost.
-
-CI does not choose the curve by fitting: several curves fit a few points about equally well, and the question is only whether the cost stays below the declared one.
-
-### Graphs (planned)
-
-For each declared growth, CI draws the measured cost against the size as an SVG file, on two logarithmic axes, from the same files that it compares: `baseline.json` and the JSON reports of `noxerve-sim`. A power of n is a straight line there, and its slope is the exponent. The measured cost is a line with its points in yellow (`#f8c02c`), the declared growth a dashed grey line (`#8c959f`) through the first point, and a step above the declared growth is orange (`#fc9c18`), as in the palette of [style.md](style.md#diagrams). No graph is drawn by hand. Today the reports are tables in the summary of each CI run, and JSON files kept for 90 days.
+<!-- end -->
 
 ## Balance as a curve
 
@@ -252,7 +568,7 @@ The ratio of the busiest worker to the mean has a declared growth too, and the b
 | Calls without a key, two choices | ln ln n | 1.25 and 1.38 | 10 and 11 calls at 8 for each worker |
 | Copies forwarded in broadcast trees | constant, at most 1.2 | 1.08 and 1.10 | – |
 | Replicas on a node | falls as keys for each node grow | 1.21 at 300 for each node, 1.70 at 30 | 363 and 51 replicas |
-| Traffic, links and work of whole workers | – | not measured yet | not measured yet |
+| Traffic of whole workers | constant, at most 2 | [above](#limits) | [above](#what-an-idle-worker-costs) |
 
 Replicas spread by chance, so their ratio depends on how many there are for each node and hardly on how many nodes there are. A group with few keys is always uneven.
 
@@ -267,14 +583,14 @@ For the rest, improving one cost can worsen another. These are the pairs, the se
 | A crash is noticed sooner | wrong verdicts, probe traffic | 1 probe in a round, 3 helpers, 3 confirmations, a wait of 4 × max(1, log₁₀ n) rounds | 21 rounds at 1,000 workers; no wrong verdict at 10% loss; 2.05 messages in a round |
 | News reaches everybody sooner | bytes | each worker passes an update on at most 4 × ⌈log₁₀(n + 1)⌉ times, 16 updates in a message, full lists every 30 rounds or more | a leaving worker is known after 5.6 rounds at 1,000 |
 | A distant cluster's failure is noticed sooner | traffic between clusters | a quarter of the probes crosses clusters | 21% of messages cross instead of 67%; a failed cluster is dropped after 59 rounds instead of 47.5 |
-| More copies survive more failures | bytes, syncs and disk for each write | `replicas`, 3 by default | one lost worker of three is survived; cost for each write not measured yet |
+| More copies survive more failures | bytes, syncs and disk for each write | `replicas`, 3 by default | one lost worker of three is survived; what a write costs is [above](#what-an-operation-costs) |
 | Calls for a key stay on one worker | even load | at most 1.25 times the mean load | 65% of calls leave their key's first worker in the skewed load above, 6.2% with even keys |
 | Fewer keys move | even load | none: placement by rendezvous hashing | 16.7% of replicas move when a tenth of the nodes is replaced; the least possible is 10% |
 | A broadcast arrives sooner | copies each worker sends | 8 children in a tree | tree: 99% have it after 2.7 rounds and the sender sends 8 copies; direct: 5.3 rounds and 999 copies |
-| A copied `map` is up to date sooner | idle traffic | digests with one random worker every 2 seconds | not measured yet |
-| First call without a wait | memory and keep-alives of open links | links stay open once used | not measured yet |
+| A copied `map` is up to date sooner | idle traffic | digests with one random worker every 2 seconds | [half a frame in a round](#what-an-idle-worker-costs), and the rounds until every worker has a write [above](#declared-growths) |
+| First call without a wait | memory and keep-alives of open links | links stay open once used | every worker ends up with a link to every other |
 | One sync for many writes | latency of the first of them | writes are not batched | not measured yet |
-| A cut-off holder stops sooner | messages | a confirm every 5 rounds of the hold, a stop after 20 without one | not measured yet |
+| A cut-off holder stops sooner | messages | a confirm every 5 rounds of the hold, a stop after 20 without one | what a confirm costs is [above](#what-an-operation-costs) |
 
 **The method.** Sweep one setting, measure both costs at each size, and keep only the values that no other value beats on both: the Pareto front. A setting is chosen on that front. A design that is beaten on both sides is waste to remove, not a trade-off; direct broadcast to 1,000 workers is an example. There is no total score, because it would hide what was given up.
 
@@ -284,16 +600,12 @@ For the rest, improving one cost can worsen another. These are the pairs, the se
 
 In the order in which they tell most about a running service:
 
-1. **Messages, bytes and syncs for each operation**, and idle traffic, of whole workers in the simulated world, whose links and disks are the test's own and can count.
-2. **Growth as a check**, with declared growths next to the workloads and graphs made by CI. Placement and routing have their counts at several sizes; nothing compares the sizes with each other.
-3. **Operations other than calls that fail or wait after a crash**, and the rounds and bytes until full redundancy is back.
-4. **Balance of traffic and links** across whole workers, with a contested hold.
-5. **Waste under contention** on one key, in rounds.
-6. **Memory for each worker, link, member and key**, and allocations for each operation.
-7. **Latency and throughput under an open load**, cold start, and speed-up from 1 to 30 workers, on machines of their own with a clock.
-8. **`noxerve-sim` below 10 workers** for every scenario. Today only the scenarios `crashes` and `joins` run 3 and 5.
-
-The three `register` workloads exceed their baseline: the nightly run above counts 8,973 instructions for a read, 15,118 for a write and 16,557 for a compare-and-set, against 4,153, 7,633 and 8,311. The benchmark job fails until either the code or the baseline is corrected.
+1. **Operations other than calls that fail or wait after a crash**, and the rounds and bytes until full redundancy is back.
+2. **Waste under contention** on one key, in rounds.
+3. **Memory for each worker, link, member and key**, and allocations for each operation.
+4. **Growth in keys, replicas and bytes**, and whole workers beyond 1,000: the simulated world needs more memory there than a CI machine has.
+5. **Latency and throughput under an open load**, cold start, speed-up from 1 to 30 workers, and COST, on a machine of their own with a clock. Which machine is not decided; nothing that can be counted waits for it.
+6. **`noxerve-sim` below 10 workers** for every scenario. Today only the scenarios `crashes` and `joins` run 3 and 5.
 
 ## References
 
