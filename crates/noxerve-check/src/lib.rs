@@ -213,19 +213,32 @@ pub enum Mutant {
     /// A voter that recovers does not see the moves that the voters it
     /// reads sealed, and takes itself for one that the new set never had.
     UnreadSeal,
+    /// A voter that catches up takes a set that a move made for a first
+    /// one: it votes there from nothing.
+    NamedAsFirst,
+    /// A candidate that starts again uses the set that the voters name, and
+    /// knows no moves to it.
+    ForgottenMoves,
+    /// An install keeps a tenure that may be held only if it is the only
+    /// one.
+    OneCarried,
+    /// A voter that recovered takes the epochs it read for released.
+    RecoveredAsFree,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug
 /// `mutant`, and returns the reply. The voter stores what it decides at
-/// once, as a voter whose storage never fails.
+/// once, as a voter whose storage never fails. `proven` says that the
+/// request carries a valid certificate ([`HoldRequest::proves`]).
 pub fn answer(
     mutant: Mutant,
     voter: &mut HoldVoter,
     from: WorkerId,
     request: &HoldRequest,
+    proven: bool,
 ) -> HoldReply {
     match (mutant, request) {
-        (Mutant::None, _) => voter.handle(from, request),
+        (Mutant::None, _) => voter.handle_proven(from, request, proven),
         (
             Mutant::BlindHandover,
             &HoldRequest::Release {
@@ -243,8 +256,11 @@ pub fn answer(
                 version: u64::MAX,
             },
         ),
-        (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => voter.vote(from, request).reply,
-        (Mutant::MissedGrant, &HoldRequest::Confirm { round, token, .. }) => {
+        (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => {
+            voter.vote(from, request, proven).reply
+        }
+        (Mutant::MissedGrant, HoldRequest::Confirm { round, token, .. }) => {
+            let (round, token) = (*round, *token);
             let durable = voter.durable();
             let of_record =
                 durable.highest == token && durable.holder.is_some_and(|h| h.worker == from);
@@ -268,6 +284,6 @@ pub fn answer(
                 reply => reply,
             }
         }
-        _ => voter.handle(from, request),
+        _ => voter.handle_proven(from, request, proven),
     }
 }

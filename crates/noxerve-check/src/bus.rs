@@ -716,7 +716,7 @@ impl Bus {
             self.epoch_wake(id, self.now);
             return;
         }
-        node.voter = Some(HoldVoter::from_durable(node.durable));
+        node.voter = Some(HoldVoter::from_durable(node.durable.clone()));
         // Membership tells the restarted server which clients are dead.
         let down: Vec<_> = self
             .nodes
@@ -1476,7 +1476,9 @@ impl Bus {
                 let reply = if self.liar == Some(to) {
                     lie(from, lifetime.unwrap_or_default(), &r)
                 } else {
-                    answer(mutant, voter, from, &r)
+                    // No server here keeps an open tenure, for which a
+                    // holder would show its certificate.
+                    answer(mutant, voter, from, &r, false)
                 };
                 // Stored before the reply leaves.
                 node.durable = voter.durable();

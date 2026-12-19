@@ -200,7 +200,7 @@ impl Voter {
     fn durable(&self) -> VoterDurable {
         match self {
             Self::Up(v) => v.durable(),
-            Self::Down(d) => *d,
+            Self::Down(d) => d.clone(),
             Self::Recovering(_) => VoterDurable::default(),
         }
     }
@@ -624,7 +624,10 @@ impl HoldModel {
                         if self.liar == Some(to) {
                             lie(from, incarnation, &request)
                         } else {
-                            answer(self.mutant, voter, from, &request)
+                            let (at, faults) = (self.config.instance(), self.config.faults());
+                            let voters = self.config.voters();
+                            let proven = request.proves(from, at, voters, &[], faults, MODEL);
+                            answer(self.mutant, voter, from, &request, proven)
                         }
                     }
                 };
@@ -654,6 +657,7 @@ impl HoldModel {
                     durable: voter.durable(),
                     moving: voter.moving().clone(),
                     set: self.voters().to_vec(),
+                    awaits: Vec::new(),
                     recorded: w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect(),
                 };
                 let known = w.recorded[v].entry(from).or_default();
@@ -941,7 +945,7 @@ impl Model for HoldModel {
                 // knows every candidate alive, in its current lifetime.
                 for (voter, life) in w.voters.iter_mut().zip(&mut w.lives) {
                     if let Voter::Down(d) = voter {
-                        *voter = Voter::Up(HoldVoter::from_durable(*d));
+                        *voter = Voter::Up(HoldVoter::from_durable(d.clone()));
                         *life += 1;
                     }
                     let Voter::Up(voter) = voter else {

@@ -1,0 +1,76 @@
+//! Progress: what a state comes to once nothing fails any more.
+
+use super::*;
+
+/// Rounds in which a run without faults has to settle.
+const SETTLES: u64 = 120;
+
+impl MoveModel {
+    /// Runs on from `w` with no more faults: voters that are down start
+    /// again, those that join catch up, and a candidate that is told of a
+    /// move under way runs a mover to complete it, as its worker does.
+    /// Candidate `wants` alone wants the hold from now on. Returns whether
+    /// it gets it, with a certificate that the sink takes; the state at the
+    /// end says more.
+    pub fn settles(&self, w: &World, wants: WorkerId) -> (bool, World) {
+        let mut w = w.clone();
+        for v in 0..self.voters.len() {
+            if let Voter::Down(d, m, set) = &w.voters[v] {
+                let voter = HoldVoter::from_durable(d.clone()).with_moving(m.clone());
+                w.voters[v] = Voter::Up(voter, set.clone());
+            }
+            if w.newcomers.contains(&self.voters[v]) {
+                self.catch_up(&mut w, v);
+            }
+        }
+        w.asleep.clear();
+        let Some(c) = self.candidate_index(wants) else {
+            return (false, w);
+        };
+        for (i, node) in w.candidates.iter_mut().enumerate() {
+            node.candidate.set_contending(i == c);
+        }
+        for i in (0..self.candidates.len()).filter(|&i| i != c) {
+            if w.candidates[i].candidate.holding().is_some() {
+                let out = w.candidates[i].candidate.release();
+                self.outputs(&mut w, i, out);
+            }
+        }
+        for _ in 0..SETTLES {
+            self.new_round(&mut w);
+            w.refused_moving = false;
+            while let Some(e) = w.net.next().cloned() {
+                w.net.remove(&e);
+                self.deliver(&mut w, e);
+            }
+            for i in 0..self.candidates.len() {
+                let node = &mut w.candidates[i];
+                let active = i == c || !node.candidate.is_idle();
+                let out = match (node.awaits.is_some(), active) {
+                    (true, _) => continue,
+                    (false, true) => node.candidate.tick(),
+                    (false, false) => node.candidate.release_kept(),
+                };
+                self.outputs(&mut w, i, out);
+            }
+            for m in 0..self.movers.len() {
+                if let Some(mover) = w.movers[m].mover.as_mut() {
+                    let out = mover.tick();
+                    self.mover_outputs(&mut w, m, out);
+                } else if w.refused_moving && m == 0 {
+                    w.movers[m].starts = 1;
+                    self.start_mover(&mut w, m, false);
+                }
+            }
+            if let Some(held) = w.candidates[c].candidate.certificate().cloned() {
+                let mut sink = w.sink.clone();
+                let token = held.token;
+                let taken = sink.accept(token, &held, u64::MAX - w.round).is_ok();
+                if taken || w.sink.newest() > Some(token) {
+                    return (taken, w);
+                }
+            }
+        }
+        (false, w)
+    }
+}

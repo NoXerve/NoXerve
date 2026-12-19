@@ -40,8 +40,72 @@ fn trace(m: &MoveModel, path: Path<World, Action>) -> String {
     out
 }
 
-const SAFETY: [&str; 7] = [
+/// A random walk of `m` by `seed`, which takes a fault of any kind now and
+/// then, until its run ends or a rule of [`SAFETY`] breaks: that one.
+fn walk(m: &MoveModel, seed: u64) -> (World, Option<&'static str>) {
+    let mut draws = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut below = |n: usize| {
+        draws ^= draws << 13;
+        draws ^= draws >> 7;
+        draws ^= draws << 17;
+        (draws % n as u64) as usize
+    };
+    let mut w = m.init_states().remove(0);
+    loop {
+        let mut actions = Vec::new();
+        m.actions(&w, &mut actions);
+        if actions.is_empty() {
+            return (w, None);
+        }
+        // What comes by itself is offered first, but for a release. Between
+        // rounds more is left to chance than while messages arrive.
+        let between = actions.contains(&Action::Round);
+        let next = match below(if between { 2 } else { 12 }) > 0 {
+            true => (actions.iter())
+                .position(|a| !matches!(a, Action::Release(_)))
+                .expect("a round or a message"),
+            false => below(actions.len()),
+        };
+        w = m
+            .next_state(&w, actions.swap_remove(next))
+            .expect("an action that was offered");
+        for p in m.properties() {
+            if SAFETY.contains(&p.name) && !(p.condition)(m, &w) {
+                return (w, Some(p.name));
+            }
+        }
+    }
+}
+
+/// Walks `m` from `seeds` seeds, to horizons of several lengths, and from
+/// where each walk ends runs on without faults: whichever candidate wants the hold has
+/// to get it. Returns the first rule that broke.
+fn walks(m: &MoveModel, seeds: u64) -> Option<(u64, &'static str, String)> {
+    for seed in 1..=seeds {
+        let m = MoveModel {
+            horizon: 2 + seed % m.horizon,
+            ..m.clone()
+        };
+        let (w, broken) = walk(&m, seed);
+        if let Some(broken) = broken {
+            return Some((seed, broken, m.describe(&w)));
+        }
+        for wants in m.candidates.clone() {
+            let (settled, end) = m.settles(&w, wants);
+            if !settled {
+                let at = format!("{}\n{}", m.describe(&w), m.describe(&end));
+                return Some((seed, "a candidate that wants the hold gets it", at));
+            }
+        }
+    }
+    None
+}
+
+const SAFETY: [&str; 10] = [
     "each epoch has one holder",
+    "a holder that runs keeps its epoch",
+    "no voter signs two votes in one epoch",
+    "a holder has the moves to show",
     "a frozen voter votes on nothing",
     "a set moves to one set",
     "a set freezes for one that can vote",
@@ -236,7 +300,7 @@ fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
             let Action::Lose(e) = a else { return false };
             let installs = matches!(e.msg, Msg::Move(MoveRequest::Install { .. }));
             match back {
-                true => e.from == 3 || e.to == 3 || Some(&e.from) == holder,
+                true => e.from == 3 || e.to == 3 || Some(e.from) == holder.map(|h| h.worker),
                 false => e.to == 1 && installs,
             }
         };
@@ -301,4 +365,66 @@ fn a_move_without_its_floor_is_found() {
         .discovery("each epoch has one holder")
         .expect("an epoch held twice is found");
     eprintln!("{}", trace(&m, path));
+}
+
+/// The hold moves while the workers that join its set catch up, voters and
+/// candidates crash and lose their state, and messages are lost. The worlds
+/// of the walks below.
+fn joining() -> [MoveModel; 3] {
+    let of_one = MoveModel {
+        newcomers: true,
+        restarts: 1,
+        losses: 1,
+        ..MoveModel::new(&[1, 2, 3], 16, 4)
+    };
+    let of_two = MoveModel {
+        movers: vec![(20, vec![1, 2, 3]), (21, vec![1, 2, 4])],
+        ..of_one.clone()
+    };
+    let of_three = MoveModel {
+        newcomers: true,
+        restarts: 1,
+        losses: 2,
+        ..MoveModel::of_three(&[1, 2, 3, 4], 16, 4)
+    };
+    [of_one, of_two, of_three]
+}
+
+/// A voter that learns the moved set by name waits for the moves, a
+/// candidate that starts again has them or asks for them, and from wherever
+/// a walk ends, the one that wants the hold gets it.
+#[test]
+fn a_hold_moves_while_its_workers_join_and_start_again() {
+    for m in joining() {
+        let broken = walks(&m, 400);
+        assert_eq!(broken, None, "{:?}", m.movers);
+    }
+}
+
+/// Each planted bug is found by the same walks.
+#[test]
+fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
+    for (mutant, rules) in [
+        (
+            Mutant::NamedAsFirst,
+            &[
+                "each epoch has one holder",
+                "a holder that runs keeps its epoch",
+            ][..],
+        ),
+        (Mutant::ForgottenMoves, &["a holder has the moves to show"]),
+        (
+            Mutant::RecoveredAsFree,
+            &["a holder that runs keeps its epoch"],
+        ),
+        (Mutant::OneCarried, &["a holder that runs keeps its epoch"]),
+    ] {
+        let found = joining().into_iter().find_map(|m| {
+            let m = MoveModel { mutant, ..m };
+            walks(&m, 20_000)
+        });
+        let (seed, broken, at) = found.unwrap_or_else(|| panic!("{mutant:?} is not found"));
+        eprintln!("{mutant:?}, seed {seed}: {broken}\n{at}");
+        assert!(rules.contains(&broken), "{mutant:?}: {broken}\n{at}");
+    }
 }
