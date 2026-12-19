@@ -106,7 +106,7 @@ A worker that restarts with its peer key but without its durable state (no data 
 
 **The rule: one worker at a time, and wait until it is restored.** With three replicas, a key survives the loss of one of them, and of another once the first has recovered. `restored()` returns, and `Event::Restored` is sent, when that is so on this worker: it has caught up, no register key and no hold of it is **unresolved**, and no worker is **unheard**. Let no other worker lose its data before.
 
-- `unresolved()` counts the keys and holds whose replica or voter on this worker does not know yet what it held. Each counts as down. They recover by themselves; a number that stays above 0 says that too few members of some set answer. Start those that are down.
+- `unresolved()` counts the keys and holds whose replica or voter on this worker does not know yet what it held. Each counts as down. They recover by themselves; a number that stays above 0 says that too few members of some set answer. Start those that are down. With every worker up, it says that nobody can tell the first set of a key or a hold: no write to the key ever completed on it. Such a key may answer all the same, as with one replica down; if it does not, use another.
 - `unheard()` names the workers that it has not heard since it lost its state. One of them may be the only other that knows some set. Until it is heard, this worker takes part in no key or hold used for the first time, if those unheard could make a quorum with it. Start them, with their data.
 
 **While a group grows,** the same holds for the old set and the new one, each: with a key on one worker alone, that worker must not lose its data before the key has grown. A key grows when it is next used after workers joined, so use every key once, with every worker up.
@@ -166,7 +166,7 @@ How to recognise it, once every worker is up and `peers()` lists all of them on 
 
 - **A key** fails on every worker, at once and not at the deadline, with `unavailable` and `the replicas of [state.<name>] name different replica sets for the key`, however often it is tried. It can also show no error: if one set is a single worker, that worker reads and writes values the others never see.
 - **A hold** has no holder however long it is asked for, or `holder()` names two workers. `voters()` on every worker shows it: a hold with one set gives the same voters everywhere, once no growth is under way. A worker that meets the other set also reports a fault, `hold <name>: voters pinned to different sets: <ids> and <ids>`.
-- **A worker that lost its data** stays with `unresolved()` above 0, with every worker up: it found both sets in use, and does not choose.
+- **A worker that lost its data** stays with `unresolved()` above 0, with every worker up: it found both sets, and does not choose.
 - **The stored state** settles a doubt. Each worker keeps a key's replica in `registers/<object in hex>/<key in hex>` of its data directory, and a hold's voter in `holds/<name in hex>`. Both are CBOR: the set is the field `set` of the first and `voters` of the second. A growth under way also leaves two sets for a while, the smaller one within the larger, but with every worker up the next operation on the key ends it. So if operations still fail and the files name different sets, there are two, even if one lies within the other.
 
 **How to recover.** Nothing joins two sets, so the object's state has to be dropped on every worker at once. There is no other way but to stop using the key or the hold, and use one of another name.
