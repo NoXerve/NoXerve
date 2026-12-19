@@ -79,9 +79,15 @@
 //! D again ([`Input::Lost`]). If that worker had not heard of it, it had B
 //! in its universe when the new start asked it, and names B to D.
 //!
-//! What this does not cover: a pin only workers that are down hold. A
-//! worker that left the view is named, and placed over, but not waited for:
-//! one that is gone for good would keep every later worker from settling.
+//! A crash does not break this. B settles only once its first view is
+//! complete, so D has B in view by then, and keeps it there until B is
+//! declared dead; C asks D until its answer is complete, and waits for an
+//! answer of B, also while B is down ([`Input::Gone`]).
+//!
+//! What this does not cover: a pin only workers hold that were declared
+//! dead before the asker joined. A worker that left the view is named, and
+//! placed over, but not waited for: one that is gone for good would keep
+//! every later worker from settling.
 //!
 //! **After a loss.** A worker that lost its state may have held a pin that
 //! only a worker that is down knows as well. So it keeps the workers it
@@ -375,6 +381,13 @@ impl Pins {
     /// The workers this one has not heard since it lost its state, sorted.
     pub(crate) fn unheard(&self) -> Vec<WorkerId> {
         self.unheard.iter().copied().collect()
+    }
+
+    /// The workers whose answers a worker that catches up still waits for,
+    /// sorted: empty once it has them all.
+    pub(crate) fn awaited(&self) -> Vec<WorkerId> {
+        let pending = self.catch_up.as_ref().and_then(|c| c.pending.as_ref());
+        pending.into_iter().flatten().copied().collect()
     }
 
     /// Whether this worker, which holds no pin of an object, may have held

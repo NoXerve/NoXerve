@@ -307,6 +307,18 @@ impl Replicas {
         (registers.get(k)).is_none_or(|r| r.register.may_go_over())
     }
 
+    /// What a program is told of an operation that too few replicas
+    /// answered: also whom this worker waits for, if it has not caught up.
+    pub(super) fn no_majority(&self, mesh: &Mesh, name: &str) -> String {
+        let so = format!("no majority of the replicas of [state.{name}] answered");
+        match mesh.pins(|p| p.is_catching_up().then(|| p.awaited())) {
+            Some(workers) => format!(
+                "{so}: this worker has not caught up, and waits for the answers of {workers:?}"
+            ),
+            None => so,
+        }
+    }
+
     /// The widest first set that holds this worker, of those its replica of
     /// `k`, which recovers, was told of.
     fn told(&self, k: &RegisterKey) -> Option<Vec<WorkerId>> {

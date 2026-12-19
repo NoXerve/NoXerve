@@ -239,7 +239,7 @@ pub(crate) struct Replicas {
     /// The register keys that a replica looks for a set of that a request
     /// named ([`Self::confirm`]), each with the set that the last request
     /// named since it began to.
-    confirming: Mutex<BTreeMap<(String, Vec<u8>), Option<Vec<WorkerId>>>>,
+    confirming: Mutex<BTreeMap<RegisterKey, Option<Vec<WorkerId>>>>,
     /// The watches this worker serves and runs.
     pub(crate) watches: Watches,
 }
@@ -1446,7 +1446,7 @@ impl Replicas {
                 () = mesh.driver.until(deadline) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
-                        format!("no majority of the replicas of [state.{name}] answered"),
+                        self.no_majority(mesh, name),
                     ));
                 }
             }
@@ -1976,7 +1976,7 @@ impl Replicas {
                 () = mesh.driver.until(deadline) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
-                        format!("no majority of the replicas of [state.{name}] answered"),
+                        self.no_majority(mesh, name),
                     ));
                 }
             }

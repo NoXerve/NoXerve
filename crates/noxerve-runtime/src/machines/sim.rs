@@ -238,6 +238,8 @@ struct Worker {
     /// across restarts as the data directory keeps them.
     stored: Vec<WorkerId>,
     catching_up: bool,
+    /// The worker that admitted it: a link to it is open from then on.
+    by: Option<WorkerId>,
     /// The set a member named when this worker asked it to grant another.
     named: Option<Vec<WorkerId>>,
     /// The set this worker asks for, and the members that granted it.
@@ -261,6 +263,7 @@ impl Worker {
             chosen: None,
             stored: Vec::new(),
             catching_up: false,
+            by: None,
             named: None,
             asking: Default::default(),
             used: None,
@@ -274,7 +277,9 @@ impl Worker {
     }
 }
 
-fn core(id: WorkerId, incarnation: u64, files: Blobs) -> Core {
+/// The `view` machine of a start of worker `id`: `listed` is the list of
+/// members that its admission gave, `None` for one that starts a group.
+fn view_machine(id: WorkerId, incarnation: u64, listed: Option<Vec<WorkerId>>) -> ViewMachine {
     let membership = Membership::new(
         id,
         addr(id),
@@ -282,12 +287,16 @@ fn core(id: WorkerId, incarnation: u64, files: Blobs) -> Core {
         Config::default(),
         NodeDraws::new(DrawKey::derive(b"core bus"), id, incarnation),
     );
+    ViewMachine::new(membership, listed)
+}
+
+fn core(id: WorkerId, incarnation: u64, files: Blobs) -> Core {
     let mut core = Core::new(
         super::calls::Calls::new(DrawKey::derive(b"core bus"), Default::default()),
         BTreeMap::from([(blobs::NAME.to_string(), files)]),
         Some(Pins::new(id, incarnation)),
     );
-    core.view = Some(ViewMachine::new(membership, None));
+    core.view = Some(view_machine(id, incarnation, None));
     core
 }
 
@@ -878,7 +887,9 @@ impl Bus {
                     }
                 }
                 self.at(pace, Event::Tick(id));
-                if self.crashes && self.now < self.calm && up && id != 1 && self.rng.chance(1) {
+                // In a group that grows, the founder crashes too.
+                let may_crash = up && (id != 1 || !self.calling);
+                if self.crashes && self.now < self.calm && may_crash && self.rng.chance(1) {
                     self.at(0, Event::Crash(id));
                 }
             }
@@ -1028,14 +1039,6 @@ impl Bus {
                 }
             }
             Event::Crash(id) => {
-                let started = |w: &Worker| w.incarnation > 1 || !w.core.lines.is_empty();
-                let another_joins = self
-                    .workers
-                    .iter()
-                    .any(|(&w, x)| w != id && started(x) && x.catching_up);
-                if self.keeps_rule() && another_joins {
-                    return;
-                }
                 let w = self.workers.get_mut(&id).expect("a worker");
                 if w.up {
                     w.up = false;

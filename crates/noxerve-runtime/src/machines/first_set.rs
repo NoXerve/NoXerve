@@ -58,8 +58,8 @@ struct Rules {
     /// A worker that went down may start again, with the state it stored,
     /// and join through any member.
     back: bool,
-    /// No worker goes down while another catches up, and none joins while
-    /// one is down.
+    /// None joins while another is down. One that is up may go down at any
+    /// step, also while another catches up.
     one_at_a_time: bool,
     /// None joins before every worker that caught up is in the view of
     /// every other one that did.
@@ -413,11 +413,7 @@ impl World {
                     }
                 }
             }
-            let another_joins = self
-                .up
-                .iter()
-                .any(|(&w, n)| w != id && n.pins.is_catching_up());
-            if self.downs < rules.downs && !(rules.one_at_a_time && another_joins) {
+            if self.downs < rules.downs {
                 steps.push(Step::Down(id));
             }
         }

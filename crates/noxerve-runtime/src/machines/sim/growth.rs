@@ -29,7 +29,7 @@ fn placed(salt: u64, base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Plant {
     None,
-    /// Workers go down while others catch up, and others join meanwhile.
+    /// Workers join while another is down.
     BreakRule,
     /// Joiners do not catch up.
     SkipCatchUp,
@@ -44,7 +44,7 @@ impl Bus {
     /// A group that grows: worker 1 starts alone; workers `2..=n` start
     /// later, each at a time the seed picks, two of them often at once, and
     /// join it. Every worker first uses the one object at a time of its
-    /// own, from before another joins to long after. Joiners may crash
+    /// own, from before another joins to long after. Any worker may crash
     /// until `calm`, if `crashes`.
     pub(super) fn growth(seed: u64, n: u64, calm: u64, crashes: bool, plant: Plant) -> Self {
         let mut bus = Bus::new(seed, 0, calm);
@@ -100,6 +100,12 @@ impl Bus {
         let members = by.map(|by| self.workers[&by].pins().view());
         let skip = self.plant == Plant::SkipCatchUp;
         let w = self.workers.get_mut(&id).expect("a worker");
+        w.by = by;
+        // As a worker's start does: its first view is complete only once it
+        // knows of every member its admission listed.
+        if let Some(members) = members.clone().filter(|_| !self.calling) {
+            w.core.machine.view = Some(super::view_machine(id, w.incarnation, Some(members)));
+        }
         let (stored, catching_up) = (w.stored.clone(), w.catching_up && !skip);
         if let Some(p) = w.core.machine.pins.as_mut() {
             p.restore(stored, catching_up);
@@ -129,10 +135,20 @@ impl Bus {
     }
 
     /// Whether the group keeps the rule of docs/runbook.md, "Growing the
-    /// group": no worker goes down while another catches up, and none joins
-    /// while one is down.
+    /// group": none joins while one is down. A worker may crash at any time,
+    /// also while another catches up.
     pub(super) fn keeps_rule(&self) -> bool {
         !self.calling && self.plant != Plant::BreakRule
+    }
+
+    /// Whether worker `from` has a link to `to` or can open one: to the
+    /// worker that admitted it, and to one in its view, whose address it
+    /// knows; and the other way, over the link the other opened. A worker's
+    /// admission gives it the ids of the others, not their addresses.
+    fn reaches(&self, from: WorkerId, to: WorkerId) -> bool {
+        let knows = |a: &Worker, b| a.by == Some(b) || a.pins().view().contains(&b);
+        let (a, b) = (&self.workers[&from], &self.workers[&to]);
+        knows(a, to) || (b.up && knows(b, from))
     }
 
     /// Whether the rule lets worker `id`, which has not caught up, join now:
@@ -264,7 +280,7 @@ impl Bus {
                 after,
                 all,
             } => {
-                if self.lost() {
+                if !self.reaches(id, to) || self.lost() {
                     return;
                 }
                 let delay = 1 + self.rng.below(30);
@@ -282,7 +298,7 @@ impl Bus {
             pins::Output::AskWorkers {
                 id: listing, to, ..
             } => {
-                if !self.lost() {
+                if self.reaches(id, to) && !self.lost() {
                     let delay = 1 + self.rng.below(30);
                     let asks = Event::WorkersQuery {
                         from: id,
@@ -313,24 +329,41 @@ impl Bus {
 /// of them, or the first one if a bug is planted.
 fn grown(seeds: std::ops::Range<u64>, n: u64, crashes: bool, plant: Plant) -> Vec<(u64, String)> {
     let mut wrong = Vec::new();
-    // `NOXERVE_SIM_SEEDS` runs more of them.
-    let more = std::env::var("NOXERVE_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    for seed in seeds.start..seeds.end.max(more) {
-        let mut bus = Bus::growth(seed, n, 4_000, crashes, plant);
-        bus.run(4_000 + 6 * 20 * view::ROUND_TICKS);
-        let used = bus.used();
-        let sets: BTreeSet<_> = used.values().collect();
-        if sets.len() != 1 || sets.contains(&None) {
-            wrong.push((seed, format!("{used:?}")));
+    // `NOXERVE_SIM_SEEDS` runs more of them, from `NOXERVE_SIM_FIRST` on.
+    let number = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
+    let seeds = match number("NOXERVE_SIM_SEEDS") {
+        Some(more) if plant == Plant::None => {
+            let first = number("NOXERVE_SIM_FIRST").unwrap_or(0);
+            first..first + more
+        }
+        _ => seeds,
+    };
+    for seed in seeds {
+        if let Some(used) = run_one(seed, n, crashes, plant) {
+            wrong.push((seed, used));
             if plant != Plant::None {
                 break;
             }
         }
     }
     wrong
+}
+
+/// One run: what each worker used, if that is not one set for all.
+fn run_one(seed: u64, n: u64, crashes: bool, plant: Plant) -> Option<String> {
+    let mut bus = Bus::growth(seed, n, 4_000, crashes, plant);
+    // A joiner may catch up late: it has several times as long as any needs,
+    // and one that never ends is still found.
+    let mut used = BTreeMap::new();
+    for times in 1..=8 {
+        bus.run(4_000 + times * 6 * 20 * view::ROUND_TICKS);
+        used = bus.used();
+        if plant != Plant::None || used.values().all(Option::is_some) {
+            break;
+        }
+    }
+    let sets: BTreeSet<_> = used.values().collect();
+    (sets.len() != 1 || sets.contains(&None)).then(|| format!("{used:?}"))
 }
 
 /// A group grows from one worker to two, three and five, through lost,
@@ -345,8 +378,19 @@ fn a_group_that_grows_pins_one_set() {
     }
 }
 
-/// The same with joiners that crash and restart. No worker goes down while
-/// another catches up, and none joins while one is down.
+/// In one seed a worker catches up late. In two, a worker caught up through
+/// one that goes down before anyone else has it in view: it waits for that
+/// one, and all use one set once it is back.
+#[test]
+fn a_worker_whose_member_went_down_enters_once_it_is_back() {
+    for (seed, n, crashes) in [(7_459, 5, false), (3_216, 3, true), (10_499, 3, true)] {
+        let wrong = run_one(seed, n, crashes, Plant::None);
+        assert_eq!(wrong, None, "seed {seed}");
+    }
+}
+
+/// The same with workers that crash and restart, also while others catch up.
+/// None joins while one is down.
 #[test]
 fn a_group_that_grows_through_crashes_pins_one_set() {
     for n in [2, 3, 5] {
@@ -354,11 +398,11 @@ fn a_group_that_grows_through_crashes_pins_one_set() {
     }
 }
 
-/// Without that rule, the only worker pinned to a set may go down while
-/// another joins, which then places a second set.
+/// Without that rule, a worker joins while the only worker pinned to a set
+/// is down, and places a second set.
 #[test]
 fn a_group_that_breaks_the_rule_for_crashes_pins_two_sets() {
-    assert!(!grown(0..60, 3, true, Plant::BreakRule).is_empty());
+    assert!(!grown(0..400, 3, true, Plant::BreakRule).is_empty());
 }
 
 /// Joiners that settle without catching up place sets of their own.

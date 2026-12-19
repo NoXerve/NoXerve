@@ -9,6 +9,7 @@ use super::*;
 use crate::worker::{Functions, Swap};
 use crate::{BlobId, FailureKind, Handover, Reply, Value, Worker, WorkerId};
 
+mod entries;
 mod leaves;
 mod roots;
 
@@ -74,9 +75,8 @@ enum Growth {
     #[default]
     First,
     /// Each program starts with its worker, and workers crash and come back
-    /// between additions. A worker is added only while every other is up,
-    /// has caught up and is in the view of all the others, and all stay up
-    /// until it has caught up.
+    /// between additions and during them. A worker is added only while every
+    /// other is up, has caught up and is in the view of all the others.
     Patient,
     /// The same, with no such wait; and the last worker may join through
     /// one that is cut off from the others.
@@ -524,6 +524,15 @@ impl Group {
             }
             self.start(machine).await;
             self.program(machine, end);
+            if patient && machine > 1 && self.world.draw(2) == 0 {
+                // A crash is no step of an operator: it comes at any time.
+                let a = 1 + self.world.draw(machine - 1);
+                self.world.sleep(millis(self.world.draw(400))).await;
+                self.crash(a);
+                self.world.sleep(millis(self.world.draw(3_000))).await;
+                self.start(a).await;
+                self.program(a, end);
+            }
             if patient {
                 self.caught_up().await;
             }
