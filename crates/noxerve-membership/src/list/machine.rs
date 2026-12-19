@@ -2,11 +2,13 @@
 //! which other copy it compares with and when, and what it hears.
 //!
 //! - **When.** Every probe and every answer to one carries the digest of the
-//!   sender's list. If each of them showed another digest than this copy's
-//!   for some rounds, gossip is not catching up, and this copy asks the
-//!   member whose digest came last. A member that was lost and returns is
-//!   asked at once, as many records may differ. One comparison runs at a
-//!   time.
+//!   sender's list. Once another digest than this copy's was shown in some
+//!   rounds since it last asked, it asks the member that showed the latest.
+//!   An equal digest in between changes nothing: when news reached half of
+//!   the members, each of them meets equal lists all the time. The rounds
+//!   leave gossip time to bring the news by itself. A member that was lost
+//!   and returns is asked at once, as many records may differ. One
+//!   comparison runs at a time.
 //! - **What it hears** goes to the view as updates, with the member that
 //!   said so. The list joins them as they are; what the view makes of a
 //!   verdict from another member is the view's decision.
@@ -70,11 +72,12 @@ pub enum Output {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct List {
     copy: Reconciler<WorkerId, Entry>,
-    /// For how many rounds every digest must differ before it asks.
+    /// In how many rounds a digest must differ before it asks.
     patience: u64,
-    /// The rounds since the first digest that differed, if none was equal
-    /// since.
-    differs_for: Option<u64>,
+    /// In how many rounds one did, since it last asked.
+    differed: u64,
+    /// One did in this round.
+    counted: bool,
 }
 
 impl List {
@@ -93,7 +96,8 @@ impl List {
         Self {
             copy,
             patience: patience.max(1),
-            differs_for: None,
+            differed: 0,
+            counted: false,
         }
     }
 
@@ -140,7 +144,7 @@ impl List {
 
     /// Compares the whole list with that of `with`, which is known to differ.
     fn ask(&mut self, with: WorkerId, out: &mut Vec<Output>) {
-        self.differs_for = None;
+        self.differed = 0;
         let compare = reconcile::Input::Compare {
             with,
             range: Range::all(),
@@ -165,16 +169,17 @@ impl Machine for List {
             Input::Closed(id) => self.pass(None, To::Closed(id), out),
             Input::Admitted(listed) => self.pass(None, To::CatchUp(listed), out),
             Input::Round => {
-                self.differs_for = self.differs_for.map(|rounds| rounds + 1);
+                self.counted = false;
                 self.pass(None, To::Round, out);
             }
-            Input::Showed(_, digest) if digest == self.digest() => self.differs_for = None,
             // A copy that still takes the list is behind anyway.
-            Input::Showed(..) if !self.is_whole() => {}
-            Input::Showed(from, _) => {
-                let rounds = *self.differs_for.get_or_insert(0);
-                if rounds >= self.patience {
-                    self.ask(from, out);
+            Input::Showed(from, digest) => {
+                if self.is_whole() && digest != self.digest() {
+                    self.differed += u64::from(!self.counted);
+                    self.counted = true;
+                    if self.differed >= self.patience && self.copy.is_idle() {
+                        self.ask(from, out);
+                    }
                 }
             }
             Input::Received(from, message) => {

@@ -65,30 +65,27 @@ fn run(a: &mut List, b: &mut List, out: Vec<Output>) -> ([Vec<Output>; 2], u64) 
     (told, bytes)
 }
 
-/// A copy asks once every digest differed for as many rounds as it waits,
-/// and an equal one starts the count again.
+/// A copy asks in the round in which a digest differed for the last time
+/// that it waits for, whatever equal ones came between, and then waits as
+/// long again.
 #[test]
-fn it_asks_when_every_digest_differs_for_some_rounds() {
+fn it_asks_after_some_rounds_in_which_a_digest_differed() {
     let (mut a, other) = (list(30), list(31).digest());
     let equal = a.digest();
-    let mut asks_after = |shown: &[bool]| {
-        let mut asked = None;
-        for (round, &same) in shown.iter().enumerate() {
-            let digest = if same { equal } else { other };
-            if !step(&mut a, Input::Showed(2, digest)).is_empty() {
-                asked.get_or_insert(round as u64);
-                step(&mut a, Input::Closed(2));
+    let mut asked = Vec::new();
+    for round in 0..30 {
+        // Two members show their digests in each round, and in every third
+        // round both are equal.
+        let shown = if round % 3 == 2 { equal } else { other };
+        for (from, digest) in [(2, shown), (3, equal), (4, shown)] {
+            if !step(&mut a, Input::Showed(from, digest)).is_empty() {
+                asked.push((round, from));
+                step(&mut a, Input::Closed(from));
             }
-            step(&mut a, Input::Round);
         }
-        step(&mut a, Input::Showed(2, equal));
-        asked
-    };
-    assert_eq!(asks_after(&[false; 8]), Some(PATIENCE));
-    assert_eq!(asks_after(&[false; 5]), None);
-    let mut late = [false; 12];
-    late[3] = true;
-    assert_eq!(asks_after(&late), Some(4 + PATIENCE));
+        step(&mut a, Input::Round);
+    }
+    assert_eq!(asked, [(6, 2), (13, 2), (21, 2), (28, 2)]);
 }
 
 /// News that one copy missed costs as much as it weighs, not the list.
