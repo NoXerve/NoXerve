@@ -660,7 +660,7 @@ impl PartsModel {
                 (None, true) => Some(Outcome::Never),
                 (None, false) => None,
             };
-            if let Some(outcome) = early {
+            if let Some(outcome) = early.filter(|_| i < self.tasks.len()) {
                 w.runs[i] = Run::Over;
                 self.end(w, i, outcome, call);
             }

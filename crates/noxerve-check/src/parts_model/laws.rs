@@ -66,7 +66,7 @@ impl PartsModel {
                 return true;
             }
             if d.members.len() == 1 {
-                return !self.was_handed(w, id, d.number);
+                return *d != w.present && !self.was_handed(w, id, d.number);
             }
             let others = d.members.iter().filter(|&&o| o != id);
             let others = others.filter(|&&o| self.holds_state(w, o));

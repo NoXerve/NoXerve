@@ -129,7 +129,7 @@ fn finds(m: PartsModel, mutant: PartsMutant, name: &'static str) {
         .checker()
         .threads(threads())
         .finish_when(HasDiscoveries::AnyOf([name].into()))
-        .target_state_count(20_000_000)
+        .target_state_count(100_000_000)
         .target_max_depth(200)
         .spawn_simulation(1, LateRequests)
         .join();
@@ -538,14 +538,28 @@ fn a_single_decider_that_opens_early_is_found() {
     finds(alone(), PartsMutant::OpensEarly, LINEAR);
 }
 
+/// One of two deciders leaves while two users decide a name, and nothing
+/// else happens but `losses` losses of state.
+fn one_leaves(losses: u8) -> PartsModel {
+    let tasks = vec![uses(&[1]), uses(&[2]), moves(Change::Leave(2))];
+    PartsModel {
+        losses,
+        max_round: 6,
+        ..PartsModel::new(2, &[1, 2], tasks)
+    }
+}
+
+/// The worker that leaves loses what it stored of the hand-over, and so the
+/// other goes back after a loss and is installed again. Then the first
+/// permission comes.
 #[test]
 fn a_permission_for_an_earlier_lifetime_is_found() {
-    finds(any_loss(alone()), PartsMutant::EarlierLifetime, LINEAR);
+    finds(one_leaves(3), PartsMutant::EarlierLifetime, LINEAR);
 }
 
 #[test]
 fn a_permission_of_one_that_lost_its_state_is_found() {
-    finds(alone(), PartsMutant::VoidPermission, LINEAR);
+    finds(one_leaves(2), PartsMutant::VoidPermission, LINEAR);
 }
 
 #[test]
