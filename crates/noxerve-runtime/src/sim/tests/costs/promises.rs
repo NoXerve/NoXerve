@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 
+use super::forms::FORMS;
 use super::lost::Loss;
 use super::{CONTESTED, EFFECT_KEPT, IDLE, KEYS_LEARNT, MAP_WRITE};
 
@@ -38,6 +39,7 @@ const BUCKETS: &str =
 const WAITING: &str = "a worker that waits for a hold asks the voters again and again, also while nothing has changed";
 const ORDER: &str = "once a holder is lost, the voters grant the hold to the waiting worker that asks first, not to the next in order";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
+const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const RECORDS: &str =
     "each change of an effect record reads its slot first, then writes it with a compare-and-set";
 
@@ -82,6 +84,9 @@ const PROMISES: &[Promise] = &[
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
     ("blob, put of 1 MiB", "bytes", CONSTANT, "the same", None),
+    (FORMS, "rumors", CONSTANT, "a worker announces its own record when it joins, and again only when what it says changes", Some(VIA)),
+    (FORMS, "rounds after whole", GOSSIP, "the last news of a member reaches every worker in about log n rounds", Some(VIA)),
+    (FORMS, "bytes", Grows("n log n"), "every worker learns the record of each other, passed on about log n times", None),
     (EFFECT_KEPT, "frames", CONSTANT, "only the worker that wrote it looks after it", None),
     (IDLE, "frames", CONSTANT, "one probe, one answer and half a digest in a round", None),
     (IDLE, "bytes", LOG, "news of members, each passed on about log n times", Some(LISTS)),

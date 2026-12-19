@@ -348,7 +348,7 @@ The three `register` workloads exceed theirs: [CI counts](https://github.com/NoX
 
 ## What an idle worker costs
 
-A round is one second. Every worker has a full member record: a package digest, a node name, the voters of a hold and the workers that link to it. With the hold contested, every worker waits for one hold and one has it.
+A round is one second. Every worker has a full member record: a package digest, a node name, the voters of a hold and the workers that link to it. The count begins once the group is quiet: at least 60 rounds after the last operation, and then as soon as no worker has news of a member left to pass on. With the hold contested, every worker waits for one hold and one has it.
 
 <!-- counted: idle -->
 
@@ -376,6 +376,13 @@ By kind of message, for the mean worker:
 | membership.full list | 0.07, 0.07, 0.02 | 83.9, 747, 1,781 | 0.07, 0.07, 0.02 | 84, 747, 1,781 |
 | membership.ping | 1 | 77, 77, 79 | 1 | 77.7, 79, 79 |
 
+<!-- end -->
+
+### A group that forms
+
+Workers start 50 ms apart, each through up to three that started before it. The count runs from the start of the first until the group is quiet, that is until no worker has news of a member left to pass on. A worker announces a new record of itself when it joins and whenever what the record says changes; the other workers pass each record on. A group that is not quiet within twice as many rounds as it has workers, and two minutes more, fails the count. Values are at 3, 30 and 300 workers.
+
+<!-- counted: forms -->
 <!-- end -->
 
 ### Wake-ups
