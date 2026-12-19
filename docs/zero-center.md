@@ -5,7 +5,7 @@ NoXerve has zero center: no node, process or group of them that the rest depends
 ## The rule
 
 - **No node, process or committee is special**, by configuration or by code. Every worker of a group runs the same protocol with the same rules. Each worker is its own process, so a crash takes down one worker only.
-- **No role is held by a single process.** Anything that would be a "master" elsewhere is either computed by every worker or spread over a replica set.
+- **One worker may do a job, but nothing depends on that worker.** If it is lost, another takes over, and three things hold: the next one is **deterministic**, because every worker computes the same order from the view it already has; the handover is **cheap**, because it asks only the job's few voters, however large the group is; and it is **correct**, because the state is on a majority and the epoch refuses what the former holder still sends ([replication.md](replication.md#hold-leaderless-quorum)).
 - **No single failure, and no failure of a minority of a key's replicas, may block that key.** There is no failure bound for the root cluster as a whole: a failure stops only the keys whose replica sets it puts over their bound ([foundations.md, section 15](foundations.md#15-faults)).
 - **A leader may appear only as an optional speed-up**, never as a requirement for correctness. If it disappears, any other replica can carry on.
 
