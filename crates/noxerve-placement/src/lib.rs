@@ -56,7 +56,7 @@ pub type WorkerId = u64;
 ///
 /// Two groups with different salts place the same keys differently. It is
 /// not a security boundary.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct GroupSalt([u8; 32]);
 
 impl GroupSalt {

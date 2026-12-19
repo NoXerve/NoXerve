@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use super::*;
 
 mod votes;
+mod waits;
 
 /// A cheap signature scheme for tests: a key names its worker in its first
 /// 8 bytes, and a signature is a keyed hash of the message. Nothing here
