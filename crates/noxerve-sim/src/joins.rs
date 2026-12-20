@@ -231,8 +231,8 @@ fn nobody_crashes(seed: u64, n: u64, setting: Setting, count: u64, reach: bool) 
     [dead[0], dead[1], suspicions, race.ahead, race.compared]
 }
 
-/// When a suspicion was heard, and of which incarnation.
-type Heard = (Duration, u64);
+/// When a suspicion was heard, of which incarnation, and by whom.
+type Heard = (Duration, u64, WorkerId);
 
 /// Refutations racing the suspicions they answer: for each member of the
 /// first `n`, when others suspected it since it last refuted, and at which
@@ -273,7 +273,7 @@ impl Race {
                 let Some(held) = sim.member(r.observer).member(v) else {
                     continue;
                 };
-                let heard = (r.at, held.incarnation);
+                let heard = (r.at, held.incarnation, r.observer);
                 self.suspected[v as usize].push(heard);
                 for o in self.open.iter_mut().filter(|o| o.0 == v) {
                     o.3.push(heard);
@@ -318,12 +318,19 @@ impl Race {
                         .is_some_and(|m| m.incarnation >= *incarnation)
                 })
                 .count() as f64;
-            // Only the suspicions it answers, not a later one.
-            let by = times[0].0 + age;
-            let accused = times
-                .iter()
-                .filter(|&&(t, i)| t <= by && i < *incarnation)
-                .count() as f64;
+            // The members that suspected the incarnation it answers, the one
+            // below, each once. An older suspicion of a starved member that
+            // still spreads was answered by an earlier refutation.
+            let answered = times.iter().filter(|h| h.1 + 1 == *incarnation);
+            let Some(began) = answered.clone().map(|h| h.0).min() else {
+                return false;
+            };
+            let by = began + age;
+            let accused = answered
+                .filter(|&&(t, ..)| t <= by)
+                .map(|&(.., o)| o)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len() as f64;
             self.compared += 1;
             self.ahead += u64::from(holds / others >= accused / others);
             false
@@ -374,9 +381,10 @@ fn after_a_crash(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Ra
         // the slowest takes 51.2 rounds (#158), more than the calm bound,
         // because each worker passes on only so much per round and a
         // starved suspect's own backlog delays its refutation by about 20
-        // rounds. An extra gossip frame a round under a backlog cuts it to 32
-        // rounds, but the frames go out in a calm group too: 92% more bytes
-        // there with two.
+        // rounds. An extra gossip frame a round under any backlog cuts it to
+        // 32 rounds, but the frames go out in a calm group too: 92% more
+        // bytes there with two. Counted on failure news alone, they leave a
+        // calm group as it is but cut the crash only to 43 rounds with two.
         Setting::Starved if count == 0 && n <= 3_000 => {
             Limit::AtMost(1.5 * slowest_bound(&Config::default(), n))
         }
@@ -433,15 +441,19 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
         r.add(S, metric, value as f64, "", limit);
     }
     // A refutation must spread at least as fast as the suspicion it
-    // answers, to everyone the suspicion can reach. Among the members that
-    // keep up, it does for 99.8% at 1,000 starved members (97.3% before a
-    // raise went ahead of failure news where an accusation was heard), and
-    // for about 95% at 3,000 counted over all members (71% before). At 300
-    // it is 67% (59% before), for a reason not found yet: reported there,
-    // and above 3,000.
+    // answers, to everyone the suspicion can reach: AGE rounds after a
+    // member raises its incarnation to K, at least as many members that
+    // keep up hold K as had suspected K - 1 within AGE rounds of its first
+    // suspicion. It holds for every refutation at 300 and 1,000 starved
+    // members, and for 99.1% to 99.5% at 3,000. The few behind are answers to a suspicion that reached
+    // only a few hundred members: the refutation goes ahead of failure news
+    // only where an accusation was heard, so most of its relays land on
+    // members that pass it on as plain news, and it finds the last
+    // accusers by chance. Each one traced was held by every accuser 8
+    // rounds later. Above 3,000 it is reported.
     let [.., ahead, compared] = sum;
     if reach && compared > 0 {
-        let limit = if (1_000..=3_000).contains(&n) {
+        let limit = if (300..=3_000).contains(&n) {
             Limit::AtLeast(0.95)
         } else {
             Limit::Report
