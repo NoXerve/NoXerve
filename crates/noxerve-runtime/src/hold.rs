@@ -406,12 +406,52 @@ pub enum HoldEvent {
     Evicted(WorkerId),
 }
 
+/// What a refusal leaves a program to do, where it stays until others act.
+fn refusal_detail(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Recovering => {
+            "; unavailable until those voters catch up, which waits for the workers their \
+             catch-up asks: bring back a worker that is down, or replace one gone for good by a \
+             worker with its peer key and an empty data directory"
+        }
+        _ => "",
+    }
+}
+
 /// Why a hold operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HoldError {
     /// The voters refused this worker's attempt; the most telling reason.
-    #[error("the voters refused: {0:?}")]
+    #[error("the voters refused: {:?}{}", .0, refusal_detail(*.0))]
     Refused(Refusal),
+    /// This worker cannot make an attempt: it has not caught up, and waits
+    /// for workers that are down or wait for others themselves, one of
+    /// which may be the only one that knows the hold's voters.
+    /// [`Hold::waits_for`] names them; a person brings back those that are
+    /// down, or replaces one gone for good by a worker with its peer key
+    /// and an empty data directory.
+    #[error(
+        "unavailable until the workers this worker's catch-up waits for answer, which are down \
+         or wait for others themselves; bring back those that are down, or replace one gone for \
+         good by a worker with its peer key and an empty data directory"
+    )]
+    CatchingUp,
+    /// The first set this worker asks is refused by so many of its voters
+    /// that the rest are no majority, while others hold the hold on
+    /// another set, or a voter is pinned to one, and too few are pinned to
+    /// others for its voter to drop it (docs/protocol.md, voter set, rule
+    /// 7). [`Hold::first_sets`] names both. They are reconciled only once
+    /// the group has an agreed stem set (docs/protocol.md, section 13,
+    /// item 26); until then a person replaces the workers whose voters are
+    /// pinned to the refused set by workers with their peer keys and empty
+    /// data directories, which catch up and take the other set.
+    #[error(
+        "unavailable until a person acts: the first set this worker asks is refused by most of \
+         its voters, which hold on or are pinned to another set; the two are reconciled only by \
+         an agreed stem set: replace the workers pinned to the refused set by workers with their \
+         peer keys and empty data directories"
+    )]
+    FirstSets,
     /// No majority of the voters answered the round.
     #[error("no majority of the voters answered")]
     NoMajority,
@@ -471,7 +511,8 @@ impl Hold {
     /// Fails with [`HoldError::Ended`] if the worker got the hold, and
     /// another part of the program let it go before this call heard of it.
     /// It does not ask again by itself, as that would claim the hold back
-    /// from the next holder.
+    /// from the next holder. Fails with [`HoldError::FirstSets`] if it
+    /// cannot get the hold before a person acts.
     pub async fn acquire(&self) -> Result<Token, HoldError> {
         let waiting = {
             let mut st = self.rt.lock();
@@ -482,10 +523,12 @@ impl Hold {
                 st.calls.want();
                 return Ok(t);
             }
+            st.recount();
             Waiting::begin(&self.rt, &mut st.calls, false)
         };
         self.rt.wake.notify_one();
-        self.wait_until(waiting, |_| None).await
+        let stuck = |st: &RtState| st.first_sets.is_some().then_some(HoldError::FirstSets);
+        self.wait_until(waiting, stuck).await
     }
 
     /// Gets the hold if it is free, or fails: makes one attempt at once,
@@ -513,6 +556,7 @@ impl Hold {
                 st.calls.want();
                 return Ok(t);
             }
+            st.recount();
             let waiting = Waiting::begin(&self.rt, &mut st.calls, true);
             st.kick = true;
             self.rt.refresh(&self.mesh, &mut st);
@@ -521,6 +565,12 @@ impl Hold {
         };
         self.rt.wake.notify_one();
         self.wait_until(waiting, move |st| {
+            if st.unsettled {
+                return Some(HoldError::CatchingUp);
+            }
+            if st.first_sets.is_some() {
+                return Some(HoldError::FirstSets);
+            }
             (st.failures > failures).then_some(match st.last_failure {
                 Some(r) => HoldError::Refused(r),
                 None => HoldError::NoMajority,
@@ -553,6 +603,18 @@ impl Hold {
             }
             changed.await;
         }
+    }
+
+    /// The workers that this worker's catch-up waits for and that are down,
+    /// while no attempt can be made for that: see [`HoldError::CatchingUp`].
+    pub fn waits_for(&self) -> Vec<WorkerId> {
+        self.mesh.state.catch_up_blocked(&self.mesh)
+    }
+
+    /// This worker's voter's first set, and the one that others hold on,
+    /// while it cannot get the hold for that: see [`HoldError::FirstSets`].
+    pub fn first_sets(&self) -> Option<(Vec<WorkerId>, Vec<WorkerId>)> {
+        self.rt.lock().first_sets.clone()
     }
 
     /// The token under which this worker has the hold, as far as it
@@ -838,6 +900,10 @@ pub(crate) struct HoldRt {
     state: Mutex<RtState>,
     /// The members in scope, as last ranked.
     ranked: Mutex<Option<Arc<order::Ranked>>>,
+    /// The voter set of the newest certificate this worker held or
+    /// checked: its voter's pin is advertised once it is certified so, or
+    /// a move made it.
+    certified: Mutex<Option<Vec<WorkerId>>>,
     /// Rounds this worker ran.
     rounds: AtomicU64,
     /// Notified after every round.
@@ -865,6 +931,9 @@ struct Unanswered {
 struct RtState {
     /// The voter set this worker's candidate uses.
     voters: Option<Vec<WorkerId>>,
+    /// Why there is none: this worker has not caught up, and waits for
+    /// workers that are down.
+    unsettled: bool,
     /// `voters` is this worker's own choice, which no voter named yet.
     chosen: bool,
     /// The `pins` state machine settled, or its universe grew, since the
@@ -899,6 +968,16 @@ struct RtState {
     /// The last epoch this worker held that ended, and why.
     ended: Option<(Token, LostReason)>,
     conflict: bool,
+    /// The voter's first pin, with the members of it that refused it,
+    /// each pinned to another first set.
+    elsewhere: (Vec<WorkerId>, BTreeSet<WorkerId>),
+    /// Per first set this worker asked in the current call, the members of
+    /// it that refused it, and the last set one of them named instead.
+    refusing: Refusals,
+    /// The first set this worker asks, which too many refuse to grant it,
+    /// and another set that others hold on or a voter is pinned to, while
+    /// too few are pinned to others for its voter to drop it.
+    first_sets: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
     /// Handovers a majority took, and those it did not.
     handed: u64,
     not_handed: u64,
@@ -943,7 +1022,18 @@ pub(crate) fn first_sets(named: impl IntoIterator<Item = NamedSet>) -> Vec<Vec<W
     first.map(|(set, _)| set).collect()
 }
 
+/// Per first set asked, the voters that refused it, and the last set one
+/// of them named instead.
+type Refusals = BTreeMap<Vec<WorkerId>, (BTreeSet<WorkerId>, Option<Vec<WorkerId>>)>;
+
 impl RtState {
+    /// Counts the refusals of the voter's first pin afresh, for a call that
+    /// begins: a voter that placed another set may place this one now.
+    fn recount(&mut self) {
+        self.refusing = Default::default();
+        self.first_sets = None;
+    }
+
     /// The set that the one this worker uses grew from; none for a first
     /// set.
     fn grew_from(&self) -> Vec<WorkerId> {
@@ -1032,6 +1122,7 @@ pub(crate) fn store_voter(
         lost: false,
         recovered: Vec::new(),
         named: Vec::new(),
+        refused: Vec::new(),
     };
     let file = voter_file(data_dir, name).unwrap();
     voted_marker(&file).write(&[]).unwrap();
@@ -1102,6 +1193,7 @@ impl HoldRt {
             ranked: Mutex::default(),
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
+                unsettled: false,
                 chosen: false,
                 rechoose: false,
                 candidate: None,
@@ -1121,6 +1213,9 @@ impl HoldRt {
                 held: None,
                 ended: None,
                 conflict: false,
+                elsewhere: Default::default(),
+                refusing: Default::default(),
+                first_sets: None,
                 handed: 0,
                 not_handed: 0,
                 lifetimes: BTreeMap::new(),
@@ -1138,6 +1233,7 @@ impl HoldRt {
                 storing_recovery: false,
                 looked: None,
             }),
+            certified: Mutex::default(),
             rounds: AtomicU64::new(0),
             ticked: Notify::new(),
             changed: Notify::new(),
@@ -1194,9 +1290,16 @@ impl HoldRt {
         self.events.subscribe()
     }
 
-    /// The membership metadata entry that advertises the pinned set.
+    /// The membership metadata entry that advertises the pinned set, once
+    /// it is certified: a pin alone is no sign that a majority granted it
+    /// (docs/protocol.md, voter set, rule 4).
     pub(crate) fn advert(&self) -> Option<(String, String)> {
         let named = self.desk.named_pin()?;
+        let certified = self.certified.lock().expect("certified lock");
+        if named.1.is_empty() && certified.as_ref() != Some(&named.0) {
+            return None;
+        }
+        drop(certified);
         Some((
             format!("{}{}", wire::META_HOLD, self.name),
             awaits::set_text(&named),
@@ -1462,6 +1565,11 @@ impl HoldRt {
                 st.voters = Some(set);
                 st.chosen = true;
             }
+        }
+        let unsettled = st.voters.is_none() && !mesh.state.catch_up_blocked(mesh).is_empty();
+        if st.unsettled != unsettled {
+            st.unsettled = unsettled;
+            self.changed.notify_waiters();
         }
         let Some(voters) = st.voters.clone() else {
             return;
@@ -1893,7 +2001,7 @@ impl HoldRt {
                     }
                     rt.take_reply(&mesh, &mut st, rt.me, reply);
                 }
-                Answer::Voters(set) => rt.adopt(&mesh, &mut st, rt.me, set),
+                Answer::Voters(set) => rt.adopt(&mesh, &mut st, rt.me, set, &voters),
                 Answer::Moved(chain) => rt.take_moves(&mesh, &mut st, chain),
             }
         });
@@ -1946,6 +2054,15 @@ impl HoldRt {
     /// one for an epoch that another certificate gave another holder
     /// convicts the voters that signed both.
     fn remember(&self, mesh: &Arc<Mesh>, st: &mut RtState, certificate: Certificate) {
+        if let Some(voters) = &st.voters {
+            self.desk.shown(voters);
+            let mut certified = self.certified.lock().expect("certified lock");
+            if certified.as_ref() != Some(voters) {
+                *certified = Some(voters.clone());
+                drop(certified);
+                mesh.publish_meta();
+            }
+        }
         let instance = self.instance(mesh);
         let seen = st.known.entry(certificate.token).or_default();
         let proofs: Vec<Proof> = seen
@@ -2227,7 +2344,10 @@ impl HoldRt {
                             },
                             recovered: recoveries_to_wire(&rt.desk.recorded()),
                         },
-                        Some(Answer::Voters(pinned)) => HoldMessage::Voters(pinned),
+                        Some(Answer::Voters(set)) => HoldMessage::Voters {
+                            set,
+                            asked: voters.clone(),
+                        },
                         Some(Answer::Moved(chain)) => HoldMessage::Moved(chain_to_wire(&chain)),
                         None => return,
                     };
@@ -2268,7 +2388,9 @@ impl HoldRt {
                 }
                 self.take_reply(mesh, &mut st, from, signed);
             }
-            HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), from, set),
+            HoldMessage::Voters { set, asked } => {
+                self.adopt(mesh, &mut self.lock(), from, set, &asked);
+            }
             HoldMessage::Moved(chain) => {
                 if let Some(chain) = chain_from_wire(chain) {
                     self.named_moves(mesh, &mut self.lock(), from, chain);
@@ -2740,9 +2862,111 @@ impl HoldRt {
         );
     }
 
+    /// Counts voter `from`'s answer to this worker's request for `asked`,
+    /// a first set, that names `set` instead: once too few of its voters
+    /// are left to grant it, and others hold on another set, or a voter
+    /// named one it is pinned to, the program hears that this worker cannot
+    /// get the hold ([`HoldError::FirstSets`]).
+    fn refusal(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        set: &[WorkerId],
+        asked: &[WorkerId],
+    ) {
+        let first = st.moves.is_empty() && st.voters.as_deref() == Some(asked);
+        if !first || !asked.contains(&from) || set == asked {
+            return;
+        }
+        let (refusers, instead) = st.refusing.entry(asked.to_vec()).or_default();
+        refusers.insert(from);
+        if !set.is_empty() {
+            *instead = Some(set.to_vec());
+        }
+        if asked.len() - refusers.len() > asked.len() / 2 {
+            return;
+        }
+        let instead = instead.clone();
+        let advertised = self.advertised(mesh).into_iter().map(|(_, (s, _))| s);
+        let held = advertised.into_iter().find(|s| s != asked);
+        if let Some(other) = held.or(instead) {
+            st.first_sets = Some((asked.to_vec(), other));
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Counts voter `from`'s answer to a request for `asked`, that it is
+    /// pinned to another first set, against `pinned`, this worker's voter's
+    /// pin: `pinned` once more than half of its voters answered so to a
+    /// request for it, if it is a first set. Each of them stored that it
+    /// never pins it.
+    fn refused_by_most(
+        &self,
+        st: &mut RtState,
+        from: WorkerId,
+        pinned: Vec<WorkerId>,
+        asked: &[WorkerId],
+    ) -> Option<Vec<WorkerId>> {
+        let first = self
+            .desk
+            .pinned_moves()
+            .is_some_and(|(_, moves)| moves.is_empty());
+        if !first || !pinned.contains(&from) || asked != pinned.as_slice() {
+            return None;
+        }
+        if st.elsewhere.0 != pinned {
+            st.elsewhere = (pinned.clone(), BTreeSet::new());
+        }
+        st.elsewhere.1.insert(from);
+        (st.elsewhere.1.len() > pinned.len() / 2).then_some(pinned)
+    }
+
+    /// Drops the voter's first pin `pinned`, in a task, since the voter
+    /// stores first; then uses `set`, which voter `from` named, as a voter
+    /// that is not pinned does (docs/protocol.md, voter set, rule 7).
+    fn drop_pin(
+        &self,
+        mesh: &Arc<Mesh>,
+        pinned: Vec<WorkerId>,
+        from: WorkerId,
+        set: Vec<WorkerId>,
+    ) {
+        let Some(rt) = self.this.upgrade() else {
+            return;
+        };
+        let mesh = mesh.clone();
+        mesh.driver.clone().spawn(async move {
+            match rt.desk.drop_pin(&mesh.driver, &pinned).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    let what = format!("hold {}: cannot store the voter's state: {e}", rt.name);
+                    return fault(&mesh, what);
+                }
+            }
+            mesh.publish_meta();
+            let mut st = rt.lock();
+            st.elsewhere = Default::default();
+            st.refusing = Default::default();
+            st.first_sets = None;
+            if !st.stopped {
+                rt.adopt(&mesh, &mut st, from, set, &[]);
+            }
+        });
+    }
+
     /// A voter said it is pinned to `set`, a first set: use it, unless this worker's own
     /// voter is pinned to another one.
-    fn adopt(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, set: Vec<WorkerId>) {
+    fn adopt(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        set: Vec<WorkerId>,
+        asked: &[WorkerId],
+    ) {
+        self.refusal(mesh, st, from, &set, asked);
         if st.voters.as_ref() == Some(&set) {
             return;
         }
@@ -2766,8 +2990,11 @@ impl HoldRt {
         if st.awaits.is_some() {
             return;
         }
-        if self.desk.pinned().is_some_and(|pinned| pinned != set) {
-            self.conflict(mesh, st, &set);
+        if let Some(pinned) = self.desk.pinned().filter(|pinned| *pinned != set) {
+            match self.refused_by_most(st, from, pinned.clone(), asked) {
+                Some(pinned) => self.drop_pin(mesh, pinned, from, set),
+                None => self.conflict(mesh, st, &set),
+            }
             return;
         }
         st.voters = Some(set);

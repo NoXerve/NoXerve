@@ -69,10 +69,19 @@ fn tokened(hold: &Hold, stamp: Token) -> Option<TokenRef> {
     Some(TokenRef { stamp, certificate })
 }
 
-fn error(e: HoldError) -> WitError {
+/// What a program is told of `e`, which `hold` gave.
+fn error(e: HoldError, hold: Option<&Hold>) -> WitError {
     match e {
-        HoldError::Refused(r) => WitError::Unavailable(format!("the voters refused: {r:?}")),
+        HoldError::Refused(_) => WitError::Unavailable(e.to_string()),
         HoldError::NoMajority => WitError::Unavailable(e.to_string()),
+        HoldError::FirstSets => {
+            let sets = hold.and_then(Hold::first_sets).unwrap_or_default();
+            WitError::Unavailable(format!("{e}: first sets {:?} and {:?}", sets.0, sets.1))
+        }
+        HoldError::CatchingUp => {
+            let waits = hold.map(Hold::waits_for).unwrap_or_default();
+            WitError::Unavailable(format!("{e}: workers {waits:?}"))
+        }
         HoldError::Stopped => WitError::Unavailable(e.to_string()),
         HoldError::NotHeld | HoldError::Ended(..) | HoldError::Assigned => {
             WitError::Denied(e.to_string())
@@ -144,7 +153,7 @@ impl hold::HostHolding for WorkerState {
         let r = hold.acquire().await;
         match granted(&hold, r) {
             Ok(t) => Ok(Ok(self.give_token(t)?)),
-            Err(e) => Ok(Err(error(e))),
+            Err(e) => Ok(Err(error(e, Some(&hold)))),
         }
     }
 
@@ -193,7 +202,7 @@ impl hold::HostHolding for WorkerState {
         let r = hold.confirm().await;
         match granted(&hold, r) {
             Ok(t) => Ok(Ok(self.give_token(t)?)),
-            Err(e) => Ok(Err(error(e))),
+            Err(e) => Ok(Err(error(e, Some(&hold)))),
         }
     }
 
@@ -205,9 +214,9 @@ impl hold::HostHolding for WorkerState {
         let hold = self.holding(&h)?;
         let stamp = self.table.get(&token)?.stamp;
         if hold.held() != Some(stamp) {
-            return Ok(Err(error(HoldError::NotHeld)));
+            return Ok(Err(error(HoldError::NotHeld, None)));
         }
-        Ok(hold.release().await.map_err(error))
+        Ok(hold.release().await.map_err(|e| error(e, None)))
     }
 
     async fn handover(
@@ -219,9 +228,9 @@ impl hold::HostHolding for WorkerState {
         let hold = self.holding(&h)?;
         let stamp = self.table.get(&token)?.stamp;
         if hold.held() != Some(stamp) {
-            return Ok(Err(error(HoldError::NotHeld)));
+            return Ok(Err(error(HoldError::NotHeld, None)));
         }
-        Ok(hold.handover(to).await.map_err(error))
+        Ok(hold.handover(to).await.map_err(|e| error(e, None)))
     }
 
     async fn voters(

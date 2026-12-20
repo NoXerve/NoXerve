@@ -19,7 +19,8 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
 use noxerve_replication::hold::{
     HoldReply, HoldRequest, HoldVoter, Holder, MoveCertificate, MoveDurable, MoveReply, MoveVote,
-    OpenTenure, Recovered, RecoveryAnswer, RoundId, Tenure, Verdict, VoterDurable, recovering,
+    OpenTenure, Recovered, RecoveryAnswer, RoundId, Tenure, Verdict, Vote, VoterDurable,
+    recovering,
 };
 use noxerve_replication::sets::precedes;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,10 @@ pub(crate) struct Stored {
     /// each with the set it grew from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) named: Vec<NamedSet>,
+    /// While it is pinned to a first set: the first sets it refused, and
+    /// those it dropped. It never pins one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) refused: Vec<Vec<WorkerId>>,
 }
 
 /// An open tenure as stored.
@@ -171,7 +176,13 @@ impl Stored {
             lost: false,
             recovered: Vec::new(),
             named: Vec::new(),
+            refused: Vec::new(),
         }
+    }
+
+    fn refused(mut self, refused: &[Vec<WorkerId>]) -> Self {
+        self.refused = refused.to_vec();
+        self
     }
 
     fn lost(mut self, lost: bool, named: &BTreeSet<NamedSet>) -> Self {
@@ -202,6 +213,7 @@ impl Stored {
             lost: self.lost,
             recorded: self.recovered.iter().copied().collect(),
             named: self.named.iter().cloned().collect(),
+            refused: self.refused.clone(),
         })
     }
 
@@ -250,6 +262,19 @@ pub(crate) struct Loaded {
     pub(crate) recorded: BTreeMap<WorkerId, Incarnation>,
     /// While it recovers: the sets named for the hold.
     pub(crate) named: BTreeSet<NamedSet>,
+    /// The first sets it refused or dropped.
+    pub(crate) refused: Vec<Vec<WorkerId>>,
+}
+
+/// What the voter decided before it stores.
+enum Decided {
+    /// A vote, with the set it pins and the one it is pinned to then.
+    Vote(Vote, Option<Vec<WorkerId>>, Option<Vec<WorkerId>>),
+    /// The decision, with nothing to store.
+    Now(Decision),
+    /// A refusal for a set pinned to `.0`, once the bytes that keep the
+    /// refused set are stored.
+    Refuse(Vec<WorkerId>, Vec<u8>),
 }
 
 /// What the desk decided.
@@ -277,6 +302,16 @@ pub(crate) enum Decision {
     Copy,
 }
 
+impl DeskState {
+    /// Whether the voter refuses to pin `set`: it refused or dropped it,
+    /// and no holder showed this worker a certificate of it since. A set
+    /// with a certificate had a majority, so no voter counted it as
+    /// refused.
+    fn refuses(&self, set: &[WorkerId]) -> bool {
+        self.refused.iter().any(|r| r == set) && self.shown.as_deref() != Some(set)
+    }
+}
+
 struct DeskState {
     voter: HoldVoter,
     pinned: Option<Vec<WorkerId>>,
@@ -297,6 +332,13 @@ struct DeskState {
     recorded: BTreeMap<WorkerId, Incarnation>,
     /// While it recovers: the sets named for the hold.
     named: BTreeSet<NamedSet>,
+    /// While it is pinned to a first set: the first sets it refused, and
+    /// those it dropped. It never pins one of them (docs/protocol.md,
+    /// voter set, rule 7).
+    refused: Vec<Vec<WorkerId>>,
+    /// The set a holder showed this worker a certificate of, in this
+    /// start: the voter pins it also if it refused it.
+    shown: Option<Vec<WorkerId>>,
 }
 
 impl DeskState {
@@ -355,6 +397,7 @@ impl Desk {
             lost,
             recorded,
             named,
+            refused,
         } = stored.unwrap_or_default();
         Self {
             me,
@@ -367,6 +410,8 @@ impl Desk {
                 lost,
                 recorded,
                 named,
+                refused,
+                shown: None,
             }),
             turn: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeSet::new()),
@@ -426,8 +471,13 @@ impl Desk {
         moving: &MoveDurable,
     ) -> Vec<u8> {
         let awaits = st.awaits.clone().filter(|_| pinned.is_none());
+        let refused = match moving.moves.is_empty() {
+            true => st.refused.as_slice(),
+            false => &[],
+        };
         wire::to_cbor(
             &Stored::new(self.me, durable, pinned, moving)
+                .refused(refused)
                 .awaits(awaits)
                 .lost(st.lost, &st.named)
                 .recovered(recorded),
@@ -609,6 +659,54 @@ impl Desk {
         Some((set, last.map(|m| m.from.clone()).unwrap_or_default()))
     }
 
+    /// Takes in that a holder showed this worker a certificate of `set`.
+    pub(crate) fn shown(&self, set: &[WorkerId]) {
+        self.lock().shown = Some(set.to_vec());
+    }
+
+    /// Drops the voter's pin to the first set `set`, which more than half
+    /// of its voters refused, each pinned to another first set: no majority
+    /// of it ever granted an epoch, nor ever will, so its grants there
+    /// count for nothing. It keeps the highest epoch, holds no tenure, and
+    /// never pins `set` again (rule 7). Whether it dropped it, stored.
+    pub(crate) async fn drop_pin(
+        &self,
+        driver: &Driver,
+        set: &[WorkerId],
+    ) -> std::io::Result<bool> {
+        let Some(store) = &self.store else {
+            return Ok(false);
+        };
+        let _turn = self.turn.lock().await;
+        let (bytes, voter) = {
+            let mut st = self.lock();
+            let first = st.voter.moving().moves.is_empty();
+            if st.pinned.as_deref() != Some(set) || !first {
+                return Ok(false);
+            }
+            let d = st.voter.durable();
+            let voter = HoldVoter::from_durable(VoterDurable {
+                highest: d.highest,
+                holder: None,
+                released: true,
+                version: d.version,
+                open: Vec::new(),
+            })
+            .with_moving(st.voter.moving().clone());
+            let durable = voter.durable();
+            if !st.refused.iter().any(|r| r == set) {
+                st.refused.push(set.to_vec());
+            }
+            (self.bytes(&st, durable, None, voter.moving()), voter)
+        };
+        let store = store.clone();
+        driver.block(move || store.write(&bytes)).await.flatten()?;
+        let mut st = self.lock();
+        st.voter = voter;
+        st.pinned = None;
+        Ok(true)
+    }
+
     /// The workers whose lifetimes the voter's state names: its newest
     /// vote's and those that may hold besides.
     pub(crate) fn holders(&self) -> BTreeSet<WorkerId> {
@@ -712,38 +810,20 @@ impl Desk {
             request: request_id,
         };
         let _turn = self.turn.lock().await;
-        let (vote, pin, pinned) = {
-            let st = self.lock();
-            if st.lost || st.awaits.is_some() {
-                return recovering();
-            }
-            // A voter not pinned yet has no set to vote for while its
-            // worker catches up; a pinned one, by a grant it stored or a
-            // move it installed, has.
-            let Some(agreed) = agreed.or(st.pinned.as_ref().map(|_| voters)) else {
-                return recovering();
-            };
-            match &st.pinned {
-                // A set that a move made is never named without its moves:
-                // the candidate follows them, or has more of them and
-                // installs the voter.
-                Some(p) if p.as_slice() != voters => {
-                    let moves = st.voter.moving().moves.clone();
-                    return match moves.is_empty() {
-                        true => Decision::Voters(p.clone()),
-                        false => Decision::Moved(moves),
-                    };
+        let decided = self.decide(from, voters, request, agreed, proves);
+        let (vote, pin, pinned) = match decided {
+            Decided::Vote(vote, pin, pinned) => (vote, pin, pinned),
+            Decided::Now(decision) => return decision,
+            // Pinned to another first set, the voter never pins the one
+            // asked, and stores that before it says so (rule 7).
+            Decided::Refuse(own, bytes) => {
+                let store = store.clone();
+                if let Err(e) = driver.block(move || store.write(&bytes)).await.flatten() {
+                    self.lock().refused.retain(|r| r != voters);
+                    return Decision::Failed(e);
                 }
-                // A set placement does not give: the voter votes for none
-                // but the one it gives, and names none, since a set it
-                // computes is no pin.
-                None if agreed != voters => return Decision::Disagree,
-                _ => {}
+                return Decision::Voters(own);
             }
-            let proven = proves(voters, &st.voter.moving().moves);
-            let vote = st.voter.vote(from, request, proven);
-            let pin = (vote.store.is_some() && st.pinned.is_none()).then(|| voters.to_vec());
-            (vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
         };
         if let Some(durable) = vote.store {
             let bytes = {
@@ -765,6 +845,62 @@ impl Desk {
             reply: vote.reply,
             pinned: pin,
         }
+    }
+
+    /// What the voter decides on `request` before it stores anything, as
+    /// [`Desk::vote`] says.
+    fn decide(
+        &self,
+        from: WorkerId,
+        voters: &[WorkerId],
+        request: &HoldRequest,
+        agreed: Option<&[WorkerId]>,
+        proves: impl FnOnce(&[WorkerId], &[MoveCertificate]) -> bool,
+    ) -> Decided {
+        let recovering = || Decision::Reply {
+            reply: recovering(request),
+            pinned: None,
+        };
+        let mut st = self.lock();
+        if st.lost || st.awaits.is_some() {
+            return Decided::Now(recovering());
+        }
+        // A voter not pinned yet has no set to vote for while its
+        // worker catches up; a pinned one, by a grant it stored or a
+        // move it installed, has.
+        let Some(agreed) = agreed.or(st.pinned.as_ref().map(|_| voters)) else {
+            return Decided::Now(recovering());
+        };
+        match &st.pinned {
+            // A set that a move made is never named without its moves:
+            // the candidate follows them, or has more of them and
+            // installs the voter.
+            Some(p) if p.as_slice() != voters => {
+                let moves = st.voter.moving().moves.clone();
+                if !moves.is_empty() {
+                    return Decided::Now(Decision::Moved(moves));
+                }
+                let own = p.clone();
+                if st.refused.iter().any(|r| r == voters) {
+                    return Decided::Now(Decision::Voters(own));
+                }
+                st.refused.push(voters.to_vec());
+                let moving = st.voter.moving().clone();
+                let bytes = self.bytes(&st, st.voter.durable(), Some(own.clone()), &moving);
+                return Decided::Refuse(own, bytes);
+            }
+            // A set placement does not give, or one the voter refused
+            // or dropped: the voter votes for none but the one it
+            // gives, and names none, since a set it computes is no pin.
+            None if agreed != voters || st.refuses(voters) => {
+                return Decided::Now(Decision::Disagree);
+            }
+            _ => {}
+        }
+        let proven = proves(voters, &st.voter.moving().moves);
+        let vote = st.voter.vote(from, request, proven);
+        let pin = (vote.store.is_some() && st.pinned.is_none()).then(|| voters.to_vec());
+        Decided::Vote(vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
     }
 
     /// Decides on a step of a move of the voter set by `decide`, given the
