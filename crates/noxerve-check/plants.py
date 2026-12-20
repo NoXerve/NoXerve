@@ -220,6 +220,51 @@ PLANTS = {
             f"        match round.held_by.get(&holder).filter(|_| !{on('tells-no-heard-member')}) {{\n            Some(&kept) => self.back_to",
         )
     ],
+    "attempt-deadline": [
+        (
+            KEEP,
+            "            false if self.is_stalled() => self.unstall(),\n",
+            "            false if self.is_stalled() => self.unstall(),\n"
+            f"            false if {on('attempt-deadline')} && self.is_attempting() => self.fail_attempt(false),\n",
+        )
+    ],
+    "asks-waiters-again": [
+        (
+            KEEP,
+            "            false => Vec::new(),\n",
+            f"            false if {on('asks-waiters-again')} && matches!(self.state, State::PreVote {{ .. }}) => {{\n"
+            "                let waits = self.round_mut().map(|r| r.waits.clone()).unwrap_or_default();\n"
+            "                self.ask(waits)\n"
+            "            }\n"
+            "            false => Vec::new(),\n",
+        )
+    ],
+    "asks-past-a-kept-epoch": [
+        (
+            HOLD,
+            "                if mine > 0\n                    && mine + yes >= quorum",
+            f"                if mine > 0\n                    && !{on('asks-past-a-kept-epoch')}\n                    && mine + yes >= quorum",
+        )
+    ],
+    "keeps-an-asked-epoch": [
+        (
+            HOLD,
+            "                let last = self.release_token(token);\n                out.extend(self.start_release(last, None));",
+            "                let last = self.release_token(token);\n"
+            f"                if !{on('keeps-an-asked-epoch')} {{\n"
+            "                    out.extend(self.start_release(last, None));\n"
+            "                }",
+        )
+    ],
+    "releases-a-claimed-epoch": [
+        (
+            HOLD,
+            "(Some(token), stray) if claimed && !yields && stray.is_none_or(|s| s == token) => {",
+            "(Some(token), stray)\n"
+            f"                if claimed && !yields && stray.is_none_or(|s| s == token) && !{on('releases-a-claimed-epoch')} =>\n"
+            "            {",
+        )
+    ],
     "answers-no-later-claim": [
         (
             HOLD,
