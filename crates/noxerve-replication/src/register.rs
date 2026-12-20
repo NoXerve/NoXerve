@@ -1627,6 +1627,14 @@ impl<V: Clone + PartialEq> Operation<V> {
         self.outcome.as_ref()
     }
 
+    /// The set that the operation's own grew from, as an installed replica
+    /// of it said; empty if none answered, as in a key's first set. An
+    /// operation that completed on a set that grew heard a write quorum of
+    /// installed replicas.
+    pub fn grown_from(&self) -> &[WorkerId] {
+        self.installed.as_ref().map_or(&[], |(.., from)| from)
+    }
+
     /// Whether the operation waits for a higher-ranked proposer's round.
     pub fn is_waiting(&self) -> bool {
         self.phase == Phase::Wait

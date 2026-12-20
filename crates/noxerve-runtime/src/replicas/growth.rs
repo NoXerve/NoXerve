@@ -7,21 +7,27 @@
 //! one that lost its state is not until it recovered, and changes nothing
 //! until then. An operation does not wait that long. Once a round of looks
 //! has passed, it runs on the set as it is, and the growth goes on looking.
+//!
+//! A growth whose old set needs an increment of the key's counter first
+//! waits for that until the view shows that the set cannot answer: it then
+//! ends, and the operations that wait for it fail, told which members of
+//! the set are out of the view.
 
 use tokio::sync::watch;
 
 use super::*;
 
 /// How far a growth is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
     /// It runs.
     Runs,
     /// It waits for workers of the new set to recover, and has changed
     /// nothing.
     HeldUp,
-    /// It ended: the key's set is known, or this worker stops.
-    Ended,
+    /// It ended: the key's set is known, or this worker stops; or the old
+    /// set cannot answer, which the failure says.
+    Ended(Option<Failure>),
 }
 
 /// A growth that runs, as the operations see it.
@@ -37,7 +43,8 @@ impl Replicas {
     /// Grows register key `k` to `to`, unless a growth of it runs already,
     /// and waits until the growth ended. Returns false if it is held up
     /// instead, and the operation runs on the set as it is; if replicas
-    /// `sent` the operation to the growth, that is no way out.
+    /// `sent` the operation to the growth, that is no way out. Fails as the
+    /// growth did, if its old set cannot answer.
     pub(super) async fn grow(
         &self,
         mesh: &Arc<Mesh>,
@@ -65,9 +72,9 @@ impl Replicas {
                     let (mesh, k) = (mesh.clone(), k.clone());
                     mesh.driver.clone().spawn(async move {
                         let this = &mesh.state;
-                        this.run_growth(&mesh, &k, to, &tx, &growing.told).await;
+                        let failed = this.run_growth(&mesh, &k, to, &tx, &growing.told).await;
                         this.growths.lock().expect("growths lock").remove(&k);
-                        tx.send_replace(Stage::Ended);
+                        tx.send_replace(Stage::Ended(failed));
                     });
                     stage
                 }
@@ -76,10 +83,14 @@ impl Replicas {
         let done = stage.wait_for(|s| match s {
             Stage::Runs => false,
             Stage::HeldUp => !sent,
-            Stage::Ended => true,
+            Stage::Ended(_) => true,
         });
         match mesh.driver.within(deadline, done).await {
-            Ok(Ok(stage)) => Ok(*stage == Stage::Ended),
+            Ok(Ok(stage)) => match &*stage {
+                Stage::Ended(Some(failure)) => Err(failure.clone()),
+                Stage::Ended(None) => Ok(true),
+                _ => Ok(false),
+            },
             Ok(Err(_)) => Ok(true),
             Err(_) => Err(Failure::new(
                 FailureKind::Timeout,
@@ -91,7 +102,8 @@ impl Replicas {
     /// Runs a growth of `k` to `to` until it ended. While it is held up,
     /// one to another set replaces it: to the set that replicas are frozen
     /// for, or the one that the view gives now. Whichever has enough workers
-    /// that are ready goes on.
+    /// that are ready goes on. Gives why it ended, if the old set cannot
+    /// answer.
     async fn run_growth(
         &self,
         mesh: &Arc<Mesh>,
@@ -99,15 +111,15 @@ impl Replicas {
         mut to: Vec<WorkerId>,
         stage: &watch::Sender<Stage>,
         told: &Mutex<Option<Vec<WorkerId>>>,
-    ) {
+    ) -> Option<Failure> {
         loop {
             let set = self.register_set(mesh, &k.0, &k.1);
             let Ok(config) = register::Config::majority(set.iter().copied()) else {
-                return;
+                return None;
             };
-            let deadline = mesh.driver.deadline(STATE_DEADLINE);
-            let Ok(epoch) = self.fence(mesh, &k.0, &k.1, &config, deadline).await else {
-                return;
+            let epoch = match self.fence(mesh, &k.0, &k.1, &config, None).await {
+                Ok(epoch) => epoch,
+                Err(failure) => return Some(failure),
             };
             #[cfg(test)]
             {
@@ -122,10 +134,10 @@ impl Replicas {
             match end {
                 Some(Grew::Ended(outcome)) => {
                     self.moved(mesh, k, outcome, &set);
-                    return;
+                    return None;
                 }
                 Some(Grew::Replaced(next)) => to = next,
-                None => return,
+                None => return None,
             }
         }
     }
@@ -184,7 +196,13 @@ impl Replicas {
                 true => Stage::HeldUp,
                 false => Stage::Runs,
             };
-            stage.send_if_modified(|s| std::mem::replace(s, now) != now);
+            stage.send_if_modified(|s| {
+                let changed = *s != now;
+                if changed {
+                    *s = now;
+                }
+                changed
+            });
             self.send_requests(mesh, k, op.config().replicas(), out, &tx);
         };
         self.operations
@@ -192,6 +210,15 @@ impl Replicas {
             .expect("operations lock")
             .remove(&op_no);
         end
+    }
+}
+
+impl Replicas {
+    /// Notes that this worker's last operation on `key` of `name` completed
+    /// on `set`, as if one had.
+    #[cfg(test)]
+    pub(crate) fn completed_on(&self, name: &str, key: &[u8], set: &[WorkerId]) {
+        self.completed(&(name.to_string(), key.to_vec()), set, 0);
     }
 }
 

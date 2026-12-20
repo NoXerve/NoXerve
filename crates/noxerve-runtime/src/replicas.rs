@@ -245,6 +245,8 @@ pub(crate) struct Replicas {
     /// The growths this worker runs, one at a time for a key, and how far
     /// each is.
     growths: Mutex<BTreeMap<RegisterKey, growth::Growing>>,
+    /// Told each time the view changes, to the waits that end on it.
+    pub(crate) viewed: tokio::sync::Notify,
     /// The growths this worker runs now, and the most it ran at a time.
     #[cfg(test)]
     growing: [AtomicU64; 2],
@@ -252,7 +254,8 @@ pub(crate) struct Replicas {
     #[cfg(test)]
     pub(crate) resent: AtomicU64,
     /// The requests that replicas without their state could not answer yet,
-    /// by key: the last of each worker that asked ([`answers`]).
+    /// by key: the last of each kind of each worker that asked
+    /// ([`answers`]).
     waiting: Mutex<BTreeMap<RegisterKey, Asked>>,
     /// The keys that are being resolved now.
     restoring: Mutex<BTreeSet<(String, Vec<u8>)>>,
@@ -264,8 +267,9 @@ pub(crate) struct Replicas {
     pub(crate) watches: Watches,
 }
 
-/// The last request of each worker that asked, and the set it named.
-type Asked = BTreeMap<WorkerId, (Vec<WorkerId>, Request<Vec<u8>>)>;
+/// The last request of each worker that asked, of each kind, and the set
+/// it named.
+type Asked = BTreeMap<(WorkerId, answers::Kept), (Vec<WorkerId>, Request<Vec<u8>>)>;
 
 /// What a start found for the `pins` state machine, until it is handed
 /// over ([`Replicas::take_restored`]).
@@ -389,6 +393,7 @@ impl Replicas {
             restoring: Mutex::new(BTreeSet::new()),
             confirming: Mutex::new(BTreeMap::new()),
             growths: Mutex::new(BTreeMap::new()),
+            viewed: tokio::sync::Notify::new(),
             #[cfg(test)]
             growing: Default::default(),
             #[cfg(test)]
@@ -700,6 +705,8 @@ impl Replicas {
                 self.storing.lock().expect("storing lock").unheard = true;
                 self.keeps_lists(mesh);
                 self.note_restored(mesh);
+                // A worker heard since may end what a replica withheld.
+                self.answer_waiting(mesh, None);
             }
             pins::Output::Settled | pins::Output::Grown => {
                 if o == pins::Output::Settled {
@@ -1353,7 +1360,7 @@ impl Replicas {
             }
             entry_fits(name, key.len() + value, REGISTER_MOST)?;
             let config = Self::config_of(name, &set)?;
-            let epoch = self.fence(mesh, name, key, &config, deadline).await?;
+            let epoch = self.fence(mesh, name, key, &config, Some(deadline)).await?;
             let ranking = self.ranking(mesh, name, key, &set);
             let (running, out) = if let Some(op) = op.as_mut() {
                 let out = op.retarget(config, epoch);
@@ -1398,7 +1405,7 @@ impl Replicas {
                 }
                 outcome => {
                     self.completed(&k, &set, running.epoch());
-                    self.used_on(mesh, &k, &set).await;
+                    self.used_on(mesh, &k, &set, running.grown_from()).await;
                     return Ok(outcome);
                 }
             }
@@ -1420,7 +1427,7 @@ impl Replicas {
     }
 
     /// The set a growth of `set`, the key's set, moves to: `set` and, up to
-    /// `min([workers] replicas, workers in view and in set)` workers, those
+    /// `min([workers] replicas, workers in view or in set)` workers, those
     /// in view that placement ranks first for the key. `None` if `set` is
     /// that large already.
     fn growth(
@@ -1883,14 +1890,16 @@ impl Replicas {
     /// key's counter on `config`'s set if this worker's last operation on
     /// the key completed on a set that neither holds that set nor lies in
     /// it. A growth makes no such change: the grown set holds the old one,
-    /// and the value with it.
+    /// and the value with it. The increment ends at the `deadline` of a
+    /// program's operation, or else once the view shows that the set
+    /// cannot answer ([`Self::out_of_reach`]).
     async fn fence(
         &self,
         mesh: &Arc<Mesh>,
         name: &str,
         key: &[u8],
         config: &register::Config,
-        deadline: Deadline,
+        deadline: Option<Deadline>,
     ) -> Result<u64, Failure> {
         let k = (name.to_string(), key.to_vec());
         let increment = self.increment(mesh, name, key, config, deadline);
@@ -1952,14 +1961,15 @@ impl Replicas {
     }
 
     /// Increments the epoch counter of `key` of `name` on `config`'s
-    /// replicas.
+    /// replicas, until the `deadline`, if one is given, or else until the
+    /// view shows that too few of them are up to answer.
     async fn increment(
         &self,
         mesh: &Arc<Mesh>,
         name: &str,
         key: &[u8],
         config: &register::Config,
-        deadline: Deadline,
+        deadline: Option<Deadline>,
     ) -> Result<Epoch, Failure> {
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (mut op, out) = EpochClient::new(self.me, self.incarnation, config.clone())
@@ -1991,9 +2001,15 @@ impl Replicas {
                 } else {
                     break Err(Failure::new(FailureKind::Unavailable, "stopped"));
                 },
-                () = mesh.driver.until(deadline) => {
-                    break Err(self.no_majority(mesh, name));
-                }
+                failure = async {
+                    match deadline {
+                        Some(deadline) => {
+                            mesh.driver.until(deadline).await;
+                            self.no_majority(mesh, name)
+                        }
+                        None => self.out_of_reach(mesh, name, config.replicas()).await,
+                    }
+                } => break Err(failure),
             }
         };
         self.epoch_ops

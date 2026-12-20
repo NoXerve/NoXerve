@@ -15,6 +15,7 @@ mod leaves;
 mod roots;
 
 mod failover;
+mod fences;
 mod first_sets;
 mod gone;
 mod grown;
