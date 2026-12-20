@@ -32,17 +32,20 @@
 //! **Catching up.** Given [`Input::CatchUp`], the machine asks the members
 //! its join answer listed for their pins, then every worker that enters its
 //! view, and every worker in the view of one that answered, again every
-//! [`RESEND_TICKS`] ticks of the pacer, until each has answered. One
-//! question covers every object. A worker that is asked adds the asker to
-//! its universe before it reads its pins, and answers with the pins it
-//! holds, its universe and its view. The answer is complete only once the
-//! worker's own first view is complete, and every **newcomer**, another
-//! worker that asked and is not in the view yet, has entered the view or is
-//! gone, its links closed. A link that closes takes
-//! back the answer that came over it: that worker is asked again, unless
-//! the complete first view no longer holds it. Once every worker asked has
-//! answered, the machine gives [`Output::Learned`], and once the driver
-//! stored that, [`Input::Stored`], the worker has caught up.
+//! [`RESEND_TICKS`] ticks of the pacer, until each has answered. That
+//! resend is to go (#161): one that answered in part is to answer again
+//! once its answer is complete, and the asker to ask again only when a link
+//! to one it waits for opens. One question covers every object. A worker
+//! that is asked adds the asker to its universe before it reads its pins,
+//! and answers with the pins it holds, its universe and its view. The
+//! answer is complete only once the worker's own first view is complete,
+//! and every **newcomer**, another worker that asked and is not in the
+//! view yet, has entered the view or is gone, its links closed. A link
+//! that closes takes back the answer that came over it: that worker is
+//! asked again, unless the complete first view no longer holds it. Once
+//! every worker asked has answered, the machine gives
+//! [`Output::Learned`], and once the driver stored that, [`Input::Stored`],
+//! the worker has caught up.
 //!
 //! **What it costs.** One question and one answer per worker, whatever the
 //! number of objects, and the pins.
