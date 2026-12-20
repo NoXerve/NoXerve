@@ -56,7 +56,9 @@ impl HoldRt {
 
     /// There may be a way to `worker` again: a link to it opened, or
     /// membership has it back. A holder tells it that it holds, as it may
-    /// have missed that, and asks it if it lacks its vote.
+    /// have missed that, and asks it if it lacks its vote. A waiting
+    /// candidate that voters named it to, and that ranks before it, tells
+    /// it again that it is back, as the first `back` may have found no way.
     pub(crate) fn back(&self, mesh: &Arc<Mesh>, worker: WorkerId) {
         if let Some(certificate) = self.certificate()
             && self.scoped(mesh).contains(worker)
@@ -64,6 +66,9 @@ impl HoldRt {
             self.tell_holder(mesh, worker, certificate.token, Some(&certificate));
         }
         self.step(mesh, |c| c.voter_back(worker));
+        if self.ranks_before(mesh, worker) {
+            self.step(mesh, |c| c.holder_heard(worker));
+        }
     }
 
     /// Membership's heartbeat, the one rhythm of an idle worker: an

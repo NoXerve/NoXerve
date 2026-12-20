@@ -30,6 +30,14 @@ impl Ranked {
 
 impl HoldRt {
     /// The members in this hold's scope, ranked.
+    /// Whether this worker ranks before `other` in the order of the hold,
+    /// counting one out of the order as last.
+    pub(super) fn ranks_before(&self, mesh: &Mesh, other: WorkerId) -> bool {
+        let ranked = self.ranked(mesh);
+        let place = |w| ranked.rank(w);
+        place(self.me).is_some_and(|me| place(other).is_none_or(|o| me < o))
+    }
+
     pub(super) fn ranked(&self, mesh: &Mesh) -> Arc<Ranked> {
         let mut kept = self.ranked.lock().expect("ranked lock");
         let changes = mesh.changes();

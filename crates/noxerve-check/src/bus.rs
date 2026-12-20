@@ -1528,6 +1528,24 @@ impl Bus {
             }
             self.due(id);
         }
+        // The links between clients open again: a waiting client tells each
+        // that voters named to it, and that it ranks before, that it is
+        // back, as the first `back` may have been lost.
+        let clients: Vec<WorkerId> = (self.members().into_iter())
+            .filter(|&c| Self::is_client(c) && self.nodes[&c].up)
+            .collect();
+        for &a in &clients {
+            for &b in &clients {
+                let rank = |s: &mut Self, c| s.client(c).map(|c| c.candidate.rank());
+                let (Some(ra), Some(rb)) = (rank(self, a), rank(self, b)) else {
+                    continue;
+                };
+                if a != b && ra < rb {
+                    let out = self.client(a).unwrap().candidate.holder_heard(b);
+                    self.outputs(a, out);
+                }
+            }
+        }
     }
 
     /// Sends what voter `server` answers waiting pre-votes now.

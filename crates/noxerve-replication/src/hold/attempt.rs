@@ -14,8 +14,10 @@
 //! A `back` to a holder that voters named goes once, when they first name
 //! it. A holder announces itself to each worker whose link to it opens:
 //! a candidate that waits on it and ranks before it tells it again then,
-//! as the first `back` may have found no link. The member decides who
-//! ranks before whom, and calls [`HoldCandidate::holder_heard`] only then.
+//! as the first `back` may have found no link. So does such a candidate
+//! when its own link to a member that voters named opens, whether that
+//! member holds or not. The member decides who ranks before whom, and
+//! calls [`HoldCandidate::holder_heard`] only then.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,10 +26,11 @@ use noxerve_placement::WorkerId;
 use super::{HoldCandidate, Output, RoundId, State, Wish};
 
 impl HoldCandidate {
-    /// `holder` announced that it holds: a waiting attempt that voters
-    /// refused naming it tells it again that this candidate is back. Call
-    /// it only if this member ranks before `holder`: the holder hands the
-    /// hold to such a one, and to nobody after it.
+    /// `holder` announced that it holds, or a link to it opened: a waiting
+    /// attempt that voters refused naming it tells it again that this
+    /// candidate is back. Call it only if this member ranks before
+    /// `holder`: the holder hands the hold to such a one, and to nobody
+    /// after it, and a member that does not hold makes way for it.
     pub fn holder_heard(&mut self, holder: WorkerId) -> Vec<Output> {
         let State::PreVote { round } = &self.state else {
             return Vec::new();
