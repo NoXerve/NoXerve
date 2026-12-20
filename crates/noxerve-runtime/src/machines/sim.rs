@@ -119,6 +119,11 @@ enum Event {
     /// Worker `id` starts: it joins through a worker that is up, or starts
     /// the group if it is worker 1.
     Start(WorkerId),
+    /// Worker `id`, in the incarnation `start`, asks to be admitted again.
+    Admit {
+        id: WorkerId,
+        start: u64,
+    },
     /// Worker `id`, in the incarnation `start`, joins the membership
     /// through `by`.
     EnterGroup {
@@ -139,14 +144,15 @@ enum Event {
         from: WorkerId,
         to: WorkerId,
         set: Vec<WorkerId>,
+        epoch: u64,
     },
-    /// The answer: the member granted it, or the set it is pinned to.
+    /// The answer.
     Proposed {
         from: WorkerId,
         to: WorkerId,
         set: Vec<WorkerId>,
-        granted: bool,
-        pinned: Option<Vec<WorkerId>>,
+        epoch: u64,
+        answer: growth::VoterAnswer,
     },
     /// Worker `.0` calls a function with effect key `.1`.
     Call(WorkerId, u8),
@@ -237,6 +243,9 @@ struct Worker {
     /// The universe it stored, and whether it still catches up, kept
     /// across restarts as the data directory keeps them.
     stored: Vec<WorkerId>,
+    /// Stored while it has not caught up: the workers its admissions listed
+    /// and those it asked, which a later start asks and waits for too.
+    catch_up_list: BTreeSet<WorkerId>,
     catching_up: bool,
     /// The worker that admitted it: a link to it is open from then on.
     by: Option<WorkerId>,
@@ -246,6 +255,9 @@ struct Worker {
     asking: (Vec<WorkerId>, BTreeSet<WorkerId>),
     /// The set it used the object on, once a majority granted it.
     used: Option<Vec<WorkerId>>,
+    /// Its voter's state beside the pin, kept across restarts, and its
+    /// candidate's.
+    vote: growth::Vote,
 }
 
 impl Worker {
@@ -262,11 +274,13 @@ impl Worker {
             calls: BTreeMap::new(),
             chosen: None,
             stored: Vec::new(),
+            catch_up_list: BTreeSet::new(),
             catching_up: false,
             by: None,
             named: None,
             asking: Default::default(),
             used: None,
+            vote: growth::Vote::default(),
         }
     }
 }
@@ -339,6 +353,11 @@ pub(crate) struct Bus {
     salt: u64,
     /// Workers crash, before `calm`.
     crashes: bool,
+    /// A worker that crashed may stay down long, past `calm`, and one of a
+    /// run may never come back.
+    lasting: bool,
+    /// The worker that never comes back, if one does not.
+    gone: Option<WorkerId>,
     /// The blobs of every worker.
     blobs: blobs::Field,
 }
@@ -366,6 +385,8 @@ impl Bus {
             plant: Plant::None,
             salt: seed,
             crashes: true,
+            lasting: false,
+            gone: None,
             blobs: blobs::Field::new(seed, n),
         };
         for id in 1..=n {
@@ -924,6 +945,9 @@ impl Bus {
                 let learned = w.used.clone().or_else(|| w.named.clone());
                 let set = pins::PinnedSet {
                     pinned: w.chosen.is_some(),
+                    from: (w.vote.from.clone())
+                        .filter(|_| w.chosen.is_some())
+                        .unwrap_or_default(),
                     ..pins::PinnedSet::first(w.chosen.clone().or(learned).unwrap_or_default())
                 };
                 let (p, none) = (w.pins(), digest([]));
@@ -932,7 +956,7 @@ impl Bus {
                 let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);
                 let (knows, complete) = match self.plant {
                     Plant::NameNobody => (Pins::new(to, 1).digests(from, none), true),
-                    _ => (p.digests(from, none), !p.awaits_newcomer(from)),
+                    _ => (p.digests(from, none), p.answers_in_full(from)),
                 };
                 if self.lost() {
                     return;
@@ -1022,15 +1046,26 @@ impl Bus {
                 }
             }
             Event::Use(id) => self.try_use(id),
-            Event::Propose { from, to, set } => self.propose(from, to, set),
+            Event::Propose {
+                from,
+                to,
+                set,
+                epoch,
+            } => self.propose(from, to, set, epoch),
             Event::Proposed {
                 from,
                 to,
                 set,
-                granted,
-                pinned,
-            } => self.proposed(from, to, set, granted, pinned),
+                epoch,
+                answer,
+            } => self.proposed(from, to, set, epoch, answer),
             Event::Start(id) => self.start_worker(id),
+            Event::Admit { id, start } => {
+                let w = &self.workers[&id];
+                if w.up && w.incarnation == start {
+                    self.join(id);
+                }
+            }
             Event::EnterGroup { id, by, start } => {
                 let w = &self.workers[&id];
                 if w.up && w.incarnation == start {
@@ -1052,25 +1087,37 @@ impl Bus {
                         let delay = 1 + self.rng.below(30);
                         self.at(delay, Event::Gone { at, gone: id });
                     }
-                    // Up again when the faults end, at the latest.
-                    let after = (50 + self.rng.below(500)).min(self.calm - self.now);
-                    self.at(after, Event::Restart(id));
+                    // Up again when the faults end, at the latest; or, if
+                    // crashes last, soon, much later, or never.
+                    let soon = |rng: &mut Rng| 50 + rng.below(500);
+                    let after = match self.lasting {
+                        false => Some(soon(&mut self.rng).min(self.calm - self.now)),
+                        true => match self.rng.below(8) {
+                            0 if self.gone.is_none() => None,
+                            1 | 2 => Some(1_000 + self.rng.below(30_000)),
+                            _ => Some(soon(&mut self.rng)),
+                        },
+                    };
+                    match after {
+                        Some(after) => self.at(after, Event::Restart(id)),
+                        None => self.gone = Some(id),
+                    }
                     self.blobs.reset(id);
                 }
             }
+            // A start after a crash is no step of an operator: it comes at
+            // once, also of a worker that had not caught up.
             Event::Restart(id) => {
-                if self.workers[&id].catching_up && !self.may_join(id) {
-                    self.at(50, Event::Restart(id));
-                    return;
-                }
                 let w = self.workers.get_mut(&id).expect("a worker");
                 // A new start: a fresh core, its lines kept after the
                 // earlier start's.
                 let lines = std::mem::take(&mut w.core.lines);
-                let (chosen, used, stored, catching_up) = (
+                let vote = w.vote.restarted();
+                let (chosen, used, stored, asking, catching_up) = (
                     w.chosen.take(),
                     w.used.take(),
                     std::mem::take(&mut w.stored),
+                    std::mem::take(&mut w.catch_up_list),
                     w.catching_up,
                 );
                 *w = Worker::new(id, w.incarnation + 1, w.pace, self.blobs.open(id));
@@ -1078,7 +1125,9 @@ impl Bus {
                 w.chosen = chosen;
                 w.used = used;
                 w.stored = stored;
+                w.catch_up_list = asking;
                 w.catching_up = catching_up;
+                w.vote = vote;
                 // The runs of the earlier starts are over: what waits for
                 // them wakes, as a change of the view wakes it.
                 let over: Vec<Claim> = self

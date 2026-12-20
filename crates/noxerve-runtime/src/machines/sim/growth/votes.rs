@@ -1,0 +1,501 @@
+//! The votes on the one object of a group that grows, as a hold's voters
+//! and candidates take them (docs/protocol.md, section 9.5, voter set):
+//! epochs, moves to a larger set, and voters that drop a first pin that no
+//! majority of its set can grant. The laws of a run: one holder per epoch,
+//! and every set held on is one first set or grew from it by moves.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use noxerve_placement::WorkerId;
+
+use super::super::{Bus, Event};
+use super::{Plant, placed, ranked};
+
+/// The voters that refused a first set, and the last set one of them named
+/// instead.
+type Refusal = (BTreeSet<WorkerId>, Option<Vec<WorkerId>>);
+
+/// What a voter keeps across restarts, what its worker's candidate knows in
+/// one start, and what the run saw of it.
+#[derive(Clone, Debug, Default)]
+pub(in crate::machines::sim) struct Vote {
+    /// The set its pin grew from, if a move made its pin.
+    pub(in crate::machines::sim) from: Option<Vec<WorkerId>>,
+    /// The highest epoch it granted, or that a move brought it.
+    promised: u64,
+    /// The epoch it granted last, and to whom: it grants it again to that
+    /// worker.
+    last: (u64, WorkerId),
+    /// The first sets it refused while pinned to another first set, and
+    /// those it dropped: it never pins one of them.
+    refused: BTreeSet<Vec<WorkerId>>,
+    /// The first pins it dropped.
+    pub(in crate::machines::sim) drops: u32,
+    /// The candidate's epoch, and the highest it heard of.
+    epoch: u64,
+    highest: u64,
+    /// The members of its voter's first pin that refused it, each pinned
+    /// to another first set.
+    elsewhere: BTreeSet<WorkerId>,
+    /// Per first set it asked, the members of it that refused it, and the
+    /// last set one of them named instead.
+    refusing: BTreeMap<Vec<WorkerId>, Refusal>,
+    /// The set it held on, or that a holder showed it a certificate of.
+    certified: Option<Vec<WorkerId>>,
+    /// The epochs it held, each with its set.
+    held: Vec<(u64, Vec<WorkerId>)>,
+    /// The moves it made, each from a set to a larger one.
+    moves: Vec<(Vec<WorkerId>, Vec<WorkerId>)>,
+}
+
+impl Vote {
+    /// Whether the voter refuses to pin `set`.
+    pub(in crate::machines::sim) fn refuses(&self, set: &Vec<WorkerId>) -> bool {
+        self.refused.contains(set) && self.certified.as_ref() != Some(set)
+    }
+
+    /// The vote after a restart: the voter's state and what the run saw.
+    pub(in crate::machines::sim) fn restarted(&self) -> Self {
+        Self {
+            from: self.from.clone(),
+            promised: self.promised,
+            last: self.last,
+            refused: self.refused.clone(),
+            drops: self.drops,
+            held: self.held.clone(),
+            moves: self.moves.clone(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A voter's answer to a request for a set and an epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::machines::sim) enum VoterAnswer {
+    Granted,
+    /// Pinned to the set, it promised this later epoch.
+    Stale(u64),
+    /// Pinned to another first set, which it names; or not pinned, and it
+    /// names the set its worker used, or none (`pinned` false).
+    Voters {
+        set: Vec<WorkerId>,
+        pinned: bool,
+    },
+    /// A move made its pin: the set, the one it grew from and the epoch
+    /// the voter promised.
+    Moved {
+        set: Vec<WorkerId>,
+        from: Vec<WorkerId>,
+        promised: u64,
+    },
+}
+
+/// How a run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::machines::sim) enum End {
+    /// Every worker used the object, by the laws.
+    Whole,
+    /// Two holders of one epoch, or sets of two first sets held on.
+    Split(String),
+    /// A worker never used it, for a reason its program is told.
+    Told(String),
+    /// A worker never used it, and nothing tells why: its first view
+    /// waits for a member that the group buried before it joined, which
+    /// #172 closes. Only this shape.
+    Known(String),
+    /// A worker never used it, and nothing tells why.
+    Untold(String),
+}
+
+impl Bus {
+    /// Worker `id` asks the members of a set to grant it the object for a
+    /// new epoch: the set as a candidate takes it (voter set, rule 3), once
+    /// it settled.
+    pub(in crate::machines::sim) fn try_use(&mut self, id: WorkerId) {
+        let w = &self.workers[&id];
+        if w.used.is_some() {
+            return;
+        }
+        self.at(60, Event::Use(id));
+        let w = &self.workers[&id];
+        if !w.up || !w.pins().is_settled() {
+            return;
+        }
+        let set = (w.chosen.clone())
+            .or_else(|| self.advertised(id))
+            .or_else(|| w.named.clone())
+            .unwrap_or_else(|| placed(self.salt, &w.pins().base(&[])));
+        let w = self.workers.get_mut(&id).expect("a worker");
+        if w.asking.0 != set {
+            w.vote.elsewhere.clear();
+        }
+        w.vote.epoch = w.vote.highest + 1;
+        w.vote.highest = w.vote.epoch;
+        w.asking = (set.clone(), BTreeSet::new());
+        let epoch = w.vote.epoch;
+        for &to in &set {
+            for _ in 0..self.copies() {
+                let delay = self.rng.below(30);
+                let set = set.clone();
+                self.at(
+                    delay,
+                    Event::Propose {
+                        from: id,
+                        to,
+                        set,
+                        epoch,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The set that other workers in `id`'s view advertise, the one most of
+    /// them name if they differ, and of those the least. A worker
+    /// advertises its voter's pin once it is certified: it held on it, a
+    /// holder showed it a certificate of it, or a move made it (rule 4).
+    pub(in crate::machines::sim) fn advertised(&self, id: WorkerId) -> Option<Vec<WorkerId>> {
+        let mut named: BTreeMap<Vec<WorkerId>, usize> = BTreeMap::new();
+        for m in self.workers[&id].pins().view() {
+            let x = &self.workers[&m];
+            let certified = x.vote.from.is_some() || x.vote.certified == x.chosen;
+            let shown = certified || self.plant == Plant::AdvertiseUncertified;
+            if let Some(set) = x.chosen.clone().filter(|_| m != id && x.up && shown) {
+                *named.entry(set).or_default() += 1;
+            }
+        }
+        let most = named.values().copied().max()?;
+        named
+            .into_iter()
+            .find(|(_, n)| *n == most)
+            .map(|(set, _)| set)
+    }
+
+    /// Voter `to` answers worker `from`'s request for `set` and `epoch`,
+    /// once its worker caught up (rules 1 and 2).
+    pub(in crate::machines::sim) fn propose(
+        &mut self,
+        from: WorkerId,
+        to: WorkerId,
+        set: Vec<WorkerId>,
+        epoch: u64,
+    ) {
+        let (salt, plant) = (self.salt, self.plant);
+        if !self.workers[&to].up || self.workers[&to].pins().is_catching_up() {
+            return;
+        }
+        let w = self.workers.get_mut(&to).expect("a worker");
+        // A worker that used the object on a set knows a majority granted
+        // it: while its voter is pinned to nothing, it names that set and
+        // grants no other (register replica set, rule 4).
+        let grants = matches!(plant, Plant::GrantOverUsed | Plant::ForgetBoth);
+        let used = (w.used.clone()).filter(|u| !grants && w.chosen.is_none() && *u != set);
+        let answer = if let Some(used) = used {
+            VoterAnswer::Voters {
+                set: used,
+                pinned: false,
+            }
+        } else {
+            let fits = placed(salt, &w.pins().base(&set)) == set;
+            // A set it refused it pins only once a holder showed it a
+            // certificate of it.
+            let shown = w.vote.certified.as_ref() == Some(&set);
+            let refused = !shown && w.vote.refused.contains(&set);
+            if w.chosen.is_none() && fits && !refused {
+                w.chosen = Some(set.clone());
+                w.vote.from = None;
+            }
+            let v = &mut w.vote;
+            match (&w.chosen, &v.from) {
+                (None, _) => VoterAnswer::Voters {
+                    set: Vec::new(),
+                    pinned: false,
+                },
+                (Some(own), Some(grew)) if *own != set => VoterAnswer::Moved {
+                    set: own.clone(),
+                    from: grew.clone(),
+                    promised: v.promised,
+                },
+                // Pinned to another first set, it never pins this one
+                // (rule 7).
+                (Some(own), None) if *own != set => {
+                    v.refused.insert(set.clone());
+                    VoterAnswer::Voters {
+                        set: own.clone(),
+                        pinned: true,
+                    }
+                }
+                _ if epoch > v.promised || v.last == (epoch, from) => {
+                    v.promised = epoch;
+                    v.last = (epoch, from);
+                    VoterAnswer::Granted
+                }
+                _ => VoterAnswer::Stale(v.promised),
+            }
+        };
+        for _ in 0..self.copies() {
+            let delay = self.rng.below(30);
+            let (set, answer) = (set.clone(), answer.clone());
+            self.at(
+                delay,
+                Event::Proposed {
+                    from: to,
+                    to: from,
+                    set,
+                    epoch,
+                    answer,
+                },
+            );
+        }
+    }
+
+    /// Worker `to`'s candidate takes voter `from`'s answer to its request
+    /// for `set` and `epoch`.
+    pub(in crate::machines::sim) fn proposed(
+        &mut self,
+        from: WorkerId,
+        to: WorkerId,
+        set: Vec<WorkerId>,
+        epoch: u64,
+        answer: VoterAnswer,
+    ) {
+        let plant = self.plant;
+        let w = self.workers.get_mut(&to).expect("a worker");
+        if !w.up || w.asking.0 != set || w.used.is_some() {
+            return;
+        }
+        // Its voter's own first pin is the set it asks.
+        let own_first = w.chosen.as_ref() == Some(&set) && w.vote.from.is_none();
+        let mut elsewhere = false;
+        match answer {
+            VoterAnswer::Granted if epoch == w.vote.epoch => {
+                w.asking.1.insert(from);
+                if w.asking.1.len() > set.len() / 2 {
+                    self.hold(to, set, epoch);
+                }
+                return;
+            }
+            VoterAnswer::Granted => return,
+            VoterAnswer::Stale(promised) => w.vote.highest = w.vote.highest.max(promised),
+            VoterAnswer::Voters { set: other, pinned } => {
+                if !other.is_empty() {
+                    w.named = Some(other.clone());
+                }
+                if other != set {
+                    let (refusers, instead) = w.vote.refusing.entry(set.clone()).or_default();
+                    refusers.insert(from);
+                    if !other.is_empty() {
+                        *instead = Some(other.clone());
+                    }
+                }
+                elsewhere = pinned && other != set;
+            }
+            VoterAnswer::Moved {
+                set: grown,
+                from: grew,
+                promised,
+            } => {
+                w.vote.highest = w.vote.highest.max(promised);
+                w.named = Some(grown.clone());
+                // It installs the moves on its own voter (rule 6): one
+                // pinned to nothing, or to a set inside the grown one.
+                let inside =
+                    |own: &Vec<WorkerId>| *own != grown && own.iter().all(|m| grown.contains(m));
+                if w.chosen.as_ref().is_none_or(inside) {
+                    w.chosen = Some(grown);
+                    w.vote.from = Some(grew);
+                    w.vote.promised = w.vote.promised.max(promised);
+                }
+            }
+        }
+        // A majority of its voter's first set is pinned to other first
+        // sets, none of which ever pins this one: no majority of it ever
+        // granted, nor ever will. The voter drops it (rule 7).
+        if elsewhere && own_first {
+            w.vote.elsewhere.insert(from);
+            if w.vote.elsewhere.len() > set.len() / 2 && plant != Plant::KeepDeadPin {
+                w.chosen = None;
+                w.vote.refused.insert(set);
+                w.vote.drops += 1;
+                w.vote.elsewhere.clear();
+                w.vote.refusing.clear();
+            }
+        }
+    }
+
+    /// Worker `id` holds the object for `epoch` on `set`: it used it. The
+    /// members pinned to the set learn it is certified, and the holder
+    /// moves it to a larger set if placement gives one.
+    fn hold(&mut self, id: WorkerId, set: Vec<WorkerId>, epoch: u64) {
+        let w = self.workers.get_mut(&id).expect("a worker");
+        w.used = Some(set.clone());
+        w.vote.held.push((epoch, set.clone()));
+        w.vote.certified = Some(set.clone());
+        for x in self.workers.values_mut() {
+            if x.up && (x.chosen.as_ref() == Some(&set) || x.asking.0 == set) {
+                x.vote.certified = Some(set.clone());
+            }
+        }
+        self.grow(id, set, epoch);
+    }
+
+    /// The holder `id` of `set` moves it to a larger one, as placement
+    /// over its universe gives: the set with the best ranked others, once a
+    /// majority of the set is pinned to it and up, and a majority of the
+    /// larger one is up and caught up. Those up take the larger set with
+    /// the epochs granted; those down keep the smaller one until they ask.
+    fn grow(&mut self, id: WorkerId, set: Vec<WorkerId>, epoch: u64) {
+        let base = self.workers[&id].pins().base(&set);
+        let k = base.len().clamp(1, 5);
+        let k = if k.is_multiple_of(2) { k - 1 } else { k };
+        if set.len() >= k {
+            return;
+        }
+        let mut grown = set.clone();
+        for w in ranked(self.salt, &base) {
+            if grown.len() == k {
+                break;
+            }
+            if !grown.contains(&w) {
+                grown.push(w);
+            }
+        }
+        grown.sort_unstable();
+        let on = |m: &&WorkerId| {
+            let x = &self.workers[*m];
+            x.up && x.chosen.as_ref() == Some(&set)
+        };
+        let ready = |m: &&WorkerId| {
+            let x = &self.workers[*m];
+            x.up && !x.pins().is_catching_up()
+        };
+        let frozen = set.iter().filter(on).count() > set.len() / 2;
+        if !frozen || grown.iter().filter(ready).count() <= grown.len() / 2 {
+            return;
+        }
+        let floor = (set.iter().filter(on))
+            .map(|m| self.workers[m].vote.promised)
+            .fold(epoch, u64::max);
+        for m in &grown {
+            let x = self.workers.get_mut(m).expect("a worker");
+            let inside =
+                |own: &Vec<WorkerId>| *own != grown && own.iter().all(|o| grown.contains(o));
+            if x.up && x.chosen.as_ref().is_none_or(inside) {
+                x.chosen = Some(grown.clone());
+                x.vote.from = Some(set.clone());
+                x.vote.promised = x.vote.promised.max(floor);
+            }
+        }
+        let w = self.workers.get_mut(&id).expect("a worker");
+        w.vote.moves.push((set, grown));
+    }
+
+    /// The voter of worker `id` learned `set` as it caught up: a set that a
+    /// move made comes with the moves, as it installs them (rule 6).
+    pub(in crate::machines::sim) fn learned(
+        &mut self,
+        id: WorkerId,
+        set: Vec<WorkerId>,
+        grew: Vec<WorkerId>,
+    ) {
+        let floor = (self.workers.values())
+            .filter(|x| x.chosen.as_ref() == Some(&set))
+            .map(|x| x.vote.promised)
+            .max()
+            .unwrap_or(0);
+        let w = self.workers.get_mut(&id).expect("a worker");
+        w.chosen = Some(set);
+        if !grew.is_empty() {
+            w.vote.from = Some(grew);
+            w.vote.promised = w.vote.promised.max(floor);
+        }
+    }
+
+    /// How the run ended: by the laws, and else whether every worker used
+    /// the object, or one waits, and for what.
+    pub(in crate::machines::sim) fn end(&self) -> End {
+        let mut holders: BTreeMap<u64, BTreeSet<(WorkerId, &Vec<WorkerId>)>> = BTreeMap::new();
+        let mut grew: BTreeMap<&Vec<WorkerId>, &Vec<WorkerId>> = BTreeMap::new();
+        for (&id, w) in &self.workers {
+            for (epoch, set) in &w.vote.held {
+                holders.entry(*epoch).or_default().insert((id, set));
+            }
+            for (from, to) in &w.vote.moves {
+                grew.insert(to, from);
+            }
+        }
+        let first = |set: &Vec<WorkerId>| {
+            let mut set = set.clone();
+            while let Some(from) = grew.get(&set) {
+                set = (*from).clone();
+            }
+            set
+        };
+        let firsts: BTreeSet<Vec<WorkerId>> = (holders.values().flatten())
+            .map(|(_, set)| first(set))
+            .collect();
+        let twice: Vec<_> = holders.iter().filter(|(_, h)| h.len() > 1).collect();
+        if firsts.len() > 1 || !twice.is_empty() {
+            return End::Split(format!("first sets {firsts:?}, epochs {twice:?}"));
+        }
+        let waiting: Vec<WorkerId> = (self.workers.iter())
+            .filter(|(_, w)| w.used.is_none())
+            .map(|(&w, _)| w)
+            .collect();
+        if waiting.is_empty() {
+            return End::Whole;
+        }
+        let used: BTreeMap<_, _> = (self.workers.iter()).map(|(w, x)| (w, &x.used)).collect();
+        let what = format!("{used:?}, gone {:?}, waiting {waiting:?}", self.gone);
+        // It waits for a worker that never comes back, or on a first set
+        // that only a stem set reconciles with the one others hold on.
+        let told = |w: WorkerId| {
+            let gone = self.gone.is_some_and(|g| w == g || self.waits_for(w, g));
+            gone || self.first_sets(w)
+        };
+        let untold: Vec<_> = waiting.into_iter().filter(|&w| !told(w)).collect();
+        // A first view held back by a member buried before the join, of
+        // which the program is not told (#172).
+        let buried = |w: &WorkerId| {
+            let x = &self.workers[w];
+            let view = x.core.machine.view.as_ref();
+            let unrecorded = view.map(|v| v.unrecorded()).unwrap_or_default();
+            x.up && !x.pins().is_catching_up() && !x.pins().is_settled() && !unrecorded.is_empty()
+        };
+        if untold.is_empty() {
+            End::Told(what)
+        } else if untold.iter().all(buried) {
+            End::Known(format!("{what}, held back by a buried member {untold:?}"))
+        } else {
+            End::Untold(format!("{what}, untold {untold:?}"))
+        }
+    }
+
+    /// Whether worker `id` asks a first set that so many of its voters
+    /// refuse that the rest are no majority, while others advertise
+    /// another set they hold on, or a voter named one it is pinned to: its
+    /// program is told both (rule 7).
+    fn first_sets(&self, id: WorkerId) -> bool {
+        let w = &self.workers[&id];
+        let set = &w.asking.0;
+        let moved = w.chosen.as_ref() == Some(set) && w.vote.from.is_some();
+        if set.is_empty() || moved {
+            return false;
+        }
+        let Some((refusers, instead)) = w.vote.refusing.get(set) else {
+            return false;
+        };
+        let stuck = set.len() - refusers.len() <= set.len() / 2;
+        let held = self.advertised(id).filter(|b| b != set);
+        stuck && (held.is_some() || instead.is_some())
+    }
+
+    /// The most first pins one voter dropped.
+    pub(in crate::machines::sim) fn drops(&self) -> u32 {
+        self.workers
+            .values()
+            .map(|w| w.vote.drops)
+            .max()
+            .unwrap_or(0)
+    }
+}
