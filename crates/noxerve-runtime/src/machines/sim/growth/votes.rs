@@ -819,6 +819,7 @@ impl Bus {
                     let (others, ones) = (pins(other), pins(one));
                     // Others may hold it too, on m's grant, as a joiner
                     // that learned it from m: none knowing of the other.
+                    // The agreed stem set closes this shape too (#107).
                     let held = (self.workers.iter()).flat_map(|(&w, x)| {
                         (x.vote.held.iter())
                             .filter(|h| h.1 == *one)

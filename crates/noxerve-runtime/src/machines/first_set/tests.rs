@@ -3,7 +3,7 @@
 //! The searches of every state run with the nightly protocol checks, each
 //! as a test of its own: they take up to tens of millions of states.
 
-use super::search::{Aim, search, search_from, walks};
+use super::search::{search, walks};
 use super::*;
 
 /// How many states the walks of one rule and one placement see.
@@ -260,16 +260,24 @@ fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
 
 /// The gap needs the join: if none joins while one is down, or not yet back
 /// in the view of every other, no two sets are used, whoever goes down, at
-/// any step, the newcomer included, for good or not, as often as `NOXERVE_FIRST_SET_DOWNS` says (twice by default).
+/// any step, the newcomer included, for good or not, as often as
+/// `NOXERVE_FIRST_SET_DOWNS` says (twice by default). A sample: walks of
+/// `NOXERVE_WALK_STATES` states from the night's seed, as the search of
+/// every order passes 80 million states per rank without ending.
 fn no_worker_down_splits_a_set_if_none_joins_meanwhile(rank: &'static [WorkerId]) {
     let downs = std::env::var("NOXERVE_FIRST_SET_DOWNS");
     let rules = Rules {
         downs: downs.map_or(IN_TURN.downs, |n| n.parse().expect("a number")),
         ..IN_TURN
     };
-    let found = search_from(World::new(), rank, rules, Aim::Split);
+    let (seed, states) = long_walks();
+    let found = walks(&World::new(), rank, rules, seed, states);
     eprintln!("{rank:?}: {} states", found.states);
-    assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
+    assert!(
+        found.split.is_none(),
+        "{rank:?}, seed {seed}: {:#?}",
+        found.split
+    );
 }
 
 #[test]

@@ -58,33 +58,16 @@ impl Seen {
     }
 }
 
-/// What a search is for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Aim {
-    /// The shortest way to a split, and whether a world is stuck: it keeps
-    /// every world that it has still to visit.
-    Ways,
-    /// Whether there is a split, among many millions of worlds. It goes
-    /// deep first, and so keeps few whole worlds at a time.
-    Split,
-}
-
+/// Every world from the first, breadth first: the shortest way to a split,
+/// and whether a world is stuck. It keeps every world that it has still to
+/// visit.
 pub(super) fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
-    search_from(World::new(), rank, rules, Aim::Ways)
-}
-
-pub(super) fn search_from(
-    first: World,
-    rank: &'static [WorkerId],
-    rules: Rules,
-    aim: Aim,
-) -> Found {
+    let first = World::new();
     let print = |w: &World| {
         let mut h = DefaultHasher::new();
         w.hash(&mut h);
         h.finish()
     };
-    let ways = aim == Aim::Ways;
     let mut seen = Seen {
         by: BTreeMap::from([(print(&first), 0)]),
         first: vec![(0, 0)],
@@ -96,10 +79,7 @@ pub(super) fn search_from(
     let mut queue = VecDeque::from([(0, first)]);
     let mut done: Vec<u32> = Vec::new();
     let mut found = Found::default();
-    while let Some((at, w)) = match aim {
-        Aim::Ways => queue.pop_front(),
-        Aim::Split => queue.pop_back(),
-    } {
+    while let Some((at, w)) = queue.pop_front() {
         found.states += 1;
         if found.states % 10_000_000 == 0 {
             eprintln!(
@@ -114,7 +94,7 @@ pub(super) fn search_from(
         }
         if w.ended(rules) {
             found.all_used = true;
-            done.extend(ways.then_some(at));
+            done.push(at);
         }
         for (pick, step) in (0..).zip(w.steps(rules)) {
             let next = w.take(step, rank, rules).reduced(rules);
@@ -124,18 +104,13 @@ pub(super) fn search_from(
                     let to = seen.first.len() as u32;
                     e.insert(to);
                     seen.first.push((at, pick));
-                    seen.before.extend(ways.then(Vec::new));
+                    seen.before.push(Vec::new());
                     queue.push_back((to, next));
                     to
                 }
             };
-            if ways {
-                seen.before[to as usize].push(at);
-            }
+            seen.before[to as usize].push(at);
         }
-    }
-    if !ways {
-        return found;
     }
     let mut ends = vec![false; seen.first.len()];
     while let Some(w) = done.pop() {
