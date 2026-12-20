@@ -76,6 +76,10 @@ pub(super) enum Plant {
     /// with once its worker uses another: only an idle candidate is
     /// replaced.
     StaleAttempt,
+    /// A worker outside a dead first set, which placement gives it again,
+    /// is never told: its voter refuses nothing, and it asks the set for
+    /// ever.
+    SilentNonVoter,
 }
 
 impl Bus {
@@ -143,6 +147,13 @@ impl Bus {
             1 => self.member_up(id),
             _ => Some(self.admitter(id)),
         };
+        // Started again, it starts a second group while others are up in a
+        // group of their own that it cannot see: #171 makes starting a
+        // group explicit, and once only.
+        let again = self.workers[&id].incarnation > 1;
+        if id == 1 && by.is_none() && again && self.workers.iter().any(|(&x, w)| x != id && w.up) {
+            self.workers.get_mut(&id).expect("a worker").vote.refound();
+        }
         // Its data directory gives the start its universe and its mark of
         // not having caught up before any admission: a start that waits
         // for one grants as that mark says.
@@ -277,14 +288,8 @@ impl Bus {
         if w.by == Some(gone) && !p.is_settled() {
             return true;
         }
-        // It is told whom its catch-up waits for once each of them is
-        // down or out of its view, or answered in part, as it waits for
-        // others itself (`Replicas::catch_up_blocked`).
         if p.is_catching_up() {
-            let (awaited, partly, view) = (p.awaited(), p.cannot_answer(), p.view());
-            let stuck =
-                |x: &WorkerId| !self.workers[x].up || !view.contains(x) || partly.contains(x);
-            return awaited.contains(&gone) || (!awaited.is_empty() && awaited.iter().all(stuck));
+            return p.awaited().contains(&gone) || self.catch_up_blocked(id);
         }
         // The set it asks, or, before it asks, the one its voter is pinned
         // to, which an attempt would ask.
@@ -315,6 +320,16 @@ impl Bus {
             set.iter().filter(|m| blocked(m)).count(),
         );
         granting <= set.len() / 2 && granting + waiting > set.len() / 2
+    }
+
+    /// Whether worker `id` catches up and is told whom its catch-up waits
+    /// for, as `Replicas::catch_up_blocked` tells it: each of them is out of
+    /// its view, or answered in part, as it waits for others itself.
+    pub(super) fn catch_up_blocked(&self, id: WorkerId) -> bool {
+        let p = self.workers[&id].pins();
+        let (awaited, partly, view) = (p.awaited(), p.cannot_answer(), p.view());
+        let stuck = |x: &WorkerId| !view.contains(x) || partly.contains(x);
+        p.is_catching_up() && !awaited.is_empty() && awaited.iter().all(stuck)
     }
 
     /// The set each worker used the one object on.
@@ -633,7 +648,7 @@ fn growth_counts() {
     let runs = (2..=5).flat_map(|n| plants.map(|p| (n, p)));
     for (n, plant) in runs.chain([(7, Plant::None), (9, Plant::None)]) {
         let (mut split, mut told, mut known, mut untold) = (Vec::new(), 0, Vec::new(), Vec::new());
-        let mut item_26 = Vec::new();
+        let (mut item_26, mut refounded) = (Vec::new(), Vec::new());
         let (mut dropped, mut mistold) = (0, Vec::new());
         for seed in seeds.clone() {
             let bus = ended(seed, n, true, plant);
@@ -644,17 +659,19 @@ fn growth_counts() {
                 End::Item26(_) => item_26.push(seed),
                 End::Told(_) => told += 1,
                 End::Known(_) => known.push(seed),
+                End::Refounded(_) => refounded.push(seed),
                 End::Untold(_) => untold.push(seed),
                 End::Mistold(_) => mistold.push(seed),
             }
         }
         println!(
             "COUNTS n {n} {plant:?}: split {} {split:?} split, known (item 26) {} {item_26:?} \
-             told {told} untold, known (#172) {} {known:?} untold {} {untold:?}, runs with a \
-             dropped pin {dropped}, mistold {} {mistold:?}",
+             told {told} untold, known (#172) {} {known:?} known (#171) {} {refounded:?} \
+             untold {} {untold:?}, runs with a dropped pin {dropped}, mistold {} {mistold:?}",
             split.len(),
             item_26.len(),
             known.len(),
+            refounded.len(),
             untold.len(),
             mistold.len()
         );
@@ -759,4 +776,36 @@ fn a_program_is_not_told_while_its_voter_still_holds_the_set() {
 fn an_attempt_asks_the_voters_of_the_set_its_worker_uses_now() {
     let end = ended(4_623, 7, true, Plant::StaleAttempt).end();
     assert!(matches!(end, End::Split(_)), "{end:?}");
+}
+
+/// Seed 2280's group of seven: every voter of [2, 3, 4, 6, 7], the set
+/// that placement gives, refused it for good, and none is pinned. Workers
+/// 1 and 5 are no voters of it, so their voters never refuse it; they
+/// place it again, and are told (rule 7). Planted, they ask it for ever.
+#[test]
+fn a_worker_outside_a_dead_first_set_is_told() {
+    let end = ended(2_280, 7, true, Plant::None).end();
+    assert!(matches!(end, End::Told(_)), "{end:?}");
+    let end = ended(2_280, 7, true, Plant::SilentNonVoter).end();
+    assert!(matches!(end, End::Untold(_)), "{end:?}");
+}
+
+/// Seed 1335's workers 3 and 4 catch up, and wait for worker 1, out of
+/// their view, and worker 2, whose first view waits for 1: their programs
+/// are told whom they wait for, as `Replicas::catch_up_blocked` tells.
+#[test]
+fn a_catch_up_that_waits_for_workers_out_of_view_is_told() {
+    let end = ended(1_335, 4, true, Plant::None).end();
+    assert!(matches!(end, End::Told(_)), "{end:?}");
+}
+
+/// Seed 2593's founder starts again while the others are up, admitted
+/// through each other while it was down, and starts a second group: the
+/// two never meet. Each untold worker is on one side: the founder asks
+/// voters all outside its view (#167), worker 7 voters that catch up and
+/// wait for the founder. Counted apart, until #171 starts a group once.
+#[test]
+fn a_founder_started_again_while_the_others_are_up_starts_a_second_group() {
+    let end = ended(2_593, 7, true, Plant::None).end();
+    assert!(matches!(end, End::Refounded(_)), "{end:?}");
 }
