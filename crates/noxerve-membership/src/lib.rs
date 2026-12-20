@@ -54,7 +54,10 @@
 //!   then other failure news, then the rest, least-sent first within each
 //!   class, so the gossip per message stays bounded however large the
 //!   cluster, a burst of joins cannot delay a suspicion, and a burst of
-//!   failures cannot delay a refutation.
+//!   failures cannot delay a refutation. A raise of incarnation is a
+//!   refutation where a suspicion or death of that member was heard within
+//!   one suspicion period, and plain news elsewhere; a stale suspicion or
+//!   death sends the newer record first again.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
 //!   `repair_rounds` rounds exchanges full lists with a peer; this is how a
@@ -311,6 +314,10 @@ pub struct Membership {
     next_sync: u64,
     next_repair: u64,
     mismatch_since: Option<u64>,
+    /// Members this member heard suspected or declared dead, and the round
+    /// it last did: for one suspicion period, a raise of theirs is passed on
+    /// as a refutation.
+    accused: BTreeMap<WorkerId, u64>,
     quiet: bool,
     digest: u64,
     out: Output,
@@ -393,6 +400,7 @@ impl Membership {
             next_sync: 0,
             next_repair: 0,
             mismatch_since: None,
+            accused: BTreeMap::new(),
             quiet: false,
             digest: mix(id),
             out: Output::default(),
