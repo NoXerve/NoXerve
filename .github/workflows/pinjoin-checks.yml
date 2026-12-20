@@ -48,6 +48,29 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: ${{ matrix.run }}
 
+  # How fast a search of one key's losses runs, before the worlds shared
+  # their pins and took FxHash fingerprints, and after: five million states
+  # each, on one runner.
+  rate:
+    name: search rate before and after
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Time both
+        run: |
+          git worktree add -q ../before 5a5a4157daa3c884c92fdb4d2d44977b2f264fc5
+          for tree in ../before .; do
+            (cd $tree && cargo test --release --locked -p noxerve-runtime --lib --no-run -q 2>/dev/null)
+            start=$SECONDS
+            (cd $tree && cargo test --release --locked -p noxerve-runtime --lib -- --ignored --exact --nocapture \
+              machines::lost_set::tests::a_search_runs_so_many_states 2>&1 | grep -E 'states|test result|panicked')
+            echo "RATE $tree: $(( SECONDS - start )) s for 5,000,000 states"
+          done
+
   # How many keys a stray first set harms, here and on master: the same
   # tests, with none expected to fail.
   strays:
