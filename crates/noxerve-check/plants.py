@@ -16,6 +16,10 @@ still find theirs.
     plants.py --seeded  prints the bugs that the bus has seeds for
     plants.py --models  prints each bug that a model finds, with the
                         model's test target
+    plants.py --costs   prints each bug that only costs show, with a
+                        promise of the costs check that it breaks: a run
+                        of the workflow costs.yml with the input
+                        planted=<name> checks it
 
 It fails, and changes nothing, when a place to plant in is gone, or on an
 argument it does not know; without `--plant` it changes nothing. It never
@@ -361,6 +365,12 @@ MODELS = {
     "asks-past-a-kept-epoch": "hold_model",
 }
 
+# By name: a promise of crates/noxerve-runtime/src/sim/tests/costs/promises.rs
+# that the bug breaks, for a bug that costs messages and not the hold.
+COSTS = {
+    "attempt-deadline": "hold, replaced after a crash: asked after/frames",
+}
+
 # By name: the test that finds the bug.
 TESTS = {
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
@@ -428,6 +438,7 @@ def main():
     what.add_argument("--tests", action="store_true", help="print each bug and its test")
     what.add_argument("--seeded", action="store_true", help="print the bugs the bus has seeds for")
     what.add_argument("--models", action="store_true", help="print each bug and its model")
+    what.add_argument("--costs", action="store_true", help="print each bug and the promise it breaks")
     args = parser.parse_args()
     if args.tests:
         print("\n".join(f"{name} {test}" for name, test in TESTS.items()))
@@ -437,6 +448,9 @@ def main():
         return
     if args.models:
         print("\n".join(f"{name} {model}" for name, model in MODELS.items()))
+        return
+    if args.costs:
+        print("\n".join(f"{name}: {promise}" for name, promise in COSTS.items()))
         return
     names = list(PLANTS) if args.plant == ["all"] else args.plant
     unknown = [n for n in names if n not in PLANTS]
