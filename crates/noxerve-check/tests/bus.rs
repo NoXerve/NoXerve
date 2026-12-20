@@ -18,24 +18,24 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "ignores-claims",
         "an epoch counter operation starved while others kept starting new ones",
-        &[100007, 100009, 100016, 100043],
+        &[100016, 100052, 100061, 100070],
     ),
     (
         "ballot-without-operation",
         "two operations of one worker stored two epochs under one ballot",
-        &[100001, 100005, 100006, 100011],
+        &[100000, 100006, 100007, 100015],
     ),
     (
         "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
-        &[100018, 100099, 100133, 100167],
+        &[100133, 100135, 100251, 100289],
     ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. About one seed in thirty finds it.
-const MISSED_GRANT: &[u64] = &[27, 32, 38, 48];
+/// protocol as it is passes.
+const MISSED_GRANT: &[u64] = &[0, 6, 8, 9];
 
 #[test]
 fn seeds_pass() {
@@ -142,18 +142,27 @@ fn a_planted_bug_is_found() {
     );
 }
 
+/// Each seed of [`MISSED_GRANT`] passes, and finds the planted bug. If one
+/// does not any more, the test looks for others, names them, and fails.
 #[test]
 fn the_missed_grant_bug_is_found() {
-    for &seed in MISSED_GRANT {
+    let finds = |seed| {
         let p = Params::for_seed(seed);
-        bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let planted = Params {
             mutant: Mutant::MissedGrant,
             ..p
         };
-        let e = bus::run(planted, seed).expect_err("the planted bug is found");
-        assert!(e.starts_with("liveness"), "seed {seed}: {e}");
+        bus::run(p, seed).is_ok()
+            && bus::run(planted, seed).is_err_and(|e| e.starts_with("liveness"))
+    };
+    let blind: Vec<u64> = (MISSED_GRANT.iter().copied())
+        .filter(|&s| !finds(s))
+        .collect();
+    if blind.is_empty() {
+        return;
     }
+    let found: Vec<u64> = (0..2_000).filter(|&s| finds(s)).take(4).collect();
+    panic!("seeds {blind:?} do not find the missed grant; these do: {found:?}");
 }
 
 /// A holder that has not learned of a newer epoch may act once the next
@@ -214,13 +223,22 @@ fn forged_certificates_are_refused() {
 /// gets through.
 #[test]
 fn a_trusting_fence_is_found() {
-    let p = Params {
-        forge_every: 300_000,
-        mutant: Mutant::TrustingFence,
-        ..Params::for_seed(0)
-    };
-    let e = bus::run(p, 0).expect_err("the planted bug is found");
-    assert!(e.contains("which no holder acquired"), "{e}");
+    let errors: Vec<String> = (0..16)
+        .filter_map(|seed| {
+            let p = Params {
+                forge_every: 300_000,
+                mutant: Mutant::TrustingFence,
+                ..Params::for_seed(seed)
+            };
+            bus::run(p, seed).err()
+        })
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("which no holder acquired")),
+        "the planted bug is not found: {errors:#?}"
+    );
 }
 
 /// A planted bug: the sink checks tokens alone. With a liar, it takes the

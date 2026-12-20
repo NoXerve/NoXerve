@@ -24,6 +24,11 @@
 //! that the handover made the holder is told so: with a quorum of such
 //! answers it asks for the epoch kept for it, and holds it also when its
 //! take-over is lost.
+//!
+//! A waiter's pre-vote carries the state version it had when it asked. If
+//! the voter is free to grant and every waiter asked under an older
+//! version than the voter's, each hears `behind` once: one whose version
+//! has caught up since asks again under it.
 
 use std::collections::BTreeMap;
 
@@ -214,6 +219,22 @@ impl HoldVoter {
             .map(|(&w, _)| w)
             .collect();
         if can.is_empty() {
+            // Free to grant, but each waiter asked under an older state
+            // version than the voter's: each hears so once, and asks again
+            // under its own version, which may have caught up since.
+            if self.holding().is_none()
+                && let Some((&w, &(round, _))) = self.waiting.open.iter().next()
+            {
+                self.waiting.open.remove(&w);
+                let reply = HoldReply::PreVote {
+                    round,
+                    refusal: Some(Refusal::Behind {
+                        version: self.durable.version,
+                    }),
+                    highest: self.durable.highest,
+                };
+                return Some((w, reply));
+            }
             return self.retell();
         }
         let best = self.waiting.best(can);

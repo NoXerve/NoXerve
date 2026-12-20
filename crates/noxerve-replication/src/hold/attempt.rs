@@ -10,14 +10,31 @@
 //! it withdraws its pre-votes everywhere they may still wait, and asks
 //! again when reach changes. Every voter then ranks only candidates that
 //! could win, and one of them wins once links stop changing.
+//!
+//! A `back` to a holder that voters named goes once, when they first name
+//! it. A holder announces itself to each worker whose link to it opens:
+//! a candidate that waits on it tells it again then, as the first `back`
+//! may have found no link.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
 use super::{HoldCandidate, Output, RoundId, State, Wish};
 
 impl HoldCandidate {
+    /// `holder` announced that it holds: a waiting attempt that voters
+    /// refused naming it tells it again that this candidate is back.
+    pub fn holder_heard(&mut self, holder: WorkerId) -> Vec<Output> {
+        let State::PreVote { round } = &self.state else {
+            return Vec::new();
+        };
+        match round.held_by.get(&holder) {
+            Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),
+            None => Vec::new(),
+        }
+    }
+
     /// Starts an attempt if the candidate is idle, the member wants the
     /// hold until it has it, enough voters are in reach, and the last
     /// attempt did not fail for a reason that no event announces. Call it

@@ -1554,9 +1554,19 @@ impl HoldCandidate {
         if self.answers_older_copy(&reply) {
             // The voter's version is one this candidate has reached: the
             // refusal answers an older copy of the request, sent before the
-            // version rose. The voter stays unanswered, so the current copy
-            // is sent to it again.
-            return Vec::new();
+            // version rose. The voter stays unanswered. A pre-vote that
+            // waited there under the older version is asked again under
+            // the current one; a newer copy of any other request is on its
+            // way already.
+            let waited = matches!(reply, HoldReply::PreVote { .. });
+            return match self.request() {
+                Some((round, request))
+                    if waited && round.id == reply.round() && !round.answered(from) =>
+                {
+                    vec![Output::Request(from, request)]
+                }
+                _ => Vec::new(),
+            };
         }
         let behind = self.is_behind(&reply);
         let me = self.lifetime();
@@ -2017,9 +2027,13 @@ impl HoldCandidate {
                     }
                     // Voters keep the epoch for this member, which cannot
                     // take it: it releases it, now if idle, else once idle.
+                    // A pre-vote that waits would keep it for good: that
+                    // attempt ends, and asks again after the release, at
+                    // the next heartbeat if it is behind.
                     self.stray = self.stray.max(Some(token));
                     return match self.state {
                         State::Idle => self.start_release(token, None),
+                        State::PreVote { .. } => self.fail_attempt(behind),
                         _ => Vec::new(),
                     };
                 }

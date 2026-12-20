@@ -1818,6 +1818,10 @@ impl HoldRt {
                         let _ = self.events.send(HoldEvent::Holder(from, token));
                     }
                     self.take_certificate(mesh, &mut st, certificate);
+                    if let Some(c) = st.candidate_mut() {
+                        let out = c.holder_heard(from);
+                        self.run(mesh, &mut st, out);
+                    }
                 }
             }
             HoldMessage::Proof(proof) => {
