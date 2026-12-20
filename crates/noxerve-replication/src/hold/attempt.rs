@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
-use super::{HoldCandidate, Output, RoundId, State, Wish};
+use super::{HoldCandidate, Output, RoundId, Stamp, State, Wish};
 
 impl HoldCandidate {
     /// `holder` announced that it holds, or a link to it opened: a waiting
@@ -100,6 +100,27 @@ impl HoldCandidate {
         let out = |v: &WorkerId| self.gone.contains(v) || lost.contains(v) || lied.contains(v);
         let voters = self.config.voters.iter();
         voters.filter(|v| yes.contains(v) || !out(v)).count()
+    }
+
+    /// Whether every voter that membership counts in reach named another
+    /// member as holder in this round, with an epoch newer than `token`. A
+    /// voter's epochs only rise, so none of them keeps `token` for this
+    /// candidate, or ever will again: a member that names it holder of
+    /// `token` heard an older answer, and making way would release an
+    /// epoch that no voter keeps. A voter that missed the release, or has
+    /// not answered yet, keeps this false.
+    pub(super) fn moved_past(&self, token: Stamp) -> bool {
+        let State::PreVote { round } = &self.state else {
+            return false;
+        };
+        let lied = self.liars();
+        let reached: Vec<_> = (self.config.voters.iter())
+            .filter(|v| !self.gone.contains(v))
+            .collect();
+        !reached.is_empty()
+            && reached
+                .iter()
+                .all(|v| !lied.contains(v) && round.moved.get(v).is_some_and(|&kept| kept > token))
     }
 
     /// Tells every voter at which a pre-vote of this candidate may wait, or

@@ -297,6 +297,60 @@ fn a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one() {
     );
 }
 
+/// 20 let go of an epoch and asks again, and every voter answers this
+/// round naming 30 holder of a newer one. 10, better ranked, then names 20
+/// holder of the old epoch, from an answer that came before: no voter
+/// keeps it for 20, or ever will again, as a voter's epochs only rise. 20
+/// keeps waiting, and releases nothing. While a voter has not answered so,
+/// 20 makes way as before: that voter may have missed the release.
+#[test]
+fn a_waiting_candidate_makes_no_way_for_an_epoch_every_voter_moved_past() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    let out = w.cands.get_mut(&20).unwrap().release();
+    w.run(20, out);
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    let Some(Output::Request(_, HoldRequest::PreVote { round, .. })) = c.resume().first().cloned()
+    else {
+        panic!("20 asks");
+    };
+    let newer = crate::hold::next_token(held);
+    let answer = HoldReply::PreVote {
+        round,
+        refusal: Some(Refusal::Held { holder: 30 }),
+        highest: newer,
+    };
+    let back = PeerMessage::Back {
+        rank: 0,
+        version: 0,
+        incarnation: 1,
+        token: held,
+        claims: true,
+    };
+    let makes_way = |out: &[Output]| {
+        out.iter().any(|o| {
+            matches!(
+                o,
+                Output::Withdraw(..) | Output::Request(_, HoldRequest::Release { .. })
+            )
+        })
+    };
+    let mut early = c.clone();
+    for v in [1, 2] {
+        early.handle(v, sign(v, 20, answer.clone()));
+    }
+    let out = early.handle_peer(10, back.clone());
+    assert!(makes_way(&out), "voter 3 has not answered: {out:?}");
+    for v in [1, 2, 3] {
+        c.handle(v, sign(v, 20, answer.clone()));
+    }
+    let out = c.handle_peer(10, back);
+    assert!(!makes_way(&out), "{out:?}");
+    assert!(c.is_attempting());
+}
+
 /// A voter names 20, and then grants the hold to 30, which asked of the
 /// others: the naming ends, and 20's pre-vote waits again. Once 30 is
 /// lost, the voter names a waiter again; still naming 20, it would name
