@@ -10,7 +10,8 @@
 //! It keeps any request while its worker catches up, and answers all of
 //! them once the catch-up is stored; while it lost its state, it keeps
 //! the requests that only ask, and answers those of a key once the key
-//! is resolved.
+//! is resolved, and all of them each time its worker hears a worker it
+//! had not heard since the loss, which may end what it withheld.
 
 use super::*;
 
