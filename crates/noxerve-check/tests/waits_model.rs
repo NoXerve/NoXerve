@@ -70,9 +70,13 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
     let start = Instant::now();
     let mut checker = m.clone().checker().threads(threads());
     // The path of the run that sent the most, at the cost of a path for
-    // every state.
+    // every state. `WAITS_MOST=<n>` also prints each longer one past n
+    // messages as it is found, for a search that runs out of time.
     let longest = Arc::new(Mutex::new(None::<Path<World, _>>));
-    if std::env::var("WAITS_MOST").is_ok() {
+    if let Ok(most) = std::env::var("WAITS_MOST")
+        && !most.is_empty()
+    {
+        let past: u32 = most.parse().unwrap_or(u32::MAX);
         let keep = longest.clone();
         checker = checker.visitor(move |p: Path<World, _>| {
             let mut keep = keep.lock().unwrap();
@@ -80,6 +84,12 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
                 .as_ref()
                 .is_none_or(|k| k.last_state().sent < p.last_state().sent)
             {
+                if p.last_state().sent > past {
+                    eprintln!("LONGER: {} messages", p.last_state().sent);
+                    for (state, action) in p.clone().into_vec() {
+                        eprintln!("{}ACTION {action:?}", state.in_flight());
+                    }
+                }
                 *keep = Some(p);
             }
         });
