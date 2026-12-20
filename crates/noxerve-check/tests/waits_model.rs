@@ -10,15 +10,19 @@ use stateright::report::{ReportData, ReportDiscovery, Reporter};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// Prints how far a search got every half minute: a check that runs out
-/// of time shows how fast it went, and how deep.
-struct Progress;
+/// of time shows how fast it went, and how deep. It looks often, so that
+/// a small search ends as soon as it is done.
+struct Progress(Duration);
 
 impl<M: Model> Reporter<M> for Progress {
     fn report_checking(&mut self, data: ReportData) {
-        eprintln!(
-            "{:?}: {} states ({} unique), depth {}",
-            data.duration, data.total_states, data.unique_states, data.max_depth
-        );
+        if data.duration >= self.0 {
+            self.0 += Duration::from_secs(30);
+            eprintln!(
+                "{:?}: {} states ({} unique), depth {}",
+                data.duration, data.total_states, data.unique_states, data.max_depth
+            );
+        }
     }
 
     fn report_discoveries(
@@ -29,7 +33,7 @@ impl<M: Model> Reporter<M> for Progress {
     }
 
     fn delay(&self) -> Duration {
-        Duration::from_secs(30)
+        Duration::from_millis(100)
     }
 }
 
@@ -42,6 +46,7 @@ const NEWEST: &str = "a voter keeps the newest pre-vote of each candidate";
 const LATE: &str = "an older pre-vote comes late";
 const REOPENED: &str = "a link opens again";
 const DELAYED: &str = "a grant comes late";
+const WITHDRAWN: &str = "no pre-vote goes out of a round withdrawn at its voter";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -80,7 +85,7 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
         // Depth first: it keeps the path it is on, not a whole level of
         // states, and stays within a runner's memory.
         .spawn_dfs()
-        .report(&mut Progress);
+        .report(&mut Progress(Duration::from_secs(30)));
     if let Some(p) = longest.lock().unwrap().take() {
         for (state, action) in p.into_vec() {
             eprintln!("{}ACTION {action:?}", state.in_flight());
@@ -96,7 +101,7 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
         c.unique_state_count(),
         start.elapsed(),
     );
-    for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST] {
+    for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN] {
         if let Some(path) = c.discovery(name) {
             if std::env::var("WAITS_TRACE").is_ok() {
                 for (state, action) in path.clone().into_vec() {
@@ -114,6 +119,54 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
         assert!(c.discovery(name).is_some(), "never: {name}");
     }
     most
+}
+
+/// The model forgets a voter's withdrawn round once no pre-vote it
+/// concerns can come, which the runtime cannot know. On the models that
+/// fit both ways, every property comes out the same with and without
+/// forgetting, and no candidate ever sends a pre-vote of a round it
+/// withdrew at that voter.
+#[test]
+fn forgetting_withdrawn_rounds_changes_no_answer() {
+    // The models with late pre-votes and late grants are too large to
+    // search without forgetting.
+    for m in [stall(), probing(), reopened()] {
+        let names: Vec<&'static str> = m.properties().iter().map(|p| p.name).collect();
+        let found = |prune: bool| {
+            let m = WaitsModel {
+                prune,
+                seen: Arc::default(),
+                ..m.clone()
+            };
+            let start = Instant::now();
+            let c = m
+                .clone()
+                .checker()
+                .threads(threads())
+                .spawn_dfs()
+                .report(&mut Progress(Duration::from_secs(30)));
+            eprintln!(
+                "{:?}, forgetting {prune}: {} states ({} unique), {:.1?}",
+                m.reach,
+                c.state_count(),
+                c.unique_state_count(),
+                start.elapsed()
+            );
+            (names.iter())
+                .copied()
+                .filter(|&name| c.discovery(name).is_some())
+                .collect::<Vec<_>>()
+        };
+        let (kept, forgot) = (found(false), found(true));
+        assert_eq!(
+            kept, forgot,
+            "what the search finds changes with forgetting"
+        );
+        assert!(
+            !kept.contains(&WITHDRAWN),
+            "a pre-vote of a withdrawn round went out"
+        );
+    }
 }
 
 /// Candidates that reach too few voters to win make way for one that can:

@@ -173,6 +173,9 @@ pub struct World {
     delays: u8,
     /// Whether a grant held back came.
     pub came_delayed: bool,
+    /// A candidate sent a voter a pre-vote of a round that it had withdrawn
+    /// there already, or an older one.
+    pub late_pre_vote: bool,
 }
 
 /// What one candidate sent: rounds and requests of each kind (pre-vote,
@@ -324,6 +327,10 @@ pub struct WaitsModel {
     pub delays: u8,
     /// What the check saw, shared by every copy of the model.
     pub seen: Arc<Seen>,
+    /// Voters forget a withdrawn round once no pre-vote that it concerns
+    /// can still come. `false` keeps every one, to check that forgetting
+    /// changes no answer.
+    pub prune: bool,
 }
 
 impl WaitsModel {
@@ -342,6 +349,7 @@ impl WaitsModel {
             reopens: 0,
             delays: 0,
             seen: Arc::default(),
+            prune: true,
         }
     }
 
@@ -362,6 +370,7 @@ impl WaitsModel {
             reopens: 0,
             delays: 0,
             seen: Arc::default(),
+            prune: true,
         }
     }
 
@@ -413,6 +422,14 @@ impl WaitsModel {
                     } = r
                     {
                         w.probed.insert((from, round));
+                    }
+                    if let HoldRequest::PreVote { round, .. } = r
+                        && let Some(v) = VOTERS.iter().position(|&v| v == to)
+                        && w.voters[v]
+                            .withdrawn(from)
+                            .is_some_and(|gone| gone >= round)
+                    {
+                        w.late_pre_vote = true;
                     }
                     (to, Msg::Request(r))
                 }
@@ -609,6 +626,7 @@ impl Model for WaitsModel {
             delayed: BTreeMap::new(),
             delays: self.delays,
             came_delayed: false,
+            late_pre_vote: false,
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -789,7 +807,42 @@ impl WaitsModel {
             w.sent > before.sent || (w.sent == before.sent && w.left() < before.left()),
             "{action:?} neither sent a message nor used one up"
         );
+        if self.prune {
+            Self::forget_withdrawn(&mut w);
+        }
         Some(w)
+    }
+
+    /// A voter's withdrawn round matters only to a pre-vote of it or an
+    /// older one that may still come: one on its link, or, while pre-votes
+    /// may still come late, the newest or the older one kept for that. Once
+    /// none may, it is forgotten, which changes no answer and merges states
+    /// that differ only in it.
+    fn forget_withdrawn(w: &mut World) {
+        let World {
+            voters,
+            links,
+            newest,
+            older,
+            lates,
+            ..
+        } = w;
+        for (&id, voter) in VOTERS.iter().zip(voters.iter_mut()) {
+            voter.forget_withdrawn_unless(|from, withdrawn| {
+                let early = |r: &HoldRequest| {
+                    matches!(r, HoldRequest::PreVote { round, .. } if *round <= withdrawn)
+                };
+                let on_link = links.get(&(from, id)).is_some_and(|queue| {
+                    queue
+                        .iter()
+                        .any(|m| matches!(m, Msg::Request(r) if early(r)))
+                });
+                let late = *lates > 0
+                    && (newest.get(&(from, id)).is_some_and(early)
+                        || older.get(&(from, id)).is_some_and(early));
+                on_link || late
+            });
+        }
     }
 
     fn checked(&self) -> Vec<Property<Self>> {
@@ -813,6 +866,10 @@ impl WaitsModel {
             Property::always("the messages stay within the bound", |_, w: &World| {
                 w.sent <= BOUND
             }),
+            Property::always(
+                "no pre-vote goes out of a round withdrawn at its voter",
+                |_, w: &World| !w.late_pre_vote,
+            ),
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1
             }),
