@@ -656,13 +656,16 @@ impl RegisterModel {
     }
 
     /// Whether replica `id` can lose its state: every set in use that holds
-    /// it has enough others that know theirs.
+    /// it has enough others that know theirs. A set a replica promised a
+    /// growth to is in use: the growth's seals may still be on their way,
+    /// also once its client is gone.
     fn spares(&self, w: &World, id: WorkerId) -> bool {
         let mut sets: Vec<Vec<WorkerId>> = Vec::new();
         for n in &w.replicas {
             let d = n.replica.durable();
             sets.push(d.set.clone());
             sets.extend(d.sealed.iter().map(|s| s.to.clone()));
+            sets.extend((!d.moving.is_empty()).then(|| d.moving.clone()));
         }
         for run in w.clients.iter().filter_map(|c| c.running.as_ref()) {
             sets.push(run.op.config().replicas().to_vec());
