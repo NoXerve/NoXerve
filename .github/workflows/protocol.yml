@@ -58,19 +58,19 @@ jobs:
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "4"
-        run: cargo test --release --locked -p noxerve-check --test hold_model -- --nocapture
+        run: cargo test --no-fail-fast --release --locked -p noxerve-check --test hold_model -- --nocapture
       - name: How an attempt for a hold ends, two faults
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "2"
-        run: cargo test --release --locked -p noxerve-check --test votes_model -- --nocapture
+        run: cargo test --no-fail-fast --release --locked -p noxerve-check --test votes_model -- --nocapture
       - name: Candidates that wait, every reach pattern of three candidates and three voters
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_WAITS: all
         # One check at a time: each takes the runner's cores and much of its
         # memory.
-        run: cargo test --release --locked -p noxerve-check --test waits_model -- --nocapture --test-threads=1
+        run: cargo test --no-fail-fast --release --locked -p noxerve-check --test waits_model -- --nocapture --test-threads=1
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:
@@ -82,18 +82,18 @@ jobs:
           cargo test --release --locked -p noxerve-check --test epoch_model --no-run
           while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
           trap "kill $!" EXIT
-          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
+          /usr/bin/time -v cargo test --no-fail-fast --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
       - name: Register model, two faults, 60 million states of random walks each
         if: ${{ matrix.check == 'register model' }}
         env:
           NOXERVE_MODEL_FAULTS: "2"
           NOXERVE_MODEL_STATES: "60000000"
-        run: cargo test --release --locked -p noxerve-check --test register_model -- --nocapture --test-threads 1
+        run: cargo test --no-fail-fast --release --locked -p noxerve-check --test register_model -- --nocapture --test-threads 1
       - name: Bursts of up to 1,000 joining workers, and what reconciliation sends
         if: ${{ matrix.check == 'reconcile model' }}
         env:
           NOXERVE_BURSTS: full
-        run: cargo test --release --locked -p noxerve-replication --test reconcile_bursts --test reconcile_costs -- --nocapture --test-threads 1
+        run: cargo test --no-fail-fast --release --locked -p noxerve-replication --test reconcile_bursts --test reconcile_costs -- --nocapture --test-threads 1
       - name: Reconciliation model, one more fault or write
         if: ${{ matrix.check == 'reconcile model' }}
         env:
@@ -104,24 +104,24 @@ jobs:
           cargo test --release --locked -p noxerve-check --test reconcile_model --no-run
           while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
           trap "kill $!" EXIT
-          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test reconcile_model -- --nocapture --test-threads 1
+          /usr/bin/time -v cargo test --no-fail-fast --release --locked -p noxerve-check --test reconcile_model -- --nocapture --test-threads 1
       - name: Joins, every order of events with a cut link or a crash, and a million random orders
         if: ${{ matrix.check == 'joins' }}
         env:
           NOXERVE_JOIN_SWEEP: full
-        run: cargo test --release --locked -p noxerve-runtime --lib machines::join -- --nocapture --test-threads 1
+        run: cargo test --no-fail-fast --release --locked -p noxerve-runtime --lib machines::join -- --nocapture --test-threads 1
       - name: Calls bus, 20,000 seeds
         if: ${{ matrix.check == 'calls' }}
         run: |
           start=$(( $(date -u +%s) / 86400 * 1000000 ))
           echo "seeds $start..$(( start + 20000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 20000 ))" \
-            cargo test --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
+            cargo test --no-fail-fast --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
       - name: How soon a member that waits suspects a crashed one, up to 3,000 members
         if: ${{ matrix.check == 'suspicions' }}
         env:
           NOXERVE_MEMBERS: "3000"
-        run: cargo test --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
+        run: cargo test --no-fail-fast --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
         run: |
@@ -155,7 +155,7 @@ jobs:
           start=$(( $(date -u +%s) / 86400 * 1000000 + shard * 50000 ))
           echo "seeds $start..$(( start + 50000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 50000 ))" NOXERVE_SIM_FAILED="$PWD/failed-seeds.txt" \
-            cargo test --release --locked -p noxerve-check --test bus seeds_pass -- --nocapture
+            cargo test --no-fail-fast --release --locked -p noxerve-check --test bus seeds_pass -- --nocapture
       - uses: actions/upload-artifact@v4
         if: ${{ failure() && startsWith(matrix.check, 'seeds') }}
         with:

@@ -121,7 +121,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: >
-          cargo test --workspace --locked
+          cargo test --no-fail-fast --workspace --locked
           --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
       # The examples' tests start the example programs as separate
@@ -133,7 +133,7 @@ jobs:
       # does not hide the others' results.
       - name: End-to-end tests of the examples
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p noxerve-example-pair -p noxerve-example-hold -p noxerve-example-host-wasm
+        run: cargo test --no-fail-fast --locked -p noxerve-example-pair -p noxerve-example-hold -p noxerve-example-host-wasm
         timeout-minutes: 10
       # The Python client library: the protocol's vectors, then three
       # workers of examples/local that Python processes call and take a
@@ -190,7 +190,7 @@ jobs:
         run: cargo build --workspace --all-targets --locked
       - name: Tests
         run: >
-          cargo test --workspace --locked
+          cargo test --no-fail-fast --workspace --locked
           --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
 
@@ -217,7 +217,7 @@ jobs:
       # crates/noxerve-sim are not counted.
       - name: Tests under coverage
         run: >
-          cargo llvm-cov --no-report --workspace --locked
+          cargo llvm-cov --no-report --no-fail-fast --workspace --locked
           --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
       - name: Report
@@ -300,7 +300,7 @@ jobs:
       # The SDK is its own workspace (guest side): lint it for wasm32-wasip2,
       # and run its pure-logic tests on the host.
       - run: cargo clippy --workspace --target wasm32-wasip2 --manifest-path crates/noxerve-sdk/Cargo.toml -- -D warnings
-      - run: cargo test --workspace --manifest-path crates/noxerve-sdk/Cargo.toml -- --skip rule_breaking_code_does_not_compile
+      - run: cargo test --no-fail-fast --workspace --manifest-path crates/noxerve-sdk/Cargo.toml -- --skip rule_breaking_code_does_not_compile
       # The rule tests expect rustc's own error text, which changes between
       # Rust releases: they run under the release their expected errors were
       # written for, named in tests/ui/rustc-version, not under stable.
