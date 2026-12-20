@@ -234,7 +234,9 @@ fn a_worker_that_joins_while_the_only_pinner_is_down_is_the_gap_left() {
 
 /// The same gap, with a worker that went down and is up again: until it is
 /// back in the view of the member that admits another, that one is not told
-/// of it. So the rule asks for more than that every other worker is up.
+/// of it. So the rule asks for more than that every other worker is up. The
+/// other one joins, or comes back while it still catches up, which is a
+/// join as well.
 #[test]
 fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
     let rules = Rules {
@@ -242,9 +244,18 @@ fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
         ..IN_TURN
     };
     let way = finds(World::new(), &[2, 1, 3], rules);
-    let back = way.iter().position(|s| matches!(s, Step::Back { .. }));
-    let join = way.iter().rposition(|s| matches!(s, Step::Join { .. }));
-    assert!(back.is_some() && back < join, "{way:#?}");
+    // A worker joins through a member before one that came back is in
+    // that member's view.
+    let early = (0..way.len()).any(|i| {
+        let Step::Back { id: a, .. } = way[i] else {
+            return false;
+        };
+        let mut later = way[i + 1..]
+            .iter()
+            .take_while(|s| !matches!(s, Step::Enter { who, .. } if *who == a));
+        later.any(|s| matches!(s, Step::Join { id, .. } | Step::Back { id, .. } if *id != a))
+    });
+    assert!(early, "{way:#?}");
 }
 
 /// The gap needs the join: if none joins while one is down, or not yet back
