@@ -350,6 +350,10 @@ MODELS = {
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
     "answers-no-later-claim": "waits_model",
+    "attempt-deadline": "hold_model",
+    "keeps-an-asked-epoch": "hold_model",
+    "asks-past-a-kept-epoch": "hold_model",
+    "releases-a-claimed-epoch": "hold_model",
 }
 
 # By name: the test that finds the bug.
@@ -373,8 +377,8 @@ TESTS = {
     "tells-no-heard-member": "hold::tests::waits::a_named_member_that_is_heard_again_is_told_again",
     "attempt-deadline": "hold::tests::votes::a_vote_counts_however_late_it_comes",
     "asks-waiters-again": "hold::tests::stall::a_waiting_candidate_sends_nothing_while_nothing_changes",
-    "asks-past-a-kept-epoch": "hold::tests::a_contender_keeps_its_epoch_for_the_handover_it_asks_for",
-    "keeps-an-asked-epoch": "hold::tests::an_abandoned_attempt_leaves_no_grant_behind",
+    "asks-past-a-kept-epoch": "hold::tests::votes::a_successor_behind_asks_for_the_epoch_kept_for_it_and_lets_it_go",
+    "keeps-an-asked-epoch": "hold::tests::a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it",
     "releases-a-claimed-epoch": "hold::tests::a_contender_keeps_its_epoch_for_the_handover_it_asks_for",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
@@ -391,6 +395,10 @@ SEEDED = [
     "ballot-without-operation",
     "largest-epoch-for-value",
     "tells-no-heard-member",
+    "attempt-deadline",
+    "keeps-an-asked-epoch",
+    "asks-past-a-kept-epoch",
+    "releases-a-claimed-epoch",
 ]
 
 SWITCH = '''
