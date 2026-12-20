@@ -73,6 +73,11 @@
 //! report that no way took a request at its word: the candidate counts the
 //! voter, which answered or is back, out of reach, and with 10 the only
 //! candidate that reaches a quorum, it never asks again.
+//!
+//! The rule that a voter that comes back while the candidate releases or
+//! holds counts in reach again (planted as `reach-forgets-a-voter-back`)
+//! is found only by its unit test: the model's links never change, so no
+//! voter is out of reach for a while and then back.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
