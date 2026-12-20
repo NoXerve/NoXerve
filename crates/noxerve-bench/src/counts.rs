@@ -127,6 +127,10 @@ impl Counts {
                         entry["at most"] = most.into();
                         entry["from"] = from.into();
                     }
+                    Bound::AtMostUpTo(most, to) => {
+                        entry["at most"] = most.into();
+                        entry["to"] = to.into();
+                    }
                 }
                 if let Some(known) = &d.known {
                     entry["known"] = known.clone().into();
@@ -164,10 +168,11 @@ fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
             Ok(Declared {
                 cost: text(v, "cost")?,
                 metric: text(v, "metric")?,
-                bound: match (v["at most"].as_f64(), v["from"].as_u64()) {
-                    (Some(most), Some(from)) => Bound::AtMostFrom(most, from),
-                    (Some(most), None) => Bound::AtMost(most),
-                    (None, _) => Bound::Grows(Growth::named(&text(v, "grows")?)?),
+                bound: match (v["at most"].as_f64(), v["from"].as_u64(), v["to"].as_u64()) {
+                    (Some(most), Some(from), _) => Bound::AtMostFrom(most, from),
+                    (Some(most), None, Some(to)) => Bound::AtMostUpTo(most, to),
+                    (Some(most), None, None) => Bound::AtMost(most),
+                    (None, ..) => Bound::Grows(Growth::named(&text(v, "grows")?)?),
                 },
                 why: text(v, "why")?,
                 known: v["known"].as_str().map(str::to_string),

@@ -88,6 +88,9 @@ pub enum Bound {
     /// To be at most this in groups of at least so many workers. Smaller
     /// groups are measured and shown, but not held to it.
     AtMostFrom(f64, u64),
+    /// To be at most this in groups of at most so many workers. Larger
+    /// groups are measured and shown, but not held to it.
+    AtMostUpTo(f64, u64),
 }
 
 impl fmt::Display for Bound {
@@ -96,6 +99,7 @@ impl fmt::Display for Bound {
             Bound::Grows(g) => g.fmt(f),
             Bound::AtMost(most) => write!(f, "at most {most}"),
             Bound::AtMostFrom(most, from) => write!(f, "at most {most} from {from} workers"),
+            Bound::AtMostUpTo(most, to) => write!(f, "at most {most} up to {to} workers"),
         }
     }
 }
@@ -125,16 +129,17 @@ pub fn excesses(series: &Series, bound: Bound, tolerance: f64) -> Option<Vec<Exc
         }
     };
     match bound {
-        Bound::AtMost(_) | Bound::AtMostFrom(..) => {
-            let (most, from) = match bound {
-                Bound::AtMostFrom(most, from) => (most, from),
-                Bound::AtMost(most) => (most, 0),
+        Bound::AtMost(_) | Bound::AtMostFrom(..) | Bound::AtMostUpTo(..) => {
+            let (most, sizes) = match bound {
+                Bound::AtMostFrom(most, from) => (most, from..=u64::MAX),
+                Bound::AtMostUpTo(most, to) => (most, 0..=to),
+                Bound::AtMost(most) => (most, 0..=u64::MAX),
                 Bound::Grows(_) => unreachable!(),
             };
             // Nothing measured where the limit holds: nothing to say.
-            series.range(from..).next()?;
+            series.range(sizes.clone()).next()?;
             // A limit holds as it is stated.
-            let above = series.range(from..).filter(|&(_, &c)| c > most);
+            let above = series.range(sizes).filter(|&(_, &c)| c > most);
             return Some(
                 above
                     .map(|(&size, &measured)| Excess {
@@ -248,6 +253,10 @@ mod tests {
         let from = |from| excesses(&cost, Bound::AtMostFrom(2.0, from), 0.05).unwrap();
         assert_eq!(from(30).len(), 1);
         assert_eq!(from(4), from(30));
+        let up_to = |to| excesses(&cost, Bound::AtMostUpTo(2.0, to), 0.05);
+        assert_eq!(up_to(3), Some(vec![]), "only 3 is held to it");
+        assert_eq!(up_to(30).unwrap().len(), 1);
+        assert_eq!(up_to(2), None, "nothing measured up to 2");
         assert_eq!(
             excesses(
                 &[(3, 9.0), (30, 1.0)].into(),

@@ -893,6 +893,19 @@ enum Answer {
 /// directory that keeps it in the older place, `leases/`, has it moved
 /// first, so that the voter never starts from nothing while its state
 /// exists.
+/// The number of voters that a hold chooses by default in a view of `n`
+/// workers: `min(5, n)`, made odd.
+pub(crate) const fn default_voters(n: usize) -> usize {
+    let k = if n < 1 {
+        1
+    } else if n > 5 {
+        5
+    } else {
+        n
+    };
+    if k % 2 == 0 { k - 1 } else { k }
+}
+
 fn voter_file(data_dir: &StoragePath, name: &str) -> std::io::Result<StoragePath> {
     let file = data_dir.join("holds").join(hex(name.as_bytes()));
     let older = data_dir.join("leases").join(hex(name.as_bytes()));
@@ -1234,13 +1247,7 @@ impl HoldRt {
         let ranked = self.ranked(mesh);
         if st.voters.is_none() && st.contends() && self.settled(mesh) {
             let n = ranked.order.len();
-            let k = match self.options.voters {
-                Some(k) => k,
-                None => {
-                    let k = n.clamp(1, 5);
-                    if k.is_multiple_of(2) { k - 1 } else { k }
-                }
-            };
+            let k = self.options.voters.unwrap_or(default_voters(n));
             if n >= k {
                 let mut set: Vec<WorkerId> = ranked.order.iter().copied().take(k).collect();
                 set.sort_unstable();
