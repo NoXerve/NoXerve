@@ -35,10 +35,16 @@ on:
         description: Also count 1,000 workers
         type: boolean
         default: false
+      planted:
+        description: >-
+          A bug of crates/noxerve-check/plants.py to plant, to see which
+          counts it moves; the check then fails as the counts moved
+        type: string
+        default: ""
 
 # A newer push to the same branch cancels the run it replaces.
 concurrency:
-  group: costs-${{ github.ref }}
+  group: costs-${{ github.ref }}-${{ inputs.planted }}
   cancel-in-progress: true
 
 permissions:
@@ -69,7 +75,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: costs
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name != 'pull_request' && inputs.planted == '' }}
+      - name: Plant
+        if: ${{ inputs.planted != '' }}
+        env:
+          PLANTED: ${{ inputs.planted }}
+        run: |
+          python3 crates/noxerve-check/plants.py --plant "$PLANTED"
+          echo "NOXERVE_PLANTED=$PLANTED" >> "$GITHUB_ENV"
       - name: Build
         run: cargo test --release --locked -p noxerve-runtime --lib --no-run
       - name: Count
