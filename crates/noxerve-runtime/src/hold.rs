@@ -669,6 +669,13 @@ impl Hold {
         self.give_up(Some(successor)).await
     }
 
+    /// Whether a link to `worker` told this worker its lifetime: a
+    /// [`handover`](Self::handover) to it can go.
+    #[cfg(test)]
+    pub(crate) fn knows(&self, worker: WorkerId) -> bool {
+        self.rt.lock().lifetimes.contains_key(&worker)
+    }
+
     /// Whether an attempt for the hold is under way.
     #[cfg(test)]
     pub(crate) fn attempts(&self) -> bool {

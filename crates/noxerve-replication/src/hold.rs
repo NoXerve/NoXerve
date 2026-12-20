@@ -1542,7 +1542,9 @@ impl HoldCandidate {
     /// ([`voter_keys`](Self::voter_keys)), and count toward nothing else.
     /// Not while an attempt is under way: its own answers show the keys,
     /// and a pre-vote of another round would take the place of the
-    /// attempt's at a voter where it waits.
+    /// attempt's at a voter where it waits. Each pre-vote is withdrawn as
+    /// soon as it is sent: the voter answers it first, and it waits
+    /// nowhere, as a voter would name a worker that does not want the hold.
     pub fn probe(&mut self) -> Vec<Output> {
         if self.is_attempting() {
             return Vec::new();
@@ -1552,11 +1554,15 @@ impl HoldCandidate {
             round,
             version: self.version,
         };
-        self.config
-            .voters
-            .iter()
-            .filter(|v| !self.keys.contains_key(v))
-            .map(|&v| Output::Request(v, request.clone()))
+        let voters = self.config.voters.iter();
+        let unknown = voters.filter(|v| !self.keys.contains_key(v));
+        unknown
+            .flat_map(|&v| {
+                [
+                    Output::Request(v, request.clone()),
+                    Output::Withdraw(v, round),
+                ]
+            })
             .collect()
     }
 

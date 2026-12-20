@@ -126,11 +126,43 @@ fn a_better_ranked_member_is_named_at_once() {
 #[test]
 fn an_attempt_under_way_sends_no_probe() {
     let mut c = HoldCandidate::new(10, 1, HoldConfig::new([1, 2, 3]).unwrap(), 1);
-    assert_eq!(c.probe().len(), 3, "idle, it knows no key");
+    let asks = |out: Vec<Output>| {
+        out.iter()
+            .filter(|o| matches!(o, Output::Request(..)))
+            .count()
+    };
+    assert_eq!(asks(c.probe()), 3, "idle, it knows no key");
     let asked = c.resume();
     assert_eq!(asked.len(), 3);
     assert!(c.is_attempting());
     assert!(c.probe().is_empty());
+}
+
+/// A worker that only asks for the voters' keys, while another one holds,
+/// leaves no pre-vote waiting: once the holder lets go, no voter names the
+/// worker, which does not want the hold, in the place of one that does.
+#[test]
+fn a_probe_waits_at_no_voter() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    assert_eq!(w.holders().len(), 1);
+    let mut c = HoldCandidate::new(10, 1, config(), 0);
+    let out = c.probe();
+    w.cands.insert(10, c);
+    w.run(10, out);
+    assert_eq!(
+        w.cands[&10].voter_keys().len(),
+        3,
+        "the answers show the keys"
+    );
+    for v in w.voters.values() {
+        assert_eq!(v.waiting().count(), 0);
+    }
+    let out = w.cands.get_mut(&20).unwrap().release();
+    w.run(20, out);
+    for v in w.voters.values() {
+        assert_eq!(v.named(), None);
+    }
 }
 
 /// A voter that was down when a holder let go keeps the epoch for it. When
