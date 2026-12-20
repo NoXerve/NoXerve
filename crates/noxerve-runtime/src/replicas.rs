@@ -1397,7 +1397,7 @@ impl Replicas {
                 }
                 outcome => {
                     self.completed(&k, &set, running.epoch());
-                    self.used_on(mesh, &k, &set).await;
+                    self.used_on(mesh, &k, &set, running.grown_from()).await;
                     return Ok(outcome);
                 }
             }
