@@ -1180,7 +1180,7 @@ impl WorkerBuilder {
                 } else {
                     self.founding
                 },
-                addrs: std::mem::take(&mut self.join),
+                addrs: self.join.clone(),
                 draw,
             },
             taken,
@@ -1219,8 +1219,16 @@ impl WorkerBuilder {
         // gives it the group's seed.
         let Joined { taken, through } = door.joined().await?;
         let incarnation = taken.get();
+        // The member that admitted it first, then every other address it was
+        // given: if that member goes down before it sends the list of
+        // members, the join goes on through another as soon as its address
+        // is unreachable.
         let (seeds, admitted) = match through {
-            Some((addr, answer)) => (vec![addr], Some(answer)),
+            Some((addr, answer)) => {
+                let others = self.join.iter().filter(|a| **a != addr).cloned();
+                let seeds = std::iter::once(addr.clone()).chain(others).collect();
+                (seeds, Some(answer))
+            }
             None => (Vec::new(), None),
         };
         let seed = match (&admitted, self.seed.take()) {
@@ -1325,15 +1333,24 @@ impl WorkerBuilder {
         if !fresh && mesh.holds.values().any(|h| h.lost_pin()) {
             mesh.state.started_empty()?;
         }
-        let restored = mesh.state.take_restored();
+        let mut restored = mesh.state.take_restored();
         let catching_up = restored.catching_up;
+        let asking = std::mem::take(&mut restored.asking);
         mesh.restore_pins(restored);
         if catching_up {
-            // One that joins nobody asks every worker it has heard of.
-            let others = match &admitted {
+            // One that joins nobody asks every worker it has heard of. One
+            // that did not catch up in an earlier start asks whom that
+            // start asked too: one of them may be the only one that knows a
+            // key's set, also if it is down now and its admission lists it
+            // no more. That list is stored before the first question.
+            let mut others = match &admitted {
                 Some(_) => listed,
                 None => starts.workers(),
             };
+            others.extend(asking.iter().filter(|w| **w != me));
+            others.sort_unstable();
+            others.dedup();
+            mesh.state.store_asking(&others)?;
             crate::replicas::Replicas::catch_up(&mesh, &others);
         } else {
             mesh.state.resolve_all(&mesh);
