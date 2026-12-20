@@ -403,8 +403,8 @@ fn grown(seeds: std::ops::Range<u64>, n: u64, crashes: bool, plant: Plant) -> Ve
     swept(seeds, n, crashes, plant).0
 }
 
-/// The runs of [`grown`] that went wrong, and those that split in the one
-/// shape of protocol item 26, case 1, without a planted bug.
+/// The runs of [`grown`] that went wrong, and those that split in one of
+/// the two shapes of protocol item 26, case 1, without a planted bug.
 fn swept(
     seeds: std::ops::Range<u64>,
     n: u64,
@@ -436,7 +436,7 @@ fn swept(
 }
 
 /// Every size of a sweep, also once one went wrong: what went wrong, by
-/// size, and per size the runs of the shape of item 26, case 1.
+/// size, and per size the runs of the shapes of item 26, case 1.
 fn sizes(seeds: std::ops::Range<u64>, crashes: bool) -> Vec<(u64, Vec<(u64, String)>)> {
     let mut wrong = Vec::new();
     for n in [2, 3, 5] {
@@ -549,11 +549,29 @@ fn joiners_that_do_not_hear_of_each_other_pin_two_sets() {
 /// down for good. The second had not caught up when it crashed, comes back
 /// knowing nothing of 2, and uses [1, 2, 3] with 1: protocol item 26,
 /// case 1, which the agreed stem set closes. The sweeps count this shape,
-/// and only this one, apart.
+/// and the set of one alone (below), apart.
 #[test]
 fn a_joiner_that_comes_back_knowing_nothing_of_a_set_of_one_pins_a_second() {
     let end = ended(208_071_005, 3, true, Plant::None).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
+}
+
+/// Case 1 with a set of one alone: voter 1 pins [1, 2, 3] while 2 and 3
+/// are down or catching up, and 3 uses [3] while 2 is. In seed 208078591
+/// voters 1 and 3 pin [1, 2, 3] while 2 is down or catching up, and 2 uses
+/// [2]: the two sets each hold epoch 1. Both count apart, as item 26; had
+/// the member of the set of one been there as the other set was pinned,
+/// the split would count as one.
+#[test]
+fn a_set_of_one_beside_a_set_pinned_while_its_member_was_away_is_case_1() {
+    for (seed, m) in [(208_077_316, 3), (208_078_591, 2)] {
+        let mut bus = ended(seed, 3, true, Plant::None);
+        let end = bus.end();
+        assert!(matches!(end, End::Item26(_)), "{seed}: {end:?}");
+        bus.place_at_pins(m);
+        let end = bus.end();
+        assert!(matches!(end, End::Split(_)), "{seed}: {end:?}");
+    }
 }
 
 /// A worker started again joins through a member whose view still lists

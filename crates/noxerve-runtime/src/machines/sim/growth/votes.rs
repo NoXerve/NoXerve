@@ -52,6 +52,9 @@ pub(in crate::machines::sim) struct Vote {
     back: Option<BTreeSet<WorkerId>>,
     /// The sets it held since, each with the workers down then.
     late: Vec<(Vec<WorkerId>, BTreeSet<WorkerId>)>,
+    /// Each first set its voter pinned on a request: the bus time, the
+    /// set, and the workers down or catching up then.
+    pinned: Vec<(u64, Vec<WorkerId>, BTreeSet<WorkerId>)>,
     /// The candidate's attempt under way, in one start.
     attempt: Option<Attempt>,
     /// Its program was told it cannot use the object while its own voter
@@ -84,6 +87,7 @@ impl Vote {
             moves: self.moves.clone(),
             back,
             late: self.late.clone(),
+            pinned: self.pinned.clone(),
             mistold: self.mistold.clone(),
             ..Self::default()
         }
@@ -137,10 +141,12 @@ pub(in crate::machines::sim) enum End {
     Whole,
     /// Two holders of one epoch, or sets of two first sets held on.
     Split(String),
-    /// Two first sets held on, in the one shape of protocol.md, section
+    /// Two first sets held on, in the two shapes of protocol.md, section
     /// 13, item 26, case 1, which the agreed stem set closes: one held only
     /// by workers that were down when a worker held the other, which had
-    /// come back while it had not caught up, and had known nothing of them.
+    /// come back while it had not caught up, and had known nothing of them;
+    /// or a set of one, {m}, held by m alone, beside a set every voter of
+    /// which pinned it while m was down or catching up.
     Item26(String),
     /// A worker never used it, for a reason its program is told.
     Told(String),
@@ -254,6 +260,8 @@ impl Bus {
         if !set.contains(&to) {
             return;
         }
+        let absent = self.absent();
+        let now = self.now;
         let w = self.workers.get_mut(&to).expect("a worker");
         // A worker that used the object on a set knows a majority granted
         // it: while its voter is pinned to nothing, it names that set and
@@ -274,6 +282,7 @@ impl Bus {
             if w.chosen.is_none() && fits && !refused {
                 w.chosen = Some(set.clone());
                 w.vote.from = None;
+                w.vote.pinned.push((now, set.clone(), absent));
             }
             let v = &mut w.vote;
             match (&w.chosen, &v.from) {
@@ -547,6 +556,26 @@ impl Bus {
         }
     }
 
+    /// As if worker `m` had been up and caught up whenever a voter pinned a
+    /// set on a request.
+    #[cfg(test)]
+    pub(in crate::machines::sim) fn place_at_pins(&mut self, m: WorkerId) {
+        for w in self.workers.values_mut() {
+            for (_, _, absent) in &mut w.vote.pinned {
+                absent.remove(&m);
+            }
+        }
+    }
+
+    /// The workers down or catching up.
+    fn absent(&self) -> BTreeSet<WorkerId> {
+        let absent = |x: &&super::Worker| !x.up || x.pins().is_catching_up();
+        (self.workers.iter())
+            .filter(|(_, x)| absent(x))
+            .map(|(&x, _)| x)
+            .collect()
+    }
+
     /// How the run ended: by the laws, and else whether every worker used
     /// the object, or one waits, and for what.
     pub(in crate::machines::sim) fn end(&self) -> End {
@@ -604,7 +633,26 @@ impl Bus {
                                     .any(|(s, down)| first(s) == *other && only.is_subset(down))
                         })
                 });
-            return if item_26 {
+            // Or a set of one, {m}, beside a set that every voter pinned
+            // on a request while m was down or catching up: m could name
+            // its set to none of them (case 1, the set of one).
+            let set_of_one = firsts.len() == 2
+                && apart
+                && firsts.iter().any(|one| {
+                    let [m] = one[..] else {
+                        return false;
+                    };
+                    let other = firsts.iter().find(|y| *y != one).expect("two sets");
+                    let mut pins = (self.workers.values())
+                        .flat_map(|w| &w.vote.pinned)
+                        .filter(|(_, s, _)| first(s) == *other)
+                        .peekable();
+                    other.contains(&m)
+                        && of(one) == BTreeSet::from([m])
+                        && pins.peek().is_some()
+                        && pins.all(|(_, _, absent)| absent.contains(&m))
+                });
+            return if item_26 || set_of_one {
                 End::Item26(why)
             } else {
                 End::Split(why)
