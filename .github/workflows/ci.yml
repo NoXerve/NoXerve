@@ -130,6 +130,11 @@ jobs:
           --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
           ${{ runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
+      # Here only their test that holds one seed of each bus and one model to
+      # fixed values runs; on Linux it runs with the others.
+      - name: Protocol checks, the same runs on every OS
+        if: ${{ runner.os != 'Linux' }}
+        run: cargo test --locked -p noxerve-check --test everywhere
       # The examples' tests start the example programs as separate
       # processes, pair them over QUIC and drive them with the client
       # library: two workers, three that contend for a hold while
