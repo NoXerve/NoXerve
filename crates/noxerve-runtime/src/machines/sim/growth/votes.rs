@@ -52,6 +52,13 @@ pub(in crate::machines::sim) struct Vote {
     back: Option<BTreeSet<WorkerId>>,
     /// The sets it held since, each with the workers down then.
     late: Vec<(Vec<WorkerId>, BTreeSet<WorkerId>)>,
+    /// The voters an attempt under way asks, in one start: those of the
+    /// set it began with (planted bug [`Plant::StaleAttempt`]).
+    stale: Option<Vec<WorkerId>>,
+    /// Its program was told it cannot use the object while its own voter
+    /// was still pinned to the set: the voter drops it on the same
+    /// answers, and no person need force anything (rule 7).
+    pub(in crate::machines::sim) mistold: Option<String>,
 }
 
 impl Vote {
@@ -78,6 +85,7 @@ impl Vote {
             moves: self.moves.clone(),
             back,
             late: self.late.clone(),
+            mistold: self.mistold.clone(),
             ..Self::default()
         }
     }
@@ -124,6 +132,9 @@ pub(in crate::machines::sim) enum End {
     Known(String),
     /// A worker never used it, and nothing tells why.
     Untold(String),
+    /// A program was told it cannot use the object until a person forces
+    /// it, while its own voter was still pinned to the set it asked.
+    Mistold(String),
 }
 
 impl Bus {
@@ -147,12 +158,18 @@ impl Bus {
         let w = self.workers.get_mut(&id).expect("a worker");
         if w.asking.0 != set {
             w.vote.elsewhere.clear();
+            // The planted bug keeps asking the voters of the set the
+            // attempt began with, under the new set's name.
+            if self.plant == Plant::StaleAttempt && !w.asking.0.is_empty() {
+                w.vote.stale.get_or_insert_with(|| w.asking.0.clone());
+            }
         }
         w.vote.epoch = w.vote.highest + 1;
         w.vote.highest = w.vote.epoch;
         w.asking = (set.clone(), BTreeSet::new());
         let epoch = w.vote.epoch;
-        for &to in &set {
+        let voters = w.vote.stale.clone().unwrap_or_else(|| set.clone());
+        for &to in &voters {
             for _ in 0..self.copies() {
                 let delay = self.rng.below(30);
                 let set = set.clone();
@@ -201,6 +218,10 @@ impl Bus {
     ) {
         let (salt, plant) = (self.salt, self.plant);
         if !self.workers[&to].up || self.workers[&to].pins().is_catching_up() {
+            return;
+        }
+        // A request names the set: a worker not in it is no voter of it.
+        if !set.contains(&to) {
             return;
         }
         let w = self.workers.get_mut(&to).expect("a worker");
@@ -344,6 +365,15 @@ impl Bus {
                 }
             }
         }
+        // The program is told as the refusal is counted, before its voter
+        // drops the set on the same answers, as the runtime does.
+        if self.first_sets(to) && self.workers[&to].chosen.as_ref() == Some(&set) {
+            let w = self.workers.get_mut(&to).expect("a worker");
+            w.vote
+                .mistold
+                .get_or_insert(format!("worker {to} told while pinned to {set:?}"));
+        }
+        let w = self.workers.get_mut(&to).expect("a worker");
         // A majority of its voter's first set is pinned to other first
         // sets, none of which ever pins this one: no majority of it ever
         // granted, nor ever will. The voter drops it (rule 7).
@@ -354,7 +384,6 @@ impl Bus {
                 w.vote.refused.insert(set.clone());
                 w.vote.drops += 1;
                 w.vote.elsewhere.clear();
-                w.vote.refusing.clear();
             }
         }
         // A set a voter named is dead, and its own voter is free: it
@@ -478,6 +507,9 @@ impl Bus {
     /// How the run ended: by the laws, and else whether every worker used
     /// the object, or one waits, and for what.
     pub(in crate::machines::sim) fn end(&self) -> End {
+        if let Some(why) = self.workers.values().find_map(|w| w.vote.mistold.clone()) {
+            return End::Mistold(why);
+        }
         let mut holders: BTreeMap<u64, BTreeSet<(WorkerId, &Vec<WorkerId>)>> = BTreeMap::new();
         let mut grew: BTreeMap<&Vec<WorkerId>, &Vec<WorkerId>> = BTreeMap::new();
         for (&id, w) in &self.workers {
@@ -584,7 +616,14 @@ impl Bus {
         };
         let _ = instead;
         let stuck = set.len() - refusers.len() <= set.len() / 2;
-        stuck && w.vote.refused.contains(set)
+        // Its own voter pinned to the set drops it on the same answers;
+        // the planted bug tells all the same.
+        let pinned = w.chosen.as_ref() == Some(set);
+        let told = match self.plant {
+            Plant::TellWhilePinned => pinned || w.vote.refused.contains(set),
+            _ => !pinned && w.vote.refuses(set),
+        };
+        stuck && told
     }
 
     /// The most first pins one voter dropped.
