@@ -379,7 +379,18 @@ impl Bus {
 /// law, or in which a worker never could use the object without a told
 /// reason: all of them, or the first one if a bug is planted.
 fn grown(seeds: std::ops::Range<u64>, n: u64, crashes: bool, plant: Plant) -> Vec<(u64, String)> {
-    let mut wrong = Vec::new();
+    swept(seeds, n, crashes, plant).0
+}
+
+/// The runs of [`grown`] that went wrong, and those that split in the one
+/// shape of protocol item 26, case 1, without a planted bug.
+fn swept(
+    seeds: std::ops::Range<u64>,
+    n: u64,
+    crashes: bool,
+    plant: Plant,
+) -> (Vec<(u64, String)>, Vec<u64>) {
+    let (mut wrong, mut item_26) = (Vec::new(), Vec::new());
     // `NOXERVE_SIM_SEEDS` runs more of them, from `NOXERVE_SIM_FIRST` on.
     let number = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
     let seeds = match number("NOXERVE_SIM_SEEDS") {
@@ -390,11 +401,32 @@ fn grown(seeds: std::ops::Range<u64>, n: u64, crashes: bool, plant: Plant) -> Ve
         _ => seeds,
     };
     for seed in seeds {
-        if let Some(used) = run_one(seed, n, crashes, plant) {
+        let end = ended(seed, n, crashes, plant).end();
+        if plant == Plant::None && matches!(end, End::Item26(_)) {
+            item_26.push(seed);
+        } else if let Some(used) = wrong_end(end, plant) {
             wrong.push((seed, used));
             if plant != Plant::None {
                 break;
             }
+        }
+    }
+    (wrong, item_26)
+}
+
+/// Every size of a sweep, also once one went wrong: what went wrong, by
+/// size, and per size the runs of the shape of item 26, case 1.
+fn sizes(seeds: std::ops::Range<u64>, crashes: bool) -> Vec<(u64, Vec<(u64, String)>)> {
+    let mut wrong = Vec::new();
+    for n in [2, 3, 5] {
+        let (bad, item_26) = swept(seeds.clone(), n, crashes, Plant::None);
+        println!(
+            "{n} workers: wrong {}, known, item 26 {} {item_26:?}",
+            bad.len(),
+            item_26.len()
+        );
+        if !bad.is_empty() {
+            wrong.push((n, bad));
         }
     }
     wrong
@@ -419,8 +451,13 @@ fn ended(seed: u64, n: u64, crashes: bool, plant: Plant) -> Bus {
 /// its program is told. A bug planted that only stalls is found by such a
 /// wait, one that splits by a broken law.
 fn run_one(seed: u64, n: u64, crashes: bool, plant: Plant) -> Option<String> {
-    match ended(seed, n, crashes, plant).end() {
-        End::Split(why) => Some(why),
+    wrong_end(ended(seed, n, crashes, plant).end(), plant)
+}
+
+/// What is wrong with a run that ended so, if anything.
+fn wrong_end(end: End, plant: Plant) -> Option<String> {
+    match end {
+        End::Split(why) | End::Item26(why) => Some(why),
         End::Untold(why) if plant == Plant::None => Some(why),
         End::Told(why) | End::Untold(why) if plant == Plant::KeepDeadPin => Some(why),
         _ => None,
@@ -434,9 +471,7 @@ fn run_one(seed: u64, n: u64, crashes: bool, plant: Plant) -> Option<String> {
 /// set.
 #[test]
 fn a_group_that_grows_pins_one_set() {
-    for n in [2, 3, 5] {
-        assert_eq!(grown(0..30, n, false, Plant::None), [], "{n} workers");
-    }
+    assert_eq!(sizes(0..30, false), []);
 }
 
 /// In one seed a worker catches up late. In two, a worker caught up through
@@ -456,9 +491,7 @@ fn a_worker_whose_member_went_down_enters_once_it_is_back() {
 /// used the object waits for it, for a reason its program is told.
 #[test]
 fn a_group_that_grows_through_crashes_pins_one_set() {
-    for n in [2, 3, 5] {
-        assert_eq!(grown(0..20, n, true, Plant::None), [], "{n} workers");
-    }
+    assert_eq!(sizes(0..20, true), []);
 }
 
 /// Without that rule, a worker joins while the only worker pinned to a set
@@ -487,6 +520,19 @@ fn a_worker_that_forgets_its_asker_pins_a_second_set() {
 #[test]
 fn joiners_that_do_not_hear_of_each_other_pin_two_sets() {
     assert!(!grown(0..80, 3, true, Plant::NameNobody).is_empty());
+}
+
+/// Two workers join at once, and the one that admitted them goes down
+/// before it gave the second the first one's address. The first settles
+/// on a universe without the second and uses a set of one, [2], then goes
+/// down for good. The second had not caught up when it crashed, comes back
+/// knowing nothing of 2, and uses [1, 2, 3] with 1: protocol item 26,
+/// case 1, which the agreed stem set closes. The sweeps count this shape,
+/// and only this one, apart.
+#[test]
+fn a_joiner_that_comes_back_knowing_nothing_of_a_set_of_one_pins_a_second() {
+    let end = ended(208_071_005, 3, true, Plant::None).end();
+    assert!(matches!(end, End::Item26(_)), "{end:?}");
 }
 
 /// A worker started again joins through a member whose view still lists
@@ -548,6 +594,7 @@ fn growth_counts() {
     let runs = (2..=5).flat_map(|n| plants.map(|p| (n, p)));
     for (n, plant) in runs.chain([(7, Plant::None), (9, Plant::None)]) {
         let (mut split, mut told, mut known, mut untold) = (Vec::new(), 0, Vec::new(), Vec::new());
+        let mut item_26 = Vec::new();
         let mut dropped = 0;
         for seed in seeds.clone() {
             let bus = ended(seed, n, true, plant);
@@ -555,15 +602,18 @@ fn growth_counts() {
             match bus.end() {
                 End::Whole => {}
                 End::Split(_) => split.push(seed),
+                End::Item26(_) => item_26.push(seed),
                 End::Told(_) => told += 1,
                 End::Known(_) => known.push(seed),
                 End::Untold(_) => untold.push(seed),
             }
         }
         println!(
-            "COUNTS n {n} {plant:?}: split {} {split:?} told {told} untold, known (#172) {} \
-             {known:?} untold {} {untold:?}, runs with a dropped pin {dropped}",
+            "COUNTS n {n} {plant:?}: split {} {split:?} split, known (item 26) {} {item_26:?} \
+             told {told} untold, known (#172) {} {known:?} untold {} {untold:?}, runs with a \
+             dropped pin {dropped}",
             split.len(),
+            item_26.len(),
             known.len(),
             untold.len()
         );

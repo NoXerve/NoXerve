@@ -46,6 +46,12 @@ pub(in crate::machines::sim) struct Vote {
     held: Vec<(u64, Vec<WorkerId>)>,
     /// The moves it made, each from a set to a larger one.
     moves: Vec<(Vec<WorkerId>, Vec<WorkerId>)>,
+    /// If it came back while it had not caught up: the workers its earlier
+    /// starts stored or asked. One it knew nothing of was no part of its
+    /// catch-up.
+    back: Option<BTreeSet<WorkerId>>,
+    /// The sets it held since, each with the workers down then.
+    late: Vec<(Vec<WorkerId>, BTreeSet<WorkerId>)>,
 }
 
 impl Vote {
@@ -55,7 +61,13 @@ impl Vote {
     }
 
     /// The vote after a restart: the voter's state and what the run saw.
-    pub(in crate::machines::sim) fn restarted(&self) -> Self {
+    /// `back` gives the workers the earlier starts stored or asked, if it
+    /// had not caught up.
+    pub(in crate::machines::sim) fn restarted(&self, back: Option<BTreeSet<WorkerId>>) -> Self {
+        let back = match (&self.back, back) {
+            (Some(was), Some(now)) => Some(was | &now),
+            (was, now) => now.or_else(|| was.clone()),
+        };
         Self {
             from: self.from.clone(),
             promised: self.promised,
@@ -64,6 +76,8 @@ impl Vote {
             drops: self.drops,
             held: self.held.clone(),
             moves: self.moves.clone(),
+            back,
+            late: self.late.clone(),
             ..Self::default()
         }
     }
@@ -97,6 +111,11 @@ pub(in crate::machines::sim) enum End {
     Whole,
     /// Two holders of one epoch, or sets of two first sets held on.
     Split(String),
+    /// Two first sets held on, in the one shape of protocol.md, section
+    /// 13, item 26, case 1, which the agreed stem set closes: one held only
+    /// by workers that were down when a worker held the other, which had
+    /// come back while it had not caught up, and had known nothing of them.
+    Item26(String),
     /// A worker never used it, for a reason its program is told.
     Told(String),
     /// A worker never used it, and nothing tells why: its first view
@@ -327,9 +346,14 @@ impl Bus {
     /// members pinned to the set learn it is certified, and the holder
     /// moves it to a larger set if placement gives one.
     fn hold(&mut self, id: WorkerId, set: Vec<WorkerId>, epoch: u64) {
+        let down = (self.workers.iter()).filter(|(_, x)| !x.up);
+        let down: BTreeSet<WorkerId> = down.map(|(&x, _)| x).collect();
         let w = self.workers.get_mut(&id).expect("a worker");
         w.used = Some(set.clone());
         w.vote.held.push((epoch, set.clone()));
+        if w.vote.back.is_some() {
+            w.vote.late.push((set.clone(), down));
+        }
         w.vote.certified = Some(set.clone());
         for x in self.workers.values_mut() {
             if x.up && (x.chosen.as_ref() == Some(&set) || x.asking.0 == set) {
@@ -436,7 +460,40 @@ impl Bus {
             .collect();
         let twice: Vec<_> = holders.iter().filter(|(_, h)| h.len() > 1).collect();
         if firsts.len() > 1 || !twice.is_empty() {
-            return End::Split(format!("first sets {firsts:?}, epochs {twice:?}"));
+            let why = format!("first sets {firsts:?}, epochs {twice:?}");
+            // The holders of each first set.
+            let of = |f: &Vec<WorkerId>| -> BTreeSet<WorkerId> {
+                let held = |(_, s): &&(WorkerId, &Vec<WorkerId>)| first(s) == *f;
+                (holders.values().flatten())
+                    .filter(held)
+                    .map(|(w, _)| *w)
+                    .collect()
+            };
+            // Each epoch held twice is held on the two first sets.
+            let apart = twice.iter().all(|(_, h)| {
+                let sets: BTreeSet<_> = h.iter().map(|(_, s)| first(s)).collect();
+                sets.len() == h.len()
+            });
+            let item_26 = firsts.len() == 2
+                && apart
+                && firsts.iter().any(|x| {
+                    let only = of(x);
+                    let other = firsts.iter().find(|y| *y != x).expect("two sets");
+                    only.is_disjoint(&of(other))
+                        && (self.workers.values()).any(|w| {
+                            let knew = w.vote.back.as_ref();
+                            let late = w.vote.late.iter();
+                            knew.is_some_and(|k| k.is_disjoint(&only))
+                                && late
+                                    .into_iter()
+                                    .any(|(s, down)| first(s) == *other && only.is_subset(down))
+                        })
+                });
+            return if item_26 {
+                End::Item26(why)
+            } else {
+                End::Split(why)
+            };
         }
         let waiting: Vec<WorkerId> = (self.workers.iter())
             .filter(|(_, w)| w.used.is_none())
