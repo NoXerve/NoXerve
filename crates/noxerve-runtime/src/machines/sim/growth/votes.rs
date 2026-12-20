@@ -46,8 +46,8 @@ pub(in crate::machines::sim) struct Vote {
     told: bool,
     /// The set it held on, or that a holder showed it a certificate of.
     certified: Option<Vec<WorkerId>>,
-    /// The epochs it held, each with its set.
-    held: Vec<(u64, Vec<WorkerId>)>,
+    /// The epochs it held, each with its set and the sets it knew of then.
+    held: Vec<(u64, Vec<WorkerId>, BTreeSet<Vec<WorkerId>>)>,
     /// The moves it made, each from a set to a larger one.
     moves: Vec<(Vec<WorkerId>, Vec<WorkerId>)>,
     /// If it came back while it had not caught up: the workers its earlier
@@ -210,11 +210,13 @@ pub(in crate::machines::sim) enum End {
     /// 13, item 26, case 1, which the agreed stem set closes: one held only
     /// by workers that were down when a worker held the other, which had
     /// come back while it had not caught up, and had known nothing of them;
-    /// or a set of one, {m}, held by m alone, beside a set every voter of
-    /// which pinned it while m was down or catching up. In both, each voter
-    /// that pinned the other set on a request knew nothing of the first;
-    /// and m pinned its set of one knowing nothing of the other, placed
-    /// over every worker it knew of, those that had asked it too.
+    /// or a set of one, {m}, held by m, beside a set every voter of which
+    /// pinned it while m was down or catching up. In both, each voter that
+    /// pinned the other set on a request knew nothing of the first; and m
+    /// pinned its set of one knowing nothing of the other, placed over
+    /// every worker it knew of, those that had asked it too. Others may
+    /// hold the set of one as well, such as a joiner that learned it from
+    /// m, if none of them knew of the other set.
     Item26(String),
     /// A worker never used it, for a reason its program is told.
     Told(String),
@@ -375,7 +377,7 @@ impl Bus {
         set: Vec<WorkerId>,
         epoch: u64,
     ) {
-        let (salt, plant) = (self.salt, self.plant);
+        let salt = self.salt;
         if !self.workers[&to].up || self.workers[&to].pins().is_catching_up() {
             return;
         }
@@ -386,18 +388,9 @@ impl Bus {
         let absent = self.absent();
         let known = self.workers[&from].vote.knew.clone();
         let w = self.workers.get_mut(&to).expect("a worker");
-        // A worker that used the object on a set knows a majority granted
-        // it: while its voter is pinned to nothing, it names that set and
-        // grants no other (register replica set, rule 4).
-        let grants = matches!(plant, Plant::GrantOverUsed | Plant::ForgetBoth);
-        let used = (w.used.clone()).filter(|u| !grants && w.chosen.is_none() && *u != set);
-        let answer = if let Some(used) = used {
-            VoterAnswer::Voters {
-                set: used,
-                pinned: false,
-                placed: Vec::new(),
-            }
-        } else {
+        // Rule 1: a voter not pinned decides by placement and its pin
+        // alone, as the runtime's does, also if its worker used another set.
+        let answer = {
             let placing = placed(salt, &w.pins().base(&set));
             let fits = placing == set;
             // A set it refused it pins only once a holder showed it a
@@ -618,7 +611,8 @@ impl Bus {
         let down: BTreeSet<WorkerId> = down.map(|(&x, _)| x).collect();
         let w = self.workers.get_mut(&id).expect("a worker");
         w.used = Some(set.clone());
-        w.vote.held.push((epoch, set.clone()));
+        let heard = w.vote.heard.clone();
+        w.vote.held.push((epoch, set.clone(), heard));
         if w.vote.back.is_some() {
             let heard = w.vote.heard.clone();
             w.vote.late.push((set.clone(), down, heard));
@@ -738,7 +732,7 @@ impl Bus {
         let mut holders: BTreeMap<u64, BTreeSet<(WorkerId, &Vec<WorkerId>)>> = BTreeMap::new();
         let mut grew: BTreeMap<&Vec<WorkerId>, &Vec<WorkerId>> = BTreeMap::new();
         for (&id, w) in &self.workers {
-            for (epoch, set) in &w.vote.held {
+            for (epoch, set, _) in &w.vote.held {
                 holders.entry(*epoch).or_default().insert((id, set));
             }
             for (from, to) in &w.vote.moves {
@@ -823,8 +817,17 @@ impl Bus {
                         !knows(&p.heard, other) && placed(self.salt, &known) == *one
                     };
                     let (others, ones) = (pins(other), pins(one));
+                    // Others may hold it too, on m's grant, as a joiner
+                    // that learned it from m: none knowing of the other.
+                    let held = (self.workers.iter()).flat_map(|(&w, x)| {
+                        (x.vote.held.iter())
+                            .filter(|h| h.1 == *one)
+                            .map(move |h| (w, &h.2))
+                    });
+                    let held: Vec<_> = held.collect();
                     other.contains(&m)
-                        && of(one) == BTreeSet::from([m])
+                        && held.iter().any(|(w, _)| *w == m)
+                        && held.iter().all(|(_, heard)| !knows(heard, other))
                         && !others.is_empty()
                         && others.iter().all(|p| p.absent.contains(&m))
                         && blind(other, one)
