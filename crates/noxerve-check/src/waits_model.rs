@@ -135,13 +135,14 @@ pub struct World {
     /// The rounds of the probes sent, by candidate.
     probed: BTreeSet<(WorkerId, RoundId)>,
     /// The newest pre-vote that is no probe, by candidate and voter, as
-    /// it came; and the one before it, which may come again late.
+    /// it came; and the one before it, which may come again late. Kept
+    /// only when pre-votes may come late.
     newest: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
     older: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
     /// Whether an older pre-vote came late.
     pub came_late: bool,
     /// The round of the last request that reached each voter, by
-    /// candidate and voter.
+    /// candidate and voter. Kept only when links may open again.
     reached: BTreeMap<(WorkerId, WorkerId), RoundId>,
     /// Links that may still open again.
     reopens: u8,
@@ -371,11 +372,14 @@ impl WaitsModel {
                     Self::outputs(w, c, out);
                     return;
                 }
-                if let HoldRequest::PreVote {
-                    round,
-                    probe: false,
-                    ..
-                } = request
+                // Kept only when older pre-votes may come late, as each
+                // record makes states apart that are alike otherwise.
+                if self.lates > 0
+                    && let HoldRequest::PreVote {
+                        round,
+                        probe: false,
+                        ..
+                    } = request
                 {
                     let newest = w.newest.get(&(from, to)).map(HoldRequest::round);
                     if newest.is_none_or(|n| n < round) {
@@ -385,7 +389,9 @@ impl WaitsModel {
                         }
                     }
                 }
-                w.reached.insert((from, to), request.round());
+                if self.reopens > 0 {
+                    w.reached.insert((from, to), request.round());
+                }
                 let voter = &mut w.voters[v];
                 voter.lifetime(from, 1);
                 let reply = voter.handle(from, &request);

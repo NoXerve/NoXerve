@@ -75,7 +75,9 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
             }
         })
         .finish_when(HasDiscoveries::AnyFailures)
-        .spawn_bfs()
+        // Depth first: it keeps the path it is on, not a whole level of
+        // states, and stays within a runner's memory.
+        .spawn_dfs()
         .join();
     let most = most.load(Ordering::Relaxed);
     if std::env::var("WAITS_MOST").is_ok()
