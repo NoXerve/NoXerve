@@ -1,16 +1,18 @@
 //! A replica's answers to register requests, and the answers it gives
 //! again without being asked (docs/protocol.md, section 9.5, "Lost state
 //! and joining"). A replica that cannot answer a request yet answers
-//! `recovering`, and keeps the request: the last of each worker that
-//! asked, for each key. As soon as it can answer, it serves the request
-//! again and sends the reply on its own ([`Replicas::push_reply`]), so the
-//! asker does not have to find that out by asking. The asker sends a
-//! request again only to make up for a frame that was lost.
+//! `recovering`, and keeps the request: for each key, the last of each
+//! worker that asked, of each [kind](Kept). As soon as it can answer, it
+//! serves the request again and sends the reply on its own
+//! ([`Replicas::push_reply`]), so the asker does not have to find that out
+//! by asking. The asker sends a request again only to make up for a frame
+//! that was lost.
 //!
 //! It keeps any request while its worker catches up, and answers all of
 //! them once the catch-up is stored; while it lost its state, it keeps
 //! the requests that only ask, and answers those of a key once the key
-//! is resolved.
+//! is resolved, and all of them each time its worker hears a worker it
+//! had not heard since the loss, which may end what it withheld.
 
 use super::*;
 
@@ -30,11 +32,8 @@ impl Replicas {
         request: Request<Vec<u8>>,
     ) -> Option<Reply<Vec<u8>>> {
         self.learn(mesh, set);
-        let asks = match &request {
-            Request::Recover { .. } => true,
-            Request::Freeze { ballot, .. } => *ballot == register::Tag::default(),
-            _ => false,
-        };
+        let (kind, id) = (Kept::of(&request), request.id());
+        let asks = kind != Kept::Other;
         // Kept before the state is read, so that a recovery that ends in
         // between answers it.
         if asks {
@@ -62,23 +61,34 @@ impl Replicas {
                 }
         );
         if asks && !unknown {
-            let mut waiting = self.waiting.lock().expect("waiting lock");
-            if let Some(of) = waiting.get_mut(k) {
-                of.remove(&from);
-                if of.is_empty() {
-                    waiting.remove(k);
-                }
-            }
+            self.answered(k, (from, kind), id);
         }
         Some(reply)
     }
 
     /// Keeps `request` of `from` to the replica of `k`, in place of the one
-    /// it kept before, if any.
+    /// of its kind it kept before, if any.
     fn keep(&self, k: &RegisterKey, from: WorkerId, set: &[WorkerId], request: Request<Vec<u8>>) {
         let mut waiting = self.waiting.lock().expect("waiting lock");
         let of = waiting.entry(k.clone()).or_default();
-        of.insert(from, (set.to_vec(), request));
+        of.insert((from, Kept::of(&request)), (set.to_vec(), request));
+    }
+
+    /// Forgets the request `id` that the worker of `slot` sent to the
+    /// replica of `k`, which was answered with what the replica knows, if
+    /// it is the one kept: a newer one of its kind may have taken its place
+    /// meanwhile.
+    fn answered(&self, k: &RegisterKey, slot: (WorkerId, Kept), id: register::RequestId) {
+        let mut waiting = self.waiting.lock().expect("waiting lock");
+        let Some(of) = waiting.get_mut(k) else {
+            return;
+        };
+        if of.get(&slot).is_some_and(|(_, kept)| kept.id() == id) {
+            of.remove(&slot);
+        }
+        if of.is_empty() {
+            waiting.remove(k);
+        }
     }
 
     /// Answers those that asked the replica of `k`, or of every key, for
@@ -92,7 +102,7 @@ impl Replicas {
             }
         };
         for (k, asked) in waiting {
-            for (from, (set, request)) in asked {
+            for ((from, _), (set, request)) in asked {
                 let (mesh, k) = (mesh.clone(), k.clone());
                 mesh.driver.clone().spawn(async move {
                     let this = &mesh.state;
@@ -128,6 +138,29 @@ impl Replicas {
     }
 }
 
+/// Which of a worker's requests to a replica a kept one is. Each kind is
+/// kept apart, so that a growth's look and a recovery of the same worker
+/// do not take each other's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kept {
+    /// A `recover`.
+    Recover,
+    /// A look: a `freeze` with the zero ballot.
+    Look,
+    /// Any other, kept only while the worker catches up.
+    Other,
+}
+
+impl Kept {
+    fn of(request: &Request<Vec<u8>>) -> Self {
+        match request {
+            Request::Recover { .. } => Kept::Recover,
+            Request::Freeze { ballot, .. } if *ballot == register::Tag::default() => Kept::Look,
+            _ => Kept::Other,
+        }
+    }
+}
+
 /// The frame that carries `reply` of the replica of `k`.
 pub(super) fn reply_frame(k: &RegisterKey, reply: Reply<Vec<u8>>) -> StateFrame {
     StateFrame {
@@ -136,5 +169,57 @@ pub(super) fn reply_frame(k: &RegisterKey, reply: Reply<Vec<u8>>) -> StateFrame 
             key: k.1.clone(),
             reply: reply_to_wire(reply),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> RegisterKey {
+        ("r".to_string(), b"k".to_vec())
+    }
+
+    fn id(op: u64) -> register::RequestId {
+        register::RequestId {
+            incarnation: 1,
+            op,
+            attempt: 0,
+        }
+    }
+
+    fn look(op: u64) -> Request<Vec<u8>> {
+        Request::Freeze {
+            id: id(op),
+            epoch: 0,
+            ballot: register::Tag::default(),
+            to: vec![1, 2, 3],
+        }
+    }
+
+    fn kept(replicas: &Replicas) -> Vec<(WorkerId, Kept, u64)> {
+        let waiting = replicas.waiting.lock().unwrap();
+        let of = waiting.get(&key()).into_iter().flatten();
+        of.map(|((w, kind), (_, r))| (*w, *kind, r.id().op))
+            .collect()
+    }
+
+    /// A growth's look and a recovery of the same worker are both kept, and
+    /// an answer to an older request of a kind forgets neither a newer one
+    /// of that kind nor one of another kind.
+    #[test]
+    fn a_look_and_a_recovery_of_one_worker_are_kept_apart() {
+        let kinds = BTreeMap::from([("r".to_string(), StateKind::Register)]);
+        let replicas = Replicas::new(1, 1, kinds);
+        let (k, set) = (key(), [1, 2]);
+        replicas.keep(&k, 2, &set, look(1));
+        replicas.keep(&k, 2, &set, Request::Recover { id: id(2) });
+        assert_eq!(kept(&replicas), [(2, Kept::Recover, 2), (2, Kept::Look, 1)]);
+        replicas.keep(&k, 2, &set, Request::Recover { id: id(3) });
+        replicas.answered(&k, (2, Kept::Recover), id(2));
+        assert_eq!(kept(&replicas), [(2, Kept::Recover, 3), (2, Kept::Look, 1)]);
+        replicas.answered(&k, (2, Kept::Look), id(1));
+        replicas.answered(&k, (2, Kept::Recover), id(3));
+        assert!(replicas.waiting.lock().unwrap().is_empty());
     }
 }

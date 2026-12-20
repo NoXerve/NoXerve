@@ -831,6 +831,7 @@ impl Mesh {
             self.state.pins_output(self, o);
         }
         if changed {
+            self.state.viewed.notify_waiters();
             self.state.look_again(self);
         }
         leave::carry(self, leave);
