@@ -125,7 +125,7 @@ jobs:
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
         run: |
-          python3 crates/noxerve-check/plants.py
+          python3 crates/noxerve-check/plants.py --plant all
           cargo test --release --locked -p noxerve-replication --lib --no-run
           cargo test --release --locked -p noxerve-check --test bus --no-run
           python3 crates/noxerve-check/plants.py --tests > tests.txt

@@ -7,17 +7,22 @@ stored seed of the bus tests something only as long as the code draws the
 same numbers under it, so CI also checks that the seeds in `tests/bus.rs`
 still find theirs.
 
-    plants.py           plants every bug in the working tree, each behind
+    plants.py --plant all
+                        plants every bug in the working tree, each behind
                         its name: NOXERVE_PLANTED=<name> turns it on
+    plants.py --plant <name>...
+                        plants only the bugs named
     plants.py --tests   prints each bug with the test that finds it
     plants.py --seeded  prints the bugs that the bus has seeds for
     plants.py --models  prints each bug that a model finds, with the
                         model's test target
 
-It fails, and changes nothing, when a place to plant in is gone. It never
+It fails, and changes nothing, when a place to plant in is gone, or on an
+argument it does not know; without `--plant` it changes nothing. It never
 runs on a tree that is kept: `git checkout crates` removes the bugs again.
 """
 
+import argparse
 import pathlib
 import sys
 
@@ -270,17 +275,28 @@ def main():
     found = TESTS.keys() | MODELS.keys()
     if PLANTS.keys() != found:
         sys.exit(f"without a test or a place: {PLANTS.keys() ^ found}")
-    if sys.argv[1:] == ["--tests"]:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--plant", nargs="+", metavar="NAME", help="the bugs to plant, or all")
+    what.add_argument("--tests", action="store_true", help="print each bug and its test")
+    what.add_argument("--seeded", action="store_true", help="print the bugs the bus has seeds for")
+    what.add_argument("--models", action="store_true", help="print each bug and its model")
+    args = parser.parse_args()
+    if args.tests:
         print("\n".join(f"{name} {test}" for name, test in TESTS.items()))
         return
-    if sys.argv[1:] == ["--seeded"]:
+    if args.seeded:
         print("\n".join(SEEDED))
         return
-    if sys.argv[1:] == ["--models"]:
+    if args.models:
         print("\n".join(f"{name} {model}" for name, model in MODELS.items()))
         return
+    names = list(PLANTS) if args.plant == ["all"] else args.plant
+    unknown = [n for n in names if n not in PLANTS]
+    if unknown:
+        parser.error(f"no such bug: {' '.join(unknown)}")
     texts = {}
-    for name, places in PLANTS.items():
+    for name, places in ((n, PLANTS[n]) for n in names):
         for file, old, new in places:
             text = texts.get(file) or (ROOT / file).read_text()
             if text.count(old) != 1:
