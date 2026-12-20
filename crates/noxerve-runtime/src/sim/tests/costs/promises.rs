@@ -39,7 +39,6 @@ const LINKS: &str = "a worker links to every other, and closes no link";
 const BUCKETS: &str =
     "a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets";
 const WAITING: &str = "a worker that waits for a hold asks the voters again and again, also while nothing has changed";
-const ORDER: &str = "once a holder is lost, the voters grant the hold to the waiting worker that asks first, not to the next in order";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const RECORDS: &str =
     "each change of an effect record reads its slot first, then writes it with a compare-and-set";
@@ -71,16 +70,16 @@ const PROMISES: &[Promise] = &[
     (KEYS_LEARNT, "frames", LINEAR, "every worker asks each of five voters once", None),
     ("hold, acquire", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     ("hold, acquire", "syncs at one worker", AtMost(1), "one sync makes one batch of votes durable", Some(SYNCS)),
-    ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", Some(ANNOUNCED)),
+    ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", None),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
-    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
+    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
+    (CRASH, "asked after/frames", CONSTANT, "the same", None),
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
-    (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
+    (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
-    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
+    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)", None),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
@@ -94,8 +93,8 @@ const PROMISES: &[Promise] = &[
     (IDLE, "balance/bytes", AtMost(2), "the same", Some(LISTS)),
     (CONTESTED, "frames", CONSTANT, "a worker that waits asks nobody", None),
     (CONTESTED, "bytes", LOG, "as without a hold", Some(LISTS)),
-    (CONTESTED, "busiest/frames", CONSTANT, "the holder asks five voters", Some(ANNOUNCED)),
-    (CONTESTED, "balance/frames", AtMost(2), "the holder does little more than the others", Some(ANNOUNCED)),
+    (CONTESTED, "busiest/frames", CONSTANT, "the holder asks five voters", None),
+    (CONTESTED, "balance/frames", AtMost(2), "the holder does little more than the others", None),
     (CONTESTED, "balance/bytes", AtMost(2), "the same", Some(ANNOUNCED)),
 ];
 
