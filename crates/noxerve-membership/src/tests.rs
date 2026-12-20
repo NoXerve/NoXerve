@@ -123,27 +123,44 @@ fn join_through_any_member_returns_the_list() {
     assert_eq!(a.view().members(), &[1, 2, 3]);
 }
 
-#[test]
-fn a_join_tries_the_next_address_after_its_rounds_or_at_once_when_unreachable() {
-    let mut b = new(2);
-    let seeds = ["test://1".to_string(), "test://3".to_string()];
-    let out = b.join(seeds);
-    let first = out.messages[0].addr.clone().expect("an address");
-    // The next round: no answer yet, the other address.
-    let out = b.tick();
-    let joins: Vec<_> = out
+/// The joins a member sent: their addresses.
+fn joins_to(out: &Output) -> Vec<String> {
+    let joins = out
         .messages
         .iter()
-        .filter(|o| matches!(o.message, Message::Join { .. }))
-        .collect();
-    assert_eq!(joins.len(), 1);
-    let second = joins[0].addr.clone().expect("an address");
+        .filter(|o| matches!(o.message, Message::Join { .. }));
+    joins.map(|o| o.addr.clone().expect("an address")).collect()
+}
+
+#[test]
+fn a_join_tries_the_next_address_only_when_unreachable() {
+    let mut b = new(2);
+    let seeds = ["test://1".to_string(), "test://3".to_string()];
+    let first = joins_to(&b.join(seeds)).pop().expect("a join");
+    // Rounds without an answer: the same address again, at their pace.
+    for _ in 0..5 {
+        assert_eq!(joins_to(&b.tick()), [first.as_str()]);
+    }
+    // The link driver could not reach it: the other one at once, and then
+    // that one on the rounds.
+    let second = joins_to(&b.unreachable(&first)).pop().expect("a join");
     assert_ne!(first, second);
-    // The link driver could not reach it: back to the first at once.
-    let out = b.unreachable(&second);
-    assert_eq!(out.messages[0].addr.as_deref(), Some(first.as_str()));
+    assert_eq!(joins_to(&b.tick()), [second.as_str()]);
     // Reports about other addresses change nothing.
     assert!(b.unreachable("test://9").messages.is_empty());
+    assert!(b.unreachable(&first).messages.is_empty());
+    // Unreachable too: back to the first.
+    assert_eq!(joins_to(&b.unreachable(&second)), [first]);
+}
+
+#[test]
+fn a_join_in_order_tries_the_first_address_first() {
+    for id in 2..40 {
+        let mut b = new(id);
+        let seeds = ["test://101".to_string(), "test://103".to_string()];
+        assert_eq!(joins_to(&b.join_in_order(seeds)), ["test://101"]);
+        assert_eq!(joins_to(&b.unreachable("test://101")), ["test://103"]);
+    }
 }
 
 /// A worker restarts with the same id, so with incarnation 0, while the

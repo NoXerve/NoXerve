@@ -43,8 +43,8 @@ pub(crate) const SWEEP_ROUNDS: u64 = 10;
 /// One input to the `view` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
-    /// Join through the members at these addresses, or start a group with
-    /// none. The first input.
+    /// Join through the members at these addresses, in their order, or start
+    /// a group with none. The first input.
     Join(Vec<String>),
     /// A tick of the pacer.
     Tick,
@@ -120,6 +120,17 @@ pub(crate) struct ViewMachine {
 }
 
 impl ViewMachine {
+    /// The members the join answer listed that the joined membership has
+    /// no record of, while they hold the first view back: buried by the
+    /// group before this worker joined (#172).
+    #[cfg(test)]
+    pub(crate) fn unrecorded(&self) -> Vec<WorkerId> {
+        let m = &self.membership;
+        let listed = self.listed.iter().flatten().copied();
+        let held = m.is_joined() && !self.complete;
+        listed.filter(|&w| held && m.status(w).is_none()).collect()
+    }
+
     /// The machine of a worker whose membership is `membership`, which
     /// joined a group whose join answer named `listed` (`None` if it
     /// starts the group).
@@ -266,7 +277,8 @@ impl Machine for ViewMachine {
         let mut round = false;
         match input {
             Input::Join(seeds) => {
-                self.membership.step(MemberInput::Join(seeds), &mut o);
+                self.membership
+                    .step(MemberInput::JoinInOrder(seeds), &mut o);
                 out.push(Output::ViewChanged(self.membership.view()));
             }
             Input::Tick => {

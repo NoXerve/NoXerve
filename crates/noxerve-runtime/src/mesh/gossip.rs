@@ -45,6 +45,11 @@ impl Mesh {
                 let written = self.leaving.farewell();
                 self.driver.spawn(async move {
                     match mesh.dial(&addr).await {
+                        // A join request to a worker of another group, as
+                        // its hello says, would not be answered.
+                        Ok(link) if to.is_none() && !link.is_member() => {
+                            mesh.step_view(view::Input::Unreachable(addr));
+                        }
                         Ok(link) if to.is_none_or(|id| id == link.worker) => {
                             let _ = link.post_then(&frame, written);
                         }

@@ -11,6 +11,8 @@ use crate::{Membership, Message, Meta, Output};
 pub enum Input {
     /// Join through the members at these addresses: [`Membership::join`].
     Join(Vec<String>),
+    /// Join through them in their order: [`Membership::join_in_order`].
+    JoinInOrder(Vec<String>),
     /// A message from member `from`: [`Membership::receive`].
     Receive {
         /// The sender, as its link proved.
@@ -36,6 +38,7 @@ impl Machine for Membership {
     fn step(&mut self, input: Input, out: &mut Vec<Output>) {
         out.push(match input {
             Input::Join(seeds) => self.join(seeds),
+            Input::JoinInOrder(seeds) => self.join_in_order(seeds),
             Input::Receive { from, message } => self.receive(from, message),
             Input::Tick => self.tick(),
             Input::Leave => self.leave(),

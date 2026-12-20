@@ -13,11 +13,22 @@ use crate::wire::{DecodeError, Message, Meta, Status, Update, decode};
 impl Membership {
     /// Joins a cluster through any of `seeds`, the link addresses of members
     /// (any members: none has a special role). They are tried one at a time,
-    /// starting with a random one, a new one every `join_rounds` rounds or
-    /// as soon as the caller reports the current one
-    /// [`unreachable`](Self::unreachable), until one answers. With no
-    /// seeds, this member starts a new cluster on its own.
+    /// starting with a random one, until one answers. The join is sent
+    /// again to the same address every `join_rounds` rounds, and goes on to
+    /// the next one only once the caller reports the current one
+    /// [`unreachable`](Self::unreachable). With no seeds, this member
+    /// starts a new cluster on its own.
     pub fn join(&mut self, seeds: impl IntoIterator<Item = String>) -> Output {
+        self.begin_join(seeds, true)
+    }
+
+    /// The same, trying `seeds` in their order: a newcomer that was admitted
+    /// names the member that admitted it first.
+    pub fn join_in_order(&mut self, seeds: impl IntoIterator<Item = String>) -> Output {
+        self.begin_join(seeds, false)
+    }
+
+    fn begin_join(&mut self, seeds: impl IntoIterator<Item = String>, shuffle: bool) -> Output {
         self.init();
         let seeds: Vec<String> = seeds.into_iter().filter(|s| *s != self.addr).collect();
         // Announce this member through its own gossip too, not only through
@@ -27,14 +38,17 @@ impl Membership {
             self.joined = true;
             self.join = None;
         } else {
-            let next = self.stream(Purpose::JoinOrder).index(seeds.len());
+            let next = match shuffle {
+                true => self.stream(Purpose::JoinOrder).index(seeds.len()),
+                false => 0,
+            };
             self.join = Some(Joining {
                 seeds,
                 next,
                 last: None,
                 retry_at: self.round,
             });
-            self.retry_join();
+            self.send_join(true);
         }
         self.take_output()
     }
@@ -49,7 +63,7 @@ impl Membership {
             .as_ref()
             .is_some_and(|j| j.last.as_deref() == Some(addr) && j.seeds.len() > 1)
         {
-            self.retry_join();
+            self.send_join(true);
         }
         self.take_output()
     }
@@ -108,7 +122,7 @@ impl Membership {
         self.init();
         self.round += 1;
         if self.join.as_ref().is_some_and(|j| self.round >= j.retry_at) {
-            self.retry_join();
+            self.send_join(false);
         }
         self.send_nacks();
         if !self.left {
@@ -440,13 +454,21 @@ impl Membership {
         });
     }
 
-    fn retry_join(&mut self) {
+    /// Sends the join: to the next address if `next`, else to the one tried
+    /// last.
+    fn send_join(&mut self, next: bool) {
         let member = self.self_update();
         let round = self.round;
         let wait = u64::from(self.config.join_rounds.max(1));
         let Some(j) = &mut self.join else { return };
-        let addr = j.seeds[j.next].clone();
-        j.next = (j.next + 1) % j.seeds.len();
+        let addr = match j.last.clone().filter(|_| !next) {
+            Some(last) => last,
+            None => {
+                let addr = j.seeds[j.next].clone();
+                j.next = (j.next + 1) % j.seeds.len();
+                addr
+            }
+        };
         j.retry_at = round + wait;
         j.last = Some(addr.clone());
         self.out.messages.push(Outgoing {

@@ -73,8 +73,9 @@ pub struct Config {
     /// joins does not. At most one such exchange per member per
     /// `repair_rounds`. Default 5.
     pub repair_rounds: u32,
-    /// How many rounds a newcomer waits for an answer before it tries the
-    /// next address. Default 1.
+    /// How many rounds a newcomer waits for an answer before it sends its
+    /// join to the same address again. It tries the next address only once
+    /// that one is unreachable. Default 1.
     pub join_rounds: u32,
     /// Records of dead and left members are kept until this member has
     /// observed this many fresh heartbeats since, so that stale gossip
