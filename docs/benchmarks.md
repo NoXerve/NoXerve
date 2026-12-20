@@ -463,7 +463,7 @@ A promise that is known to be broken is listed with [what has to change](#what-b
 | idle worker, hold contested, each round: frames of the busiest | constant | the holder asks five voters | 13.1; 80.3; 632; 2,038 at 3; 30; 300; 1,000 | 0.97 | **no** |
 | one worker crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 9; 8; 11; 16; 21 at 3; 5; 30; 300; 1,000 | 0.23 | yes |
 | a tenth of the group crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 12; 20; 27 at 30; 300; 1,000 | 0.25 | **no** |
-| almost half of the group crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 9; 20; 49; 75 at 5; 30; 300; 1,000 | 0.35 | **no** |
+| almost half of the group crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 9; 20; 42; 65 at 5; 30; 300; 1,000 | 0.36 | **no** |
 
 <!-- end -->
 
@@ -513,7 +513,7 @@ Both axes are logarithmic, so a power of n is a straight line, and its slope is 
 
 <p align="center"><img width="440" src="../imgs/growth/one-worker-crashes-all-others-drop-it-rounds.svg" alt="one worker crashes, all others drop it: rounds: 9 at 3, 8 at 5, 11 at 30, 16 at 300, 21 at 1,000 workers. Declared growth: log n, in steps."/> <img width="440" src="../imgs/growth/a-tenth-of-the-group-crashes-all-others-drop-it-rounds.svg" alt="a tenth of the group crashes, all others drop it: rounds: 12 at 30, 20 at 300, 27 at 1,000 workers. Declared growth: log n, in steps, broken at 300."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/almost-half-of-the-group-crashes-all-others-drop-it-rounds.svg" alt="almost half of the group crashes, all others drop it: rounds: 9 at 5, 20 at 30, 49 at 300, 75 at 1,000 workers. Declared growth: log n, in steps, broken at 300 and 1,000."/></p>
+<p align="center"><img width="440" src="../imgs/growth/almost-half-of-the-group-crashes-all-others-drop-it-rounds.svg" alt="almost half of the group crashes, all others drop it: rounds: 9 at 5, 20 at 30, 42 at 300, 65 at 1,000 workers. Declared growth: log n, in steps, broken at 300 and 1,000."/></p>
 
 <!-- end -->
 
@@ -545,7 +545,7 @@ Two more limits have no measurement yet: after a crash, no call fails that anoth
 
 | What has to change | Promises it breaks today |
 |---|---|
-| a message has room for 16 updates, so the news of many crashes waits in line | a tenth of the group crashes, all others drop it: rounds: 12; 20; 27 at 30; 300; 1,000, declared log n, in steps<br>almost half of the group crashes, all others drop it: rounds: 9; 20; 49; 75 at 5; 30; 300; 1,000, declared log n, in steps |
+| a message has room for 16 updates, so the news of many crashes waits in line | a tenth of the group crashes, all others drop it: rounds: 12; 20; 27 at 30; 300; 1,000, declared log n, in steps<br>almost half of the group crashes, all others drop it: rounds: 9; 20; 42; 65 at 5; 30; 300; 1,000, declared log n, in steps |
 | a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets | map, write until every worker has it: bytes for each byte delivered: 1.13; 9.54; 10.1; 10.1 at 3; 30; 300; 1,000, declared at most 2; mostly map.repair 76%, map.delta 24% |
 | a worker links to every other, and closes no link | idle worker, each round: links: 2; 29.1; 299; 999 at 3; 30; 300; 1,000, declared log n |
 | a worker that waits for a hold asks the voters again and again, also while nothing has changed | hold, replaced after a crash: frames but for the announcement: 42; 930; 2,495; 3,742 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a crash: frames once the loss is known: 2; 13; 57; 30 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a power loss: frames but for the announcement: 88; 1,124; 3,055; 3,680 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a power loss: frames once the loss is known: 3; 33; 33; 46 at 3; 30; 300; 1,000, declared constant<br>hold, replaced by plan: frames but for the announcement: 5; 28; 31; 64 at 3; 30; 300; 1,000, declared constant |

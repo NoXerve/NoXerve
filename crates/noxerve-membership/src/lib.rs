@@ -88,9 +88,17 @@
 //!   itself raise it, answered probes lower it. Each point makes the member
 //!   probe one round less often and wait one round longer for answers, so a
 //!   member that is slow itself waits more before it concludes anything.
-//!   A member whose own probes go unanswered `degraded_probes` times in a
-//!   row, by the targets and by every helper, is **degraded**
-//!   ([`Membership::is_degraded`]): it is the one cut off. A probe during
+//!   A member that holds against itself the evidence that the others
+//!   need to suspect it is **degraded** ([`Membership::is_degraded`]): one
+//!   probe of its own that neither the target nor any helper answered, or,
+//!   with nobody but the target to compare with, `alone_misses` direct
+//!   probes in a row. It is the one cut off, and knows it before anybody
+//!   can declare it dead, since a verdict waits for more. That evidence
+//!   does not wait for the health score, as the others' verdict does not:
+//!   after a round in which it heard nobody, the member probes at the pace
+//!   of a score of 0, and a probe during which nobody was heard asks
+//!   helpers and counts as unanswered when it would at a score of 0. A
+//!   probe during
 //!   which nobody was heard also asks the member heard last, besides the
 //!   helpers, so that a member with few live peers among many lost ones
 //!   finds one of them.
@@ -260,6 +268,8 @@ pub struct Membership {
     /// How many of this member's own probes in a row ended without an
     /// answer from anybody: no ack, no nack, and no fresh heartbeat.
     unanswered: u32,
+    /// How many of those were direct probes with no helper to ask.
+    missed: u32,
     /// Nobody was heard from the ping of a probe to the end of its direct
     /// phase, nor since.
     hears_nobody: bool,
@@ -270,6 +280,8 @@ pub struct Membership {
     /// measures the rounds an ack takes.
     ended: BTreeMap<u64, (WorkerId, u64)>,
     next_probe: u64,
+    /// The round of the latest regular probe.
+    probed: u64,
     /// Probe targets in this member's cluster (every member, without cluster
     /// awareness), and in other clusters.
     local: Ring,
@@ -357,10 +369,12 @@ impl Membership {
             recent: BTreeMap::new(),
             last_heard: None,
             unanswered: 0,
+            missed: 0,
             hears_nobody: false,
             probes: BTreeMap::new(),
             ended: BTreeMap::new(),
             next_probe: 0,
+            probed: 0,
             local: Ring::default(),
             remote: Ring::default(),
             cross_credit: 0.0,
@@ -459,13 +473,21 @@ impl Membership {
         self.health
     }
 
-    /// Whether this member is degraded: others are in its view, but
-    /// `degraded_probes` of its own probes in a row went unanswered, by the
-    /// target and by every helper, with no fresh heartbeat from anybody
-    /// since. A degraded member is the one cut off, or the only one left
-    /// running; it accuses nobody, since its probes stay inconclusive.
+    /// Whether this member is degraded: others are in its view, but it
+    /// holds against itself the evidence that the others need to suspect
+    /// it, with no fresh heartbeat from anybody since. That is one probe of
+    /// its own that neither the target nor any helper answered, or, with
+    /// no helper to ask (a group of two, or all others suspected),
+    /// `config.alone_misses` direct probes in a row. A verdict of the others
+    /// on this member waits for at least `suspicion_rounds` rounds more, so
+    /// a member cut off knows it first. A degraded member is the one cut
+    /// off, or the only one left running; it accuses nobody, since its
+    /// probes stay inconclusive.
     pub fn is_degraded(&self) -> bool {
-        !self.left && self.in_view > 0 && self.unanswered >= self.config.degraded_probes
+        // A probe that asked helpers is the evidence by itself; direct
+        // probes alone are once there are `alone_misses` of them.
+        let helped = self.unanswered > self.missed;
+        !self.left && self.in_view > 0 && (helped || self.missed >= self.config.alone_misses)
     }
 
     /// Whether this member hears nobody just now: others are in its view,
