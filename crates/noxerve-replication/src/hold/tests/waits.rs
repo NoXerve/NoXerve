@@ -318,3 +318,64 @@ fn a_naming_ends_when_another_member_holds() {
     assert_eq!(named, 20);
     assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
 }
+
+/// A voter names 20 with a newer epoch than the one that 10 told it of in
+/// this attempt: 20 took a handover meanwhile. 10 tells it again, with that
+/// epoch, so that 20 lets go of it if it does not hold.
+#[test]
+fn a_holder_named_with_a_newer_epoch_is_told_again() {
+    let mut w = World::new(&[(10, 0)]);
+    let c = w.cands.get_mut(&10).unwrap();
+    c.set_wish(Wish::Hold);
+    let Some(Output::Request(_, HoldRequest::PreVote { round, .. })) = c.resume().first().cloned()
+    else {
+        panic!("10 asks");
+    };
+    let held = |highest| HoldReply::PreVote {
+        round,
+        refusal: Some(Refusal::Held { holder: 20 }),
+        highest,
+    };
+    let told = |out: &[Output]| -> Vec<Stamp> {
+        out.iter()
+            .filter_map(|o| match o {
+                Output::Peer(20, PeerMessage::Back { token, .. }) => Some(*token),
+                _ => None,
+            })
+            .collect()
+    };
+    let out = c.handle(1, sign(1, 10, held(token(1))));
+    assert_eq!(told(&out), vec![token(1)]);
+    let out = c.handle(2, sign(2, 10, held(token(1))));
+    assert!(told(&out).is_empty(), "told once of one epoch");
+    let out = c.handle(3, sign(3, 10, held(token(2))));
+    assert_eq!(told(&out), vec![token(2)]);
+}
+
+/// 20 held an epoch and let it go, and a voter missed the release. 10,
+/// which ranks before it, says so while 20 is idle and wants the hold: 20
+/// makes way, and releases that epoch before it asks again.
+#[test]
+fn an_idle_candidate_makes_way_for_a_better_claim_before_it_asks() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    w.down.insert(3);
+    let out = w.cands.get_mut(&20).unwrap().release();
+    w.run(20, out);
+    w.down.clear();
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    let back = PeerMessage::Back {
+        rank: 0,
+        version: 0,
+        incarnation: 1,
+        token: held,
+        claims: true,
+    };
+    let out = c.handle_peer(10, back);
+    let release = |o: &Output| matches!(o, Output::Request(_, HoldRequest::Release { token, .. }) if *token == held);
+    assert!(out.iter().any(release), "{out:?}");
+    let pre_vote = |o: &Output| matches!(o, Output::Request(_, HoldRequest::PreVote { .. }));
+    assert!(!out.iter().any(pre_vote), "{out:?}");
+}

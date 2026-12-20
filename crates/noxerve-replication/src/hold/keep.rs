@@ -105,6 +105,9 @@ impl HoldCandidate {
         if self.config.voters.binary_search(&voter).is_err() {
             return Vec::new();
         }
+        // The next attempt counts it in reach, even one that starts after
+        // a release or a hold under way now ends.
+        self.unreached.remove(&voter);
         if let State::Holding {
             certificate,
             confirm: None,
@@ -122,7 +125,6 @@ impl HoldCandidate {
             return self.ask_once_more();
         }
         if self.is_idle() {
-            self.unreached.remove(&voter);
             return self.unstall();
         }
         let lost = self.round_mut().is_some_and(|r| r.lost.remove(&voter));

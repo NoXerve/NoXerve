@@ -117,3 +117,30 @@ fn candidates_that_cannot_win_make_way_for_one_that_can() {
     w.verdict(9, Verdict::Dead);
     assert_eq!(w.holders(), vec![(30, token(2))]);
 }
+
+/// A voter that comes back while the candidate releases counts in reach
+/// for the attempt after the release: the last attempt reached too few
+/// voters, and nothing else would tell the candidate that one is back.
+#[test]
+fn a_voter_back_during_a_release_counts_for_the_next_attempt() {
+    let mut w = World::new(&[(20, 1)]);
+    w.down.extend([2, 3]);
+    // A voter keeps an epoch for 20, which another member says: 20 asks,
+    // reaches one voter only, and releases that epoch.
+    let back = PeerMessage::Back {
+        rank: 2,
+        version: 0,
+        incarnation: 1,
+        token: token(1),
+        claims: false,
+    };
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    let out = c.handle_peer(30, back);
+    w.run(20, out);
+    assert!(w.cands[&20].waits_for_release());
+    w.down.remove(&2);
+    let out = w.cands.get_mut(&20).unwrap().voter_back(2);
+    w.run(20, out);
+    assert_eq!(w.holders(), vec![(20, token(2))]);
+}

@@ -172,6 +172,29 @@ PLANTS = {
             f"                        if !{on('keeps-a-let-go-epoch-named-to-a-later-one')} && token > Stamp::default()\n",
         )
     ],
+    "tells-a-named-holder-once": [
+        (
+            HOLD,
+            "if pre_vote && round.held_by.get(&holder).is_none_or(|&k| highest > k) {",
+            "if pre_vote\n                && round.held_by.get(&holder).is_none_or(|&k| highest > k)\n"
+            f"                && !({on('tells-a-named-holder-once')} && round.held_by.contains_key(&holder))\n"
+            "            {",
+        )
+    ],
+    "asks-before-making-way": [
+        (
+            HOLD,
+            "                            && mine > Stamp::default() =>\n                    {\n                        self.claims.insert",
+            f"                            && mine > Stamp::default()\n                            && !{on('asks-before-making-way')} =>\n                    {{\n                        self.claims.insert",
+        )
+    ],
+    "reach-forgets-a-voter-back": [
+        (
+            KEEP,
+            "        self.unreached.remove(&voter);\n        if let State::Holding {",
+            f"        if !{on('reach-forgets-a-voter-back')} || self.is_idle() {{\n            self.unreached.remove(&voter);\n        }}\n        if let State::Holding {{",
+        )
+    ],
     "makes-way-only-for-fresh": [
         (
             HOLD,
@@ -263,6 +286,9 @@ TESTS = {
     "heeds-older-refusal": "hold::tests::a_holder_ignores_a_refusal_of_its_own_older_confirm",
     "keeps-a-let-go-epoch-it-is-told-of": "hold::tests::waits::a_candidate_releases_again_its_own_epoch_a_voter_kept",
     "keeps-a-let-go-epoch-named-to-a-later-one": "hold::tests::waits::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one",
+    "tells-a-named-holder-once": "hold::tests::waits::a_holder_named_with_a_newer_epoch_is_told_again",
+    "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
+    "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
     "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",
@@ -280,6 +306,9 @@ SEEDED = [
     "older-pre-vote-replaces",
     "keeps-a-let-go-epoch-it-is-told-of",
     "keeps-a-let-go-epoch-named-to-a-later-one",
+    "tells-a-named-holder-once",
+    "asks-before-making-way",
+    "reach-forgets-a-voter-back",
 ]
 
 SWITCH = '''

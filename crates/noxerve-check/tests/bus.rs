@@ -45,6 +45,21 @@ const ONCE: &[(&str, &str, &[u64])] = &[
         "a voter that missed a release named its candidate to a later-ranked one, which it ignored",
         &[20807105169],
     ),
+    (
+        "tells-a-named-holder-once",
+        "a candidate told a holder of an older epoch only, while a voter kept a newer one for it from a handover",
+        &[20807068696],
+    ),
+    (
+        "asks-before-making-way",
+        "an idle candidate asked again instead of releasing an epoch kept for it that a better-ranked one waited on",
+        &[20807071533, 20807086360],
+    ),
+    (
+        "reach-forgets-a-voter-back",
+        "a candidate releasing forgot a voter that came back, and found too few in reach afterwards",
+        &[20807081353],
+    ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a

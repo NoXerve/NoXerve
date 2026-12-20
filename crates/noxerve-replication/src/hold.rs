@@ -1699,7 +1699,10 @@ impl HoldCandidate {
             ..
         } = reply
         {
-            if !round.held_by.contains_key(&holder) && pre_vote {
+            // A holder is told again when a voter keeps a newer epoch for
+            // it than any told before in this round: it took a handover
+            // meanwhile, and lets go of nothing older.
+            if pre_vote && round.held_by.get(&holder).is_none_or(|&k| highest > k) {
                 named.insert(holder, highest);
             }
             if holder == me && pre_vote {
@@ -1722,8 +1725,9 @@ impl HoldCandidate {
         if pre_vote && (ok || waits) {
             self.open.insert(from);
         }
-        // A holder named for the first time hears at once that this
-        // candidate is back: one that no longer holds lets go.
+        // A holder named for the first time, or with a newer epoch, hears
+        // at once that this candidate is back: one that no longer holds
+        // lets go.
         let mut out = self.back_to(&named);
         out.extend(match reply {
             HoldReply::PreVote {
@@ -1993,6 +1997,22 @@ impl HoldCandidate {
                             self.claims.insert(from, (rank, version, incarnation));
                         }
                         Vec::new()
+                    }
+                    // A voter names this member to a better-ranked one that
+                    // claims the hold, while this one does not hold: it
+                    // makes way as a holder would, and releases that epoch
+                    // before it asks again, else the better one waits on
+                    // that voter and this one on the voters that name the
+                    // better one.
+                    State::Idle
+                        if self.wish > Wish::Nothing
+                            && claims
+                            && rank < self.rank
+                            && mine > Stamp::default() =>
+                    {
+                        self.claims.insert(from, (rank, version, incarnation));
+                        self.stray = self.stray.max(Some(mine));
+                        self.start_release(mine, None)
                     }
                     // A voter names this member as holder while it does not
                     // hold, as when a take-over to it is late or lost. If it
