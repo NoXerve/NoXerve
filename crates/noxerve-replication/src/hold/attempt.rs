@@ -38,6 +38,22 @@ impl HoldCandidate {
         }
     }
 
+    /// Tells `member`, which voters named as holder in the attempt under
+    /// way and which claims the hold, once more in this round that this
+    /// candidate is back, with the epoch those voters keep for it.
+    pub(super) fn tell_again(&mut self, member: WorkerId) -> Vec<Output> {
+        let State::PreVote { round } = &mut self.state else {
+            return Vec::new();
+        };
+        let Some(&kept) = round.held_by.get(&member) else {
+            return Vec::new();
+        };
+        if !round.told_again.insert(member) {
+            return Vec::new();
+        }
+        self.back_to(&BTreeMap::from([(member, kept)]))
+    }
+
     /// Starts an attempt if the candidate is idle, the member wants the
     /// hold until it has it, enough voters are in reach, and the last
     /// attempt did not fail for a reason that no event announces. Call it

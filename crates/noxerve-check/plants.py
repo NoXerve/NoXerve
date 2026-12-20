@@ -213,6 +213,13 @@ PLANTS = {
             f"let answered = |v: &&WorkerId| {{\n            !{on('late-no-way-counts')} && (round.answered(**v) || round.waits.contains(*v))\n        }};",
         ),
     ],
+    "answers-no-later-claim": [
+        (
+            HOLD,
+            "match claims && rank > self.rank {",
+            f"match claims && rank > self.rank && !{on('answers-no-later-claim')} {{",
+        )
+    ],
     "makes-way-only-for-fresh": [
         (
             HOLD,
@@ -309,6 +316,7 @@ TESTS = {
     "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
+    "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
     "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",

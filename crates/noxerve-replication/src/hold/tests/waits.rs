@@ -379,3 +379,37 @@ fn an_idle_candidate_makes_way_for_a_better_claim_before_it_asks() {
     let pre_vote = |o: &Output| matches!(o, Output::Request(_, HoldRequest::PreVote { .. }));
     assert!(!out.iter().any(pre_vote), "{out:?}");
 }
+
+/// Voters named 20 to 10, which told it that it is back. 20 claims the hold
+/// in turn, as it may have taken an epoch at those voters since: 10, which
+/// ranks before it, tells it once more in this round, and only once.
+#[test]
+fn a_later_claim_of_a_named_holder_is_answered_once() {
+    let mut w = World::new(&[(10, 0)]);
+    let c = w.cands.get_mut(&10).unwrap();
+    c.set_wish(Wish::Hold);
+    let Some(Output::Request(_, HoldRequest::PreVote { round, .. })) = c.resume().first().cloned()
+    else {
+        panic!("10 asks");
+    };
+    let held = HoldReply::PreVote {
+        round,
+        refusal: Some(Refusal::Held { holder: 20 }),
+        highest: token(1),
+    };
+    let told = |out: &[Output]| {
+        (out.iter())
+            .filter(|o| matches!(o, Output::Peer(20, PeerMessage::Back { claims: true, .. })))
+            .count()
+    };
+    assert_eq!(told(&c.handle(1, sign(1, 10, held))), 1);
+    let claim = PeerMessage::Back {
+        rank: 1,
+        version: 0,
+        incarnation: 1,
+        token: token(2),
+        claims: true,
+    };
+    assert_eq!(told(&c.handle_peer(20, claim.clone())), 1);
+    assert_eq!(told(&c.handle_peer(20, claim)), 0, "once in a round");
+}

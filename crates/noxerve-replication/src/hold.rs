@@ -936,6 +936,9 @@ struct Round {
     no: BTreeSet<WorkerId>,
     /// Voters that a request of this round did not reach.
     lost: BTreeSet<WorkerId>,
+    /// Members that voters named as holders, told once more in this round
+    /// that this candidate is back, on their own claim.
+    told_again: BTreeSet<WorkerId>,
     /// Voters that came back before they answered this round: a request
     /// that did not reach one may have gone before it was back, and it is
     /// asked once more, once for each time it is back.
@@ -959,6 +962,7 @@ impl Round {
             no: BTreeSet::new(),
             lost: BTreeSet::new(),
             backed: BTreeSet::new(),
+            told_again: BTreeSet::new(),
             held_by: BTreeMap::new(),
             mine: BTreeSet::new(),
             votes: Vec::new(),
@@ -2078,13 +2082,20 @@ impl HoldCandidate {
                         self.fail_attempt(false)
                     }
                     // A member that claims the hold while this one asks for
-                    // it has it next, once this one holds.
+                    // it has it next, once this one holds. If voters named
+                    // it to this one as holder, and it ranks after this
+                    // one, it is told once more in this round that this one
+                    // is back: it may have taken an epoch at those voters
+                    // since it was first told, and it makes way.
                     State::PreVote { .. } | State::Grant { .. } => {
                         if claims {
                             self.claims.insert(from, (rank, version, incarnation));
                         }
                         self.stray = self.stray.max(Some(mine));
-                        Vec::new()
+                        match claims && rank > self.rank {
+                            true => self.tell_again(from),
+                            false => Vec::new(),
+                        }
                     }
                     _ => {
                         self.stray = self.stray.max(Some(mine));
