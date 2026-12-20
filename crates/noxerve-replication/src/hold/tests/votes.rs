@@ -32,6 +32,18 @@ fn a_vote_counts_however_late_it_comes() {
     assert_eq!(c.holding(), Some(token(1)));
 }
 
+/// A voter that membership declared gone is out of reach as well: the
+/// attempt ends on that event, though every request to it went out.
+#[test]
+fn an_attempt_ends_once_too_few_voters_are_left() {
+    let mut c = HoldCandidate::new(10, 1, config(), 0);
+    requests(c.tick());
+    c.voters_gone(&[3, 9].into());
+    assert!(c.is_attempting(), "two of three can still vote");
+    c.voters_gone(&[2].into());
+    assert!(!c.is_attempting());
+}
+
 #[test]
 fn an_attempt_ends_once_too_few_voters_can_be_reached() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);

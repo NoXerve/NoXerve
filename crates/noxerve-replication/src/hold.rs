@@ -2536,11 +2536,19 @@ impl HoldCandidate {
     }
 
     /// Takes in the voters whose lifetimes have ended, as membership
-    /// declared. A release that the voters left can no longer bring to a
-    /// quorum, counting those that took it, ends unfinished: the member is
-    /// idle, and a voter that comes back with a grant of the token for it
-    /// is cleared as for any member that holds nothing.
+    /// declared. They count as out of reach in an attempt under way, which
+    /// ends once too few voters have voted or still can. A release that the
+    /// voters left can no longer bring to a quorum, counting those that
+    /// took it, ends unfinished: the member is idle, and a voter that comes
+    /// back with a grant of the token for it is cleared as for any member
+    /// that holds nothing.
     pub fn voters_gone(&mut self, gone: &BTreeSet<WorkerId>) -> Vec<Output> {
+        if let State::PreVote { round } | State::Grant { round, .. } = &mut self.state {
+            round
+                .lost
+                .extend(gone.iter().filter(|v| self.config.voters.contains(v)));
+            return self.tally(false);
+        }
         let quorum = self.config.quorum();
         let State::Releasing {
             round,
