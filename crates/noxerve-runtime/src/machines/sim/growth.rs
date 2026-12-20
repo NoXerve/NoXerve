@@ -69,6 +69,12 @@ pub(super) enum Plant {
     /// A voter keeps a first pin that a majority of its set refused,
     /// each pinned to another first set.
     KeepDeadPin,
+    /// A program is told it cannot use the object as soon as most voters
+    /// refused its set for good, also while its own voter is pinned to it.
+    TellWhilePinned,
+    /// An attempt under way goes on asking the voters of the set it began
+    /// with once its worker uses another.
+    StaleAttempt,
 }
 
 impl Bus {
@@ -471,7 +477,7 @@ fn run_one(seed: u64, n: u64, crashes: bool, plant: Plant) -> Option<String> {
 /// What is wrong with a run that ended so, if anything.
 fn wrong_end(end: End, plant: Plant) -> Option<String> {
     match end {
-        End::Split(why) | End::Item26(why) => Some(why),
+        End::Split(why) | End::Item26(why) | End::Mistold(why) => Some(why),
         End::Untold(why) if plant == Plant::None => Some(why),
         End::Told(why) | End::Untold(why) if plant == Plant::KeepDeadPin => Some(why),
         _ => None,
@@ -609,7 +615,7 @@ fn growth_counts() {
     for (n, plant) in runs.chain([(7, Plant::None), (9, Plant::None)]) {
         let (mut split, mut told, mut known, mut untold) = (Vec::new(), 0, Vec::new(), Vec::new());
         let mut item_26 = Vec::new();
-        let mut dropped = 0;
+        let (mut dropped, mut mistold) = (0, Vec::new());
         for seed in seeds.clone() {
             let bus = ended(seed, n, true, plant);
             dropped += usize::from(bus.drops() > 0);
@@ -620,16 +626,18 @@ fn growth_counts() {
                 End::Told(_) => told += 1,
                 End::Known(_) => known.push(seed),
                 End::Untold(_) => untold.push(seed),
+                End::Mistold(_) => mistold.push(seed),
             }
         }
         println!(
             "COUNTS n {n} {plant:?}: split {} {split:?} split, known (item 26) {} {item_26:?} \
              told {told} untold, known (#172) {} {known:?} untold {} {untold:?}, runs with a \
-             dropped pin {dropped}",
+             dropped pin {dropped}, mistold {} {mistold:?}",
             split.len(),
             item_26.len(),
             known.len(),
-            untold.len()
+            untold.len(),
+            mistold.len()
         );
     }
 }
@@ -710,4 +718,42 @@ fn a_candidate_places_again_once_a_set_named_to_it_is_dead() {
 fn a_catch_up_that_waits_for_a_worker_out_of_its_view_is_told() {
     let end = ended(4_928, 7, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
+}
+
+/// Seed 4341's worker 1 drops its own first pin on the answers that refuse
+/// it for good (above), and its program hears nothing then. Told at once,
+/// as the runtime once did, it would hear that it cannot use the object
+/// until a person forces it, while the drop heals it.
+#[test]
+fn a_program_is_not_told_while_its_voter_still_holds_the_set() {
+    assert_eq!(run_one(4_341, 4, true, Plant::None), None);
+    let end = ended(4_341, 4, true, Plant::TellWhilePinned).end();
+    assert!(matches!(end, End::Mistold(_)), "{end:?}");
+}
+
+/// The first seeds where the plants of the runtime's rule 7 bugs show, for
+/// the checks of this branch alone: told while pinned, and an attempt that
+/// asks the voters of the set it began with.
+#[test]
+#[ignore = "a sweep of the checks of this branch"]
+fn plant_seeds() {
+    let number = |name| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
+    let first = number("NOXERVE_SIM_FIRST").unwrap_or(4_000);
+    let seeds = first..first + number("NOXERVE_SIM_SEEDS").unwrap_or(1_000);
+    for plant in [Plant::TellWhilePinned, Plant::StaleAttempt] {
+        for n in [2, 3, 4, 5, 7] {
+            let mut found = Vec::new();
+            for seed in seeds.clone() {
+                let end = ended(seed, n, true, plant).end();
+                if matches!(end, End::Mistold(_) | End::Untold(_) | End::Split(_)) {
+                    let base = ended(seed, n, true, Plant::None).end();
+                    found.push((seed, format!("{end:?}"), format!("{base:?}")));
+                    if found.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            println!("PLANT {plant:?} n {n}: {found:?}");
+        }
+    }
 }
