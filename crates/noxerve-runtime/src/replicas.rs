@@ -155,6 +155,10 @@ pub(crate) struct Replicas {
     /// This worker lost the state of its counter replicas: each one
     /// recovers before it answers.
     amnesia: AtomicBool,
+    /// How its catch-up after a loss of state ended: `None` while it runs,
+    /// `Some(true)` once it caught up (or if it lost nothing), `Some(false)`
+    /// if it ended first.
+    caught_up: tokio::sync::watch::Sender<Option<bool>>,
     /// The keys whose counter replica is recovering.
     recovering: Mutex<BTreeSet<(String, Vec<u8>)>>,
     /// Where register replicas keep their state, if anywhere.
@@ -256,6 +260,7 @@ impl Replicas {
             fences: Mutex::new(BTreeMap::new()),
             fencing: Mutex::new(BTreeMap::new()),
             amnesia: AtomicBool::new(false),
+            caught_up: tokio::sync::watch::channel(Some(true)).0,
             recovering: Mutex::new(BTreeSet::new()),
             dir: OnceLock::new(),
             universe: Mutex::new(BTreeSet::from([me])),
@@ -277,6 +282,7 @@ impl Replicas {
         let mut fresh = true;
         if root.join(LOST).read()?.is_some() {
             self.amnesia.store(true, Ordering::Relaxed);
+            self.caught_up.send_replace(None);
         }
         if let Some(bytes) = root.join(UNIVERSE).read()? {
             let known: Vec<WorkerId> = wire::from_cbor(&bytes)
@@ -379,6 +385,7 @@ impl Replicas {
     /// counter replicas recover before they answer.
     pub(crate) fn lost_state(&self) -> std::io::Result<()> {
         self.amnesia.store(true, Ordering::Relaxed);
+        self.caught_up.send_replace(None);
         // Kept, so that a key first seen after a later start recovers too.
         if let Some(root) = self.dir.get() {
             root.join(LOST).write(&[])?;
@@ -397,6 +404,14 @@ impl Replicas {
     /// Whether this worker lost its state and has not caught up yet.
     pub(crate) fn is_amnesic(&self) -> bool {
         self.amnesia.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the catch-up after a loss of state is over: whether the
+    /// worker caught up, or lost nothing.
+    pub(crate) async fn caught_up(&self) -> bool {
+        let mut over = self.caught_up.subscribe();
+        let caught = over.wait_for(Option::is_some).await;
+        caught.is_ok_and(|c| *c == Some(true))
     }
 
     /// Catches up after a loss of state: asks every other worker of the
@@ -458,9 +473,15 @@ impl Replicas {
                 loop {
                     tokio::select! {
                         biased;
-                        on = &mut tick => if on { break } else { return },
+                        on = &mut tick => if on { break } else {
+                            this.caught_up.send_replace(Some(false));
+                            return;
+                        },
                         answer = rx.recv() => {
-                            let Some((from, name, keys, complete)) = answer else { return };
+                            let Some((from, name, keys, complete)) = answer else {
+                                this.caught_up.send_replace(Some(false));
+                                return;
+                            };
                             if complete && pending.remove(&(name.clone(), from)) {
                                 listed.extend(keys.into_iter().map(|k| (name.clone(), k)));
                             }
@@ -487,10 +508,12 @@ impl Replicas {
                 if !this.commit(&mesh, k, next).await {
                     // Stays a worker that lost its state; a later start
                     // catches up again.
+                    this.caught_up.send_replace(Some(false));
                     return;
                 }
             }
             this.amnesia.store(false, Ordering::Relaxed);
+            this.caught_up.send_replace(Some(true));
             // A key no complete list holds was not kept here before the
             // loss: its replica, made recovering since, has answered
             // nothing, and starts empty instead.

@@ -1533,6 +1533,14 @@ impl Worker {
         self.mesh().state.is_amnesic()
     }
 
+    /// Waits until this worker no longer [catches
+    /// up](Self::is_catching_up): `true` once it caught up, or at once if
+    /// it lost nothing; `false` if this start ended first, as one that a
+    /// later start of the worker passed does ([`Event::Superseded`]).
+    pub async fn caught_up(&self) -> bool {
+        self.mesh().state.caught_up().await
+    }
+
     /// The service it runs.
     pub fn service(&self) -> &str {
         self.mesh().service()
