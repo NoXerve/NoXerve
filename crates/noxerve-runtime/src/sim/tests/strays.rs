@@ -490,7 +490,16 @@ async fn a_growth_heard_of_late(g: Strays) -> Wrong {
     for m in [1, 3] {
         g.begin(m, "empty").await;
         let worker = g.one(m);
-        let waits = || !worker.is_catching_up() && worker.unresolved() > 0;
+        // It cannot tell its sets, or it cannot catch up while workers it
+        // asks are down.
+        let blocked = || {
+            !worker
+                .mesh()
+                .state
+                .catch_up_blocked(worker.mesh())
+                .is_empty()
+        };
+        let waits = || !worker.is_catching_up() && worker.unresolved() > 0 || blocked();
         g.until("a worker cannot tell its sets", waits).await;
     }
     for m in [4, 5] {

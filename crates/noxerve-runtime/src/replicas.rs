@@ -2523,11 +2523,21 @@ mod tests {
             .map(|k| crate::serve::worker_id(&k.peer_id()))
             .collect();
         let home = |i: usize| dir.path().join(i.to_string());
+        // Each replica of the key is pinned to the set without the next
+        // worker, so no set has a majority.
         let without_next = |i: usize| -> Vec<WorkerId> {
             (0..N)
                 .filter(|j| *j != (i + 1) % N)
                 .map(|j| ids[j])
                 .collect()
+        };
+        // Voters 0 and 1 of the hold are pinned to the set of 0, 1 and 2,
+        // voters 2 and 3 to the set of 1, 2 and 3: each set is pinned by a
+        // majority of its voters, so neither is refused for good by most
+        // of them (rule 7), and neither is dropped.
+        let pinned = |i: usize| -> Vec<WorkerId> {
+            let first = if i < 2 { 0 } else { 1 };
+            ids[first..first + 3].to_vec()
         };
         let pem = |i: usize| dir.path().join(format!("{i}.pem"));
         for (i, key) in keys.iter().enumerate() {
@@ -2546,10 +2556,8 @@ mod tests {
             drop(open());
             std::fs::remove_file(home(i).join("registers").join(CATCHING_UP)).unwrap();
             let r = open();
-            // Each worker is pinned to the set without the next one, so no
-            // set has a majority.
+            crate::hold::store_voter(&StoragePath::files(home(i)), "h", me, &pinned(i), 7);
             let set = without_next(i);
-            crate::hold::store_voter(&StoragePath::files(home(i)), "h", me, &set, 7);
             let query = Request::Query {
                 id: RequestId::default(),
                 epoch: 1,
@@ -2572,7 +2580,7 @@ mod tests {
                 workers.push(b.start().await.unwrap());
             }
             for w in &workers {
-                while w.peers().len() < N {
+                while w.peers().len() < N || w.is_catching_up() {
                     tokio::task::yield_now().await;
                 }
             }
@@ -2581,7 +2589,7 @@ mod tests {
         let workers = start().await;
         let one = Value::Int(1);
         for (i, w) in workers.iter().enumerate() {
-            assert_eq!(w.hold("h").unwrap().voters(), Some(without_next(i)));
+            assert_eq!(w.hold("h").unwrap().voters(), Some(pinned(i)));
             let r = w.register("r").unwrap();
             let failure = r
                 .compare_and_set(&split.1, None, Some(&one), vec![])

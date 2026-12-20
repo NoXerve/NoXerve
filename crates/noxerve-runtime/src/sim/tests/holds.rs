@@ -32,6 +32,7 @@ fn an_attempt_is_not_told_why_an_earlier_one_was_refused() {
                 group.start(machine).await;
             }
             group.whole().await;
+            group.caught_up().await;
             let hold = group.worker(1).unwrap().hold("lead").unwrap();
             hold.acquire().await.unwrap();
             hold.release().await.unwrap();
@@ -111,6 +112,7 @@ fn an_attempt_waits_for_slow_voters() {
                     group.start(machine).await;
                 }
                 group.whole().await;
+                group.caught_up().await;
                 let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
                 // Let the voters be chosen, on quick disks.
                 lead(1).acquire().await.unwrap();
@@ -151,6 +153,10 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
             let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
             lead(1).acquire().await.unwrap();
             lead(1).release().await.unwrap();
+            // The release ends once a majority of the voters stored it; the
+            // others store it before the links break, so that none still
+            // names worker 1 as the holder.
+            group.world.sleep(Duration::from_secs(1)).await;
             let one = group.worker(1).unwrap();
             let order = succession(one.mesh().salt(), &one.view(), b"lead");
             let is_first = |m: &u64| group.worker(*m).unwrap().id() == order[0];
@@ -243,6 +249,7 @@ fn an_attempt_goes_on_with_the_voters_it_is_told() {
                 group.start(machine).await;
             }
             group.whole().await;
+            group.caught_up().await;
             let hold = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
             hold(1).acquire().await.unwrap();
             hold(1).release().await.unwrap();
@@ -361,6 +368,7 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
                 group.start(machine).await;
             }
             group.whole().await;
+            group.caught_up().await;
             let one = group.worker(1).unwrap();
             let two = group.worker(2).unwrap().id();
             let hold = one.hold("lead").unwrap();

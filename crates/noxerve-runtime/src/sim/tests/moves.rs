@@ -122,6 +122,7 @@ impl Ranked {
                     group.start(machine).await;
                 }
                 group.whole().await;
+                group.caught_up().await;
                 let mut workers: Vec<Worker> =
                     (1..=MACHINES).map(|m| group.worker(m).unwrap()).collect();
                 let order = succession(workers[0].mesh().salt(), &workers[0].view(), b"lead");
