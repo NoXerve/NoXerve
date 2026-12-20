@@ -35,9 +35,10 @@
 //! [`RESEND_TICKS`] ticks of the pacer, until each has answered. One
 //! question covers every object. A worker that is asked adds the asker to
 //! its universe before it reads its pins, and answers with the pins it
-//! holds, its universe and its view. The answer is complete only once every
-//! **newcomer**, another worker that asked and is not in the view yet, has
-//! entered the view or is gone, its links closed. A link that closes takes
+//! holds, its universe and its view. The answer is complete only once the
+//! worker's own first view is complete, and every **newcomer**, another
+//! worker that asked and is not in the view yet, has entered the view or is
+//! gone, its links closed. A link that closes takes
 //! back the answer that came over it: that worker is asked again, unless
 //! the complete first view no longer holds it. Once every worker asked has
 //! answered, the machine gives [`Output::Learned`], and once the driver
@@ -180,7 +181,8 @@ pub(crate) enum Input {
         knows: Digests,
         /// Whether the answer is complete: false from a worker that lost
         /// its state and has not caught up, and while the worker that
-        /// answered waits for a newcomer ([`Pins::awaits_newcomer`]).
+        /// answered waits for a newcomer, or for its own first view
+        /// ([`Pins::answers_in_full`]).
         complete: bool,
         /// Whether the worker that answered lost its state and has not
         /// caught up.
@@ -277,6 +279,9 @@ struct CatchUp {
     pending: Option<BTreeSet<WorkerId>>,
     /// Those that answered, and whose links closed since.
     again: BTreeSet<WorkerId>,
+    /// Those whose last answer was not complete, or of a worker that lost
+    /// its state: they wait for others themselves.
+    waiting: BTreeSet<WorkerId>,
     /// Per register key, the sets named, and by whom.
     listed: BTreeMap<Key, Vec<NamedSet>>,
     /// [`Output::Learned`] was given.
@@ -390,6 +395,15 @@ impl Pins {
         pending.into_iter().flatten().copied().collect()
     }
 
+    /// The workers this worker's catch-up waits for whose last answer was
+    /// not complete, or said they lost their state: they wait for others
+    /// themselves.
+    pub(crate) fn answered_in_part(&self) -> Vec<WorkerId> {
+        let waiting = self.catch_up.as_ref().map(|c| &c.waiting);
+        let waits = |w: &&WorkerId| waiting.is_some_and(|c| c.contains(*w));
+        self.awaited().iter().filter(waits).copied().collect()
+    }
+
     /// Whether this worker, which holds no pin of an object, may have held
     /// one to `set` before it lost its state: with it, those of `set` that
     /// it has not heard since make a quorum.
@@ -478,6 +492,15 @@ impl Pins {
     /// asked, and is neither in the view yet nor gone.
     pub(crate) fn awaits_newcomer(&self, asker: WorkerId) -> bool {
         self.newcomers.iter().any(|&w| w != asker)
+    }
+
+    /// Whether an answer to `asker` is complete: this worker's first view
+    /// is complete, and it awaits no newcomer. A worker started again knows
+    /// no newcomer of the start before, and before its first view is
+    /// complete it does not know whom the group holds: an answer then would
+    /// leave out a worker that settled meanwhile.
+    pub(crate) fn answers_in_full(&self, asker: WorkerId) -> bool {
+        self.complete && !self.awaits_newcomer(asker)
     }
 
     /// Whether this worker started without state and has not caught up.
@@ -861,6 +884,14 @@ impl Machine for Pins {
                     return;
                 }
                 let lost_too = lost && self.lost && self.catch_up.is_some();
+                if let Some(c) = self.catch_up.as_mut() {
+                    let waits = (lost && !lost_too) || (!more && !complete && !lost_too);
+                    if waits {
+                        c.waiting.insert(from)
+                    } else {
+                        c.waiting.remove(&from)
+                    };
+                }
                 if lost && !lost_too {
                     self.answers.remove(&from);
                     return;

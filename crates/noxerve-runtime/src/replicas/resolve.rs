@@ -21,6 +21,10 @@ use crate::hold::NamedSet;
 /// How many keys this worker resolves at a time.
 const AT_ONCE: usize = 16;
 
+/// What a person can do for a worker that is gone for good.
+const REPLACE: &str = "replace a worker that is gone for good by a worker with its peer key \
+                       and an empty data directory";
+
 /// How many times a replica asks those that did not answer whether a set is
 /// the key's. The next request that names the set starts over.
 const ASK_AGAIN: u32 = 3;
@@ -302,21 +306,127 @@ impl Replicas {
         }
     }
 
+    /// An operation of this worker completed on `set`, so a quorum of it
+    /// belongs to the key. A replica of this worker pinned to another first
+    /// set, on which it holds no value and no seal, goes over: as a member
+    /// of `set` once a quorum confirms it, or else as a replica outside it
+    /// that names it. From then on it grants no other first set. It is one
+    /// write of the replica's record, made only where a stray set was
+    /// pinned.
+    pub(super) async fn used_on(&self, mesh: &Arc<Mesh>, k: &RegisterKey, set: &[WorkerId]) {
+        let stray = {
+            let registers = self.registers.lock().expect("registers lock");
+            registers.get(k).is_some_and(|r| {
+                let pinned = r.register.set();
+                !pinned.is_empty() && pinned != set && r.register.may_go_over()
+            })
+        };
+        if !stray {
+            return;
+        }
+        if set.contains(&self.me) {
+            self.confirm(mesh, k, set);
+            return;
+        }
+        let (me, incarnation) = (self.me, self.incarnation);
+        self.settle(mesh, k, |r| {
+            if r.register.may_go_over() && r.register.set() != set {
+                r.register = RegisterReplica::learned(me, set, &[], false, incarnation);
+            }
+        })
+        .await;
+    }
+
     fn may_go_over(&self, k: &RegisterKey) -> bool {
         let registers = self.registers.lock().expect("registers lock");
         (registers.get(k)).is_none_or(|r| r.register.may_go_over())
     }
 
     /// What a program is told of an operation that too few replicas
-    /// answered: also whom this worker waits for, if it has not caught up.
-    pub(super) fn no_majority(&self, mesh: &Mesh, name: &str) -> String {
+    /// answered by its deadline. A worker that has not caught up waits for
+    /// workers it asked, any of which may be the only one that knows the set
+    /// of a key: the key is unavailable until they answer, or until a person
+    /// replaces those gone for good, and the program is told so.
+    pub(super) fn no_majority(&self, mesh: &Mesh, name: &str) -> Failure {
         let so = format!("no majority of the replicas of [state.{name}] answered");
-        match mesh.pins(|p| p.is_catching_up().then(|| p.awaited())) {
-            Some(workers) => format!(
-                "{so}: this worker has not caught up, and waits for the answers of {workers:?}"
-            ),
-            None => so,
+        match self.awaits_catch_up(mesh) {
+            Some(why) => Failure::new(FailureKind::Unavailable, format!("{so}: {why}")),
+            None => Failure::new(FailureKind::Timeout, so),
         }
+    }
+
+    /// The workers that this worker's catch-up waits for, once each of
+    /// them is down, out of its view, or answered only in part, as it
+    /// waits for others itself: none while it has caught up, or waits for
+    /// a worker that is up and answers soon.
+    pub(crate) fn catch_up_blocked(&self, mesh: &Mesh) -> Vec<WorkerId> {
+        let view = mesh.view();
+        let blocked = |p: &crate::machines::pins::Pins| {
+            let (awaited, partly) = (p.awaited(), p.answered_in_part());
+            let stuck = |w: &WorkerId| !view.members().contains(w) || partly.contains(w);
+            (p.is_catching_up() && awaited.iter().all(stuck)).then_some(awaited)
+        };
+        mesh.pins(blocked).unwrap_or_default()
+    }
+
+    /// Why a key is unavailable while this worker has not caught up, if it
+    /// has not.
+    fn awaits_catch_up(&self, mesh: &Mesh) -> Option<String> {
+        let workers = mesh.pins(|p| p.is_catching_up().then(|| p.awaited()))?;
+        (!workers.is_empty()).then(|| {
+            format!(
+                "unavailable until workers {workers:?} answer this worker's catch-up, since one \
+                 of them may be the only one that knows a key's replicas; {REPLACE}"
+            )
+        })
+    }
+
+    /// What a program is told of operation `op`, which did not end by its
+    /// deadline. If a majority of its set answered, others contended, and
+    /// time ran out. If not, the set cannot answer: the key is unavailable
+    /// until a majority does, and the program is told which members do not
+    /// and why: down (out of this worker's view), up and silent (catching
+    /// up, or recovering), or pinned to another set.
+    pub(super) fn unanswered(&self, mesh: &Mesh, name: &str, op: &Operation<Vec<u8>>) -> Failure {
+        let set = op.config().replicas();
+        let register::Standing {
+            answered,
+            pinned,
+            quiet,
+        } = op.standing();
+        if answered.len() > set.len() / 2 {
+            let why = format!(
+                "a majority of the replicas of [state.{name}] answered, and others' operations \
+                 on the key kept this one from ending in time"
+            );
+            return Failure::new(FailureKind::Timeout, why);
+        }
+        if let Some(why) = self.awaits_catch_up(mesh) {
+            return Failure::new(FailureKind::Unavailable, why);
+        }
+        let view = mesh.view();
+        let (down, silent): (Vec<WorkerId>, Vec<WorkerId>) =
+            quiet.iter().partition(|w| !view.members().contains(w));
+        let mut parts = Vec::new();
+        if !down.is_empty() {
+            parts.push(format!("workers {down:?} are down"));
+        }
+        if !silent.is_empty() {
+            parts.push(format!(
+                "workers {silent:?} do not answer: they catch up or recover"
+            ));
+        }
+        for (w, other) in pinned {
+            parts.push(format!("worker {w} is pinned to the set {other:?}"));
+        }
+        Failure::new(
+            FailureKind::Unavailable,
+            format!(
+                "unavailable until a majority of the set {set:?} of [state.{name}] answers: {}; \
+                 {REPLACE}",
+                parts.join(", ")
+            ),
+        )
     }
 
     /// The widest first set that holds this worker, of those its replica of

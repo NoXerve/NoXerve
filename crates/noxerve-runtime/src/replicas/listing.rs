@@ -79,7 +79,7 @@ impl Part {
     }
 
     /// The answer with these pins, of a worker that `lost` its state or
-    /// `waits` for a newcomer.
+    /// `waits` for a newcomer or its own first view.
     fn answer(
         self,
         id: u64,
@@ -420,7 +420,7 @@ impl Replicas {
                 };
                 let losses = digest_of(&this.losses());
                 let (knows, waits, now) = mesh.pins(|p| {
-                    let waits = p.awaits_newcomer(asker);
+                    let waits = !p.answers_in_full(asker);
                     (p.digests(asker, losses), waits, p.view_with(asker))
                 });
                 // A worker that entered the view meanwhile is told of, and

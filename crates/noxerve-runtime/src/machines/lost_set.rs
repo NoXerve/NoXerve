@@ -463,7 +463,7 @@ impl World {
         }
         let n = &self.nodes[&to];
         let lost = n.start > 1 && n.pins.is_catching_up();
-        let complete = !lost && !n.pins.awaits_newcomer(from);
+        let complete = !lost && n.pins.answers_in_full(from);
         let pin = (!n.copy.set.is_empty() && after.is_none()).then(|| {
             let told = n.search.as_ref().map(|(_, told)| told.clone());
             let unsure = told.is_some() && n.copy.from.is_empty();
