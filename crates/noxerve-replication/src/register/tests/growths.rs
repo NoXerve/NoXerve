@@ -33,6 +33,7 @@ fn a_key_used_alone_grows_before_joiners_answer() {
         r.outcome(),
         Some(Outcome::Read { value: Some(7), .. })
     ));
+    assert_eq!(r.grown_from(), [1], "the set it completed on grew from 1");
 }
 
 /// A growth sealed on 1 to five workers; three joiners were catching up
@@ -96,6 +97,7 @@ fn a_first_set_is_not_grown() {
     let (mut w, out) = Operation::write((10, 1), Config::majority([1, 2, 3]).unwrap(), 1, 1, 7);
     deliver(&mut w, &mut ws, out, &[1, 2]);
     assert!(matches!(w.outcome(), Some(Outcome::Written { .. })));
+    assert!(w.grown_from().is_empty());
     for w in [1, 2] {
         assert_eq!(ws[&w].set(), [1, 2, 3]);
         assert!(ws[&w].durable().from.is_empty());

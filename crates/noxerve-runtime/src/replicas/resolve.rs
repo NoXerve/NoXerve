@@ -306,14 +306,21 @@ impl Replicas {
         }
     }
 
-    /// An operation of this worker completed on `set`, so a quorum of it
-    /// belongs to the key. A replica of this worker pinned to another first
-    /// set, on which it holds no value and no seal, goes over: as a member
-    /// of `set` once a quorum confirms it, or else as a replica outside it
-    /// that names it. From then on it grants no other first set. It is one
-    /// write of the replica's record, made only where a stray set was
-    /// pinned.
-    pub(super) async fn used_on(&self, mesh: &Arc<Mesh>, k: &RegisterKey, set: &[WorkerId]) {
+    /// An operation of this worker completed on `set`, which grew from
+    /// `from` (empty for a first set), so a quorum of it belongs to the key.
+    /// A replica of this worker pinned to another first set, on which it
+    /// holds no value and no seal, goes over: as a member of `set` once a
+    /// quorum confirms it, or else as a replica outside it that names it,
+    /// and the set it grew from. From then on it grants no other first set.
+    /// It is one write of the replica's record, made only where a stray set
+    /// was pinned.
+    pub(super) async fn used_on(
+        &self,
+        mesh: &Arc<Mesh>,
+        k: &RegisterKey,
+        set: &[WorkerId],
+        from: &[WorkerId],
+    ) {
         let stray = {
             let registers = self.registers.lock().expect("registers lock");
             registers.get(k).is_some_and(|r| {
@@ -331,7 +338,7 @@ impl Replicas {
         let (me, incarnation) = (self.me, self.incarnation);
         self.settle(mesh, k, |r| {
             if r.register.may_go_over() && r.register.set() != set {
-                r.register = RegisterReplica::learned(me, set, &[], false, incarnation);
+                r.register = RegisterReplica::learned(me, set, from, false, incarnation);
             }
         })
         .await;
@@ -575,5 +582,44 @@ impl Replicas {
             .expect("epoch ops lock")
             .remove(&op_no);
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Worker;
+    use crate::sim::World;
+
+    /// A replica pinned alone to a stray first set goes over to a set that
+    /// grew, outside it, that an operation completed on: it names that set
+    /// and the one it grew from, as the replicas of the set do.
+    #[test]
+    fn a_stray_replica_names_where_the_set_it_goes_over_to_grew_from() {
+        let world = World::new(0);
+        let key = World::key(1);
+        let home = world.home(1, &key);
+        world.run(async move {
+            let worker = Worker::builder("org.example.strays")
+                .key(key)
+                .admit_any()
+                .listen("quic://127.0.0.1:1")
+                .register("r")
+                .driver(home.driver())
+                .start()
+                .await
+                .expect("a start");
+            let read = worker.register("r").unwrap().get(b"k").await;
+            assert!(matches!(read, Ok(None)), "{read:?}");
+            let (mesh, me) = (worker.mesh(), worker.id());
+            let stray = mesh.state.replica_of("r", b"k").unwrap();
+            assert_eq!(stray.set(), [me]);
+            let (grown, from) = ([1, 2, 3], [1, 2]);
+            assert!(!grown.contains(&me));
+            let k = ("r".to_string(), b"k".to_vec());
+            mesh.state.used_on(mesh, &k, &grown, &from).await;
+            let replica = mesh.state.replica_of("r", b"k").unwrap();
+            assert_eq!(replica.set(), grown);
+            assert_eq!(replica.durable().from, from);
+        });
     }
 }
