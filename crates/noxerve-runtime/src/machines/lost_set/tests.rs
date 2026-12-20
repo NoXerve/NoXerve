@@ -129,6 +129,12 @@ fn no_loss_during_a_join_misses_a_write_in_a_share() {
         index: number(index),
         of: number(of),
     };
+    // A share past the last searches nothing, and passes.
+    assert!(share.index < share.of, "{said}: no such share");
+    assert!(
+        matches!(last, "1" | "3"),
+        "{said}: the worker ranked last is 1 or 3"
+    );
     let found = search_share(rank, AT_ONCE, 100_000_000, share);
     eprintln!("{share:?}: {} states, {} ended", found.states, found.ended);
     assert!(!found.cut, "{} states", found.states);
