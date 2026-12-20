@@ -107,7 +107,7 @@ fn a_member_with_loss_or_slow_peers_is_not_degraded() {
 
 #[test]
 fn a_member_cut_off_is_degraded_after_its_first_unanswered_probes() {
-    for (n, bound) in [(2, 5.0), (3, 16.0), (5, 8.0), (30, 8.0), (100, 8.0)] {
+    for (n, bound) in [(2, 5.0), (3, 5.0), (5, 5.0), (30, 5.0), (100, 5.0)] {
         let mut slowest = 0.0_f64;
         for seed in 0..10 {
             let mut sim = group(seed, n);

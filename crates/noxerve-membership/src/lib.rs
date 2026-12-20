@@ -88,9 +88,12 @@
 //!   itself raise it, answered probes lower it. Each point makes the member
 //!   probe one round less often and wait one round longer for answers, so a
 //!   member that is slow itself waits more before it concludes anything.
-//!   A member whose own probes go unanswered `degraded_probes` times in a
-//!   row, by the targets and by every helper, is **degraded**
-//!   ([`Membership::is_degraded`]): it is the one cut off. A probe during
+//!   A member that holds against itself the evidence that the others
+//!   need to suspect it is **degraded** ([`Membership::is_degraded`]): one
+//!   probe of its own that neither the target nor any helper answered, or,
+//!   with nobody but the target to compare with, `alone_misses` direct
+//!   probes in a row. It is the one cut off, and knows it before anybody
+//!   can declare it dead, since a verdict waits for more. A probe during
 //!   which nobody was heard also asks the member heard last, besides the
 //!   helpers, so that a member with few live peers among many lost ones
 //!   finds one of them.
@@ -459,13 +462,23 @@ impl Membership {
         self.health
     }
 
-    /// Whether this member is degraded: others are in its view, but
-    /// `degraded_probes` of its own probes in a row went unanswered, by the
-    /// target and by every helper, with no fresh heartbeat from anybody
-    /// since. A degraded member is the one cut off, or the only one left
-    /// running; it accuses nobody, since its probes stay inconclusive.
+    /// Whether this member is degraded: others are in its view, but it
+    /// holds against itself the evidence that the others need to suspect
+    /// it, with no fresh heartbeat from anybody since. That is one probe of
+    /// its own that neither the target nor any helper answered, or, with
+    /// nobody but the target to compare with (a group of two),
+    /// `config.alone_misses` direct probes in a row. A verdict of the others
+    /// on this member waits for at least `suspicion_rounds` rounds more, so
+    /// a member cut off knows it first. A degraded member is the one cut
+    /// off, or the only one left running; it accuses nobody, since its
+    /// probes stay inconclusive.
     pub fn is_degraded(&self) -> bool {
-        !self.left && self.in_view > 0 && self.unanswered >= self.config.degraded_probes
+        let misses = if self.in_view > 1 {
+            1
+        } else {
+            self.config.alone_misses
+        };
+        !self.left && self.in_view > 0 && self.unanswered >= misses
     }
 
     /// Whether this member hears nobody just now: others are in its view,
