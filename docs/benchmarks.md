@@ -584,6 +584,13 @@ Two more limits have no measurement yet: after a crash, no call fails that anoth
 
 <!-- end -->
 
+The scale checks of `noxerve-sim` keep two more known excesses, with one worker in eight starved and nobody joining (`--only joins`, and nightly `--only joins-starved` at 3,000 workers):
+
+| What has to change | Promises it breaks today |
+|---|---|
+| a refutation goes ahead of failure news only where an accusation was heard, so its relays to workers that heard none pass it on as plain news, and it reaches the last of the workers that suspected the incarnation it answers by chance | of the workers that keep up and suspected an incarnation, those that hold its refutation 16 rounds after it was made: 100%; 99%; 70% at 300; 1,000; 3,000 (50% at 3,000 when a raise goes ahead only where the worker was held suspected). Workers declared dead while they ran, in 200 rounds: 0; 0 to 1; 2 to 10 at 300; 1,000; 3,000, held below 15 at 3,000 as a regression guard |
+| each worker passes on only so much per round, and a starved suspect's own backlog delays its refutation by about 20 rounds | a crash, all others drop it: 49 rounds at 3,000, over the calm bound of 42, held to 63 |
+
 ## Balance as a curve
 
 The ratio of the busiest worker to the mean has a declared growth too, and the busiest worker's amount is listed next to it. From the same runs:

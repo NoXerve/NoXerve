@@ -54,10 +54,12 @@
 //!   then other failure news, then the rest, least-sent first within each
 //!   class, so the gossip per message stays bounded however large the
 //!   cluster, a burst of joins cannot delay a suspicion, and a burst of
-//!   failures cannot delay a refutation. A raise of incarnation is a
-//!   refutation where a suspicion or death of that member was heard within
-//!   one suspicion period, and plain news elsewhere; a stale suspicion or
-//!   death sends the newer record first again.
+//!   failures cannot delay a refutation. A raise of incarnation with the
+//!   same address and metadata is a refutation where the member is held
+//!   suspected or dead, or a suspicion or death of it was heard within one
+//!   suspicion period, and plain news elsewhere; a stale suspicion or death
+//!   of the same start sends the newer record first again, once for each
+//!   incarnation.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
 //!   `repair_rounds` rounds exchanges full lists with a peer; this is how a

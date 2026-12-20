@@ -19,8 +19,8 @@
 //! crashed**, newcomers join at every wrong suspicion and leave 20 rounds
 //! later: the members that keep running and are declared dead all the same.
 //! Starved groups of 300 or more also run both with nobody joining; with
-//! nobody crashed, they measure whether each refutation spreads at least
-//! as fast as the suspicion it answers.
+//! nobody crashed, they measure how many of the members that suspected an
+//! incarnation hold its refutation 16 rounds after it was made.
 
 use crate::Args;
 use crate::membership::{convergence_bound, join_all, round, rounds, slowest_bound};
@@ -346,6 +346,14 @@ impl Race {
     }
 }
 
+/// The starved runs with nobody joining, once, at `--members` members and
+/// the seed asked for: the nightly check at 3,000 members.
+pub fn starved(args: &Args, r: &mut Report) {
+    let (n, first) = (args.members(), args.seed * 1_000);
+    after_a_crash(r, n, Setting::Starved, 0, first..first + 1);
+    wrong_verdicts(r, n, Setting::Starved, 0, first..first + 1);
+}
+
 pub fn run(args: &Args, r: &mut Report) {
     for n in sizes(args) {
         for setting in Setting::ALL {
@@ -382,16 +390,20 @@ fn after_a_crash(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Ra
     // message or a stall may cost a suspicion its confirmations.
     let bound = match setting {
         Setting::Calm => Limit::AtMost(slowest_bound(&Config::default(), n)),
-        // Deaths must still get through the refutations of starved members:
-        // passing every raise of an incarnation first held a crash up for
-        // 73.8 rounds at 1,000 and 259 at 3,000. A known excess: at 3,000
-        // the slowest takes 51.2 rounds (#158), more than the calm bound,
-        // because each worker passes on only so much per round and a
-        // starved suspect's own backlog delays its refutation by about 20
-        // rounds. An extra gossip frame a round under any backlog cuts it to
-        // 32 rounds, but the frames go out in a calm group too: 92% more
-        // bytes there with two. Counted on failure news alone, they leave a
-        // calm group as it is but cut the crash only to 43 rounds with two.
+        // Deaths must still get through the refutations of starved members.
+        // The bound is one and a half times the slowest calm bound: a chosen
+        // factor, not a measured one. Passing every raise of an incarnation
+        // ahead of failure news holds a crash up for 74 to 227 rounds at
+        // 1,000 (bound 54) and 230 at 3,000 (bound 63); the rule takes 24 to
+        // 27 rounds at 1,000 and 49 at 3,000, and the earlier one, which
+        // passes a raise first only where the member was held suspected,
+        // 21 to 28 and 53. A known excess at 3,000, over the calm bound:
+        // each worker passes on only so much per round, and a starved
+        // suspect's own backlog delays its refutation by about 20 rounds.
+        // An extra gossip frame a round under any backlog cuts it to 32
+        // rounds, but the frames go out in a calm group too: 92% more bytes
+        // there with two. Counted on failure news alone, they leave a calm
+        // group as it is but cut the crash only to 43 rounds with two.
         Setting::Starved if count == 0 && n <= 3_000 => {
             Limit::AtMost(1.5 * slowest_bound(&Config::default(), n))
         }
@@ -435,7 +447,8 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
             // Starved members are not told from crashed ones for sure. A
             // few of the members watched are declared dead in 200 rounds;
             // more in a larger group, where a member hears of a refutation
-            // later. Above 1,000 members with nobody joining, see below.
+            // later. Above 1,000 members with nobody joining, see "declared
+            // dead" below.
             "slow declared dead" if setting == Setting::Starved && n > 1_000 && count == 0 => {
                 Limit::Report
             }
@@ -452,30 +465,62 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
     if !reach {
         return;
     }
+    // Declared dead while they ran, starved members included: they are
+    // the ones accused. A regression guard at 3,000 members, held to one in
+    // 200 of the members watched (15 a run): a chosen factor, not a bound
+    // derived from a cause. With a raise of incarnation ahead of failure
+    // news only where the member was held suspected, 27 to 34 a run (mean
+    // 31); since it also goes ahead where an accusation was heard, 2 to 10
+    // (mean 6.5), seeds 201 to 208. A known excess all the same, for the
+    // cause below. At 1,000, both stay at 2 or fewer.
     let dead = sum[0] + sum[1];
+    let limit = if n > 1_000 && n <= 3_000 {
+        Limit::AtMost((watched / 200) as f64)
+    } else {
+        Limit::Report
+    };
     r.add(
         S,
         format!("{what}, nobody crashed: declared dead"),
         dead as f64,
         "",
-        Limit::Report,
+        limit,
     );
+    // A refutation must reach the members that suspected the incarnation
+    // it answers. Of those that keep up, the share that hold it AGE rounds
+    // after it was made is a guard up to 1,000, which the earlier rule
+    // passes too: all at 300 with either, and at 1,000 98% with a raise
+    // ahead of failure news only where the member was held suspected, 99%
+    // since. A known excess at 3,000: 50% before and 70% since, reported.
+    // The channel carries less than the starved members' refutations and
+    // suspicions ask of it, and a refutation goes ahead of failure news
+    // only where an accusation was heard, so its relays to members that
+    // heard none pass it on as plain news, and reach the last accusers by
+    // chance.
     let share = |a: u64, b: u64| if b == 0 { 1.0 } else { a as f64 / b as f64 };
-    for (metric, value) in [
+    let guard = if n <= 1_000 {
+        Limit::AtLeast(0.95)
+    } else {
+        Limit::Report
+    };
+    for (metric, value, limit) in [
         (
-            "accusers that keep up and hold the refutation 16 rounds on",
+            format!("accusers that keep up and hold the refutation {AGE} rounds on"),
             share(raced.reached, raced.accusers),
+            guard,
         ),
         (
-            "accusers that hold the refutation 16 rounds on",
+            format!("accusers that hold the refutation {AGE} rounds on"),
             share(raced.reached_all, raced.accusers_all),
+            Limit::Report,
         ),
         (
-            "refutations of an incarnation nobody was seen to suspect",
+            "refutations of an incarnation nobody was seen to suspect".to_string(),
             share(raced.unattributed, raced.refutations),
+            Limit::Report,
         ),
     ] {
         let metric = format!("{what}, nobody crashed: {metric}");
-        r.add(S, metric, value, "", Limit::Report);
+        r.add(S, metric, value, "", limit);
     }
 }
