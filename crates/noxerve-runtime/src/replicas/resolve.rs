@@ -436,6 +436,47 @@ impl Replicas {
         )
     }
 
+    /// Waits until the view shows that fewer than a majority of `set`, this
+    /// worker counted in, are up: the set cannot answer then, until some of
+    /// them come back. Gives what the program is told, which names those
+    /// out of the view.
+    pub(super) async fn out_of_reach(&self, mesh: &Mesh, name: &str, set: &[WorkerId]) -> Failure {
+        let down = self
+            .when_viewed(mesh, |members| {
+                let out = |w: &WorkerId| *w != self.me && !members.contains(w);
+                let down: Vec<WorkerId> = set.iter().copied().filter(out).collect();
+                (set.len() - down.len() <= set.len() / 2).then_some(down)
+            })
+            .await;
+        Failure::new(
+            FailureKind::Unavailable,
+            format!(
+                "unavailable until a majority of the set {set:?} of [state.{name}] is up: \
+                 workers {down:?} are out of this worker's view; {REPLACE}"
+            ),
+        )
+    }
+
+    /// Waits until `ends` gives something for the members of the view: it
+    /// is asked now, and again each time the view changes.
+    pub(super) async fn when_viewed<T>(
+        &self,
+        mesh: &Mesh,
+        ends: impl Fn(&[WorkerId]) -> Option<T>,
+    ) -> T {
+        loop {
+            let changed = self.viewed.notified();
+            let mut changed = std::pin::pin!(changed);
+            // Before the view is read, so that a change in between is not
+            // missed.
+            changed.as_mut().enable();
+            if let Some(end) = ends(mesh.view().members()) {
+                return end;
+            }
+            changed.await;
+        }
+    }
+
     /// The widest first set that holds this worker, of those its replica of
     /// `k`, which recovers, was told of.
     fn told(&self, k: &RegisterKey) -> Option<Vec<WorkerId>> {

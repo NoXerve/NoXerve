@@ -208,7 +208,7 @@ fn a_catch_up_that_ends_between_two_rounds_answers_at_once() {
 impl Group {
     /// Starts the worker of `machine` with a data directory, joining
     /// through every machine that is up.
-    async fn start_stored(&self, machine: u64) -> Worker {
+    pub(super) async fn start_stored(&self, machine: u64) -> Worker {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let mut builder = Worker::builder(SERVICE)
