@@ -191,7 +191,6 @@ use tokio::sync::{Notify, broadcast};
 use self::calls::{Calls, Waiting};
 pub(crate) use self::desk::NamedSet;
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
-use self::refusals::Dropped;
 use crate::machines::pins::{PinnedSet, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::storage::StoragePath;
@@ -1037,6 +1036,20 @@ pub(crate) fn first_sets(named: impl IntoIterator<Item = NamedSet>) -> Vec<Vec<W
 type Refusals = BTreeMap<Vec<WorkerId>, (BTreeSet<WorkerId>, Option<Vec<WorkerId>>)>;
 
 impl RtState {
+    /// Lets go of the set it uses, to place one again at once (rule 3).
+    fn place_again(&mut self) {
+        self.voters = None;
+        self.chosen = false;
+        self.rechoose = true;
+    }
+
+    /// Whether so many voters of the first set `set` refused it for good in
+    /// this call that the rest are no majority: it is dead (rule 7).
+    fn dead(&self, set: &[WorkerId]) -> bool {
+        let refusers = self.refusing.get(set).map_or(0, |(r, _)| r.len());
+        refusers > 0 && set.len() - refusers <= set.len() / 2
+    }
+
     /// Counts the refusals of the voter's first pin afresh, for a call that
     /// begins: a voter that placed another set may place this one now.
     fn recount(&mut self) {
@@ -1693,10 +1706,11 @@ impl HoldRt {
         true
     }
 
-    /// The voter set the workers in scope named as this worker caught up.
+    /// The set the workers in scope named as it caught up, unless its voter refused it since.
     fn listed(&self, mesh: &Mesh) -> Option<PinnedSet> {
         let near = self.in_scope(mesh);
         mesh.pins(|p| p.hold_set(&self.name, near))
+            .filter(|p| !self.desk.refuses(&p.set))
     }
 
     /// Tells the hold that the `pins` state machine settled, or that the
@@ -1711,9 +1725,11 @@ impl HoldRt {
     /// grew from, or else the one another member in scope advertises: one
     /// that a move made before a first set, and the one most of them name
     /// if they disagree. What they advertise is read again once this
-    /// worker's knowledge of them changed.
+    /// worker's knowledge of them changed. A first set that this call found
+    /// dead it does not take again (rule 7).
     fn known_set(&self, mesh: &Mesh, st: &mut RtState) -> Option<NamedSet> {
-        let listed = || self.listed(mesh).map(|p| (p.set, p.from));
+        let listed = self.listed(mesh).filter(|p| !st.dead(&p.set));
+        let listed = || listed.map(|p| (p.set, p.from));
         let own = self.desk.awaits().or_else(listed);
         let changes = mesh.changes();
         if own.is_some() || st.looked == Some(changes) {
@@ -1727,6 +1743,7 @@ impl HoldRt {
             return Some(widest);
         }
         let first = first.into_iter().map(|(w, (set, _))| (w, set));
+        let first = first.filter(|(_, set)| !st.dead(set));
         let set = most_named(first).into_iter().next()?;
         Some((set, Vec::new()))
     }
@@ -2880,61 +2897,6 @@ impl HoldRt {
                 ids_text(other)
             ),
         );
-    }
-
-    /// A voter said it is pinned to `set`, a first set: use it, unless this worker's own
-    /// voter is pinned to another one.
-    fn adopt(
-        &self,
-        mesh: &Arc<Mesh>,
-        st: &mut RtState,
-        from: WorkerId,
-        set: Vec<WorkerId>,
-        asked: &[WorkerId],
-    ) {
-        self.refusal(mesh, st, from, &set, asked);
-        if st.voters.as_ref() == Some(&set) {
-            return;
-        }
-        // A voter not pinned, whose placement over workers that only grow
-        // does not give the set, never pins it (rule 7).
-        if set.is_empty()
-            && st.moves.is_empty()
-            && let Some(pinned) = self.desk.pinned()
-            && let Some(pinned) = self.refused_by_most(st, from, pinned, asked)
-        {
-            return self.drop_pin(mesh, pinned, from, Dropped::Nothing);
-        }
-        // A voter of this worker's set that missed the moves into it, still
-        // pinned to a set they moved on from, or not pinned: it is
-        // installed now.
-        let behind = st.moves.iter().any(|m| m.from == set)
-            || (set.is_empty() && st.voters.as_ref().is_some_and(|v| v.contains(&from)));
-        if behind {
-            if !st.moves.is_empty() {
-                let install = MoveRequest::Install {
-                    chain: st.moves.clone(),
-                };
-                self.send_move(mesh, from, install);
-            }
-            return;
-        }
-        if set.is_empty() {
-            return;
-        }
-        if st.awaits.is_some() {
-            return;
-        }
-        if let Some(pinned) = self.desk.pinned().filter(|pinned| *pinned != set) {
-            match self.refused_by_most(st, from, pinned.clone(), asked) {
-                Some(pinned) => self.drop_pin(mesh, pinned, from, Dropped::Set(set)),
-                None => self.conflict(mesh, st, &set),
-            }
-            return;
-        }
-        st.voters = Some(set);
-        st.chosen = false;
-        self.go_on(mesh, st);
     }
 }
 

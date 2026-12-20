@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use noxerve_replication::hold::{HoldReply, Instance, RoundId, SignedReply, succession};
 
 use super::*;
-use crate::hold::{HoldError, HoldEvent, PeerSigner, Refusal, Token, reply_to_wire};
+use crate::hold::{HoldError, HoldEvent, HoldOptions, PeerSigner, Refusal, Token, reply_to_wire};
 use crate::serve::worker_id;
-use crate::wire::{Frame, HoldFrame, HoldMessage, HoldSeal};
+use crate::wire::{Frame, HoldFrame, HoldMessage, HoldRequest, HoldSeal};
+use noxerve_placement::View;
 
 /// An attempt that no voter refuses fails as one that no majority answered,
 /// also when a refusal of an earlier round arrives while it is under way,
@@ -670,4 +671,143 @@ impl Group {
         };
         two.mesh().send_hold(one.id(), frame, None);
     }
+}
+
+/// A hold of three voters, whatever the size of the group.
+const THREE: &str = "three";
+
+impl Group {
+    /// Starts the worker of `machine` with the hold [`THREE`], which joins
+    /// through the others that are up.
+    async fn start_three(&self, machine: u64) {
+        let key = World::key(machine);
+        let home = self.world.home(machine, &key);
+        let three = HoldOptions::default().voters(3);
+        let mut builder = Worker::builder(SERVICE)
+            .key(key)
+            .admit_any()
+            .listen(format!("quic://127.0.0.1:{machine}"))
+            .data_dir("data")
+            .hold_with(THREE, three)
+            .driver(home.driver());
+        let up: Vec<u64> = self.up.lock().unwrap().keys().copied().collect();
+        for other in up {
+            builder = builder.join(format!("quic://127.0.0.1:{other}"));
+        }
+        let worker = builder.start().await.expect("a start");
+        self.up.lock().unwrap().insert(machine, (home, worker));
+    }
+
+    /// Of workers 1 to 6, voter `a` of the set `S` that placement gives
+    /// pins it for its own worker, whose grants to the other two voters `b`
+    /// and `c` never arrive: they crash, and leave every view. Worker `d`,
+    /// outside `S`, loses its state and catches up: `a` names `S`, and the
+    /// two that were not asked may have pinned it, so `d` learns `S` and
+    /// its voter pins it. A worker joins that placement ranks among the
+    /// first three; `b` and `c` come back with their state, place another
+    /// set, and answer `d`'s request for `S` with an empty set: `S` is
+    /// dead, and `d`'s voter drops it (rule 7). Gives the token under which
+    /// `d` holds, the dead set it was told of, if any, and whether it
+    /// learned `S` as it caught up, which not every seed gives.
+    async fn learns_a_set_that_dies(self) -> (Option<Token>, Option<Vec<WorkerId>>, bool) {
+        for machine in 1..=6 {
+            self.start_three(machine).await;
+        }
+        self.whole().await;
+        self.caught_up().await;
+        let one = self.worker(1).unwrap();
+        let (salt, view) = (one.mesh().salt().clone(), one.view());
+        let top = |base: View| {
+            let mut set = succession(&salt, &base, THREE.as_bytes())[..3].to_vec();
+            set.sort_unstable();
+            set
+        };
+        let order = succession(&salt, &view, THREE.as_bytes());
+        let first = top(view.clone());
+        let [a, b, c, d] = [first[0], first[1], first[2], order[3]].map(|v| self.machine_of(v));
+        let key = |m: u64| worker_id(&World::key(m).peer_id());
+        let with = |m: u64| View::new(0, view.members().iter().copied().chain([key(m)]));
+        let newcomer = (7..).find(|&m| top(with(m)) != first).unwrap();
+        let hold = |m: u64| self.worker(m).unwrap().hold(THREE).unwrap();
+
+        self.world.hold(move |from, to, frame| {
+            let grant = matches!(
+                frame,
+                Frame::Hold(HoldFrame {
+                    message: HoldMessage::Request {
+                        request: HoldRequest::Grant { .. },
+                        ..
+                    },
+                    ..
+                })
+            );
+            from == a && (to == b || to == c) && grant
+        });
+        let asks = hold(a);
+        self.world.spawn(async move {
+            let _ = asks.try_acquire().await;
+        });
+        let pinned = || hold(a).voter_pin().as_ref() == Some(&first);
+        self.until("voter a pins the first set", pinned).await;
+        let _ = hold(a).release().await;
+        for m in [b, c] {
+            self.crash(m);
+        }
+        self.world.hold(|_, _, _| false);
+        self.world.pass(a, b);
+        self.world.pass(a, c);
+        let apart = || {
+            let peers = self.worker(a).unwrap().peers();
+            !peers.contains(&first[1]) && !peers.contains(&first[2])
+        };
+        self.until("b and c are out of every view", apart).await;
+
+        self.crash(d);
+        self.world.set_files(d, BTreeMap::new());
+        self.start_three(d).await;
+        // Unless it asked `b` or `c`, as its admitter still saw them: then
+        // its catch-up waits for them alone.
+        let learned = || hold(d).voter_pin().as_ref() == Some(&first);
+        let waits = || {
+            let awaited = self.worker(d).unwrap().mesh().pins(|p| p.awaited());
+            !awaited.is_empty() && awaited.iter().all(|w| first[1..].contains(w))
+        };
+        self.until("worker d learns the set, or waits for b or c", || {
+            learned() || waits()
+        })
+        .await;
+        let learned = learned();
+        self.start_three(newcomer).await;
+        for m in [b, c] {
+            self.start_three(m).await;
+        }
+        self.whole().await;
+        let asks = hold(d);
+        self.world.spawn(async move {
+            let _ = asks.acquire().await;
+        });
+        let ends = || hold(d).held().is_some() || hold(d).first_sets().is_some();
+        self.until("worker d holds, or is told why not", ends).await;
+        let told = hold(d).first_sets().map(|(set, _)| set);
+        (hold(d).held(), told, learned)
+    }
+}
+
+/// A set that a worker learned as it caught up, and whose voters refused
+/// it for good since, is not taken again, from that catch-up or from a
+/// voter that names it: the worker places again, as rule 7 has a free
+/// voter do, and gets the hold; its program is not told that a person must
+/// act.
+#[test]
+fn a_set_learned_in_a_catch_up_and_dead_since_is_not_taken_again() {
+    let mut dropped = 0;
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let (held, told, learned) = world.run(group.learns_a_set_that_dies());
+        assert_eq!(told, None, "seed {seed}");
+        assert!(held.is_some(), "seed {seed}");
+        dropped += usize::from(learned);
+    }
+    assert!(dropped > 0, "no worker learned the set");
 }

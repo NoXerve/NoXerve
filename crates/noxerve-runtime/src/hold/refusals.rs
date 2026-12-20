@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
-use super::{HoldRt, MoveCertificate, RtState, fault};
+use super::{HoldRt, MoveCertificate, MoveRequest, RtState, fault};
 use crate::mesh::Mesh;
 
 /// What a voter that dropped its first pin uses next: the set a voter
@@ -52,7 +52,7 @@ impl HoldRt {
         if !set.is_empty() {
             *instead = Some(set.to_vec());
         }
-        if asked.len() - refusers.len() > asked.len() / 2 {
+        if !st.dead(asked) {
             return;
         }
         // This worker's voter pinned to it drops it on the same answers,
@@ -70,13 +70,15 @@ impl HoldRt {
         let outside = !asked.contains(&self.me) && again.as_deref() == Some(asked);
         if !self.desk.refuses(asked) && !outside {
             if again.is_some_and(|set| set != asked) {
-                st.voters = None;
-                st.chosen = false;
+                st.place_again();
                 self.wake.notify_one();
             }
             return;
         }
-        let instead = instead.clone();
+        let instead = st
+            .refusing
+            .get(asked)
+            .and_then(|(_, instead)| instead.clone());
         let advertised = self.advertised(mesh).into_iter().map(|(_, (s, _))| s);
         let held = advertised.into_iter().find(|s| s != asked);
         st.first_sets = Some((asked.to_vec(), held.or(instead).unwrap_or_default()));
@@ -142,12 +144,71 @@ impl HoldRt {
                 Dropped::Set(set) => rt.adopt(&mesh, &mut st, from, set, &[]),
                 Dropped::Moves(chain) => rt.take_moves(&mesh, &mut st, chain),
                 Dropped::Nothing => {
-                    st.voters = None;
-                    st.chosen = false;
+                    st.place_again();
                     rt.wake.notify_one();
                 }
             }
         });
+    }
+
+    /// A voter said it is pinned to `set`, a first set: use it, unless this
+    /// worker's own voter is pinned to another one, or refused it for good.
+    pub(super) fn adopt(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        set: Vec<WorkerId>,
+        asked: &[WorkerId],
+    ) {
+        self.refusal(mesh, st, from, &set, asked);
+        if st.voters.as_ref() == Some(&set) {
+            return;
+        }
+        // A voter not pinned, whose placement over workers that only grow
+        // does not give the set, never pins it (rule 7).
+        if set.is_empty()
+            && st.moves.is_empty()
+            && let Some(pinned) = self.desk.pinned()
+            && let Some(pinned) = self.refused_by_most(st, from, pinned, asked)
+        {
+            return self.drop_pin(mesh, pinned, from, Dropped::Nothing);
+        }
+        // A voter of this worker's set that missed the moves into it, still
+        // pinned to a set they moved on from, or not pinned: it is
+        // installed now.
+        let behind = st.moves.iter().any(|m| m.from == set)
+            || (set.is_empty() && st.voters.as_ref().is_some_and(|v| v.contains(&from)));
+        if behind {
+            if !st.moves.is_empty() {
+                let install = MoveRequest::Install {
+                    chain: st.moves.clone(),
+                };
+                self.send_move(mesh, from, install);
+            }
+            return;
+        }
+        if set.is_empty() {
+            return;
+        }
+        if st.awaits.is_some() {
+            return;
+        }
+        if let Some(pinned) = self.desk.pinned().filter(|pinned| *pinned != set) {
+            match self.refused_by_most(st, from, pinned.clone(), asked) {
+                Some(pinned) => self.drop_pin(mesh, pinned, from, Dropped::Set(set)),
+                None => self.conflict(mesh, st, &set),
+            }
+            return;
+        }
+        // A set its own voter refused for good, or that this call found
+        // dead, is not taken again (rule 7).
+        if self.desk.refuses(&set) || st.dead(&set) {
+            return;
+        }
+        st.voters = Some(set);
+        st.chosen = false;
+        self.go_on(mesh, st);
     }
 
     /// A candidate under way with a set no longer used gives its round up;
