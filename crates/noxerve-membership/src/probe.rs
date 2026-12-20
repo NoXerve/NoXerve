@@ -28,6 +28,12 @@ pub(super) struct Probe {
     pub(super) sent: u64,
     /// The round at which the direct phase ends.
     due: u64,
+    /// The round at which it ends for a member whose local health score is
+    /// 0. Once nobody was heard since the ping, the probe asks its helpers
+    /// then, whatever the score: a member cut off finds it out as soon as a
+    /// healthy one, since the others' verdict on it does not wait for its
+    /// score either.
+    base_due: u64,
     /// This member waits for an answer of the target.
     waited: bool,
     pub(super) indirect: Option<Indirect>,
@@ -46,6 +52,13 @@ pub(super) struct Indirect {
     vouching: BTreeSet<WorkerId>,
     /// The round after which the probe ends inconclusive.
     give_up: u64,
+    /// The round after which a member whose local health score is 0 would
+    /// end it inconclusive. If nobody was heard since the ping by then, the
+    /// probe counts as unanswered already: the evidence of being cut off
+    /// does not wait for the score.
+    base_give_up: u64,
+    /// It counted as unanswered.
+    counted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -119,12 +132,18 @@ impl Membership {
         let round = self.round;
         let mut escalate = Vec::new();
         let mut inconclusive = Vec::new();
+        let quiet = |p: &Probe| self.last_fresh < p.sent;
+        let mut unanswered = Vec::new();
         for (&seq, p) in &self.probes {
             match &p.indirect {
-                None if round >= p.due => escalate.push(seq),
+                None if round >= p.due || (round >= p.base_due && quiet(p)) => escalate.push(seq),
                 Some(ind) if round >= ind.give_up => inconclusive.push(seq),
+                Some(ind) if round >= ind.base_give_up && !ind.counted => unanswered.push(seq),
                 _ => {}
             }
+        }
+        for seq in unanswered {
+            self.count_once(seq);
         }
         for seq in escalate {
             self.escalate(seq);
@@ -222,7 +241,8 @@ impl Membership {
         let need = self.config.controls.min(helpers.len());
         let need = check.map_or(need, |(witnesses, _)| need.max(witnesses));
         // Helpers nack within two of their rounds; the nacks then travel.
-        let give_up = self.round + NACK_ROUNDS + 1 + u64::from(self.health);
+        let base_give_up = self.round + NACK_ROUNDS + 1;
+        let give_up = base_give_up + u64::from(self.health);
         if let Some(p) = self.probes.get_mut(&seq) {
             p.indirect = Some(Indirect {
                 helpers: helpers.into_iter().collect(),
@@ -231,6 +251,8 @@ impl Membership {
                 check: check.is_some(),
                 vouching,
                 give_up,
+                base_give_up,
+                counted: false,
             });
         }
     }
@@ -249,10 +271,10 @@ impl Membership {
     /// Missing nacks from helpers that vouch for this member point at its
     /// own links or processing, and count against its health.
     fn inconclusive(&mut self, seq: u64) {
+        self.count_once(seq);
         let Some(p) = self.end_probe(seq) else {
             return;
         };
-        self.count_unanswered(p.sent);
         let missing = p.indirect.map_or(0, |ind| {
             ind.vouching
                 .iter()
@@ -267,6 +289,22 @@ impl Membership {
         {
             self.urgent.push_back(p.target);
         }
+    }
+
+    /// Counts probe `seq`, whose helpers had their time, as unanswered if
+    /// nobody was heard since its ping, unless it counted already.
+    fn count_once(&mut self, seq: u64) {
+        let Some(p) = self.probes.get_mut(&seq) else {
+            return;
+        };
+        let sent = p.sent;
+        if let Some(ind) = &mut p.indirect {
+            if ind.counted {
+                return;
+            }
+            ind.counted = true;
+        }
+        self.count_unanswered(sent);
     }
 
     /// A probe sent in round `sent` ended without an ack: nobody answered it
@@ -292,12 +330,17 @@ impl Membership {
 
     /// Starts this round's probes: one out of turn, of a suspect this member
     /// checks or observes, and the regular one from the round-robin list
-    /// when it is due. A member is never probed twice at once.
+    /// when it is due. A member is never probed twice at once. The local
+    /// health score spaces the regular probes, but not after a whole round
+    /// in which nobody was heard: then they come at the pace of a healthy
+    /// member, so that one cut off finds it out as soon.
     pub(super) fn start_probes(&mut self) {
         if let Some(target) = self.next_urgent().or_else(|| self.next_confirm()) {
             self.probe(target, false);
         }
-        if self.round >= self.next_probe {
+        let quiet = self.round > self.last_fresh + 1 && self.round > self.probed;
+        if self.round >= self.next_probe || quiet {
+            self.probed = self.round;
             self.next_probe = self.round + 1 + u64::from(self.health);
             if let Some(target) = self.next_target() {
                 self.probe(target, false);
@@ -325,13 +368,14 @@ impl Membership {
                 gossip,
             },
         );
-        let rounds = self.rounds_of(target) + self.health;
+        let base = self.rounds_of(target);
         self.probes.insert(
             seq,
             Probe {
                 target,
                 sent: self.round,
-                due: self.round + u64::from(rounds),
+                due: self.round + u64::from(base + self.health),
+                base_due: self.round + u64::from(base),
                 waited,
                 indirect: None,
             },

@@ -141,11 +141,19 @@ fn a_member_cut_off_is_degraded_after_its_first_unanswered_probes() {
     }
 }
 
-/// When member 0 of a converged group of `n` is cut off: the rounds until
-/// another member first declares it dead, and until it is degraded (looked
-/// for until 30 rounds after that verdict).
-fn convicted_and_degraded(seed: u64, n: u64) -> (f64, f64) {
+/// When member 0 of a converged group of `n`, with a local health score of
+/// `health` for a while, is cut off: the rounds until another member first
+/// declares it dead, and until it is degraded (looked for until 30 rounds
+/// after that verdict).
+fn convicted_and_degraded(seed: u64, n: u64, health: u32) -> (f64, f64) {
     let mut sim = group(seed, n);
+    // Long enough for its probes to run at the pace of that score.
+    for _ in 0..2 * (1 + health) {
+        sim.set_health(0, health);
+        sim.run_for(sim.round());
+    }
+    sim.set_health(0, health);
+    assert_eq!(sim.member(0).local_health(), health);
     sim.isolate(0, true);
     let (from, start) = (sim.records().len(), sim.now());
     let step = sim.round() / 10;
@@ -173,16 +181,21 @@ fn convicted_and_degraded(seed: u64, n: u64) -> (f64, f64) {
 /// A member cut off knows it no later than the others can declare it dead:
 /// it is degraded once it holds the evidence against itself that the
 /// others need to suspect it, and their verdict waits longer than that.
+/// However unwell it was, by its local health score: the others' verdict
+/// does not wait for that score, and neither does the evidence.
 #[test]
 fn a_member_cut_off_is_degraded_before_the_others_declare_it_dead() {
+    let most = Config::default().awareness_max - 1;
     let mut late = Vec::new();
-    for n in [2, 3, 4, 5, 6, 7, 9, 16, 30] {
-        for seed in 0..20 {
-            let (convicted, degraded) = convicted_and_degraded(seed, n);
-            if degraded > convicted {
-                late.push(format!(
-                    "{n} members, seed {seed}: declared dead after {convicted:.1} rounds, degraded after {degraded:.1}"
-                ));
+    for health in 0..=most {
+        for n in [2, 3, 4, 5, 6, 7, 9, 16, 30] {
+            for seed in 0..10 {
+                let (convicted, degraded) = convicted_and_degraded(seed, n, health);
+                if degraded > convicted {
+                    late.push(format!(
+                        "{n} members, health {health}, seed {seed}: declared dead after {convicted:.1} rounds, degraded after {degraded:.1}"
+                    ));
+                }
             }
         }
     }

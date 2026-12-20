@@ -93,7 +93,12 @@
 //!   probe of its own that neither the target nor any helper answered, or,
 //!   with nobody but the target to compare with, `alone_misses` direct
 //!   probes in a row. It is the one cut off, and knows it before anybody
-//!   can declare it dead, since a verdict waits for more. A probe during
+//!   can declare it dead, since a verdict waits for more. That evidence
+//!   does not wait for the health score, as the others' verdict does not:
+//!   after a round in which it heard nobody, the member probes at the pace
+//!   of a score of 0, and a probe during which nobody was heard asks
+//!   helpers and counts as unanswered when it would at a score of 0. A
+//!   probe during
 //!   which nobody was heard also asks the member heard last, besides the
 //!   helpers, so that a member with few live peers among many lost ones
 //!   finds one of them.
@@ -273,6 +278,8 @@ pub struct Membership {
     /// measures the rounds an ack takes.
     ended: BTreeMap<u64, (WorkerId, u64)>,
     next_probe: u64,
+    /// The round of the latest regular probe.
+    probed: u64,
     /// Probe targets in this member's cluster (every member, without cluster
     /// awareness), and in other clusters.
     local: Ring,
@@ -364,6 +371,7 @@ impl Membership {
             probes: BTreeMap::new(),
             ended: BTreeMap::new(),
             next_probe: 0,
+            probed: 0,
             local: Ring::default(),
             remote: Ring::default(),
             cross_credit: 0.0,
