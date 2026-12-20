@@ -327,7 +327,12 @@ TESTS = {
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
-SEEDED = ["ignores-claims", "ballot-without-operation", "largest-epoch-for-value"]
+SEEDED = [
+    "ignores-claims",
+    "ballot-without-operation",
+    "largest-epoch-for-value",
+    "answers-no-later-claim",
+]
 
 SWITCH = '''
 /// Whether the planted bug `name` is on: see crates/noxerve-check/plants.py.
