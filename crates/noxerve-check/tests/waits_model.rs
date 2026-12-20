@@ -15,6 +15,7 @@ const NAMING: &str = "a voter names nobody while another member holds there";
 const ASKED: &str = "a voter names only a candidate that asked to wait";
 const NEWEST: &str = "a voter keeps the newest pre-vote of each candidate";
 const LATE: &str = "an older pre-vote comes late";
+const REOPENED: &str = "a link opens again";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -148,6 +149,22 @@ fn late() -> WaitsModel {
     m
 }
 
+/// A link to a voter that a request reached closes and opens again, and
+/// the report that no way took that request comes after the voter is back:
+/// the candidate keeps the voter in reach, and holds. 10 alone asks, and
+/// reaches voters 1 and 2.
+#[test]
+fn a_late_no_way_report_keeps_the_voter_in_reach() {
+    holds(&reopened(), &[REOPENED]);
+}
+
+/// The model of [`a_late_no_way_report_keeps_the_voter_in_reach`].
+fn reopened() -> WaitsModel {
+    let mut m = WaitsModel::pattern(0b0_0000_0011);
+    m.reopens = 1;
+    m
+}
+
 /// A waiting candidate that voters name holder of an epoch kept for it
 /// makes way for a better-ranked claim, and the members still send no more
 /// than the bound. 20 and 30 reach voters 1 and 2; 10 reaches none and
@@ -275,7 +292,9 @@ fn missed() -> WaitsModel {
 /// - `probe-kept-waiting`: a voter keeps a probe waiting, and names the
 ///   candidate that only asked for its key;
 /// - `older-pre-vote-replaces`: an older pre-vote that comes late takes
-///   the place of the newer one at the voter.
+///   the place of the newer one at the voter;
+/// - `late-no-way-counts`: a late report that no way took a request puts
+///   a voter out of reach for good, and nobody gets the hold.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
@@ -286,6 +305,7 @@ fn a_planted_bug_is_found() {
         "makes-way-only-for-fresh" => (missed(), HOLDER),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
+        "late-no-way-counts" => (reopened(), HOLDER),
         other => panic!("no model finds {other}"),
     };
     // Depth first: a search breadth first keeps every state of a level,

@@ -32,6 +32,12 @@
 //! - **Late pre-votes.** A copy of a candidate's older pre-vote, sent over
 //!   a link that closed, may come to a voter after the newer one, up to
 //!   [`WaitsModel::lates`] times.
+//! - **Links that open again.** The link from a candidate to a voter its
+//!   request reached may close and open again, up to
+//!   [`WaitsModel::reopens`] times: the candidate hears that the voter is
+//!   back ([`HoldCandidate::voter_back`]), and only then that no way took
+//!   that request ([`HoldCandidate::unreachable`]), a report that comes
+//!   late.
 //!
 //! # Properties
 //!
@@ -44,6 +50,7 @@
 //!   by its probe;
 //! - always: a voter keeps the newest pre-vote of each candidate, waiting
 //!   or named;
+//! - sometimes: an older pre-vote comes late, and a link opens again;
 //! - sometimes: a candidate gets the hold;
 //! - sometimes: a waiting candidate makes way for a better-ranked claim,
 //!   and 20 and 30 make way for each other, across a turn of their ranks.
@@ -62,7 +69,10 @@
 //! names a candidate that only asked for its key. The bug
 //! `older-pre-vote-replaces` lets a late older pre-vote take the place of
 //! the newer one: the candidate withdraws the old round, and would wait
-//! at that voter for nothing.
+//! at that voter for nothing. The bug `late-no-way-counts` takes a late
+//! report that no way took a request at its word: the candidate counts the
+//! voter, which answered or is back, out of reach, and with 10 the only
+//! candidate that reaches a quorum, it never asks again.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -130,6 +140,13 @@ pub struct World {
     older: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
     /// Whether an older pre-vote came late.
     pub came_late: bool,
+    /// The round of the last request that reached each voter, by
+    /// candidate and voter.
+    reached: BTreeMap<(WorkerId, WorkerId), RoundId>,
+    /// Links that may still open again.
+    reopens: u8,
+    /// Whether a link opened again.
+    pub reopened: bool,
 }
 
 /// What one candidate sent: rounds and requests of each kind (pre-vote,
@@ -204,6 +221,10 @@ pub enum Action {
     /// A copy of the candidate's older pre-vote, sent over a link that
     /// closed, comes to the voter after the newer one.
     Late(WorkerId, WorkerId),
+    /// The link from the candidate to the voter, which the candidate's
+    /// last request to it reached, closes and opens again: the voter is
+    /// back, and then the links report that no way took that request.
+    Reopen(WorkerId, WorkerId),
 }
 
 /// The model: which links are up, and how many heartbeats come.
@@ -221,6 +242,8 @@ pub struct WaitsModel {
     pub probes: u8,
     /// How many older pre-votes may come late.
     pub lates: u8,
+    /// How many links may close and open again.
+    pub reopens: u8,
 }
 
 impl WaitsModel {
@@ -236,6 +259,7 @@ impl WaitsModel {
             misses: 0,
             probes: 0,
             lates: 0,
+            reopens: 0,
         }
     }
 
@@ -253,6 +277,7 @@ impl WaitsModel {
             misses: 0,
             probes: 0,
             lates: 0,
+            reopens: 0,
         }
     }
 
@@ -360,6 +385,7 @@ impl WaitsModel {
                         }
                     }
                 }
+                w.reached.insert((from, to), request.round());
                 let voter = &mut w.voters[v];
                 voter.lifetime(from, 1);
                 let reply = voter.handle(from, &request);
@@ -453,6 +479,9 @@ impl Model for WaitsModel {
             newest: BTreeMap::new(),
             older: BTreeMap::new(),
             came_late: false,
+            reached: BTreeMap::new(),
+            reopens: self.reopens,
+            reopened: false,
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -491,6 +520,9 @@ impl Model for WaitsModel {
         }
         if w.lates > 0 {
             actions.extend(w.older.keys().map(|&(c, v)| Action::Late(c, v)));
+        }
+        if w.reopens > 0 {
+            actions.extend(w.reached.keys().map(|&(c, v)| Action::Reopen(c, v)));
         }
     }
 
@@ -554,6 +586,15 @@ impl Model for WaitsModel {
                     },
                 );
             }
+            Action::Reopen(from, to) => {
+                let round = *w.reached.get(&(from, to))?;
+                w.reopens -= 1;
+                w.reopened = true;
+                let c = Self::index(from)?;
+                let mut out = w.candidates[c].voter_back(to);
+                out.extend(w.candidates[c].unreachable(to, round));
+                Self::outputs(&mut w, c, out);
+            }
             Action::Heartbeat(id) => {
                 let c = Self::index(id)?;
                 w.beats[c] -= 1;
@@ -613,6 +654,7 @@ impl Model for WaitsModel {
                 },
             ),
             Property::sometimes("an older pre-vote comes late", |_, w: &World| w.came_late),
+            Property::sometimes("a link opens again", |_, w: &World| w.reopened),
             Property::sometimes("a candidate holds", |_, w: &World| {
                 !Self::holders(w).is_empty()
             }),

@@ -33,6 +33,7 @@ HOLD = REPLICATION + "hold.rs"
 KEEP = REPLICATION + "hold/keep.rs"
 ATTEMPT = REPLICATION + "hold/attempt.rs"
 WAIT = REPLICATION + "hold/wait.rs"
+VOTES = REPLICATION + "hold/votes.rs"
 REGISTER = REPLICATION + "register.rs"
 
 
@@ -195,6 +196,23 @@ PLANTS = {
             f"        if !{on('reach-forgets-a-voter-back')} || self.is_idle() {{\n            self.unreached.remove(&voter);\n        }}\n        if let State::Holding {{",
         )
     ],
+    "late-no-way-counts": [
+        (
+            VOTES,
+            "        if current.answered(voter) || current.waits.contains(&voter) {",
+            f"        if !{on('late-no-way-counts')}\n            && (current.answered(voter) || current.waits.contains(&voter))\n        {{",
+        ),
+        (
+            VOTES,
+            "        if current.backed.remove(&voter) {\n            return self.ask([voter]);\n        }\n        current.lost.insert(voter);\n        self.tally(false)",
+            f"        if !{on('late-no-way-counts')} && current.backed.remove(&voter) {{\n            return self.ask([voter]);\n        }}\n        current.lost.insert(voter);\n        self.tally(false)",
+        ),
+        (
+            HOLD,
+            "let answered = |v: &&WorkerId| round.answered(**v) || round.waits.contains(*v);",
+            f"let answered = |v: &&WorkerId| {{\n            !{on('late-no-way-counts')} && (round.answered(**v) || round.waits.contains(*v))\n        }};",
+        ),
+    ],
     "makes-way-only-for-fresh": [
         (
             HOLD,
@@ -271,6 +289,7 @@ MODELS = {
     "makes-way-only-for-fresh": "waits_model",
     "probe-kept-waiting": "waits_model",
     "older-pre-vote-replaces": "waits_model",
+    "late-no-way-counts": "waits_model",
 }
 
 # By name: the test that finds the bug.
@@ -289,6 +308,7 @@ TESTS = {
     "tells-a-named-holder-once": "hold::tests::waits::a_holder_named_with_a_newer_epoch_is_told_again",
     "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
+    "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
     "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",
