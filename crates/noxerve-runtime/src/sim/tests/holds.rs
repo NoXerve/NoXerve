@@ -286,6 +286,71 @@ fn an_attempt_goes_on_with_the_voters_it_is_told() {
     }
 }
 
+/// A worker that is no voter of the first set it places asks it. Refused
+/// for good by one of its three voters, a quorum is left: it is not told,
+/// and gets the hold on that set once the voters grant it. Refused by two,
+/// none is left, by the count a voter uses to drop its pin: its program is
+/// told that it cannot get the hold (rule 7).
+#[test]
+fn a_worker_outside_a_dead_first_set_is_told() {
+    for seed in seeds().0 {
+        for refusers in [1, 2] {
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            world.run(async move {
+                for machine in 1..=MACHINES {
+                    group.start(machine).await;
+                }
+                group.whole().await;
+                group.caught_up().await;
+                let one = group.worker(1).unwrap();
+                let order = succession(one.mesh().salt(), &one.view(), b"lead");
+                let mut placed = order[..3].to_vec();
+                placed.sort_unstable();
+                let id = |m: u64| group.worker(m).unwrap().id();
+                let machine = |w: WorkerId| (1..=MACHINES).find(|&m| id(m) == w).unwrap();
+                let outside = machine(order[3]);
+                let hold = |m| group.worker(m).unwrap().hold("lead").unwrap();
+
+                // The voters are slow to store their grants; meanwhile, as
+                // soon as the attempt asks them, so many answer that they
+                // never pin the set.
+                group.world.slow_disks(Duration::from_secs(20));
+                let to = id(outside);
+                let from: Vec<_> = placed[..refusers].iter().map(|&v| machine(v)).collect();
+                let (world, refuse, asked) = (group.world.clone(), group.clone(), placed.clone());
+                world.spawn(async move {
+                    for voter in from {
+                        let frame = HoldFrame {
+                            name: "lead".into(),
+                            key: None,
+                            message: HoldMessage::Voters {
+                                set: Vec::new(),
+                                asked: asked.clone(),
+                            },
+                        };
+                        refuse
+                            .worker(voter)
+                            .unwrap()
+                            .mesh()
+                            .send_hold(to, frame, None);
+                    }
+                });
+                let got = hold(outside).try_acquire().await;
+                let told = hold(outside).first_sets().map(|(set, _)| set);
+                if refusers == 2 {
+                    assert_eq!(got, Err(HoldError::FirstSets), "seed {seed}");
+                    assert_eq!(told, Some(placed), "seed {seed}");
+                } else {
+                    assert!(got.is_ok(), "seed {seed}: {got:?}");
+                    assert_eq!(told, None, "seed {seed}");
+                    assert_eq!(hold(outside).voters(), Some(placed), "seed {seed}");
+                }
+            });
+        }
+    }
+}
+
 /// An attempt that cannot get a majority ends: the links find no way to the
 /// voters that crashed.
 #[test]
