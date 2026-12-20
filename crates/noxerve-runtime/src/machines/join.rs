@@ -386,8 +386,9 @@ impl Join {
             // It may still answer.
             Input::Late(_) => {}
             // What it said to the start before counts for nothing: it is
-            // asked again.
-            Input::Admitted(_) | Input::Joining { .. } => {
+            // asked again. A refusal that does not deny the worker is of
+            // that start too: the start after it may pass what it knows.
+            Input::Admitted(_) | Input::Joining { .. } | Input::Refused { denied: false, .. } => {
                 self.addresses[i].earlier = false;
                 self.addresses[i].at = At::Ready;
                 self.queue.push_back(i);
@@ -583,9 +584,12 @@ impl Machine for Join {
         }
         // An admission counts once no request made before a raise waits.
         let held = self.addresses.iter().position(|a| a.at == At::Held);
+        let waits = self.earlier();
+        #[cfg(test)]
+        let waits = waits && self.config.rule != model::Rule::Unwaited;
         if let Some(i) = held
             && self.end.is_none()
-            && !self.earlier()
+            && !waits
         {
             self.end = Some(End::InGroup);
             out.push(Output::Joined(i));

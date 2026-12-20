@@ -41,13 +41,16 @@ pub(crate) enum Rule {
     /// Planted: a worker that goes on as a later start leaves what it asked
     /// as the start before.
     Unasked,
+    /// Planted: a worker that goes on as a later start takes an admission
+    /// before every request made as the start before has been answered.
+    Unwaited,
 }
 
 impl Rule {
     pub(crate) fn closed(self, closed: bool, me: Start, known: &Reports) -> bool {
         let on = |s: Start| known.get(&s).and_then(|r| r.on.clone());
         match self {
-            Rule::Closed | Rule::Unasked => closed,
+            Rule::Closed | Rule::Unasked | Rule::Unwaited => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -156,6 +159,9 @@ struct World {
     /// the others so, and those they admitted: only a crash brings that
     /// about.
     revived: BTreeSet<usize>,
+    /// While an admission of a start before is handed over: the worker and
+    /// the address. `None` at rest.
+    stale: Option<(usize, usize)>,
     /// The inputs the first join of worker 0 took, if frames are kept
     /// apart.
     taken: Vec<Input>,
@@ -213,6 +219,7 @@ impl Setting {
             incarnations: vec![1; n],
             links: BTreeMap::new(),
             askers: BTreeMap::new(),
+            stale: None,
             paused: BTreeSet::new(),
             crashes: self.crashes,
             raises: self.raises,
@@ -339,6 +346,22 @@ impl World {
                     }
                 }
                 Output::Joined(_) | Output::Found => {
+                    if let Output::Joined(place) = o
+                        && self.stale == Some((i, place))
+                    {
+                        let j = to(place);
+                        let now = self.incarnations[i];
+                        return Err(format!("{j} admits the start before of {i}, now {now}"));
+                    }
+                    let now = self.incarnations[i];
+                    let open = self.links.keys().find(|&&(from, to)| {
+                        from == i && self.askers.get(&(from, to)) != Some(&now)
+                    });
+                    if let Some(&(_, j)) = open.filter(|_| o != Output::Found) {
+                        return Err(format!(
+                            "{i} joins as {now}, and {j} may name a later start"
+                        ));
+                    }
                     if o == Output::Found {
                         let others = self.admitters(s, i, false);
                         if let Some(m) = self.in_a_group(&others) {
@@ -493,7 +516,11 @@ impl World {
                 } else {
                     let (asked, now) = (self.askers[&(i, j)], self.incarnations[i]);
                     if asked != now {
-                        return Err(format!("{j} admits the start {asked} of {i}, now {now}"));
+                        // It must not take that admission.
+                        self.stale = Some((i, at));
+                        let taken = self.input(s, i, Input::Admitted(at));
+                        self.stale = None;
+                        return taken;
                     }
                     self.answered(i, at);
                     if self.revived.contains(&j) {
