@@ -20,6 +20,7 @@ mod holds;
 mod joins;
 mod moves;
 mod passed;
+mod regrowth;
 mod sizes;
 mod starts;
 mod strays;
