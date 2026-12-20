@@ -94,6 +94,37 @@ impl Hasher for Fx {
 
 /// Every world, deep first, up to `limit` of them.
 pub(super) fn search(rank: &[WorkerId], rules: Rules, limit: usize) -> Found {
+    search_share(rank, rules, limit, Share { index: 0, of: 1 })
+}
+
+/// One of `of` shares of a search, the `index`-th, counted from 0: the
+/// worlds in which no worker lost its state yet, which every share sees,
+/// and those in which a worker whose id leaves `index` divided by `of` did.
+/// A run has one loss at most, and each loss is in one share alone, so the
+/// shares together see every world, and only the worlds before a loss
+/// twice. Shares of the worlds some steps away instead would each reach
+/// most worlds again: steps taken in another order lead to one world.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Share {
+    pub(super) index: u8,
+    pub(super) of: u8,
+}
+
+impl Share {
+    fn takes(self, step: &Step) -> bool {
+        match step {
+            Step::Lose(id, _) => (*id % WorkerId::from(self.of)) == WorkerId::from(self.index),
+            _ => true,
+        }
+    }
+}
+
+/// The worlds of one share of a search, up to `limit` of them.
+pub(super) fn search_share(rank: &[WorkerId], rules: Rules, limit: usize, share: Share) -> Found {
+    assert!(
+        share.of == 1 || rules.losses <= 1,
+        "one loss at most, in one share"
+    );
     let first = World::new(rules);
     let mut seen = BTreeSet::from([print(&first)]);
     let mut left = vec![(first, Rc::new(Way(None)))];
@@ -112,7 +143,7 @@ pub(super) fn search(rank: &[WorkerId], rules: Rules, limit: usize) -> Found {
             return found;
         }
         found.ended += usize::from(w.ended(rules));
-        for step in w.steps(rank, rules) {
+        for step in w.steps(rank, rules).into_iter().filter(|s| share.takes(s)) {
             let next = w.take_step(&step, rank, rules).reduced();
             if seen.insert(print(&next)) {
                 left.push((next, Rc::new(Way(Some((step, way.clone()))))));
