@@ -5,14 +5,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use noxerve_check::waits_model::{BOUND, WaitsModel, World};
+use noxerve_check::waits_model::{BOUND, Seen, WaitsModel, World};
 use stateright::report::{ReportData, ReportDiscovery, Reporter};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// Prints how far a search got every half minute: a check that runs out
 /// of time shows how fast it went, and how deep. It looks often, so that
 /// a small search ends as soon as it is done.
-struct Progress(Duration);
+struct Progress(Duration, Arc<Seen>);
 
 impl<M: Model> Reporter<M> for Progress {
     fn report_checking(&mut self, data: ReportData) {
@@ -22,6 +22,9 @@ impl<M: Model> Reporter<M> for Progress {
                 "{:?}: {} states ({} unique), depth {}",
                 data.duration, data.total_states, data.unique_states, data.max_depth
             );
+            if let Some(l) = self.1.longest.lock().unwrap().as_ref() {
+                eprintln!("  longest so far: {l:?}");
+            }
         }
     }
 
@@ -85,7 +88,7 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
         // Depth first: it keeps the path it is on, not a whole level of
         // states, and stays within a runner's memory.
         .spawn_dfs()
-        .report(&mut Progress(Duration::from_secs(30)));
+        .report(&mut Progress(Duration::from_secs(30), m.seen.clone()));
     if let Some(p) = longest.lock().unwrap().take() {
         for (state, action) in p.into_vec() {
             eprintln!("{}ACTION {action:?}", state.in_flight());
@@ -144,7 +147,7 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
                 .checker()
                 .threads(threads())
                 .spawn_dfs()
-                .report(&mut Progress(Duration::from_secs(30)));
+                .report(&mut Progress(Duration::from_secs(30), m.seen.clone()));
             eprintln!(
                 "{:?}, forgetting {prune}: {} states ({} unique), {:.1?}",
                 m.reach,

@@ -92,8 +92,8 @@
 //! voter is out of reach for a while and then back.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
@@ -284,12 +284,38 @@ pub struct Seen {
     pub peers: AtomicU8,
     /// Per candidate, the most second answers of voters.
     pub second: AtomicU8,
+    /// What each candidate sent on a run that sent the most, and the
+    /// rounds it was in at its end: which messages make a run long.
+    pub longest: Mutex<Option<Longest>>,
+}
+
+/// A run that sent the most messages, as far as it went.
+#[derive(Clone, Debug)]
+pub struct Longest {
+    /// Messages sent.
+    pub sent: u32,
+    /// What each candidate sent.
+    pub by: [Count; 3],
+    /// Answers of voters to a pre-vote that waited, to each candidate.
+    pub second: [u8; 3],
+    /// The messages in flight at its end.
+    pub in_flight: String,
 }
 
 impl Seen {
     fn take(&self, w: &World) {
         let max = |a: &AtomicU8, v: u8| a.fetch_max(v, Ordering::Relaxed);
-        self.sent.fetch_max(w.sent, Ordering::Relaxed);
+        if self.sent.fetch_max(w.sent, Ordering::Relaxed) < w.sent {
+            let mut longest = self.longest.lock().expect("not poisoned");
+            if longest.as_ref().is_none_or(|l| l.sent < w.sent) {
+                *longest = Some(Longest {
+                    sent: w.sent,
+                    by: w.by.clone(),
+                    second: w.second,
+                    in_flight: w.in_flight(),
+                });
+            }
+        }
         if w.sent > BOUND {
             self.over.fetch_add(1, Ordering::Relaxed);
         }

@@ -27,6 +27,9 @@ on:
       only:
         description: 'Only run these checks of the matrix, as a JSON list, such as: ["model", "waits model"]'
         default: ""
+      waits_limit:
+        description: How long each check of the waits model may take
+        default: 15m
 
 concurrency:
   group: protocol-${{ github.ref }}-${{ inputs.only }}
@@ -89,6 +92,7 @@ jobs:
         if: ${{ matrix.check == 'waits model' }}
         env:
           NOXERVE_WAITS: all
+          WAITS_LIMIT: ${{ inputs.waits_limit }}
         # One check at a time: each takes the runner's cores and much of its
         # memory. Each runs under a memory limit and a time limit, so that
         # one that grows too large ends alone and its log stays: a runner
@@ -104,7 +108,7 @@ jobs:
               every_reach_pattern; do
             echo "::group::$check"
             start=$(date +%s)
-            timeout 15m cargo test --release --locked -p noxerve-check --test waits_model -- \
+            timeout "${WAITS_LIMIT:-15m}" cargo test --release --locked -p noxerve-check --test waits_model -- \
               --exact "$check" --nocapture --test-threads=1 || { echo "$check failed: $?"; failed=1; }
             echo "$check: $(( $(date +%s) - start )) s"
             echo "::endgroup::"
