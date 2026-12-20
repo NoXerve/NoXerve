@@ -2,8 +2,8 @@
 //! refuse a first set for good, counted by the worker that asked it. A
 //! voter pinned to another first set, one pinned by moves that neither
 //! start from the set nor pass through it, and one not pinned whose
-//! placement over a universe that only grows does not give the set: none
-//! ever pins it. Once more than half of the voters of this worker's own
+//! placement over workers that only grow, the universe or those seen on
+//! its node, does not give the set: none ever pins it. Once more than half of the voters of this worker's own
 //! first pin refused it so, the voter drops it; once too few are left to
 //! grant the set it asks, the program is told, or the worker places again.
 
