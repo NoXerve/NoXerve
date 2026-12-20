@@ -5,8 +5,10 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod clusters;
+mod corrections;
 mod joins;
 mod merge;
+mod questions;
 
 fn test_draws(id: WorkerId, seed: u64) -> NodeDraws {
     NodeDraws::new(

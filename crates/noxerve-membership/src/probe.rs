@@ -48,7 +48,7 @@ pub(super) struct Indirect {
     give_up: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Forward {
     pub(super) requester: WorkerId,
     pub(super) seq: u64,
@@ -56,6 +56,9 @@ pub(super) struct Forward {
     /// The round the `PingReq` arrived.
     pub(super) received: u64,
     pub(super) nacked: bool,
+    /// The members that the requester holds suspected or dead, with their
+    /// incarnations.
+    pub(super) doubts: Vec<(WorkerId, u64)>,
 }
 
 /// A shuffled round-robin list of probe targets: each member in it is
@@ -194,7 +197,14 @@ impl Membership {
         }
         let mut vouching = BTreeSet::new();
         for &helper in helpers.iter().chain(&besides) {
-            let gossip = self.gossip(Some(helper));
+            // A target that this member suspects comes first, so that the
+            // answer brings back its refutation.
+            let suspicion = self
+                .members
+                .get(&target)
+                .filter(|r| r.status == Status::Suspect)
+                .map(|r| self.update_of(target, r));
+            let gossip = self.gossip_after(suspicion.into_iter().collect(), Some(helper));
             self.send(
                 helper,
                 Message::PingReq {

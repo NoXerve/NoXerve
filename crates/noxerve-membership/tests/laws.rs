@@ -65,6 +65,23 @@ fn records(m: &Membership) -> Vec<(WorkerId, u64, Status)> {
         .collect()
 }
 
+/// What `m` answers a ping that carries `gossip`.
+fn acked(m: &mut Membership, gossip: Vec<Update>) -> Vec<Update> {
+    let ping = Message::Ping {
+        heartbeat: 0,
+        seq: 1,
+        target: ME,
+        digest: m.digest(),
+        gossip,
+    };
+    let out = m.receive(9, ping);
+    let ack = out.messages.into_iter().find_map(|o| match o.message {
+        Message::Ack { gossip, .. } => Some(gossip),
+        _ => None,
+    });
+    ack.expect("an ack")
+}
+
 fn rank(s: Status) -> u8 {
     match s {
         Status::Alive => 0,
@@ -131,5 +148,49 @@ proptest! {
         }).collect()]);
         prop_assert_eq!(again.view().members().to_vec(), both.view().members().to_vec());
         prop_assert_eq!(again.digest(), both.digest());
+    }
+
+    /// R1 again, for the corrections in an ack: an ack says nothing about a
+    /// member that is older than what its ping said, so a responder that
+    /// knows less never corrects. And as the prober merges a correction as
+    /// any update, its list ends up the same whether a correction comes
+    /// before or after later news: a member that died at the corrected
+    /// incarnation or later stays dead.
+    #[test]
+    fn a_correction_only_raises_a_record(
+        knows in prop::collection::vec(update(), 0..16),
+        believes in prop::collection::btree_map(2u64..8, update(), 0..6),
+        later in prop::collection::vec(update(), 0..16),
+    ) {
+        let ping: Vec<Update> = believes
+            .into_iter()
+            .map(|(id, u)| Update { id, addr: format!("quic://10.0.0.{id}:43100"), ..u })
+            .collect();
+        let mut responder = after(std::slice::from_ref(&knows));
+        let knew = records(&responder);
+        // Its rumors are used up, so that only corrections are left.
+        while !acked(&mut responder, vec![]).is_empty() {}
+        let ack = acked(&mut responder, ping.clone());
+        for said in ping.iter().filter(|u| u.status != Status::Alive) {
+            let order = |u: &Update| (u.incarnation, rank(u.status));
+            for answered in ack.iter().filter(|u| u.id == said.id) {
+                prop_assert!(order(answered) >= order(said));
+            }
+            // A death that the member refuted since is corrected.
+            let refuted = knew.iter().any(|&(id, incarnation, status)| {
+                id == said.id && status == Status::Alive && incarnation > said.incarnation
+            });
+            if refuted && said.status == Status::Dead {
+                prop_assert!(ack.iter().any(|u| u.id == said.id && u.status == Status::Alive));
+            }
+        }
+        let before = after(&[ping.clone(), ack.clone(), later.clone()]);
+        let behind = after(&[ping.clone(), later.clone(), ack]);
+        prop_assert_eq!(records(&before), records(&behind));
+        for (id, incarnation, status) in records(&after(&[ping, later])) {
+            let records = records(&behind);
+            let (_, i, s) = records.iter().find(|r| r.0 == id).expect("known");
+            prop_assert!((*i, rank(*s)) >= (incarnation, rank(status)));
+        }
     }
 }
