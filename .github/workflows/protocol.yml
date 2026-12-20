@@ -36,6 +36,9 @@ on:
       waits_most:
         description: Print each run of the waits model longer than this many messages
         default: ""
+      waits_counts:
+        description: "0: the waits model keeps no counts by kind in its states"
+        default: ""
 
 concurrency:
   group: protocol-${{ github.ref }}-${{ inputs.only }}
@@ -101,6 +104,7 @@ jobs:
           WAITS_LIMIT: ${{ inputs.waits_limit }}
           WAITS_CHECKS: ${{ inputs.waits_checks }}
           WAITS_MOST: ${{ inputs.waits_most }}
+          WAITS_COUNTS: ${{ inputs.waits_counts }}
         # One check at a time: each takes the runner's cores and much of its
         # memory. Each runs under a memory limit and a time limit, so that
         # one that grows too large ends alone and its log stays: a runner

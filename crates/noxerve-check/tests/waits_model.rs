@@ -68,6 +68,10 @@ fn stall() -> WaitsModel {
 /// example of each of `sometimes`. Returns the most messages a run sent.
 fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
     let start = Instant::now();
+    let mut m = m.clone();
+    if std::env::var("WAITS_COUNTS").as_deref() == Ok("0") {
+        m.counts = false;
+    }
     let mut checker = m.clone().checker().threads(threads());
     // The path of the run that sent the most, at the cost of a path for
     // every state. `WAITS_MOST=<n>` also prints each longer one past n

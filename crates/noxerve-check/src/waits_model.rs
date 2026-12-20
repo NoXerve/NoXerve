@@ -357,6 +357,11 @@ pub struct WaitsModel {
     /// can still come. `false` keeps every one, to check that forgetting
     /// changes no answer.
     pub prune: bool,
+    /// Each state keeps what each candidate sent, by kind ([`World::by`],
+    /// [`World::second`]). `false` keeps none, so that runs that differ
+    /// only in those counts end in the same state: the check then shows
+    /// the most messages a run sent, and not their kinds.
+    pub counts: bool,
 }
 
 impl WaitsModel {
@@ -376,6 +381,7 @@ impl WaitsModel {
             delays: 0,
             seen: Arc::default(),
             prune: true,
+            counts: true,
         }
     }
 
@@ -397,6 +403,7 @@ impl WaitsModel {
             delays: 0,
             seen: Arc::default(),
             prune: true,
+            counts: true,
         }
     }
 
@@ -659,6 +666,7 @@ impl Model for WaitsModel {
             out.extend(w.candidates[c].resume());
             Self::outputs(&mut w, c, out);
         }
+        self.forget_counts(&mut w);
         vec![w]
     }
 
@@ -836,7 +844,17 @@ impl WaitsModel {
         if self.prune {
             Self::forget_withdrawn(&mut w);
         }
+        self.forget_counts(&mut w);
         Some(w)
+    }
+
+    /// Forgets what each candidate sent, by kind, unless the check keeps
+    /// it ([`WaitsModel::counts`]).
+    fn forget_counts(&self, w: &mut World) {
+        if !self.counts {
+            w.by = Default::default();
+            w.second = [0; 3];
+        }
     }
 
     /// A voter's withdrawn round matters only to a pre-vote of it or an
