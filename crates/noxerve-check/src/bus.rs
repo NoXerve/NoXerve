@@ -2001,11 +2001,34 @@ impl Bus {
         Ok(self.report)
     }
 
+    /// The most events a run takes, past which it ran away: each of the
+    /// m members wakes at most once in the shortest pace of a run of d
+    /// microseconds, and each wake leads to at most 8 events for each of
+    /// the m members: a request, its copy, its delivery, a reply and its
+    /// copy and delivery, and a second answer and its delivery. A run
+    /// past it has a loop of messages that feed one another, which would
+    /// otherwise grow until memory runs out.
+    fn most_events(&self) -> u64 {
+        let m = (self.p.servers + self.p.clients) as u64;
+        let d = self.p.faults + self.p.settle;
+        let pace = self.p.pace.0.min(self.p.pace_settled.0).max(1);
+        m * (d / pace + 1) * m * 8
+    }
+
     fn run_to_end(&mut self) -> Result<(), String> {
         let end = self.p.faults + self.p.settle;
+        let most = self.most_events();
+        let mut events = 0u64;
         while let Some(((t, _), ev)) = self.queue.pop_first() {
             if t > end {
                 break;
+            }
+            events += 1;
+            if events > most {
+                return Err(format!(
+                    "ran away: more than {most} events by {t} µs, {} still queued",
+                    self.queue.len()
+                ));
             }
             self.now = t;
             self.handle(ev);

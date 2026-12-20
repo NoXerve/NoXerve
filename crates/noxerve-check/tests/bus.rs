@@ -45,6 +45,11 @@ const ONCE: &[(&str, &str, &[u64])] = &[
         "a successor behind the version of its lost handover never asked for the epoch the voters kept for it",
         &[100538, 101564, 102820, 103001],
     ),
+    (
+        "releases-a-claimed-epoch",
+        "a member that claimed the hold voided the handover it awaited",
+        &[],
+    ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
@@ -129,7 +134,9 @@ fn a_planted_bug_is_found() {
     let blind: Vec<u64> = (seeds.iter().copied())
         .filter(|&s| finds(s).is_none())
         .collect();
-    if blind.is_empty() {
+    // A bug with no seeds yet is looked for: the sweep names those that
+    // find it, to be stored.
+    if !seeds.is_empty() && blind.is_empty() {
         return;
     }
     let range = bus::seeds(100_000..120_000);

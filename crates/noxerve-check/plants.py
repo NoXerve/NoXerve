@@ -403,6 +403,7 @@ SEEDED = [
     "tells-no-heard-member",
     "keeps-an-asked-epoch",
     "asks-past-a-kept-epoch",
+    "releases-a-claimed-epoch",
 ]
 
 SWITCH = '''
