@@ -1422,7 +1422,7 @@ impl Replicas {
     }
 
     /// The set a growth of `set`, the key's set, moves to: `set` and, up to
-    /// `min([workers] replicas, workers in view and in set)` workers, those
+    /// `min([workers] replicas, workers in view or in set)` workers, those
     /// in view that placement ranks first for the key. `None` if `set` is
     /// that large already.
     fn growth(
