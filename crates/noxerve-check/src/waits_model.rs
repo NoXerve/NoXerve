@@ -23,6 +23,9 @@
 //!   that change may turn the ranks of 20 and 30 around, up to
 //!   [`WaitsModel::reranks`] times, at any moment
 //!   ([`HoldCandidate::set_rank`]); the voters' order stays.
+//! - **Missed releases.** A voter may miss a release, as one that is down
+//!   when it comes, up to [`WaitsModel::misses`] times: its link tells the
+//!   candidate so, and the voter keeps the epoch for that candidate.
 //!
 //! # Properties
 //!
@@ -30,6 +33,7 @@
 //!   reaches a quorum of voters, a candidate gets the hold;
 //! - always: the members send at most [`BOUND`] messages in a run;
 //! - always: no two candidates hold at once;
+//! - always: a voter names nobody while another member holds there;
 //! - sometimes: a candidate gets the hold;
 //! - sometimes: a waiting candidate makes way for a better-ranked claim,
 //!   and 20 and 30 make way for each other, across a turn of their ranks.
@@ -39,6 +43,11 @@
 //! reach, and never withdraws. One that reaches too few voters to win then
 //! keeps the voters it reaches naming it, and with 10 reaching only voter
 //! 1, 20 only voter 2, and 30 voters 2 and 3, nobody ever has a quorum.
+//! The bug `names-past-a-grant` keeps a voter naming a member after
+//! another member came to hold there. The bug `makes-way-only-for-fresh`
+//! makes a waiting candidate ignore a better-ranked claim on an epoch it
+//! released already: a voter that missed that release then keeps it for
+//! good, and with the voters split, nobody gets the hold.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -88,6 +97,8 @@ pub struct World {
     pub made_way: u16,
     /// Turns of the ranks of 20 and 30 left.
     reranks: u8,
+    /// Releases that voters may still miss.
+    misses: u8,
     /// What each candidate sent, by kind.
     pub by: [Count; 3],
     /// Answers of voters to a pre-vote that waited, to each candidate.
@@ -158,6 +169,9 @@ pub enum Action {
     Heartbeat(WorkerId),
     /// The ranks of 20 and 30 turn around.
     Rerank,
+    /// The voter misses the release that the candidate sent it next, as
+    /// one that is down then: its link says so.
+    Miss(WorkerId, WorkerId),
 }
 
 /// The model: which links are up, and how many heartbeats come.
@@ -169,6 +183,8 @@ pub struct WaitsModel {
     pub beats: u8,
     /// How often the ranks of 20 and 30 may turn around.
     pub reranks: u8,
+    /// How many releases voters may miss.
+    pub misses: u8,
 }
 
 impl WaitsModel {
@@ -181,6 +197,7 @@ impl WaitsModel {
             reach,
             beats: 0,
             reranks: 0,
+            misses: 0,
         }
     }
 
@@ -195,6 +212,7 @@ impl WaitsModel {
             reach,
             beats: 0,
             reranks: 0,
+            misses: 0,
         }
     }
 
@@ -366,6 +384,7 @@ impl Model for WaitsModel {
             sent: 0,
             made_way: 0,
             reranks: self.reranks,
+            misses: self.misses,
             by: Default::default(),
             second: [0; 3],
         };
@@ -392,6 +411,15 @@ impl Model for WaitsModel {
         if w.reranks > 0 {
             actions.push(Action::Rerank);
         }
+        if w.misses > 0 {
+            let releases = (w.links.iter()).filter(|(_, queue)| {
+                matches!(
+                    queue.front(),
+                    Some(Msg::Request(HoldRequest::Release { .. }))
+                )
+            });
+            actions.extend(releases.map(|(&(from, to), _)| Action::Miss(from, to)));
+        }
     }
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
@@ -410,6 +438,19 @@ impl Model for WaitsModel {
                 let v = VOTERS.iter().position(|&v| v == id)?;
                 w.voters[v].verdict(DEAD, Verdict::Dead);
                 self.due(&mut w, v);
+            }
+            Action::Miss(from, to) => {
+                let queue = w.links.get_mut(&(from, to))?;
+                let Some(Msg::Request(request)) = queue.pop_front() else {
+                    return None;
+                };
+                if queue.is_empty() {
+                    w.links.remove(&(from, to));
+                }
+                w.misses -= 1;
+                let c = Self::index(from)?;
+                let out = w.candidates[c].unreachable(to, request.round());
+                Self::outputs(&mut w, c, out);
             }
             Action::Rerank => {
                 w.reranks -= 1;
@@ -448,6 +489,15 @@ impl Model for WaitsModel {
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1
             }),
+            Property::always(
+                "a voter names nobody while another member holds there",
+                |_, w: &World| {
+                    w.voters.iter().all(|v| match (v.named(), v.holding()) {
+                        (Some(n), Some(h)) => h.worker == n,
+                        _ => true,
+                    })
+                },
+            ),
             Property::sometimes("a candidate holds", |_, w: &World| {
                 !Self::holders(w).is_empty()
             }),

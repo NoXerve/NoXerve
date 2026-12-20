@@ -27,6 +27,7 @@ EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
 KEEP = REPLICATION + "hold/keep.rs"
 ATTEMPT = REPLICATION + "hold/attempt.rs"
+WAIT = REPLICATION + "hold/wait.rs"
 REGISTER = REPLICATION + "register.rs"
 
 
@@ -131,6 +132,22 @@ PLANTS = {
             "                true => Vec::new(),",
         ),
     ],
+    "names-past-a-grant": [
+        (
+            WAIT,
+            "if !durable.released && durable.holder != before.holder =>",
+            f"if !durable.released && durable.holder != before.holder && !{on('names-past-a-grant')} =>",
+        )
+    ],
+    "makes-way-only-for-fresh": [
+        (
+            HOLD,
+            "if claims && rank < self.rank && mine > Stamp::default() =>",
+            "if claims && rank < self.rank && mine > Stamp::default()\n"
+            f"                            && (!{on('makes-way-only-for-fresh')}\n"
+            "                                || (!self.has_held(mine) && self.let_go.is_none_or(|g| mine > g))) =>",
+        )
+    ],
     "stops-on-a-newer-token": [
         (
             HOLD,
@@ -194,6 +211,8 @@ PLANTS = {
 # noxerve-check whose ignored test `a_planted_bug_is_found` finds it.
 MODELS = {
     "keeps-waiting": "waits_model",
+    "names-past-a-grant": "waits_model",
+    "makes-way-only-for-fresh": "waits_model",
 }
 
 # By name: the test that finds the bug.

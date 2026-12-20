@@ -11,6 +11,7 @@ use stateright::{Checker, HasDiscoveries, Model, Path};
 const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum leads to a holder";
 const BOUNDED: &str = "the messages stay within the bound";
 const ONE: &str = "no two candidates hold at once";
+const NAMING: &str = "a voter names nobody while another member holds there";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -88,7 +89,7 @@ fn holds(m: &WaitsModel) -> u32 {
         start.elapsed(),
         counts.lock().unwrap(),
     );
-    for name in [HOLDER, BOUNDED, ONE] {
+    for name in [HOLDER, BOUNDED, ONE, NAMING] {
         if let Some(path) = c.discovery(name) {
             if std::env::var("WAITS_TRACE").is_ok() {
                 for (state, action) in path.clone().into_vec() {
@@ -141,7 +142,7 @@ fn waiting_candidates_make_way_within_the_bound() {
             start.elapsed(),
             counts.lock().unwrap(),
         );
-        for name in [HOLDER, BOUNDED, ONE] {
+        for name in [HOLDER, BOUNDED, ONE, NAMING] {
             if let Some(path) = c.discovery(name) {
                 for (state, action) in path.clone().into_vec() {
                     eprintln!("{}ACTION {action:?}", state.in_flight());
@@ -199,16 +200,43 @@ fn least_renaming(bits: u16) -> u16 {
     ORDERS.iter().map(rename).min().expect("orders")
 }
 
-/// The planted bug `keeps-waiting`: without withdrawals, the voters keep
-/// naming candidates that cannot win, and nobody gets the hold.
+/// 20 and 30 reach voters 1 and 2, and a voter may miss one release. A
+/// candidate that released an epoch some voter missed makes way for a
+/// better-ranked claim on it, releases it again, and a candidate holds.
 #[test]
-#[ignore = "for the planted bug: NOXERVE_PLANTED=keeps-waiting"]
+fn a_missed_release_is_released_again() {
+    holds(&missed());
+}
+
+/// The model of [`a_missed_release_is_released_again`].
+fn missed() -> WaitsModel {
+    let mut m = WaitsModel::pattern(TWO_MAKE_WAY);
+    m.misses = 1;
+    m
+}
+
+/// The planted bug that `NOXERVE_PLANTED` names, found:
+/// - `keeps-waiting`: without withdrawals, the voters keep naming
+///   candidates that cannot win, and nobody gets the hold;
+/// - `names-past-a-grant`: a voter keeps naming a member after another
+///   came to hold there;
+/// - `makes-way-only-for-fresh`: a voter that missed a release keeps the
+///   epoch for good, and nobody gets the hold.
+#[test]
+#[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
-    let finish = HasDiscoveries::AnyOf([HOLDER].into());
-    let c = (stall().checker().threads(threads()))
+    let bug = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
+    let (m, property) = match bug.as_str() {
+        "keeps-waiting" => (stall(), HOLDER),
+        "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
+        "makes-way-only-for-fresh" => (missed(), HOLDER),
+        other => panic!("no model finds {other}"),
+    };
+    let finish = HasDiscoveries::AnyOf([property].into());
+    let c = (m.checker().threads(threads()))
         .finish_when(finish)
         .spawn_bfs()
         .join();
-    let path = c.discovery(HOLDER).expect("the stall is found");
-    eprintln!("{HOLDER}: {:#?}", path.into_actions());
+    let path = c.discovery(property).expect("the bug is found");
+    eprintln!("{property}: {:#?}", path.into_actions());
 }
