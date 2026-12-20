@@ -30,7 +30,8 @@ impl HoldRt {
     /// and placement does not give `asked`: each never grants `asked`.
     /// Once too few of its voters are left to grant it: this worker's own
     /// voter, if pinned to it, drops it on the same answers; if it refused
-    /// it, the program hears that this worker cannot get the hold
+    /// it, or this worker is no voter of it and places it again, the
+    /// program hears that this worker cannot get the hold
     /// ([`super::HoldError::FirstSets`]). Else the set is one a voter
     /// named, or one placed over a universe that has grown since: it places
     /// again.
@@ -59,10 +60,14 @@ impl HoldRt {
         if self.desk.pinned().as_deref() == Some(asked) {
             return;
         }
-        if !self.desk.refuses(asked) {
-            // A set a voter named is dead, and this worker's voter is free:
-            // it places again if that gives another set (rule 3).
-            if self.placed(mesh, &[]).is_some_and(|set| set != asked) {
+        // A set a voter named is dead, and this worker's voter is free:
+        // it places again if that gives another set (rule 3). One that is
+        // no voter of the set, and places it again, is told: its voter
+        // never refuses it, and the same answers prove it dead.
+        let again = self.placed(mesh, &[]);
+        let outside = !asked.contains(&self.me) && again.as_deref() == Some(asked);
+        if !self.desk.refuses(asked) && !outside {
+            if again.is_some_and(|set| set != asked) {
                 st.voters = None;
                 st.chosen = false;
                 self.wake.notify_one();

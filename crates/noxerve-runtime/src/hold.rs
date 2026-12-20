@@ -439,9 +439,9 @@ pub enum HoldError {
          one gone for good by a worker with its peer key and an empty data directory"
     )]
     CatchingUp,
-    /// The first set this worker's voter is pinned to, or refused, is
-    /// refused for good by so many of its voters that the rest are no
-    /// majority: each is pinned to another set, used another, or is not
+    /// The first set this worker's voter is pinned to, or refused, or that
+    /// it asks as no voter of it, is refused for good by so many of its
+    /// voters that the rest are no majority: each is pinned to another set, used another, or is not
     /// pinned and does not place it; and too few are pinned elsewhere for
     /// its voter to drop it (docs/protocol.md, voter set, rule 7). The set
     /// is dead. [`Hold::first_sets`] names it, and the set others hold on
