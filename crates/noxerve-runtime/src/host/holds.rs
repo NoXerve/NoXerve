@@ -69,6 +69,16 @@ fn tokened(hold: &Hold, stamp: Token) -> Option<TokenRef> {
     Some(TokenRef { stamp, certificate })
 }
 
+/// What a program is told of `e`, [`HoldError::FirstSets`], with the
+/// dead first set and the other one named, empty if none.
+pub(crate) fn first_sets_text(e: HoldError, sets: &(Vec<WorkerId>, Vec<WorkerId>)) -> String {
+    let other = match sets.1.is_empty() {
+        true => "none other named".to_string(),
+        false => format!("{:?}", sets.1),
+    };
+    format!("{e}: first set {:?}, other {other}", sets.0)
+}
+
 /// What a program is told of `e`, which `hold` gave.
 fn error(e: HoldError, hold: Option<&Hold>) -> WitError {
     match e {
@@ -76,7 +86,7 @@ fn error(e: HoldError, hold: Option<&Hold>) -> WitError {
         HoldError::NoMajority => WitError::Unavailable(e.to_string()),
         HoldError::FirstSets => {
             let sets = hold.and_then(Hold::first_sets).unwrap_or_default();
-            WitError::Unavailable(format!("{e}: first sets {:?} and {:?}", sets.0, sets.1))
+            WitError::Unavailable(first_sets_text(e, &sets))
         }
         HoldError::CatchingUp => {
             let waits = hold.map(Hold::waits_for).unwrap_or_default();

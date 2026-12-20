@@ -27,6 +27,7 @@ use noxerve_replication::hold::{MoveCertificate, MoveRequest};
 use noxerve_replication::sets::precedes;
 
 use super::desk::NamedSet;
+use super::refusals::Dropped;
 use super::{HoldRt, RECOVERY_RESEND, RtState, ids_text, parse_ids};
 use crate::mesh::Mesh;
 use crate::wire;
@@ -130,7 +131,9 @@ impl HoldRt {
 
     /// The voter of `from`, asked about another set than its own, named the
     /// moves to its own: this worker follows them, or, if it knows more of
-    /// them, installs that voter.
+    /// them, installs that voter. If this worker's voter is pinned to a
+    /// first set that the moves do not start from, the voter of `from`
+    /// never pins it (docs/protocol.md, voter set, rule 7).
     pub(super) fn named_moves(
         &self,
         mesh: &Arc<Mesh>,
@@ -142,8 +145,25 @@ impl HoldRt {
         if end.is_some_and(|set| st.moves.iter().any(|m| m.from == *set)) {
             let chain = st.moves.clone();
             self.send_move(mesh, from, MoveRequest::Install { chain });
-        } else {
-            self.take_moves(mesh, st, chain);
+            return;
+        }
+        // Pinned to a first set the moves do not start from, this worker's
+        // voter counts that one as refusing it for good (rule 7).
+        let first = self
+            .desk
+            .pinned_moves()
+            .filter(|(_, moves)| moves.is_empty());
+        let elsewhere = first.map(|(pinned, _)| pinned).filter(|pinned| {
+            let through = chain.iter().any(|m| m.from == *pinned || m.to == *pinned);
+            !through && st.voters.as_ref() == Some(pinned)
+        });
+        let (Some(pinned), Some(end)) = (elsewhere, end) else {
+            return self.take_moves(mesh, st, chain);
+        };
+        let end = end.clone();
+        self.refusal(mesh, st, from, &end, &pinned);
+        if let Some(pinned) = self.refused_by_most(st, from, pinned.clone(), &pinned) {
+            self.drop_pin(mesh, pinned, from, Dropped::Moves(chain));
         }
     }
 }

@@ -43,7 +43,7 @@ pub use crate::callables::CallableRef;
 
 mod calls;
 mod guest;
-mod holds;
+pub(crate) mod holds;
 mod kernel;
 
 pub use holds::{HoldingRef, TokenRef};

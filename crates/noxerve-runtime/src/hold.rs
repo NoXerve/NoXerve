@@ -161,6 +161,7 @@ mod awaits;
 mod calls;
 pub(crate) mod desk;
 mod order;
+mod refusals;
 mod send;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -190,6 +191,7 @@ use tokio::sync::{Notify, broadcast};
 use self::calls::{Calls, Waiting};
 pub(crate) use self::desk::NamedSet;
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
+use self::refusals::Dropped;
 use crate::machines::pins::{PinnedSet, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::storage::StoragePath;
@@ -437,20 +439,23 @@ pub enum HoldError {
          one gone for good by a worker with its peer key and an empty data directory"
     )]
     CatchingUp,
-    /// The first set this worker asks is refused by so many of its voters
-    /// that the rest are no majority, while others hold the hold on
-    /// another set, or a voter is pinned to one, and too few are pinned to
-    /// others for its voter to drop it (docs/protocol.md, voter set, rule
-    /// 7). [`Hold::first_sets`] names both. They are reconciled only once
-    /// the group has an agreed stem set (docs/protocol.md, section 13,
-    /// item 26); until then a person replaces the workers whose voters are
-    /// pinned to the refused set by workers with their peer keys and empty
-    /// data directories, which catch up and take the other set.
+    /// The first set this worker's voter is pinned to, or refused, is
+    /// refused for good by so many of its voters that the rest are no
+    /// majority: each is pinned to another set, used another, or is not
+    /// pinned and does not place it; and too few are pinned elsewhere for
+    /// its voter to drop it (docs/protocol.md, voter set, rule 7). The set
+    /// is dead. [`Hold::first_sets`] names it, and the set others hold on
+    /// or named, if any. Sets are reconciled only by an agreed stem set
+    /// (docs/protocol.md, section 13, item 26), which is not there yet; a
+    /// person forces it: the workers pinned to the dead set, or, if no
+    /// other set is named, those that refused it, are replaced one at a
+    /// time by workers with their peer keys and empty data directories,
+    /// which catch up and take the other set or place again.
     #[error(
-        "unavailable until a person acts: the first set this worker asks is refused by most of \
-         its voters, which hold on or are pinned to another set; the two are reconciled only by \
-         an agreed stem set: replace the workers pinned to the refused set by workers with their \
-         peer keys and empty data directories"
+        "unavailable until forced: the first set this worker asks is refused for good by most of \
+         its voters, and only an agreed stem set, not there yet, reconciles first sets; to force \
+         it, replace one at a time the workers pinned to that set, or if no other set is named \
+         those that refused it, by workers with their peer keys and empty data directories"
     )]
     FirstSets,
     /// No majority of the voters answered the round.
@@ -612,8 +617,9 @@ impl Hold {
         self.mesh.state.catch_up_blocked(&self.mesh)
     }
 
-    /// This worker's voter's first set, and the one that others hold on,
-    /// while it cannot get the hold for that: see [`HoldError::FirstSets`].
+    /// This worker's voter's first set, and the one that others hold on or
+    /// named, empty if none, while it cannot get the hold for that: see
+    /// [`HoldError::FirstSets`].
     pub fn first_sets(&self) -> Option<(Vec<WorkerId>, Vec<WorkerId>)> {
         self.rt.lock().first_sets.clone()
     }
@@ -2864,100 +2870,6 @@ impl HoldRt {
         );
     }
 
-    /// Counts voter `from`'s answer to this worker's request for `asked`,
-    /// a first set, that names `set` instead: once too few of its voters
-    /// are left to grant it, and others hold on another set, or a voter
-    /// named one it is pinned to, the program hears that this worker cannot
-    /// get the hold ([`HoldError::FirstSets`]).
-    fn refusal(
-        &self,
-        mesh: &Arc<Mesh>,
-        st: &mut RtState,
-        from: WorkerId,
-        set: &[WorkerId],
-        asked: &[WorkerId],
-    ) {
-        let first = st.moves.is_empty() && st.voters.as_deref() == Some(asked);
-        if !first || !asked.contains(&from) || set == asked {
-            return;
-        }
-        let (refusers, instead) = st.refusing.entry(asked.to_vec()).or_default();
-        refusers.insert(from);
-        if !set.is_empty() {
-            *instead = Some(set.to_vec());
-        }
-        if asked.len() - refusers.len() > asked.len() / 2 {
-            return;
-        }
-        let instead = instead.clone();
-        let advertised = self.advertised(mesh).into_iter().map(|(_, (s, _))| s);
-        let held = advertised.into_iter().find(|s| s != asked);
-        if let Some(other) = held.or(instead) {
-            st.first_sets = Some((asked.to_vec(), other));
-            self.changed.notify_waiters();
-        }
-    }
-
-    /// Counts voter `from`'s answer to a request for `asked`, that it is
-    /// pinned to another first set, against `pinned`, this worker's voter's
-    /// pin: `pinned` once more than half of its voters answered so to a
-    /// request for it, if it is a first set. Each of them stored that it
-    /// never pins it.
-    fn refused_by_most(
-        &self,
-        st: &mut RtState,
-        from: WorkerId,
-        pinned: Vec<WorkerId>,
-        asked: &[WorkerId],
-    ) -> Option<Vec<WorkerId>> {
-        let first = self
-            .desk
-            .pinned_moves()
-            .is_some_and(|(_, moves)| moves.is_empty());
-        if !first || !pinned.contains(&from) || asked != pinned.as_slice() {
-            return None;
-        }
-        if st.elsewhere.0 != pinned {
-            st.elsewhere = (pinned.clone(), BTreeSet::new());
-        }
-        st.elsewhere.1.insert(from);
-        (st.elsewhere.1.len() > pinned.len() / 2).then_some(pinned)
-    }
-
-    /// Drops the voter's first pin `pinned`, in a task, since the voter
-    /// stores first; then uses `set`, which voter `from` named, as a voter
-    /// that is not pinned does (docs/protocol.md, voter set, rule 7).
-    fn drop_pin(
-        &self,
-        mesh: &Arc<Mesh>,
-        pinned: Vec<WorkerId>,
-        from: WorkerId,
-        set: Vec<WorkerId>,
-    ) {
-        let Some(rt) = self.this.upgrade() else {
-            return;
-        };
-        let mesh = mesh.clone();
-        mesh.driver.clone().spawn(async move {
-            match rt.desk.drop_pin(&mesh.driver, &pinned).await {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(e) => {
-                    let what = format!("hold {}: cannot store the voter's state: {e}", rt.name);
-                    return fault(&mesh, what);
-                }
-            }
-            mesh.publish_meta();
-            let mut st = rt.lock();
-            st.elsewhere = Default::default();
-            st.refusing = Default::default();
-            st.first_sets = None;
-            if !st.stopped {
-                rt.adopt(&mesh, &mut st, from, set, &[]);
-            }
-        });
-    }
-
     /// A voter said it is pinned to `set`, a first set: use it, unless this worker's own
     /// voter is pinned to another one.
     fn adopt(
@@ -2971,6 +2883,15 @@ impl HoldRt {
         self.refusal(mesh, st, from, &set, asked);
         if st.voters.as_ref() == Some(&set) {
             return;
+        }
+        // A voter not pinned, whose placement over a universe that only
+        // grows does not give the set, never pins it (rule 7).
+        if set.is_empty()
+            && st.moves.is_empty()
+            && let Some(pinned) = self.desk.pinned()
+            && let Some(pinned) = self.refused_by_most(st, from, pinned, asked)
+        {
+            return self.drop_pin(mesh, pinned, from, Dropped::Nothing);
         }
         // A voter of this worker's set that missed the moves into it, still
         // pinned to a set they moved on from, or not pinned: it is
@@ -2994,7 +2915,7 @@ impl HoldRt {
         }
         if let Some(pinned) = self.desk.pinned().filter(|pinned| *pinned != set) {
             match self.refused_by_most(st, from, pinned.clone(), asked) {
-                Some(pinned) => self.drop_pin(mesh, pinned, from, set),
+                Some(pinned) => self.drop_pin(mesh, pinned, from, Dropped::Set(set)),
                 None => self.conflict(mesh, st, &set),
             }
             return;
