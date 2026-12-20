@@ -153,6 +153,12 @@ pub struct World {
     reopens: u8,
     /// Whether a link opened again.
     pub reopened: bool,
+    /// Grants held back on a link that closed, by candidate and voter:
+    /// each comes to the voter later. Grants that may still be held back.
+    delayed: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
+    delays: u8,
+    /// Whether a grant held back came.
+    pub came_delayed: bool,
 }
 
 /// What one candidate sent: rounds and requests of each kind (pre-vote,
@@ -231,6 +237,13 @@ pub enum Action {
     /// last request to it reached, closes and opens again: the voter is
     /// back, and then the links report that no way took that request.
     Reopen(WorkerId, WorkerId),
+    /// The link from the candidate to the voter closes with the grant it
+    /// carries next: the links report that no way took it, and it comes to
+    /// the voter later, over the link that closed.
+    Delay(WorkerId, WorkerId),
+    /// The grant that the link from the candidate to the voter held back
+    /// comes.
+    Arrive(WorkerId, WorkerId),
 }
 
 /// The model: which links are up, and how many heartbeats come.
@@ -250,6 +263,9 @@ pub struct WaitsModel {
     pub lates: u8,
     /// How many links may close and open again.
     pub reopens: u8,
+    /// How many grants may come late, after the links reported that no
+    /// way took them.
+    pub delays: u8,
 }
 
 impl WaitsModel {
@@ -266,6 +282,7 @@ impl WaitsModel {
             probes: 0,
             lates: 0,
             reopens: 0,
+            delays: 0,
         }
     }
 
@@ -284,6 +301,7 @@ impl WaitsModel {
             probes: 0,
             lates: 0,
             reopens: 0,
+            delays: 0,
         }
     }
 
@@ -493,6 +511,9 @@ impl Model for WaitsModel {
             reached: BTreeMap::new(),
             reopens: self.reopens,
             reopened: false,
+            delayed: BTreeMap::new(),
+            delays: self.delays,
+            came_delayed: false,
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -535,6 +556,13 @@ impl Model for WaitsModel {
         if w.reopens > 0 {
             actions.extend(w.reached.keys().map(|&(c, v)| Action::Reopen(c, v)));
         }
+        if w.delays > 0 {
+            let grants = (w.links.iter()).filter(|(_, queue)| {
+                matches!(queue.front(), Some(Msg::Request(HoldRequest::Grant { .. })))
+            });
+            actions.extend(grants.map(|(&(from, to), _)| Action::Delay(from, to)));
+        }
+        actions.extend(w.delayed.keys().map(|&(c, v)| Action::Arrive(c, v)));
     }
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
@@ -606,6 +634,33 @@ impl Model for WaitsModel {
                 out.extend(w.candidates[c].unreachable(to, round));
                 Self::outputs(&mut w, c, out);
             }
+            Action::Delay(from, to) => {
+                let queue = w.links.get_mut(&(from, to))?;
+                let Some(Msg::Request(request)) = queue.pop_front() else {
+                    return None;
+                };
+                if queue.is_empty() {
+                    w.links.remove(&(from, to));
+                }
+                w.delays -= 1;
+                let round = request.round();
+                w.delayed.insert((from, to), request);
+                let c = Self::index(from)?;
+                let out = w.candidates[c].unreachable(to, round);
+                Self::outputs(&mut w, c, out);
+            }
+            Action::Arrive(from, to) => {
+                let request = w.delayed.remove(&(from, to))?;
+                w.came_delayed = true;
+                self.deliver(
+                    &mut w,
+                    Envelope {
+                        from,
+                        to,
+                        msg: Msg::Request(request),
+                    },
+                );
+            }
             Action::Heartbeat(id) => {
                 let c = Self::index(id)?;
                 w.beats[c] -= 1;
@@ -666,6 +721,7 @@ impl Model for WaitsModel {
             ),
             Property::sometimes("an older pre-vote comes late", |_, w: &World| w.came_late),
             Property::sometimes("a link opens again", |_, w: &World| w.reopened),
+            Property::sometimes("a grant comes late", |_, w: &World| w.came_delayed),
             Property::sometimes("a candidate holds", |_, w: &World| {
                 !Self::holders(w).is_empty()
             }),

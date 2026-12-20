@@ -16,6 +16,7 @@ const ASKED: &str = "a voter names only a candidate that asked to wait";
 const NEWEST: &str = "a voter keeps the newest pre-vote of each candidate";
 const LATE: &str = "an older pre-vote comes late";
 const REOPENED: &str = "a link opens again";
+const DELAYED: &str = "a grant comes late";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -167,6 +168,23 @@ fn reopened() -> WaitsModel {
     m
 }
 
+/// A grant of a candidate comes to a voter after the links reported that
+/// no way took it, as one that a closed link held back: the voter keeps an
+/// epoch for a candidate whose attempt failed, which a better-ranked one
+/// may have told already of an older epoch. 10 and 20 reach every voter;
+/// 30 none, and never asks.
+#[test]
+fn a_late_grant_leaves_no_stall() {
+    holds(&delayed(), &[DELAYED]);
+}
+
+/// The model of [`a_late_grant_leaves_no_stall`].
+fn delayed() -> WaitsModel {
+    let mut m = WaitsModel::pattern(0b0_0011_1111);
+    m.delays = 1;
+    m
+}
+
 /// A waiting candidate that voters name holder of an epoch kept for it
 /// makes way for a better-ranked claim, and the members still send no more
 /// than the bound. 20 and 30 reach voters 1 and 2; 10 reaches none and
@@ -296,7 +314,10 @@ fn missed() -> WaitsModel {
 /// - `older-pre-vote-replaces`: an older pre-vote that comes late takes
 ///   the place of the newer one at the voter;
 /// - `late-no-way-counts`: a late report that no way took a request puts
-///   a voter out of reach for good, and nobody gets the hold.
+///   a voter out of reach for good, and nobody gets the hold;
+/// - `answers-no-later-claim`: a candidate that told a member of an epoch
+///   kept for it does not answer that member's own claim, and the member
+///   keeps a newer epoch that a grant held back gave it.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
@@ -308,6 +329,7 @@ fn a_planted_bug_is_found() {
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
+        "answers-no-later-claim" => (delayed(), HOLDER),
         other => panic!("no model finds {other}"),
     };
     // Depth first: a search breadth first keeps every state of a level,

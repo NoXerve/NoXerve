@@ -78,7 +78,7 @@ jobs:
           failed=0
           for check in candidates_that_cannot_win_make_way a_probe_waits_for_nothing \
               a_late_pre_vote_takes_no_newer_ones_place a_late_no_way_report_keeps_the_voter_in_reach \
-              a_missed_release_is_released_again waiting_candidates_make_way_within_the_bound \
+              a_late_grant_leaves_no_stall a_missed_release_is_released_again waiting_candidates_make_way_within_the_bound \
               every_reach_pattern; do
             echo "::group::$check"
             start=$(date +%s)
