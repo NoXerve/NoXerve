@@ -2007,7 +2007,8 @@ impl Bus {
     /// the m members: a request, its copy, its delivery, a reply and its
     /// copy and delivery, and a second answer and its delivery. A run
     /// past it has a loop of messages that feed one another, which would
-    /// otherwise grow until memory runs out.
+    /// otherwise grow until memory runs out. As no more events than that
+    /// are handled, no more than that are queued either.
     fn most_events(&self) -> u64 {
         let m = (self.p.servers + self.p.clients) as u64;
         let d = self.p.faults + self.p.settle;
@@ -2024,7 +2025,7 @@ impl Bus {
                 break;
             }
             events += 1;
-            if events > most {
+            if events > most || self.queue.len() as u64 > most {
                 return Err(format!(
                     "ran away: more than {most} events by {t} µs, {} still queued",
                     self.queue.len()
