@@ -73,7 +73,7 @@ fn busiest(sent: &Sent) -> u64 {
 }
 
 #[test]
-fn idle_copies_send_one_digest_whatever_they_hold() {
+fn idle_copies_send_one_digest_and_its_answer_whatever_they_hold() {
     for k in [3, 30, 300, 3000, 100_000] {
         let x = items(k, ENTRY);
         let sent = compare(&x, &x, false);
@@ -81,7 +81,7 @@ fn idle_copies_send_one_digest_whatever_they_hold() {
             "idle, {k} entries: {} frame, {} bytes",
             sent.frames, sent.bytes
         );
-        assert_eq!((sent.frames, sent.bytes), (1, 30));
+        assert_eq!((sent.frames, sent.bytes), (2, 36));
     }
 }
 

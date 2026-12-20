@@ -12,9 +12,11 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = "1.8.9"
 ciborium = "0.2"
 noxerve-machine.workspace = true
 noxerve-placement.workspace = true
+noxerve-replication.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 

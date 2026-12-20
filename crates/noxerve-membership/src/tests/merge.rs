@@ -188,3 +188,41 @@ fn a_full_list_suspects_a_member_held_alive_that_it_declares_dead() {
     let out = m.receive(3, gossip(3, vec![with(alive(4, 0), Status::Dead)]));
     assert_eq!(out.events, vec![Event::Died(4)]);
 }
+
+/// A tombstone, a dead or left record with an empty address and no
+/// metadata, is a verdict to the view like any other: about a member the
+/// view knows, it keeps the address and metadata that it knew; about one
+/// it does not know, the member is recorded out of the view, and no empty
+/// address enters it. Either way it is forgotten as other verdicts are.
+#[test]
+fn a_tombstone_is_a_verdict_and_keeps_what_the_view_knew() {
+    let mut m = with_members([2, 3, 4]);
+    let tombstone = |id, incarnation, status| Update {
+        addr: String::new(),
+        meta: Meta::new(),
+        ..with(alive(id, incarnation), status)
+    };
+    let sync = |heartbeat, members| Message::Sync {
+        heartbeat,
+        members,
+        reply: false,
+    };
+    m.receive(
+        3,
+        sync(
+            0,
+            vec![tombstone(2, 1, Status::Left), tombstone(9, 4, Status::Dead)],
+        ),
+    );
+    let known = m.member(2).expect("2 is known");
+    assert_eq!((known.status, known.incarnation), (Status::Left, 1));
+    assert_eq!(known.addr, "test://2", "the address it knew");
+    let unknown = m.member(9).expect("9 is recorded");
+    assert_eq!((unknown.status, unknown.addr), (Status::Dead, ""));
+    assert!(!m.view().contains(9) && !m.view().contains(2));
+    for beat in 1..=m.config().tombstone_heartbeats {
+        m.receive(3, gossip(beat, vec![]));
+    }
+    m.tick();
+    assert_eq!((m.status(2), m.status(9)), (None, None));
+}

@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use noxerve_machine::{Machine, law};
 use noxerve_placement::balance::Rng;
 use noxerve_replication::reconcile::{
-    Ask, Body, Claim, Content, Cover, Digest, Input, Limits, Message, Output, Range, Ranges, Reply,
+    Ask, Body, Claim, Content, Cover, Digest, Input, Limits, Message, Output, Range, Ranges,
+    Reconciler, Reply,
 };
 use proptest::prelude::*;
 
-use crate::reconcile_net::{Copy, Net, Write};
+use crate::reconcile_net::{Copy, Long, Net, Plant, Write};
 
 const NAMES: u64 = 60;
 
@@ -31,6 +32,39 @@ fn pair() -> impl Strategy<Value = (Items, Items)> {
         let with = |x: Items| base.clone().into_iter().chain(x).collect();
         (with(a), with(b))
     })
+}
+
+/// Items that weigh more than their ranks.
+fn heavy(most: usize) -> impl Strategy<Value = Items> {
+    let write = (0u64..4, 40u64..120).prop_map(|(version, weight)| Write { version, weight });
+    prop::collection::btree_map(0..NAMES, write, 0..most)
+}
+
+/// Two contents that share most items, of items that weigh more than their
+/// ranks.
+fn heavy_pair() -> impl Strategy<Value = (Items, Items)> {
+    (heavy(20), heavy(20), heavy(20)).prop_map(|(base, a, b)| {
+        let with = |x: Items| base.clone().into_iter().chain(x).collect();
+        (with(a), with(b))
+    })
+}
+
+/// Two whole copies compare until they hold the same. Returns whether they
+/// do, and how many items crossed toward a copy that held them already.
+fn compared_whole((x, y): &(Items, Items), limits: Limits, seed: u64, plant: Plant) -> (bool, u64) {
+    let mut rng = Rng::new(seed);
+    let mut net = Net::default();
+    net.plant = plant;
+    net.found(1, limits, x);
+    net.found(2, limits, y);
+    for _ in 0..20 {
+        if net.items(1) == net.items(2) {
+            break;
+        }
+        net.compare(1, 2, true);
+        net.run(&mut rng);
+    }
+    (net.items(1) == net.items(2), net.sent.in_vain)
 }
 
 fn limits() -> impl Strategy<Value = Limits> {
@@ -128,15 +162,37 @@ proptest! {
     // Each case runs whole exchanges.
     #![proptest_config(ProptestConfig::with_cases(64))]
 
+    /// Every item crosses at most once, toward the copy that lacks it: two
+    /// copies whose items form a chain, and weigh more than their ranks,
+    /// come to hold the same, and no item reaches a copy that held it, or
+    /// more, already.
+    #[test]
+    fn between_chains_an_item_crosses_only_toward_a_copy_that_lacks_it(
+        pair in heavy_pair(),
+        parts in 2usize..5,
+        eager in 0u64..400,
+        piece in 300u64..900,
+        seed: u64,
+    ) {
+        let limits = Limits { parts, eager, piece, ..Limits::default() };
+        let (same, in_vain) = compared_whole(&pair, limits, seed, Plant::None);
+        prop_assert!(same);
+        prop_assert_eq!(in_vain, 0);
+    }
+
     /// Covered: at every step of a catch-up from several sources, one of
     /// which crashes and one of whose links closes, a worker holds at least
     /// what the group held in each range it covers; it ends whole, having
-    /// lacked nothing.
+    /// lacked nothing. The workers that join hold items from deltas before
+    /// they cover anything. A guard: its sources hold the same, so it can't
+    /// see a question by name asked of another source, which
+    /// `a_range_covered_without_a_doubt_lacks_nothing` finds.
     #[test]
     fn a_covered_range_lacks_nothing(
         x in items(60),
         limits in limits(),
         late in items(6),
+        early in items(8),
         seed: u64,
     ) {
         let mut rng = Rng::new(seed);
@@ -146,8 +202,12 @@ proptest! {
         }
         // Worker 5 was admitted after 4 and names it as a source, which
         // answers it as far as it covers the names itself.
-        net.add(4, Copy::joining(limits));
-        net.add(5, Copy::joining(limits));
+        for id in [4, 5] {
+            net.add(id, Copy::joining(limits));
+            for (n, i) in &early {
+                net.step(id, Input::Join(*n, i.clone()));
+            }
+        }
         net.step(5, Input::CatchUp(vec![4, 2, 1]));
         net.step(4, Input::CatchUp(vec![2, 3, 1]));
         let (crash, close) = (rng.index(12), rng.index(12));
@@ -158,8 +218,8 @@ proptest! {
             }
             if at == close {
                 net.close(5, 1);
-                net.step(5, Input::Round);
-                net.step(1, Input::Round);
+                net.step(5, Input::Opened(1));
+                net.step(1, Input::Opened(5));
             }
             // The sources are written to meanwhile.
             if let Some((n, i)) = late.next() {
@@ -189,14 +249,72 @@ proptest! {
         }
     }
 
+    /// Sure: a worker that holds items from deltas takes the content from a
+    /// copy in doubt, which holds a part of it, and from a sure one, and one
+    /// of its links closes. Items weigh more than their ranks, so that the
+    /// sources answer by rank. At every step, in each range that it covers and
+    /// is not in doubt of, it holds at least what the sure copy held.
+    #[test]
+    fn a_range_covered_without_a_doubt_lacks_nothing(
+        x in heavy(30),
+        early in heavy(8),
+        limits in limits(),
+        seed: u64,
+    ) {
+        let mut rng = Rng::new(seed);
+        let mut net = Net::default();
+        net.found(1, limits, &x);
+        // Worker 2 lost its source before it took anything, and holds what
+        // deltas brought it.
+        let mut doubting = Copy::joining(limits);
+        doubting.step(Input::CatchUp(vec![9]), &mut Vec::new());
+        doubting.step(Input::Left(9), &mut Vec::new());
+        net.add(2, doubting);
+        for (n, i) in &x {
+            if rng.index(2) == 0 {
+                net.step(2, Input::Join(*n, Write { version: i.version.saturating_sub(1), ..*i }));
+            }
+        }
+        net.add(4, Copy::joining(limits));
+        for (n, i) in &early {
+            net.step(4, Input::Join(*n, i.clone()));
+        }
+        net.step(4, Input::CatchUp(vec![2, 1]));
+        let close = rng.index(12);
+        for at in 0.. {
+            if at == close {
+                net.close(4, 2);
+                net.step(4, Input::Opened(2));
+                net.step(2, Input::Opened(4));
+            }
+            let more = net.deliver(&mut rng);
+            let copy = &net.copies[&4];
+            let held = content(&net.items(4));
+            let doubt = |n: &u64| copy.doubtful().iter().any(|d| d.contains(n));
+            for r in copy.covered().iter() {
+                for (n, i) in x.iter().filter(|(n, _)| r.contains(n) && !doubt(n)) {
+                    let has = held.get(n).is_some_and(|h| h.version >= i.version);
+                    prop_assert!(has, "it is sure of {} and lacks {:?}", n, i);
+                }
+            }
+            if !more && at > close {
+                break;
+            }
+        }
+        prop_assert!(net.copies[&4].is_whole());
+    }
+
     /// A doubt ends: copies that joined after every member they could take
     /// the content from was lost tell so once, and go on telling it to those
     /// that join later; once the lost member is back, comparisons alone end
-    /// the doubt in all of them, and each tells that once.
+    /// the doubt in all of them, and each tells that once. The copies that
+    /// join hold items from deltas before they cover anything, and take the
+    /// rest from a copy in doubt.
     #[test]
     fn a_doubt_ends_with_a_copy_that_lacks_nothing(
         x in items(60),
         late in items(6),
+        early in items(6),
         limits in limits(),
         joining in 1u64..5,
         taken in 0usize..8,
@@ -210,6 +328,9 @@ proptest! {
         let ids: Vec<u64> = (2..2 + joining).collect();
         for &id in &ids {
             net.add(id, Copy::joining(limits));
+            for (n, i) in &early {
+                net.step(id, Input::Join(*n, i.clone()));
+            }
             if id == 2 {
                 // The first loses its source with a part of the content.
                 net.step(2, Input::Entered(1));
@@ -295,9 +416,7 @@ proptest! {
         // Each range in doubt is named once in so many comparisons with the
         // same copy, and a message may hold one answer only.
         let turns = most.div_ceil(limits.parts) * ids.len() * 21;
-        let mut frames = 0;
         for turn in 0..=turns {
-            frames = net.sent.frames;
             for &a in &ids {
                 for &b in ids.iter().filter(|b| **b != a) {
                     net.compare(a, b, false);
@@ -313,14 +432,16 @@ proptest! {
         for copy in net.copies.values() {
             prop_assert_eq!(copy.doubtful().iter().cloned().collect::<Vec<_>>(), rest.clone());
         }
+        // Then each comparison is one digest and its answer.
+        let before = net.sent.frames;
         for &a in &ids {
             for &b in ids.iter().filter(|b| **b != a) {
                 net.compare(a, b, false);
             }
         }
-        frames = net.sent.frames.max(frames);
         net.run(&mut rng);
-        prop_assert_eq!(net.sent.frames, frames);
+        let pairs = (ids.len() * (ids.len() - 1)) as u64;
+        prop_assert_eq!(net.sent.frames - before, 2 * pairs);
     }
 
     /// Both get the join: whoever compares, and also when both do at once.
@@ -344,6 +465,62 @@ proptest! {
         prop_assert_eq!(net.items(1), j.clone());
         prop_assert_eq!(net.items(2), j);
         prop_assert!(net.copies.values().all(Copy::is_idle));
+    }
+
+    /// Bounded, where names make up most of a message: no message weighs
+    /// more than a piece, and every doubt is named all the same, as many in
+    /// one comparison as fit.
+    #[test]
+    fn messages_with_long_names_are_bounded(
+        held in prop::collection::btree_set(0..NAMES, 0..40),
+        sure in prop::collection::btree_set(0..NAMES / 2, 0..30),
+        gives in prop::collection::btree_set(0..NAMES, 0..6),
+        piece in 1000u64..2500,
+    ) {
+        let limits = Limits { eager: 40, piece, ..Limits::default() };
+        let write = Write { version: 1, weight: 20 };
+        let joins = |copy: &mut Reconciler<Long, Write>, names: &std::collections::BTreeSet<u64>| {
+            for n in names {
+                copy.step(Input::Join(Long(*n), write.clone()), &mut Vec::new());
+            }
+        };
+        // One is sure of some single names between its doubts, and the
+        // other of all.
+        let mut a = Reconciler::joining(limits);
+        a.step(Input::CatchUp(vec![9]), &mut Vec::new());
+        let replies = sure.iter().map(|n| Reply {
+            range: Range::one(Long(2 * n)),
+            body: Body::Equal,
+            covers: Cover::Yes,
+        });
+        a.step(Input::Received(9, Message::Answer(replies.collect())), &mut Vec::new());
+        a.step(Input::Left(9), &mut Vec::new());
+        a.step(Input::Entered(2), &mut Vec::new());
+        let mut b = Reconciler::founded(limits);
+        joins(&mut a, &held);
+        joins(&mut b, &held);
+        joins(&mut b, &gives);
+        let doubts = a.doubtful().len();
+        let mut turns = 0;
+        while !a.doubtful().is_empty() {
+            turns += 1;
+            // A message names three ranges at least, and every comparison
+            // ends the doubts that it names.
+            prop_assert!(turns <= 2 + doubts.div_ceil(3), "{turns} for {doubts}");
+            let start = Input::Compare { with: 2, range: Range::all(), differs: false };
+            let mut steps = std::collections::VecDeque::from([(1, start)]);
+            while let Some((id, input)) = steps.pop_front() {
+                let mut out = Vec::new();
+                if id == 1 { &mut a } else { &mut b }.step(input, &mut out);
+                for o in out {
+                    if let Output::Send(to, message) = o {
+                        prop_assert!(message.weight() <= piece, "{} {message:?}", message.weight());
+                        steps.push_back((to, Input::Received(id, message)));
+                    }
+                }
+            }
+        }
+        prop_assert_eq!(a.content(), b.content());
     }
 
     /// Bounded: no message weighs more than a piece, and one difference is
@@ -404,10 +581,16 @@ fn held() -> impl Strategy<Value = Vec<(u64, Write)>> {
     prop::collection::vec((0u64..12, write()), 0..4)
 }
 
+fn ranks() -> impl Strategy<Value = Vec<(u64, u128)>> {
+    prop::collection::vec((0u64..12, 0u128..8), 0..4)
+}
+
 fn message() -> impl Strategy<Value = Message<u64, Write>> {
     let claim = prop_oneof![
         digest().prop_map(Claim::Digest),
-        held().prop_map(Claim::Items)
+        held().prop_map(Claim::Items),
+        ranks().prop_map(Claim::Ranks),
+        prop::collection::vec((0u64..12, prop::option::of(0u128..8)), 0..4).prop_map(Claim::Named),
     ];
     let ask = (range(), claim, any::<bool>()).prop_map(|(range, claim, cover)| Ask {
         range,
@@ -420,6 +603,9 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
         Just(Body::Later),
         held().prop_map(Body::Items),
         held().prop_map(Body::Lacks),
+        ranks().prop_map(Body::Ranks),
+        (held(), prop::collection::vec(0u64..12, 0..3), digest())
+            .prop_map(|(h, w, d)| Body::Ranked(h, w, d)),
         parts.prop_map(Body::Parts),
     ];
     let covers = prop::sample::select(vec![Cover::No, Cover::MayLack, Cover::Yes]);
@@ -433,7 +619,12 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
             .prop_map(|(r, d, unsure)| Message::Compare(r, d, unsure)),
         prop::collection::vec(ask, 0..3).prop_map(Message::Question),
         prop::collection::vec(reply, 0..3).prop_map(Message::Answer),
-        (held(), prop::option::of(range())).prop_map(|(i, r)| Message::Give(i, r)),
+        (
+            held(),
+            prop::option::of(range()),
+            prop::collection::vec((range(), digest()), 0..2)
+        )
+            .prop_map(|(i, r, c)| Message::Give(i, r, c)),
     ]
 }
 
@@ -446,7 +637,7 @@ fn input() -> impl Strategy<Value = Input<u64, Write>> {
         1 => w().prop_map(Input::Entered),
         1 => w().prop_map(Input::Left),
         1 => w().prop_map(Input::Closed),
-        1 => Just(Input::Round),
+        1 => w().prop_map(Input::Opened),
         1 => (w(), range(), any::<bool>()).prop_map(|(with, range, differs)| Input::Compare {
             with,
             range,
@@ -473,4 +664,25 @@ proptest! {
         prop_assert_eq!(law::determinism(build, &inputs), Ok(()));
         prop_assert_eq!(law::whole_state(build(), &inputs), Ok(()));
     }
+}
+
+/// The law above finds a planted bug: answers that carry the items the
+/// asker holds as well.
+#[test]
+fn sending_equal_items_breaks_the_law() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let found = (0..64).any(|seed| {
+        let pair = heavy_pair()
+            .new_tree(&mut runner)
+            .expect("a pair")
+            .current();
+        let limits = Limits {
+            eager: 400,
+            ..Limits::default()
+        };
+        let (same, in_vain) = compared_whole(&pair, limits, seed, Plant::EqualItems);
+        !same || in_vain > 0
+    });
+    assert!(found, "no case sent an equal item");
 }

@@ -16,6 +16,9 @@ thiserror = "2.0.21"
 noxerve-machine.workspace = true
 noxerve-placement.workspace = true
 blake3 = "1.8.9"
+# The form of reconciliation messages in frames.
+ciborium = "0.2"
+serde = { version = "1.0.230", features = ["derive"] }
 # Hold votes are signed with the voter's peer key and checked by the strict
 # rules of protocol.md, section 2.1.
 ed25519-dalek = "3"

@@ -1639,11 +1639,14 @@ dependencies = [
  "libfuzzer-sys",
  "noxerve-credential",
  "noxerve-datatype",
+ "noxerve-machine",
  "noxerve-membership",
  "noxerve-net",
  "noxerve-pkg",
  "noxerve-placement",
+ "noxerve-replication",
  "noxerve-runtime",
+ "serde",
  "tokio",
 ]
 
@@ -1655,9 +1658,11 @@ version = "0.1.0-dev"
 name = "noxerve-membership"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "ciborium",
  "noxerve-machine",
  "noxerve-placement",
+ "noxerve-replication",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -1713,9 +1718,11 @@ name = "noxerve-replication"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "ciborium",
  "ed25519-dalek",
  "noxerve-machine",
  "noxerve-placement",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -1731,6 +1738,7 @@ dependencies = [
  "fs-set-times",
  "noxerve-credential",
  "noxerve-datatype",
+ "noxerve-machine",
  "noxerve-membership",
  "noxerve-net",
  "noxerve-pkg",

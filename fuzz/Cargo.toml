@@ -28,8 +28,11 @@ noxerve-datatype = { path = "../crates/noxerve-datatype" }
 noxerve-membership = { path = "../crates/noxerve-membership" }
 noxerve-net = { path = "../crates/noxerve-net", features = ["fuzzing"] }
 noxerve-pkg = { path = "../crates/noxerve-pkg" }
+noxerve-machine = { path = "../crates/noxerve-machine" }
 noxerve-placement = { path = "../crates/noxerve-placement" }
+noxerve-replication = { path = "../crates/noxerve-replication" }
 noxerve-runtime = { path = "../crates/noxerve-runtime" }
+serde = "1"
 tokio = { version = "1", features = ["rt", "io-util", "macros"] }
 
 [profile.release]
@@ -52,6 +55,13 @@ bench = false
 [[bin]]
 name = "membership"
 path = "fuzz_targets/membership.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reconcile"
+path = "fuzz_targets/reconcile.rs"
 test = false
 doc = false
 bench = false
