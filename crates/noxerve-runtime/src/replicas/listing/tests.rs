@@ -132,7 +132,7 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                     at += 1;
                 }
                 let knows = other.digests(me, digest([]));
-                match send(part.answer(id, None, knows, false, false)) {
+                match send(part.answer(id, None, knows, false, false, None)) {
                     PinsMessage::Answer {
                         id, pins, knows, ..
                     } => pins::Input::Listed {

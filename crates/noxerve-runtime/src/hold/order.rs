@@ -64,17 +64,15 @@ impl HoldRt {
         self.ranked(mesh).view.clone()
     }
 
-    /// Whether a worker is in this hold's scope: any worker, or one on this
-    /// worker's node.
+    /// Whether a worker is in this hold's scope: any worker, or one seen
+    /// on this worker's node, also if it left the view since
+    /// ([`crate::replicas::Replicas::nearby`]). Those only grow, as the
+    /// universe does: a set that placement over them does not give, it
+    /// never gives later.
     pub(super) fn in_scope(&self, mesh: &Mesh) -> impl Fn(WorkerId) -> bool + use<> {
         let near = match self.options.scope {
             Scope::Group => None,
-            Scope::Machine => {
-                let mine = mesh.announced(wire::META_NODE);
-                let mut nodes = mesh.peer_meta_of(wire::META_NODE);
-                nodes.retain(|_, node| Some(&*node) == mine.as_ref());
-                Some(nodes.into_keys().chain([self.me]).collect::<BTreeSet<_>>())
-            }
+            Scope::Machine => Some(mesh.state.nearby(mesh)),
         };
         move |w| near.as_ref().is_none_or(|n| n.contains(&w))
     }

@@ -21,7 +21,7 @@ use noxerve_replication::sets::{digest, digest_names};
 use super::*;
 use crate::hold::desk::Stored;
 use crate::machines::pins::{Digest, Digests, PinnedSet, Place, leaves_out};
-use crate::wire::{KeyPin, Knows, ObjectPins, PinPlace};
+use crate::wire::{KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace};
 
 /// How many bytes of pins an answer holds, about: a quarter of what a frame
 /// does.
@@ -79,7 +79,8 @@ impl Part {
     }
 
     /// The answer with these pins, of a worker that `lost` its state or
-    /// `waits` for a newcomer or its own first view.
+    /// `waits` for a newcomer or its own first view, and has seen `nearby`
+    /// on its node.
     fn answer(
         self,
         id: u64,
@@ -87,6 +88,7 @@ impl Part {
         knows: Digests,
         lost: bool,
         waits: bool,
+        nearby: Option<NodeWorkers>,
     ) -> PinsMessage {
         PinsMessage::Answer {
             id,
@@ -100,6 +102,7 @@ impl Part {
             },
             complete: !self.more && !lost && !waits,
             lost,
+            nearby,
         }
     }
 
@@ -325,7 +328,13 @@ impl Replicas {
                 knows,
                 complete,
                 lost,
+                nearby,
             } => {
+                // The workers it names on this worker's node count before
+                // its answer does.
+                if nearby.is_some_and(|n| !mesh.state.take_nearby(mesh, &n)) {
+                    return;
+                }
                 let after = after.map(place);
                 if let Some(pins) = pins_of(pins, after.as_ref())
                     && let Some(knows) = digests(knows)
@@ -430,7 +439,8 @@ impl Replicas {
                 }
                 picked = now;
             };
-            let answer = part.answer(question.id, question.after, knows, lost, waits);
+            let nearby = this.nearby_named(&mesh);
+            let answer = part.answer(question.id, question.after, knows, lost, waits, nearby);
             let _ = link.post(&Frame::Pins(answer));
         });
     }

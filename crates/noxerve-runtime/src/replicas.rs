@@ -66,6 +66,7 @@ mod convert;
 mod fence_tests;
 mod growth;
 mod listing;
+mod nearby;
 mod resolve;
 #[cfg(test)]
 mod two_sets_tests;
@@ -234,6 +235,8 @@ pub(crate) struct Replicas {
     /// What of this worker's lists of others is stored. Held while they are
     /// written.
     storing: Mutex<Kept>,
+    /// The workers seen on this worker's node ([`nearby`]).
+    nearby: Mutex<nearby::Nearby>,
     /// The sets replicas named for register keys, for this worker's
     /// operations.
     pins: Mutex<BTreeMap<RegisterKey, Vec<WorkerId>>>,
@@ -379,6 +382,7 @@ impl Replicas {
             dir: OnceLock::new(),
             restored: Mutex::new(Restored::default()),
             storing: Mutex::default(),
+            nearby: Mutex::default(),
             pins: Mutex::new(BTreeMap::new()),
             turns: Mutex::new(BTreeMap::new()),
             waiting: Mutex::default(),
@@ -434,6 +438,7 @@ impl Replicas {
         restored.universe.clone_from(&known);
         restored.catching_up |= catching_up;
         drop(restored);
+        self.open_nearby(&root)?;
         let mut registers = self.registers.lock().expect("registers lock");
         for (name, kind) in &self.kinds {
             if *kind != StateKind::Register {
