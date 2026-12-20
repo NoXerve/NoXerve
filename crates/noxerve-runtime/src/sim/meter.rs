@@ -213,6 +213,13 @@ impl World {
         sent.map(|(_, sent)| *sent).fold(Sent::default(), add)
     }
 
+    /// What each home sent until now, by kind.
+    pub(crate) fn so_far_by_home(&self) -> BTreeMap<u64, BTreeMap<String, Sent>> {
+        let s = self.lock();
+        let (_, count) = s.meter.open.as_ref().expect("a count was started");
+        count.sent.clone()
+    }
+
     /// Ends the count, and returns it.
     pub(crate) fn counted(&self) -> Count {
         let open = self.lock().meter.open.take();

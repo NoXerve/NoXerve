@@ -39,6 +39,7 @@ const LINKS: &str = "a worker links to every other, and closes no link";
 const BUCKETS: &str =
     "a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets";
 const WAITING: &str = "a worker that waits for a hold asks the voters again and again, also while nothing has changed";
+const REANNOUNCED: &str = "the holder announces again on every link that opens (#126 stage C: announce again only to a worker whose link closed before the earlier announcement was sent)";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const RECORDS: &str =
     "each change of an effect record reads its slot first, then writes it with a compare-and-set";
@@ -68,7 +69,7 @@ const PROMISES: &[Promise] = &[
     (MAP_WRITE, "rounds", COPIES, "three replicas get it at once; from then on those that have it double", None),
     (MAP_WRITE, "bytes for each byte delivered", AtMost(2), "a repair sends what is missing and little else", Some(BUCKETS)),
     (KEYS_LEARNT, "frames", LINEAR, "every worker asks each of five voters once", None),
-    ("hold, acquire", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
+    ("hold, acquire", "frames", LINEAR, "five voters, and every worker hears once who holds it", Some(REANNOUNCED)),
     ("hold, acquire", "syncs at one worker", AtMost(1), "one sync makes one batch of votes durable", Some(SYNCS)),
     ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", None),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
@@ -86,7 +87,8 @@ const PROMISES: &[Promise] = &[
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
     ("blob, put of 1 MiB", "bytes", CONSTANT, "the same", None),
     (EFFECT_KEPT, "frames", CONSTANT, "only the worker that wrote it looks after it", None),
-    (IDLE, "frames", CONSTANT, "one probe, one answer and half a digest in a round", None),
+    (IDLE, "frames", AtMost(4), "one probe, one answer, half a digest, and at most one link opening in a round", None),
+    (IDLE, "kinds/link.hello/frames", AtMost(1), "links are bounded, so a probe may go to a worker it has no link to: at most one link opens in a round", None),
     (IDLE, "bytes", LOG, "news of members, each passed on about log n times", Some(LISTS)),
     (IDLE, "links", LOG, "links to the workers that it has work with", Some(LINKS)),
     (IDLE, "balance/frames", AtMost(2), "no worker has a special part", None),

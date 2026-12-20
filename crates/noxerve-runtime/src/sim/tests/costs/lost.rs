@@ -70,13 +70,13 @@ impl Counted {
             let mut drawn = Vec::new();
             for draw in 1..=draws {
                 self.settled().await;
-                let cost = self.replaced(loss).await;
-                if let Some(after) = cost["asked after"]["frames"].as_u64() {
-                    told(&format!(
-                        "{}, draw {draw}: asked after {after} frames",
-                        loss.cost()
-                    ));
-                }
+                let (cost, after_by) = self.replaced(loss).await;
+                let after = cost["asked after"]["frames"].as_u64();
+                let after = after.map_or_else(String::new, |a| format!(", asked after {a} frames"));
+                told(&format!(
+                    "{}, draw {draw}{after}; sent after the voters knew: {after_by}",
+                    loss.cost()
+                ));
                 drawn.push(cost);
             }
             costs.push((loss.cost().to_string(), mean_of(&drawn)));
@@ -118,8 +118,10 @@ impl Counted {
         (self.world.now() - begun).as_secs_f64() / ROUND.as_secs_f64()
     }
 
-    /// The holder is lost, until another worker has the hold.
-    async fn replaced(&self, loss: Loss) -> Json {
+    /// The holder is lost, until another worker has the hold. Also tells
+    /// who sent what after the voters knew, by kind: the voters, the next
+    /// holder, and the others.
+    async fn replaced(&self, loss: Loss) -> (Json, String) {
         let order = self.order();
         let (home, holder) = self.worker_of(order[0]);
         let voters = holder.hold("lead").unwrap().voters().expect("voters");
@@ -170,6 +172,7 @@ impl Counted {
         // The announcement may go out before every voter that has to know
         // knows: it is counted apart all the same.
         let waited = self.world.so_far_without(&home, ANNOUNCEMENT);
+        let before_by = self.world.so_far_by_home();
         let held = self.until(|| (stops(), others.iter().any(has)).1).await;
         // Rounds in which both believed that they held: none if it had
         // stopped before.
@@ -187,6 +190,29 @@ impl Counted {
         let count = self.world.counted();
         self.restore(loss, &home, &holder).await;
 
+        let homes: BTreeMap<u64, WorkerId> = (self.workers().into_iter())
+            .map(|(h, w)| (h.id, w.id()))
+            .collect();
+        let mut after_by: BTreeMap<(&str, String), u64> = BTreeMap::new();
+        for (id, kinds) in &count.sent {
+            let worker = homes.get(id).copied();
+            let role = match worker {
+                Some(w) if w == next => "next",
+                Some(w) if voters.contains(&w) => "voter",
+                _ => "other",
+            };
+            for (kind, sent) in kinds.iter().filter(|(k, _)| *k != ANNOUNCEMENT) {
+                let before = before_by.get(id).and_then(|k| k.get(kind));
+                let frames = sent.frames - before.map_or(0, |b| b.frames);
+                if frames > 0 {
+                    *after_by.entry((role, kind.clone())).or_default() += frames;
+                }
+            }
+        }
+        let after_by = (after_by.iter())
+            .map(|((role, kind), frames)| format!("{role} {kind} {frames}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let (all, disk) = (count.total(), count.disk());
         let announced = count.kinds().get(ANNOUNCEMENT).copied();
         let announced = announced.unwrap_or_default();
@@ -223,7 +249,7 @@ impl Counted {
                 "bytes": after(all.bytes, announced.bytes, bytes),
             });
         }
-        cost
+        (cost, after_by)
     }
 
     /// The lost worker starts again with its files, and waits for the hold
