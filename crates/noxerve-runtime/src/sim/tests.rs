@@ -21,6 +21,7 @@ mod grown;
 mod holds;
 mod joins;
 mod moves;
+mod nearby;
 mod passed;
 mod regrowth;
 mod sizes;

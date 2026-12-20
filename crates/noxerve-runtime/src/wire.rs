@@ -48,7 +48,7 @@ use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
 pub use invoke::{Invoke, Target};
-pub use pins::{KeyPin, Knows, ObjectPins, PinPlace, PinsMessage};
+pub use pins::{KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage};
 pub use record::{RegisterRecord, RegisterSeal};
 pub use relay::{
     RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,

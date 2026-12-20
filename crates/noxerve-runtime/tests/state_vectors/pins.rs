@@ -1,7 +1,9 @@
 //! The frames of a catch-up.
 
 use noxerve_runtime::replication::sets::{digest, digest_names};
-use noxerve_runtime::wire::{Frame, KeyPin, Knows, ObjectPins, PinPlace, PinsMessage, Recovered};
+use noxerve_runtime::wire::{
+    Frame, KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage, Recovered,
+};
 
 /// A worker that knows 10, 20, 30 and 40, with 10, 20 and 30 in its view,
 /// and one loss of state, says so to worker 20.
@@ -71,6 +73,7 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                 knows: knows(),
                 complete: false,
                 lost: false,
+                nearby: None,
             },
         ),
         (
@@ -113,6 +116,7 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                 knows: knows(),
                 complete: true,
                 lost: false,
+                nearby: None,
             },
         ),
         (
@@ -143,6 +147,23 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                 knows: knows(),
                 complete: true,
                 lost: false,
+                nearby: None,
+            },
+        ),
+        (
+            "pins answer that names the workers seen on the sender's node",
+            PinsMessage::Answer {
+                id: 7,
+                after: None,
+                pins: Vec::new(),
+                more: false,
+                knows: knows(),
+                complete: true,
+                lost: false,
+                nearby: Some(NodeWorkers {
+                    node: "rack-1".into(),
+                    workers: vec![10, 30],
+                }),
             },
         ),
         (
@@ -157,6 +178,7 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                 knows: knows(),
                 complete: false,
                 lost: true,
+                nearby: None,
             },
         ),
         (

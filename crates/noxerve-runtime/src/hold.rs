@@ -2894,8 +2894,8 @@ impl HoldRt {
         if st.voters.as_ref() == Some(&set) {
             return;
         }
-        // A voter not pinned, whose placement over a universe that only
-        // grows does not give the set, never pins it (rule 7).
+        // A voter not pinned, whose placement over workers that only grow
+        // does not give the set, never pins it (rule 7).
         if set.is_empty()
             && st.moves.is_empty()
             && let Some(pinned) = self.desk.pinned()

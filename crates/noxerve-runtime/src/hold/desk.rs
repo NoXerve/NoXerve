@@ -985,6 +985,12 @@ impl super::Hold {
     pub(crate) fn voter_pin(&self) -> Option<Vec<WorkerId>> {
         self.rt.desk.pinned()
     }
+
+    /// Whether this worker's voter refuses `set` for good.
+    #[cfg(test)]
+    pub(crate) fn voter_refuses(&self, set: &[WorkerId]) -> bool {
+        self.rt.desk.refuses(set)
+    }
 }
 
 #[cfg(test)]
