@@ -24,9 +24,12 @@ on:
       times:
         description: How many times
         default: "300"
+      only:
+        description: "Only run one check of the matrix, such as: model"
+        default: ""
 
 concurrency:
-  group: protocol-${{ github.ref }}
+  group: protocol-${{ github.ref }}-${{ inputs.only }}
   cancel-in-progress: true
 
 permissions:
@@ -47,7 +50,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, reconcile model, joins, calls, planted bugs, suspicions, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: >-
+          ${{ fromJSON(inputs.only && format('["{0}"]', inputs.only)
+          || '["model", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
