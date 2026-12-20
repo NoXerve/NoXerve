@@ -239,6 +239,12 @@ impl HoldVoter {
         );
     }
 
+    /// The newest round that `from` withdrew here, if this voter still
+    /// remembers it.
+    pub fn withdrawn(&self, from: WorkerId) -> Option<RoundId> {
+        self.waiting.withdrawn.get(&from).copied()
+    }
+
     /// Forgets each withdrawn round for which `under_way(candidate, round)`
     /// is false. Only a pre-vote of that round or an older one that comes
     /// after reads it, so one that knows every message under way, as a

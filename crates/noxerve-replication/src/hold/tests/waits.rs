@@ -474,3 +474,22 @@ fn a_pre_vote_asked_again_after_its_link_closed_waits_again() {
         assert_eq!(v.waiting().count(), 0);
     }
 }
+
+/// What a voter remembers of withdrawn rounds does not grow with them: one
+/// round per candidate, its newest, until a newer lifetime of it.
+#[test]
+fn a_voter_remembers_one_withdrawn_round_per_candidate() {
+    let mut v = held(None);
+    for seq in 1..=100 {
+        for candidate in [10, 11] {
+            v.withdraw(candidate, r(seq));
+        }
+    }
+    // An older round withdrawn late changes nothing.
+    v.withdraw(10, r(7));
+    assert_eq!(v.withdrawn(10), Some(r(100)));
+    assert_eq!(v.withdrawn(11), Some(r(100)));
+    v.lifetime(10, r(1).incarnation + 1);
+    assert_eq!(v.withdrawn(10), None);
+    assert_eq!(v.withdrawn(11), Some(r(100)));
+}

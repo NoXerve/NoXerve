@@ -56,6 +56,7 @@ fn the_hold_is_safe_and_live() {
         "two certificates for one epoch convict the liar alone",
         "the sink takes one holder per epoch",
         "the sink takes only certified epochs",
+        "no pre-vote goes out of a round withdrawn at its voter",
         "once calm, some candidate holds",
         "once calm, no holder is superseded unless declared dead",
     ]
@@ -71,6 +72,58 @@ fn the_hold_is_safe_and_live() {
         c.discovery("a second tenure").is_some(),
         "the model is vacuous"
     );
+}
+
+/// The models forget a voter's withdrawn round once no pre-vote it concerns
+/// is under way, which the runtime cannot know. Where the search fits
+/// both ways, with handovers and with the liar, every property comes out
+/// the same with and without forgetting, and no candidate ever sends a
+/// pre-vote of a round it withdrew at that voter: no pre-vote that a
+/// voter forgot about can come after.
+#[test]
+fn forgetting_withdrawn_rounds_changes_no_answer() {
+    let models = [
+        HoldModel {
+            handovers: true,
+            ..HoldModel::new(CALM_BY, faults().min(2))
+        },
+        HoldModel {
+            liar: Some(3),
+            liveness: false,
+            ..HoldModel::new(CALM_BY, faults())
+        },
+    ];
+    for m in models {
+        let names: Vec<&'static str> = m.properties().iter().map(|p| p.name).collect();
+        let found = |prune: bool| {
+            let m = HoldModel { prune, ..m.clone() };
+            let start = Instant::now();
+            let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+            eprintln!(
+                "liar {:?}, handovers {}, {} faults, forgetting {prune}: {} states ({} unique), {:.1?}",
+                m.liar,
+                m.handovers,
+                m.faults,
+                c.state_count(),
+                c.unique_state_count(),
+                start.elapsed()
+            );
+            let found: Vec<&'static str> = (names.iter())
+                .copied()
+                .filter(|&name| c.discovery(name).is_some())
+                .collect();
+            found
+        };
+        let (kept, forgot) = (found(false), found(true));
+        assert_eq!(
+            kept, forgot,
+            "what the search finds changes with forgetting"
+        );
+        assert!(
+            !kept.contains(&"no pre-vote goes out of a round withdrawn at its voter"),
+            "a pre-vote of a withdrawn round went out"
+        );
+    }
 }
 
 /// A planted bug: a voter answers a grant before it stores it, and the
@@ -126,6 +179,7 @@ fn the_missed_grant_bug_is_found() {
 /// counterexample.
 const SAFETY: &[&str] = &[
     "a successor takes no handover behind its former holder",
+    "no pre-vote goes out of a round withdrawn at its voter",
     "the sink never takes an older token",
     "two certificates for one epoch convict the liar alone",
     "the sink takes one holder per epoch",
@@ -306,5 +360,12 @@ fn a_planted_bug_is_found() {
         },
         other => panic!("no model finds {other}"),
     };
-    found(&m, "once calm, some candidate holds", &bug);
+    // Found with and without forgetting withdrawn rounds.
+    for prune in [true, false] {
+        found(
+            &HoldModel { prune, ..m.clone() },
+            "once calm, some candidate holds",
+            &bug,
+        );
+    }
 }

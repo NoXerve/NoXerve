@@ -271,6 +271,10 @@ pub struct World {
     pub sink_split: bool,
     /// The sink took an effect under a certificate no holder acquired.
     pub sink_forged: bool,
+    /// A candidate sent a voter a pre-vote of a round that it had withdrawn
+    /// there already, or an older one: a voter that forgot that round
+    /// would answer it otherwise.
+    pub late_pre_vote: bool,
     /// Two certificates for one epoch did not prove that the liar lied, or
     /// proved it of another voter; or a conviction at the sink did.
     pub wrongly: bool,
@@ -360,6 +364,10 @@ pub struct HoldModel {
     pub liar: Option<WorkerId>,
     /// The forger sends the sink one effect under a made-up certificate.
     pub forge: bool,
+    /// Voters forget a withdrawn round once no pre-vote that it concerns
+    /// is under way. `false` keeps every one, to check that forgetting
+    /// changes no answer.
+    pub prune: bool,
 }
 
 impl HoldModel {
@@ -380,6 +388,7 @@ impl HoldModel {
             liveness: true,
             liar: None,
             forge: false,
+            prune: true,
         }
     }
 
@@ -527,11 +536,19 @@ impl HoldModel {
         let from = self.candidates[i];
         for o in out {
             match o {
-                Output::Request(to, r) => w.net.insert(Envelope {
-                    from,
-                    to,
-                    msg: Msg::Request(r),
-                }),
+                Output::Request(to, r) => {
+                    if let HoldRequest::PreVote { round, .. } = r
+                        && let Some(Voter::Up(voter)) = self.voter_index(to).map(|v| &w.voters[v])
+                        && voter.withdrawn(from).is_some_and(|gone| gone >= round)
+                    {
+                        w.late_pre_vote = true;
+                    }
+                    w.net.insert(Envelope {
+                        from,
+                        to,
+                        msg: Msg::Request(r),
+                    });
+                }
                 Output::Peer(to, m) => w.net.insert(Envelope {
                     from,
                     to,
@@ -796,6 +813,7 @@ impl Model for HoldModel {
             sink_took: BTreeMap::new(),
             sink_split: false,
             sink_forged: false,
+            late_pre_vote: false,
             wrongly: false,
             convicted: false,
             forged: false,
@@ -1090,7 +1108,9 @@ impl Model for HoldModel {
                 w.version = w.version.max(version);
             }
         }
-        self.forget_withdrawn(&mut w);
+        if self.prune {
+            self.forget_withdrawn(&mut w);
+        }
         Some(w)
     }
 
@@ -1112,6 +1132,10 @@ impl Model for HoldModel {
             Property::always(
                 "a successor takes no handover behind its former holder",
                 |_, w: &World| !w.blind,
+            ),
+            Property::always(
+                "no pre-vote goes out of a round withdrawn at its voter",
+                |_, w: &World| !w.late_pre_vote,
             ),
             Property::sometimes("a second tenure", |_, w: &World| w.epochs.len() >= 2),
         ];
