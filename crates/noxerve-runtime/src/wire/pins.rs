@@ -71,6 +71,10 @@ pub enum PinsMessage {
         /// pin.
         #[serde(default, skip_serializing_if = "is_false")]
         lost: bool,
+        /// The sender's node and the workers it has seen on it; absent if
+        /// its host named no node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nearby: Option<NodeWorkers>,
     },
     /// "Which workers are these?", about digests that an answer named.
     WorkersQuery {
@@ -178,6 +182,18 @@ pub struct KeyPin {
     /// told of, each sorted. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsure: Option<Vec<Vec<WorkerId>>>,
+}
+
+/// The workers a worker has seen on its node (protocol.md, section 9.5,
+/// voter set): those its view held with the node's `node` metadata, and
+/// those named to it so, as it caught up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct NodeWorkers {
+    /// The node.
+    pub node: String,
+    /// The workers, sorted.
+    pub workers: Vec<WorkerId>,
 }
 
 /// Whom a worker knows: digests of sets of worker ids (protocol.md, section

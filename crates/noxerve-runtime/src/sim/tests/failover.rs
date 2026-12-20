@@ -24,7 +24,7 @@ impl Group {
     }
 
     /// The machine that worker `id` runs on.
-    fn machine_of(&self, id: WorkerId) -> u64 {
+    pub(super) fn machine_of(&self, id: WorkerId) -> u64 {
         let up = self.up.lock().unwrap();
         let found = up.iter().find(|(_, (_, w))| w.id() == id);
         *found.expect("a worker that is up").0
