@@ -472,6 +472,14 @@ impl Sim {
         self.net.loss = loss;
     }
 
+    /// Sets worker `id`'s local health score, as if it had been unwell: up
+    /// to `awareness_max - 1`.
+    pub fn set_health(&mut self, id: WorkerId, health: u32) {
+        let node = self.nodes.get_mut(&id).expect("known worker");
+        let max = node.m.config.awareness_max.saturating_sub(1);
+        node.m.health = health.min(max);
+    }
+
     /// Makes worker `id` lose this share of the messages sent to it, from
     /// now on, on top of the network's loss. Its own messages go out as
     /// usual.

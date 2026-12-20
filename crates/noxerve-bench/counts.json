@@ -13,13 +13,13 @@
     },
     "almost half of the group crashes, all others drop it": {
       "1000": {
-        "rounds": 75.0
+        "rounds": 65.0
       },
       "30": {
         "rounds": 20.0
       },
       "300": {
-        "rounds": 49.0
+        "rounds": 42.0
       },
       "5": {
         "rounds": 9.0
