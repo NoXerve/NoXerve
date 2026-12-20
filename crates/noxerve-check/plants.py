@@ -213,6 +213,13 @@ PLANTS = {
             f"let answered = |v: &&WorkerId| {{\n            !{on('late-no-way-counts')} && (round.answered(**v) || round.waits.contains(*v))\n        }};",
         ),
     ],
+    "tells-no-heard-member": [
+        (
+            ATTEMPT,
+            "        match round.held_by.get(&holder) {\n            Some(&kept) => self.back_to",
+            f"        match round.held_by.get(&holder).filter(|_| !{on('tells-no-heard-member')}) {{\n            Some(&kept) => self.back_to",
+        )
+    ],
     "answers-no-later-claim": [
         (
             HOLD,
@@ -317,6 +324,7 @@ TESTS = {
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
+    "tells-no-heard-member": "hold::tests::waits::a_named_member_that_is_heard_again_is_told_again",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
     "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",

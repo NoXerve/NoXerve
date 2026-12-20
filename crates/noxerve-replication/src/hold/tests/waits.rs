@@ -413,3 +413,32 @@ fn a_later_claim_of_a_named_holder_is_answered_once() {
     assert_eq!(told(&c.handle_peer(20, claim.clone())), 1);
     assert_eq!(told(&c.handle_peer(20, claim)), 0, "once in a round");
 }
+
+/// Voters named 20 to 10, which told it that it is back; the `back` may
+/// have found no link. When 20 is heard of again, by its announcement or a
+/// link to it that opens, 10 tells it again, and a member that voters did
+/// not name hears nothing.
+#[test]
+fn a_named_member_that_is_heard_again_is_told_again() {
+    let mut w = World::new(&[(10, 0)]);
+    let c = w.cands.get_mut(&10).unwrap();
+    c.set_wish(Wish::Hold);
+    let Some(Output::Request(_, HoldRequest::PreVote { round, .. })) = c.resume().first().cloned()
+    else {
+        panic!("10 asks");
+    };
+    let held = HoldReply::PreVote {
+        round,
+        refusal: Some(Refusal::Held { holder: 20 }),
+        highest: token(1),
+    };
+    let told = |out: &[Output], to| {
+        (out.iter())
+            .filter(|o| matches!(o, Output::Peer(t, PeerMessage::Back { token: k, .. }) if *t == to && *k == token(1)))
+            .count()
+    };
+    assert_eq!(told(&c.handle(1, sign(1, 10, held)), 20), 1);
+    assert_eq!(told(&c.holder_heard(20), 20), 1);
+    assert_eq!(told(&c.holder_heard(20), 20), 1, "each time it is heard");
+    assert!(c.holder_heard(30).is_empty(), "30 was not named");
+}
