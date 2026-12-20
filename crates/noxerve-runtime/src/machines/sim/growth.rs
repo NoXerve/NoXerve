@@ -54,6 +54,12 @@ pub(super) enum Plant {
     ForgetAsking,
     /// A worker that used the object on one set grants another.
     GrantOverUsed,
+    /// A candidate takes no answer of a voter pinned by moves as a refusal
+    /// of its own first pin.
+    IgnoreMoved,
+    /// A candidate takes no answer of a voter that is not pinned and does
+    /// not place the set as a refusal of its own first pin.
+    IgnoreUnplaced,
     /// Both of the last two.
     ForgetBoth,
     /// A worker advertises its voter's pin before a majority granted it.
@@ -263,10 +269,12 @@ impl Bus {
             return true;
         }
         // It is told whom its catch-up waits for once each of them is
-        // down, or answered in part, as it waits for others itself.
+        // down or out of its view, or answered in part, as it waits for
+        // others itself (`Replicas::catch_up_blocked`).
         if p.is_catching_up() {
-            let (awaited, partly) = (p.awaited(), p.cannot_answer());
-            let stuck = |x: &WorkerId| !self.workers[x].up || partly.contains(x);
+            let (awaited, partly, view) = (p.awaited(), p.cannot_answer(), p.view());
+            let stuck =
+                |x: &WorkerId| !self.workers[x].up || !view.contains(x) || partly.contains(x);
             return awaited.contains(&gone) || (!awaited.is_empty() && awaited.iter().all(stuck));
         }
         // The set it asks, or, before it asks, the one its voter is pinned
@@ -622,4 +630,80 @@ fn growth_counts() {
             untold.len()
         );
     }
+}
+
+/// Worker 1 pins a first set of its own, [1, 2, 4], that no other voter
+/// grants, while [4] is used and moves to [1, 3, 4]. Voter 2 answers it
+/// with [4], and voter 4, pinned by the move, with the move: both never
+/// pin [1, 2, 4], and 1 drops it (rule 7). Counting only voters that name
+/// a first set, it would ask for ever, untold.
+#[test]
+fn a_voter_pinned_by_moves_from_another_first_set_refuses_a_stray_one() {
+    assert_eq!(run_one(4_341, 4, true, Plant::None), None);
+    let end = ended(4_341, 4, true, Plant::IgnoreMoved).end();
+    assert!(matches!(end, End::Untold(_)), "{end:?}");
+}
+
+/// A voter not pinned, whose placement does not give the set asked, never
+/// pins it: in seed 4293 every voter refused both first sets that
+/// placement gave, by rule 7 and then for good, and nobody holds. Every
+/// worker's program is told; counting no such voter, none would be.
+#[test]
+fn a_first_set_every_voter_refused_for_good_is_told() {
+    let end = ended(4_293, 5, true, Plant::None).end();
+    assert!(matches!(end, End::Told(_)), "{end:?}");
+    let end = ended(4_293, 5, true, Plant::IgnoreUnplaced).end();
+    assert!(matches!(end, End::Untold(_)), "{end:?}");
+}
+
+/// A voter still pinned to the set that the asked one grew from missed
+/// the move: the candidate installs it (rule 6), as the runtime's does.
+/// Without that, seed 4499 asks for ever.
+#[test]
+fn a_voter_left_behind_by_a_move_is_installed() {
+    assert_eq!(run_one(4_499, 4, true, Plant::None), None);
+}
+
+/// A start takes its stored universe and its mark of not having caught up
+/// before anything else, as a worker's start does (the mesh restores the
+/// pins before the first step): also one that waits to be admitted while
+/// the member it joins through is down.
+#[test]
+fn a_start_takes_its_stored_pins_before_it_is_admitted() {
+    let mut bus = Bus::growth(0, 2, 4_000, false, Plant::None);
+    let mut t = 0;
+    while !(bus.workers[&2].up && bus.workers[&2].catching_up && !bus.workers[&2].stored.is_empty())
+    {
+        t += 10;
+        assert!(t < 4_000, "worker 2 never catches up");
+        bus.run(t);
+    }
+    let stored = bus.workers[&2].stored.clone();
+    bus.handle(Event::Crash(1));
+    bus.handle(Event::Crash(2));
+    bus.handle(Event::Restart(2));
+    assert!(!bus.workers[&1].up && bus.workers[&2].by == Some(1));
+    let p = bus.workers[&2].pins();
+    assert!(p.is_catching_up());
+    assert_eq!(p.universe(), stored);
+}
+
+/// A candidate whose voter is not pinned asks a set that a voter named,
+/// and that its voters now refuse for good: it places again, and asks the
+/// set the others use. In seed 4623 that one waits for worker 4, gone for
+/// good, which its program is told; asking the dead set, it never was.
+#[test]
+fn a_candidate_places_again_once_a_set_named_to_it_is_dead() {
+    let end = ended(4_623, 7, true, Plant::None).end();
+    assert!(matches!(end, End::Told(_)), "{end:?}");
+}
+
+/// A catch-up that waits for a worker out of its view, and for others that
+/// wait themselves, is told, as `Replicas::catch_up_blocked` tells it: in
+/// seed 4928 worker 3 waits for 1, which started a group of its own, and
+/// for 7, which waits for 2, gone for good.
+#[test]
+fn a_catch_up_that_waits_for_a_worker_out_of_its_view_is_told() {
+    let end = ended(4_928, 7, true, Plant::None).end();
+    assert!(matches!(end, End::Told(_)), "{end:?}");
 }

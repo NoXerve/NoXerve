@@ -286,6 +286,9 @@ impl Bus {
         // Its voter's own first pin is the set it asks.
         let own_first = w.chosen.as_ref() == Some(&set) && w.vote.from.is_none();
         let mut elsewhere = false;
+        // A voter still pinned to the set the asked one grew from missed
+        // the move: the candidate installs it there (rule 6).
+        let mut install = None;
         match answer {
             VoterAnswer::Granted if epoch == w.vote.epoch => {
                 w.asking.1.insert(from);
@@ -296,18 +299,24 @@ impl Bus {
             }
             VoterAnswer::Granted => return,
             VoterAnswer::Stale(promised) => w.vote.highest = w.vote.highest.max(promised),
-            VoterAnswer::Voters { set: other, pinned } => {
+            VoterAnswer::Voters { set: other, .. } => {
                 if !other.is_empty() {
                     w.named = Some(other.clone());
                 }
-                if other != set {
+                if w.chosen.as_ref() == Some(&set) && w.vote.from.as_ref() == Some(&other) {
+                    install = Some((other, w.vote.promised));
+                } else if other != set && (plant != Plant::IgnoreUnplaced || !other.is_empty()) {
                     let (refusers, instead) = w.vote.refusing.entry(set.clone()).or_default();
                     refusers.insert(from);
                     if !other.is_empty() {
                         *instead = Some(other.clone());
                     }
+                    // A voter pinned to another set, one that used another,
+                    // and one not pinned whose placement over a universe
+                    // that only grows does not give this set: each never
+                    // pins it.
+                    elsewhere = true;
                 }
-                elsewhere = pinned && other != set;
             }
             VoterAnswer::Moved {
                 set: grown,
@@ -324,6 +333,14 @@ impl Bus {
                     w.chosen = Some(grown);
                     w.vote.from = Some(grew);
                     w.vote.promised = w.vote.promised.max(promised);
+                } else if own_first && plant != Plant::IgnoreMoved {
+                    // Pinned by moves that do not start from its own first
+                    // pin, the voter never pins that set: it refuses it as
+                    // one pinned to another first set does (rule 7).
+                    let (refusers, instead) = w.vote.refusing.entry(set.clone()).or_default();
+                    refusers.insert(from);
+                    *instead = Some(grown);
+                    elsewhere = true;
                 }
             }
         }
@@ -334,10 +351,32 @@ impl Bus {
             w.vote.elsewhere.insert(from);
             if w.vote.elsewhere.len() > set.len() / 2 && plant != Plant::KeepDeadPin {
                 w.chosen = None;
-                w.vote.refused.insert(set);
+                w.vote.refused.insert(set.clone());
                 w.vote.drops += 1;
                 w.vote.elsewhere.clear();
                 w.vote.refusing.clear();
+            }
+        }
+        // A set a voter named is dead, and its own voter is free: it
+        // places again if that gives another set (rule 3).
+        let salt = self.salt;
+        let w = self.workers.get_mut(&to).expect("a worker");
+        let stuck =
+            (w.vote.refusing.get(&set)).is_some_and(|(r, _)| set.len() - r.len() <= set.len() / 2);
+        let own = w.chosen.as_ref() == Some(&set) || w.vote.refused.contains(&set);
+        if stuck
+            && !own
+            && w.named.as_ref() == Some(&set)
+            && placed(salt, &w.pins().base(&[])) != set
+        {
+            w.named = None;
+        }
+        if let Some((grew, promised)) = install {
+            let v = self.workers.get_mut(&from).expect("a worker");
+            if v.up && v.chosen.as_ref() == Some(&grew) {
+                v.chosen = Some(set);
+                v.vote.from = Some(grew);
+                v.vote.promised = v.vote.promised.max(promised);
             }
         }
     }
@@ -529,9 +568,8 @@ impl Bus {
     }
 
     /// Whether worker `id` asks a first set that so many of its voters
-    /// refuse that the rest are no majority, while others advertise
-    /// another set they hold on, or a voter named one it is pinned to: its
-    /// program is told both (rule 7).
+    /// refuse for good that the rest are no majority, while its own voter
+    /// is pinned to it or refused it: its program is told (rule 7).
     fn first_sets(&self, id: WorkerId) -> bool {
         let w = &self.workers[&id];
         let set = &w.asking.0;
@@ -542,9 +580,10 @@ impl Bus {
         let Some((refusers, instead)) = w.vote.refusing.get(set) else {
             return false;
         };
+        let _ = instead;
         let stuck = set.len() - refusers.len() <= set.len() / 2;
-        let held = self.advertised(id).filter(|b| b != set);
-        stuck && (held.is_some() || instead.is_some())
+        let own = w.chosen.as_ref() == Some(set) || w.vote.refused.contains(set);
+        stuck && own
     }
 
     /// The most first pins one voter dropped.
