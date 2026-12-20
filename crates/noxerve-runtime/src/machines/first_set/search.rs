@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use noxerve_placement::WorkerId;
 
 use super::super::sim::Rng;
-use super::{Rules, Step, World};
+use super::{Node, Rules, Step, World};
 
 /// What a search of every state found.
 #[derive(Debug, Default)]
@@ -153,9 +153,68 @@ pub(super) fn search_from(
 /// The most steps of one walk: many times more than any needs.
 const LONGEST: usize = 2_000;
 
+/// The most worlds [`way_out`] looks at.
+const AROUND: usize = 200_000;
+
+/// Where the worlds that can follow `w` lead.
+enum Out {
+    /// To the end, where every worker used the object.
+    End,
+    /// To a split, by these steps.
+    Split(Vec<Step>),
+    /// Nowhere: they go round, and none ends.
+    Round,
+    /// More than [`AROUND`] of them.
+    Many,
+}
+
+/// Every world that can follow `w`, until one ends or splits.
+fn way_out(w: &World, rank: &'static [WorkerId], rules: Rules) -> Out {
+    let print = |w: &World| {
+        let mut h = DefaultHasher::new();
+        w.hash(&mut h);
+        h.finish()
+    };
+    let mut by = BTreeMap::from([(print(w), 0usize)]);
+    let mut before: Vec<Option<(usize, Step)>> = vec![None];
+    let mut queue = VecDeque::from([(0, w.clone())]);
+    while let Some((at, w)) = queue.pop_front() {
+        if w.split(rules) {
+            let mut way = Vec::new();
+            let mut i = at;
+            while let Some((b, step)) = &before[i] {
+                way.push(step.clone());
+                i = *b;
+            }
+            way.reverse();
+            return Out::Split(way);
+        }
+        if w.ended(rules) {
+            return Out::End;
+        }
+        if by.len() > AROUND {
+            return Out::Many;
+        }
+        for step in w.steps(rules) {
+            let next = w.take(step.clone(), rank, rules).reduced(rules);
+            if let Entry::Vacant(e) = by.entry(print(&next)) {
+                e.insert(before.len());
+                queue.push_back((before.len(), next));
+                before.push(Some((at, step)));
+            }
+        }
+    }
+    Out::Round
+}
+
 /// Random walks from `first`, each until all is done or no step is left,
 /// until they have seen `states` states or found a split. One `seed` gives
-/// one set of walks. A walk [`LONGEST`] steps long fails.
+/// one set of walks.
+///
+/// A walk [`LONGEST`] steps long is looked at whole: if no world that can
+/// follow ends, its workers go round for ever, and it is stuck as one with
+/// no step left; if one splits, that is the split. Else it fails, with its
+/// last steps.
 pub(super) fn walks(
     first: &World,
     rank: &'static [WorkerId],
@@ -178,15 +237,46 @@ pub(super) fn walks(
                 found.all_used = true;
                 break;
             }
-            // Every worker that is up gets on, or waits for one that is
-            // down for good with no step left to it: a walk ends.
-            let tail = way.len().saturating_sub(80);
-            assert!(
-                way.len() < LONGEST,
-                "seed {seed}: a walk does not end after {LONGEST} steps; its last ones: {:#?}, \
-                 the world: {w:#?}",
-                &way[tail..]
-            );
+            if way.len() == LONGEST {
+                match way_out(&w, rank, rules) {
+                    Out::Round => {
+                        // Only the stall a program is told of: workers
+                        // that catch up ask again for ever, while each one
+                        // they wait for is down, out of their view, or
+                        // cannot answer them now.
+                        let ups = || w.up.values().filter(|n| !n.down);
+                        let told = |n: &&Node| {
+                            let cannot = n.pins.cannot_answer();
+                            let stuck = |a: &WorkerId| {
+                                w.up[a].down || !n.pins.sees(*a) || cannot.contains(a)
+                            };
+                            let awaited = n.pins.awaited();
+                            !awaited.is_empty() && awaited.iter().all(stuck)
+                        };
+                        let catching_up = || ups().filter(|n| n.pins.is_catching_up());
+                        assert!(
+                            catching_up().count() > 0 && catching_up().all(|n| told(&n)),
+                            "seed {seed}: workers go round, and no program is told why: {w:#?}"
+                        );
+                        found.stuck.get_or_insert(way);
+                        break;
+                    }
+                    Out::Split(rest) => {
+                        way.extend(rest);
+                        found.split = Some(way);
+                        return found;
+                    }
+                    out @ (Out::End | Out::Many) => {
+                        let ends = matches!(out, Out::End);
+                        let tail = &way[LONGEST - 80..];
+                        panic!(
+                            "seed {seed}: a walk does not end after {LONGEST} steps, while an \
+                             end follows ({ends}, or too many worlds to tell); its last \
+                             steps: {tail:#?}, the world: {w:#?}"
+                        );
+                    }
+                }
+            }
             let mut steps = w.steps(rules);
             if steps.is_empty() {
                 found.stuck.get_or_insert(way);
