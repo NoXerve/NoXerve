@@ -192,7 +192,7 @@ impl Net {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Voter {
-    Up(HoldVoter),
+    Up(Box<HoldVoter>),
     Down(VoterDurable),
 }
 
@@ -760,7 +760,7 @@ impl Model for HoldModel {
             voters: self
                 .voters()
                 .iter()
-                .map(|_| Voter::Up(HoldVoter::new()))
+                .map(|_| Voter::Up(Box::new(HoldVoter::new())))
                 .collect(),
             candidates: (0..self.candidates.len())
                 .map(|i| self.new_candidate(i, 1))
@@ -888,7 +888,7 @@ impl Model for HoldModel {
                 // knows every candidate alive, in its current lifetime.
                 for voter in &mut w.voters {
                     if let Voter::Down(d) = voter {
-                        *voter = Voter::Up(HoldVoter::from_durable(*d));
+                        *voter = Voter::Up(Box::new(HoldVoter::from_durable(*d)));
                     }
                     let Voter::Up(voter) = voter else {
                         unreachable!()
@@ -1047,7 +1047,7 @@ impl Model for HoldModel {
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
-                w.voters[v] = Voter::Up(HoldVoter::from_durable(d));
+                w.voters[v] = Voter::Up(Box::new(HoldVoter::from_durable(d)));
                 // The candidates' links to it open again.
                 for c in 0..w.candidates.len() {
                     let out = w.candidates[c].candidate.voter_back(id);

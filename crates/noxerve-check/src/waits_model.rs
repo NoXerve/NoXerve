@@ -47,7 +47,13 @@
 //! # Properties
 //!
 //! - leads to: once every voter knows the holder dead, if a candidate
-//!   reaches a quorum of voters, a candidate gets the hold;
+//!   reaches a quorum of voters, a candidate gets the hold. Every step
+//!   sends a message, or uses up one in flight or a budget, and the
+//!   messages are bounded, so the model asserts that no run goes on for
+//!   ever. Each run then ends in a state where nothing can happen, and the
+//!   property is that every such end has a holder: a property of states,
+//!   which the search checks as it goes, without keeping the graph that a
+//!   search for cycles needs;
 //! - always: the members send at most [`BOUND`] messages in a run;
 //! - always: no two candidates hold at once;
 //! - always: a voter names nobody while another member holds there;
@@ -489,6 +495,41 @@ fn granted() -> Vec<HoldVoter> {
     voters
 }
 
+impl WaitsModel {
+    /// Whether nothing can happen in `w` any more.
+    fn is_end(&self, w: &World) -> bool {
+        let mut actions = Vec::new();
+        self.actions(w, &mut actions);
+        (actions.into_iter()).all(|a| self.next_state(w, a).is_none())
+    }
+}
+
+impl World {
+    /// What is left to use up without sending: the messages in flight
+    /// and held back, the older pre-votes that may still come, the voters
+    /// that may still learn the holder dead, and every budget. Each step
+    /// sends a message or makes this smaller, and the messages sent are
+    /// bounded ([`BOUND`]): no run goes on for ever.
+    fn left(&self) -> usize {
+        let queued: usize = self.links.values().map(VecDeque::len).sum();
+        let beats: usize = self.beats.iter().map(|&b| usize::from(b)).sum();
+        let budgets = [
+            self.reranks,
+            self.misses,
+            self.probes,
+            self.lates,
+            self.reopens,
+            self.delays,
+        ];
+        queued
+            + self.delayed.len()
+            + self.older.len()
+            + (VOTERS.len() - self.knows.len())
+            + beats
+            + budgets.iter().map(|&b| usize::from(b)).sum::<usize>()
+    }
+}
+
 impl Model for WaitsModel {
     type State = World;
     type Action = Action;
@@ -571,8 +612,8 @@ impl Model for WaitsModel {
         actions.extend(w.delayed.keys().map(|&(c, v)| Action::Arrive(c, v)));
     }
 
-    fn next_state(&self, w: &World, action: Action) -> Option<World> {
-        let mut w = w.clone();
+    fn next_state(&self, before: &World, action: Action) -> Option<World> {
+        let mut w = before.clone();
         match action {
             Action::Deliver(from, to) => {
                 let queue = w.links.get_mut(&(from, to))?;
@@ -675,6 +716,10 @@ impl Model for WaitsModel {
                 Self::outputs(&mut w, c, out);
             }
         }
+        assert!(
+            w.sent > before.sent || (w.sent == before.sent && w.left() < before.left()),
+            "{action:?} neither sent a message nor used one up"
+        );
         Some(w)
     }
 
@@ -685,10 +730,18 @@ impl Model for WaitsModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::leads_to(
+            // Every step sends a message, or uses up one in flight or a
+            // budget ([`World::left`]): the states form no cycle, and
+            // every run ends where nothing can happen any more. So a
+            // holder comes on every run exactly when every such end has
+            // one, a property of states alone, checked without a search
+            // for cycles. By then every voter knows the holder dead, as a
+            // voter that does not can still learn it.
+            Property::always(
                 "once the holder is dead, a candidate that reaches a quorum leads to a holder",
-                |m: &Self, w: &World| w.knows.len() == VOTERS.len() && m.some_reaches(),
-                |_, w: &World| !Self::holders(w).is_empty(),
+                |m: &Self, w: &World| {
+                    !m.some_reaches() || !Self::holders(w).is_empty() || !m.is_end(w)
+                },
             ),
             Property::always("the messages stay within the bound", |_, w: &World| {
                 w.sent <= BOUND
