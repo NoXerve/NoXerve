@@ -29,8 +29,14 @@ jobs:
         include:
           - check: walks of a move
             run: cargo test --release -p noxerve-check --test move_model -- --nocapture a_hold_moves_while a_set_taken_without
-          - check: one key with losses and joins
-            run: cargo test --release -p noxerve-runtime --lib lost_set -- --nocapture --include-ignored --test-threads=4
+          - check: one key with losses, joins and growth
+            run: cargo test --release -p noxerve-runtime --lib lost_set -- --nocapture --include-ignored --test-threads=4 --skip no_loss_
+          - check: one key with a loss while a worker is down
+            run: cargo test --release -p noxerve-runtime --lib -- --nocapture --ignored --exact machines::lost_set::tests::no_loss_misses_a_write_while_another_worker_is_down
+          - check: one key with a loss during a join, worker 1 last
+            run: cargo test --release -p noxerve-runtime --lib -- --nocapture --ignored --exact machines::lost_set::tests::no_loss_during_a_join_misses_a_write_if_worker_1_ranks_last
+          - check: one key with a loss during a join, worker 3 last
+            run: cargo test --release -p noxerve-runtime --lib -- --nocapture --ignored --exact machines::lost_set::tests::no_loss_during_a_join_misses_a_write_if_worker_3_ranks_last
           - check: models of holds and moves
             run: cargo test --release -p noxerve-check --test move_model --test hold_model -- --skip a_hold_moves_while --skip a_set_taken_without
     steps:
@@ -94,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        first: [1000, 2000, 3000, 4000]
+        first: [1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -105,7 +111,7 @@ jobs:
       - name: Count
         env:
           NOXERVE_SIM_FIRST: ${{ matrix.first }}
-          NOXERVE_SIM_SEEDS: "1000"
+          NOXERVE_SIM_SEEDS: "500"
         run: |
           cargo test --release -p noxerve-runtime --lib -- --ignored --nocapture --test-threads=1 growth_counts 2>&1 | tee out.txt || true
           grep -E 'COUNTS|panicked|test result' out.txt
