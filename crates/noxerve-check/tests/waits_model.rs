@@ -200,9 +200,12 @@ fn least_renaming(bits: u16) -> u16 {
     ORDERS.iter().map(rename).min().expect("orders")
 }
 
-/// 20 and 30 reach voters 1 and 2, and a voter may miss one release. A
-/// candidate that released an epoch some voter missed makes way for a
-/// better-ranked claim on it, releases it again, and a candidate holds.
+/// 10 reaches voters 2 and 3, 20 voters 1 and 2, and 30 every voter; a
+/// voter may miss one release. If 30 got an epoch from voter 2 alone and
+/// released it while voter 2 was down, voter 2 keeps it, and names 30
+/// alone, while 20 and 10 have voters 1 and 3: each of the three has one
+/// voter. 30 makes way for the better-ranked claims on that epoch,
+/// releases it again, and a candidate holds.
 #[test]
 fn a_missed_release_is_released_again() {
     holds(&missed());
@@ -210,7 +213,7 @@ fn a_missed_release_is_released_again() {
 
 /// The model of [`a_missed_release_is_released_again`].
 fn missed() -> WaitsModel {
-    let mut m = WaitsModel::pattern(TWO_MAKE_WAY);
+    let mut m = WaitsModel::new(&[(10, &[2, 3]), (20, &[1, 2]), (30, &[1, 2, 3])]);
     m.misses = 1;
     m
 }
