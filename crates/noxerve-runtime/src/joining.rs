@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::credentials::Credentials;
 use crate::driver::{DialError, Driver, Running};
-use crate::incarnation::{self, passes};
+use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
@@ -128,6 +128,9 @@ pub(crate) struct Config {
     pub(crate) addrs: Vec<String>,
     /// Draws the order they are asked in.
     pub(crate) draw: u64,
+    /// The starts of other workers it knows: it takes in those that the
+    /// members it asks name in their hellos.
+    pub(crate) starts: Arc<KnownStarts>,
 }
 
 impl Config {
@@ -770,10 +773,20 @@ async fn next_answer(
                     .gate()
                     .decide(conn.peer_id(), conn.local_peer(), &hello);
                 if let ((true, Decision::Allow), Some(incarnation)) = (decided, hello.incarnation) {
+                    let worker = worker_id(&conn.peer_id());
                     *from = Some(Start {
-                        worker: worker_id(&conn.peer_id()),
+                        worker,
                         incarnation,
                     });
+                    // So that it refuses an earlier start of that worker
+                    // from its first answer on (protocol.md, section 2.5).
+                    if config.starts.hear(worker, incarnation) == Ok(true) {
+                        let starts = config.starts.clone();
+                        let stored = config.driver.block(move || starts.store()).await;
+                        if let Err(e) = stored.and_then(|s| s) {
+                            return Err(format!("cannot store the starts of other workers: {e}"));
+                        }
+                    }
                 }
             }
             Frame::Joining(joining) => {

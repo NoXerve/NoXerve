@@ -1169,6 +1169,7 @@ impl WorkerBuilder {
                 },
                 addrs: std::mem::take(&mut self.join),
                 draw,
+                starts: starts.clone(),
             },
             taken,
             listeners,
