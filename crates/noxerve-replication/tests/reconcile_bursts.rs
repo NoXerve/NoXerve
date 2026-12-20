@@ -3,9 +3,10 @@
 //! what they cost. A member that was admitted a moment ago is listed as a
 //! source too, though it holds nothing yet and keeps the questions.
 //!
-//! Each burst runs twice: with such lists, and with lists of whole members
-//! alone, which is the least it could take. Bursts of 300 and more run only
-//! with `NOXERVE_BURSTS=full`.
+//! Each burst runs three times: with such lists in a drawn order, with the
+//! whole members first, each part in a drawn order, as the admitting member
+//! lists them, and with lists of whole members alone, which is the least it
+//! could take. Bursts of 300 and more run only with `NOXERVE_BURSTS=full`.
 
 mod reconcile_net;
 
@@ -18,6 +19,17 @@ use reconcile_net::{Copy, Net, Write};
 
 const MEMBER: u64 = 474;
 
+/// How a newcomer's sources are listed.
+#[derive(Clone, Copy, PartialEq)]
+enum Sources {
+    /// Every member admitted before it, in a drawn order.
+    Drawn,
+    /// The same, with the whole members first.
+    WholeFirst,
+    /// The whole members alone.
+    OnlyWhole,
+}
+
 struct Burst {
     /// Crossings until the last copy was whole, and until the mean one was.
     last: usize,
@@ -29,7 +41,7 @@ struct Burst {
 
 /// `joining` workers are admitted one after the other by `whole` members
 /// that hold `entries` items each, and start to ask at the same moment.
-fn burst(whole: u64, joining: u64, entries: u64, seed: u64, only_whole: bool) -> Burst {
+fn burst(whole: u64, joining: u64, entries: u64, seed: u64, sources: Sources) -> Burst {
     let mut rng = Rng::new(seed);
     let item = Write {
         version: 1,
@@ -50,10 +62,18 @@ fn burst(whole: u64, joining: u64, entries: u64, seed: u64, only_whole: bool) ->
         net.add(id, copy);
     }
     for id in whole..whole + joining {
-        let mut listed: Vec<u64> = (0..if only_whole { whole } else { id }).collect();
-        for at in (1..listed.len()).rev() {
-            listed.swap(at, rng.index(at + 1));
-        }
+        let mut drawn = |ids: std::ops::Range<u64>| {
+            let mut ids: Vec<u64> = ids.collect();
+            for at in (1..ids.len()).rev() {
+                ids.swap(at, rng.index(at + 1));
+            }
+            ids
+        };
+        let listed = match sources {
+            Sources::Drawn => drawn(0..id),
+            Sources::WholeFirst => [drawn(0..whole), drawn(whole..id)].concat(),
+            Sources::OnlyWhole => drawn(0..whole),
+        };
         net.step(id, Input::CatchUp(listed));
     }
     let (mut crossings, mut sum) = (0, 0);
@@ -93,18 +113,23 @@ fn a_burst_of_joins_does_not_wait_along_a_chain() {
     for (whole, joining) in bursts {
         for seed in 0..if full { 3 } else { 1 } {
             let entries = whole.max(100);
-            let least = burst(whole, joining, entries, seed, true);
-            let took = burst(whole, joining, entries, seed, false);
+            let [drawn, first, least] = [Sources::Drawn, Sources::WholeFirst, Sources::OnlyWhole]
+                .map(|sources| burst(whole, joining, entries, seed, sources));
             println!(
-                "{joining} join {whole}, seed {seed}: last {} of least {}, mean {:.2} of {:.2}, \
-                 frames {} of {}, bytes per byte delivered {:.2} of {:.2}",
-                took.last,
+                "{joining} join {whole}, seed {seed}, drawn / whole first / least: last {} / {} / {}, \
+                 mean {:.2} / {:.2} / {:.2}, frames {} / {} / {}, bytes per byte delivered \
+                 {:.2} / {:.2} / {:.2}",
+                drawn.last,
+                first.last,
                 least.last,
-                took.mean,
+                drawn.mean,
+                first.mean,
                 least.mean,
-                took.frames,
+                drawn.frames,
+                first.frames,
                 least.frames,
-                took.bytes,
+                drawn.bytes,
+                first.bytes,
                 least.bytes,
             );
         }

@@ -1989,9 +1989,11 @@ version = "0.1.0-dev"
 name = "noxerve-membership"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "ciborium",
  "noxerve-machine",
  "noxerve-placement",
+ "noxerve-replication",
  "proptest",
  "serde",
  "serde_json",
@@ -2057,10 +2059,12 @@ name = "noxerve-replication"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "ciborium",
  "ed25519-dalek",
  "noxerve-machine",
  "noxerve-placement",
  "proptest",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]

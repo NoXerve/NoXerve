@@ -63,6 +63,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub mod relay;
+pub mod rotated;
 
 const MEMBER_DOMAIN: &[u8] = b"noxerve fanout member";
 const MESSAGE_DOMAIN: &[u8] = b"noxerve fanout message";

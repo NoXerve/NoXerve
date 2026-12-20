@@ -88,6 +88,15 @@ def membership():
     write("membership", bytes([1, 0, 0, 100, 2, 0, 3, 1, 0, 200, 5, 1, 0, 200]))
 
 
+def reconcile():
+    # Scripts: the copies exchange, and a message changes in flight, for the
+    # texts (first byte even) and for the member list (odd).
+    for kind in (0, 1):
+        deliver = [0, 0] * 30
+        write("reconcile", bytes([kind] + deliver + [4 | 128, 1, 1, 0, 3, 0] + deliver))
+        write("reconcile", bytes([kind, 7, 0, 3, 2, 120] + deliver + [5, 0, 6, 0] + deliver))
+
+
 def unix_handshake():
     unix = load("net.json")["unix"]
     m = unix["messages"]
@@ -164,6 +173,7 @@ for make in (
     frame,
     datatype,
     membership,
+    reconcile,
     unix_handshake,
     manifest,
     nox_unpack,
