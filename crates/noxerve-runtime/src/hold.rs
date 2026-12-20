@@ -1818,7 +1818,15 @@ impl HoldRt {
                         let _ = self.events.send(HoldEvent::Holder(from, token));
                     }
                     self.take_certificate(mesh, &mut st, certificate);
-                    if let Some(c) = st.candidate_mut() {
+                    // Only a worker that ranks before the holder tells it
+                    // again that it is back: the holder hands the hold to
+                    // that one. Those after it would tell it nothing it can
+                    // act on, and there may be a whole group of them.
+                    let ranked = self.ranked(mesh);
+                    let place = |w| ranked.rank(w);
+                    let before =
+                        place(self.me).is_some_and(|me| place(from).is_none_or(|h| me < h));
+                    if before && let Some(c) = st.candidate_mut() {
                         let out = c.holder_heard(from);
                         self.run(mesh, &mut st, out);
                     }
