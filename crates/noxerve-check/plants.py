@@ -268,8 +268,8 @@ PLANTS = {
     "withdrawn-pre-vote-waits": [
         (
             WAIT,
-            "if self.waiting.withdrawn.get(&from).is_some_and(|&w| w >= round) {",
-            f"if !{on('withdrawn-pre-vote-waits')} && self.waiting.withdrawn.get(&from).is_some_and(|&w| w >= round) {{",
+            "            .is_some_and(|&w| w >= round)\n",
+            f"            .is_some_and(|&w| w >= round && !{on('withdrawn-pre-vote-waits')})\n",
         )
     ],
     "answers-no-later-claim": [
