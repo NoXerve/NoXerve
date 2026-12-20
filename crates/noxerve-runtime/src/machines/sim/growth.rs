@@ -542,7 +542,7 @@ fn a_joiner_that_comes_back_knowing_nothing_of_a_set_of_one_pins_a_second() {
 /// the sweep counts this shape, and only this one, apart.
 #[test]
 fn a_member_buried_before_a_join_holds_the_first_view_back() {
-    let end = ended(245, 7, true, Plant::None).end();
+    let end = ended(4_454, 3, true, Plant::None).end();
     assert!(matches!(end, End::Known(_)), "{end:?}");
 }
 
