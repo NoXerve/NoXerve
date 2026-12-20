@@ -465,6 +465,15 @@ impl Pins {
         of.map(|((list, _), _)| *list).collect()
     }
 
+    /// Whether [`forget_catch_up`](Self::forget_catch_up) changes anything.
+    #[cfg(test)]
+    pub(super) fn keeps_catch_up(&self) -> bool {
+        let none = self.named.is_empty() && self.asked.is_empty() && self.heard.is_empty();
+        let none = none && self.losses.is_empty() && self.answers.is_empty();
+        let none = none && self.taken.is_empty() && self.wanted.is_empty();
+        self.catch_up.is_none() && !(none && self.resend == Every::new(RESEND_TICKS))
+    }
+
     /// Forgets what this worker learned as it caught up, which nothing here
     /// reads once the driver stored it: worlds that differ only in it are
     /// one to a search.

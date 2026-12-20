@@ -18,6 +18,7 @@
 //! own model takes them apart.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
@@ -108,7 +109,9 @@ impl Placed for Copy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Node {
-    pins: Pins,
+    /// Shared with the worlds before until a step changes it: most steps
+    /// leave most workers' pins as they were.
+    pins: Rc<Pins>,
     copy: Copy,
     /// After a loss: the search for its set, and the sets it was told of.
     search: Option<(Search<Copy>, BTreeSet<Vec<WorkerId>>)>,
@@ -120,6 +123,10 @@ struct Node {
 }
 
 impl Node {
+    fn pins_mut(&mut self) -> &mut Pins {
+        Rc::make_mut(&mut self.pins)
+    }
+
     /// Whether it answers for the key.
     fn serves(&self) -> bool {
         !self.down && !self.pins.is_catching_up() && self.search.is_none()
@@ -211,7 +218,7 @@ impl World {
             pins.step(Input::View(group.clone()), &mut out);
             pins.step(Input::Complete, &mut out);
             let node = Node {
-                pins,
+                pins: Rc::new(pins),
                 copy: Copy::default(),
                 search: None,
                 start: 1,
@@ -242,7 +249,7 @@ impl World {
                     continue;
                 }
                 let lost = Input::Lost(w, start.into());
-                n.pins.step(lost, &mut Vec::new());
+                n.pins_mut().step(lost, &mut Vec::new());
             }
         }
     }
@@ -280,7 +287,7 @@ impl World {
 
     fn input(&mut self, id: WorkerId, input: Input, rank: &[WorkerId], rules: Rules) {
         let mut out = Vec::new();
-        self.node(id).pins.step(input, &mut out);
+        self.node(id).pins_mut().step(input, &mut out);
         for o in out {
             match o {
                 Output::AskWorkers { id: of, to, lists } => {
@@ -539,7 +546,9 @@ impl World {
         } = self.ops[i].clone();
         let n = self.node(w);
         if n.copy.set.is_empty() {
-            n.pins.step(Input::Seen(set.clone()), &mut Vec::new());
+            if !set.iter().all(|w| n.pins.has_seen(*w)) {
+                n.pins_mut().step(Input::Seen(set.clone()), &mut Vec::new());
+            }
             let agreed = rules.takes_any || placed(rank, &n.pins.base(&set)) == set;
             if !n.pins.is_settled() || n.pins.withholds(&set) || !agreed {
                 return;
@@ -581,7 +590,7 @@ impl World {
                 let mut pins = Pins::new(id, LISTING);
                 pins.restore([], true);
                 let node = Node {
-                    pins,
+                    pins: Rc::new(pins),
                     copy: Copy::default(),
                     search: None,
                     start: 1,
@@ -599,7 +608,7 @@ impl World {
                 let n = w.node(id);
                 let mut pins = Pins::new(id, LISTING);
                 pins.restore([], true);
-                n.pins = pins;
+                n.pins = Rc::new(pins);
                 n.copy = Copy::default();
                 n.search = None;
                 n.start += 1;
@@ -723,7 +732,9 @@ impl World {
     /// The world without what no later step reads.
     fn reduced(mut self) -> World {
         for n in self.nodes.values_mut() {
-            n.pins.forget_catch_up();
+            if n.pins.keeps_catch_up() {
+                n.pins_mut().forget_catch_up();
+            }
         }
         for op in self.ops.iter_mut().filter(|op| op.done) {
             *op = Op {
