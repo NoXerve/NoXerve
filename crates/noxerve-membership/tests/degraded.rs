@@ -2,7 +2,7 @@
 //! unanswered, and not because it hears little from the few that are left.
 
 use noxerve_membership::sim::{NetConfig, Sim, Slowness};
-use noxerve_membership::{Config, Event};
+use noxerve_membership::{Config, Event, Status};
 
 /// A converged group of `n` members, 60 rounds after it started.
 fn group(seed: u64, n: u64) -> Sim {
@@ -105,6 +105,40 @@ fn a_member_with_loss_or_slow_peers_is_not_degraded() {
     }
 }
 
+/// Of a group of three, one crashed and the only other left stalls now and
+/// then, with some loss. Until the crashed one is declared dead it is
+/// suspected, so a probe of the stalled one has no helper to ask: one such
+/// direct probe without an answer is no evidence of being cut off.
+#[test]
+fn a_member_whose_only_peer_left_stalls_is_not_degraded() {
+    let mut spells = Vec::new();
+    for seed in 0..40 {
+        let mut sim = group(seed, 3);
+        sim.set_loss(0.05);
+        let round = sim.round();
+        sim.slow_down(
+            2,
+            Slowness {
+                factor: 7.0,
+                stall_every: round * 10,
+                stall_min: round / 2,
+                stall_max: round * 5 / 2,
+            },
+        );
+        sim.run_for(round * 20);
+        sim.crash(1);
+        for k in 0..60 {
+            sim.run_for(round);
+            if let Some(id) = [0, 2].into_iter().find(|&id| sim.member(id).is_degraded()) {
+                spells.push(format!(
+                    "seed {seed}: {id} degraded {k} rounds after the crash"
+                ));
+            }
+        }
+    }
+    assert!(spells.is_empty(), "{}", spells.join("\n"));
+}
+
 #[test]
 fn a_member_cut_off_is_degraded_after_its_first_unanswered_probes() {
     for (n, bound) in [(2, 5.0), (3, 5.0), (5, 5.0), (30, 5.0), (100, 5.0)] {
@@ -195,6 +229,106 @@ fn a_member_cut_off_is_degraded_before_the_others_declare_it_dead() {
                     late.push(format!(
                         "{n} members, health {health}, seed {seed}: declared dead after {convicted:.1} rounds, degraded after {degraded:.1}"
                     ));
+                }
+            }
+        }
+    }
+    assert!(late.is_empty(), "{}", late.join("\n"));
+}
+
+/// When the cut comes in a group of three that lost a member.
+#[derive(Clone, Copy, Debug)]
+enum AfterTheCrash {
+    /// At once: the crashed member is in both views, not yet suspected.
+    AtOnce,
+    /// Three rounds later: it is suspected, not yet declared dead.
+    Suspected,
+    /// Once both survivors declared it dead: a view of two.
+    Dropped,
+}
+
+/// Member 1 of a converged group of three crashes, and members 0 and 2,
+/// both with a local health score of `health`, are then cut apart. For
+/// each survivor: the rounds from the cut until the other declares it dead
+/// and until it is degraded, `None` for neither within 60 rounds.
+fn survivors_cut_apart(
+    seed: u64,
+    health: u32,
+    when: AfterTheCrash,
+) -> Vec<(u64, Option<f64>, Option<f64>)> {
+    let mut sim = group(seed, 3);
+    for _ in 0..2 * (1 + health) {
+        sim.set_health(0, health);
+        sim.set_health(2, health);
+        sim.run_for(sim.round());
+    }
+    sim.crash(1);
+    match when {
+        AfterTheCrash::AtOnce => {}
+        AfterTheCrash::Suspected => sim.run_for(sim.round() * 3),
+        AfterTheCrash::Dropped => {
+            sim.run_until_true(sim.round() * 60, sim.round() / 10, |s| {
+                [0, 2]
+                    .iter()
+                    .all(|&id| !s.member(id).status(1).is_some_and(Status::in_view))
+            })
+            .unwrap_or_else(|| panic!("seed {seed}: the crashed member is never dropped"));
+        }
+    }
+    for id in [0, 2] {
+        sim.set_health(id, health);
+    }
+    sim.isolate(0, true);
+    let (from, start) = (sim.records().len(), sim.now());
+    let step = sim.round() / 10;
+    let mut degraded = [None, None];
+    let mut convicted = [None, None];
+    for _ in 0..600 {
+        sim.run_for(step);
+        let at = sim.rounds(sim.now() - start);
+        for (k, id) in [0, 2].into_iter().enumerate() {
+            if degraded[k].is_none() && sim.member(id).is_degraded() {
+                degraded[k] = Some(at);
+            }
+            let other = 2 - id;
+            if convicted[k].is_none()
+                && sim.records()[from..]
+                    .iter()
+                    .any(|r| r.observer == other && r.event == Event::Died(id))
+            {
+                convicted[k] = Some(at);
+            }
+        }
+    }
+    vec![
+        (0, convicted[0], degraded[0]),
+        (2, convicted[1], degraded[1]),
+    ]
+}
+
+/// The other side of the rule: of three members one crashed, and the two
+/// left are cut apart, whether the crashed one is still in their views or
+/// already declared dead. Each is degraded no later than the other declares
+/// it dead, whatever its local health score.
+#[test]
+fn survivors_of_a_crash_cut_apart_are_degraded_before_either_declares_the_other_dead() {
+    let most = Config::default().awareness_max - 1;
+    let mut late = Vec::new();
+    for health in 0..=most {
+        for when in [
+            AfterTheCrash::AtOnce,
+            AfterTheCrash::Suspected,
+            AfterTheCrash::Dropped,
+        ] {
+            for seed in 0..10 {
+                for (id, convicted, degraded) in survivors_cut_apart(seed, health, when) {
+                    if let Some(convicted) = convicted
+                        && degraded.is_none_or(|d| d > convicted)
+                    {
+                        late.push(format!(
+                            "{when:?}, health {health}, seed {seed}: {id} declared dead after {convicted:.1} rounds, degraded after {degraded:?}"
+                        ));
+                    }
                 }
             }
         }

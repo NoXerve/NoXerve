@@ -204,7 +204,7 @@ impl Membership {
         if helpers.is_empty() {
             // Nobody to compare with: own rounds only.
             if let Some(p) = self.probes.remove(&seq) {
-                self.count_unanswered(p.sent);
+                self.count_unanswered(p.sent, true);
             }
             let misses = self.alone.entry(target).or_default();
             *misses += 1;
@@ -304,14 +304,16 @@ impl Membership {
             }
             ind.counted = true;
         }
-        self.count_unanswered(sent);
+        self.count_unanswered(sent, false);
     }
 
     /// A probe sent in round `sent` ended without an ack: nobody answered it
     /// unless a fresh heartbeat came since, such as one helper's nack.
-    fn count_unanswered(&mut self, sent: u64) {
+    /// `alone`: it was a direct probe, with no helper to ask.
+    fn count_unanswered(&mut self, sent: u64, alone: bool) {
         if self.last_fresh < sent {
             self.unanswered = self.unanswered.saturating_add(1);
+            self.missed = self.missed.saturating_add(u32::from(alone));
         }
     }
 

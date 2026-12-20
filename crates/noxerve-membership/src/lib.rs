@@ -268,6 +268,8 @@ pub struct Membership {
     /// How many of this member's own probes in a row ended without an
     /// answer from anybody: no ack, no nack, and no fresh heartbeat.
     unanswered: u32,
+    /// How many of those were direct probes with no helper to ask.
+    missed: u32,
     /// Nobody was heard from the ping of a probe to the end of its direct
     /// phase, nor since.
     hears_nobody: bool,
@@ -367,6 +369,7 @@ impl Membership {
             recent: BTreeMap::new(),
             last_heard: None,
             unanswered: 0,
+            missed: 0,
             hears_nobody: false,
             probes: BTreeMap::new(),
             ended: BTreeMap::new(),
@@ -474,19 +477,17 @@ impl Membership {
     /// holds against itself the evidence that the others need to suspect
     /// it, with no fresh heartbeat from anybody since. That is one probe of
     /// its own that neither the target nor any helper answered, or, with
-    /// nobody but the target to compare with (a group of two),
+    /// no helper to ask (a group of two, or all others suspected),
     /// `config.alone_misses` direct probes in a row. A verdict of the others
     /// on this member waits for at least `suspicion_rounds` rounds more, so
     /// a member cut off knows it first. A degraded member is the one cut
     /// off, or the only one left running; it accuses nobody, since its
     /// probes stay inconclusive.
     pub fn is_degraded(&self) -> bool {
-        let misses = if self.in_view > 1 {
-            1
-        } else {
-            self.config.alone_misses
-        };
-        !self.left && self.in_view > 0 && self.unanswered >= misses
+        // A probe that asked helpers is the evidence by itself; direct
+        // probes alone are once there are `alone_misses` of them.
+        let helped = self.unanswered > self.missed;
+        !self.left && self.in_view > 0 && (helped || self.missed >= self.config.alone_misses)
     }
 
     /// Whether this member hears nobody just now: others are in its view,

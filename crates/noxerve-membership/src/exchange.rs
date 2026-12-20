@@ -559,6 +559,7 @@ impl Membership {
         self.recent.insert(from, round);
         self.last_heard = Some(from);
         self.unanswered = 0;
+        self.missed = 0;
         self.hears_nobody = false;
         // The target of a running probe made progress: it is alive, whether
         // or not its ack arrives.
