@@ -147,9 +147,11 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
                 group.start(machine).await;
             }
             group.whole().await;
+            eprintln!("DBG seed {seed} whole {:?}", group.world.now());
             let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
             lead(1).acquire().await.unwrap();
             lead(1).release().await.unwrap();
+            eprintln!("DBG seed {seed} released {:?}", group.world.now());
             let one = group.worker(1).unwrap();
             let order = succession(one.mesh().salt(), &one.view(), b"lead");
             let is_first = |m: &u64| group.worker(*m).unwrap().id() == order[0];
@@ -161,15 +163,29 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
             }
             // The links break.
             group.world.sleep(Duration::from_secs(4)).await;
+            eprintln!("DBG seed {seed} cut {:?} first {first:?}", group.world.now());
             let acquired = Arc::new(Mutex::new(None));
             let (hold, told) = (lead(first), acquired.clone());
             group.world.spawn(async move {
                 let token = hold.acquire().await;
                 *told.lock().unwrap() = Some(token);
             });
+            {
+                let g = group.clone();
+                group.world.spawn(async move {
+                    for _ in 0..40 {
+                        g.world.sleep(Duration::from_secs(5)).await;
+                        let h = g.worker(first).unwrap().hold("lead").unwrap();
+                        let views: Vec<_> = (1..=MACHINES).map(|m| g.worker(m).map(|w| w.view().members().len())).collect();
+                        eprintln!("DBG mon {:?} voters {:?} waits {:?} first_sets {:?} view {:?} views {views:?} traffic {:?}", g.world.now(), h.voters(), h.waits_for(), h.first_sets(), g.worker(first).unwrap().view(), g.world.traffic(first));
+                    }
+                });
+            }
             let got = lead(first).try_acquire().await;
+            eprintln!("DBG seed {seed} tried {:?}", group.world.now());
             assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
             let other = lead(others[0]).acquire().await.unwrap();
+            eprintln!("DBG seed {seed} other {:?}", group.world.now());
             assert!(acquired.lock().unwrap().is_none());
 
             for &other in &others {
@@ -177,6 +193,7 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
             }
             let holds = || lead(first).held().is_some();
             group.until("the first-ranked worker holds", holds).await;
+            eprintln!("DBG seed {seed} holds {:?}", group.world.now());
             let token = *acquired.lock().unwrap();
             assert!(
                 token
