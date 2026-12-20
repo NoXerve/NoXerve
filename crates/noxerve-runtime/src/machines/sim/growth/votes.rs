@@ -368,6 +368,7 @@ impl Bus {
             && !own
             && w.named.as_ref() == Some(&set)
             && placed(salt, &w.pins().base(&[])) != set
+            && plant != Plant::KeepDeadNamed
         {
             w.named = None;
         }

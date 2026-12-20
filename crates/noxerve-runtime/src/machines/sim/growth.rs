@@ -60,6 +60,8 @@ pub(super) enum Plant {
     /// A candidate takes no answer of a voter that is not pinned and does
     /// not place the set as a refusal of its own first pin.
     IgnoreUnplaced,
+    /// A candidate keeps asking a set a voter named once it is dead.
+    KeepDeadNamed,
     /// Both of the last two.
     ForgetBoth,
     /// A worker advertises its voter's pin before a majority granted it.
@@ -696,6 +698,8 @@ fn a_start_takes_its_stored_pins_before_it_is_admitted() {
 fn a_candidate_places_again_once_a_set_named_to_it_is_dead() {
     let end = ended(4_623, 7, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
+    let end = ended(4_623, 7, true, Plant::KeepDeadNamed).end();
+    assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
 
 /// A catch-up that waits for a worker out of its view, and for others that

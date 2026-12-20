@@ -38,6 +38,9 @@ enum Plant {
     /// A voter that lost its state votes on the set its catch-up took,
     /// without recovering which first set it belongs to.
     SkipRecovery,
+    /// A candidate places again once the set it asks is dead while its own
+    /// voter is pinned to that set, which the voter keeps.
+    PlaceAgainPinned,
 }
 
 /// A voter's answer.
@@ -84,6 +87,8 @@ struct Worker {
     named: Option<Set>,
     /// The set its catch-up took, with placement.
     learned: Option<Set>,
+    /// Whether its candidate places, whatever its voter is pinned to.
+    places: bool,
     /// The pin, and the first set a move made it from, if one did.
     pin: Option<(Set, Option<Set>)>,
     /// The sets of the pool that its universe, which only grows, no longer
@@ -438,13 +443,17 @@ impl World {
             return;
         }
         let set = match &x.pin {
-            Some((set, _)) => set.clone(),
+            Some((set, _)) if !x.places => set.clone(),
             None if self.order.is_empty() => {
                 self.pool[self.rng.below(self.pool.len() as u64) as usize].clone()
             }
             // Rule 3: the set its catch-up took, one that others
             // advertise, one a voter named, or the one it places.
-            None => {
+            _ if x.places => match self.placed(w, &[]) {
+                Some(set) => set,
+                None => return,
+            },
+            _ => {
                 let learned = x.learned.clone().or_else(|| self.advertised());
                 match learned
                     .or_else(|| x.named.clone())
@@ -598,12 +607,23 @@ impl World {
                 }
             }
         }
-        if elsewhere && own_first {
+        if elsewhere {
             if x.elsewhere.0 != set {
                 x.elsewhere = (set.clone(), BTreeSet::new());
             }
             x.elsewhere.1.insert(from);
-            if x.elsewhere.1.len() > set.len() / 2 {
+        }
+        let dead = elsewhere && x.elsewhere.1.len() > set.len() / 2;
+        // A set a voter named is dead, and its own voter is not pinned to
+        // it: the candidate places again (rule 3).
+        if dead && !own_first && x.named.as_ref() == Some(&set) {
+            x.named = None;
+            x.elsewhere = Default::default();
+        }
+        if dead && own_first && plant == Plant::PlaceAgainPinned {
+            x.places = true;
+        } else if dead && own_first {
+            {
                 x.pin = None;
                 x.last = (0, 0);
                 x.refused.insert(set.clone());
@@ -825,4 +845,18 @@ fn pinning_a_refused_set_certifies_a_dropped_one() {
 #[test]
 fn counting_a_member_that_could_still_place_the_set_drops_a_certified_one() {
     assert!(!runs(0..300, 5, Plant::CountPlaceable).broken.is_empty());
+}
+
+/// What a candidate asks breaks nothing: one that places again while its
+/// own voter is pinned to the dead set it asked, which the voter keeps,
+/// certifies no dropped set and no second first set. Placing again once a
+/// set is dead (rule 3) is for liveness alone. Only voters decide what is
+/// granted (rules 1, 2 and 7), so no plant of a candidate's choice can be a
+/// safety break; its liveness plant is `KeepDeadNamed` in the growth runs.
+#[test]
+fn a_candidate_that_places_again_breaks_nothing() {
+    for n in [3, 5, 7] {
+        let s = sweep(0..300, n, Plant::PlaceAgainPinned, true, true);
+        assert_eq!((s.broken, s.apart), (vec![], vec![]), "{n} workers");
+    }
 }
