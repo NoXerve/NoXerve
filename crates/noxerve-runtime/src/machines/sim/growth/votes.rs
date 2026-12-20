@@ -52,9 +52,8 @@ pub(in crate::machines::sim) struct Vote {
     back: Option<BTreeSet<WorkerId>>,
     /// The sets it held since, each with the workers down then.
     late: Vec<(Vec<WorkerId>, BTreeSet<WorkerId>)>,
-    /// The voters an attempt under way asks, in one start: those of the
-    /// set it began with (planted bug [`Plant::StaleAttempt`]).
-    stale: Option<Vec<WorkerId>>,
+    /// The candidate's attempt under way, in one start.
+    attempt: Option<Attempt>,
     /// Its program was told it cannot use the object while its own voter
     /// was still pinned to the set: the voter drops it on the same
     /// answers, and no person need force anything (rule 7).
@@ -88,6 +87,25 @@ impl Vote {
             mistold: self.mistold.clone(),
             ..Self::default()
         }
+    }
+}
+
+/// A candidate's attempt, as the runtime's: it asks the voters of the set
+/// it began with, round after round, until it fails or the worker's
+/// candidate is replaced, which `refresh` does once the worker uses
+/// another set.
+#[derive(Clone, Debug, Default)]
+struct Attempt {
+    voters: Vec<WorkerId>,
+    /// The voters that answered its last round with a later epoch.
+    stale: BTreeSet<WorkerId>,
+}
+
+impl Attempt {
+    /// Whether most of its voters refused its last round: the candidate is
+    /// idle until the next.
+    fn failed(&self) -> bool {
+        self.stale.len() > self.voters.len() / 2
     }
 }
 
@@ -158,17 +176,29 @@ impl Bus {
         let w = self.workers.get_mut(&id).expect("a worker");
         if w.asking.0 != set {
             w.vote.elsewhere.clear();
-            // The planted bug keeps asking the voters of the set the
-            // attempt began with, under the new set's name.
-            if self.plant == Plant::StaleAttempt && !w.asking.0.is_empty() {
-                w.vote.stale.get_or_insert_with(|| w.asking.0.clone());
-            }
         }
+        // An attempt under way with a set no longer used gives its round
+        // up, and a new one asks the voters of the set used now, as the
+        // runtime's `refresh` replaces an idle or attempting candidate. The
+        // planted bug replaces only an idle one: an attempt under way goes
+        // on asking the voters it began with, under the new set's name.
+        let replace =
+            w.vote.attempt.as_ref().is_none_or(|a| {
+                a.voters != set && (self.plant != Plant::StaleAttempt || a.failed())
+            });
+        if replace {
+            w.vote.attempt = Some(Attempt {
+                voters: set.clone(),
+                stale: BTreeSet::new(),
+            });
+        }
+        let attempt = w.vote.attempt.as_mut().expect("an attempt");
+        attempt.stale.clear();
+        let voters = attempt.voters.clone();
         w.vote.epoch = w.vote.highest + 1;
         w.vote.highest = w.vote.epoch;
         w.asking = (set.clone(), BTreeSet::new());
         let epoch = w.vote.epoch;
-        let voters = w.vote.stale.clone().unwrap_or_else(|| set.clone());
         for &to in &voters {
             for _ in 0..self.copies() {
                 let delay = self.rng.below(30);
@@ -311,15 +341,28 @@ impl Bus {
         // the move: the candidate installs it there (rule 6).
         let mut install = None;
         match answer {
+            // The candidate counts a majority of the voters its attempt
+            // asks.
             VoterAnswer::Granted if epoch == w.vote.epoch => {
                 w.asking.1.insert(from);
-                if w.asking.1.len() > set.len() / 2 {
+                let asked = w
+                    .vote
+                    .attempt
+                    .as_ref()
+                    .map_or(set.len(), |a| a.voters.len());
+                if w.asking.1.len() > asked / 2 {
                     self.hold(to, set, epoch);
                 }
                 return;
             }
             VoterAnswer::Granted => return,
-            VoterAnswer::Stale(promised) => w.vote.highest = w.vote.highest.max(promised),
+            VoterAnswer::Stale(promised) => {
+                w.vote.highest = w.vote.highest.max(promised);
+                let current = epoch == w.vote.epoch;
+                if let Some(a) = w.vote.attempt.as_mut().filter(|_| current) {
+                    a.stale.insert(from);
+                }
+            }
             VoterAnswer::Voters { set: other, .. } => {
                 if !other.is_empty() {
                     w.named = Some(other.clone());

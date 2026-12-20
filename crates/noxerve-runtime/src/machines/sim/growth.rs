@@ -73,7 +73,8 @@ pub(super) enum Plant {
     /// refused its set for good, also while its own voter is pinned to it.
     TellWhilePinned,
     /// An attempt under way goes on asking the voters of the set it began
-    /// with once its worker uses another.
+    /// with once its worker uses another: only an idle candidate is
+    /// replaced.
     StaleAttempt,
 }
 
@@ -731,29 +732,13 @@ fn a_program_is_not_told_while_its_voter_still_holds_the_set() {
     assert!(matches!(end, End::Mistold(_)), "{end:?}");
 }
 
-/// The first seeds where the plants of the runtime's rule 7 bugs show, for
-/// the checks of this branch alone: told while pinned, and an attempt that
-/// asks the voters of the set it began with.
+/// Seed 4623's candidate places again (above) while its attempt is under
+/// way: the runtime's `refresh` replaces the attempt, and the new one asks
+/// the voters of the set used now. An attempt that went on asking the
+/// voters it began with, under the new set's name, counts a majority of
+/// them as one of the new set, and a second first set is held.
 #[test]
-#[ignore = "a sweep of the checks of this branch"]
-fn plant_seeds() {
-    let number = |name| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
-    let first = number("NOXERVE_SIM_FIRST").unwrap_or(4_000);
-    let seeds = first..first + number("NOXERVE_SIM_SEEDS").unwrap_or(1_000);
-    for plant in [Plant::TellWhilePinned, Plant::StaleAttempt] {
-        for n in [2, 3, 4, 5, 7] {
-            let mut found = Vec::new();
-            for seed in seeds.clone() {
-                let end = ended(seed, n, true, plant).end();
-                if matches!(end, End::Mistold(_) | End::Untold(_) | End::Split(_)) {
-                    let base = ended(seed, n, true, Plant::None).end();
-                    found.push((seed, format!("{end:?}"), format!("{base:?}")));
-                    if found.len() == 3 {
-                        break;
-                    }
-                }
-            }
-            println!("PLANT {plant:?} n {n}: {found:?}");
-        }
-    }
+fn an_attempt_asks_the_voters_of_the_set_its_worker_uses_now() {
+    let end = ended(4_623, 7, true, Plant::StaleAttempt).end();
+    assert!(matches!(end, End::Split(_)), "{end:?}");
 }
