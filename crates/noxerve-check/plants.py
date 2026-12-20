@@ -160,6 +160,13 @@ PLANTS = {
             "            .unwrap_or_default();\n        let with",
         )
     ],
+    "waits-for-gone-voters": [
+        (
+            HOLD,
+            "round.lost.extend(gone.iter()",
+            f"round.lost.extend(gone.iter().filter(|_| !{on('waits-for-gone-voters')})",
+        )
+    ],
 }
 
 # By name: the test that finds the bug.
@@ -180,6 +187,7 @@ TESTS = {
     "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
+    "waits-for-gone-voters": "hold::tests::votes::an_attempt_ends_once_too_few_voters_are_left",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
