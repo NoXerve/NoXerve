@@ -279,9 +279,10 @@ struct CatchUp {
     pending: Option<BTreeSet<WorkerId>>,
     /// Those that answered, and whose links closed since.
     again: BTreeSet<WorkerId>,
-    /// Those whose last answer was not complete, or of a worker that lost
-    /// its state: they wait for others themselves.
-    waiting: BTreeSet<WorkerId>,
+    /// Those that cannot answer now: their last answer was not complete,
+    /// or of a worker that lost its state, so they wait for others
+    /// themselves; or their last link closed.
+    cannot: BTreeSet<WorkerId>,
     /// Per register key, the sets named, and by whom.
     listed: BTreeMap<Key, Vec<NamedSet>>,
     /// [`Output::Learned`] was given.
@@ -395,11 +396,12 @@ impl Pins {
         pending.into_iter().flatten().copied().collect()
     }
 
-    /// The workers this worker's catch-up waits for whose last answer was
-    /// not complete, or said they lost their state: they wait for others
-    /// themselves.
-    pub(crate) fn answered_in_part(&self) -> Vec<WorkerId> {
-        let waiting = self.catch_up.as_ref().map(|c| &c.waiting);
+    /// The workers this worker's catch-up waits for that cannot answer it
+    /// now: their last answer was not complete, or said they lost their
+    /// state, so they wait for others themselves; or their last link
+    /// closed.
+    pub(crate) fn cannot_answer(&self) -> Vec<WorkerId> {
+        let waiting = self.catch_up.as_ref().map(|c| &c.cannot);
         let waits = |w: &&WorkerId| waiting.is_some_and(|c| c.contains(*w));
         self.awaited().iter().filter(waits).copied().collect()
     }
@@ -806,6 +808,11 @@ impl Machine for Pins {
                 {
                     c.again.insert(worker);
                 }
+                if let Some(c) = self.catch_up.as_mut()
+                    && c.pending.as_ref().is_some_and(|p| p.contains(&worker))
+                {
+                    c.cannot.insert(worker);
+                }
                 self.count(out);
             }
             Input::Lost(worker, start) => {
@@ -887,9 +894,9 @@ impl Machine for Pins {
                 if let Some(c) = self.catch_up.as_mut() {
                     let waits = (lost && !lost_too) || (!more && !complete && !lost_too);
                     if waits {
-                        c.waiting.insert(from)
+                        c.cannot.insert(from)
                     } else {
-                        c.waiting.remove(&from)
+                        c.cannot.remove(&from)
                     };
                 }
                 if lost && !lost_too {

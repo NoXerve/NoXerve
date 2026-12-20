@@ -147,11 +147,10 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
                 group.start(machine).await;
             }
             group.whole().await;
-            eprintln!("DBG seed {seed} whole {:?}", group.world.now());
+            group.caught_up().await;
             let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
             lead(1).acquire().await.unwrap();
             lead(1).release().await.unwrap();
-            eprintln!("DBG seed {seed} released {:?}", group.world.now());
             let one = group.worker(1).unwrap();
             let order = succession(one.mesh().salt(), &one.view(), b"lead");
             let is_first = |m: &u64| group.worker(*m).unwrap().id() == order[0];
@@ -163,29 +162,15 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
             }
             // The links break.
             group.world.sleep(Duration::from_secs(4)).await;
-            eprintln!("DBG seed {seed} cut {:?} first {first:?}", group.world.now());
             let acquired = Arc::new(Mutex::new(None));
             let (hold, told) = (lead(first), acquired.clone());
             group.world.spawn(async move {
                 let token = hold.acquire().await;
                 *told.lock().unwrap() = Some(token);
             });
-            {
-                let g = group.clone();
-                group.world.spawn(async move {
-                    for _ in 0..40 {
-                        g.world.sleep(Duration::from_secs(5)).await;
-                        let h = g.worker(first).unwrap().hold("lead").unwrap();
-                        let views: Vec<_> = (1..=MACHINES).map(|m| g.worker(m).map(|w| w.view().members().len())).collect();
-                        eprintln!("DBG mon {:?} voters {:?} waits {:?} first_sets {:?} view {:?} views {views:?} traffic {:?}", g.world.now(), h.voters(), h.waits_for(), h.first_sets(), g.worker(first).unwrap().view(), g.world.traffic(first));
-                    }
-                });
-            }
             let got = lead(first).try_acquire().await;
-            eprintln!("DBG seed {seed} tried {:?}", group.world.now());
             assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
             let other = lead(others[0]).acquire().await.unwrap();
-            eprintln!("DBG seed {seed} other {:?}", group.world.now());
             assert!(acquired.lock().unwrap().is_none());
 
             for &other in &others {
@@ -193,7 +178,6 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
             }
             let holds = || lead(first).held().is_some();
             group.until("the first-ranked worker holds", holds).await;
-            eprintln!("DBG seed {seed} holds {:?}", group.world.now());
             let token = *acquired.lock().unwrap();
             assert!(
                 token
@@ -202,6 +186,46 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
                 "seed {seed}: {token:?}"
             );
             assert_eq!(lead(others[0]).held(), None, "seed {seed}");
+        });
+    }
+}
+
+/// Law: `try_acquire` returns, on events alone, also on a worker cut off
+/// from every other one, caught up or not: each voter, and each worker its
+/// catch-up waits for, answers, or its last link closes, or membership
+/// declares it gone. Seed 3 cuts the first-ranked worker off while it still
+/// catches up.
+#[test]
+fn try_acquire_returns_on_a_worker_cut_off() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            lead(1).acquire().await.unwrap();
+            lead(1).release().await.unwrap();
+            let one = group.worker(1).unwrap();
+            let order = succession(one.mesh().salt(), &one.view(), b"lead");
+            let is_first = |m: &u64| group.worker(*m).unwrap().id() == order[0];
+            let first = (1..=MACHINES).find(is_first).unwrap();
+            for other in (1..=MACHINES).filter(|&m| m != first) {
+                group.world.cut(first, other);
+            }
+            let got = Arc::new(Mutex::new(None));
+            let (hold, told) = (lead(first), got.clone());
+            group.world.spawn(async move {
+                let result = hold.try_acquire().await;
+                *told.lock().unwrap() = Some(result);
+            });
+            let returned = || got.lock().unwrap().is_some();
+            group.until("try_acquire returns", returned).await;
+            let got = got.lock().unwrap().take().unwrap();
+            let told = matches!(got, Err(HoldError::NoMajority | HoldError::CatchingUp));
+            assert!(told, "seed {seed}: {got:?}");
         });
     }
 }

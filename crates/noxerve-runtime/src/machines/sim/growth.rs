@@ -261,7 +261,7 @@ impl Bus {
         // It is told whom its catch-up waits for once each of them is
         // down, or answered in part, as it waits for others itself.
         if p.is_catching_up() {
-            let (awaited, partly) = (p.awaited(), p.answered_in_part());
+            let (awaited, partly) = (p.awaited(), p.cannot_answer());
             let stuck = |x: &WorkerId| !self.workers[x].up || partly.contains(x);
             return awaited.contains(&gone) || (!awaited.is_empty() && awaited.iter().all(stuck));
         }
