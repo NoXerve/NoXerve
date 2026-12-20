@@ -145,32 +145,6 @@ impl Mesh {
         }
         Vec::new()
     }
-
-    /// Where attempt `attempt` of the call `request` goes, without a key:
-    /// the power of two choices over the view's workers not in `tried`,
-    /// with this worker as a third candidate when `here` is true; this
-    /// worker is left out otherwise. The two are drawn at the call's
-    /// request id and the attempt (protocol.md, section 6.10), so an
-    /// attempt draws the same whatever other calls drew before it.
-    pub(crate) fn choose_any(
-        &self,
-        here: bool,
-        tried: &[WorkerId],
-        request: &RequestId,
-        attempt: u32,
-    ) -> Option<WorkerId> {
-        match self.step_calls(calls::Input::Choose {
-            here,
-            tried: tried.to_vec(),
-            request: *request,
-            attempt,
-            own: self.own(),
-        })[..]
-        {
-            [calls::Output::Chosen(chosen)] => chosen,
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]

@@ -22,6 +22,8 @@ pub enum Input {
     },
     /// One round of the member's loop: [`Membership::tick`].
     Tick,
+    /// An answer of this member is overdue: [`Membership::check_on`].
+    CheckOn(WorkerId),
     /// Leave the group: [`Membership::leave`].
     Leave,
     /// Announce this metadata: [`Membership::set_meta`].
@@ -41,6 +43,7 @@ impl Machine for Membership {
             Input::JoinInOrder(seeds) => self.join_in_order(seeds),
             Input::Receive { from, message } => self.receive(from, message),
             Input::Tick => self.tick(),
+            Input::CheckOn(member) => self.check_on(member),
             Input::Leave => self.leave(),
             Input::SetMeta(meta) => self.set_meta(meta),
             Input::Unreachable(addr) => self.unreachable(&addr),

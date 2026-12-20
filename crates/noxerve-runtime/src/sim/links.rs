@@ -48,6 +48,10 @@ impl End {
     /// Closes the link: what was sent still arrives; nothing more does.
     pub(super) fn shut(&self) {
         let mut s = self.world.lock();
+        // A process whose machine has no power closes nothing.
+        if s.dead.contains(&s.pipes[&self.out].homes.0) {
+            return;
+        }
         for id in [self.out, self.into] {
             s.pipes.get_mut(&id).expect("a pipe").ended = true;
         }
@@ -106,11 +110,15 @@ impl Connection for End {
         let moved = {
             let mut s = self.world.lock();
             let now = s.now;
-            let takes = Duration::from_micros(100 + s.rng.below(10_000));
-            s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
-            let called = match wire::decode(&frame) {
-                Ok(wire::Frame::Call(c)) => Some((c.function, c.request, c.root, c.mark)),
-                Ok(wire::Frame::Invoke(i)) => {
+            let most = s.delay.as_micros() as u64;
+            let takes = Duration::from_micros(100 + s.rng.below(most));
+            let traced = (!s.meter.lean).then(|| wire::decode(&frame));
+            if traced.is_some() {
+                s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
+            }
+            let called = match traced {
+                Some(Ok(wire::Frame::Call(c))) => Some((c.function, c.request, c.root, c.mark)),
+                Some(Ok(wire::Frame::Invoke(i))) => {
                     Some((format!("{:?}", i.target), i.request, i.root, i.mark))
                 }
                 _ => None,
@@ -122,7 +130,10 @@ impl Connection for End {
                 let what = format!("{now:?}: machine {from} calls {what} on {to}");
                 s.rootless.push(what);
             }
-            let what = head_of(&frame);
+            let what = match s.meter.lean {
+                true => "a frame".into(),
+                false => head_of(&frame),
+            };
             let pipe = &s.pipes[&self.out];
             if pipe.ended || pipe.broken {
                 return Err(LinkError::Closed);
@@ -136,9 +147,13 @@ impl Connection for End {
             }
             let pipe = s.pipes.get_mut(&self.out).expect("a pipe");
             pipe.last = pipe.last.max(now + takes);
-            pipe.frames.push_back((pipe.last, frame));
-            let (home, moved) = (pipe.homes.0, pipe.moved.clone());
-            s.heard(home, &format!("sent {what}"));
+            pipe.frames.push_back((pipe.last, frame.clone()));
+            let (homes, at, moved) = (pipe.homes, pipe.last, pipe.moved.clone());
+            let ends = pipe.ends;
+            let sent = s.traffic.entry(ends).or_default();
+            *sent = (sent.0 + 1, sent.1 + frame.len() as u64);
+            s.meter.sent(now, homes, at, &frame);
+            s.heard(homes.0, &format!("sent {what}"));
             moved
         };
         moved.notify_waiters();
@@ -157,7 +172,7 @@ impl Connection for End {
                 let pipe = s.pipes.get_mut(&self.into).expect("a pipe");
                 match pipe.frames.front() {
                     _ if pipe.broken => Found::Over(Err(LinkError::Closed)),
-                    _ if held => Found::Nothing,
+                    _ if held || (pipe.silent && !pipe.ended) => Found::Nothing,
                     Some(&(at, _)) if at <= now => {
                         Found::Frame(pipe.frames.pop_front().expect("a frame").1)
                     }

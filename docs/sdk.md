@@ -246,11 +246,11 @@ let refund = functions::billing::REFUND
 | Method | What it does |
 |---|---|
 | `F.call(worker, args)` | a call of `F` on one worker; a retry goes to the same worker |
-| `F.call_key(key, args)` | a call on the other worker responsible for `key`: the first placement ranks, unless the runtime library sees it overloaded (bounded loads), then the next in rank; each retry or hedge goes to the next of that order, and this worker is left out |
-| `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn for the call and the attempt, by calls in flight and latency; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
+| `F.call_key(key, args)` | a call on the other worker responsible for `key`: the first placement ranks, unless the runtime library sees it overloaded (bounded loads), then the next in rank; if that one fails or is lost, the host goes on to others, up to three in all, where the function's law lets it run more than once; each retry or hedge begins with the next of that order, and this worker is left out |
+| `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn for the call and the attempt, by calls in flight and latency; the host goes on to others as for a call with a key; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
 | `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#task-groups-and-gathers) |
 | `.within(duration)`, `.by(deadline)` | the deadline; `send` exists only after one of them |
-| `.retry(n)` | after an `unavailable` or `timeout` failure, up to `n` more attempts while the deadline allows; only for `read-only` and `idempotent` functions, and `once` functions with an effect key |
+| `.retry(n)` | after an `unavailable` or `timeout` failure, sends the call up to `n` more times while the deadline allows. The host has tried up to three workers by then for `call_any` and `call_key`, so this is for a failure that passes, such as a group that is just starting; only for `read-only` and `idempotent` functions, and `once` functions with an effect key |
 | `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for the same functions |
 | `.send()` | sends the call and waits for the result, until the deadline at most |
 
@@ -466,7 +466,7 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | a raw call through `peer` | ``could not find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 
-Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are not in the platform interface yet, so that rule has no case here.
+Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are not in the platform interface yet, so that rule has no case here. Epochs grow, but not always by one: a sink compares them, and nothing may count on the next number.
 
 ## Planned
 

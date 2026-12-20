@@ -86,6 +86,7 @@ impl Recovery {
             accepted,
             adopted,
             promised,
+            claim: _,
         } = reply.answer
         {
             self.answered.insert(from, reply.incarnation);

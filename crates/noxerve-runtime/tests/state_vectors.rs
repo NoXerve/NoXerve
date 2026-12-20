@@ -18,11 +18,11 @@ use noxerve_runtime::replication::hold::{
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochReply, EpochRequest, EpochValue,
-    Frame, Hello, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
-    HoldMoveCertificate, HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof,
-    HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
-    HoldTenure, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp,
+    self, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim, EpochReply, EpochRequest,
+    EpochValue, Frame, Hello, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldKey,
+    HoldMessage, HoldMoveCertificate, HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer,
+    HoldProof, HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply, HoldRequest, HoldRound,
+    HoldSeal, HoldTenure, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp,
     LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterRecord, RegisterReply,
     RegisterRequest, RegisterSeal, RegisterTag, Root, StateFrame, StateMessage, Target,
 };
@@ -94,6 +94,7 @@ fn epoch(number: u64, maker: u64, incarnation: u64) -> EpochValue {
         number,
         maker,
         incarnation,
+        op: 9,
     }
 }
 

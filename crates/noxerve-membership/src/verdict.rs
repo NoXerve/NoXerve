@@ -4,7 +4,7 @@
 use noxerve_placement::WorkerId;
 
 use super::probe::{CHECKS, tries};
-use super::record::{First, Lost, Record, Suspicion};
+use super::record::{FRESH_ROUNDS, First, Lost, Record, Suspicion};
 use super::rumors::Class;
 use super::{Event, Membership, Outgoing, mix};
 use crate::wire::{Message, Status, Update};
@@ -167,7 +167,7 @@ impl Membership {
             return;
         };
         let accusers = self.accusers_of(s);
-        let due_now = s.due_now(n, accusers, &self.config);
+        let due_now = s.due_now(n, accusers, self.witnesses_of(s), &self.config);
         if due_now && !s.inherited && accusers >= self.config.confirmations_in(n) {
             self.confirm_dead(id);
             return;
@@ -183,6 +183,78 @@ impl Membership {
         s.checking = true;
         s.checks = if confirmed { 1 } else { CHECKS };
         self.urgent.push_back(id);
+    }
+
+    /// Asks the witnesses about the suspects whose verdict is due after one
+    /// more round of progress. The question is a ping that carries the
+    /// suspicion: a witness that knows of a refutation brings it back in its
+    /// ack, and the suspicion ends. The verdict does not wait for answers,
+    /// so witnesses that crashed delay nothing.
+    ///
+    /// All verdicts that are due in one round share the questions, one to
+    /// each witness, so their number does not grow with that of the
+    /// suspects. More suspects than one message holds are divided among
+    /// them; a suspect that finds no room gets its verdict unasked.
+    pub(super) fn ask_witnesses(&mut self) {
+        let n = self.len();
+        let mut due: Vec<(u64, WorkerId)> = Vec::new();
+        for (&id, s) in self.suspects.iter().filter(|(_, s)| !s.asked) {
+            let accusers = self.accusers_of(s);
+            let first = s.first.map_or(n, |f| f.members.min(n));
+            let left = s.rounds_left(first, accusers, &self.config);
+            if left <= 1 {
+                due.push((left, id));
+            }
+        }
+        due.sort_unstable();
+        let mut witnesses: Vec<WorkerId> = Vec::new();
+        for (_, id) in &due {
+            for &w in self.suspects[id].witnesses.keys() {
+                let alive = |r: &Record| r.status == Status::Alive;
+                if !witnesses.contains(&w) && self.members.get(&w).is_some_and(alive) {
+                    witnesses.push(w);
+                }
+            }
+        }
+        witnesses.truncate(self.config.witnesses);
+        let room = self.config.max_piggyback.max(1);
+        for (i, witness) in witnesses.into_iter().enumerate() {
+            let from = if due.len() > room { i * room } else { 0 };
+            let mut gossip = Vec::new();
+            for &(_, id) in due.iter().skip(from).take(room) {
+                gossip.push(self.update_of(id, &self.members[&id]));
+                self.suspects.get_mut(&id).expect("a suspicion").asked = true;
+            }
+            if gossip.is_empty() {
+                break;
+            }
+            let seq = self.next_seq();
+            let digest = self.digest;
+            self.send(
+                witness,
+                Message::Ping {
+                    heartbeat: 0,
+                    seq,
+                    target: witness,
+                    digest,
+                    gossip,
+                },
+            );
+        }
+    }
+
+    /// The witnesses of a suspicion that count now: those in the view, not
+    /// suspected, and heard in the last [`FRESH_ROUNDS`] rounds. Evidence of
+    /// a member that left, or that went silent since, counts no more.
+    fn witnesses_of(&self, s: &Suspicion) -> usize {
+        let fresh = |(id, &r): (&WorkerId, &u64)| {
+            r + FRESH_ROUNDS >= self.round
+                && self
+                    .members
+                    .get(id)
+                    .is_some_and(|m| m.status == Status::Alive)
+        };
+        s.witnesses.iter().filter(|&w| fresh(w)).count()
     }
 
     /// The accusers of a suspicion among its first members. One that left
@@ -209,7 +281,7 @@ impl Membership {
     pub(super) fn check(&self, id: WorkerId) -> Option<(usize, u64)> {
         let s = self.suspects.get(&id).filter(|s| s.checking)?;
         let n = self.len();
-        if s.due_now(n, self.accusers_of(s), &self.config) {
+        if s.due_now(n, self.accusers_of(s), self.witnesses_of(s), &self.config) {
             return Some((self.config.witnesses_in(n).max(1), u64::MAX));
         }
         let first = s.first?;

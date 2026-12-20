@@ -319,6 +319,21 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
             ),
         ),
         (
+            "epoch-request prepare",
+            state(
+                "counter",
+                StateMessage::EpochRequest {
+                    key: b"k".to_vec(),
+                    request: EpochRequest::Prepare {
+                        id: ID,
+                        ballot: epoch(6, 20, 1),
+                        since: 4,
+                        bids: 2,
+                    },
+                },
+            ),
+        ),
+        (
             "epoch-request recover",
             state(
                 "counter",
@@ -346,6 +361,25 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                             accepted: epoch(4, 20, 3),
                             adopted: true,
                             promised: epoch(5, 20, 1),
+                            claim: None,
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "epoch-reply rejected, for a round that claims",
+            state(
+                "counter",
+                StateMessage::EpochReply {
+                    key: b"k".to_vec(),
+                    reply: EpochReply {
+                        id: ID,
+                        incarnation: 12,
+                        recovered: Vec::new(),
+                        answer: EpochAnswer::Rejected {
+                            above: epoch(6, 20, 1),
+                            claim: Some(EpochClaim { since: 4, bids: 2 }),
                         },
                     },
                 },

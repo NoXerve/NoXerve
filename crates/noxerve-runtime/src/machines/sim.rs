@@ -32,6 +32,7 @@ use super::view::{self, ViewMachine};
 use super::{Core, Input, Output, links};
 use crate::pedigree::Known;
 use crate::wire::{Failure, FailureKind, Stored};
+use crate::worker::Health;
 
 mod blobs;
 mod growth;
@@ -218,7 +219,8 @@ struct Calling {
     began: u64,
     /// The tick of the caller's pacer at which its deadline passes.
     deadline: u64,
-    attempts: usize,
+    /// The workers its attempts went to, and whether each is under way.
+    attempts: Vec<(WorkerId, bool)>,
     last: Option<Answer>,
 }
 
@@ -497,7 +499,13 @@ impl Bus {
         let repeat = self.rng.chance(500);
         let now = w.ticks;
         let input = calls::Input::Route {
-            how: How::Key(ranked),
+            how: How {
+                order: Some(ranked),
+                here: false,
+                request: [key; 16],
+                first: 0,
+            },
+            own: Self::own(id),
             repeat,
             deadline: now + CALL_TICKS,
             now,
@@ -507,11 +515,19 @@ impl Bus {
             key,
             began: self.now,
             deadline: now + CALL_TICKS,
-            attempts: 0,
+            attempts: Vec::new(),
             last: None,
         });
         self.input(id, Input::Calls(input));
         self.routing = None;
+    }
+
+    /// Worker `id`, which serves as usual.
+    fn own(id: WorkerId) -> calls::Own {
+        calls::Own {
+            me: (id, Health::Serving),
+            clock: std::time::Duration::ZERO,
+        }
     }
 
     fn calls_output(&mut self, id: WorkerId, o: calls::Output) {
@@ -530,11 +546,11 @@ impl Bus {
                 let Some(mut c) = calling(self, call) else {
                     return;
                 };
-                c.attempts += 1;
+                c.attempts.push((target, true));
                 let w = &self.workers[&id];
                 let left = c.deadline.saturating_sub(w.ticks);
                 let pace = w.pace;
-                let (key, attempt) = (c.key, c.attempts);
+                let (key, attempt) = (c.key, c.attempts.len());
                 self.workers
                     .get_mut(&id)
                     .expect("a worker")
@@ -575,7 +591,8 @@ impl Bus {
                         .push((c.began, Err(f)));
                 }
             }
-            calls::Output::Order(_) | calls::Output::Chosen(_) => {}
+            // This bus has no membership messages: suspicions come from it.
+            calls::Output::CheckOn(_) | calls::Output::Order(_) => {}
         }
     }
 
@@ -1197,7 +1214,7 @@ impl Bus {
     }
 
     /// What attempt `attempt` of call `call` of start `at` answered, if
-    /// that attempt is the call's latest.
+    /// nothing has ended that attempt yet.
     fn attempted(&mut self, at: (WorkerId, u64), call: u64, attempt: usize, answer: Answer) {
         if !self.live(at) {
             return;
@@ -1206,9 +1223,11 @@ impl Bus {
         let Some(c) = w.calls.get_mut(&call) else {
             return;
         };
-        if c.attempts != attempt {
+        let (target, under_way) = &mut c.attempts[attempt - 1];
+        if !std::mem::take(under_way) {
             return;
         }
+        let target = *target;
         let failure = answer.as_ref().err().cloned();
         c.last = Some(answer);
         let now = w.ticks;
@@ -1216,9 +1235,11 @@ impl Bus {
             at.0,
             Input::Calls(calls::Input::Attempted {
                 id: call,
+                target,
                 failure,
+                sent: true,
                 now,
-                own: None,
+                own: Self::own(at.0),
             }),
         );
     }

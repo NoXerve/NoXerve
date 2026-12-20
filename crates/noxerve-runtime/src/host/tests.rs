@@ -13,6 +13,46 @@ pub(super) const HELLO_MANIFEST: &str = include_str!("../../testdata/hello.toml"
 const FILES_WASM: &[u8] = include_bytes!("../../testdata/files.wasm");
 const FILES_MANIFEST: &str = include_str!("../../testdata/files.toml");
 
+/// The state of a component that runs on the worker of `mesh`.
+fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
+    let root = tempfile::tempdir().unwrap();
+    let (wasi, spaces) = sandbox(&Default::default(), root.path(), None).unwrap();
+    WorkerState {
+        wasi,
+        spaces,
+        table: ResourceTable::new(),
+        limits: StoreLimitsBuilder::new().build(),
+        me: mesh.me(),
+        service: "org.example.component".into(),
+        mesh: mesh.clone(),
+        declared: BTreeMap::new(),
+        kernel: None,
+        caller: None,
+        pedigree: None,
+        attempts: BTreeMap::new(),
+    }
+}
+
+/// What a component on the worker of `mesh` gets when it calls `function`
+/// with `args` through `peer.call-key`, or through `peer.call-any` without
+/// a key.
+pub(crate) async fn call_as_component(
+    mesh: &Arc<Mesh>,
+    key: Option<Vec<u8>>,
+    function: &str,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    use bindings::noxerve::platform::peer::Host;
+    let mut s = state_on(mesh);
+    let args = s.give(&Value::List(args), Vec::new()).unwrap();
+    let got = match key {
+        Some(key) => s.call_key(key, 0, function.into(), args).await,
+        None => s.call_any(function.into(), args).await,
+    };
+    let payload = got.unwrap().map_err(|e| format!("{e:?}"))?;
+    Ok(s.take(payload).unwrap().unwrap().0)
+}
+
 /// Hosts the hello component as the service `manifest` describes,
 /// with the grant `kernel`.
 pub(super) async fn spawn_with(

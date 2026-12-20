@@ -8,7 +8,9 @@
 
 use std::path::PathBuf;
 
-use noxerve_replication::epoch::{Epoch, EpochAnswer, EpochDurable, EpochReplica, EpochRequest};
+use noxerve_replication::epoch::{
+    Claim, Epoch, EpochAnswer, EpochDurable, EpochReplica, EpochRequest,
+};
 use noxerve_replication::register::RequestId;
 use serde_json::{Value as Json, json};
 
@@ -21,17 +23,21 @@ fn e(number: u64, maker: u64, incarnation: u64) -> Epoch {
         number,
         maker,
         incarnation,
+        op: 1,
     }
 }
 
 fn epoch_json(e: Epoch) -> Json {
-    json!([e.number, e.maker, e.incarnation])
+    json!([e.number, e.maker, e.incarnation, e.op])
 }
 
 fn epoch_of(j: &Json) -> Epoch {
-    let a = j.as_array().expect("[number, maker, incarnation]");
+    let a = j.as_array().expect("[number, maker, incarnation, op]");
     let n = |i: usize| a[i].as_u64().unwrap();
-    e(n(0), n(1), n(2))
+    Epoch {
+        op: n(3),
+        ..e(n(0), n(1), n(2))
+    }
 }
 
 /// A request from worker `from`; for `recover`, at incarnation
@@ -53,9 +59,14 @@ fn request_json(s: &Step) -> Json {
     let body = match s.request {
         EpochRequest::Query { .. } => json!({ "query": {} }),
         EpochRequest::Recover { id } => json!({ "recover": { "incarnation": id.incarnation } }),
-        EpochRequest::Prepare { ballot, .. } => {
-            json!({ "prepare": { "ballot": epoch_json(ballot) } })
-        }
+        EpochRequest::Prepare {
+            ballot,
+            since,
+            bids,
+            ..
+        } => json!({ "prepare": {
+            "ballot": epoch_json(ballot), "since": since, "bids": bids
+        } }),
         EpochRequest::Store { epoch, ballot, .. } => json!({ "store": {
             "epoch": epoch_json(epoch), "ballot": epoch_json(ballot)
         } }),
@@ -76,6 +87,8 @@ fn step_of(j: &Json) -> Step {
         EpochRequest::Prepare {
             id: id(1),
             ballot: epoch_of(&b["ballot"]),
+            since: b["since"].as_u64().unwrap(),
+            bids: b["bids"].as_u64().unwrap(),
         }
     } else {
         let b = &r["store"];
@@ -88,6 +101,14 @@ fn step_of(j: &Json) -> Step {
     Step { from, request }
 }
 
+/// A claim, which must be under the ballot `promised`.
+fn claim_json(claim: Option<Claim>, promised: Epoch) -> Json {
+    claim.map_or(Json::Null, |c| {
+        assert_eq!(c.ballot, promised);
+        json!({ "since": c.since, "bids": c.bids })
+    })
+}
+
 fn answer_json(a: EpochAnswer) -> Json {
     match a {
         EpochAnswer::Query {
@@ -95,9 +116,11 @@ fn answer_json(a: EpochAnswer) -> Json {
             accepted,
             adopted,
             promised,
+            claim,
         } => json!({ "query": {
             "epoch": epoch_json(epoch), "accepted": epoch_json(accepted),
-            "adopted": adopted, "promised": epoch_json(promised)
+            "adopted": adopted, "promised": epoch_json(promised),
+            "claim": claim_json(claim, promised)
         } }),
         EpochAnswer::Promise {
             epoch,
@@ -106,7 +129,9 @@ fn answer_json(a: EpochAnswer) -> Json {
         } => json!({ "promise": {
             "epoch": epoch_json(epoch), "accepted": epoch_json(accepted), "adopted": adopted
         } }),
-        EpochAnswer::Rejected { above } => json!({ "rejected": { "above": epoch_json(above) } }),
+        EpochAnswer::Rejected { above, claim } => json!({ "rejected": {
+            "above": epoch_json(above), "claim": claim_json(claim, above)
+        } }),
         EpochAnswer::Stored => json!("stored"),
         EpochAnswer::Recovering => json!("recovering"),
     }
@@ -133,10 +158,17 @@ fn cases() -> Vec<(&'static str, Start, Vec<Step>)> {
             id: id(incarnation),
         },
     };
-    let p = |ballot| Step {
-        from: 20,
-        request: EpochRequest::Prepare { id: id(1), ballot },
+    let bid = |ballot: Epoch, since, bids| Step {
+        from: ballot.maker,
+        request: EpochRequest::Prepare {
+            id: id(ballot.incarnation),
+            ballot,
+            since,
+            bids,
+        },
     };
+    let p = |ballot: Epoch| bid(ballot, ballot.number - 1, 1);
+    let second = |epoch| Epoch { op: 2, ..epoch };
     let s = |epoch, ballot| Step {
         from: 10,
         request: EpochRequest::Store {
@@ -174,12 +206,15 @@ fn cases() -> Vec<(&'static str, Start, Vec<Step>)> {
             ],
         ),
         (
-            "ballots of one number are ordered by maker, then incarnation",
+            "ballots of one number are ordered by maker, then incarnation, then operation",
             Start::Fresh,
             vec![
                 s(e(1, 10, 7), e(1, 10, 7)),
                 s(e(1, 10, 3), e(1, 10, 3)),
                 q(20),
+                s(e(1, 20, 1), e(1, 20, 1)),
+                q(20),
+                p(second(e(1, 20, 1))),
                 s(e(1, 20, 1), e(1, 20, 1)),
                 q(20),
             ],
@@ -219,6 +254,33 @@ fn cases() -> Vec<(&'static str, Start, Vec<Step>)> {
             vec![
                 s(e(1, 10, 1), e(3, 30, 1)),
                 s(e(1, 10, 1), e(3, 30, 1)),
+                q(20),
+            ],
+        ),
+        (
+            "a promise names what its round claims, until a larger ballot",
+            Start::Fresh,
+            vec![
+                bid(e(5, 20, 1), 2, 2),
+                q(10),
+                bid(e(4, 10, 1), 3, 1),
+                bid(e(7, 10, 1), 3, 2),
+                s(e(5, 20, 1), e(5, 20, 1)),
+                s(e(7, 10, 1), e(7, 10, 1)),
+                q(20),
+                bid(e(8, 20, 1), 2, 3),
+                s(e(9, 10, 1), e(9, 10, 1)),
+                q(20),
+            ],
+        ),
+        (
+            "a round that asks again is promised again, also after it stored",
+            Start::Fresh,
+            vec![
+                p(e(3, 10, 1)),
+                p(e(3, 10, 1)),
+                s(e(3, 10, 1), e(3, 10, 1)),
+                p(e(3, 10, 1)),
                 q(20),
             ],
         ),
@@ -318,7 +380,7 @@ fn start_of(j: &Json) -> Start {
 
 fn order() -> Vec<Json> {
     let mut epochs = vec![
-        e(0, 0, 0),
+        Epoch::ZERO,
         e(1, 20, 1),
         e(1, 10, 9),
         e(2, 10, 1),
@@ -362,7 +424,7 @@ fn generate_vectors() {
         })
         .collect();
     let vectors = json!({
-        "about": "Epoch counters (docs/protocol.md, section 7.8). `order` lists epochs [number, maker, incarnation] from smallest to largest. Each `replica` case starts a replica at incarnation 9, fresh, without its state, or recovered from the epoch, ballot and promise other replicas reported, sends it requests in order, each from worker `from`, and lists the answer to each (`adopted` says the replica took its epoch from others when it recovered, and has not accepted one since) and the recoveries the reply names, as [worker, incarnation]. A `recover` request carries the recovering replica's incarnation. Request ids are left out: a reply carries its request's.",
+        "about": "Epoch counters (docs/protocol.md, section 7.8). `order` lists epochs [number, maker, incarnation, operation] from smallest to largest. Each `replica` case starts a replica at incarnation 9, fresh, without its state, or recovered from the epoch, ballot and promise other replicas reported, sends it requests in order, each from worker `from`, and lists the answer to each (`adopted` says the replica took its epoch from others when it recovered, and has not accepted one since) and the recoveries the reply names, as [worker, incarnation]. A `recover` request carries the recovering replica's incarnation. A `prepare` carries the number its operation has contended `since` and its `bids`, and an answer names what the round that `promised` or `above` belongs to claims (`claim`, or null). Request ids are left out, since a reply carries its request's: what the replica answers does not depend on them.",
         "order": order(),
         "replica": replica,
     });

@@ -16,6 +16,14 @@
 //! | [`frame`] | encode and decode of the frames of a call and its reply |
 
 pub mod compare;
+pub mod counts;
+pub mod crashes;
+pub mod docs;
+pub mod drift;
+pub mod graph;
+pub mod growth;
+pub mod instructions;
+pub mod replaced;
 
 /// Placement: rankings, weights and needs, bounded loads, broadcast trees.
 pub mod placement {

@@ -244,16 +244,22 @@ async fn a_voter_without_storage_answers_recovering() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_pinned_voter_names_its_set() {
+    let kept = Arc::new(Kept::default());
     let desk = Desk::new(
         7,
-        Some(hook(false).0),
+        Some(kept.clone()),
         Some(Loaded {
             pinned: Some(vec![5, 7, 9]),
             ..Loaded::default()
         }),
     );
-    let d = vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await;
-    assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
+    // It stores that it refuses the other first set before it answers,
+    // and once only (voter set, rule 7).
+    for _ in 0..2 {
+        let d = vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await;
+        assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
+    }
+    assert_eq!(kept.0.lock().unwrap().len(), 1);
 }
 
 /// A store that writes at once.

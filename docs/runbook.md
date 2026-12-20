@@ -50,7 +50,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 **What happens.** Workers probe each other in rounds. A worker that misses a probe is suspected; its observers probe it out of turn; a suspicion becomes a dead verdict after rounds in which the worker that holds it heard fresh heartbeats from at least three other workers. Every worker drops a crashed worker within a bound counted in rounds: 11.7 to 14.1 rounds at 50 workers (bound 19), 17.7 at 1,000 (bound 28), in simulation ([placement.md](placement.md#gossip-membership)). Programs see `Left { how: Gone::Failed }`. Then:
 
-- **Calls.** Placement recomputes from the new view: keys move to the next worker in their ranking. A call whose function is `read-only` or `idempotent` is retried on the next worker; a `once` function is sent again only with an effect key ([contract.md](contract.md#the-contract), G3 and G12).
+- **Calls.** Placement recomputes from the new view: keys move to the next worker in their ranking. A call whose function is `read-only` or `idempotent` goes to other workers as soon as membership suspects the first, which takes a few rounds, and does not wait until the group has declared it dead; a `once` function is sent again only with an effect key ([contract.md](contract.md#the-contract), G3 and G12).
 - **Holds.** The voters grant the next epoch once the holder released or membership declared its lifetime over. The new holder's epoch makes a fenced sink refuse the old holder's effects.
 - **`register` state.** A key stays available while a majority of its pinned replica set is up.
 - **`map` and `log` state.** Nothing waits; the other copies serve.

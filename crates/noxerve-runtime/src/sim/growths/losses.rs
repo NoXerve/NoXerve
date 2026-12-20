@@ -167,7 +167,7 @@ impl Losses {
                 } else {
                     let wait = millis(50 + world.draw(1_000));
                     group.befell(&format!("from {a} to {b} all waits for {wait:?}"));
-                    world.stall(a, b, wait);
+                    world.stall_way(a, b, wait);
                 }
                 world.sleep(millis(world.draw(800))).await;
             }

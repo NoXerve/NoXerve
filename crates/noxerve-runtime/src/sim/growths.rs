@@ -332,7 +332,7 @@ impl Group {
                 0..7 => {
                     let wait = millis(50 + self.world.draw(2_500));
                     self.befell(&format!("from {a} to {b} all waits for {wait:?}"));
-                    self.world.stall(a, b, wait);
+                    self.world.stall_way(a, b, wait);
                 }
                 7..10 => {
                     self.befell(&format!("the links of {a} and {b} break"));
