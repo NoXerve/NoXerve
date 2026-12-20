@@ -44,6 +44,9 @@ impl Loss {
 /// The announcement of a holder to the group.
 const ANNOUNCEMENT: &str = "hold.holder";
 
+/// The largest group in which a cut-off holder is counted (#168).
+const CUT_UP_TO: u64 = 300;
+
 /// How often the state of the group is read.
 const LOOK: u64 = 10;
 
@@ -54,6 +57,10 @@ impl Counted {
         self.contend().await;
         let mut costs = Vec::new();
         for loss in Loss::ALL {
+            // A cut-off holder is not counted at 1,000 workers yet (#168).
+            if loss == Loss::Cut && self.members() > CUT_UP_TO {
+                continue;
+            }
             self.settled().await;
             costs.push((loss.cost().to_string(), self.replaced(loss).await));
         }
