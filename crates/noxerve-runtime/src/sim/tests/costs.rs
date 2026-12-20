@@ -565,7 +565,7 @@ fn costs_of(members: u64, seed: u64) -> Json {
         told("counted the operations");
         let mut map = group.maps().await;
         told("counted the writes to a map");
-        let losses = group.losses().await;
+        let losses = group.losses(&told).await;
         told("counted the losses of a holder");
         let mut costs = group.means();
         costs.extend(losses);

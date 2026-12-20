@@ -57,8 +57,8 @@ const LOOK: u64 = 10;
 
 impl Counted {
     /// Loses the holder in each way, and puts the group back together after
-    /// each.
-    pub(super) async fn losses(&self) -> Vec<(String, Json)> {
+    /// each. Tells what each draw asked after the voters knew.
+    pub(super) async fn losses(&self, told: &(dyn Fn(&str) + Sync)) -> Vec<(String, Json)> {
         self.contend().await;
         let mut costs = Vec::new();
         for loss in Loss::ALL {
@@ -68,9 +68,16 @@ impl Counted {
             }
             let draws = if self.members() > CUT_UP_TO { 1 } else { DRAWS };
             let mut drawn = Vec::new();
-            for _ in 0..draws {
+            for draw in 1..=draws {
                 self.settled().await;
-                drawn.push(self.replaced(loss).await);
+                let cost = self.replaced(loss).await;
+                if let Some(after) = cost["asked after"]["frames"].as_u64() {
+                    told(&format!(
+                        "{}, draw {draw}: asked after {after} frames",
+                        loss.cost()
+                    ));
+                }
+                drawn.push(cost);
             }
             costs.push((loss.cost().to_string(), mean_of(&drawn)));
         }
@@ -160,7 +167,9 @@ impl Counted {
             }
         };
         let known = self.until(|| (stops(), known()).1).await;
-        let waited = self.world.so_far_without(&home);
+        // The announcement may go out before every voter that has to know
+        // knows: it is counted apart all the same.
+        let waited = self.world.so_far_without(&home, ANNOUNCEMENT);
         let held = self.until(|| (stops(), others.iter().any(has)).1).await;
         // Rounds in which both believed that they held: none if it had
         // stopped before.
@@ -204,9 +213,14 @@ impl Counted {
             // Asked before anybody could be granted the hold, and after.
             let (frames, bytes) = (waited.frames, waited.bytes);
             cost["asked until known"] = json!({"frames": frames, "bytes": bytes});
+            let after = |all: u64, announced: u64, before: u64| {
+                (all - announced)
+                    .checked_sub(before)
+                    .expect("asked before is in all")
+            };
             cost["asked after"] = json!({
-                "frames": all.frames - announced.frames - frames,
-                "bytes": all.bytes - announced.bytes - bytes,
+                "frames": after(all.frames, announced.frames, frames),
+                "bytes": after(all.bytes, announced.bytes, bytes),
             });
         }
         cost
@@ -286,10 +300,11 @@ fn the_next_in_order_replaces_a_lost_holder() {
         for machine in 1..=3 {
             group.start(machine).await;
         }
-        group.losses().await
+        group.losses(&|_| {}).await
     });
     for (name, cost) in costs {
-        assert_eq!(cost["share"]["out of order"], 0, "{name}: {cost}");
+        let out_of_order = cost["share"]["out of order"].as_f64();
+        assert_eq!(out_of_order, Some(0.0), "{name}: {cost}");
         // A cut-off holder is told, and stops.
         let stopped = cost["rounds"]["stopped"].as_f64();
         assert_eq!(
