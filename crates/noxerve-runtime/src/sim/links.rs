@@ -145,6 +145,7 @@ impl Connection for End {
                 }
                 s.holds = Some(holds);
             }
+            s.still.sent(&frame);
             let pipe = s.pipes.get_mut(&self.out).expect("a pipe");
             pipe.last = pipe.last.max(now + takes);
             pipe.frames.push_back((pipe.last, frame.clone()));
