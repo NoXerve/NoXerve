@@ -456,7 +456,7 @@ impl World {
                         after,
                         set,
                         knows: n.pins.digests(from, digest([])),
-                        complete: !n.pins.awaits_newcomer(from),
+                        complete: n.pins.answers_in_full(from),
                     },
                 };
                 w.net.insert((to, from, answer));

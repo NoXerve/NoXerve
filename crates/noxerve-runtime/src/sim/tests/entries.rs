@@ -61,12 +61,13 @@ impl Entry {
         panic!("seed {}: not within two minutes: {what}", self.seed);
     }
 
-    /// Waits until each of `machines` has `count` workers in view and has
-    /// caught up.
+    /// Waits until each of `machines` has `count` workers in view, its
+    /// first view is complete, and it has caught up.
     async fn settles(&self, machines: &[u64], count: usize) {
         let settled = |m: &u64| {
             let w = self.one(*m);
-            w.peers().len() == count && !w.is_catching_up() && w.unresolved() == 0
+            let caught_up = !w.is_catching_up() && w.unresolved() == 0;
+            w.peers().len() == count && w.is_view_complete() && caught_up
         };
         self.until("settled", || machines.iter().all(settled)).await;
     }
@@ -82,24 +83,48 @@ impl Entry {
         Ok(sums.get(&[k]).await?.map(|r| r.value))
     }
 
-    /// Workers 1 and 2 hold keys 0 to 3. Worker 3 joins through worker 2,
-    /// which crashes `after` so long.
-    async fn loses_its_member(&self, after: Duration) {
+    /// Workers 1 and 2 hold keys 0 to 3. Worker 3, given the addresses of
+    /// `through`, is admitted by worker 2, which crashes `after` so long.
+    async fn loses_its_admitter(&self, through: &[u64], after: Duration) {
         self.start(1, "data", &[]).await;
         self.start(2, "data", &[1]).await;
         self.settles(&[1, 2], 2).await;
         for k in 0..4 {
             self.put(1, k, 7).await.unwrap();
         }
-        self.start(3, "data", &[2]).await;
+        // Given the address of worker 1 too, worker 3 does not reach it
+        // until worker 2 has admitted it.
+        let both = through.contains(&1);
+        if both {
+            self.world.cut(1, 3);
+        }
+        self.start(3, "data", through).await;
+        if both {
+            self.world.heal(1, 3);
+        }
         self.world.sleep(after).await;
         self.crash(2);
         self.world.sleep(millis(30_000)).await;
         // Those keys have a replica on each of two workers, and one is down:
         // nobody reads one as if it was never written.
+        // It is unavailable, and the program is told why.
+        let two = crate::serve::worker_id(&World::key(2).peer_id());
         for (m, k) in [(1, 0), (3, 1)] {
-            let read = self.get(m, k).await;
-            assert_eq!(read.unwrap_err().kind, FailureKind::Timeout);
+            let why = self.get(m, k).await.unwrap_err();
+            assert_eq!(why.kind, FailureKind::Unavailable, "{why:?}");
+            assert!(why.message.contains(&two.to_string()), "{why:?}");
+        }
+    }
+
+    /// The one start of worker 3 that every worker up knows, and that the
+    /// answer of its admitter is still the one it got.
+    fn three_started_once(&self, admitted: &Option<crate::wire::Admitted>) {
+        let three = self.one(3);
+        let start = three.mesh().incarnation;
+        assert_eq!(three.admitted(), admitted.as_ref());
+        for (m, (_, worker)) in self.up.lock().unwrap().iter() {
+            let known = worker.mesh().other_starts(three.id(), start);
+            assert_eq!(known, (None, None), "worker {m}");
         }
     }
 
@@ -136,17 +161,24 @@ const FAR: [(Far, u64); 3] = [
     (Far::Settled, 1_000),
 ];
 
-/// What worker 3 can do without its member, and what it tells its program.
-async fn waits_alone(g: &Entry, far: Far) {
+/// What worker 3 can do without its admitter, and what it tells its
+/// program. `alone`: it had no other address, and the admitter crashed
+/// before the list of members came.
+async fn waits_alone(g: &Entry, far: Far, one_address: bool) {
     let (one, three) = (g.one(1), g.one(3));
     // Its admission names the others by id. Their addresses come with the
-    // list: it then reaches worker 1 on its own, which accepts it.
-    let in_view = if far == Far::Admitted { 1 } else { 2 };
+    // list, or it was given one: it then reaches worker 1, which accepts it.
+    let alone = one_address && far == Far::Admitted;
+    let in_view = if alone { 1 } else { 2 };
     assert_eq!((one.peers().len(), three.peers().len()), (in_view, in_view));
-    assert_eq!(three.is_view_complete(), far != Far::Admitted);
-    assert_eq!(three.is_catching_up(), far != Far::Settled);
+    assert_eq!(three.is_view_complete(), !alone);
+    // With two addresses it reaches worker 1 later, through the second.
+    let caught_up = !three.is_catching_up();
+    if one_address {
+        assert_eq!(caught_up, far == Far::Settled);
+    }
     let new = g.put(3, 9, 5).await;
-    if far == Far::Settled {
+    if caught_up {
         // A new key has a set of three, and two are up.
         new.unwrap();
         return;
@@ -154,10 +186,14 @@ async fn waits_alone(g: &Entry, far: Far) {
     // Worker 2 may be the only one that knows a key's set: worker 3 waits
     // for it, and says so.
     let why = new.unwrap_err();
-    assert_eq!(why.kind, FailureKind::Timeout);
+    assert_eq!(why.kind, FailureKind::Unavailable);
     let two = crate::serve::worker_id(&World::key(2).peer_id());
-    assert!(why.message.contains("has not caught up"), "{why:?}");
-    assert!(why.message.contains(&two.to_string()), "{why:?}");
+    assert!(
+        why.message.contains("unavailable until workers [")
+            && why.message.contains(&two.to_string()),
+        "{why:?}"
+    );
+    assert!(why.message.contains("replace"), "{why:?}");
 }
 
 /// A crash right after an admission is one fault, and no step of an
@@ -171,8 +207,8 @@ fn a_worker_whose_member_crashes_goes_on_once_that_one_is_back() {
                 let world = World::new(seed);
                 let g = Entry::new(seed, &world);
                 world.run(async move {
-                    g.loses_its_member(millis(after)).await;
-                    waits_alone(&g, far).await;
+                    g.loses_its_admitter(&[2], millis(after)).await;
+                    waits_alone(&g, far, true).await;
                     g.start(2, dir, &[1]).await;
                     g.is_whole().await;
                 });
@@ -181,28 +217,54 @@ fn a_worker_whose_member_crashes_goes_on_once_that_one_is_back() {
     }
 }
 
-/// If the member never comes back, a person starts the newcomer again with
-/// the address of another, once the group dropped the one that is gone, and
-/// replaces that one by a worker with its key and an empty directory.
+/// If the member never comes back, a person replaces it by a worker with
+/// its key and an empty directory, and the newcomer goes on by itself.
 #[test]
-fn a_worker_whose_member_is_gone_for_good_starts_again_through_another() {
-    for (_, after) in FAR {
+fn a_worker_whose_member_is_gone_for_good_goes_on_once_it_is_replaced() {
+    for (far, after) in FAR {
         for seed in 1..=3 {
             let world = World::new(seed);
             let g = Entry::new(seed, &world);
             world.run(async move {
-                g.loses_its_member(millis(after)).await;
+                g.loses_its_admitter(&[2], millis(after)).await;
                 let one = g.one(1);
                 let two = crate::serve::worker_id(&World::key(2).peer_id());
                 g.until("worker 2 is dropped", || !one.peers().contains(&two))
                     .await;
-                g.crash(3);
-                g.start(3, "data", &[1]).await;
-                g.settles(&[1, 3], 2).await;
-                g.put(3, 9, 5).await.unwrap();
+                waits_alone(&g, far, true).await;
                 g.start(2, "empty", &[1]).await;
                 g.is_whole().await;
             });
+        }
+    }
+}
+
+/// Given two addresses, a newcomer whose admitter crashes enters through
+/// the other as soon as the first is unreachable. It is admitted once: one
+/// start, known as such by every worker, and the answer of its admitter
+/// stays, also once that admitter is back, late with its data or replaced.
+#[test]
+fn a_worker_given_two_addresses_enters_through_the_other() {
+    for (far, after) in FAR {
+        for dir in ["data", "empty"] {
+            for seed in 1..=3 {
+                let world = World::new(seed);
+                let g = Entry::new(seed, &world);
+                world.run(async move {
+                    g.loses_its_admitter(&[2, 1], millis(after)).await;
+                    let admitted = g.one(3).admitted().cloned();
+                    let two = crate::serve::worker_id(&World::key(2).peer_id());
+                    assert_eq!(
+                        admitted.as_ref().map(|a| a.members.contains(&two)),
+                        Some(true)
+                    );
+                    waits_alone(&g, far, false).await;
+                    g.three_started_once(&admitted);
+                    g.start(2, dir, &[1]).await;
+                    g.is_whole().await;
+                    g.three_started_once(&admitted);
+                });
+            }
         }
     }
 }

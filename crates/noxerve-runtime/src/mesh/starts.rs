@@ -53,6 +53,18 @@ impl Mesh {
         })
     }
 
+    /// The starts known of `worker` other than `start`: the newest one
+    /// before it, and a newer one.
+    #[cfg(test)]
+    pub(crate) fn other_starts(
+        &self,
+        worker: WorkerId,
+        start: Incarnation,
+    ) -> (Option<Incarnation>, Option<Incarnation>) {
+        let before = self.starts.before(worker, start);
+        (before, self.starts.passing(worker, start))
+    }
+
     /// The newest start known of the worker at the other end of `link`, if
     /// it passed the one the link leads to.
     pub(super) fn passed_by(&self, link: &Link) -> Option<Incarnation> {

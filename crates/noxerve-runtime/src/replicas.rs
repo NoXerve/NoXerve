@@ -58,6 +58,8 @@
 //! change to its copy, it passes the entries that strictly changed it on
 //! to the watches whose prefix they fall under.
 
+#[cfg(test)]
+mod asking_tests;
 mod convert;
 mod growth;
 mod listing;
@@ -115,7 +117,9 @@ const UNIVERSE: &str = "universe";
 const LOST: &str = "lost";
 
 /// The file, among the registers' state, that records that this worker
-/// started without state and has not caught up yet.
+/// started without state and has not caught up yet, with the workers its
+/// catch-up asks: those its admissions listed and those it asked, of this
+/// start and the earlier ones that did not catch up either.
 const CATCHING_UP: &str = "catching-up";
 
 /// The file, among the registers' state, of the workers not heard since
@@ -165,6 +169,8 @@ struct Kept {
     seen: usize,
     /// Those not heard since a loss of state changed since they were stored.
     unheard: bool,
+    /// The workers this worker's catch-up asks, as stored.
+    asking: BTreeSet<WorkerId>,
     /// The last try failed.
     failed: bool,
 }
@@ -255,6 +261,9 @@ pub(crate) struct Restored {
     pub(crate) catching_up: bool,
     /// The workers not heard since this one lost its state.
     pub(crate) unheard: Vec<WorkerId>,
+    /// The workers that earlier starts, which did not catch up, were
+    /// listed or asked.
+    pub(crate) asking: Vec<WorkerId>,
 }
 
 /// A register operation, as the runtime library runs it.
@@ -384,14 +393,20 @@ impl Replicas {
         if lost {
             self.lost_state();
         }
-        let catching_up = lost || root.join(CATCHING_UP).read()?.is_some();
+        let invalid = |f: Failure| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message);
+        let asking = match root.join(CATCHING_UP).read()? {
+            Some(bytes) if !bytes.is_empty() => Some(wire::from_cbor(&bytes).map_err(invalid)?),
+            Some(_) => Some(Vec::new()),
+            None => None,
+        };
+        let catching_up = lost || asking.is_some();
+        self.restored.lock().expect("restored lock").asking = asking.unwrap_or_default();
         let mut known: Vec<WorkerId> = Vec::new();
         if let Some(bytes) = root.join(UNIVERSE).read()? {
             known = wire::from_cbor(&bytes)
                 .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
             fresh = false;
         }
-        let invalid = |f: Failure| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message);
         if let Some(bytes) = root.join(LOSSES).read()? {
             let losses = wire::from_cbor::<Vec<Recovered>>(&bytes).map_err(invalid)?;
             let mut held = self.losses.lock().expect("losses lock");
@@ -601,7 +616,10 @@ impl Replicas {
     /// every key's pin before its register replicas answer.
     pub(crate) fn started_empty(&self) -> std::io::Result<()> {
         self.restored.lock().expect("restored lock").catching_up = true;
-        if let Some(root) = self.dir.get() {
+        // A list an earlier start stored stays.
+        if let Some(root) = self.dir.get()
+            && root.join(CATCHING_UP).read()?.is_none()
+        {
             root.join(CATCHING_UP).write(&[])?;
         }
         Ok(())
@@ -621,6 +639,16 @@ impl Replicas {
                 self.keeps_lists(mesh);
             }
             pins::Output::Ask { id, to, after, all } => {
+                // Whom a catch-up asks is stored first, with all it asks in
+                // the same step.
+                let catching_up = mesh.pins(|p| p.is_catching_up().then(|| p.awaited()));
+                if let Some(mut asked) = catching_up {
+                    asked.push(to);
+                    if let Err(e) = self.store_asking(&asked) {
+                        mesh.fault(format!("cannot store the workers this catch-up asks: {e}"));
+                        return;
+                    }
+                }
                 let query = self.pins_query(mesh, id, after, all);
                 mesh.send_frame(to, Frame::Pins(query));
             }
@@ -818,7 +846,27 @@ impl Replicas {
             let _ = root.join(LOST).remove();
             let _ = root.join(CATCHING_UP).remove();
         }
+        this.storing.lock().expect("storing lock").asking.clear();
         true
+    }
+
+    /// Stores, before the catch-up asks them, `workers` among those it asks:
+    /// a later start that has not caught up either asks them too, and waits
+    /// for them, also if its own admission lists them no more. Without a
+    /// data directory there is no later start that remembers.
+    pub(crate) fn store_asking(&self, workers: &[WorkerId]) -> std::io::Result<()> {
+        let mut kept = self.storing.lock().expect("storing lock");
+        if workers.iter().all(|w| kept.asking.contains(w)) {
+            return Ok(());
+        }
+        let mut asking = kept.asking.clone();
+        asking.extend(workers);
+        if let Some(root) = self.dir.get() {
+            let list: Vec<WorkerId> = asking.iter().copied().collect();
+            root.join(CATCHING_UP).write(&wire::to_cbor(&list))?;
+        }
+        kept.asking = asking;
+        Ok(())
     }
 
     /// Stores a replica for each key `listed` that has none yet, pinned to
@@ -1332,6 +1380,7 @@ impl Replicas {
                 }
                 outcome => {
                     self.completed(&k, &set, running.epoch());
+                    self.used_on(mesh, &k, &set).await;
                     return Ok(outcome);
                 }
             }
@@ -1444,10 +1493,7 @@ impl Replicas {
                     break Err(Failure::new(FailureKind::Unavailable, "stopped"));
                 },
                 () = mesh.driver.until(deadline) => {
-                    break Err(Failure::new(
-                        FailureKind::Timeout,
-                        self.no_majority(mesh, name),
-                    ));
+                    break Err(self.unanswered(mesh, name, op));
                 }
             }
         };
@@ -1697,7 +1743,17 @@ impl Replicas {
         if !self.keeps_lists(mesh) {
             return Some(self.stateless(request, Answer::Recovering));
         }
-        let agreed = self.agreed_set(mesh, &k.0, &k.1, set);
+        // An operation of this worker completed on a set: it has a quorum,
+        // and no other first set is granted here.
+        let used = self
+            .fences
+            .lock()
+            .expect("fences lock")
+            .get(k)
+            .map(|f| f.0.clone());
+        let agreed = used
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| self.agreed_set(mesh, &k.0, &k.1, set));
         if agreed == set {
             return None;
         }
@@ -1974,10 +2030,7 @@ impl Replicas {
                     break Err(Failure::new(FailureKind::Unavailable, "stopped"));
                 },
                 () = mesh.driver.until(deadline) => {
-                    break Err(Failure::new(
-                        FailureKind::Timeout,
-                        self.no_majority(mesh, name),
-                    ));
+                    break Err(self.no_majority(mesh, name));
                 }
             }
         };

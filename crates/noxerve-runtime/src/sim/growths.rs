@@ -28,6 +28,7 @@ use crate::replicas::Replicas;
 use crate::worker::Swap;
 use crate::{Value, Worker, WorkerId};
 
+mod first_uses;
 mod losses;
 mod update;
 
