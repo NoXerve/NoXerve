@@ -10,7 +10,8 @@ use wasmtime_wasi::{WasiCtxView, WasiView};
 use super::bindings::noxerve::platform::{group, log, peer, state, types};
 use super::{OWN_CALLABLE, StoreRef, WitError, WitPayload, WorkerState};
 use crate::callables::{CallableRef, Handle, Route};
-use crate::mesh::{Answer, Mesh};
+use crate::machines::calls::TRIES;
+use crate::mesh::Answer;
 use crate::pedigree::Pedigree;
 use crate::spaces::wasi::SpacesView;
 use crate::wire::Stored;
@@ -178,11 +179,13 @@ impl WorkerState {
         (pedigree, root, attempt)
     }
 
-    /// Sends a peer call once to the worker `choose` picks for its
-    /// pedigree and attempt, with the deadline of every peer call.
-    async fn call_chosen(
+    /// Sends a peer call to other workers as any call is routed, with the
+    /// deadline of every peer call. It is the component's try number
+    /// `attempt`, or else the number of times it sent the same call. With a
+    /// `key`, that many workers of the key's order are left out.
+    async fn call_routed(
         &mut self,
-        choose: impl FnOnce(&Mesh, &Pedigree, u32) -> Option<WorkerId>,
+        key: Option<(Vec<u8>, u32)>,
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
@@ -194,28 +197,28 @@ impl WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(Err(e)),
         };
-        let (pedigree, _root, attempt) = self.begin(&function, &args);
-        let Some(target) = choose(&self.mesh, &pedigree, attempt) else {
+        let (pedigree, _root, again) = self.begin(&function, &args);
+        let others = self.mesh.view().members().len().saturating_sub(1);
+        if others == 0 {
             return Ok(Err(WitError::Invalid(format!(
                 "`{function}` has no other worker to run on; this worker calls its own functions directly"
             ))));
-        };
+        }
+        let first = key.as_ref().map_or(again, |&(_, attempt)| attempt);
+        let order = key.map(|(key, attempt)| {
+            let at = attempt as usize % others;
+            let order = self.mesh.key_order(&key, false, at + TRIES);
+            order[at.min(order.len())..].to_vec()
+        });
         let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
+        let from = crate::mesh::Origin {
+            caller: self.caller.clone(),
+            pedigree: Some(pedigree),
+            ..Default::default()
+        };
         let answer = self
             .mesh
-            .attempt(
-                target,
-                &function,
-                &args,
-                handles,
-                crate::mesh::Origin {
-                    caller: self.caller.clone(),
-                    pedigree: Some(pedigree),
-                    ..Default::default()
-                },
-                deadline,
-                false,
-            )
+            .routed(order, false, first, function, args, handles, deadline, from)
             .await;
         self.answer(answer)
     }
@@ -261,9 +264,7 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        // Attempt n draws its two choices at the call's request id and n.
-        let choose = |mesh: &Mesh, p: &Pedigree, n: u32| mesh.choose_any(false, &[], &p.request, n);
-        self.call_chosen(choose, function, args).await
+        self.call_routed(None, function, args).await
     }
 
     async fn call_key(
@@ -273,12 +274,7 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let choose = |mesh: &Mesh, _: &Pedigree, _: u32| {
-            let others = mesh.view().members().len().saturating_sub(1);
-            let at = (attempt as usize).checked_rem(others)?;
-            mesh.key_order(&key, false, at + 1).get(at).copied()
-        };
-        self.call_chosen(choose, function, args).await
+        self.call_routed(Some((key, attempt)), function, args).await
     }
 
     async fn broadcast(

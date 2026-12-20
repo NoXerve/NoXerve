@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use noxerve_placement::WorkerId;
 
 use super::recovery::Recovery;
-use super::{Epoch, EpochAnswer, EpochReply, EpochRequest};
+use super::{Claim, Epoch, EpochAnswer, EpochReply, EpochRequest};
 use crate::Incarnation;
-use crate::contention::{Next, Proposer, Ranking, Wait};
 use crate::register::{Config, RequestId};
 
 /// Requests to send: (replica, request).
@@ -44,9 +43,24 @@ enum Phase {
     Query,
     Prepare,
     Store,
-    /// Waits for a higher-ranked maker's round, querying.
+    /// Waits for an operation that goes first, querying.
     Wait,
     Done,
+}
+
+/// What a replica that answered the current phase reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Report {
+    /// The replica's incarnation.
+    incarnation: Incarnation,
+    /// The ballot and epoch it accepted last (zeros for a store), and
+    /// whether it adopted them in a recovery.
+    accepted: Epoch,
+    epoch: Epoch,
+    adopted: bool,
+    /// The ballot it promised, and the claim under it (for a query).
+    promised: Epoch,
+    claim: Option<Claim>,
 }
 
 /// The recoveries an operation has learned of, and the answers of the
@@ -55,11 +69,8 @@ enum Phase {
 struct Answers {
     /// Per replica: the latest incarnation it recovered in.
     recovered: BTreeMap<WorkerId, Incarnation>,
-    /// Per replica that answered the current phase: its incarnation, the
-    /// ballot and epoch it reported accepting (zeros for a store), whether
-    /// it adopted them in a recovery, and the ballot it promised (zero but
-    /// for a query).
-    current: BTreeMap<WorkerId, (Incarnation, Epoch, Epoch, bool, Epoch)>,
+    /// Per replica that answered the current phase: what it reported.
+    current: BTreeMap<WorkerId, Report>,
 }
 
 impl Answers {
@@ -72,7 +83,7 @@ impl Answers {
         }
         let recovered = &self.recovered;
         self.current
-            .retain(|w, (inc, ..)| recovered.get(w).is_none_or(|r| *inc >= *r));
+            .retain(|w, a| recovered.get(w).is_none_or(|r| a.incarnation >= *r));
         recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
     }
 
@@ -83,24 +94,24 @@ impl Answers {
         let found = self
             .current
             .values()
-            .map(|&(_, accepted, epoch, ..)| (accepted, epoch))
+            .map(|a| (a.accepted, a.epoch))
             .max()
             .unwrap_or_default();
         let with = self
             .current
             .values()
-            .filter(|(_, accepted, _, adopted, _)| *accepted == found.0 && !adopted)
+            .filter(|a| a.accepted == found.0 && !a.adopted)
             .count();
         (found, self.current.len(), with)
     }
 
-    /// The largest promise among the answers that stand.
-    fn promised(&self) -> Epoch {
+    /// How many answers report the ballot of `claim`, or a larger one,
+    /// accepted.
+    fn stored(&self, claim: &Claim) -> usize {
         self.current
             .values()
-            .map(|&(.., promised)| promised)
-            .max()
-            .unwrap_or_default()
+            .filter(|a| !a.adopted && a.accepted >= claim.ballot)
+            .count()
     }
 }
 
@@ -108,7 +119,8 @@ impl Answers {
 /// takes replies and returns requests.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EpochOp {
-    maker: (WorkerId, Incarnation),
+    /// What its epochs and ballots have in common: all but the number.
+    names: Epoch,
     config: Config,
     id: RequestId,
     kind: Kind,
@@ -122,12 +134,16 @@ pub struct EpochOp {
     mine: Vec<Epoch>,
     /// What the store phase stores, and under which ballot.
     store: (Epoch, Epoch),
-    /// The order in which makers go.
-    ranking: Ranking,
-    /// The round of a higher-ranked maker it waits for.
-    waiting: Option<Wait<Epoch>>,
+    /// The largest number the operation had seen when it began to contend:
+    /// the smaller, the longer it has run.
+    since: u64,
     /// The rounds it started under ballots of its own.
     bids: u64,
+    /// The claim it waits for, and whether a read quorum answered the
+    /// current poll.
+    waiting: Option<(Claim, bool)>,
+    /// How many polls showed a claim that goes first, by its ballot.
+    polls: BTreeMap<Epoch, u64>,
     outcome: Option<EpochOutcome>,
 }
 
@@ -135,12 +151,16 @@ impl EpochOp {
     fn start(
         maker: (WorkerId, Incarnation),
         config: Config,
-        ranking: Ranking,
         op: u64,
         kind: Kind,
     ) -> (Self, Outgoing) {
         let mut this = Self {
-            maker,
+            names: Epoch {
+                number: 0,
+                maker: maker.0,
+                incarnation: maker.1,
+                op,
+            },
             config,
             id: RequestId {
                 incarnation: maker.1,
@@ -154,15 +174,17 @@ impl EpochOp {
             ballot: Epoch::ZERO,
             mine: Vec::new(),
             store: (Epoch::ZERO, Epoch::ZERO),
-            ranking,
-            waiting: None,
+            since: 0,
             bids: 0,
+            waiting: None,
+            polls: BTreeMap::new(),
             outcome: None,
         };
         let out = match kind {
             // The first ballot assumes the counter holds what is expected.
             Kind::AdvanceIf(expected) => {
                 this.above = expected;
+                this.since = expected.number;
                 this.prepare()
             }
             _ => this.resend(),
@@ -181,21 +203,20 @@ impl EpochOp {
     }
 
     /// Whether the operation is in a phase that queries: its query phase,
-    /// or a wait for another maker's round. A query changes no replica, so
-    /// a query sent in an earlier phase need not be delivered.
+    /// or a wait for an operation that goes first. A query changes no
+    /// replica, so a query sent in an earlier phase need not be delivered.
     pub fn is_querying(&self) -> bool {
         matches!(self.phase, Phase::Query | Phase::Wait)
     }
 
-    /// Whether the operation waits for a higher-ranked maker's round.
+    /// Whether the operation waits for one that goes first.
     pub fn is_waiting(&self) -> bool {
         self.phase == Phase::Wait
     }
 
     /// How many rounds of Paxos the operation started under ballots of its
     /// own: the first after its query (none for a read that finds its
-    /// epoch held), and one more each time another round passed it and it
-    /// did not wait for that round, or waited for it in vain.
+    /// epoch held), and one more each time another round passed it.
     pub fn bids(&self) -> u64 {
         self.bids
     }
@@ -216,6 +237,8 @@ impl EpochOp {
             Phase::Prepare => EpochRequest::Prepare {
                 id: self.id,
                 ballot: self.ballot,
+                since: self.since,
+                bids: self.bids,
             },
             Phase::Store => EpochRequest::Store {
                 id: self.id,
@@ -232,23 +255,20 @@ impl EpochOp {
     }
 
     /// One round of the caller's loop has passed: messages may be lost, so
-    /// the current phase goes again to the replicas that have not answered;
-    /// an operation that waits for another maker's round polls again, and
-    /// goes on after [`PATIENCE`](crate::register::PATIENCE) polls that
-    /// found it unresolved.
+    /// the current phase goes again to the replicas that have not answered.
+    /// An operation that waits for one that goes first polls the replicas
+    /// again, or turns to the next claim, or to its own round, once
+    /// [`Claim::patience`] polls showed the one it waited for.
     pub fn tick(&mut self) -> Outgoing {
-        let next = match (self.phase, &mut self.waiting) {
-            (Phase::Wait, Some(w)) => w.tick(),
-            _ => Next::Wait,
+        let Some((claim, true)) = self.waiting else {
+            return self.resend();
         };
-        match next {
-            Next::Wait => self.resend(),
-            Next::Poll => {
-                self.id.attempt += 1;
-                self.enter(Phase::Wait)
-            }
-            Next::Bid => self.again(),
+        *self.polls.entry(claim.ballot).or_default() += 1;
+        if self.gave_up(&claim) {
+            // The same answers may name another claim that goes before it.
+            return self.contend();
         }
+        self.wait(claim)
     }
 
     fn enter(&mut self, phase: Phase) -> Outgoing {
@@ -257,46 +277,74 @@ impl EpochOp {
         self.resend()
     }
 
-    /// This operation as a proposer of rounds.
-    fn proposer(&self) -> Proposer {
-        (self.maker.0, self.maker.1, 0)
-    }
-
-    /// Whether this operation yields to the round of `ballot`.
-    fn yields_to(&self, ballot: &Epoch) -> bool {
-        self.ranking
-            .yields(self.proposer(), (ballot.maker, ballot.incarnation, 0))
-    }
-
-    /// A phase was rejected for `above`: wait for that round if its maker
-    /// ranks above this one, else start over above it.
-    fn rejected(&mut self, above: Epoch) -> Outgoing {
-        self.above = self.above.max(above);
-        if self.yields_to(&above) {
-            self.waiting = Some(Wait::new(above));
-            self.id.attempt += 1;
-            return self.enter(Phase::Wait);
+    /// This operation's claim, under its current ballot.
+    fn claim(&self) -> Claim {
+        Claim {
+            ballot: Epoch {
+                number: self.ballot.number,
+                ..self.names
+            },
+            since: self.since,
+            bids: self.bids,
         }
-        self.again()
     }
 
-    /// A read quorum answered a poll while the operation waits for another
-    /// maker's round.
-    fn polled(&mut self) -> Outgoing {
-        let Some(mut w) = self.waiting else {
+    /// Whether the operation waits for `claim`: it is no false one, goes
+    /// first, and has not been polled for as often as the operation waits.
+    fn yields_to(&self, claim: &Claim) -> bool {
+        claim.is_possible() && claim.precedes(&self.claim()) && !self.gave_up(claim)
+    }
+
+    /// Whether the operation has polled for `claim` as often as it waits.
+    fn gave_up(&self, claim: &Claim) -> bool {
+        let polls = self.polls.get(&claim.ballot).copied().unwrap_or(0);
+        polls >= claim.patience()
+    }
+
+    /// Waits for `claim`, with a new poll.
+    fn wait(&mut self, claim: Claim) -> Outgoing {
+        self.waiting = Some((claim, false));
+        self.id.attempt += 1;
+        self.enter(Phase::Wait)
+    }
+
+    /// A replica rejected the current phase: it promised `above`, and keeps
+    /// `claim`. Wait if the claim goes first, else start over above it.
+    fn rejected(&mut self, above: Epoch, claim: Option<Claim>) -> Outgoing {
+        self.above = self.above.max(above);
+        // The first ballot of a compare-and-set came from the epoch it
+        // expects, which may be old: it contends since now.
+        let first = self.phase == Phase::Prepare && self.bids == 1;
+        if first && matches!(self.kind, Kind::AdvanceIf(_)) {
+            self.since = self.above.number;
+        }
+        match claim.filter(|c| self.yields_to(c)) {
+            Some(claim) => self.wait(claim),
+            None => self.again(),
+        }
+    }
+
+    /// A read quorum answered a query: wait for the claim that goes first,
+    /// if one goes before this operation, else start a round. The claim it
+    /// waits for counts also when no replica that answered names it any
+    /// more: another round passed it, and its operation claims again. A
+    /// claim is done once a write quorum accepted its ballot or a larger
+    /// one.
+    fn contend(&mut self) -> Outgoing {
+        let write = self.config.quorum().write();
+        let answers = &self.answers.current;
+        let first = answers
+            .values()
+            .filter_map(|a| a.claim)
+            .chain(self.waiting.map(|(claim, _)| claim))
+            .filter(|c| self.yields_to(c) && self.answers.stored(c) < write)
+            .min_by_key(Claim::order);
+        let Some(claim) = first else {
             return self.again();
         };
-        let ((accepted, _), _, _) = self.answers.found();
-        let promised = self.answers.promised();
-        match w.polled(accepted, promised, |b| self.yields_to(b)) {
-            // The round stored its epoch, or a round of a maker that does
-            // not go first passed it: start over above it.
-            Next::Bid => self.again(),
-            _ => {
-                self.waiting = Some(w);
-                Vec::new()
-            }
-        }
+        self.waiting = Some((claim, true));
+        self.phase = Phase::Wait;
+        Vec::new()
     }
 
     /// Starts over in a new attempt, as a round above everything seen: a
@@ -308,10 +356,16 @@ impl EpochOp {
         self.prepare()
     }
 
-    /// Starts a round of Paxos with a ballot above everything seen.
+    /// Starts a round of Paxos with a ballot above everything seen: the
+    /// `k`-th round by `k²`, so that an operation whose messages are slow
+    /// still gets above the rounds that start meanwhile.
     fn prepare(&mut self) -> Outgoing {
-        self.ballot = self.above.next(self.maker.0, self.maker.1);
         self.bids += 1;
+        let leap = self.bids.saturating_mul(self.bids);
+        self.ballot = Epoch {
+            number: self.above.number.saturating_add(leap),
+            ..self.names
+        };
         self.waiting = None;
         self.enter(Phase::Prepare)
     }
@@ -346,10 +400,18 @@ impl EpochOp {
                     accepted,
                     adopted,
                     promised,
+                    claim,
                 },
             ) => {
                 self.above = self.above.max(promised);
-                (accepted, epoch, adopted, promised)
+                Report {
+                    incarnation: reply.incarnation,
+                    accepted,
+                    epoch,
+                    adopted,
+                    promised,
+                    claim,
+                }
             }
             (
                 Phase::Prepare,
@@ -358,39 +420,43 @@ impl EpochOp {
                     accepted,
                     adopted,
                 },
-            ) => (accepted, epoch, adopted, Epoch::ZERO),
-            (Phase::Store, EpochAnswer::Stored) => Default::default(),
+            ) => Report {
+                incarnation: reply.incarnation,
+                accepted,
+                epoch,
+                adopted,
+                ..Report::default()
+            },
+            (Phase::Store, EpochAnswer::Stored) => Report {
+                incarnation: reply.incarnation,
+                ..Report::default()
+            },
             // One rejection ends the phase: the replica will not change its
             // mind, and the others may be down for good. The operation
-            // waits for the round that passed it, or starts over above it.
-            (Phase::Prepare | Phase::Store, EpochAnswer::Rejected { above }) => {
-                return self.rejected(above);
+            // waits for the one that goes first, or starts over above it.
+            (Phase::Prepare | Phase::Store, EpochAnswer::Rejected { above, claim }) => {
+                return self.rejected(above, claim);
             }
             _ => return Vec::new(),
         };
-        self.above = self.above.max(reported.0);
-        self.answers.current.insert(
-            from,
-            (
-                reply.incarnation,
-                reported.0,
-                reported.1,
-                reported.2,
-                reported.3,
-            ),
-        );
+        self.above = self.above.max(reported.accepted);
+        self.answers.current.insert(from, reported);
         let ((accepted, found), answered, with_found) = self.answers.found();
         match self.phase {
-            Phase::Wait if answered >= quorum.read() => self.polled(),
+            Phase::Wait if answered >= quorum.read() => self.contend(),
             Phase::Query if answered >= quorum.read() => match self.kind {
                 // A new value needs a round of its own: a store under a
                 // ballot that no read quorum promised could pass a round
                 // that a smaller ballot is running.
-                Kind::Increment => self.prepare(),
+                Kind::Increment => {
+                    self.since = self.above.number;
+                    self.contend()
+                }
                 _ if with_found >= quorum.write() => self.finish(EpochOutcome::Read(found)),
                 // Accept the epoch again under the ballot it was accepted
                 // under: the same value under the same ballot.
                 _ => {
+                    self.since = self.above.number;
                     self.store = (found, accepted);
                     self.enter(Phase::Store)
                 }
@@ -399,15 +465,7 @@ impl EpochOp {
                 self.decide(found, with_found >= quorum.write())
             }
             Phase::Store if answered >= quorum.write() => {
-                let (epoch, _) = self.store;
-                let outcome = match self.kind {
-                    Kind::Read => EpochOutcome::Read(epoch),
-                    Kind::Increment => EpochOutcome::Incremented(epoch),
-                    Kind::AdvanceIf(_) if self.mine.contains(&epoch) => {
-                        EpochOutcome::Swapped(epoch)
-                    }
-                    Kind::AdvanceIf(_) => EpochOutcome::Mismatch(epoch),
-                };
+                let outcome = self.reports(self.store.0);
                 self.finish(outcome)
             }
             _ => Vec::new(),
@@ -419,47 +477,47 @@ impl EpochOp {
     /// the promises, `found`, and whether a write quorum reported that
     /// ballot.
     fn decide(&mut self, found: Epoch, chosen: bool) -> Outgoing {
-        if self.mine.contains(&found) {
-            // An epoch of its own, stored in an earlier round, is the
-            // value: it took.
-            if chosen {
-                let outcome = match self.kind {
-                    Kind::Increment => EpochOutcome::Incremented(found),
-                    _ => EpochOutcome::Swapped(found),
-                };
-                return self.finish(outcome);
-            }
-            self.store = (found, self.ballot);
-            return self.enter(Phase::Store);
-        }
+        let took = self.mine.contains(&found);
         let expected = match self.kind {
-            Kind::AdvanceIf(expected) => expected,
+            Kind::AdvanceIf(expected) => Some(expected),
             // An increment moves the counter from whatever it holds: the
             // ballot is above every epoch the promises reported.
-            Kind::Increment => found,
-            Kind::Read if chosen => return self.finish(EpochOutcome::Read(found)),
-            Kind::Read => {
-                self.store = (found, self.ballot);
-                return self.enter(Phase::Store);
-            }
+            Kind::Increment => Some(found),
+            Kind::Read => None,
         };
-        if found == expected {
+        if !took && expected == Some(found) {
             self.mine.push(self.ballot);
             self.store = (self.ballot, self.ballot);
             return self.enter(Phase::Store);
         }
-        if !self.mine.is_empty() {
+        // The round changes nothing: store the epoch found under the ballot
+        // first, so that what the operation reports stays true.
+        self.store = (found, self.ballot);
+        let out = self.enter(Phase::Store);
+        let outcome = match self.kind {
             // Another epoch came after one of its stores, which may still
             // surface: whether it took effect is unknown.
-            return self.finish(EpochOutcome::Conflict);
+            Kind::AdvanceIf(_) if !took && !self.mine.is_empty() => EpochOutcome::Conflict,
+            // A write quorum holds the epoch already.
+            _ if chosen => self.reports(found),
+            _ => return out,
+        };
+        self.finish(outcome);
+        // Nobody waits for the answers. An operation that contended still
+        // sends the store: others wait for its round until it stores.
+        if self.bids > 1 { out } else { Vec::new() }
+    }
+
+    /// What the operation reports once a write quorum holds `epoch`.
+    fn reports(&self, epoch: Epoch) -> EpochOutcome {
+        match self.kind {
+            Kind::Read => EpochOutcome::Read(epoch),
+            Kind::Increment => EpochOutcome::Incremented(epoch),
+            // An epoch of its own, stored in an earlier round, is the
+            // value: it took.
+            Kind::AdvanceIf(_) if self.mine.contains(&epoch) => EpochOutcome::Swapped(epoch),
+            Kind::AdvanceIf(_) => EpochOutcome::Mismatch(epoch),
         }
-        if chosen {
-            return self.finish(EpochOutcome::Mismatch(found));
-        }
-        // Store the epoch found under the ballot first, so that the
-        // mismatch reported stays true.
-        self.store = (found, self.ballot);
-        self.enter(Phase::Store)
     }
 }
 
@@ -471,31 +529,19 @@ pub struct EpochClient {
     incarnation: Incarnation,
     config: Config,
     next_op: u64,
-    ranking: Vec<WorkerId>,
 }
 
 impl EpochClient {
     /// A client on worker `id`, at its `incarnation`, for the counter kept
     /// by `config`. The incarnation must be new at each start of the
-    /// worker's process. The worker must run one increment or
-    /// compare-and-set of the counter at a time; reads may run alongside.
+    /// worker's process. Any number of its operations may run at once.
     pub fn new(id: WorkerId, incarnation: Incarnation, config: Config) -> Self {
         Self {
             id,
             incarnation,
             config,
             next_op: 0,
-            ranking: Vec::new(),
         }
-    }
-
-    /// Ranks the makers of this counter's rounds, highest first: an
-    /// operation rejected for the ballot of a maker ranked above it waits
-    /// for that round rather than bidding again. Makers left out rank below
-    /// every one listed; ties go by worker id and incarnation.
-    pub fn with_ranking(mut self, ranking: Vec<WorkerId>) -> Self {
-        self.ranking = ranking;
-        self
     }
 
     /// Numbers this client's next operation `op`, for a worker that keeps
@@ -516,7 +562,6 @@ impl EpochClient {
         EpochOp::start(
             (self.id, self.incarnation),
             self.config.clone(),
-            Ranking::new(self.ranking.clone()),
             self.next_op,
             kind,
         )

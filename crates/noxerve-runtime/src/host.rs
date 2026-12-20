@@ -673,4 +673,4 @@ fn sandbox(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1761,8 +1761,9 @@ impl Worker {
     /// placement's ranking, unless this worker sees it overloaded (bounded
     /// loads), then the next in rank. If the function's law, as this
     /// worker's service declares it, is `read-only` or `idempotent`, a
-    /// failed attempt is tried on the next worker of that order; a `once`
-    /// function is sent to one worker only.
+    /// failed attempt is tried on the next worker of that order, and the
+    /// call goes to other workers while the first may still answer if
+    /// membership suspects that one; a `once` function is sent to one worker only.
     pub async fn call_key(
         &self,
         key: &[u8],

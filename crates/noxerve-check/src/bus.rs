@@ -97,14 +97,16 @@
 //! that holder's effects. The register's
 //! history must be linearizable ([`crate::linearizable`]), and the epoch
 //! counter's history must keep the counter's laws
-//! ([`check_epochs`](crate::linearizable::check_epochs)); a recovered epoch
+//! ([`check_epochs`](crate::linearizable::check_epochs)); no ballot of the
+//! epoch counter is stored with two epochs; a recovered epoch
 //! replica must hold every epoch completed before its recovery started; and
 //! contention between epoch rounds must end: no operation starts more than
 //! [`EPOCH_BIDS`] rounds of its own. Unasked, a holder hands the hold over
 //! only to a client that ranks before it.
 //! The epoch counter and the register draw their choices, faults and
-//! delays from generators of their own, seeded from the same seed, so that
-//! a change to one leaves the others' runs as they were. A run can keep
+//! delays from generators of their own, and so does the choice of the
+//! servers that lose their state in a crash, all seeded from the same seed,
+//! so that a change to one leaves the others' runs as they were. A run can keep
 //! its event log, so that two runs of one seed can be compared byte for
 //! byte.
 
@@ -279,9 +281,9 @@ impl Params {
 }
 
 /// The most rounds one epoch counter operation may start before the bus
-/// takes its contention for one that does not end. Ranked contention
-/// keeps it under 20 across thousands of seeds, faults included; rounds
-/// that never yield pass each other hundreds of times.
+/// takes its contention for one that does not end. Claims keep it under 20
+/// across thousands of seeds, faults included; rounds that never yield pass
+/// each other hundreds of times.
 pub const EPOCH_BIDS: u64 = 64;
 
 /// The sink's id.
@@ -378,6 +380,9 @@ struct Client {
     epoch_next: u64,
     /// The largest epoch it saw: what its compare-and-sets expect.
     epoch_seen: Epoch,
+    /// Its last epoch operation was a read: as a rule, a compare-and-set
+    /// from what it returned follows.
+    epoch_read: bool,
 }
 
 struct Node {
@@ -493,6 +498,8 @@ pub struct Bus {
     erng: Rng,
     /// The register's choices, faults and delays.
     rrng: Rng,
+    /// Which crashes of a server lose its state.
+    lrng: Rng,
     now: u64,
     seq: u64,
     /// Logical time of the register history: counts its events.
@@ -535,6 +542,8 @@ pub struct Bus {
     tags: BTreeMap<Tag, Option<u64>>,
     tag_reused: Option<Tag>,
     epochs: Vec<EpochCall>,
+    /// The epoch first stored under each ballot of the epoch counter.
+    ballots: BTreeMap<Epoch, Epoch>,
     /// When each epoch operation started, and whether its client crashed
     /// before it returned.
     epoch_started: Vec<(u64, bool)>,
@@ -564,6 +573,7 @@ impl Bus {
             rng: Rng::new(seed),
             erng: Rng::new(seed ^ 0x6570_6f63_6873),
             rrng: Rng::new(seed ^ 0x7265_6769_7374),
+            lrng: Rng::new(seed ^ 0x6c6f_7373),
             now: 0,
             seq: 0,
             steps: 0,
@@ -601,6 +611,7 @@ impl Bus {
             tags: BTreeMap::new(),
             tag_reused: None,
             epochs: Vec::new(),
+            ballots: BTreeMap::new(),
             epoch_started: Vec::new(),
             epoch_live: true,
             errors: Vec::new(),
@@ -718,6 +729,7 @@ impl Bus {
                 epoch_op: None,
                 epoch_next: self.now,
                 epoch_seen: Epoch::ZERO,
+                epoch_read: false,
             });
             self.wake(id, self.now);
             self.next_round(id);
@@ -1320,13 +1332,18 @@ impl Bus {
                 self.epoch_started[i].1 = true;
             }
         }
-        // A server loses its epoch state in some crashes, while no other
-        // server is without it.
+        // A server loses its state in some crashes, while no other server
+        // is without it. This is the bound that the laws assume, not a gap
+        // of the bus: fewer than a quorum of replicas are without their
+        // state at once. With three servers a quorum is two, so one at a
+        // time; that is also the bus's choice with five.
         let others_lost = self
             .nodes
             .iter()
             .any(|(&o, n)| o != id && (n.lost || n.register_lost));
-        if !Self::is_client(id) && !others_lost && self.erng.chance(300) {
+        // Drawn for every crash, so that the next draws do not depend on it.
+        let loses = self.lrng.chance(300);
+        if !Self::is_client(id) && !others_lost && loses {
             let node = self.nodes.get_mut(&id).unwrap();
             node.lost = true;
             node.epoch_durable = EpochDurable::default();
@@ -1566,6 +1583,12 @@ impl Bus {
                 }
             }
             Msg::Epoch(r) => {
+                if let EpochRequest::Store { epoch, ballot, .. } = r
+                    && *self.ballots.entry(ballot).or_insert(epoch) != epoch
+                {
+                    self.errors
+                        .push(format!("{ballot:?} was stored with two epochs"));
+                }
                 let node = self.nodes.get_mut(&to).unwrap();
                 let reply = node.epoch.handle(from, r);
                 // Stored before the reply leaves.
@@ -1614,8 +1637,8 @@ impl Bus {
         for (to2, req) in out {
             self.send(to, to2, Msg::Epoch(req));
         }
-        // Contention ends: a round passed by another either waits for it,
-        // or passes it in turn, and the highest-ranked maker never waits.
+        // Contention ends: the operation that contends for longest goes
+        // first, and the others wait for it.
         if bids > self.report.epoch_bids {
             self.report.epoch_bids = bids;
             if bids > EPOCH_BIDS {
@@ -1632,6 +1655,7 @@ impl Bus {
         let c = self.client(to).unwrap();
         c.epoch_op = None;
         c.epoch_next = next;
+        c.epoch_read = matches!(outcome, EpochOutcome::Read(_));
         if let EpochOutcome::Read(e)
         | EpochOutcome::Incremented(e)
         | EpochOutcome::Swapped(e)
@@ -1667,7 +1691,9 @@ impl Bus {
             return;
         }
         let kind = self.erng.range(0, 2);
+        let swaps = self.erng.chance(700);
         let c = self.client(id).unwrap();
+        let kind = if c.epoch_read && swaps { 2 } else { kind };
         let mut requests = Vec::new();
         let mut started = None;
         match &mut c.epoch_op {

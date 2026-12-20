@@ -438,6 +438,7 @@ pub(super) fn epoch_to_wire(e: Epoch) -> EpochValue {
         number: e.number,
         maker: e.maker,
         incarnation: e.incarnation,
+        op: e.op,
     }
 }
 
@@ -446,6 +447,7 @@ pub(super) fn epoch_from_wire(e: EpochValue) -> Epoch {
         number: e.number,
         maker: e.maker,
         incarnation: e.incarnation,
+        op: e.op,
     }
 }
 
@@ -454,9 +456,16 @@ pub(crate) fn epoch_request_to_wire(r: epoch::EpochRequest) -> wire::EpochReques
     match r {
         R::Query { id } => wire::EpochRequest::Query { id: id_to_wire(id) },
         R::Recover { id } => wire::EpochRequest::Recover { id: id_to_wire(id) },
-        R::Prepare { id, ballot } => wire::EpochRequest::Prepare {
+        R::Prepare {
+            id,
+            ballot,
+            since,
+            bids,
+        } => wire::EpochRequest::Prepare {
             id: id_to_wire(id),
             ballot: epoch_to_wire(ballot),
+            since,
+            bids,
         },
         R::Store { id, epoch, ballot } => wire::EpochRequest::Store {
             id: id_to_wire(id),
@@ -475,15 +484,39 @@ pub(crate) fn epoch_request_from_wire(r: wire::EpochRequest) -> epoch::EpochRequ
         wire::EpochRequest::Recover { id } => R::Recover {
             id: id_from_wire(id),
         },
-        wire::EpochRequest::Prepare { id, ballot } => R::Prepare {
+        wire::EpochRequest::Prepare {
+            id,
+            ballot,
+            since,
+            bids,
+        } => R::Prepare {
             id: id_from_wire(id),
             ballot: epoch_from_wire(ballot),
+            since,
+            bids,
         },
         wire::EpochRequest::Store { id, epoch, ballot } => R::Store {
             id: id_from_wire(id),
             epoch: epoch_from_wire(epoch),
             ballot: epoch_from_wire(ballot),
         },
+    }
+}
+
+/// A claim in the form of the wire: its ballot is the promise it comes
+/// with.
+fn claim_to_wire(c: epoch::Claim) -> wire::EpochClaim {
+    wire::EpochClaim {
+        since: c.since,
+        bids: c.bids,
+    }
+}
+
+fn claim_from_wire(c: wire::EpochClaim, ballot: EpochValue) -> epoch::Claim {
+    epoch::Claim {
+        ballot: epoch_from_wire(ballot),
+        since: c.since,
+        bids: c.bids,
     }
 }
 
@@ -506,11 +539,13 @@ pub(crate) fn epoch_reply_to_wire(r: epoch::EpochReply) -> wire::EpochReply {
                 accepted,
                 adopted,
                 promised,
+                claim,
             } => EpochAnswer::Query {
                 epoch: epoch_to_wire(epoch),
                 accepted: epoch_to_wire(accepted),
                 adopted,
                 promised: epoch_to_wire(promised),
+                claim: claim.map(claim_to_wire),
             },
             A::Promise {
                 epoch,
@@ -521,8 +556,9 @@ pub(crate) fn epoch_reply_to_wire(r: epoch::EpochReply) -> wire::EpochReply {
                 accepted: epoch_to_wire(accepted),
                 adopted,
             },
-            A::Rejected { above } => EpochAnswer::Rejected {
+            A::Rejected { above, claim } => EpochAnswer::Rejected {
                 above: epoch_to_wire(above),
+                claim: claim.map(claim_to_wire),
             },
             A::Stored => EpochAnswer::Stored {},
             A::Recovering => EpochAnswer::Recovering {},
@@ -546,11 +582,13 @@ pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
                 accepted,
                 adopted,
                 promised,
+                claim,
             } => A::Query {
                 epoch: epoch_from_wire(epoch),
                 accepted: epoch_from_wire(accepted),
                 adopted,
                 promised: epoch_from_wire(promised),
+                claim: claim.map(|c| claim_from_wire(c, promised)),
             },
             EpochAnswer::Promise {
                 epoch,
@@ -561,8 +599,9 @@ pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
                 accepted: epoch_from_wire(accepted),
                 adopted,
             },
-            EpochAnswer::Rejected { above } => A::Rejected {
+            EpochAnswer::Rejected { above, claim } => A::Rejected {
                 above: epoch_from_wire(above),
+                claim: claim.map(|c| claim_from_wire(c, above)),
             },
             EpochAnswer::Stored {} => A::Stored,
             EpochAnswer::Recovering {} => A::Recovering,

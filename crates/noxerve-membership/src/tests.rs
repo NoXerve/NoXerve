@@ -5,8 +5,10 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod clusters;
+mod corrections;
 mod joins;
 mod merge;
+mod questions;
 
 fn test_draws(id: WorkerId, seed: u64) -> NodeDraws {
     NodeDraws::new(
@@ -500,7 +502,11 @@ fn a_confirmed_suspicion_waits_for_the_others_progress() {
         m.receive(6 + beat % 3, gossip(2_000 + beat, vec![]));
         assert!(!m.tick().events.contains(&Event::Died(2)));
     }
-    m.receive(6, gossip(3_000, vec![]));
+    // The witnesses count while they are fresh: all three in the last
+    // round.
+    for witness in 6..9 {
+        m.receive(witness, gossip(3_000, vec![]));
+    }
     let out = m.tick();
     assert!(out.events.contains(&Event::Died(2)), "{:?}", out.events);
 }
@@ -610,14 +616,62 @@ fn the_first_accuser_tells_the_observers_who_probe_out_of_turn() {
 
 #[test]
 fn an_isolated_member_is_degraded_until_it_hears_progress() {
-    // Its first three probes end in the rounds 5, 6 and 7.
+    // Its first three probes end in the rounds 5, 6 and 7. It knows that it
+    // hears nobody once the direct phase of the first is over.
     let mut m = with_members([2, 3, 4]);
-    drive(&mut m, 6, |_, _| vec![]);
+    m.tick();
+    assert!(!m.hears_nobody());
+    m.tick();
+    assert!(m.hears_nobody());
+    drive(&mut m, 4, |_, _| vec![]);
     assert!(!m.is_degraded());
     m.tick();
     assert!(m.is_degraded());
     m.receive(2, gossip(1, vec![]));
     assert!(!m.is_degraded());
+    assert!(!m.hears_nobody());
+}
+
+/// However large the group, a member that waits for an answer finds out
+/// within a probe of its own that nobody gets one.
+#[test]
+fn a_member_checked_on_is_probed_at_once_and_only_once_at_a_time() {
+    let mut m = with_members(2..=200);
+    m.tick();
+    let pings = |o: &Output| {
+        let is = |o: &&Outgoing| matches!(o.message, Message::Ping { target: 77, .. });
+        o.messages.iter().filter(is).count()
+    };
+    assert_eq!(pings(&m.check_on(77)), 1);
+    assert_eq!(pings(&m.check_on(77)), 0);
+    // Not itself, nor one that it does not know.
+    assert_eq!(m.check_on(1).messages, vec![]);
+    assert_eq!(m.check_on(999).messages, vec![]);
+    // Every helper says that 77 does not answer.
+    let mut suspected = None;
+    drive(&mut m, 5, |round, o| match o.message {
+        Message::PingReq {
+            seq, target: 77, ..
+        } => {
+            suspected.get_or_insert(round);
+            vec![(o.to.unwrap(), nack(round, seq))]
+        }
+        _ => vec![],
+    });
+    assert!(suspected.is_some());
+    assert!(m.suspects().any(|w| w == 77));
+}
+
+/// While anybody is heard in every round, a member never says that it
+/// hears nobody, whichever of its probes go unanswered.
+#[test]
+fn a_member_that_hears_one_other_does_not_say_that_it_hears_nobody() {
+    let mut m = with_members([2, 3, 4]);
+    for round in 1..100 {
+        m.receive(3, gossip(round, vec![]));
+        m.tick();
+        assert!(!m.hears_nobody(), "round {}", m.round());
+    }
 }
 
 #[test]

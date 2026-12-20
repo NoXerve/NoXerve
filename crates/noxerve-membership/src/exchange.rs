@@ -121,6 +121,8 @@ impl Membership {
     pub fn tick(&mut self) -> Output {
         self.init();
         self.round += 1;
+        let before = self.round - 1;
+        self.recent.retain(|_, &mut round| round >= before);
         if self.join.as_ref().is_some_and(|j| self.round >= j.retry_at) {
             self.send_join(false);
         }
@@ -134,6 +136,7 @@ impl Membership {
             for s in self.suspects.values_mut() {
                 s.counted = false;
             }
+            self.ask_witnesses();
             self.run_probes();
             self.start_probes();
             self.rejoin();
@@ -173,9 +176,7 @@ impl Membership {
         // A newcomer's own record and a full list come first: then its
         // heartbeat counts as one of a known member's.
         let late = matches!(message, Message::Join { .. } | Message::Sync { .. });
-        if !late {
-            self.heard(from, heartbeat, ack);
-        }
+        let mut fresh = !late && self.heard(from, heartbeat, ack);
         match message {
             Message::Ping {
                 seq,
@@ -192,8 +193,9 @@ impl Membership {
                         u.id == self.id
                             && (u.incarnation < self.incarnation || u.status != Status::Alive)
                     });
+                    let corrections = self.corrections(&doubts(&gossip));
                     self.apply_all(gossip);
-                    let mut reply = self.gossip(Some(from));
+                    let mut reply = self.gossip_after(corrections, Some(from));
                     if outdated && !self.left && !reply.iter().any(|u| u.id == self.id) {
                         reply.insert(0, self.self_update());
                     }
@@ -225,6 +227,7 @@ impl Membership {
                 gossip,
                 ..
             } => {
+                let doubts = doubts(&gossip);
                 self.apply_all(gossip);
                 if target != self.id {
                     let own = self.next_seq();
@@ -236,6 +239,7 @@ impl Membership {
                             target,
                             received: self.round,
                             nacked: false,
+                            doubts,
                         },
                     );
                     let gossip = self.gossip(Some(target));
@@ -294,17 +298,7 @@ impl Membership {
                     let (target, sent) = self.ended.remove(&seq).expect("an ended probe");
                     self.learn_rounds(target, self.round - sent);
                 } else if let Some(f) = self.forwards.remove(&seq) {
-                    let gossip = self.gossip(Some(f.requester));
-                    let digest = self.digest;
-                    self.send(
-                        f.requester,
-                        Message::Ack {
-                            heartbeat: 0,
-                            seq: f.seq,
-                            digest,
-                            gossip,
-                        },
-                    );
+                    self.vouch(f);
                 }
             }
             Message::Nack { seq, .. } => {
@@ -364,7 +358,33 @@ impl Membership {
             Message::Gossip { gossip, .. } => self.apply_all(gossip),
         }
         if late {
-            self.heard(from, heartbeat, false);
+            fresh = self.heard(from, heartbeat, false);
+        }
+        // A helper that waits on `from` for another member vouches for it,
+        // now that it knows what the message said.
+        if fresh {
+            let waiting = |_: &u64, f: &mut Forward| f.target == from;
+            let vouched: Vec<Forward> = self
+                .forwards
+                .extract_if(.., waiting)
+                .map(|(_, f)| f)
+                .collect();
+            for f in vouched {
+                self.vouch(f);
+            }
+        }
+        self.take_output()
+    }
+
+    /// Probes `member` now, out of turn, because this member waits for an
+    /// answer of it: who waits need not wait for a turn, nor for the news
+    /// from another. It is a probe like any other, but asks twice as many
+    /// helpers. Nothing is sent while one runs already, or to a suspect,
+    /// which its observers probe.
+    pub fn check_on(&mut self, member: WorkerId) -> Output {
+        let alive = self.members.get(&member);
+        if !self.left && alive.is_some_and(|r| r.status == Status::Alive) {
+            self.probe(member, true);
         }
         self.take_output()
     }
@@ -487,7 +507,17 @@ impl Membership {
     /// metadata), which nobody else can vouch for and which must not be
     /// crowded out when many members join at once.
     pub(super) fn gossip(&mut self, to: Option<WorkerId>) -> Vec<Update> {
-        let mut gossip = Vec::new();
+        self.gossip_after(Vec::new(), to)
+    }
+
+    /// As [`gossip`](Self::gossip), with the updates `gossip` before the
+    /// rumors and in place of as many.
+    pub(super) fn gossip_after(
+        &mut self,
+        mut gossip: Vec<Update>,
+        to: Option<WorkerId>,
+    ) -> Vec<Update> {
+        gossip.truncate(self.config.max_piggyback / 2);
         if let Some(r) = to.and_then(|id| self.members.get(&id).map(|r| (id, r)))
             && r.1.status == Status::Suspect
         {
@@ -499,24 +529,59 @@ impl Membership {
         gossip
     }
 
+    /// Tells the requester of `f` that the target answered, and what the
+    /// requester has missed.
+    fn vouch(&mut self, f: Forward) {
+        let corrections = self.corrections(&f.doubts);
+        let gossip = self.gossip_after(corrections, Some(f.requester));
+        let digest = self.digest;
+        self.send(
+            f.requester,
+            Message::Ack {
+                heartbeat: 0,
+                seq: f.seq,
+                digest,
+                gossip,
+            },
+        );
+    }
+
+    /// What this member knows better than one with these `doubts`: the
+    /// records of the members that refuted the suspicion or the death since.
+    /// The answer to a ping brings them back, directly or through a helper,
+    /// so that a refutation also reaches those that the rumor missed.
+    fn corrections(&self, doubts: &[(WorkerId, u64)]) -> Vec<Update> {
+        doubts
+            .iter()
+            .filter_map(|&(id, incarnation)| {
+                let r = self.members.get(&id)?;
+                (r.status == Status::Alive && r.incarnation > incarnation)
+                    .then(|| self.update_of(id, r))
+            })
+            .collect()
+    }
+
     /// A message from `from` carried heartbeat `heartbeat`. A fresh one is
     /// progress: it counts for every running suspicion of another member,
     /// and it is evidence of life for `from` itself. `ack` says whether the
-    /// message is an ack, which ends its probe by itself.
-    fn heard(&mut self, from: WorkerId, heartbeat: u64, ack: bool) {
+    /// message is an ack, which ends its probe by itself. Returns whether
+    /// the heartbeat was fresh.
+    fn heard(&mut self, from: WorkerId, heartbeat: u64, ack: bool) -> bool {
         let round = self.round;
         let Some(r) = self.members.get_mut(&from) else {
-            return;
+            return false;
         };
         if !r.status.in_view() || (r.beat_at == r.incarnation && heartbeat <= r.beat) {
-            return;
+            return false;
         }
         r.beat = heartbeat;
         r.beat_at = r.incarnation;
         self.progress += 1;
         self.last_fresh = round;
+        self.recent.insert(from, round);
         self.last_heard = Some(from);
         self.unanswered = 0;
+        self.hears_nobody = false;
         // The target of a running probe made progress: it is alive, whether
         // or not its ack arrives.
         if !ack {
@@ -530,28 +595,8 @@ impl Membership {
                 self.answered(seq);
             }
         }
-        // A helper that waits on `from` for another member vouches for it.
-        let vouched: Vec<u64> = self
-            .forwards
-            .iter()
-            .filter(|(_, f)| f.target == from)
-            .map(|(&own, _)| own)
-            .collect();
-        for own in vouched {
-            let f = self.forwards.remove(&own).expect("a forward");
-            let gossip = self.gossip(Some(f.requester));
-            let digest = self.digest;
-            self.send(
-                f.requester,
-                Message::Ack {
-                    heartbeat: 0,
-                    seq: f.seq,
-                    digest,
-                    gossip,
-                },
-            );
-        }
         let q = self.config.witnesses;
+        let round = self.round;
         for (&id, s) in &mut self.suspects {
             if id == from {
                 s.restart();
@@ -561,9 +606,7 @@ impl Membership {
                 s.progress += 1;
                 s.counted = true;
             }
-            if s.witnesses.len() < q {
-                s.witnesses.insert(from);
-            }
+            s.witnessed(from, round, q);
         }
         // A suspect that talks to this member hears of its suspicion.
         if let Some(r) = self.members.get(&from)
@@ -578,5 +621,16 @@ impl Membership {
                 },
             );
         }
+        true
     }
+}
+
+/// The members that `gossip` holds suspected or dead, and at which
+/// incarnation.
+fn doubts(gossip: &[Update]) -> Vec<(WorkerId, u64)> {
+    gossip
+        .iter()
+        .filter(|u| matches!(u.status, Status::Suspect | Status::Dead))
+        .map(|u| (u.id, u.incarnation))
+        .collect()
 }

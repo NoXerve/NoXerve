@@ -12,10 +12,11 @@ use noxerve_replication::register::{RegisterReplica, Request, RequestId, Tag};
 use proptest::prelude::*;
 
 fn epoch() -> impl Strategy<Value = Epoch> {
-    (0u64..4, 1u64..4, 0u64..3).prop_map(|(number, maker, incarnation)| Epoch {
+    (0u64..4, 1u64..4, 0u64..3, 0u64..3).prop_map(|(number, maker, incarnation, op)| Epoch {
         number,
         maker,
         incarnation,
+        op,
     })
 }
 
@@ -30,7 +31,14 @@ fn epoch_request() -> impl Strategy<Value = ReplicaInput<EpochRequest>> {
         prop_oneof![
             id.clone().prop_map(|id| EpochRequest::Query { id }),
             id.clone().prop_map(|id| EpochRequest::Recover { id }),
-            (id.clone(), epoch()).prop_map(|(id, ballot)| EpochRequest::Prepare { id, ballot }),
+            (id.clone(), epoch(), 0u64..4, 1u64..4).prop_map(|(id, ballot, since, bids)| {
+                EpochRequest::Prepare {
+                    id,
+                    ballot,
+                    since,
+                    bids,
+                }
+            }),
             (id, epoch(), epoch()).prop_map(|(id, epoch, ballot)| EpochRequest::Store {
                 id,
                 epoch,

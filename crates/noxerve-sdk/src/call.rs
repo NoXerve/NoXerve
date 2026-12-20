@@ -160,7 +160,8 @@ impl<L: Law> Function<L> {
     /// the runtime library chooses by load for each attempt: the cheaper of
     /// two workers drawn from the view, by calls in flight and latency. A
     /// worker that failed costs more afterwards, so a retry or a hedge
-    /// usually goes elsewhere.
+    /// usually goes elsewhere. The host goes on to others as for
+    /// [`call_key`](Self::call_key).
     pub fn call_any(&self, args: Payload) -> Call<L> {
         self.to(To::Any, args)
     }
@@ -168,7 +169,9 @@ impl<L: Law> Function<L> {
     /// A call of this function on the other worker responsible for `key`:
     /// the first worker placement ranks for it, unless the runtime library
     /// sees that one overloaded (bounded loads), then the next in rank.
-    /// Each retry or hedge goes to the next worker of that order. This
+    /// If that worker fails or is lost, the host goes on to others, up to
+    /// three in all, where the function's law lets it run more than once.
+    /// Each retry or hedge begins with the next worker of that order. This
     /// worker is left out: it cannot call its own exports through the host.
     pub fn call_key(&self, key: impl AsRef<[u8]>, args: Payload) -> Call<L> {
         self.to(To::Key(key.as_ref().to_vec()), args)
@@ -255,8 +258,10 @@ impl<L: Law> Call<L, NoDeadline> {
 
 impl<L: Law, D: DeadlineState> Call<L, D> {
     /// After a failure that may be passing (`unavailable` or `timeout`),
-    /// tries again up to `times` more times while the deadline allows.
-    /// Only for `read-only` and `idempotent` functions.
+    /// sends it again up to `times` more times while the deadline allows.
+    /// For `call_any` and `call_key`, the host has tried up to three
+    /// workers by then, so this is for a failure that passes, such as a
+    /// group that is just starting. Only for `read-only` and `idempotent` functions.
     pub fn retry(mut self, times: u32) -> Self
     where
         L: MayRepeat,

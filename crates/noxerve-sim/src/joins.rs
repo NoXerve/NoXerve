@@ -25,6 +25,7 @@ use crate::report::{Limit, Report};
 use noxerve_membership::sim::{NetConfig, Sim, Slowness};
 use noxerve_membership::{Config, Event, Rng, Status};
 use noxerve_placement::WorkerId;
+use std::ops::Range;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,16 +178,17 @@ fn crash(seed: u64, n: u64, setting: Setting, count: u64) -> (f64, f64) {
     (rounds(first - since), rounds(sim.now() - since))
 }
 
-/// The workers of the group declared dead while they ran, healthy and slow
+/// The members that others declared dead while they ran, healthy and slow
 /// ones, when `count` newcomers join at every wrong suspicion and leave
-/// [`STAY`] rounds later; and the suspicions.
+/// [`STAY`] rounds later; and the suspicions. A member counts once, however
+/// many others declared it dead.
 fn nobody_crashes(seed: u64, n: u64, setting: Setting, count: u64) -> [u64; 3] {
     let mut sim = group(seed, n, setting);
     let mut rng = Rng::new(seed ^ 0x202);
     let before = sim.stats().clone();
     let mut seen = sim.records().len();
     let mut next = n;
-    let mut guests: Option<(std::ops::Range<WorkerId>, Duration)> = None;
+    let mut guests: Option<(Range<WorkerId>, Duration)> = None;
     let end = sim.now() + round() * WATCHED;
     while sim.now() < end {
         sim.run_for(round() / 10);
@@ -207,79 +209,97 @@ fn nobody_crashes(seed: u64, n: u64, setting: Setting, count: u64) -> [u64; 3] {
         }
     }
     let after = sim.stats();
-    let slow = after.false_deaths_of_slow - before.false_deaths_of_slow;
-    [
-        after.false_deaths - before.false_deaths - slow,
-        slow,
-        after.false_suspicions - before.false_suspicions,
-    ]
+    let mut dead = [0; 2];
+    for (id, deaths) in &after.false_deaths_of {
+        if before.false_deaths_of.get(id) != Some(deaths) {
+            dead[usize::from(sim.is_slow(*id))] += 1;
+        }
+    }
+    let suspicions = after.false_suspicions - before.false_suspicions;
+    [dead[0], dead[1], suspicions]
 }
 
 pub fn run(args: &Args, r: &mut Report) {
-    const S: &str = "joins during a suspicion";
-    let config = Config::default();
     for n in sizes(args) {
-        for count in [1, n.clamp(10, 300)] {
-            for setting in Setting::ALL {
-                let seeds = (0..runs(n, args.members())).map(|i| args.seed * 1_000 + i);
-                let name = setting.name();
-                let (mut first, mut all): (Vec<f64>, Vec<f64>) = seeds
-                    .clone()
-                    .map(|seed| crash(seed, n, setting, count))
-                    .unzip();
-                first.sort_by(f64::total_cmp);
-                all.sort_by(f64::total_cmp);
-                let middle = |v: &[f64]| v[v.len() / 2];
-                let last = |v: &[f64]| v[v.len() - 1];
-                let what = format!("{n} members, {count} join, {name}");
-                // The bound of a crash with nobody joining, for the slowest
-                // run. A lost message or a stall may cost a suspicion its
-                // confirmations.
-                let bound = match setting {
-                    Setting::Calm => Limit::AtMost(slowest_bound(&config, n)),
-                    _ => Limit::Report,
-                };
-                for (metric, value, limit) in [
-                    ("first verdict, median", middle(&first), Limit::Report),
-                    ("first verdict, slowest", last(&first), Limit::Report),
-                    ("dropped by all, median", middle(&all), Limit::Report),
-                    ("dropped by all, slowest", last(&all), bound),
-                ] {
-                    r.add(S, format!("{what}: {metric}"), value, "rounds", limit);
-                }
-                if setting == Setting::Calm {
-                    continue;
-                }
-                let mut sum = [0; 3];
-                for seed in seeds {
-                    let run = nobody_crashes(seed, n, setting, count);
-                    for (s, x) in sum.iter_mut().zip(run) {
-                        *s += x;
-                    }
-                }
-                for (metric, value) in ["healthy declared dead", "slow declared dead", "suspicions"]
-                    .into_iter()
-                    .zip(sum)
-                {
-                    let metric = format!("{what}, nobody crashed: {metric}");
-                    // Starved members are not told from crashed ones for
-                    // sure; all others are. With 10% loss that is measured
-                    // up to 1,000 members only: of 3,000, one or two are
-                    // declared dead in 200 rounds.
-                    let sure = match setting {
-                        Setting::Starved => false,
-                        Setting::Lossy => n <= 1_000,
-                        _ => true,
-                    };
-                    let dead = metric.ends_with("dead") && sure;
-                    let limit = if dead {
-                        Limit::AtMost(0.0)
-                    } else {
-                        Limit::Report
-                    };
-                    r.add(S, metric, value as f64, "", limit);
+        for setting in Setting::ALL {
+            let first = args.seed * 1_000;
+            let seeds = first..first + runs(n, args.members());
+            let many = n.clamp(10, 300);
+            for count in [1, many] {
+                after_a_crash(r, n, setting, count, seeds.clone());
+            }
+            if setting != Setting::Calm {
+                for count in [0, 1, many] {
+                    wrong_verdicts(r, n, setting, count, seeds.clone());
                 }
             }
         }
+    }
+}
+
+const S: &str = "joins during a suspicion";
+
+/// Reports how long the verdict on a crashed member takes.
+fn after_a_crash(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Range<u64>) {
+    let (mut first, mut all): (Vec<f64>, Vec<f64>) =
+        seeds.map(|seed| crash(seed, n, setting, count)).unzip();
+    first.sort_by(f64::total_cmp);
+    all.sort_by(f64::total_cmp);
+    let middle = |v: &[f64]| v[v.len() / 2];
+    let last = |v: &[f64]| v[v.len() - 1];
+    let what = format!("{n} members, {count} join, {}", setting.name());
+    // The bound of a crash with nobody joining, for the slowest run. A lost
+    // message or a stall may cost a suspicion its confirmations.
+    let bound = match setting {
+        Setting::Calm => Limit::AtMost(slowest_bound(&Config::default(), n)),
+        _ => Limit::Report,
+    };
+    for (metric, value, limit) in [
+        ("first verdict, median", middle(&first), Limit::Report),
+        ("first verdict, slowest", last(&first), Limit::Report),
+        ("dropped by all, median", middle(&all), Limit::Report),
+        ("dropped by all, slowest", last(&all), bound),
+    ] {
+        r.add(S, format!("{what}: {metric}"), value, "rounds", limit);
+    }
+}
+
+/// Reports the members that were declared dead while they ran.
+fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Range<u64>) {
+    let mut sum = [0; 3];
+    let watched = n * (seeds.end - seeds.start);
+    for seed in seeds {
+        let run = nobody_crashes(seed, n, setting, count);
+        for (s, x) in sum.iter_mut().zip(run) {
+            *s += x;
+        }
+    }
+    let what = format!("{n} members, {count} join, {}", setting.name());
+    for (metric, value) in ["healthy declared dead", "slow declared dead", "suspicions"]
+        .into_iter()
+        .zip(sum)
+    {
+        let limit = match metric {
+            "healthy declared dead" => Limit::AtMost(0.0),
+            // Starved members are not told from crashed ones for sure. A
+            // few of the members watched are declared dead in 200 rounds;
+            // more in a larger group, where a member hears of a refutation
+            // later.
+            // Above 1,000 members with nobody joining it is not met yet:
+            // 58.6 ± 1.6 of 3,000 in 200 rounds, measured over 16 runs
+            // (#158, #147). Reported until then, so that nobody takes it
+            // for met.
+            "slow declared dead" if setting == Setting::Starved && n > 1_000 && count == 0 => {
+                Limit::Report
+            }
+            "slow declared dead" if setting == Setting::Starved => {
+                let one_in = if n <= 1_000 { 100 } else { 50 };
+                Limit::AtMost((watched / one_in) as f64)
+            }
+            "slow declared dead" => Limit::AtMost(0.0),
+            _ => Limit::Report,
+        };
+        let metric = format!("{what}, nobody crashed: {metric}");
+        r.add(S, metric, value as f64, "", limit);
     }
 }

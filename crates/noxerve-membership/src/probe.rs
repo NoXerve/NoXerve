@@ -28,6 +28,8 @@ pub(super) struct Probe {
     pub(super) sent: u64,
     /// The round at which the direct phase ends.
     due: u64,
+    /// This member waits for an answer of the target.
+    waited: bool,
     pub(super) indirect: Option<Indirect>,
 }
 
@@ -46,7 +48,7 @@ pub(super) struct Indirect {
     give_up: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Forward {
     pub(super) requester: WorkerId,
     pub(super) seq: u64,
@@ -54,6 +56,9 @@ pub(super) struct Forward {
     /// The round the `PingReq` arrived.
     pub(super) received: u64,
     pub(super) nacked: bool,
+    /// The members that the requester holds suspected or dead, with their
+    /// incarnations.
+    pub(super) doubts: Vec<(WorkerId, u64)>,
 }
 
 /// A shuffled round-robin list of probe targets: each member in it is
@@ -132,9 +137,11 @@ impl Membership {
     /// The direct phase of probe `seq` ended without an ack: asks helpers
     /// to probe the target, or, with nobody to ask, counts a direct miss.
     fn escalate(&mut self, seq: u64) {
-        let Some((target, sent)) = self.probes.get(&seq).map(|p| (p.target, p.sent)) else {
+        let Some(p) = self.probes.get(&seq) else {
             return;
         };
+        let (target, sent, waited) = (p.target, p.sent, p.waited);
+        self.hears_nobody |= self.last_fresh < sent;
         let addr = self.members.get(&target).map(|r| r.addr.clone());
         let Some(target_addr) = addr else {
             self.probes.remove(&seq);
@@ -144,6 +151,9 @@ impl Membership {
         // For a check, one helper more than have to answer.
         let k = check.map_or(0, |(need, _)| need + 1);
         let k = k.max(self.config.indirect_checks);
+        // Many may be gone with the target, and helpers among them do not
+        // answer. Who waits asks twice as many, so as not to ask again.
+        let k = if waited { 2 * k } else { k };
         let arrivals = check.map_or(u64::MAX, |(_, arrivals)| arrivals);
         let helpers = self.pick_helpers(k, self.config.controls, target, arrivals);
         if check.is_some_and(|(need, _)| helpers.len() < need) && self.others_to_hear() {
@@ -187,7 +197,14 @@ impl Membership {
         }
         let mut vouching = BTreeSet::new();
         for &helper in helpers.iter().chain(&besides) {
-            let gossip = self.gossip(Some(helper));
+            // A target that this member suspects comes first, so that the
+            // answer brings back its refutation.
+            let suspicion = self
+                .members
+                .get(&target)
+                .filter(|r| r.status == Status::Suspect)
+                .map(|r| self.update_of(target, r));
+            let gossip = self.gossip_after(suspicion.into_iter().collect(), Some(helper));
             self.send(
                 helper,
                 Message::PingReq {
@@ -278,18 +295,21 @@ impl Membership {
     /// when it is due. A member is never probed twice at once.
     pub(super) fn start_probes(&mut self) {
         if let Some(target) = self.next_urgent().or_else(|| self.next_confirm()) {
-            self.probe(target);
+            self.probe(target, false);
         }
         if self.round >= self.next_probe {
             self.next_probe = self.round + 1 + u64::from(self.health);
             if let Some(target) = self.next_target() {
-                self.probe(target);
+                self.probe(target, false);
             }
         }
     }
 
-    fn probe(&mut self, target: WorkerId) {
-        if self.probes.values().any(|p| p.target == target) {
+    /// Probes `target`, unless a probe of it runs; `waited` when this
+    /// member waits for an answer of it.
+    pub(super) fn probe(&mut self, target: WorkerId, waited: bool) {
+        if let Some(p) = self.probes.values_mut().find(|p| p.target == target) {
+            p.waited |= waited;
             return;
         }
         let seq = self.next_seq();
@@ -312,6 +332,7 @@ impl Membership {
                 target,
                 sent: self.round,
                 due: self.round + u64::from(rounds),
+                waited,
                 indirect: None,
             },
         );

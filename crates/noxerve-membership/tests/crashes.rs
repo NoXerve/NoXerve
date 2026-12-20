@@ -115,3 +115,60 @@ fn a_member_cut_off_declares_nobody_dead() {
         }
     }
 }
+
+/// The rounds from a crash until a member that waits for an answer of the
+/// one that crashed suspects it, and until every member does: when that one
+/// crashes alone, and when a sixth of the group crashes with it. The news
+/// takes longer to come round in a larger group; a member that checks on the
+/// one it waits for does not depend on it. NOXERVE_MEMBERS sets the largest
+/// group.
+#[test]
+fn who_waits_for_a_crashed_member_suspects_it_as_soon_in_any_group() {
+    let largest = std::env::var("NOXERVE_MEMBERS").ok();
+    let largest: u64 = largest.map_or(300, |n| n.parse().expect("a number"));
+    let alone = [(3, 1, 20), (30, 1, 20), (largest, 1, 5)];
+    for (n, lost, seeds) in alone
+        .into_iter()
+        .chain([(30, 5, 100), (largest, largest / 6, 5)])
+    {
+        let (mut waits, mut spreads) = (Vec::new(), Vec::new());
+        for seed in 0..seeds {
+            let mut sim = group(seed, n);
+            let (crashed, round) = (sim.now(), sim.round());
+            for id in 1..=lost {
+                sim.crash(id);
+            }
+            let up = |&id: &u64| !(1..=lost).contains(&id);
+            let mut waited = None;
+            let spread = loop {
+                sim.run_for(round / 10);
+                let rounds = sim.rounds(sim.now() - crashed);
+                let knows = |id| sim.member(id).suspects().any(|w| w == 1);
+                if waited.is_none() && knows(0) {
+                    waited = Some(rounds);
+                }
+                if (0..n).filter(up).all(knows) || sim.all_dropped(1) {
+                    break rounds;
+                }
+                assert!(rounds < f64::from(LIMIT), "{n} members, seed {seed}");
+                // It has waited for a whole round of its own.
+                if rounds >= 2.0 && waited.is_none() {
+                    sim.check_on(0, 1);
+                }
+            };
+            waits.push(waited.expect("the one that waits suspects it"));
+            spreads.push(spread);
+        }
+        waits.sort_by(f64::total_cmp);
+        spreads.sort_by(f64::total_cmp);
+        let most = waits[waits.len() - 1];
+        eprintln!(
+            "{n} members, {lost} lost: who waits suspects it after {:.1} rounds, at most \
+             {most:.1}; everyone after {:.1}, at most {:.1}",
+            waits[waits.len() / 2],
+            spreads[spreads.len() / 2],
+            spreads[spreads.len() - 1],
+        );
+        assert!(most <= 6.0, "{n} members: {most:.1} rounds");
+    }
+}

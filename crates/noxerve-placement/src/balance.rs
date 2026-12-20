@@ -335,11 +335,8 @@ impl Loads {
     pub fn end(&mut self, worker: WorkerId, now: Duration, took: Duration, ok: bool) {
         let tau = self.config.decay.as_nanos().max(1) as f64;
         let penalty = self.config.penalty;
+        self.abandon(worker);
         let peer = self.peers.entry(worker).or_default();
-        peer.in_flight = peer.in_flight.saturating_sub(1);
-        if peer.in_flight == 0 {
-            self.busy.remove(&worker);
-        }
         let sample = if ok { took } else { took.max(penalty) }.as_nanos() as f64;
         let current = decayed(peer, now, tau);
         peer.latency = Some(match current {
@@ -350,6 +347,16 @@ impl Loads {
             _ => sample,
         });
         peer.stamp = peer.stamp.max(now);
+    }
+
+    /// Nobody waits any more for a call to `worker` that started: it is no
+    /// longer in flight, and gives no sample.
+    pub fn abandon(&mut self, worker: WorkerId) {
+        let peer = self.peers.entry(worker).or_default();
+        peer.in_flight = peer.in_flight.saturating_sub(1);
+        if peer.in_flight == 0 {
+            self.busy.remove(&worker);
+        }
     }
 
     /// The calls in flight to `worker`.

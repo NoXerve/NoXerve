@@ -1,5 +1,7 @@
-//! Contention between rounds of Paxos, for the rungs that run them: the
-//! [`register`](crate::register) and the [`epoch`](crate::epoch) counter.
+//! Contention between the rounds of Paxos that the
+//! [`register`](crate::register) runs. The [`epoch`](crate::epoch) counter,
+//! whose numbers count its operations, orders its own by how long they have
+//! contended.
 //!
 //! Two proposers whose rounds reject each other could outbid each other for
 //! ever. They do not: proposers are ranked (by the ranking the caller gives,

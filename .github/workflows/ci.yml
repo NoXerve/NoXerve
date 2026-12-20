@@ -458,6 +458,13 @@ jobs:
           --summaries target/gungraun --baseline crates/noxerve-bench/baseline.json
           --threshold 5 --markdown "$GITHUB_STEP_SUMMARY"
           --write bench-baseline.json --rust "$(rustc --version)"
+      # Counts at several sizes of the group, held to the growth that each
+      # workload declares (crates/noxerve-bench/src/instructions.rs).
+      - name: Hold the counts to their growth
+        if: ${{ !cancelled() && hashFiles('bench-baseline.json') != '' }}
+        run: >
+          cargo run --release --locked -q -p noxerve-bench --bin bench-costs --
+          --instructions bench-baseline.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

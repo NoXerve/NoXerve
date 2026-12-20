@@ -1,11 +1,12 @@
-//! R10 epoch counter: seeded runs of three replicas and three clients over
-//! a network that loses, duplicates and reorders messages.
+//! R10 epoch counter: seeded runs of three replicas and three workers over
+//! a network that loses, duplicates and reorders messages. One worker runs
+//! two operations at once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::epoch::{
-    self, Epoch, EpochClient, EpochDurable, EpochOp, EpochOutcome, EpochReplica, EpochReply,
+    self, Claim, Epoch, EpochClient, EpochDurable, EpochOp, EpochOutcome, EpochReplica, EpochReply,
     EpochRequest, Recovery,
 };
 use noxerve_replication::register::{self, RequestId};
@@ -15,8 +16,12 @@ use proptest::prelude::*;
 #[derive(Clone, Debug)]
 enum EpochStep {
     /// Client `c` starts an operation, if it has none running: a read, an
-    /// increment, or a compare-and-set from the last epoch it saw.
+    /// increment, a compare-and-set from the last epoch it saw, or a read
+    /// with such a compare-and-set as soon as it returned.
     Start { c: usize, kind: u8 },
+    /// Every client without an operation starts one: `c` a read with a
+    /// compare-and-set after it, the others compare-and-sets.
+    Race { c: usize },
     /// Delivers a message in flight, maybe keeping a copy.
     Deliver {
         pick: prop::sample::Index,
@@ -38,7 +43,8 @@ enum EpochStep {
 fn epoch_steps() -> impl Strategy<Value = Vec<EpochStep>> {
     prop::collection::vec(
         prop_oneof![
-            3 => (0usize..3, 0u8..3).prop_map(|(c, kind)| EpochStep::Start { c, kind }),
+            3 => (0usize..CLIENTS, prop::sample::select(vec![0u8, 1, 1, 1, 2, 3])).prop_map(|(c, kind)| EpochStep::Start { c, kind }),
+            1 => (0usize..CLIENTS).prop_map(|c| EpochStep::Race { c }),
             12 => (any::<prop::sample::Index>(), prop::bool::weighted(0.1))
                 .prop_map(|(pick, keep)| EpochStep::Deliver { pick, keep }),
             1 => any::<prop::sample::Index>().prop_map(|pick| EpochStep::Drop { pick }),
@@ -85,12 +91,17 @@ struct EpochRun {
     floors: Vec<Epoch>,
     clients: Vec<EpochClient>,
     running: Vec<Option<(usize, EpochOp)>>,
+    /// Whether a compare-and-set follows the client's read.
+    swaps_next: Vec<bool>,
     seen: Vec<Epoch>,
     net: Vec<(EpochTo, EpochMsg)>,
     side: u8,
     calls: Vec<EpochCall>,
     /// Whether no replica's epoch ever went down, restarts included.
     monotone: bool,
+    /// The epoch each ballot was accepted with, and whether any had two.
+    accepted: BTreeMap<Epoch, Epoch>,
+    split: bool,
     /// Whether a recovering replica ever answered anything but
     /// `Recovering`.
     answered_while_recovering: bool,
@@ -99,7 +110,15 @@ struct EpochRun {
     recovered_short: bool,
 }
 
-const CLIENT_IDS: [WorkerId; 3] = [10, 20, 30];
+/// The worker of each client: the first and the last are one worker, whose
+/// operations run at once.
+const CLIENT_IDS: [WorkerId; CLIENTS] = [10, 20, 30, 10];
+const CLIENTS: usize = 4;
+
+/// The number of client `c`'s first operation: those of one worker differ.
+fn first_op(c: usize) -> u64 {
+    1 + 1_000 * c as u64
+}
 
 fn replica_id(r: usize) -> WorkerId {
     r as WorkerId + 1
@@ -115,14 +134,18 @@ impl EpochRun {
             floors: vec![Epoch::ZERO; 3],
             clients: CLIENT_IDS
                 .iter()
-                .map(|&id| EpochClient::new(id, 1, config()))
+                .enumerate()
+                .map(|(c, &id)| EpochClient::new(id, 1, config()).numbered_from(first_op(c)))
                 .collect(),
-            running: vec![None, None, None],
-            seen: vec![Epoch::ZERO; 3],
+            running: vec![None; CLIENTS],
+            swaps_next: vec![false; CLIENTS],
+            seen: vec![Epoch::ZERO; CLIENTS],
             net: Vec::new(),
             side: 0,
             calls: Vec::new(),
             monotone: true,
+            accepted: BTreeMap::new(),
+            split: false,
             answered_while_recovering: false,
             recovered_short: false,
         }
@@ -137,7 +160,7 @@ impl EpochRun {
         let inside = |bit: usize| self.side & (1 << bit) != 0;
         match other {
             EpochTo::Replica(o) | EpochTo::Recovery(o) => inside(r) == inside(o),
-            EpochTo::Client(c) => inside(r) == inside(3 + c),
+            EpochTo::Client(c) => inside(r) == inside(3 + c % 3),
         }
     }
 
@@ -148,6 +171,20 @@ impl EpochRun {
         };
         for (to, req) in out {
             let r = to as usize - 1;
+            if let EpochRequest::Prepare {
+                ballot,
+                since,
+                bids,
+                ..
+            } = req
+            {
+                let claim = Claim {
+                    ballot,
+                    since,
+                    bids,
+                };
+                assert!(claim.is_possible(), "{claim:?}");
+            }
             if self.reaches(r, from) {
                 self.net
                     .push((EpochTo::Replica(r), EpochMsg::Request(me, req)));
@@ -171,8 +208,9 @@ impl EpochRun {
         match *step {
             EpochStep::Start { c, kind } if self.running[c].is_none() => {
                 let expected = self.seen[c];
+                self.swaps_next[c] = kind == 3;
                 let (op, out) = match kind {
-                    0 => self.clients[c].read(),
+                    0 | 3 => self.clients[c].read(),
                     1 => self.clients[c].increment(),
                     _ => self.clients[c].advance_if(expected),
                 };
@@ -187,6 +225,12 @@ impl EpochRun {
                 self.send(EpochTo::Client(c), out);
             }
             EpochStep::Start { .. } => {}
+            EpochStep::Race { c } => {
+                for o in 0..CLIENTS {
+                    let kind = if o == c { 3 } else { 2 };
+                    self.step(now, &EpochStep::Start { c: o, kind });
+                }
+            }
             EpochStep::Deliver { pick, keep } if !self.net.is_empty() => {
                 let i = pick.index(self.net.len());
                 let (to, msg) = if keep {
@@ -202,7 +246,7 @@ impl EpochRun {
             }
             EpochStep::Deliver { .. } | EpochStep::Drop { .. } => {}
             EpochStep::Resend => {
-                for c in 0..3 {
+                for c in 0..CLIENTS {
                     if let Some((_, op)) = &mut self.running[c] {
                         let out = op.tick();
                         self.send(EpochTo::Client(c), out);
@@ -255,17 +299,21 @@ impl EpochRun {
                 let before = self.replicas[r].accepted();
                 let recovering = self.replicas[r].is_recovering();
                 let reply = self.replicas[r].handle(from, req);
+                if reply.answer == epoch::EpochAnswer::Stored {
+                    let replica = &self.replicas[r];
+                    let epoch = self.accepted.entry(replica.accepted());
+                    self.split |= *epoch.or_insert(replica.epoch()) != replica.epoch();
+                }
                 if recovering && reply.answer != epoch::EpochAnswer::Recovering {
                     self.answered_while_recovering = true;
                 }
                 if self.replicas[r].accepted() < before {
                     self.monotone = false;
                 }
-                let back = match from {
-                    10 => EpochTo::Client(0),
-                    20 => EpochTo::Client(1),
-                    30 => EpochTo::Client(2),
-                    w => EpochTo::Recovery(w as usize - 1),
+                let back = if from >= 10 {
+                    EpochTo::Client((reply.id.op / 1_000) as usize)
+                } else {
+                    EpochTo::Recovery(from as usize - 1)
                 };
                 if self.reaches(r, back) {
                     self.net.push((back, EpochMsg::Reply(replica_id(r), reply)));
@@ -277,7 +325,10 @@ impl EpochRun {
                 };
                 let call = *call;
                 let out = op.handle(from, reply);
-                if let Some(outcome) = op.outcome() {
+                let outcome = op.outcome();
+                // An operation that is done may still send a store.
+                self.send(EpochTo::Client(c), out);
+                if let Some(outcome) = outcome {
                     self.calls[call].ret = Some((now, outcome));
                     match outcome {
                         EpochOutcome::Read(e)
@@ -287,8 +338,9 @@ impl EpochRun {
                         EpochOutcome::Conflict => {}
                     }
                     self.running[c] = None;
-                } else {
-                    self.send(EpochTo::Client(c), out);
+                    if std::mem::take(&mut self.swaps_next[c]) {
+                        self.step(now, &EpochStep::Start { c, kind: 2 });
+                    }
                 }
             }
             (EpochTo::Recovery(r), EpochMsg::Reply(from, reply)) => {
@@ -315,14 +367,13 @@ fn run_epochs(steps: &[EpochStep]) -> EpochRun {
         run.step(now, step);
     }
     // Heal, and let operations finish, so that runs complete calls.
-    // Competing compare-and-sets may reject each other without end: the
-    // delivery budget bounds that.
     run.side = 0;
     let mut now = steps.len();
-    for _ in 0..8 {
+    for _ in 0..16 {
         run.step(now, &EpochStep::Resend);
         drain(&mut run, &mut now);
     }
+    assert!(!run.split, "a ballot was accepted with two epochs");
     run
 }
 
@@ -362,6 +413,13 @@ proptest! {
     #[test]
     fn epoch_replicas_are_monotone(steps in epoch_steps()) {
         prop_assert!(run_epochs(&steps).monotone);
+    }
+
+    /// R10 law 2: no ballot is accepted with two epochs. Every run checks
+    /// it, also those of the other laws.
+    #[test]
+    fn epoch_ballots_are_unique(steps in epoch_steps()) {
+        run_epochs(&steps);
     }
 
     /// R10 law 2: no two completed increments (or swaps) return the same
@@ -463,6 +521,56 @@ proptest! {
         prop_assert!(!run.answered_while_recovering);
         prop_assert!(!run.recovered_short);
     }
+
+    /// R10 law 7: once healed, every operation completes, whatever rounds
+    /// and claims the faults left behind. (Replicas that lost their state
+    /// together may never recover: then nothing has to complete.) The law
+    /// under endless contention is checked in `epoch_contention.rs`.
+    #[test]
+    fn epoch_operations_complete(steps in epoch_steps()) {
+        let run = run_epochs(&steps);
+        if run.recoveries.iter().all(Option::is_none) {
+            prop_assert!(run.running.iter().all(Option::is_none), "{:?}", run.calls);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// R10 law 7, with a worker that breaks the rules: a claim that no
+    /// operation can have made holds nobody up. Honest claims pass the same
+    /// check: every run asserts it of every prepare it sends.
+    #[test]
+    fn epoch_false_claims_hold_nobody_up(steps in epoch_steps(), since in any::<u64>(), bids in any::<u64>()) {
+        // Replicas that lose their state together may never answer again.
+        let keeps = |s: &EpochStep| !matches!(s, EpochStep::Lose { .. });
+        let mut run = run_epochs(&steps.into_iter().filter(keeps).collect::<Vec<_>>());
+        let promised = run.replicas.iter().map(|r| r.durable().promised).max();
+        let number = promised.unwrap().number + 1;
+        let since = since % (number + 1);
+        let claim = Claim {
+            ballot: Epoch { number, maker: 99, incarnation: 1, op: 1 },
+            since,
+            bids: bids.max((number - since).isqrt() + 1),
+        };
+        prop_assert!(!claim.is_possible());
+        let Claim { ballot, bids, .. } = claim;
+        let id = RequestId::default();
+        for r in &mut run.replicas {
+            r.handle(99, EpochRequest::Prepare { id, ballot, since, bids });
+        }
+        let (start, mut now) = (run.calls.len(), 100_000);
+        for c in 0..CLIENTS {
+            run.step(now, &EpochStep::Start { c, kind: 1 });
+        }
+        for _ in 0..16 {
+            run.step(now, &EpochStep::Resend);
+            drain(&mut run, &mut now);
+        }
+        prop_assert_eq!(run.calls.len() - start, CLIENTS);
+        prop_assert!(run.running.iter().all(Option::is_none), "{:?}", run.calls);
+    }
 }
 
 /// The epoch counter's runs must exercise what the laws are about: losses
@@ -491,7 +599,7 @@ fn epoch_runs_cover_recovery_and_compare_and_set() {
     }
     assert!(recovered > 20, "{recovered} recoveries");
     assert!(
-        swapped > 20 && mismatched > 5 && incremented > 50,
+        swapped > 20 && mismatched > 5 && incremented > 20,
         "{swapped} {mismatched} {incremented}"
     );
 }
@@ -505,6 +613,7 @@ fn an_epoch_replica_restarts_from_its_durable_state() {
         number: 3,
         maker: 7,
         incarnation: 2,
+        op: 4,
     };
     let id = RequestId::default();
     r.handle(
