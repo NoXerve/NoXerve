@@ -19,6 +19,10 @@
 //!   the next message of any link may arrive next. A voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
 //!   that changed it. Membership's heartbeat comes to each candidate
 //!   [`WaitsModel::beats`] times, at any moment.
+//! - **Ranks.** A candidate's rank is its place in its own view. Views
+//!   that change may turn the ranks of 20 and 30 around, up to
+//!   [`WaitsModel::reranks`] times, at any moment
+//!   ([`HoldCandidate::set_rank`]); the voters' order stays.
 //!
 //! # Properties
 //!
@@ -26,7 +30,9 @@
 //!   reaches a quorum of voters, a candidate gets the hold;
 //! - always: the members send at most [`BOUND`] messages in a run;
 //! - always: no two candidates hold at once;
-//! - sometimes: a candidate gets the hold.
+//! - sometimes: a candidate gets the hold;
+//! - sometimes: a waiting candidate makes way for a better-ranked claim,
+//!   and 20 and 30 make way for each other, across a turn of their ranks.
 //!
 //! The bug planted as `keeps-waiting` (crates/noxerve-check/plants.py)
 //! takes the withdrawal rule away: a candidate asks and waits whatever its
@@ -75,8 +81,12 @@ pub struct World {
     links: BTreeMap<(WorkerId, WorkerId), VecDeque<Msg>>,
     /// Messages sent so far.
     pub sent: u32,
-    /// How often a candidate made way while it waited, up to two.
-    pub made_way: u8,
+    /// Which candidates made way while they waited, and for whom: bit
+    /// `3c + t` when candidate `c` made way for candidate `t`, both counted
+    /// from 0.
+    pub made_way: u16,
+    /// Turns of the ranks of 20 and 30 left.
+    reranks: u8,
 }
 
 impl World {
@@ -109,6 +119,8 @@ pub enum Action {
     Dead(WorkerId),
     /// Membership's heartbeat comes to a candidate.
     Heartbeat(WorkerId),
+    /// The ranks of 20 and 30 turn around.
+    Rerank,
 }
 
 /// The model: which links are up, and how many heartbeats come.
@@ -118,6 +130,8 @@ pub struct WaitsModel {
     pub reach: BTreeSet<(WorkerId, WorkerId)>,
     /// Heartbeats per candidate.
     pub beats: u8,
+    /// How often the ranks of 20 and 30 may turn around.
+    pub reranks: u8,
 }
 
 impl WaitsModel {
@@ -126,7 +140,11 @@ impl WaitsModel {
         let reach = (reach.iter())
             .flat_map(|&(c, vs)| vs.iter().map(move |&v| (c, v)))
             .collect();
-        Self { reach, beats: 0 }
+        Self {
+            reach,
+            beats: 0,
+            reranks: 0,
+        }
     }
 
     /// Reach pattern `bits`: bit `3c + v` set when candidate `c` reaches
@@ -136,7 +154,11 @@ impl WaitsModel {
             .filter(|i| bits & (1 << i) != 0)
             .map(|i| (CANDIDATES[i / 3], VOTERS[i % 3]))
             .collect();
-        Self { reach, beats: 0 }
+        Self {
+            reach,
+            beats: 0,
+            reranks: 0,
+        }
     }
 
     fn config() -> HoldConfig {
@@ -239,7 +261,8 @@ impl WaitsModel {
                 let releases = (out.iter())
                     .any(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. })));
                 if waited && releases {
-                    w.made_way = (w.made_way + 1).min(2);
+                    let claimer = Self::index(from).expect("a candidate");
+                    w.made_way |= 1 << (3 * c + claimer);
                 }
                 Self::outputs(w, c, out);
             }
@@ -292,6 +315,7 @@ impl Model for WaitsModel {
             links: BTreeMap::new(),
             sent: 0,
             made_way: 0,
+            reranks: self.reranks,
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -313,6 +337,9 @@ impl Model for WaitsModel {
                 actions.push(Action::Heartbeat(c));
             }
         }
+        if w.reranks > 0 {
+            actions.push(Action::Rerank);
+        }
     }
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
@@ -331,6 +358,14 @@ impl Model for WaitsModel {
                 let v = VOTERS.iter().position(|&v| v == id)?;
                 w.voters[v].verdict(DEAD, Verdict::Dead);
                 self.due(&mut w, v);
+            }
+            Action::Rerank => {
+                w.reranks -= 1;
+                let (a, b) = (w.candidates[1].rank(), w.candidates[2].rank());
+                let out = w.candidates[1].set_rank(b);
+                Self::outputs(&mut w, 1, out);
+                let out = w.candidates[2].set_rank(a);
+                Self::outputs(&mut w, 2, out);
             }
             Action::Heartbeat(id) => {
                 let c = Self::index(id)?;
@@ -366,12 +401,12 @@ impl Model for WaitsModel {
             }),
             Property::sometimes(
                 "a waiting candidate makes way for a better-ranked claim",
-                |_, w: &World| w.made_way >= 1,
+                |_, w: &World| w.made_way != 0,
             ),
-            Property::sometimes(
-                "waiting candidates make way twice in one run",
-                |_, w: &World| w.made_way >= 2,
-            ),
+            Property::sometimes("20 and 30 make way for each other", |_, w: &World| {
+                // 20 for 30, and 30 for 20.
+                w.made_way & (1 << 5) != 0 && w.made_way & (1 << 7) != 0
+            }),
         ]
     }
 }

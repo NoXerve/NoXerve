@@ -19,9 +19,6 @@ fn threads() -> usize {
 /// 20 and 30 reach voters 1 and 2; 10 reaches none, and never asks.
 const TWO_MAKE_WAY: u16 = 0b0_1101_1000;
 
-/// Every candidate reaches every voter.
-const ALL_MAKE_WAY: u16 = 0b1_1111_1111;
-
 /// The stall of the planted bug: 10 reaches voter 1, 20 voter 2, and 30
 /// voters 2 and 3.
 fn stall() -> WaitsModel {
@@ -81,17 +78,18 @@ fn candidates_that_cannot_win_make_way() {
     holds(&stall());
 }
 
-/// Waiting candidates make way for better-ranked claims, and the members
-/// still send no more than the bound: making way goes only to a better
-/// rank, so it never comes back. With two candidates that both reach two
-/// voters, the worse one makes way; with three that reach every voter, two
-/// make way in one run.
+/// A waiting candidate that voters name holder of an epoch kept for it
+/// makes way for a better-ranked claim, and the members still send no more
+/// than the bound. 20 and 30 reach voters 1 and 2; 10 reaches none and
+/// never asks. As views change, their ranks may turn around once: each
+/// may then make way for the other, once per turn, and never more.
 #[test]
 fn waiting_candidates_make_way_within_the_bound() {
     const ONCE: &str = "a waiting candidate makes way for a better-ranked claim";
-    const TWICE: &str = "waiting candidates make way twice in one run";
-    for (bits, sometimes) in [(TWO_MAKE_WAY, ONCE), (ALL_MAKE_WAY, TWICE)] {
-        let m = WaitsModel::pattern(bits);
+    const BOTH: &str = "20 and 30 make way for each other";
+    for (reranks, sometimes) in [(0, ONCE), (1, BOTH)] {
+        let mut m = WaitsModel::pattern(TWO_MAKE_WAY);
+        m.reranks = reranks;
         let start = Instant::now();
         let most = Arc::new(AtomicU32::new(0));
         let seen = most.clone();
@@ -103,7 +101,7 @@ fn waiting_candidates_make_way_within_the_bound() {
             .spawn_dfs()
             .join();
         eprintln!(
-            "{:?}: {} states, at most {} messages, {:.1?}",
+            "{:?}, {reranks} turns of rank: {} states, at most {} messages, {:.1?}",
             m.reach,
             c.unique_state_count(),
             most.load(Ordering::Relaxed),
@@ -114,7 +112,7 @@ fn waiting_candidates_make_way_within_the_bound() {
                 for (state, action) in path.clone().into_vec() {
                     eprintln!("{}ACTION {action:?}", state.in_flight());
                 }
-                panic!("{name}: {:?}", m.reach);
+                panic!("{name}: {:?}, {reranks} turns", m.reach);
             }
         }
         let path = c
