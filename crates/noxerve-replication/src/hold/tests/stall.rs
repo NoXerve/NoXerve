@@ -144,3 +144,62 @@ fn a_voter_back_during_a_release_counts_for_the_next_attempt() {
     w.run(20, out);
     assert_eq!(w.holders(), vec![(20, token(2))]);
 }
+
+/// A voter is back before its request of the round under way is known not
+/// to have reached it: that request went before, and the voter is asked
+/// again, once for each time it is back.
+#[test]
+fn a_request_that_went_before_the_voter_was_back_is_sent_again() {
+    let mut w = World::new(&[(20, 1)]);
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    let out = c.resume();
+    let Some(Output::Request(_, request)) = out.first() else {
+        panic!("20 asks");
+    };
+    let round = request.round();
+    assert!(c.voter_back(3).is_empty(), "its request is on its way");
+    let again = c.unreachable(3, round);
+    assert!(
+        matches!(
+            again.as_slice(),
+            [Output::Request(3, HoldRequest::PreVote { .. })]
+        ),
+        "{again:?}"
+    );
+    let out = c.unreachable(3, round);
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::Request(3, _))),
+        "{out:?}"
+    );
+}
+
+/// A request did not reach voter 3, which answered the round all the same,
+/// by another request: after the attempt, which voter 1 ends out of reach,
+/// voter 3 counts in reach, and the next attempt asks it.
+#[test]
+fn a_voter_that_answered_counts_in_reach_after_the_attempt() {
+    let mut w = World::new(&[(20, 1)]);
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    let out = c.resume();
+    let Some(Output::Request(_, request)) = out.first() else {
+        panic!("20 asks");
+    };
+    let round = request.round();
+    let refused = |v| {
+        let reply = HoldReply::PreVote {
+            round,
+            refusal: Some(Refusal::Held { holder: 30 }),
+            highest: Stamp::default(),
+        };
+        sign(v, 20, reply)
+    };
+    c.unreachable(3, round);
+    c.handle(3, refused(3));
+    // The attempt ends, and the next one starts at once.
+    let out = c.unreachable(1, round);
+    assert_eq!(c.unreached, BTreeSet::from([1]));
+    let asked = |o: &Output| matches!(o, Output::Request(3, HoldRequest::PreVote { round: r, .. }) if *r > round);
+    assert!(out.iter().any(asked), "{out:?}");
+}

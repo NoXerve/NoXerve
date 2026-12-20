@@ -936,6 +936,10 @@ struct Round {
     no: BTreeSet<WorkerId>,
     /// Voters that a request of this round did not reach.
     lost: BTreeSet<WorkerId>,
+    /// Voters that came back before they answered this round: a request
+    /// that did not reach one may have gone before it was back, and it is
+    /// asked once more, once for each time it is back.
+    backed: BTreeSet<WorkerId>,
     /// Members that voters named as holders in refusals, each with the
     /// newest epoch a voter that named it keeps for it.
     held_by: BTreeMap<WorkerId, Stamp>,
@@ -954,6 +958,7 @@ impl Round {
             waits: BTreeSet::new(),
             no: BTreeSet::new(),
             lost: BTreeSet::new(),
+            backed: BTreeSet::new(),
             held_by: BTreeMap::new(),
             mine: BTreeSet::new(),
             votes: Vec::new(),
@@ -1425,7 +1430,15 @@ impl HoldCandidate {
             }
         };
         self.stalled = stalled;
-        self.unreached.clone_from(&round.lost);
+        // A voter that answered this round is in reach, whatever request
+        // of it did not reach the voter before.
+        let answered = |v: &&WorkerId| round.answered(**v) || round.waits.contains(*v);
+        self.unreached = round
+            .lost
+            .iter()
+            .filter(|v| !answered(v))
+            .copied()
+            .collect();
         let mut out = self.withdraw_at(round.id);
         // A pre-vote told each holder named when it first was; a grant
         // round that voters refused tells them now.

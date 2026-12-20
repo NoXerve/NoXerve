@@ -127,13 +127,19 @@ impl HoldCandidate {
         if self.is_idle() {
             return self.unstall();
         }
-        let lost = self.round_mut().is_some_and(|r| r.lost.remove(&voter));
+        let Some(round) = self.round_mut() else {
+            return Vec::new();
+        };
+        let lost = round.lost.remove(&voter);
+        if !round.answered(voter) {
+            round.backed.insert(voter);
+        }
         self.ask(lost.then_some(voter))
     }
 
     /// The current round's request, to those of `voters` that have not
     /// answered it.
-    fn ask(&self, voters: impl IntoIterator<Item = WorkerId>) -> Vec<Output> {
+    pub(super) fn ask(&self, voters: impl IntoIterator<Item = WorkerId>) -> Vec<Output> {
         let Some((round, request)) = self.request() else {
             return Vec::new();
         };

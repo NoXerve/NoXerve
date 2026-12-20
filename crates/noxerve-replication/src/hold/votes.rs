@@ -122,6 +122,14 @@ impl HoldCandidate {
         if current.id != round || !self.config.voters.contains(&voter) {
             return Vec::new();
         }
+        // An answer came, so a way did: the request that found none went
+        // before it.
+        if current.answered(voter) || current.waits.contains(&voter) {
+            return Vec::new();
+        }
+        if current.backed.remove(&voter) {
+            return self.ask([voter]);
+        }
         current.lost.insert(voter);
         self.tally(false)
     }
@@ -133,6 +141,9 @@ impl HoldCandidate {
             && current.id == round
             && self.config.voters.contains(&voter)
         {
+            if current.backed.remove(&voter) {
+                return self.ask([voter]);
+            }
             current.lost.insert(voter);
         }
         Vec::new()
