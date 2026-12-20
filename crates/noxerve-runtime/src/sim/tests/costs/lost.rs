@@ -224,6 +224,24 @@ impl Counted {
                 "; out of order: {next} got it, at place {place:?}, and {knew} voters have the next, {}, in their views",
                 order[1]
             );
+            // Where each voter places the next and the one that got it,
+            // in its own view; whether the next is a voter, and holds now.
+            let places = (others.iter())
+                .filter(|w| voters.contains(&w.id()))
+                .map(|w| {
+                    let own = succession(w.mesh().salt(), &w.view(), b"lead");
+                    let at = |id| own.iter().position(|&o| o == id);
+                    format!("{}: {:?} {:?}", w.id(), at(order[1]), at(next))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (_, first) = self.worker_of(order[1]);
+            after_by += &format!(
+                "; voters place the next and it at: {places}; the next is a voter: {}, holds now: {}, holds: {:?}",
+                voters.contains(&order[1]),
+                has(&first),
+                others.iter().filter(|w| has(w)).map(Worker::id).collect::<Vec<_>>()
+            );
         }
         let (all, disk) = (count.total(), count.disk());
         let announced = count.kinds().get(ANNOUNCEMENT).copied();
