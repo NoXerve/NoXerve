@@ -202,3 +202,40 @@ fn a_handover_held_back_falls_with_the_voter_that_lied() {
         assert_eq!(c.holding().is_some(), !lied);
     }
 }
+
+/// 10 hands the hold to 30 under state version 5, and the take-over never
+/// comes. 30 is behind that version: each voter keeps the next epoch for
+/// it and answers its pre-vote with `held`, naming 30 itself. Together they
+/// are a quorum, so 30 asks for that very epoch, is refused as behind, and
+/// releases it: 20, which is not behind, then gets the hold.
+#[test]
+fn a_successor_behind_asks_for_the_epoch_kept_for_it_and_lets_it_go() {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    for c in [10, 20] {
+        w.cands.get_mut(&c).unwrap().set_version(5);
+    }
+    w.rounds(3);
+    let (holder, _) = w.holders()[0];
+    assert_eq!(holder, 10);
+    w.lose_take_overs = true;
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    w.lose_take_overs = false;
+    eprintln!(
+        "TMPD after handover {:?}",
+        w.voters.values().map(|v| v.durable()).collect::<Vec<_>>()
+    );
+    let mut c = HoldCandidate::new(30, 1, config(), 2);
+    c.set_wish(Wish::Hold);
+    let out = c.resume();
+    w.cands.insert(30, c);
+    w.run(30, out);
+    eprintln!(
+        "TMPD after 30 {:?} {:?}",
+        w.voters.values().map(|v| v.durable()).collect::<Vec<_>>(),
+        w.cands[&30]
+    );
+    assert!(w.voters.values().all(|v| v.durable().released), "30 let go");
+    w.rounds(3);
+    assert_eq!(w.holders().first().map(|&(h, _)| h), Some(20));
+}
