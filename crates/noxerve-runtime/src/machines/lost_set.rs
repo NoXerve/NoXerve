@@ -50,8 +50,9 @@ struct Rules {
     losses: u8,
     /// How often workers go down, and come back with their state.
     downs: u8,
-    /// None joins while a worker is down, catches up or recovers, and none
-    /// goes down or loses its state while one joins.
+    /// None joins while a worker is down, catches up or recovers, has a
+    /// worker it has not heard since it lost its state, as the runbook has
+    /// it, and none goes down or loses its state while one joins.
     one_at_a_time: bool,
     /// A worker may lose its state while another is down: that one is not
     /// there to say what it pinned.
@@ -362,7 +363,8 @@ impl World {
     fn steps(&self, rank: &[WorkerId], rules: Rules) -> Vec<Step> {
         let mut steps = Vec::new();
         let catching_up = self.nodes.values().any(|n| n.pins.is_catching_up());
-        let restored = (self.nodes.values()).all(|n| !n.down && n.search.is_none());
+        let restored = (self.nodes.values())
+            .all(|n| !n.down && n.search.is_none() && n.pins.unheard().is_empty());
         let next = self.nodes.len() as WorkerId + 1;
         if next <= rules.workers && (!rules.one_at_a_time || (!catching_up && restored)) {
             steps.push(Step::Join(next));
