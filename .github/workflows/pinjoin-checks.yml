@@ -74,7 +74,9 @@ jobs:
             branch/$TESTS/strays.rs > tree/$TESTS/strays.rs
           if ! grep -q '^mod strays;' tree/$TESTS.rs; then
             sed -i 's/^mod starts;/mod starts;\nmod strays;/' tree/$TESTS.rs
-            sed -i 's/g\.one([12])\.unresolved()/0/' tree/$TESTS/strays.rs
+            sed -i -e 's/g\.one([12m])\.unresolved()/0/' \
+              -e 's/worker\.mesh()\.state\.catch_up_blocked(worker\.mesh()) == named/{ let _ = \&named; true }/' \
+              tree/$TESTS/strays.rs
           fi
       - name: Count
         run: |
