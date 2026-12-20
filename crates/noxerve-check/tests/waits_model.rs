@@ -25,6 +25,32 @@ fn stall() -> WaitsModel {
     WaitsModel::new(&[(10, &[1]), (20, &[2]), (30, &[2, 3])])
 }
 
+/// The most of each count over the states seen, one candidate at a time:
+/// rounds and requests by kind (pre-vote, grant, confirm, release),
+/// withdrawals, messages to members, and second answers.
+#[derive(Debug, Default)]
+struct Most {
+    rounds: [u8; 4],
+    requests: [u8; 4],
+    withdraws: u8,
+    peers: u8,
+    second: u8,
+}
+
+impl Most {
+    fn take(&mut self, w: &World) {
+        for (c, by) in w.by.iter().enumerate() {
+            for k in 0..4 {
+                self.rounds[k] = self.rounds[k].max(by.rounds[k]);
+                self.requests[k] = self.requests[k].max(by.requests[k]);
+            }
+            self.withdraws = self.withdraws.max(by.withdraws);
+            self.peers = self.peers.max(by.peers);
+            self.second = self.second.max(w.second[c]);
+        }
+    }
+}
+
 /// Checks `m` to the end: no counterexample. Returns the most messages a
 /// run sent.
 fn holds(m: &WaitsModel) -> u32 {
@@ -33,8 +59,11 @@ fn holds(m: &WaitsModel) -> u32 {
     let seen = most.clone();
     let longest = Arc::new(std::sync::Mutex::new(None));
     let keep = longest.clone();
+    let counts = Arc::new(std::sync::Mutex::new(Most::default()));
+    let count = counts.clone();
     let c = (m.clone().checker().threads(threads()))
         .visitor(move |p: Path<World, _>| {
+            count.lock().unwrap().take(p.last_state());
             let sent = p.last_state().sent;
             if seen.fetch_max(sent, Ordering::Relaxed) < sent {
                 *keep.lock().unwrap() = Some(p);
@@ -52,11 +81,12 @@ fn holds(m: &WaitsModel) -> u32 {
         }
     }
     eprintln!(
-        "{:?}: {} states ({} unique), at most {most} messages, {:.1?}",
+        "{:?}: {} states ({} unique), at most {most} messages, {:.1?}; per candidate {:?}",
         m.reach,
         c.state_count(),
         c.unique_state_count(),
-        start.elapsed()
+        start.elapsed(),
+        counts.lock().unwrap(),
     );
     for name in [HOLDER, BOUNDED, ONE] {
         if let Some(path) = c.discovery(name) {
@@ -93,19 +123,23 @@ fn waiting_candidates_make_way_within_the_bound() {
         let start = Instant::now();
         let most = Arc::new(AtomicU32::new(0));
         let seen = most.clone();
+        let counts = Arc::new(std::sync::Mutex::new(Most::default()));
+        let count = counts.clone();
         let c = (m.clone().checker().threads(threads()))
             .visitor(move |p: Path<World, _>| {
+                count.lock().unwrap().take(p.last_state());
                 seen.fetch_max(p.last_state().sent, Ordering::Relaxed);
             })
             .finish_when(HasDiscoveries::AnyFailures)
             .spawn_dfs()
             .join();
         eprintln!(
-            "{:?}, {reranks} turns of rank: {} states, at most {} messages, {:.1?}",
+            "{:?}, {reranks} turns of rank: {} states, at most {} messages, {:.1?}; per candidate {:?}",
             m.reach,
             c.unique_state_count(),
             most.load(Ordering::Relaxed),
             start.elapsed(),
+            counts.lock().unwrap(),
         );
         for name in [HOLDER, BOUNDED, ONE] {
             if let Some(path) = c.discovery(name) {

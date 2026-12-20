@@ -44,7 +44,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldRequest, HoldVoter, Instance, Output, SignedReply, Verdict,
+    HoldCandidate, HoldConfig, HoldRequest, HoldVoter, Instance, Output, RoundId, SignedReply,
+    Verdict,
 };
 use stateright::{Model, Property};
 
@@ -87,6 +88,42 @@ pub struct World {
     pub made_way: u16,
     /// Turns of the ranks of 20 and 30 left.
     reranks: u8,
+    /// What each candidate sent, by kind.
+    pub by: [Count; 3],
+    /// Answers of voters to a pre-vote that waited, to each candidate.
+    pub second: [u8; 3],
+}
+
+/// What one candidate sent: rounds and requests of each kind (pre-vote,
+/// grant, confirm, release), withdrawals, and messages to other members.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Count {
+    /// Rounds begun, by kind.
+    pub rounds: [u8; 4],
+    /// Requests sent, by kind.
+    pub requests: [u8; 4],
+    /// Withdrawals.
+    pub withdraws: u8,
+    /// Messages to other members.
+    pub peers: u8,
+    /// The last round of each kind.
+    last: [Option<RoundId>; 4],
+}
+
+impl Count {
+    fn request(&mut self, r: &HoldRequest) {
+        let k = match r {
+            HoldRequest::PreVote { .. } => 0,
+            HoldRequest::Grant { .. } => 1,
+            HoldRequest::Confirm { .. } => 2,
+            HoldRequest::Release { .. } => 3,
+        };
+        if self.last[k] != Some(r.round()) {
+            self.last[k] = Some(r.round());
+            self.rounds[k] = self.rounds[k].saturating_add(1);
+        }
+        self.requests[k] = self.requests[k].saturating_add(1);
+    }
 }
 
 impl World {
@@ -200,10 +237,20 @@ impl WaitsModel {
     fn outputs(w: &mut World, c: usize, out: Vec<Output>) {
         let from = CANDIDATES[c];
         for o in out {
+            let by = &mut w.by[c];
             let (to, msg) = match o {
-                Output::Request(to, r) => (to, Msg::Request(r)),
-                Output::Peer(to, m) => (to, Msg::Peer(m)),
-                Output::Withdraw(to, round) => (to, Msg::Withdraw(round)),
+                Output::Request(to, r) => {
+                    by.request(&r);
+                    (to, Msg::Request(r))
+                }
+                Output::Peer(to, m) => {
+                    by.peers = by.peers.saturating_add(1);
+                    (to, Msg::Peer(m))
+                }
+                Output::Withdraw(to, round) => {
+                    by.withdraws = by.withdraws.saturating_add(1);
+                    (to, Msg::Withdraw(round))
+                }
                 Output::Event(_) => continue,
             };
             send(w, from, to, msg);
@@ -214,6 +261,9 @@ impl WaitsModel {
     fn due(&self, w: &mut World, v: usize) {
         let id = VOTERS[v];
         while let Some((to, reply)) = w.voters[v].due() {
+            if let Some(c) = Self::index(to) {
+                w.second[c] = w.second[c].saturating_add(1);
+            }
             let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
             send(w, id, to, Msg::Reply(signed));
         }
@@ -316,6 +366,8 @@ impl Model for WaitsModel {
             sent: 0,
             made_way: 0,
             reranks: self.reranks,
+            by: Default::default(),
+            second: [0; 3],
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
