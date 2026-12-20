@@ -26,6 +26,12 @@
 //! - **Missed releases.** A voter may miss a release, as one that is down
 //!   when it comes, up to [`WaitsModel::misses`] times: its link tells the
 //!   candidate so, and the voter keeps the epoch for that candidate.
+//! - **Probes.** A candidate may ask the voters whose keys it does not
+//!   know for them, at any moment, up to [`WaitsModel::probes`] times
+//!   ([`HoldCandidate::probe`]).
+//! - **Late pre-votes.** A copy of a candidate's older pre-vote, sent over
+//!   a link that closed, may come to a voter after the newer one, up to
+//!   [`WaitsModel::lates`] times.
 //!
 //! # Properties
 //!
@@ -34,6 +40,10 @@
 //! - always: the members send at most [`BOUND`] messages in a run;
 //! - always: no two candidates hold at once;
 //! - always: a voter names nobody while another member holds there;
+//! - always: a voter names only a candidate that asked to wait, never one
+//!   by its probe;
+//! - always: a voter keeps the newest pre-vote of each candidate, waiting
+//!   or named;
 //! - sometimes: a candidate gets the hold;
 //! - sometimes: a waiting candidate makes way for a better-ranked claim,
 //!   and 20 and 30 make way for each other, across a turn of their ranks.
@@ -47,7 +57,12 @@
 //! another member came to hold there. The bug `makes-way-only-for-fresh`
 //! makes a waiting candidate ignore a better-ranked claim on an epoch it
 //! released already: a voter that missed that release then keeps it for
-//! good, and with the voters split, nobody gets the hold.
+//! good, and with the voters split, nobody gets the hold. The bug
+//! `probe-kept-waiting` keeps a probe waiting at the voter, which then
+//! names a candidate that only asked for its key. The bug
+//! `older-pre-vote-replaces` lets a late older pre-vote take the place of
+//! the newer one: the candidate withdraws the old round, and would wait
+//! at that voter for nothing.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
