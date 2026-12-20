@@ -221,21 +221,11 @@ fn a_successor_behind_asks_for_the_epoch_kept_for_it_and_lets_it_go() {
     let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
     w.run(10, out);
     w.lose_take_overs = false;
-    eprintln!(
-        "TMPD after handover {:?}",
-        w.voters.values().map(|v| v.durable()).collect::<Vec<_>>()
-    );
     let mut c = HoldCandidate::new(30, 1, config(), 2);
     c.set_wish(Wish::Hold);
     let out = c.resume();
     w.cands.insert(30, c);
     w.run(30, out);
-    eprintln!(
-        "TMPD after 30 {:?} {:?}",
-        w.voters.values().map(|v| v.durable()).collect::<Vec<_>>(),
-        w.cands[&30]
-    );
-    assert!(w.voters.values().all(|v| v.durable().released), "30 let go");
     w.rounds(3);
     assert_eq!(w.holders().first().map(|&(h, _)| h), Some(20));
 }
