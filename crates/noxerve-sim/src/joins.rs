@@ -490,17 +490,19 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
     );
     // A refutation must reach the members that suspected the incarnation
     // it answers. Of those that keep up, the share that hold it AGE rounds
-    // after it was made is a guard up to 1,000, which the earlier rule
-    // passes too: all at 300 with either, and at 1,000 98% with a raise
-    // ahead of failure news only where the member was held suspected, 99%
-    // since. A known excess at 3,000: 50% before and 70% since, reported.
+    // after it was made is a guard at 1,000, which the earlier rule passes
+    // too: 98% with a raise ahead of failure news only where the member was
+    // held suspected, 99% since (seeds 1,000 to 4,000). With no refutation
+    // ahead of failure news at all, 71% to 74%, and 117 to 122 members
+    // declared dead a run. At 300 it holds even so, all of them: reported.
+    // A known excess at 3,000: 50% before and 70% since, reported.
     // The channel carries less than the starved members' refutations and
     // suspicions ask of it, and a refutation goes ahead of failure news
     // only where an accusation was heard, so its relays to members that
     // heard none pass it on as plain news, and reach the last accusers by
     // chance.
     let share = |a: u64, b: u64| if b == 0 { 1.0 } else { a as f64 / b as f64 };
-    let guard = if n <= 1_000 {
+    let guard = if n > 300 && n <= 1_000 {
         Limit::AtLeast(0.95)
     } else {
         Limit::Report
