@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use noxerve_placement::WorkerId;
 
 use super::super::{Bus, Event};
-use super::{Plant, placed, ranked};
+use super::{HOLD, Plant, placed, ranked};
 use crate::machines::{Input, pins};
 use noxerve_membership::Status;
 
@@ -100,6 +100,13 @@ impl Vote {
     /// candidate first asked for a set, or else since the start began.
     fn waits_since(&self) -> u64 {
         self.asked_at.or(self.began).unwrap_or(0)
+    }
+
+    /// Whether so many voters of the first set `set` refused it for good in
+    /// this call that the rest are no majority: it is dead (rule 7).
+    fn dead(&self, set: &Vec<WorkerId>) -> bool {
+        let refusers = self.refusing.get(set).map_or(0, |(r, _)| r.len());
+        refusers > 0 && set.len() - refusers <= set.len() / 2
     }
 
     /// Whether the voter refuses to pin `set`.
@@ -234,8 +241,8 @@ pub(in crate::machines::sim) enum End {
 
 impl Bus {
     /// Worker `id` asks the members of a set to grant it the object for a
-    /// new epoch: the set as a candidate takes it (voter set, rule 3), once
-    /// it settled.
+    /// new epoch: a set it knows, or, once it settled, the one it places
+    /// (voter set, rule 3).
     pub(in crate::machines::sim) fn try_use(&mut self, id: WorkerId) {
         let w = &self.workers[&id];
         if w.used.is_some() {
@@ -243,13 +250,16 @@ impl Bus {
         }
         self.at(60, Event::Use(id));
         let w = &self.workers[&id];
-        if !w.up || !w.pins().is_settled() {
+        if !w.up {
             return;
         }
-        let set = (w.chosen.clone())
-            .or_else(|| self.advertised(id))
-            .or_else(|| w.named.clone())
-            .unwrap_or_else(|| placed(self.salt, &w.pins().base(&[])));
+        // A set it knows it asks, settled or not, as the runtime's
+        // `refresh` takes one; it places one only once settled (rule 4).
+        let settled = w.pins().is_settled();
+        let place = || settled.then(|| placed(self.salt, &w.pins().base(&[])));
+        let Some(set) = self.set_known(id).or_else(place) else {
+            return;
+        };
         // Each attempt is a call of the program, which counts the refusals
         // afresh, as the runtime's `recount` does; what the last one was
         // told stays told.
@@ -309,6 +319,20 @@ impl Bus {
                 );
             }
         }
+    }
+
+    /// The set worker `id` asks without placing one, in the order of the
+    /// runtime's hold: its voter's pin; one a voter named; the one its
+    /// catch-up named, unless its voter refused it since; the one others
+    /// advertise (rule 3).
+    pub(in crate::machines::sim) fn set_known(&self, id: WorkerId) -> Option<Vec<WorkerId>> {
+        let w = &self.workers[&id];
+        let listed = || w.pins().hold_set(HOLD, |_| true).map(|p| p.set);
+        let live = |set: &Vec<WorkerId>| !w.vote.dead(set);
+        (w.chosen.clone())
+            .or_else(|| w.named.clone())
+            .or_else(|| listed().filter(|set| !w.vote.refuses(set) && live(set)))
+            .or_else(|| self.advertised(id).filter(live))
     }
 
     /// The set that other workers in `id`'s view advertise, the one most of
@@ -491,8 +515,12 @@ impl Bus {
             }
             VoterAnswer::Voters { set: other, .. } => {
                 if !other.is_empty() {
-                    w.named = Some(other.clone());
                     w.vote.heard.insert(other.clone());
+                }
+                // A set its own voter refused for good, or that this call
+                // found dead, it does not take.
+                if !other.is_empty() && !w.vote.refuses(&other) && !w.vote.dead(&other) {
+                    w.named = Some(other.clone());
                 }
                 if w.chosen.as_ref() == Some(&set) && w.vote.from.as_ref() == Some(&other) {
                     install = Some((other, w.vote.promised));
@@ -561,8 +589,7 @@ impl Bus {
         // places again if that gives another set (rule 3).
         let salt = self.salt;
         let w = self.workers.get_mut(&to).expect("a worker");
-        let stuck =
-            (w.vote.refusing.get(&set)).is_some_and(|(r, _)| set.len() - r.len() <= set.len() / 2);
+        let stuck = w.vote.dead(&set);
         let own = w.chosen.as_ref() == Some(&set) || w.vote.refused.contains(&set);
         if stuck
             && !own
@@ -820,12 +847,25 @@ impl Bus {
         let what = format!("{used:?}, gone {:?}, waiting {waiting:?}", self.gone);
         // It waits for a worker that never comes back, or on a first set
         // that only a stem set reconciles with the one others hold on.
-        let told = |w: WorkerId| {
-            let gone = self.gone.is_some_and(|g| w == g || self.waits_for(w, g));
-            let told = self.first_sets(w) || self.workers[&w].vote.told;
-            gone || self.catch_up_blocked(w) || told
+        let gone = |w: WorkerId| self.gone.is_some_and(|g| w == g || self.waits_for(w, g));
+        let dead = |w: WorkerId| self.first_sets(w) || self.workers[&w].vote.told;
+        // Its catch-up is told of only while it knows no set to ask, as the
+        // runtime's `HoldError::CatchingUp` is.
+        let catch_up = |w: WorkerId| self.catch_up_blocked(w) && self.set_known(w).is_none();
+        let told = |w: &WorkerId| gone(*w) || catch_up(*w) || dead(*w);
+        let by = |why: &dyn Fn(WorkerId) -> bool| -> Vec<WorkerId> {
+            waiting
+                .iter()
+                .copied()
+                .filter(|&w| !gone(w) && why(w))
+                .collect()
         };
-        let untold: Vec<_> = waiting.into_iter().filter(|&w| !told(w)).collect();
+        let what = format!(
+            "{what}, catching up {:?}, dead set {:?}",
+            by(&catch_up),
+            by(&dead)
+        );
+        let untold: Vec<_> = waiting.into_iter().filter(|w| !told(w)).collect();
         // A member the group declared dead or left, as some worker's
         // membership records it, or one that is down.
         let dead = |m: &WorkerId| {
@@ -890,11 +930,7 @@ impl Bus {
         if set.is_empty() || moved {
             return false;
         }
-        let Some((refusers, instead)) = w.vote.refusing.get(set) else {
-            return false;
-        };
-        let _ = instead;
-        let stuck = set.len() - refusers.len() <= set.len() / 2;
+        let stuck = w.vote.dead(set);
         // Its own voter pinned to the set drops it on the same answers;
         // the planted bug tells all the same.
         let pinned = w.chosen.as_ref() == Some(set);

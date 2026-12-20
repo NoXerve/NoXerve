@@ -599,22 +599,14 @@ impl World {
                 false => n.pins.is_settled(),
             });
         let everyone: Vec<WorkerId> = up.keys().copied().collect();
-        let met: Vec<WorkerId> = up
-            .iter()
-            .filter(|(id, n)| n.complete && self.views(n.by, **id) && self.views(**id, n.by))
-            .map(|(&id, _)| id)
-            .collect();
         // From here on the links only keep workers from granting: a world
         // in which they are mended has every step of one in which they are
         // cut, or may be.
         if done && rules.cut {
             self.links = Links::Mended;
         }
-        for (id, n) in &mut self.up {
+        for n in self.up.values_mut() {
             n.pins.forget_catch_up();
-            if met.contains(id) {
-                n.by = *id;
-            }
             // Views count only while a worker catches up.
             if done && !n.down {
                 n.pins.step(Input::View(everyone.clone()), &mut Vec::new());
