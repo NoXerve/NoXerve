@@ -219,3 +219,33 @@ fn a_replica_that_leaves_a_value_hides_the_split() {
     }
     assert!(w.missed);
 }
+
+/// Worker 1 stored a write with worker 3 and lost its state while 3 was
+/// down. 3 is back, and 1 has not heard it yet: no worker joins, since 1
+/// is not restored. A newcomer then would hear 3 alone name the set and
+/// 1 name none, and place another set with 2.
+#[test]
+fn none_joins_while_a_worker_has_not_heard_another() {
+    use Step::{Back, Begin, Down, Join, Lose, Serve};
+    let (rules, rank) = (SILENT, RANKS[0]);
+    let mut w = World::new(rules);
+    let way = [
+        Begin(vec![1, 2, 3]),
+        Serve(0, 3),
+        Serve(0, 1),
+        Serve(0, 3),
+        Serve(0, 1),
+        Down(3),
+        Lose(1, 2),
+        Step::Ask(1, 2),
+        Back(3),
+    ];
+    for step in way {
+        w = w.take_step(&step, rank, rules);
+    }
+    assert_eq!(w.nodes[&1].pins.unheard(), [3]);
+    let joins = |w: &World| w.steps(rank, rules).iter().any(|s| matches!(s, Join(_)));
+    assert!(!joins(&w));
+    w = w.take_step(&Step::Ask(1, 3), rank, rules);
+    assert!(w.nodes[&1].pins.unheard().is_empty());
+}
