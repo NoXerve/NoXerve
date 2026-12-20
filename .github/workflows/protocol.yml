@@ -69,8 +69,25 @@ jobs:
         env:
           NOXERVE_WAITS: all
         # One check at a time: each takes the runner's cores and much of its
-        # memory.
-        run: cargo test --no-fail-fast --release --locked -p noxerve-check --test waits_model -- --nocapture --test-threads=1
+        # memory. Each runs under a memory limit and a time limit, so that
+        # one that grows too large ends alone and its log stays: a runner
+        # out of memory loses the log of the whole job.
+        run: |
+          cargo test --release --locked -p noxerve-check --test waits_model --no-run
+          ulimit -v 12000000
+          failed=0
+          for check in candidates_that_cannot_win_make_way a_probe_waits_for_nothing \
+              a_late_pre_vote_takes_no_newer_ones_place a_late_no_way_report_keeps_the_voter_in_reach \
+              a_missed_release_is_released_again waiting_candidates_make_way_within_the_bound \
+              every_reach_pattern; do
+            echo "::group::$check"
+            start=$(date +%s)
+            timeout 15m cargo test --release --locked -p noxerve-check --test waits_model -- \
+              --exact "$check" --nocapture --test-threads=1 || { echo "$check failed: $?"; failed=1; }
+            echo "$check: $(( $(date +%s) - start )) s"
+            echo "::endgroup::"
+          done
+          exit $failed
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:
