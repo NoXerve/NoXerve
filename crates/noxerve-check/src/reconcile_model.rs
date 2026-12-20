@@ -72,7 +72,8 @@ pub enum ReconcileMutant {
     DeadLeftOut,
     /// A question that follows an answer by rank names none of the names
     /// under which the asker holds less: the answer covers the range all
-    /// the same.
+    /// the same. Not a bug any more: the answer's check differs from what
+    /// the asker holds of the names it meant, and it asks again.
     NamesLeftOut,
 }
 

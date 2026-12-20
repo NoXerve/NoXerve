@@ -291,7 +291,16 @@ fn every_planted_bug_is_found() {
         DeadLeftOut,
         "all copies end with the same",
     );
+}
+
+/// A question that follows an answer by rank and names none of the names
+/// under which the asker holds less: once a planted bug that the model
+/// found, now repaired, as the answer's check differs from what the asker
+/// holds of the names it meant, and it asks again with its items.
+#[test]
+fn a_question_that_names_nothing_is_repaired_by_the_check() {
     let mut m = joining(false, 0, 0);
     m.early = vec![(0, alive(1)), (1, alive(1))];
-    finds(m, NamesLeftOut, "a covered name lacks nothing old");
+    m.mutant = ReconcileMutant::NamesLeftOut;
+    holds("names left out", m, &[]);
 }
