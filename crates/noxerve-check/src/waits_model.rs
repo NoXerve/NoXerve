@@ -38,6 +38,11 @@
 //!   back ([`HoldCandidate::voter_back`]), and only then that no way took
 //!   that request ([`HoldCandidate::unreachable`]), a report that comes
 //!   late.
+//! - **Late grants.** The link that carries a candidate's grant to a voter
+//!   may close with it, up to [`WaitsModel::delays`] times: the candidate
+//!   hears that no way took it, and the grant still comes to the voter
+//!   later. The voter may then keep an epoch for a candidate whose attempt
+//!   failed, newer than the one that a better-ranked candidate told it of.
 //!
 //! # Properties
 //!
@@ -50,7 +55,8 @@
 //!   by its probe;
 //! - always: a voter keeps the newest pre-vote of each candidate, waiting
 //!   or named;
-//! - sometimes: an older pre-vote comes late, and a link opens again;
+//! - sometimes: an older pre-vote comes late, a link opens again, and a
+//!   grant comes late;
 //! - sometimes: a candidate gets the hold;
 //! - sometimes: a waiting candidate makes way for a better-ranked claim,
 //!   and 20 and 30 make way for each other, across a turn of their ranks.
