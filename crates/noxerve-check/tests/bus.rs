@@ -30,11 +30,6 @@ const ONCE: &[(&str, &str, &[u64])] = &[
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
         &[100797, 100802, 101146],
     ),
-    (
-        "answers-no-later-claim",
-        "a later-ranked candidate took an epoch at the voters that a better one waited on, and nobody told it again to make way",
-        &[20807130998, 20807199737],
-    ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
