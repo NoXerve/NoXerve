@@ -882,7 +882,9 @@ fn a_planned_handover_has_no_gap() {
     w.rounds(3);
     let (_, old) = w.holders()[0];
     w.take_events();
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    // To the best-ranked of the others: one that ranks before the
+    // successor and wants the hold would have it next.
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(20));
     assert!(w.cands[&10].holding().is_none(), "the holder stops first");
     let mut v = w.voters[&1].clone();
     w.run(10, out);
@@ -892,7 +894,7 @@ fn a_planned_handover_has_no_gap() {
         HoldEvent::Stopped {
             token: old,
             reason: StopReason::HandingOver {
-                successor: lifetime(30)
+                successor: lifetime(20)
             }
         }
     )));
@@ -908,21 +910,21 @@ fn a_planned_handover_has_no_gap() {
             _ => None,
         })
         .expect("handed over");
-    assert_eq!((handed.0, handed.1), (old, lifetime(30)));
+    assert_eq!((handed.0, handed.1), (old, lifetime(20)));
     // The successor holds the next epoch at once, under the certificate
     // the former holder gathered, with no attempt of its own.
-    assert_eq!(w.holders(), vec![(30, next)]);
+    assert_eq!(w.holders(), vec![(20, next)]);
     let acquired = events
         .iter()
         .find_map(|(id, e)| match e {
-            HoldEvent::Acquired { token, certificate } if *id == 30 => {
+            HoldEvent::Acquired { token, certificate } if *id == 20 => {
                 Some((*token, certificate.clone()))
             }
             _ => None,
         })
         .expect("the successor acquired");
     assert_eq!(acquired, (next, handed.2.clone()));
-    assert_eq!(w.cands[&30].certificate(), Some(&handed.2));
+    assert_eq!(w.cands[&20].certificate(), Some(&handed.2));
     assert!(
         handed
             .2
@@ -932,14 +934,14 @@ fn a_planned_handover_has_no_gap() {
     assert!(
         !events
             .iter()
-            .any(|(id, e)| *id == 30 && matches!(e, HoldEvent::Stopped { .. }))
+            .any(|(id, e)| *id == 20 && matches!(e, HoldEvent::Stopped { .. }))
     );
     // A voter that takes the handover grants the next epoch to the
     // successor, and refuses others while the successor lives.
     let handover = HoldRequest::Release {
         round: r(50),
         token: old,
-        successor: Some(lifetime(30)),
+        successor: Some(lifetime(20)),
         version: 0,
     };
     assert_eq!(
@@ -947,7 +949,7 @@ fn a_planned_handover_has_no_gap() {
         HoldReply::Granted {
             round: r(50),
             token: next,
-            holder: lifetime(30)
+            holder: lifetime(20)
         }
     );
     // A copy of the request gets the same vote again.
@@ -956,14 +958,14 @@ fn a_planned_handover_has_no_gap() {
         Vote {
             reply: HoldReply::Granted { token, holder, .. },
             store: None,
-        } if token == next && holder == lifetime(30)
+        } if token == next && holder == lifetime(20)
     ));
     assert_eq!(
-        refusal(&v.handle(20, &pre_vote(1))),
-        Some(Refusal::Held { holder: 30 })
+        refusal(&v.handle(30, &pre_vote(1))),
+        Some(Refusal::Held { holder: 20 })
     );
-    v.verdict(30, Verdict::Dead);
-    assert_eq!(refusal(&v.handle(20, &pre_vote(1))), None);
+    v.verdict(20, Verdict::Dead);
+    assert_eq!(refusal(&v.handle(30, &pre_vote(1))), None);
 }
 
 #[test]
@@ -2628,6 +2630,8 @@ mod composite {
     use proptest::prelude::*;
 
     use super::*;
+    use std::collections::BTreeSet;
+
     use crate::machine::{CandidateInput, VoterInput, VoterOutput};
 
     #[derive(Clone, Debug)]
@@ -2881,33 +2885,37 @@ mod composite {
             prop_assert!(law::whole_state(Net::new(), &steps).is_ok());
             let mut net = Net::new();
             let mut held: BTreeMap<Stamp, WorkerId> = BTreeMap::new();
+            // Members whose back claimed the hold from a candidate.
+            let mut claimed: BTreeSet<(WorkerId, WorkerId)> = BTreeSet::new();
             for s in steps {
-                // A candidate hands the hold over when asked, or when one
-                // that ranks before it is back; never otherwise.
+                // A candidate hands the hold over when asked, or to one that
+                // ranks before it and claimed it by a back; never otherwise.
                 let asked = match &s {
-                    Step::HandOver(..) => None,
+                    Step::HandOver(..) => false,
                     Step::Deliver(i) if !net.wire.is_empty() => {
-                        match &net.wire[i % net.wire.len()] {
-                            Wire::Peer(from, to, PeerMessage::Back { .. }) => Some((*from, *to)),
-                            _ => Some((0, 0)),
+                        if let Wire::Peer(from, to, PeerMessage::Back { claims: true, .. }) =
+                            &net.wire[i % net.wire.len()]
+                        {
+                            claimed.insert((*from, *to));
                         }
+                        true
                     }
-                    _ => Some((0, 0)),
+                    _ => true,
                 };
                 let mut out = Vec::new();
                 net.step(s, &mut out);
                 for e in &out {
-                    if let (
-                        Some((back, holder)),
-                        HoldEvent::Stopped {
-                            reason: StopReason::HandingOver { successor },
-                            ..
-                        },
-                    ) = (asked, e)
+                    if let HoldEvent::Stopped {
+                        reason: StopReason::HandingOver { successor },
+                        ..
+                    } = e
+                        && asked
                     {
                         let rank = |w: WorkerId| CANDIDATES.iter().position(|&c| c == w);
                         prop_assert!(
-                            successor.worker == back && rank(back) < rank(holder),
+                            claimed
+                                .iter()
+                                .any(|&(b, h)| b == successor.worker && rank(b) < rank(h)),
                             "handed over to {:?} unasked", successor
                         );
                     }

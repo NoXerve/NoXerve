@@ -20,7 +20,9 @@ impl HoldRt {
             MemberEvent::Died(id) | MemberEvent::Left(id) => {
                 self.desk.verdict(id, Verdict::Dead);
                 self.answer_waiting(mesh);
-                self.tell_reach(mesh, &mut self.lock());
+                let mut st = self.lock();
+                st.unranked.remove(&id);
+                self.tell_reach(mesh, &mut st);
             }
             MemberEvent::Reach => self.tell_reach(mesh, &mut self.lock()),
             MemberEvent::Refuted { .. } => self.step(mesh, HoldCandidate::suspected),

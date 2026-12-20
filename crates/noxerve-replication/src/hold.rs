@@ -1089,10 +1089,16 @@ impl HoldCandidate {
     /// that one.
     pub fn set_rank(&mut self, rank: u32) -> Vec<Output> {
         self.rank = rank;
+        self.make_way()
+    }
+
+    /// A holder hands the hold to the best-ranked member whose `back`
+    /// claimed it, if that one ranks before it.
+    fn make_way(&mut self) -> Vec<Output> {
         let best = self.claims.iter().min_by_key(|(_, c)| c.0);
         match best {
             Some((&worker, &(r, version, incarnation)))
-                if self.holding().is_some() && r < rank && version >= self.version =>
+                if self.holding().is_some() && r < self.rank && version >= self.version =>
             {
                 self.answers_back = true;
                 self.give_up(Some(Holder {
@@ -1838,7 +1844,6 @@ impl HoldCandidate {
         self.last = self.last.max(Some(token));
         self.highest = self.highest.max(token);
         self.held = self.held.max(Some(token));
-        self.claims.clear();
         // What waits of its attempt at voters that did not grant it is
         // withdrawn: they would name it once it lets go.
         let mut out = Vec::new();
@@ -1857,6 +1862,9 @@ impl HoldCandidate {
             again: false,
         };
         out.insert(0, Output::Event(HoldEvent::Acquired { token, certificate }));
+        // A better-ranked member that claimed the hold during the attempt
+        // has it next.
+        out.extend(self.make_way());
         out
     }
 
@@ -1931,6 +1939,9 @@ impl HoldCandidate {
                     // a late take-over finds it attempting and is taken, and
                     // an attempt it loses releases what the voters keep.
                     State::Idle if self.wish > Wish::Nothing => {
+                        if claims {
+                            self.claims.insert(from, (rank, version, incarnation));
+                        }
                         self.stray = self.stray.max(Some(mine));
                         self.start_attempt()
                     }
@@ -1940,6 +1951,15 @@ impl HoldCandidate {
                     // else once idle.
                     State::Idle if mine > Stamp::default() => self.start_release(mine, None),
                     State::Idle => Vec::new(),
+                    // A member that claims the hold while this one asks for
+                    // it has it next, once this one holds.
+                    State::PreVote { .. } | State::Grant { .. } => {
+                        if claims {
+                            self.claims.insert(from, (rank, version, incarnation));
+                        }
+                        self.stray = self.stray.max(Some(mine));
+                        Vec::new()
+                    }
                     _ => {
                         self.stray = self.stray.max(Some(mine));
                         Vec::new()
@@ -2071,6 +2091,7 @@ impl HoldCandidate {
             None => StopReason::Released,
         };
         let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
+        self.claims.clear();
         if successor.is_some() {
             self.handed = self.handed.max(Some(next_token(token)));
         }

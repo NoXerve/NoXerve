@@ -155,6 +155,7 @@ mod calls;
 mod desk;
 mod events;
 mod order;
+mod peer;
 mod send;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -839,6 +840,9 @@ struct RtState {
     not_handed: u64,
     /// The lifetimes of other workers, as their handshakes said.
     lifetimes: BTreeMap<WorkerId, Incarnation>,
+    /// The latest `back` of each worker outside this worker's view, taken
+    /// once the view holds the sender: its rank is known only then.
+    unranked: BTreeMap<WorkerId, PeerMessage>,
     /// Certificates seen for recent epochs, to find two for one epoch.
     known: BTreeMap<Token, Vec<Certificate>>,
     /// Keys that a proof shows lied: their answers do not count.
@@ -963,6 +967,7 @@ impl HoldRt {
                 handed: 0,
                 not_handed: 0,
                 lifetimes: BTreeMap::new(),
+                unranked: BTreeMap::new(),
                 known: BTreeMap::new(),
                 evicted,
                 probe_in: 0,
@@ -1261,6 +1266,7 @@ impl HoldRt {
             let out = c.set_rank(rank);
             self.run(mesh, st, out);
         }
+        self.take_ranked(mesh, st);
     }
 
     /// Whether the view has settled enough to choose a voter set from it,
@@ -1780,42 +1786,10 @@ impl HoldRt {
                         self.remember(mesh, &mut st, c.clone());
                     }
                 }
-                // Ranks from two views do not compare: the holder ranks the
-                // sender of a back in its own view, beside its own rank
-                // there, and leaves a sender outside that view unanswered.
-                let message = match message {
-                    PeerMessage::Back {
-                        version,
-                        incarnation,
-                        token,
-                        claims,
-                        ..
-                    } => {
-                        self.refresh(mesh, &mut st);
-                        let Some(rank) = self.ranked(mesh).rank(from) else {
-                            return;
-                        };
-                        PeerMessage::Back {
-                            rank: rank as u32,
-                            version,
-                            incarnation,
-                            token,
-                            claims,
-                        }
-                    }
-                    other => other,
-                };
-                // A lent hold stays with its lessee: the lending ends only
-                // as protocol.md section 9.5.1 says.
-                let lent_away = st.lent
-                    && matches!(message, PeerMessage::Back { .. })
-                    && Self::holding(&st).is_some();
-                if let Some(c) = st.candidate_mut()
-                    && !lent_away
-                {
-                    let out = c.handle_peer(from, message);
-                    self.run(mesh, &mut st, out);
+                if matches!(message, PeerMessage::Back { .. }) {
+                    self.refresh(mesh, &mut st);
                 }
+                self.take_peer(mesh, &mut st, from, message);
             }
             HoldMessage::Holder {
                 token,
