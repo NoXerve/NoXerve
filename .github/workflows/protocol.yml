@@ -141,6 +141,9 @@ jobs:
         run: cargo test --no-fail-fast --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
+        # The seeds and the models run under a memory limit and a time
+        # limit, so that one that grows too large ends alone and the log of
+        # the job stays.
         run: |
           python3 crates/noxerve-check/plants.py --plant all
           cargo test --release --locked -p noxerve-replication --lib --no-run
@@ -152,16 +155,22 @@ jobs:
             NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-replication --lib \
               "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
           done < tests.txt
+          python3 crates/noxerve-check/plants.py --models > models.txt
+          for model in $(cut -d' ' -f2 models.txt | sort -u); do
+            cargo test --release --locked -p noxerve-check --test "$model" --no-run
+          done
+          ulimit -v 12000000
           for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
             echo "== $bug"
-            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test bus \
+            NOXERVE_PLANTED=$bug timeout 10m cargo test --release --locked -p noxerve-check --test bus \
               a_planted_bug_is_found -- --ignored --exact || blind="$blind seeds($bug)"
           done
-          python3 crates/noxerve-check/plants.py --models > models.txt
           while read -r bug model; do
             echo "== $bug: $model"
-            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test "$model" \
-              a_planted_bug_is_found -- --ignored --exact < /dev/null || blind="$blind $model($bug)"
+            start=$(date +%s)
+            NOXERVE_PLANTED=$bug timeout 10m cargo test --release --locked -p noxerve-check --test "$model" \
+              a_planted_bug_is_found -- --ignored --exact --nocapture < /dev/null || blind="$blind $model($bug)"
+            echo "$bug: $(( $(date +%s) - start )) s"
           done < models.txt
           [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
       - name: Simulation bus, 50,000 seeds
