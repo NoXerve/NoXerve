@@ -18,17 +18,17 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "ignores-claims",
         "an epoch counter operation starved while others kept starting new ones",
-        &[100016, 100052, 100061, 100070],
+        &[100007, 100025, 100034, 100061],
     ),
     (
         "ballot-without-operation",
         "two operations of one worker stored two epochs under one ballot",
-        &[100000, 100006, 100007, 100015],
+        &[100000, 100011, 100018, 100025],
     ),
     (
         "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
-        &[100133, 100135, 100251, 100289],
+        &[100106, 100133, 100302, 100323],
     ),
 ];
 
