@@ -80,6 +80,12 @@ impl HoldRt {
         }
     }
 
+    /// The set whose moves this worker's candidate awaits.
+    #[cfg(test)]
+    pub(crate) fn awaited_set(&self) -> Option<Vec<WorkerId>> {
+        self.lock().awaits.clone().map(|(set, _)| set)
+    }
+
     /// One round of a worker whose voter or candidate awaits moves: it asks
     /// for them, or installs on its voter those it has.
     pub(super) fn awaits_round(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
