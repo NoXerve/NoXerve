@@ -1,12 +1,16 @@
 //! A worker joins one that holds more pins than a frame: they come in
 //! parts, also when the link breaks between two of them. A worker that
 //! joins answers a request `recovering` until it caught up, and then
-//! answers it again unasked.
+//! answers it again unasked; so does one that lost its state, for a key it
+//! withholds, once it heard the worker it waited for.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::wire::{self, Frame, PinsMessage, RegisterAnswer, StateFrame, StateMessage};
+use crate::wire::{
+    self, Frame, PinsMessage, RegisterAnswer, RegisterId, RegisterRequest, RegisterTag, StateFrame,
+    StateMessage,
+};
 
 /// The keys, whose pins take more than a frame of 1 MiB.
 const KEYS: u64 = 1_200;
@@ -199,4 +203,120 @@ fn a_catch_up_that_ends_between_two_rounds_answers_at_once() {
     let (recovering, resent) = world.run(group.read_while_catching_up());
     assert!(recovering > 0);
     assert_eq!(resent, 0);
+}
+
+impl Group {
+    /// Starts the worker of `machine` with a data directory, joining
+    /// through every machine that is up.
+    async fn start_stored(&self, machine: u64) -> Worker {
+        let key = World::key(machine);
+        let home = self.world.home(machine, &key);
+        let mut builder = Worker::builder(SERVICE)
+            .key(key)
+            .admit_any()
+            .listen(format!("quic://127.0.0.1:{machine}"))
+            .data_dir("data")
+            .register("marks")
+            .driver(home.driver());
+        let up: Vec<u64> = self.up.lock().unwrap().keys().copied().collect();
+        for other in up {
+            builder = builder.join(format!("quic://127.0.0.1:{other}"));
+        }
+        let worker = builder.start().await.expect("a start");
+        let up = (home, worker.clone());
+        self.up.lock().unwrap().insert(machine, up);
+        worker
+    }
+
+    /// Worker 2 lost its state while worker 3 was down, so it withholds a
+    /// key that nobody named, whose set holds worker 3. Worker 1 looks at
+    /// that key there once: worker 2 answers `recovering` and keeps the
+    /// look. When worker 3 is back and named its pins, worker 2 answers the
+    /// look again unasked. Gives the answers worker 1 got.
+    async fn look_while_withheld(self) -> Vec<RegisterAnswer> {
+        let (world, seed) = (&self.world, self.seed);
+        for machine in 1..=3 {
+            self.start_stored(machine).await;
+        }
+        let peers = |m: u64, n: usize| self.worker(m).is_some_and(|w| w.peers().len() == n);
+        self.until("all see three", || (1..=3).all(|m| peers(m, 3)))
+            .await;
+        let one = self.worker(1).unwrap();
+        let marks = one.register("marks").unwrap();
+        marks.put(b"used", &Value::Int(1), vec![]).await.unwrap();
+        let three = self.worker(3).unwrap().id();
+        self.crash(3);
+        self.until("3 is out of view", || peers(1, 2) && peers(2, 2))
+            .await;
+        self.crash(2);
+        world.set_files(2, BTreeMap::new());
+        let two = self.start_stored(2).await;
+        self.until("2 caught up", || !two.is_catching_up()).await;
+        assert_eq!(two.unheard(), [three], "seed {seed}");
+
+        let answers: Arc<Mutex<Vec<RegisterAnswer>>> = Arc::default();
+        world.hold({
+            let answers = answers.clone();
+            move |from, to, frame| {
+                if let Frame::State(StateFrame {
+                    message: StateMessage::RegisterReply { key, reply },
+                    ..
+                }) = frame
+                    && (from, to, key.as_slice()) == (2, 1, b"fresh")
+                {
+                    answers.lock().unwrap().push(reply.answer.clone());
+                }
+                false
+            }
+        });
+        let mut set = vec![one.id(), two.id(), three];
+        set.sort_unstable();
+        let look = RegisterRequest::Freeze {
+            id: RegisterId {
+                incarnation: 1,
+                op: u64::MAX,
+                attempt: 0,
+            },
+            epoch: 0,
+            ballot: RegisterTag::default(),
+            to: set.clone(),
+        };
+        let frame = StateFrame {
+            name: "marks".into(),
+            message: StateMessage::RegisterRequest {
+                key: b"fresh".to_vec(),
+                set,
+                request: look,
+            },
+        };
+        one.mesh().send_state(two.id(), frame);
+        let got = || answers.lock().unwrap().len();
+        self.until("2 answered the look", || got() == 1).await;
+        assert!(
+            matches!(answers.lock().unwrap()[0], RegisterAnswer::Recovering {}),
+            "seed {seed}: {:?}",
+            answers.lock().unwrap()
+        );
+
+        self.start_stored(3).await;
+        self.until("2 heard 3", || two.unheard().is_empty()).await;
+        self.until("2 answered the look again", || got() == 2).await;
+        answers.lock().unwrap().clone()
+    }
+}
+
+/// A look that a worker which lost its state withheld is answered once
+/// the worker it waited for is heard, with nobody asking again.
+#[test]
+fn a_withheld_look_is_answered_once_the_unheard_worker_is_heard() {
+    for seed in 0..2 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let answers = world.run(group.look_while_withheld());
+        let again = &answers[1];
+        assert!(
+            !matches!(again, RegisterAnswer::Recovering {}),
+            "seed {seed}: {answers:?}"
+        );
+    }
 }
