@@ -121,11 +121,15 @@ jobs:
       # Clippy first: it shares the dependency build with the tests.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The protocol checks of crates/noxerve-check run on Linux only: they
+      # drive the state machines in memory, with no network or clock, and
+      # the same seed gives the same run on every OS.
       - name: Tests
         run: >
           cargo test --workspace --locked
           --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
+          ${{ runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
       # The examples' tests start the example programs as separate
       # processes, pair them over QUIC and drive them with the client
       # library: two workers, three that contend for a hold while
