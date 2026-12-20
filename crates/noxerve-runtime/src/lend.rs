@@ -303,7 +303,7 @@ impl Lending {
                     )),
                     Err(e @ HoldError::FirstSets) => {
                         let sets = self.hold(mesh).first_sets().unwrap_or_default();
-                        let what = format!("{e}: first sets {:?} and {:?}", sets.0, sets.1);
+                        let what = crate::host::holds::first_sets_text(e, &sets);
                         Err(Failure::new(FailureKind::Unavailable, what))
                     }
                     Err(e @ HoldError::CatchingUp) => Err(Failure::new(

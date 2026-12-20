@@ -645,6 +645,12 @@ impl Desk {
         self.lock().pinned.clone()
     }
 
+    /// Whether the voter refuses to pin `set` for good: it refused or
+    /// dropped it, and no holder showed a certificate of it since.
+    pub(crate) fn refuses(&self, set: &[WorkerId]) -> bool {
+        self.lock().refuses(set)
+    }
+
     /// The set the voter is pinned to, with the moves that led to it.
     pub(crate) fn pinned_moves(&self) -> Option<(Vec<WorkerId>, Vec<MoveCertificate>)> {
         let st = self.lock();

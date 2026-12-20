@@ -1,0 +1,140 @@
+//! Voter-set rule 7 (docs/protocol.md, section 9.5): the answers that
+//! refuse a first set for good, counted by the worker that asked it. A
+//! voter pinned to another first set, one pinned by moves that neither
+//! start from the set nor pass through it, and one not pinned whose
+//! placement over a universe that only grows does not give the set: none
+//! ever pins it. Once more than half of the voters of this worker's own
+//! first pin refused it so, the voter drops it; once too few are left to
+//! grant the set it asks, the program is told, or the worker places again.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use noxerve_placement::WorkerId;
+
+use super::{HoldRt, MoveCertificate, RtState, fault};
+use crate::mesh::Mesh;
+
+/// What a voter that dropped its first pin uses next: the set a voter
+/// named, the moves to a set that one was pinned to, or, if one named
+/// none, the set it places.
+pub(super) enum Dropped {
+    Set(Vec<WorkerId>),
+    Moves(Vec<MoveCertificate>),
+    Nothing,
+}
+
+impl HoldRt {
+    /// Counts voter `from`'s answer to this worker's request for `asked`,
+    /// a first set, that names `set` instead, empty if it is not pinned
+    /// and placement does not give `asked`: each never grants `asked`.
+    /// Once too few of its voters are left to grant it, and this worker's
+    /// own voter is pinned to it or refused it, the program hears that
+    /// this worker cannot get the hold ([`super::HoldError::FirstSets`]). Else
+    /// the set is one a voter named, or one placed over a universe that
+    /// has grown since: it places again.
+    pub(super) fn refusal(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        set: &[WorkerId],
+        asked: &[WorkerId],
+    ) {
+        let first = st.moves.is_empty() && st.voters.as_deref() == Some(asked);
+        if !first || !asked.contains(&from) || set == asked {
+            return;
+        }
+        let (refusers, instead) = st.refusing.entry(asked.to_vec()).or_default();
+        refusers.insert(from);
+        if !set.is_empty() {
+            *instead = Some(set.to_vec());
+        }
+        if asked.len() - refusers.len() > asked.len() / 2 {
+            return;
+        }
+        let own = self.desk.pinned().as_deref() == Some(asked) || self.desk.refuses(asked);
+        if !own {
+            // A set a voter named is dead, and this worker's voter is free:
+            // it places again if that gives another set (rule 3).
+            if self.placed(mesh, &[]).is_some_and(|set| set != asked) {
+                st.voters = None;
+                st.chosen = false;
+                self.wake.notify_one();
+            }
+            return;
+        }
+        let instead = instead.clone();
+        let advertised = self.advertised(mesh).into_iter().map(|(_, (s, _))| s);
+        let held = advertised.into_iter().find(|s| s != asked);
+        st.first_sets = Some((asked.to_vec(), held.or(instead).unwrap_or_default()));
+        self.changed.notify_waiters();
+    }
+
+    /// Counts voter `from`'s answer to a request for `asked`, that it is
+    /// pinned to another first set, against `pinned`, this worker's voter's
+    /// pin: `pinned` once more than half of its voters answered so to a
+    /// request for it, if it is a first set. Each of them stored that it
+    /// never pins it.
+    pub(super) fn refused_by_most(
+        &self,
+        st: &mut RtState,
+        from: WorkerId,
+        pinned: Vec<WorkerId>,
+        asked: &[WorkerId],
+    ) -> Option<Vec<WorkerId>> {
+        let first = self
+            .desk
+            .pinned_moves()
+            .is_some_and(|(_, moves)| moves.is_empty());
+        if !first || !pinned.contains(&from) || asked != pinned.as_slice() {
+            return None;
+        }
+        if st.elsewhere.0 != pinned {
+            st.elsewhere = (pinned.clone(), BTreeSet::new());
+        }
+        st.elsewhere.1.insert(from);
+        (st.elsewhere.1.len() > pinned.len() / 2).then_some(pinned)
+    }
+
+    /// Drops the voter's first pin `pinned`, in a task, since the voter
+    /// stores first; then uses what voter `from` named, as a voter that is
+    /// not pinned does (docs/protocol.md, voter set, rule 7).
+    pub(super) fn drop_pin(
+        &self,
+        mesh: &Arc<Mesh>,
+        pinned: Vec<WorkerId>,
+        from: WorkerId,
+        then: Dropped,
+    ) {
+        let Some(rt) = self.this.upgrade() else {
+            return;
+        };
+        let mesh = mesh.clone();
+        mesh.driver.clone().spawn(async move {
+            match rt.desk.drop_pin(&mesh.driver, &pinned).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    let what = format!("hold {}: cannot store the voter's state: {e}", rt.name);
+                    return fault(&mesh, what);
+                }
+            }
+            mesh.publish_meta();
+            let mut st = rt.lock();
+            st.elsewhere = Default::default();
+            st.refusing = Default::default();
+            st.first_sets = None;
+            match then {
+                _ if st.stopped => {}
+                Dropped::Set(set) => rt.adopt(&mesh, &mut st, from, set, &[]),
+                Dropped::Moves(chain) => rt.take_moves(&mesh, &mut st, chain),
+                Dropped::Nothing => {
+                    st.voters = None;
+                    st.chosen = false;
+                    rt.wake.notify_one();
+                }
+            }
+        });
+    }
+}
