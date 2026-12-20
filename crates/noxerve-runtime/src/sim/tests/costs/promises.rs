@@ -38,7 +38,10 @@ const LISTS: &str = "workers exchange whole member lists";
 const LINKS: &str = "a worker links to every other, and closes no link";
 const BUCKETS: &str =
     "a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets";
-const WAITING: &str = "a worker that waits for a hold asks the voters again and again, also while nothing has changed";
+/// Once the voters know, the next worker's pre-vote that waits at each of
+/// the v voters is answered, and it runs one grant round.
+const AFTER: &str = "once the voters know that the holder is lost, each of the v = 5 voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋ = 17 (10 for the three voters of a group of three)";
+const RACED: &str = "the successor, whose pre-vote waits at the voters, is answered when they vote for its handover, and asks for that epoch itself while the take-over is on its way";
 const REANNOUNCED: &str = "the holder announces again on every link that opens (#126 stage C: announce again only to a worker whose link closed before the earlier announcement was sent)";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const RECORDS: &str =
@@ -75,14 +78,14 @@ const PROMISES: &[Promise] = &[
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
-    (CRASH, "asked after/frames", CONSTANT, "the same", None),
+    (CRASH, "asked after/frames", AtMost(17), AFTER, None),
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
-    (POWER, "asked after/frames", CONSTANT, "the same", None),
+    (POWER, "asked after/frames", AtMost(17), AFTER, None),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)", None),
-    (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
+    (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(RACED)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
     ("blob, put of 1 MiB", "bytes", CONSTANT, "the same", None),
