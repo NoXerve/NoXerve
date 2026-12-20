@@ -1,6 +1,6 @@
 //! What the searches and the walks are to show.
 
-use super::search::{Found, search, walks};
+use super::search::{Found, Share, search, search_share, walks};
 use super::*;
 
 /// A group of three that a fourth worker joins, and one loss of state.
@@ -114,6 +114,27 @@ fn finds(rules: Rules) {
     }
 }
 
+/// One share of the search of a loss during a join, as `NOXERVE_SHARE`
+/// says: the worker ranked last, 1 or 3, then the share and how many there
+/// are, as `1 0/2`. Every share passing is the search passing.
+#[test]
+#[ignore = "millions of states"]
+fn no_loss_during_a_join_misses_a_write_in_a_share() {
+    let said = std::env::var("NOXERVE_SHARE").expect("a share");
+    let (last, share) = said.split_once(' ').expect("a rank and a share");
+    let (index, of) = share.split_once('/').expect("a share of so many");
+    let number = |s: &str| s.parse::<u8>().expect("a number");
+    let rank = RANKS[usize::from(last != "1")];
+    let share = Share {
+        index: number(index),
+        of: number(of),
+    };
+    let found = search_share(rank, AT_ONCE, 100_000_000, share);
+    eprintln!("{share:?}: {} states, {} ended", found.states, found.ended);
+    assert!(!found.cut, "{} states", found.states);
+    assert!(found.wrong.is_none(), "{:?}", found.wrong);
+}
+
 /// A search of a loss during a join cut at `NOXERVE_SEARCH_STATES` states,
 /// five million unless it says otherwise, to time how fast a search runs.
 #[test]
@@ -142,18 +163,6 @@ fn no_join_and_loss_miss_a_write_if_worker_1_ranks_last() {
 #[ignore = "millions of states"]
 fn no_join_and_loss_miss_a_write_if_worker_3_ranks_last() {
     every_state(JOIN, RANKS[1]);
-}
-
-#[test]
-#[ignore = "millions of states"]
-fn no_loss_during_a_join_misses_a_write_if_worker_1_ranks_last() {
-    every_state(AT_ONCE, RANKS[0]);
-}
-
-#[test]
-#[ignore = "millions of states"]
-fn no_loss_during_a_join_misses_a_write_if_worker_3_ranks_last() {
-    every_state(AT_ONCE, RANKS[1]);
 }
 
 #[test]
