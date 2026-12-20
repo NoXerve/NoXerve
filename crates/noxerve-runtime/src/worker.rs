@@ -1524,13 +1524,30 @@ impl Worker {
     }
 
     /// Whether this worker lost its state (it was a member before this
-    /// start, and has no data directory, or one without its state) and has
-    /// not caught up yet: until then its replicas of keyed state with
+    /// start, and has no data directory, or one without its state) and
+    /// catches up: until it has, its replicas of keyed state with
     /// `linearizable` consistency recover before they answer, and a second
     /// worker of a replica set that loses its state meanwhile exceeds the
-    /// fault bound.
+    /// fault bound. False once it caught up, and once this start ended
+    /// before it did; [`caught_up`](Self::caught_up) tells which.
     pub fn is_catching_up(&self) -> bool {
-        self.mesh().state.is_amnesic()
+        self.mesh().state.is_catching_up()
+    }
+
+    /// Waits until this worker no longer [catches
+    /// up](Self::is_catching_up), and says how that ended.
+    ///
+    /// `true`: it caught up, or it lost nothing and had nothing to catch up
+    /// on; that comes at once.
+    ///
+    /// `false`: this start ended before it caught up. Another worker knows
+    /// a later start of this worker id ([`Event::Superseded`]), or this
+    /// start left or could not store what it recovered. It takes no more
+    /// work and will not catch up. Shut it down and start the worker again
+    /// with its data directory: the next start takes a later incarnation
+    /// and catches up as a worker that lost its state.
+    pub async fn caught_up(&self) -> bool {
+        self.mesh().state.caught_up().await
     }
 
     /// The service it runs.

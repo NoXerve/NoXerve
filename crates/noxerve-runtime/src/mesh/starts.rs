@@ -186,6 +186,31 @@ mod tests {
         assert!(mesh.driver.stopped());
     }
 
+    /// A start that lost its state and ends before it caught up no longer
+    /// counts as catching up, and says that it did not catch up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_that_ends_while_it_catches_up_no_longer_catches_up() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
+        // Lost its state: whatever its catch-up waits for, the start ending
+        // ends it.
+        mesh.state.lost_state().unwrap();
+        assert!(mesh.state.is_catching_up());
+
+        let refused = Refused {
+            id: 0,
+            reason: RefusedReason::Superseded,
+            message: String::new(),
+            incarnation: Some(5 << 32),
+        };
+        let (_member, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 3);
+        tx.send(wire::encode(&Frame::Refused(refused)).unwrap())
+            .unwrap();
+        until("the start ends", || mesh.driver.stopped()).await;
+        assert!(!mesh.state.is_catching_up());
+        assert!(!mesh.state.caught_up().await);
+    }
+
     /// Two starts of one worker while a worker leaves: what the older one
     /// says it holds counts for nothing, and one that knows it was passed
     /// does not say that its worker leaves, which its later start may not.
