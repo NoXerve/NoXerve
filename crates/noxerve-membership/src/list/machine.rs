@@ -141,7 +141,7 @@ impl List {
             // No part of this worker waits for a name of the list.
             reconcile::Output::Covered(_)
             | reconcile::Output::Unavailable(_)
-            | reconcile::Output::Compared(_) => None,
+            | reconcile::Output::Compared { .. } => None,
         }));
     }
 

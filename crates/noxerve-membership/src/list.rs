@@ -41,10 +41,37 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::reconcile::{Encoded, Item};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 
 pub use machine::{Input, List, Output};
 
 use crate::wire::{Meta, Status, Update};
+
+/// The form of an entry in a frame: an update without an accuser. Its keys
+/// are declared, and its metadata written, in the order of the
+/// deterministic encoding (RFC 8949, section 4.2.1): shorter keys first,
+/// then by their bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    id: WorkerId,
+    addr: String,
+    #[serde(serialize_with = "in_order")]
+    meta: Meta,
+    status: Status,
+    incarnation: u64,
+}
+
+/// Writes `meta` with its keys in the order of their encodings.
+fn in_order<S: Serializer>(meta: &Meta, s: S) -> Result<S::Ok, S::Error> {
+    let mut pairs: Vec<(&String, &String)> = meta.iter().collect();
+    pairs.sort_by(|a, b| (a.0.len(), a.0.as_bytes()).cmp(&(b.0.len(), b.0.as_bytes())));
+    let mut map = s.serialize_map(Some(pairs.len()))?;
+    for (k, v) in pairs {
+        map.serialize_entry(k, v)?;
+    }
+    map.end()
+}
 
 /// What the list says of a member's state, from the least to the greatest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -212,23 +239,37 @@ impl Item<WorkerId> for Entry {
 /// of suspicions, so an update that carries one is none.
 impl Encoded<WorkerId> for Entry {
     type Name = WorkerId;
-    type Entry = Update;
+    type Entry = Record;
 
     fn name(id: &WorkerId) -> WorkerId {
         *id
     }
 
-    fn entry(&self, id: &WorkerId) -> Update {
-        self.update(*id)
+    fn entry(&self, id: &WorkerId) -> Record {
+        let u = self.update(*id);
+        Record {
+            id: u.id,
+            addr: u.addr,
+            meta: u.meta,
+            status: u.status,
+            incarnation: u.incarnation,
+        }
     }
 
     fn read_name(id: WorkerId) -> Option<WorkerId> {
         Some(id)
     }
 
-    fn read_entry(update: Update) -> Option<(WorkerId, Self)> {
-        let suspicion = update.status == Status::Suspect || update.accuser.is_some();
-        (!suspicion).then(|| (update.id, Self::new(&update)))
+    fn read_entry(r: Record) -> Option<(WorkerId, Self)> {
+        let update = Update {
+            id: r.id,
+            incarnation: r.incarnation,
+            status: r.status,
+            addr: r.addr,
+            meta: r.meta,
+            accuser: None,
+        };
+        (update.status != Status::Suspect).then(|| (update.id, Self::new(&update)))
     }
 }
 

@@ -5,7 +5,7 @@
 use noxerve_replication::reconcile::{Content, Encoded, Item, Range};
 use proptest::prelude::*;
 
-use super::{Entry, State};
+use super::{Entry, Record, State};
 use crate::wire::{Status, Update};
 
 fn update() -> impl Strategy<Value = Update> {
@@ -78,7 +78,14 @@ proptest! {
         let entry = Entry::new(&a);
         let read = Entry::read_entry(entry.entry(&a.id));
         prop_assert_eq!(read, Some((a.id, entry.clone())));
-        let suspected = Entry::read_entry(a.clone());
+        let record = Record {
+            id: a.id,
+            addr: a.addr.clone(),
+            meta: a.meta.clone(),
+            status: a.status,
+            incarnation: a.incarnation,
+        };
+        let suspected = Entry::read_entry(record);
         prop_assert_eq!(suspected.is_none(), a.status == Status::Suspect);
     }
 
@@ -117,7 +124,7 @@ fn a_weight_is_about_the_encoded_size() {
             accuser: None,
         };
         let mut bytes = Vec::new();
-        ciborium::into_writer(&u, &mut bytes).expect("it encodes");
+        ciborium::into_writer(&Entry::new(&u).entry(&u.id), &mut bytes).expect("it encodes");
         let (weight, size) = (Entry::new(&u).weight(&u.id), bytes.len() as u64);
         assert!(weight >= size && weight <= size + 40, "{weight} for {size}");
     }
@@ -127,7 +134,9 @@ proptest! {
     /// Ranks order entries exactly as join does: of two entries, the one of
     /// the larger rank wins, and equal entries have equal ranks. Two
     /// different entries have one rank only if their fingerprints collide,
-    /// which no generated pair does; the exchange then sends them whole.
+    /// which no generated pair does; the exchange then sends them whole. A
+    /// guard of the order: what is sent when two ranks tie is tested in the
+    /// replication crate's `reconcile_ranks.rs`.
     #[test]
     fn ranks_order_entries_as_join_does(a in update(), b in update()) {
         let (x, y) = (Entry::new(&a), Entry::new(&b));
@@ -156,4 +165,42 @@ proptest! {
             prop_assert_eq!(joined(&tombstone, &y), y);
         }
     }
+}
+
+/// A record has one encoding, the deterministic one of RFC 8949: the keys
+/// of each map in the order of their encodings, shorter keys first, the
+/// metadata's as well.
+#[test]
+fn a_record_is_written_in_the_deterministic_order() {
+    use ciborium::Value;
+    let keys = |v: &Value| -> Vec<String> {
+        let Value::Map(pairs) = v else {
+            panic!("a map: {v:?}")
+        };
+        let text = |k: &Value| k.as_text().expect("a text key").to_string();
+        pairs.iter().map(|(k, _)| text(k)).collect()
+    };
+    let meta = [("site", "x"), ("bb", "y"), ("a", "z"), ("ab", "w")];
+    let u = Update {
+        id: 7,
+        incarnation: 3,
+        status: Status::Alive,
+        addr: "test://7".into(),
+        meta: meta
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        accuser: None,
+    };
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&Entry::new(&u).entry(&7), &mut bytes).expect("it encodes");
+    let value: Value = ciborium::from_reader(bytes.as_slice()).expect("it decodes");
+    assert_eq!(
+        keys(&value),
+        ["id", "addr", "meta", "status", "incarnation"]
+    );
+    let Value::Map(fields) = &value else {
+        unreachable!()
+    };
+    assert_eq!(keys(&fields[2].1), ["a", "ab", "bb", "site"]);
 }

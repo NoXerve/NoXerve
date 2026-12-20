@@ -135,13 +135,13 @@ pub fn carried<N, I>(message: &Message<N, I>) -> Vec<&(N, I)> {
         Message::Answer(replies) => replies
             .iter()
             .flat_map(|r| match &r.body {
-                Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, _) => {
+                Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, ..) => {
                     items.iter().collect()
                 }
                 _ => Vec::new(),
             })
             .collect(),
-        Message::Give(items, _) => items.iter().collect(),
+        Message::Give(items, ..) => items.iter().collect(),
     }
 }
 
@@ -181,7 +181,7 @@ impl Net {
                     {
                         let content = self.copies[&id].content();
                         for r in replies {
-                            if let Body::Ranked(lacks, _) = &mut r.body {
+                            if let Body::Ranked(lacks, ..) = &mut r.body {
                                 let all = content.iter(&r.range);
                                 *lacks = all.map(|(n, i)| (*n, i.clone())).collect();
                             }

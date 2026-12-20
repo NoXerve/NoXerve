@@ -291,9 +291,9 @@ impl ReconcileModel {
                 }
                 Message::Question(asks)
             }
-            Message::Give(mut items, rest) => {
+            Message::Give(mut items, rest, checks) => {
                 keep(&mut items);
-                Message::Give(items, rest)
+                Message::Give(items, rest, checks)
             }
             Message::Answer(mut replies) => {
                 for r in &mut replies {
@@ -317,7 +317,7 @@ impl ReconcileModel {
                             ranks.retain(|(n, _)| Some(*n) != r.range.from);
                         }
                     }
-                    if let Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, _) =
+                    if let Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, ..) =
                         &mut r.body
                     {
                         keep(items);
@@ -385,7 +385,7 @@ impl ReconcileModel {
                 Output::Covered(name) => self.write(w, id, name),
                 // Every copy here follows the protocol.
                 Output::Broken(from) => panic!("{id} takes an answer of {from} for a bad one"),
-                Output::Unavailable(_) | Output::Whole | Output::Compared(_) => {}
+                Output::Unavailable(_) | Output::Whole | Output::Compared { .. } => {}
             }
         }
     }

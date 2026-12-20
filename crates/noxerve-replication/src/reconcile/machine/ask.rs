@@ -1,7 +1,7 @@
 //! How a copy asks: what it asks of whom, and what it makes of the
 //! answers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
@@ -13,10 +13,9 @@ use crate::reconcile::{Digest, Item, Name, Range, Ranges};
 impl<N: Name, I: Item<N>> Reconciler<N, I> {
     /// Takes `range` from the question that `from` has not answered yet. If
     /// it keeps it for later, other sources are asked meanwhile. Gives what
-    /// the question knew of the answer: the most that it may cover, if the
-    /// question followed an answer by rank, and the digest that the other
-    /// copy said it holds in the range, if it said so.
-    pub(super) fn answered(&mut self, from: WorkerId, range: &Range<N>, later: bool) -> Known {
+    /// the question knew of the answer, if it followed an answer by rank:
+    /// the most that it may cover, and the names it claimed.
+    pub(super) fn answered(&mut self, from: WorkerId, range: &Range<N>, later: bool) -> Known<N> {
         let mut known = Known::default();
         let Some(peer) = self.peers.get_mut(&from) else {
             return known;
@@ -30,9 +29,12 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             if let Some(follow) = &task.follows {
                 let most = known.most.map_or(follow.covers, |m| m.min(follow.covers));
                 known.most = Some(most);
-            }
-            if task.range == *range {
-                known.theirs = task.theirs;
+                if let Some(names) = &follow.names {
+                    known
+                        .named
+                        .get_or_insert_with(Vec::new)
+                        .extend(names.clone());
+                }
             }
             let mut rest = Ranges::none();
             rest.insert(task.range.clone());
@@ -82,6 +84,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         let cause = || Cause::Source(from);
         let mut give = Vec::new();
         let mut rest = Ranges::none();
+        let mut checks = Vec::new();
         let mut room = self.limits.piece;
         for Reply {
             range,
@@ -110,20 +113,25 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                     let lacks = self.lacks(&range, &theirs, room);
                     Self::offer(lacks, &range, &mut give, &mut rest, &mut room);
                 }
-                Body::Ranked(lacks, wants) => {
-                    // It held each rank this copy claimed, and no other:
-                    // yet the digests differ. Equal ranks of items that
-                    // differ: it asks with its items.
-                    let tied = lacks.is_empty() && wants.is_empty();
-                    if tied
-                        && known
-                            .theirs
-                            .is_some_and(|d| d != self.content.digest(&range))
-                    {
+                Body::Ranked(lacks, wants, theirs) => {
+                    self.take(lacks, changed);
+                    // Where it wants nothing, this copy now holds what that
+                    // one does, unless items of equal rank differ: then the
+                    // digests of those names differ, and it asks with its
+                    // items.
+                    let wanted: BTreeSet<&N> = wants.iter().filter(|n| range.contains(n)).collect();
+                    let mine = match &known.named {
+                        Some(names) => self.check(
+                            names
+                                .iter()
+                                .filter(|n| range.contains(n) && !wanted.contains(n)),
+                        ),
+                        None => self.check_range(&range, &wanted),
+                    };
+                    if mine != theirs {
                         self.follow(from, range, None, covers);
                         continue;
                     }
-                    self.take(lacks, changed);
                     let held = wants.iter().filter(|n| range.contains(n));
                     let items =
                         held.filter_map(|n| Some((n.clone(), self.content.get(n)?.clone())));
@@ -174,6 +182,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                         }
                         continue;
                     }
+                    // Once the other copy took what it is given, it holds
+                    // what this one does here, unless items of equal rank
+                    // differ: it checks.
+                    checks.push((range.clone(), self.check_range(&range, &BTreeSet::new())));
                 }
                 Body::Parts(_) => {
                     // The first of them is asked first: what is left to ask
@@ -202,8 +214,21 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             }
             same
         });
-        if !give.is_empty() || rest.is_some() {
-            out.push(Output::Send(from, Message::Give(give, rest)));
+        // In order and apart, as replies to questions about ranges apart
+        // are: one that meets the one before is left out.
+        checks.sort_by(|a: &(Range<N>, Digest), b| a.0.from.cmp(&b.0.from));
+        let mut end: Option<Option<N>> = None;
+        checks.retain(|(r, _)| {
+            let apart = end
+                .as_ref()
+                .is_none_or(|to| matches!((to, &r.from), (Some(to), Some(from)) if to <= from));
+            if apart {
+                end = Some(r.to.clone());
+            }
+            apart
+        });
+        if !give.is_empty() || rest.is_some() || !checks.is_empty() {
+            out.push(Output::Send(from, Message::Give(give, rest, checks)));
         }
     }
 
@@ -343,9 +368,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             open.push((task, cover));
         }
         if !asks.is_empty() {
-            let peer = self.peers.entry(of).or_default();
-            peer.open = open;
-            peer.asked = true;
+            self.peers.entry(of).or_default().open = open;
             out.push(Output::Send(of, Message::Question(asks)));
         }
     }
@@ -373,12 +396,16 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 self.ask(w, sources.contains(&w), out);
             }
         }
-        // An exchange that it asked in ends with the last answer.
+        // An exchange that it asked in ends with the last answer, and the
+        // comparisons with that copy with it, unless another one waits.
         for (w, p) in std::mem::take(&mut self.peers) {
             if p.resting || !p.is_idle() {
                 self.peers.insert(w, p);
-            } else if p.asked {
-                out.push(Output::Compared(w));
+            } else if p.comparing.is_some() && !self.waits_for(w) {
+                out.push(Output::Compared {
+                    with: w,
+                    completed: true,
+                });
             }
         }
     }
@@ -391,12 +418,13 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         self.peers.entry(of).or_default().tasks.extend(tasks);
     }
 
-    /// The link to `w` closed. What any source can answer goes to another.
-    pub(super) fn close(&mut self, w: WorkerId, out: &mut Vec<Output<N, I>>) {
+    /// The link to `w` closed. What any source can answer goes to another,
+    /// and the comparison it ran waits again.
+    pub(super) fn close(&mut self, w: WorkerId) {
         self.kept.remove(&w);
         if let Some(peer) = self.peers.remove(&w) {
-            if peer.asked {
-                out.push(Output::Compared(w));
+            if let Some((range, differs)) = peer.comparing {
+                self.wait(w, range, differs);
             }
             // A question by name is one for this copy alone: another source
             // is asked about the whole range.

@@ -215,7 +215,10 @@ impl Digest {
     }
 }
 
-/// The sizes of an exchange. All copies of a content may use their own.
+/// The sizes of an exchange. All copies of a content may use their own, up
+/// to [`Limits::MOST`]: a copy keeps to its own in what it asks and sends,
+/// and reads what others send against [`Limits::MOST`], which the protocol
+/// fixes for every copy alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// Into how many parts a range is cut at most, and how many ranges a
@@ -231,6 +234,33 @@ pub struct Limits {
     /// them. Above that it keeps one range that spans them all: the asker
     /// then hears more than it asked for, and misses nothing.
     pub kept: usize,
+}
+
+impl Limits {
+    /// The most that any copy's limits are, fixed by the protocol
+    /// (protocol.md, section 9.5): what a message holds is read against
+    /// these, whatever the reader's own limits.
+    pub const MOST: Self = Self {
+        parts: 64,
+        eager: 64 * 1024,
+        piece: 64 * 1024,
+        sources: 64,
+        kept: 64,
+    };
+
+    /// These limits, within what the protocol allows: at least 2 parts, and
+    /// none above [`Limits::MOST`].
+    #[must_use]
+    pub fn bounded(self) -> Self {
+        let most = Self::MOST;
+        Self {
+            parts: self.parts.clamp(2, most.parts),
+            eager: self.eager.min(most.eager),
+            piece: self.piece.min(most.piece),
+            sources: self.sources.clamp(1, most.sources),
+            kept: self.kept.min(most.kept),
+        }
+    }
 }
 
 impl Default for Limits {

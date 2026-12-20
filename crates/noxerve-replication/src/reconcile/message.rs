@@ -42,7 +42,10 @@ pub enum Body<N, I> {
     Ranks(Vec<(N, u128)>),
     /// These items are all that the asker's claim of ranks lacks, and the
     /// asker holds more than this copy under these names: it sends them.
-    Ranked(Vec<(N, I)>, Vec<N>),
+    /// Last, the digest of all items of the names it speaks of but these,
+    /// those that digests leave out included: once the asker took the
+    /// items, it holds the same there, unless items of equal rank differ.
+    Ranked(Vec<(N, I)>, Vec<N>, Digest),
     /// The digests of the parts of the range, in order. Each part starts at
     /// its name and ends at the next one's; the first starts where the
     /// range does, whatever its name.
@@ -84,19 +87,23 @@ pub struct Reply<N, I> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Message<N, I> {
     /// Asks whether the receiver holds in this range what has this digest.
-    /// It says nothing if it does, so this is all that two equal copies
-    /// send, unless the sender names ranges here that it does not cover, or
-    /// may lack items of. An equal copy that is sure of names there says
-    /// so. At most [`Limits::parts`](super::Limits::parts) of them, and what
+    /// If it does, it answers so, with whether it covers the range, and if
+    /// it does not cover it without a doubt, the names it is sure of among
+    /// the ranges here that the sender does not cover, or may lack items of.
+    /// At most [`Limits::parts`](super::Limits::parts) of them, and what
     /// fits in a piece, but none only if it is sure of the whole range.
     Compare(Range<N>, Digest, Vec<Range<N>>),
     /// Questions. An asker has one under way with each copy.
     Question(Vec<Ask<N, I>>),
     /// Answers.
     Answer(Vec<Reply<N, I>>),
-    /// Items the receiver lacks, and a range in which the sender holds more
-    /// of them than it sent: the receiver asks for those itself.
-    Give(Vec<(N, I)>, Option<Range<N>>),
+    /// Items the receiver lacks; a range in which the sender holds more of
+    /// them than it sent, which the receiver compares; and ranges, in order
+    /// and apart, with the digest of what the sender holds there, those
+    /// items that digests leave out included: once the receiver took the
+    /// items, it holds the same there, unless items of equal rank differ,
+    /// and it compares those ranges as well.
+    Give(Vec<(N, I)>, Option<Range<N>>, Vec<(Range<N>, Digest)>),
 }
 
 /// The weight of one range's frame within a message, beside its names.
@@ -133,8 +140,8 @@ impl<N: Name, I: Item<N>> Body<N, I> {
             Body::Equal | Body::Later => 0,
             Body::Items(items) | Body::Lacks(items) => weight_of(items),
             Body::Ranks(ranks) => weight_of_ranks(ranks),
-            Body::Ranked(items, wants) => {
-                weight_of(items) + wants.iter().map(Name::weight).sum::<u64>()
+            Body::Ranked(items, wants, _) => {
+                weight_of(items) + wants.iter().map(Name::weight).sum::<u64>() + Digest::WEIGHT
             }
             Body::Parts(parts) => parts
                 .iter()
@@ -168,8 +175,12 @@ impl<N: Name, I: Item<N>> Message<N, I> {
                 .iter()
                 .map(|r| ENTRY + r.range.weight() + r.body.weight())
                 .sum(),
-            Message::Give(items, rest) => {
-                ENTRY + weight_of(items) + rest.as_ref().map_or(1, Range::weight)
+            Message::Give(items, rest, checks) => {
+                let checks: u64 = checks
+                    .iter()
+                    .map(|(r, _)| ENTRY + r.weight() + Digest::WEIGHT)
+                    .sum();
+                ENTRY + weight_of(items) + rest.as_ref().map_or(1, Range::weight) + checks
             }
         }
     }

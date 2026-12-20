@@ -184,7 +184,9 @@ proptest! {
     /// which crashes and one of whose links closes, a worker holds at least
     /// what the group held in each range it covers; it ends whole, having
     /// lacked nothing. The workers that join hold items from deltas before
-    /// they cover anything.
+    /// they cover anything. A guard: its sources hold the same, so it can't
+    /// see a question by name asked of another source, which
+    /// `a_range_covered_without_a_doubt_lacks_nothing` finds.
     #[test]
     fn a_covered_range_lacks_nothing(
         x in items(60),
@@ -414,9 +416,7 @@ proptest! {
         // Each range in doubt is named once in so many comparisons with the
         // same copy, and a message may hold one answer only.
         let turns = most.div_ceil(limits.parts) * ids.len() * 21;
-        let mut frames = 0;
         for turn in 0..=turns {
-            frames = net.sent.frames;
             for &a in &ids {
                 for &b in ids.iter().filter(|b| **b != a) {
                     net.compare(a, b, false);
@@ -432,14 +432,16 @@ proptest! {
         for copy in net.copies.values() {
             prop_assert_eq!(copy.doubtful().iter().cloned().collect::<Vec<_>>(), rest.clone());
         }
+        // Then each comparison is one digest and its answer.
+        let before = net.sent.frames;
         for &a in &ids {
             for &b in ids.iter().filter(|b| **b != a) {
                 net.compare(a, b, false);
             }
         }
-        frames = net.sent.frames.max(frames);
         net.run(&mut rng);
-        prop_assert_eq!(net.sent.frames, frames);
+        let pairs = (ids.len() * (ids.len() - 1)) as u64;
+        prop_assert_eq!(net.sent.frames - before, 2 * pairs);
     }
 
     /// Both get the join: whoever compares, and also when both do at once.
@@ -601,7 +603,8 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
         held().prop_map(Body::Items),
         held().prop_map(Body::Lacks),
         ranks().prop_map(Body::Ranks),
-        (held(), prop::collection::vec(0u64..12, 0..3)).prop_map(|(h, w)| Body::Ranked(h, w)),
+        (held(), prop::collection::vec(0u64..12, 0..3), digest())
+            .prop_map(|(h, w, d)| Body::Ranked(h, w, d)),
         parts.prop_map(Body::Parts),
     ];
     let covers = prop::sample::select(vec![Cover::No, Cover::MayLack, Cover::Yes]);
@@ -615,7 +618,12 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
             .prop_map(|(r, d, unsure)| Message::Compare(r, d, unsure)),
         prop::collection::vec(ask, 0..3).prop_map(Message::Question),
         prop::collection::vec(reply, 0..3).prop_map(Message::Answer),
-        (held(), prop::option::of(range())).prop_map(|(i, r)| Message::Give(i, r)),
+        (
+            held(),
+            prop::option::of(range()),
+            prop::collection::vec((range(), digest()), 0..2)
+        )
+            .prop_map(|(i, r, c)| Message::Give(i, r, c)),
     ]
 }
 

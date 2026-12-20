@@ -2,28 +2,33 @@
 //! content whose names and items have one ([`Encoded`]).
 //!
 //! Reading gives a message or nothing. It gives nothing for a message that
-//! no copy with the same limits sends:
+//! no copy sends, whatever its own limits, which are at most
+//! [`Limits::MOST`]:
 //!
 //! - one with an empty range, or with no question, answer or item at all;
 //! - one with items or ranks out of order, twice, or outside the range they
 //!   are about;
 //! - a comparison whose ranges in doubt are out of order, overlap, lie
 //!   outside the range compared, or are more than one message names;
-//! - a question of more ranges than `parts`, or an answer cut into none or
-//!   more than `parts`;
+//! - a question of more ranges than [`Limits::MOST`] parts, or an answer cut
+//!   into none or more;
+//! - a gift whose checked ranges are out of order, overlap, or are more;
 //! - ranks of items that have none ([`Item::RANKED`]).
 //!
 //! Bytes are read only if they are the bytes that the message they give
-//! encodes to ([`Message::decode`]): each message has one form. Who reads
-//! such a message closes the link it came on, as for bytes that don't
-//! decode. The range that a gift says the sender holds more of is any it
-//! likes: that makes the receiver ask the sender about it, which costs the
-//! sender alone.
+//! encodes to ([`Message::decode`]): each message has one form, the
+//! deterministic encoding of RFC 8949, section 4.2.1 (protocol.md, section
+//! 9.5). Who reads such a message closes the link it came on, as for bytes
+//! that don't decode. The range that a gift says the sender holds more of
+//! is any it likes: the receiver compares it with the sender's, as one
+//! comparison that waits, which costs the sender as much as the receiver.
 //!
 //! A range is an array of its two bounds, `null` for none. A rank is an
 //! array of a name and an unsigned integer. A digest is one
 //! byte string: the count and the length in 8 bytes each and the hash in
-//! 16, most significant byte first.
+//! 16, most significant byte first. The fields of each map are declared in
+//! the order of their keys' encodings, as the deterministic encoding sorts
+//! them: shorter keys first, then by their bytes.
 
 use serde::de::{DeserializeOwned, Deserializer, Error, Visitor};
 use serde::ser::Serializer;
@@ -76,11 +81,14 @@ pub enum Frame<N, E> {
     Answer(Vec<Replied<N, E>>),
     /// [`Message::Give`].
     Give {
-        /// What the receiver lacks.
-        entries: Vec<E>,
         /// Where the sender holds more of it.
         #[serde(default = "none", skip_serializing_if = "Option::is_none")]
         rest: Option<Span<N>>,
+        /// Ranges with the digest of what the sender holds there.
+        #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<(Span<N>, Sum)>,
+        /// What the receiver lacks.
+        entries: Vec<E>,
     },
 }
 
@@ -92,10 +100,10 @@ fn none<T>() -> Option<T> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Asked<N, E> {
-    range: Span<N>,
     claim: Claimed<N, E>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cover: bool,
+    range: Span<N>,
 }
 
 /// The form of a [`Claim`].
@@ -116,9 +124,9 @@ pub enum Claimed<N, E> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Replied<N, E> {
+    holds: Holds<N, E>,
     range: Span<N>,
     covers: Covers,
-    holds: Holds<N, E>,
 }
 
 /// The form of a [`Cover`].
@@ -138,7 +146,7 @@ enum Holds<N, E> {
     Entries(Vec<E>),
     Lacks(Vec<E>),
     Ranks(Vec<(N, u128)>),
-    Ranked(Vec<E>, Vec<N>),
+    Ranked(Vec<E>, Vec<N>, Sum),
     Parts(Vec<(Option<N>, Sum)>),
     Later,
 }
@@ -236,16 +244,20 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                     })
                     .collect(),
             ),
-            Self::Give(items, rest) => Frame::Give {
-                entries: entries(items),
+            Self::Give(items, rest, checks) => Frame::Give {
                 rest: rest.as_ref().map(span::<N, I>),
+                checks: checks
+                    .iter()
+                    .map(|(r, d)| (span::<N, I>(r), (*d).into()))
+                    .collect(),
+                entries: entries(items),
             },
         }
     }
 
-    /// The message that `frame` stands for; nothing if no copy with these
-    /// limits sends it.
-    pub fn read(frame: Form<N, I>, limits: &Limits) -> Option<Self> {
+    /// The message that `frame` stands for; nothing if no copy sends it.
+    pub fn read(frame: Form<N, I>) -> Option<Self> {
+        let limits = Limits::MOST;
         let ranked = || I::RANKED.then_some(());
         Some(match frame {
             Frame::Compare {
@@ -306,12 +318,13 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                             ranked()?;
                             Body::Ranks(read_ranks::<N, I, _>(r, &range)?)
                         }
-                        Holds::Ranked(e, wants) => {
+                        Holds::Ranked(e, wants, check) => {
                             ranked()?;
                             let lacks = read_entries(e, Some(&range))?;
                             let wants: Vec<_> = wants.into_iter().map(|n| (n, ())).collect();
                             let wants = read_ranks::<N, I, _>(wants, &range)?;
-                            Body::Ranked(lacks, wants.into_iter().map(|(n, _)| n).collect())
+                            let wants = wants.into_iter().map(|(n, _)| n).collect();
+                            Body::Ranked(lacks, wants, check.into())
                         }
                         // Whether they are in order is for the copy to say:
                         // it knows what it asked.
@@ -339,14 +352,26 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                 };
                 Self::Answer(replies.into_iter().map(read).collect::<Option<_>>()?)
             }
-            Frame::Give { entries, rest } => {
-                (!entries.is_empty() || rest.is_some()).then_some(())?;
+            Frame::Give {
+                rest,
+                checks,
+                entries,
+            } => {
+                let something = !entries.is_empty() || rest.is_some() || !checks.is_empty();
+                (something && checks.len() <= limits.parts).then_some(())?;
+                let checks: Vec<(Range<N>, Digest)> = checks
+                    .into_iter()
+                    .map(|(r, d)| Some((read_span::<N, I>(r)?, d.into())))
+                    .collect::<Option<_>>()?;
+                let ranges: Vec<Range<N>> = checks.iter().map(|(r, _)| r.clone()).collect();
+                apart(&ranges).then_some(())?;
                 Self::Give(
                     read_entries(entries, Some(&Range::all()))?,
                     match rest {
                         Some(rest) => Some(read_span::<N, I>(rest)?),
                         None => None,
                     },
+                    checks,
                 )
             }
         })
@@ -366,11 +391,11 @@ where
     }
 
     /// The message that `bytes` stand for: nothing if they don't decode, if
-    /// no copy with these limits sends it ([`Message::read`]), or if they
-    /// are not the bytes that it encodes to.
-    pub fn decode(bytes: &[u8], limits: &Limits) -> Option<Self> {
+    /// no copy sends it ([`Message::read`]), or if they are not the bytes
+    /// that it encodes to.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let frame: Form<N, I> = ciborium::from_reader(bytes).ok()?;
-        let message = Self::read(frame, limits)?;
+        let message = Self::read(frame)?;
         (message.encode() == bytes).then_some(message)
     }
 }
@@ -397,9 +422,11 @@ fn holds<N: Name, I: Encoded<N>>(body: &Body<N, I>) -> Holds<I::Name, I::Entry> 
         Body::Items(items) => Holds::Entries(entries(items)),
         Body::Lacks(items) => Holds::Lacks(entries(items)),
         Body::Ranks(ranks) => Holds::Ranks(rank_forms::<N, I>(ranks)),
-        Body::Ranked(items, wants) => {
-            Holds::Ranked(entries(items), wants.iter().map(I::name).collect())
-        }
+        Body::Ranked(items, wants, check) => Holds::Ranked(
+            entries(items),
+            wants.iter().map(I::name).collect(),
+            (*check).into(),
+        ),
         Body::Parts(parts) => {
             let part = |(from, d): &(Option<N>, Digest)| (from.as_ref().map(I::name), (*d).into());
             Holds::Parts(parts.iter().map(part).collect())

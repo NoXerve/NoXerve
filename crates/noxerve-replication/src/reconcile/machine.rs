@@ -39,10 +39,12 @@ pub enum Input<N, I> {
     /// Compares a range with another worker's copy. It waits while an
     /// exchange that this copy asks in is under way with any, as two at once
     /// could bring the same item twice, or while the link to that worker
-    /// rests ([`Input::Closed`]); answering others doesn't count. It starts
-    /// at the step that ends the last of them. Comparisons with one worker
+    /// rests ([`Input::Closed`]); answering others doesn't count. Waiting
+    /// comparisons start one at a time, in the order they were asked for, at
+    /// the step that ends the exchange before. Comparisons with one worker
     /// that wait become one, of the span of their ranges, which knows that
-    /// the copies differ if any of them did.
+    /// the copies differ if any of them did, and keeps the place of the
+    /// first. [`Output::Compared`] says when they ended.
     Compare {
         /// The other worker.
         with: WorkerId,
@@ -96,10 +98,17 @@ pub enum Output<N, I> {
     Broken(WorkerId),
     /// The copy is whole. Given once, to a copy that did not start so.
     Whole,
-    /// An exchange in which this copy asked this worker ended: the copy
-    /// holds what that worker held, then, in each range that it asked about,
-    /// unless the link closed first.
-    Compared(WorkerId),
+    /// Every comparison with this worker that was asked for
+    /// ([`Input::Compare`]) has ended, and none waits. If `completed`, the
+    /// copy holds what that worker held, then, in each range compared. If
+    /// not, the worker left the view first. A link that closes ends no
+    /// comparison: it is asked again, once the link may open again.
+    Compared {
+        /// The other worker.
+        with: WorkerId,
+        /// Whether the comparisons ran to their end.
+        completed: bool,
+    },
 }
 
 /// Why a copy may lack items of names it covers.
@@ -152,12 +161,22 @@ impl<N> Task<N> {
 }
 
 /// What a question knew of its answer.
-#[derive(Clone, Copy, Debug, Default)]
-struct Known {
+#[derive(Clone, Debug)]
+struct Known<N> {
     /// The most that the answer may cover.
     most: Option<Cover>,
-    /// What the other copy said it holds in the range.
-    theirs: Option<Digest>,
+    /// The names it claimed the ranks of, if it followed an answer by rank:
+    /// its answer speaks of them alone.
+    named: Option<Vec<N>>,
+}
+
+impl<N> Default for Known<N> {
+    fn default() -> Self {
+        Self {
+            most: None,
+            named: None,
+        }
+    }
 }
 
 /// What is under way with one other copy, as its asker.
@@ -170,8 +189,9 @@ struct Peer<N> {
     open: Vec<(Task<N>, bool)>,
     /// Its link closed, and no round came since.
     resting: bool,
-    /// It was asked something since the exchange began.
-    asked: bool,
+    /// The comparison that this exchange runs, if it runs one: its range,
+    /// and whether the copies were known to differ there.
+    comparing: Option<(Range<N>, bool)>,
 }
 
 impl<N> Default for Peer<N> {
@@ -180,7 +200,7 @@ impl<N> Default for Peer<N> {
             tasks: VecDeque::new(),
             open: Vec::new(),
             resting: false,
-            asked: false,
+            comparing: None,
         }
     }
 }
@@ -230,9 +250,10 @@ where
     /// Ranges to ask any source about.
     shared: VecDeque<Task<N>>,
     peers: BTreeMap<WorkerId, Peer<N>>,
-    /// Comparisons that wait: per other copy, the range, and whether the
-    /// copies are known to differ there.
-    later: BTreeMap<WorkerId, (Range<N>, bool)>,
+    /// Comparisons that wait, in the order they were asked for: the other
+    /// copy, the range, and whether the copies are known to differ there.
+    /// One for each other copy at most.
+    later: VecDeque<(WorkerId, Range<N>, bool)>,
     /// Per asker, ranges to answer once this copy covers them.
     kept: BTreeMap<WorkerId, Ranges<N>>,
     waits: BTreeMap<u64, Range<N>>,
@@ -255,10 +276,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     pub fn joining(limits: Limits) -> Self {
         Self {
             content: Content::new(),
-            limits: Limits {
-                parts: limits.parts.max(2),
-                ..limits
-            },
+            limits: limits.bounded(),
             covered: Ranges::none(),
             doubtful: Ranges::none(),
             named: BTreeMap::new(),
@@ -269,7 +287,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             gone: Vec::new(),
             shared: VecDeque::new(),
             peers: BTreeMap::new(),
-            later: BTreeMap::new(),
+            later: VecDeque::new(),
             kept: BTreeMap::new(),
             waits: BTreeMap::new(),
             degraded: false,
@@ -431,27 +449,73 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
-    /// Starts the comparisons that wait, while this copy asks nothing.
-    fn start_later(&mut self, out: &mut Vec<Output<N, I>>) {
-        while self.is_idle() {
-            let free = |w: &&WorkerId| !self.peers.contains_key(w);
-            let Some(&with) = self.later.keys().find(free) else {
-                return;
-            };
-            let Some((range, differs)) = self.later.remove(&with) else {
-                return;
-            };
-            if differs {
-                let peer = self.peers.entry(with).or_default();
-                peer.tasks.push_back(Task::new(range, None));
-                self.ask_all(out);
-            } else {
-                let digest = self.content.digest(&range);
-                let unsure = self.unsure(with, &range);
-                let compare = Message::Compare(range, digest, unsure);
-                out.push(Output::Send(with, compare));
+    /// Lets a comparison with `with` wait, or joins it to the one that
+    /// waits for that copy.
+    fn wait(&mut self, with: WorkerId, range: Range<N>, differs: bool) {
+        if let Some((_, waits, known)) = self.later.iter_mut().find(|(w, ..)| *w == with) {
+            let mut both = Ranges::none();
+            both.insert(waits.clone());
+            both.insert(range);
+            if let Some(span) = both.span() {
+                *waits = span;
             }
+            *known |= differs;
+        } else {
+            self.later.push_back((with, range, differs));
         }
+    }
+
+    /// Whether a comparison with `with` waits.
+    fn waits_for(&self, with: WorkerId) -> bool {
+        self.later.iter().any(|(w, ..)| *w == with)
+    }
+
+    /// Starts the first comparison that waits, while this copy asks
+    /// nothing: one at a time.
+    fn start_later(&mut self, out: &mut Vec<Output<N, I>>) {
+        if !self.is_idle() {
+            return;
+        }
+        let free = |(w, ..): &(WorkerId, Range<N>, bool)| !self.peers.contains_key(w);
+        let Some(at) = self.later.iter().position(free) else {
+            return;
+        };
+        let Some((with, range, differs)) = self.later.remove(at) else {
+            return;
+        };
+        let peer = self.peers.entry(with).or_default();
+        peer.comparing = Some((range.clone(), differs));
+        if differs {
+            peer.tasks.push_back(Task::new(range, None));
+            self.ask_all(out);
+        } else {
+            // The other copy always answers: until then, this one asks.
+            peer.open = vec![(Task::new(range.clone(), None), false)];
+            let digest = self.content.digest(&range);
+            let unsure = self.unsure(with, &range);
+            out.push(Output::Send(with, Message::Compare(range, digest, unsure)));
+        }
+    }
+
+    /// The digest of the items it holds under `names`, those that digests
+    /// leave out included: what a comparison by rank checks.
+    fn check<'a>(&self, names: impl IntoIterator<Item = &'a N>) -> Digest
+    where
+        N: 'a,
+    {
+        let held = names
+            .into_iter()
+            .filter_map(|n| Some(Digest::of(n, self.content.get(n)?)));
+        held.fold(Digest::default(), Digest::plus)
+    }
+
+    /// The same of what it holds in `range`, but under `except`.
+    fn check_range(&self, range: &Range<N>, except: &BTreeSet<&N>) -> Digest {
+        let held = self
+            .content
+            .iter(range)
+            .filter(|(n, _)| !except.contains(n));
+        held.fold(Digest::default(), |d, (n, i)| d.plus(Digest::of(n, i)))
     }
 
     fn fail_waits(&mut self, out: &mut Vec<Output<N, I>>) {
@@ -469,18 +533,31 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         match message {
             Message::Compare(range, digest, unsure) => {
                 if self.content.digest(&range) == digest {
+                    // It always answers, so that the other copy knows when
+                    // the comparison ended.
+                    let covers = self.covers(&range);
+                    let mut replies = vec![Reply {
+                        range: range.clone(),
+                        body: Body::Equal,
+                        covers,
+                    }];
                     if unsure.is_empty() {
                         self.cover(range, Cover::Yes, || Cause::Source(from), out);
+                        out.push(Output::Send(from, Message::Answer(replies)));
                         return;
                     }
                     // Each of them is news to the sender, so what does not
                     // fit one message comes after a later comparison.
-                    let mut room = self.limits.piece;
-                    let mut replies: Vec<Reply<N, I>> = Vec::new();
+                    let mut room = self.limits.piece.saturating_sub(ENTRY + range.weight());
+                    let unsure = if covers == Cover::Yes {
+                        Vec::new()
+                    } else {
+                        unsure
+                    };
                     for u in &unsure {
                         for r in self.sure(&u.meet(&range)).iter() {
                             let weight = ENTRY + r.weight();
-                            if weight > room && !replies.is_empty() {
+                            if weight > room {
                                 break;
                             }
                             room = room.saturating_sub(weight);
@@ -491,9 +568,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                             });
                         }
                     }
-                    if !replies.is_empty() {
-                        out.push(Output::Send(from, Message::Answer(replies)));
-                    }
+                    out.push(Output::Send(from, Message::Answer(replies)));
                 } else {
                     let claim = Claim::Digest(digest);
                     let replies = self.replies(vec![(range, Some(&claim))], Vec::new());
@@ -512,11 +587,19 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 }
             }
             Message::Answer(replies) => self.take_answer(from, replies, changed, out),
-            Message::Give(items, rest) => {
+            Message::Give(items, rest, checks) => {
                 self.take(items, changed);
+                // A range whose items are not what the sender holds, now
+                // that this copy took them, holds items of equal rank that
+                // differ; and where the sender holds more, it is to be
+                // asked. Both are comparisons that wait, as others do.
+                for (range, theirs) in checks {
+                    if self.check_range(&range, &BTreeSet::new()) != theirs {
+                        self.wait(from, range, true);
+                    }
+                }
                 if let Some(rest) = rest {
-                    let peer = self.peers.entry(from).or_default();
-                    peer.tasks.push_back(Task::new(rest, None));
+                    self.wait(from, rest, true);
                 }
             }
         }
@@ -561,14 +644,22 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
             Input::Left(w) => {
                 self.view.remove(&w);
                 self.named.remove(&w);
-                self.later.remove(&w);
-                self.close(w, out);
+                let comparing = self.peers.get(&w).is_some_and(|p| p.comparing.is_some());
+                let ended = comparing || self.waits_for(w);
+                self.close(w);
+                self.later.retain(|(x, ..)| *x != w);
+                if ended {
+                    out.push(Output::Compared {
+                        with: w,
+                        completed: false,
+                    });
+                }
                 if let Some(at) = self.sources.iter().position(|s| *s == w) {
                     self.gone.push(self.sources.remove(at));
                 }
             }
             Input::Closed(w) => {
-                self.close(w, out);
+                self.close(w);
                 self.peers.entry(w).or_default().resting = true;
                 if matches!(&self.phase, Phase::Remaining(left) if left.contains(&w)) {
                     self.ask_remaining(w);
@@ -583,16 +674,7 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
                 with,
                 range,
                 differs,
-            } => {
-                let waits = self.later.entry(with).or_insert((range.clone(), differs));
-                let mut both = Ranges::none();
-                both.insert(waits.0.clone());
-                both.insert(range);
-                if let Some(span) = both.span() {
-                    waits.0 = span;
-                }
-                waits.1 |= differs;
-            }
+            } => self.wait(with, range, differs),
             Input::Received(from, message) => self.receive(from, message, &mut changed, out),
             Input::Need(id, range) => {
                 if !self.covered.covers(&range) {

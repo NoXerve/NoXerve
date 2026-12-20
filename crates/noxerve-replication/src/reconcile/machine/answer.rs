@@ -1,7 +1,7 @@
 //! How a copy answers a question: what it holds that the asker lacks, and
 //! the answers that fit one message.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
@@ -115,7 +115,9 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                     .collect();
                 let weight = weight_of(&lacks) + wants.iter().map(Name::weight).sum::<u64>();
                 if left.is_none() && (first || weight <= room) {
-                    return Body::Ranked(lacks, wants);
+                    let wanted: BTreeSet<&N> = wants.iter().collect();
+                    let check = self.check_range(range, &wanted);
+                    return Body::Ranked(lacks, wants, check);
                 }
             }
             Some(Claim::Named(theirs)) => {
@@ -133,7 +135,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 }
                 let weight = weight_of(&lacks) + wants.iter().map(Name::weight).sum::<u64>();
                 if first || weight <= room {
-                    return Body::Ranked(lacks, wants);
+                    let named = theirs.iter().map(|(n, _)| n);
+                    let check =
+                        self.check(named.filter(|n| range.contains(n) && !wants.contains(n)));
+                    return Body::Ranked(lacks, wants, check);
                 }
             }
             _ if small => {

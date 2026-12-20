@@ -2,9 +2,11 @@
 //! read from bytes, between two copies run in memory: a content of names
 //! with texts, and a member list. The input is a script: deliver, drop or
 //! change a message in flight, hand a copy bytes as if a third worker sent
-//! them, compare, start a round, close a link, or write. No bytes may make
-//! a copy panic, bytes are read only as the encoding of what they give, and
-//! a copy that covers a range never stops covering it.
+//! them, compare, start a round, close a link, or write. The two copies may
+//! have different limits. No bytes may make a copy panic, every message a
+//! copy sends is read, whatever the limits of the copy that reads it, bytes
+//! are read only as the encoding of what they give, and a copy that covers
+//! a range never stops covering it.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -92,13 +94,26 @@ impl Script<'_> {
     }
 }
 
-fn limits() -> Limits {
-    Limits {
-        parts: 3,
-        eager: 40,
-        piece: 400,
-        sources: 2,
-        kept: 2,
+/// The limits of a copy: small ones, which cut contents into many
+/// messages, the least, the default, or the most the protocol reads.
+fn limits(choice: u8) -> Limits {
+    match choice % 4 {
+        0 => Limits {
+            parts: 3,
+            eager: 40,
+            piece: 400,
+            sources: 2,
+            kept: 2,
+        },
+        1 => Limits {
+            parts: 2,
+            eager: 0,
+            piece: 256,
+            sources: 1,
+            kept: 1,
+        },
+        2 => Limits::default(),
+        _ => Limits::MOST,
     }
 }
 
@@ -130,7 +145,7 @@ where
         for o in out {
             if let Output::Send(to, message) = o {
                 let bytes = message.encode();
-                assert_eq!(Message::decode(&bytes, &limits()), Some(message.clone()));
+                assert_eq!(Message::decode(&bytes), Some(message.clone()));
                 if to != OTHER {
                     if self.queue.len() >= QUEUE {
                         self.queue.remove(0);
@@ -159,7 +174,7 @@ where
                         let mut bytes = message.encode();
                         let i = usize::from(script.byte()) % bytes.len();
                         bytes[i] ^= script.byte() | 1;
-                        match Message::decode(&bytes, &limits()) {
+                        match Message::decode(&bytes) {
                             Some(m) => m,
                             None => continue,
                         }
@@ -174,7 +189,7 @@ where
                 3 => {
                     // Bytes from the script, as if the other worker sent them.
                     let bytes = script.bytes(usize::from(arg)).to_vec();
-                    if let Some(message) = Message::<N, I>::decode(&bytes, &limits()) {
+                    if let Some(message) = Message::<N, I>::decode(&bytes) {
                         assert_eq!(message.encode(), bytes);
                         self.step(at, Input::Received(OTHER, message));
                     }
@@ -213,12 +228,19 @@ fn update(script: &mut Script<'_>) -> (u64, Entry) {
     } else {
         format!("w{id}")
     };
+    let mut meta = Meta::new();
+    let keys = script.byte();
+    for (bit, key) in ["site", "a", "bb"].into_iter().enumerate() {
+        if keys >> bit & 1 == 1 {
+            meta.insert(key.to_string(), format!("{id}"));
+        }
+    }
     let update = Update {
         id,
         incarnation: u64::from(script.byte() % 4),
         status,
         addr,
-        meta: Meta::new(),
+        meta,
         accuser: None,
     };
     (id, Entry::new(&update))
@@ -226,7 +248,9 @@ fn update(script: &mut Script<'_>) -> (u64, Entry) {
 
 fuzz_target!(|data: &[u8]| {
     let mut script = Script(data);
-    match script.byte() & 1 {
+    let first = script.byte();
+    let (one, two) = (limits(first >> 1), limits(first >> 3));
+    match first & 1 {
         0 => {
             let text = |s: &mut Script<'_>| {
                 let name = u64::from(s.byte() % 16);
@@ -235,7 +259,7 @@ fuzz_target!(|data: &[u8]| {
                 (name, Text(text))
             };
             let mut net = Net {
-                copies: [Reconciler::founded(limits()), Reconciler::joining(limits())],
+                copies: [Reconciler::founded(one), Reconciler::joining(two)],
                 queue: Vec::new(),
             };
             for n in 0..12 {
@@ -245,7 +269,7 @@ fuzz_target!(|data: &[u8]| {
         }
         _ => {
             let mut net = Net {
-                copies: [Reconciler::founded(limits()), Reconciler::joining(limits())],
+                copies: [Reconciler::founded(one), Reconciler::joining(two)],
                 queue: Vec::new(),
             };
             for id in 0..6 {

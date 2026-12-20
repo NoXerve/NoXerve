@@ -4,7 +4,7 @@
 
 use proptest::prelude::*;
 
-use super::{Asked, Claimed, Covers, Encoded, Frame, Holds, Replied, Sum};
+use super::{Asked, Claimed, Covers, Encoded, Frame, Holds, Replied, Span, Sum};
 use crate::reconcile::message::{Ask, Body, Claim, Cover, Message, Reply};
 use crate::reconcile::{Digest, Item, Limits, Range, Ranges};
 
@@ -174,20 +174,33 @@ fn ask() -> impl Strategy<Value = Ask<u64, Text>> {
 fn reply() -> impl Strategy<Value = Reply<u64, Text>> {
     let parts = prop::collection::vec((prop::option::of(any::<u64>()), digest()), 1..4);
     let covers = prop::sample::select(vec![Cover::No, Cover::MayLack, Cover::Yes]);
-    (range(), parts, covers, 0..7, ranks()).prop_flat_map(|(range, parts, covers, which, ranks)| {
-        (items(&range), items(&range)).prop_map(move |(items, wanted)| Reply {
-            range: range.clone(),
-            body: match which {
-                0 => Body::Equal,
-                1 => Body::Items(items),
-                2 => Body::Lacks(items),
-                3 => Body::Parts(parts.clone()),
-                4 => Body::Ranks(ranked(&items, &ranks)),
-                5 => Body::Ranked(items, wanted.into_iter().map(|(n, _)| n).collect()),
-                _ => Body::Later,
-            },
-            covers,
-        })
+    (range(), parts, covers, 0..7, ranks(), digest()).prop_flat_map(
+        |(range, parts, covers, which, ranks, check)| {
+            (items(&range), items(&range)).prop_map(move |(items, wanted)| Reply {
+                range: range.clone(),
+                body: match which {
+                    0 => Body::Equal,
+                    1 => Body::Items(items),
+                    2 => Body::Lacks(items),
+                    3 => Body::Parts(parts.clone()),
+                    4 => Body::Ranks(ranked(&items, &ranks)),
+                    5 => Body::Ranked(items, wanted.into_iter().map(|(n, _)| n).collect(), check),
+                    _ => Body::Later,
+                },
+                covers,
+            })
+        },
+    )
+}
+
+/// Ranges in order and apart, with a digest each.
+fn checks() -> impl Strategy<Value = Vec<(Range<u64>, Digest)>> {
+    (prop::collection::vec(range(), 0..3), digest()).prop_map(|(ranges, d)| {
+        let mut apart = Ranges::none();
+        for r in ranges {
+            apart.insert(r);
+        }
+        apart.iter().map(|r| (r.clone(), d)).collect()
     })
 }
 
@@ -204,10 +217,11 @@ fn message() -> impl Strategy<Value = M> {
         }),
         prop::collection::vec(ask(), 1..4).prop_map(Message::Question),
         prop::collection::vec(reply(), 1..4).prop_map(Message::Answer),
-        (items(&Range::all()), prop::option::of(range()))
-            .prop_filter("something given", |(items, rest)| !items.is_empty()
-                || rest.is_some())
-            .prop_map(|(items, rest)| Message::Give(items, rest)),
+        (items(&Range::all()), prop::option::of(range()), checks())
+            .prop_filter("something given", |(items, rest, checks)| !items.is_empty()
+                || rest.is_some()
+                || !checks.is_empty())
+            .prop_map(|(items, rest, checks)| Message::Give(items, rest, checks)),
     ]
 }
 
@@ -215,14 +229,10 @@ fn encoded(m: &M) -> Vec<u8> {
     m.encode()
 }
 
-fn limits() -> Limits {
-    Limits::default()
-}
-
 proptest! {
     #[test]
     fn a_message_comes_back(m in message()) {
-        prop_assert_eq!(M::decode(&m.encode(), &limits()), Some(m));
+        prop_assert_eq!(M::decode(&m.encode()), Some(m));
     }
 
     /// Bytes are read only if they are the bytes of what they give: so each
@@ -242,7 +252,7 @@ proptest! {
         let mut longer = m.encode();
         longer.extend(&extra);
         for bytes in [changed, longer, noise] {
-            if let Some(read) = M::decode(&bytes, &limits()) {
+            if let Some(read) = M::decode(&bytes) {
                 prop_assert_eq!(read.encode(), bytes);
             }
         }
@@ -273,9 +283,9 @@ fn what_no_copy_sends_is_refused() {
         doubts,
     };
     let reply = |holds| Replied {
+        holds,
         range: some(2, 9),
         covers: Covers::Yes,
-        holds,
     };
     let text = |n: u64| (n, String::new());
     let answer = |entries| Frame::Answer(vec![reply(Holds::Entries(entries))]);
@@ -286,15 +296,22 @@ fn what_no_copy_sends_is_refused() {
         ))])
     };
     let ask = |claim| Asked {
-        range: some(2, 9),
         claim,
         cover: false,
+        range: some(2, 9),
     };
-    let give = |entries, rest| Frame::Give { entries, rest };
-    let limits = Limits {
-        parts: 3,
-        ..Limits::default()
+    let give = |entries, rest| Frame::Give {
+        rest,
+        checks: vec![],
+        entries,
     };
+    let checked = |checks: Vec<Span<u64>>| Frame::<u64, (u64, String)>::Give {
+        rest: None,
+        checks: checks.into_iter().map(|r| (r, digest)).collect(),
+        entries: vec![],
+    };
+    let most = Limits::MOST.parts as u64;
+    let ranked = || Holds::Ranked(vec![], vec![], digest);
     let many = |n: u64| {
         (0..n)
             .map(|i| some(10 + 2 * i, 11 + 2 * i))
@@ -308,8 +325,8 @@ fn what_no_copy_sends_is_refused() {
         (compare(some(2, 9), vec![some(4, 4)]), false),
         (compare(some(2, 9), vec![some(5, 6), some(3, 4)]), false),
         (compare(some(2, 9), vec![some(3, 5), some(4, 6)]), false),
-        (compare((Some(10), None), many(3)), true),
-        (compare((Some(10), None), many(4)), false),
+        (compare((Some(10), None), many(most)), true),
+        (compare((Some(10), None), many(most + 1)), false),
         (answer(vec![text(2), text(8)]), true),
         (answer(vec![text(8), text(2)]), false),
         (answer(vec![text(2), text(2)]), false),
@@ -318,18 +335,19 @@ fn what_no_copy_sends_is_refused() {
         (ranks(vec![(2, 7), (8, 1)]), true),
         (ranks(vec![(8, 7), (2, 1)]), false),
         (ranks(vec![(9, 7)]), false),
-        (
-            Frame::Answer(vec![reply(Holds::Ranked(vec![], vec![]))]),
-            true,
-        ),
+        (Frame::Answer(vec![reply(ranked())]), true),
         (parts(1), true),
-        (parts(3), true),
+        (parts(most), true),
         (parts(0), false),
-        (parts(4), false),
+        (parts(most + 1), false),
         (Frame::Question(vec![ask(Claimed::Digest(digest))]), true),
         (Frame::Question(vec![]), false),
         (
-            Frame::Question(vec![ask(Claimed::Digest(digest)); 4]),
+            Frame::Question(vec![ask(Claimed::Digest(digest)); most as usize]),
+            true,
+        ),
+        (
+            Frame::Question(vec![ask(Claimed::Digest(digest)); most as usize + 1]),
             false,
         ),
         (give(vec![text(2), text(8)], None), true),
@@ -337,17 +355,19 @@ fn what_no_copy_sends_is_refused() {
         (give(vec![], None), false),
         (give(vec![text(8), text(2)], None), false),
         (give(vec![text(2), text(2)], None), false),
+        (checked(vec![some(2, 4), some(4, 9)]), true),
+        (checked(vec![some(4, 9), some(2, 4)]), false),
+        (checked(vec![some(2, 5), some(4, 9)]), false),
+        (checked(vec![some(4, 4)]), false),
+        (checked(many(most + 1)), false),
     ] {
-        assert_eq!(M::read(frame.clone(), &limits).is_some(), good, "{frame:?}");
+        assert_eq!(M::read(frame.clone()).is_some(), good, "{frame:?}");
     }
     // Ranks of items that have none.
     for (frame, good) in [
         (answer(vec![text(2)]), true),
         (ranks(vec![(2, 7)]), false),
-        (
-            Frame::Answer(vec![reply(Holds::Ranked(vec![], vec![]))]),
-            false,
-        ),
+        (Frame::Answer(vec![reply(ranked())]), false),
         (
             Frame::Question(vec![ask(Claimed::Ranks(vec![(2, 7)]))]),
             false,
@@ -357,7 +377,48 @@ fn what_no_copy_sends_is_refused() {
             false,
         ),
     ] {
-        let read = Message::<u64, Plain>::read(frame.clone(), &limits);
+        let read = Message::<u64, Plain>::read(frame.clone());
         assert_eq!(read.is_some(), good, "{frame:?}");
     }
+}
+
+/// Each message has one form: the keys of a map in the order of their
+/// encodings, shorter first, and integers and lengths in their shortest
+/// form. The same message with its keys in another order, or a length in a
+/// longer form, is refused.
+#[test]
+fn a_message_has_one_encoding() {
+    use ciborium::Value;
+    let message: M = Message::Give(vec![(2, Text("a".into()))], Some(Range::one(5)), vec![]);
+    let bytes = message.encode();
+    assert_eq!(M::decode(&bytes), Some(message.clone()));
+    let value: Value = ciborium::from_reader(bytes.as_slice()).expect("it decodes");
+    let Value::Map(outer) = value else {
+        panic!("a map")
+    };
+    let (key, Value::Map(fields)) = outer[0].clone() else {
+        panic!("a map of fields")
+    };
+    let keys: Vec<_> = fields
+        .iter()
+        .map(|(k, _)| k.as_text().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(keys, ["rest", "entries"], "shorter keys first");
+    let mut swapped = fields.clone();
+    swapped.reverse();
+    let mut other = Vec::new();
+    ciborium::into_writer(&Value::Map(vec![(key, Value::Map(swapped))]), &mut other)
+        .expect("it encodes");
+    let swapped: Result<Frame<u64, (u64, String)>, _> = ciborium::from_reader(other.as_slice());
+    assert!(swapped.is_ok(), "the form reads it");
+    assert_eq!(M::decode(&other), None, "keys out of order");
+    // A length of one byte, written in two.
+    let mut longer = bytes.clone();
+    let at = longer.iter().position(|b| *b == 0x61).expect("the text a");
+    longer.splice(at..=at, [0x78, 0x01]);
+    assert_eq!(
+        M::decode(&longer),
+        None,
+        "a length not in its shortest form"
+    );
 }

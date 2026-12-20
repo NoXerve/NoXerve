@@ -1,6 +1,9 @@
 //! Questions that follow an answer by rank: a question by name goes only to
 //! the copy that named the ranks, and covers no more than that answer did;
-//! and items of equal rank that differ are sent all the same.
+//! and items of equal rank that differ are sent all the same, on each path
+//! where ranks are compared: an answer by rank to ranks, to names, or to a
+//! digest, alone or beside items that differ in rank, whether the copies
+//! are known to differ or not.
 mod reconcile_net;
 
 use std::collections::VecDeque;
@@ -180,7 +183,7 @@ impl Item<u64> for Tagged {
 type Tags = Reconciler<u64, Tagged>;
 
 /// Compares `a` with `b` until they hold the same; gives the comparisons.
-fn compare_until_equal(a: &mut Tags, b: &mut Tags, most: usize) -> usize {
+fn compare_until_equal(a: &mut Tags, b: &mut Tags, differs: bool, most: usize) -> usize {
     for round in 0..=most {
         if a.content().digest(&Range::all()) == b.content().digest(&Range::all()) {
             return round;
@@ -189,7 +192,7 @@ fn compare_until_equal(a: &mut Tags, b: &mut Tags, most: usize) -> usize {
         let compare = Input::Compare {
             with: 1,
             range: Range::all(),
-            differs: false,
+            differs,
         };
         a.step(compare, &mut out);
         settle(&mut [&mut *a, &mut *b], 0, out);
@@ -198,29 +201,126 @@ fn compare_until_equal(a: &mut Tags, b: &mut Tags, most: usize) -> usize {
     panic!("not equal after {most} comparisons");
 }
 
+/// Copies `a` and `b` that hold `items` each, and then their own.
+fn tags(
+    limits: Limits,
+    both: &[(u64, Tagged)],
+    a: &[(u64, Tagged)],
+    b: &[(u64, Tagged)],
+) -> (Tags, Tags) {
+    let (mut ca, mut cb) = (Tags::founded(limits), Tags::founded(limits));
+    for (copy, own) in [(&mut ca, a), (&mut cb, b)] {
+        for (n, item) in both.iter().chain(own) {
+            copy.step(Input::Join(*n, item.clone()), &mut Vec::new());
+        }
+    }
+    (ca, cb)
+}
+
+fn tag(version: u64, tag: u64) -> Tagged {
+    Tagged { version, tag }
+}
+
+/// Items of equal rank that differ, in a large content and in one below
+/// `eager`, which is claimed by its ranks: one comparison sends them,
+/// whether the copies were known to differ or not.
 #[test]
 fn items_of_equal_rank_that_differ_are_sent() {
+    for (count, eager) in [(50, 0), (5, Limits::default().eager)] {
+        for differs in [false, true] {
+            let limits = Limits {
+                eager,
+                ..Limits::default()
+            };
+            let both: Vec<_> = (0..count).map(|n| (n, tag(1, 0))).collect();
+            let (mut a, mut b) = tags(limits, &both, &[(3, tag(2, 1))], &[(3, tag(2, 5))]);
+            let rounds = compare_until_equal(&mut a, &mut b, differs, 1);
+            println!("{count} names, differs {differs}: equal after {rounds} comparisons");
+            assert_eq!(a.content().get(&3), Some(&tag(2, 5)));
+        }
+    }
+}
+
+/// Records every message between `a` and `b` until none is under way.
+fn messages(a: &mut Tags, b: &mut Tags, out: Vec<Output<u64, Tagged>>) -> Vec<String> {
+    let mut queue: VecDeque<_> = out.into_iter().map(|o| (0, o)).collect();
+    let mut seen = Vec::new();
+    while let Some((from, o)) = queue.pop_front() {
+        if let Output::Send(to, m) = o {
+            seen.push(format!("{m:?}"));
+            let mut out = Vec::new();
+            let copy = if to == 0 { &mut *a } else { &mut *b };
+            copy.step(Input::Received(from, m), &mut out);
+            queue.extend(out.into_iter().map(|o| (to, o)));
+        }
+    }
+    seen
+}
+
+/// A copy behind in one name, and tied in another, asks by name; the
+/// answer gives the one it lacks, and the tie shows in its check. One
+/// comparison ends with both equal.
+#[test]
+fn a_tie_beside_a_difference_in_an_answer_by_name() {
     let limits = Limits {
         eager: 0,
         ..Limits::default()
     };
-    let (mut a, mut b) = (Tags::founded(limits), Tags::founded(limits));
-    for n in 0..50 {
-        let item = Tagged { version: 1, tag: 0 };
-        a.step(Input::Join(n, item.clone()), &mut Vec::new());
-        b.step(Input::Join(n, item), &mut Vec::new());
-    }
-    a.step(
-        Input::Join(7, Tagged { version: 2, tag: 1 }),
-        &mut Vec::new(),
+    let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
+    let (mut a, mut b) = tags(
+        limits,
+        &both,
+        &[(3, tag(2, 1))],
+        &[(2, tag(2, 0)), (3, tag(2, 5))],
     );
-    b.step(
-        Input::Join(7, Tagged { version: 2, tag: 5 }),
-        &mut Vec::new(),
+    let mut out = Vec::new();
+    let compare = Input::Compare {
+        with: 1,
+        range: Range::all(),
+        differs: false,
+    };
+    a.step(compare, &mut out);
+    let seen = messages(&mut a, &mut b, out);
+    assert!(seen.iter().any(|m| m.contains("Named")), "{seen:#?}");
+    assert_eq!(a.content().get(&2), Some(&tag(2, 0)));
+    assert_eq!(a.content().get(&3), Some(&tag(2, 5)));
+    assert_eq!(
+        a.content().digest(&Range::all()),
+        b.content().digest(&Range::all())
     );
-    let rounds = compare_until_equal(&mut a, &mut b, 2);
-    println!("equal after {rounds} comparisons");
-    assert_eq!(a.content().get(&7), Some(&Tagged { version: 2, tag: 5 }));
+}
+
+/// A copy that holds more of one name gives it, and the check it sends
+/// beside shows the tie in another: the other copy compares that range. One
+/// comparison ends with both equal.
+#[test]
+fn a_tie_beside_a_given_item() {
+    let limits = Limits {
+        eager: 0,
+        ..Limits::default()
+    };
+    let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
+    let (mut a, mut b) = tags(
+        limits,
+        &both,
+        &[(2, tag(2, 0)), (3, tag(2, 1))],
+        &[(3, tag(2, 5))],
+    );
+    let mut out = Vec::new();
+    let compare = Input::Compare {
+        with: 1,
+        range: Range::all(),
+        differs: false,
+    };
+    a.step(compare, &mut out);
+    let seen = messages(&mut a, &mut b, out);
+    assert!(seen.iter().any(|m| m.starts_with("Give")), "{seen:#?}");
+    assert_eq!(b.content().get(&2), Some(&tag(2, 0)));
+    assert_eq!(a.content().get(&3), Some(&tag(2, 5)));
+    assert_eq!(
+        a.content().digest(&Range::all()),
+        b.content().digest(&Range::all())
+    );
 }
 
 proptest! {
@@ -232,6 +332,7 @@ proptest! {
         a_items in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 0..24),
         b_items in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 0..24),
         eager in 0u64..400,
+        differs in any::<bool>(),
     ) {
         let limits = Limits { eager, ..Limits::default() };
         let (mut a, mut b) = (Tags::founded(limits), Tags::founded(limits));
@@ -244,7 +345,7 @@ proptest! {
             }
         }
         let names = a_items.len() + b_items.len();
-        let rounds = compare_until_equal(&mut a, &mut b, 2 * names + 1);
+        let rounds = compare_until_equal(&mut a, &mut b, differs, 2 * names + 1);
         prop_assert!(rounds <= 2 * names + 1);
         for (n, item) in &join {
             prop_assert_eq!(a.content().get(n), Some(item));

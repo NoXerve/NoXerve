@@ -60,7 +60,7 @@ type Spread = spread::Write<u64, Entry>;
 enum Carried {
     Writes(Vec<Spread>),
     Compared(Message<u64, Entry>),
-    Missed(Vec<spread::Tree>),
+    Missed(u64, Vec<spread::Tree>),
 }
 
 struct Group {
@@ -119,7 +119,7 @@ impl Group {
                 spread::weight(writes)
             }
             Carried::Compared(message) => message.weight(),
-            Carried::Missed(trees) => spread::TREE * trees.len() as u64,
+            Carried::Missed(_, trees) => spread::TREE * trees.len() as u64,
         };
         self.frames += 1;
         self.sent[from] += frame() + weight;
@@ -132,16 +132,11 @@ impl Group {
         for o in out {
             match o {
                 spread::Output::Send(to, writes) => self.send(at, to, Carried::Writes(writes)),
-                spread::Output::Missed(to, trees) => {
+                spread::Output::Missed(to, epoch, trees) => {
                     self.missed += 1;
-                    self.send(at, to, Carried::Missed(trees));
+                    self.send(at, to, Carried::Missed(epoch, trees));
                 }
-                spread::Output::Behind(from) => {
-                    let compare = reconcile::Input::Compare {
-                        with: from,
-                        range: Range::all(),
-                        differs: true,
-                    };
+                spread::Output::Behind(compare) => {
                     self.copy(at, compare);
                 }
             }
@@ -157,7 +152,11 @@ impl Group {
             match o {
                 reconcile::Output::Send(to, m) => self.send(at, to, Carried::Compared(m)),
                 reconcile::Output::Changed(_) => changed = true,
-                reconcile::Output::Compared(with) => self.spread(at, spread::Input::Caught(with)),
+                reconcile::Output::Compared {
+                    with,
+                    completed: true,
+                } => self.spread(at, spread::Input::Caught(with)),
+                reconcile::Output::Compared { .. } => {}
                 o => panic!("{o:?}"),
             }
         }
@@ -204,10 +203,10 @@ impl Group {
                 Carried::Compared(_) => {
                     self.copy(from, reconcile::Input::Closed(to as u64));
                 }
-                Carried::Missed(trees) if !gone => {
-                    self.spread(to, spread::Input::Missed(from as u64, trees));
+                Carried::Missed(epoch, trees) if !gone => {
+                    self.spread(to, spread::Input::Missed(from as u64, epoch, trees));
                 }
-                Carried::Missed(_) => {}
+                Carried::Missed(..) => {}
             }
         }
         any
@@ -453,7 +452,10 @@ fn a_crash_under_a_busy_writer_is_repaired_by_comparisons() {
 /// waits for it is dropped, and the whole subtree below it in the trees of
 /// the dropped writes catches up, each worker by comparing with its parent
 /// once the parent did, with no other comparison. Frames of one write each,
-/// so that each of its parents, one in each tree, passes the bound.
+/// so that each of its parents, one in each tree, passes the bound. One
+/// write per crossing, as fast as the other links take them: so what is
+/// dropped is what waited for the slow link alone, and the costs are those
+/// of catching up, not of a writer that overruns every link.
 #[test]
 fn a_slow_link_is_caught_up_down_its_subtree() {
     for n in sizes().into_iter().filter(|n| *n > 3) {
@@ -465,9 +467,7 @@ fn a_slow_link_is_caught_up_down_its_subtree() {
         let count = 3000;
         for name in 1..count {
             group.write(0, name, 1024);
-            if name % 10 == 9 {
-                group.cross();
-            }
+            group.cross();
         }
         group.run();
         let missed = group.missed;
@@ -480,6 +480,11 @@ fn a_slow_link_is_caught_up_down_its_subtree() {
              missed, all equal {crossings} crossings after the link took frames again, {bytes:.2} \
              bytes per byte delivered, the busiest {busiest:.2} times the mean"
         );
-        assert_eq!(group.behind(), 0, "{n}");
+        assert_eq!(group.behind(), 0, "{n}: caught up with no other comparison");
+        assert!(bytes <= 2.0, "{n}: {bytes:.2} bytes per byte");
+        assert!(
+            busiest <= 2.0,
+            "{n}: the busiest {busiest:.2} times the mean"
+        );
     }
 }

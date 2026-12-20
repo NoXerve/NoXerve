@@ -175,9 +175,10 @@ fn step(copy: &mut Copy, input: Input<u64, Write>) -> Vec<Output<u64, Write>> {
     out
 }
 
-/// Two copies that are equal send one digest, and nothing else.
+/// Two copies that are equal send one digest and the answer that it is
+/// equal, and nothing else.
 #[test]
-fn equal_copies_send_one_digest() {
+fn equal_copies_send_one_digest_and_its_answer() {
     let (mut a, mut b) = (
         Copy::founded(Limits::default()),
         Copy::founded(Limits::default()),
@@ -196,7 +197,16 @@ fn equal_copies_send_one_digest() {
         panic!("{out:?}");
     };
     assert!(message.weight() <= 32, "{}", message.weight());
-    assert_eq!(step(&mut b, Input::Received(1, message.clone())), []);
+    let out = step(&mut b, Input::Received(1, message.clone()));
+    let [Output::Send(1, answer)] = out.as_slice() else {
+        panic!("{out:?}");
+    };
+    assert!(answer.weight() <= 8, "{}", answer.weight());
+    let ended = Output::Compared {
+        with: 2,
+        completed: true,
+    };
+    assert_eq!(step(&mut a, Input::Received(2, answer.clone())), [ended]);
     assert!(a.is_idle() && b.is_idle());
 }
 
@@ -300,11 +310,7 @@ fn a_copy_whose_sources_are_gone_says_what_it_may_lack() {
             .all(|o| !matches!(o, Output::MayLack(_)))
     );
     let out = step(&mut new, Input::Left(2));
-    let [
-        Output::Compared(2),
-        Output::Send(3, Message::Question(asks)),
-    ] = out.as_slice()
-    else {
+    let [Output::Send(3, Message::Question(asks))] = out.as_slice() else {
         panic!("{out:?}");
     };
     assert!(
@@ -322,11 +328,7 @@ fn a_copy_whose_sources_are_gone_says_what_it_may_lack() {
         .filter(|o| !matches!(o, Output::Changed(_)))
         .collect();
     let may_lack = Output::MayLack(Cause::Gone(vec![1, 2]));
-    let ended = Output::Compared(3);
-    assert_eq!(
-        told,
-        [&may_lack, &Output::Whole, &ended, &Output::Covered(1)]
-    );
+    assert_eq!(told, [&may_lack, &Output::Whole, &Output::Covered(1)]);
 }
 
 /// A copy that takes names from one that may lack items says so as well,
@@ -343,11 +345,7 @@ fn a_doubt_travels_with_the_names() {
     let mut new = Copy::joining(Limits::default());
     step(&mut new, Input::CatchUp(vec![4]));
     let out = step(&mut new, Input::Received(4, reply(Cover::MayLack)));
-    let ended = Output::Compared(4);
-    assert_eq!(
-        out,
-        [Output::MayLack(Cause::Source(4)), Output::Whole, ended]
-    );
+    assert_eq!(out, [Output::MayLack(Cause::Source(4)), Output::Whole]);
     assert_eq!(new.covers(&Range::one(5)), Cover::MayLack);
     let out = step(&mut new, Input::Received(1, reply(Cover::Yes)));
     assert_eq!(out, [Output::LacksNothing]);
@@ -378,10 +376,11 @@ fn a_question_kept_before_a_link_closed_is_asked_again() {
     assert!(asks(&step(&mut new, Input::Left(1)), 4));
 }
 
-/// Two equal copies end a doubt whichever of them compares, and say no more
-/// than before once it ended, or while both have it.
+/// Two equal copies end a doubt whichever of them compares, by the answer
+/// to its digest, and say no more than before once it ended, or while both
+/// have it.
 #[test]
-fn equal_copies_end_a_doubt_with_one_message_more() {
+fn equal_copies_end_a_doubt_by_the_answer_to_a_digest() {
     let doubtful = || {
         let mut copy = Copy::joining(Limits::default());
         let out = step(&mut copy, Input::CatchUp(vec![]));
@@ -389,6 +388,7 @@ fn equal_copies_end_a_doubt_with_one_message_more() {
         assert_eq!(out, [gone, Output::Whole]);
         copy
     };
+    // What b and then a say, beside the digest and its answer.
     let compare = |a: &mut Copy, b: &mut Copy| {
         let start = Input::Compare {
             with: 2,
@@ -398,19 +398,30 @@ fn equal_copies_end_a_doubt_with_one_message_more() {
         let Some(Output::Send(2, message)) = step(a, start).pop() else {
             panic!("it compares");
         };
-        step(b, Input::Received(1, message))
+        let mut told = Vec::new();
+        for o in step(b, Input::Received(1, message)) {
+            match o {
+                Output::Send(1, answer) => told.extend(step(a, Input::Received(2, answer))),
+                o => told.push(o),
+            }
+        }
+        told
     };
+    let ended = Output::Compared {
+        with: 2,
+        completed: true,
+    };
+    // In any order.
+    let same = |told: Vec<Output<u64, Write>>, expected: &[Output<u64, Write>]| {
+        told.len() == expected.len() && expected.iter().all(|o| told.contains(o))
+    };
+    let lacks_nothing = [Output::LacksNothing, ended.clone()];
     let mut sure = Copy::founded(Limits::default());
     let (mut a, mut b) = (doubtful(), doubtful());
-    assert_eq!(compare(&mut a, &mut b), []);
-    assert_eq!(compare(&mut sure, &mut b), [Output::LacksNothing]);
-    let answer = compare(&mut a, &mut b);
-    let [Output::Send(1, message)] = answer.as_slice() else {
-        panic!("{answer:?}");
-    };
-    let out = step(&mut a, Input::Received(2, message.clone()));
-    assert_eq!(out, [Output::LacksNothing]);
-    assert_eq!(compare(&mut a, &mut b), []);
+    assert!(same(compare(&mut a, &mut b), std::slice::from_ref(&ended)));
+    assert!(same(compare(&mut sure, &mut b), &lacks_nothing));
+    assert!(same(compare(&mut a, &mut b), &lacks_nothing));
+    assert!(same(compare(&mut a, &mut b), &[ended]));
 }
 
 /// A copy that holds nothing and is sure of these ranges alone: it took them
@@ -523,9 +534,10 @@ fn a_write_that_only_lost_members_held_is_missing_without_a_doubt() {
     assert!(new.content().get(&5).is_none());
 }
 
-/// A copy compares with one other at a time: a comparison asked meanwhile
-/// waits, and starts at the step that ends the exchange, also by a closed
-/// link. Two that wait for one worker become one.
+/// A copy compares with one other at a time, those that wait in the order
+/// they were asked for, and says when the comparisons with a worker ended.
+/// One whose link closes waits again, and ends only by its answers or by
+/// the worker leaving the view.
 #[test]
 fn one_comparison_at_a_time() {
     let compare = |with, differs| Input::Compare {
@@ -533,24 +545,74 @@ fn one_comparison_at_a_time() {
         range: Range::all(),
         differs,
     };
-    let asked = |out: &[Output<u64, Write>], to| match out {
-        [Output::Compared(_), Output::Send(w, Message::Question(_))] => *w == to,
-        _ => false,
+    let ended = |with, completed| Output::Compared { with, completed };
+    let asks = |out: &[Output<u64, Write>]| -> Vec<u64> {
+        let sent = out.iter().filter_map(|o| match o {
+            Output::Send(w, Message::Question(_)) => Some(*w),
+            _ => None,
+        });
+        sent.collect()
+    };
+    let equal = || {
+        Message::Answer(vec![Reply {
+            range: Range::all(),
+            body: Body::Equal,
+            covers: Cover::Yes,
+        }])
     };
     let mut a = Copy::founded(Limits::default());
-    assert_eq!(step(&mut a, compare(2, true)).len(), 1);
+    assert_eq!(asks(&step(&mut a, compare(2, true))), [2]);
     assert_eq!(step(&mut a, compare(3, true)), []);
     assert_eq!(step(&mut a, compare(3, false)), []);
-    let equal = Reply {
-        range: Range::all(),
-        body: Body::Equal,
-        covers: Cover::Yes,
-    };
-    let out = step(&mut a, Input::Received(2, Message::Answer(vec![equal])));
-    assert!(asked(&out, 3), "{out:?}");
+    let out = step(&mut a, Input::Received(2, equal()));
+    assert_eq!(out[0], ended(2, true));
+    assert_eq!(asks(&out), [3], "{out:?}");
     assert_eq!(step(&mut a, compare(2, true)), []);
+    // The link to 3 closes: its comparison waits again, after 2's.
     let out = step(&mut a, Input::Closed(3));
-    assert!(asked(&out, 2), "{out:?}");
+    assert!(!out.iter().any(|o| matches!(o, Output::Compared { .. })));
+    assert_eq!(asks(&out), [2]);
+    let out = step(&mut a, Input::Received(2, equal()));
+    assert_eq!(out, [ended(2, true)], "3's link rests until a round");
+    assert_eq!(asks(&step(&mut a, Input::Round)), [3]);
+    // 3 leaves before it answers: ended, not completed.
+    assert_eq!(step(&mut a, Input::Left(3)), [ended(3, false)]);
+    assert!(a.is_idle());
+}
+
+/// Comparisons that don't know the copies differ run one at a time too:
+/// the other copy always answers, also when it holds the same.
+#[test]
+fn comparisons_by_digest_run_one_at_a_time() {
+    let compare = |with| Input::Compare {
+        with,
+        range: Range::all(),
+        differs: false,
+    };
+    let mut a = Copy::founded(Limits::default());
+    let mut b = Copy::founded(Limits::default());
+    step(&mut a, Input::Join(1, write(1)));
+    step(&mut b, Input::Join(1, write(1)));
+    let out = step(&mut a, compare(2));
+    let [Output::Send(2, sent)] = out.as_slice() else {
+        panic!("{out:?}");
+    };
+    assert!(matches!(sent, Message::Compare(..)));
+    assert_eq!(step(&mut a, compare(3)), [], "it waits for 2's answer");
+    let answer = step(&mut b, Input::Received(1, sent.clone()));
+    let [Output::Send(1, answer)] = answer.as_slice() else {
+        panic!("{answer:?}");
+    };
+    let out = step(&mut a, Input::Received(2, answer.clone()));
+    let completed = Output::Compared {
+        with: 2,
+        completed: true,
+    };
+    assert_eq!(out[0], completed);
+    assert!(matches!(
+        out.as_slice(),
+        [_, Output::Send(3, Message::Compare(..))]
+    ));
 }
 
 /// A worker that is cut off still reads what its copy covers.

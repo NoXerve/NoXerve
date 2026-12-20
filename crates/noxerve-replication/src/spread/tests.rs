@@ -2,7 +2,9 @@
 //! and what is dropped.
 
 use noxerve_placement::{GroupSalt, View};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+
+use proptest::prelude::*;
 
 use super::*;
 
@@ -130,7 +132,7 @@ fn a_queue_is_bounded() {
     // Writes of 91 B: the bound is passed once.
     for name in 0..=FRAMES * 1000 / 91 + 20 {
         for o in step(&mut w, Input::Own(name, flags(1))) {
-            if let Output::Missed(to, trees) = o {
+            if let Output::Missed(to, _, trees) = o {
                 missed.push((to, trees));
             }
         }
@@ -175,7 +177,7 @@ fn what_waits_is_bounded_for_all_links() {
             item: flags(1),
         };
         for o in step(&mut w, Input::New(write)) {
-            if let Output::Missed(_, trees) = o {
+            if let Output::Missed(_, _, trees) = o {
                 assert!(!trees.is_empty());
                 missed += 1;
             }
@@ -197,15 +199,17 @@ fn what_was_missed_is_told_down_the_trees_once_caught_up() {
         .filter(|(w, _)| *w != 5)
         .collect();
     assert_eq!(
-        step(&mut w, Input::Missed(9, trees[..10].to_vec())),
-        [Output::Behind(9)]
+        step(&mut w, Input::Missed(9, 0, trees[..10].to_vec())),
+        [behind(9)]
     );
-    assert_eq!(step(&mut w, Input::Missed(9, trees[10..].to_vec())), []);
+    assert_eq!(step(&mut w, Input::Missed(9, 0, trees[10..].to_vec())), []);
     // It missed more since the comparison began: one more.
-    assert_eq!(step(&mut w, Input::Caught(9)), [Output::Behind(9)]);
+    assert_eq!(step(&mut w, Input::Caught(9)), [behind(9)]);
+    // A link that closes ends no comparison.
+    assert_eq!(step(&mut w, Input::Closed(9)), []);
     let mut told: BTreeMap<WorkerId, Vec<Tree>> = BTreeMap::new();
     for o in step(&mut w, Input::Caught(9)) {
-        let Output::Missed(to, trees) = o else {
+        let Output::Missed(to, 0, trees) = o else {
             panic!("{o:?}");
         };
         assert!(told.insert(to, trees).is_none(), "one message per child");
@@ -237,7 +241,7 @@ fn what_was_had_already_is_told_down_its_trees() {
         .collect();
     let mut told: BTreeMap<WorkerId, Vec<Tree>> = BTreeMap::new();
     for o in step(&mut w, Input::Had(trees.clone())) {
-        let Output::Missed(to, trees) = o else {
+        let Output::Missed(to, 0, trees) = o else {
             panic!("{o:?}");
         };
         assert!(told.insert(to, trees).is_none(), "one message per child");
@@ -248,4 +252,96 @@ fn what_was_had_already_is_told_down_its_trees() {
         }
     }
     assert!(!told.is_empty());
+}
+
+/// A worker told of trees of another view than its own compares with the
+/// teller, and tells nobody of them.
+#[test]
+fn trees_of_another_view_are_told_of_to_nobody() {
+    let mut w = of(5, 40);
+    let trees = vec![(1, 7), (2, 8)];
+    assert_eq!(step(&mut w, Input::Missed(9, 1, trees)), [behind(9)]);
+    assert_eq!(step(&mut w, Input::Caught(9)), []);
+}
+
+/// If the worker it compares with leaves the view, it compares with the
+/// writers of the trees instead, and with nobody for a writer that left.
+#[test]
+fn a_worker_that_left_is_replaced_by_the_writers() {
+    let mut w = of(5, 40);
+    let trees = vec![(1, 7), (1, 8), (2, 9), (39, 3)];
+    assert_eq!(step(&mut w, Input::Missed(9, 0, trees)), [behind(9)]);
+    let salt = GroupSalt::derive(b"spread");
+    let view = View::new(1, (0..39).filter(|w| *w != 9));
+    let out = step(
+        &mut w,
+        Input::View(RotatedTrees::new(&salt, &view, |_| None)),
+    );
+    assert_eq!(out, [behind(1), behind(2)]);
+    let told = |out: Vec<Output<u64, Flags>>| -> Vec<Tree> {
+        let mut all: Vec<Tree> = out
+            .into_iter()
+            .flat_map(|o| match o {
+                Output::Missed(_, 1, trees) => trees,
+                o => panic!("{o:?}"),
+            })
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
+    assert_eq!(step(&mut w, Input::Caught(9)), [], "9 is gone");
+    let first = told(step(&mut w, Input::Caught(1)));
+    assert!(first.iter().all(|t| t.0 == 1));
+    let second = told(step(&mut w, Input::Caught(2)));
+    assert!(second.iter().all(|t| t.0 == 2));
+}
+
+proptest! {
+    /// Workers whose views are one member apart: the trees differ, and a
+    /// tree may come back to where it was. Notices that writes were missed
+    /// still end, each comparison running to its end at once: each worker
+    /// tells of a tree only what its parent in its own view told it, at
+    /// most once for each tree and child.
+    #[test]
+    fn notices_end_between_views_one_member_apart(
+        n in 4u64..30,
+        split in any::<u64>(),
+        trees in prop::collection::vec((any::<u64>(), any::<u32>()), 1..20),
+        start in any::<u64>(),
+    ) {
+        let salt = GroupSalt::derive(b"spread");
+        let small = RotatedTrees::new(&salt, &View::new(1, 0..n), |_| None);
+        let large = RotatedTrees::new(&salt, &View::new(2, 0..=n), |_| None);
+        let mut workers: Vec<Worker> = (0..=n)
+            .map(|w| {
+                let larger = w == n || (split >> (w % 64)) & 1 == 1;
+                let trees = if larger { large.clone() } else { small.clone() };
+                Spreader::new(w, trees, 1000)
+            })
+            .collect();
+        let trees: Vec<Tree> = trees.into_iter().map(|(w, t)| (w % n, t)).collect();
+        let start = start % n;
+        let at = |w: WorkerId| usize::try_from(w).expect("small");
+        let mut queue: VecDeque<(WorkerId, Output<u64, Flags>)> =
+            step(&mut workers[at(start)], Input::Had(trees.clone()))
+                .into_iter()
+                .map(|o| (start, o))
+                .collect();
+        let bound = 2 * (n + 1) * trees.len() as u64;
+        let mut notices = 0;
+        while let Some((from, o)) = queue.pop_front() {
+            let (to, input) = match o {
+                Output::Missed(to, epoch, told) => {
+                    notices += told.len() as u64;
+                    prop_assert!(notices <= bound, "{notices} notices of {} trees", trees.len());
+                    (to, Input::Missed(from, epoch, told))
+                }
+                Output::Behind(reconcile::Input::Compare { with, .. }) => (from, Input::Caught(with)),
+                o => panic!("{o:?}"),
+            };
+            let out = step(&mut workers[at(to)], input);
+            queue.extend(out.into_iter().map(|o| (to, o)));
+        }
+    }
 }

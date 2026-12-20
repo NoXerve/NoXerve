@@ -53,6 +53,8 @@ const ORDER_DOMAIN: &[u8] = b"noxerve fanout order";
 /// The trees of one view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotatedTrees {
+    /// The epoch of the view.
+    epoch: u64,
     /// The members of each site, in the view's order.
     sites: Vec<Vec<WorkerId>>,
     /// Each member's site and its place there, sorted by member.
@@ -91,7 +93,21 @@ impl RotatedTrees {
             })
             .collect();
         places.sort_unstable();
-        Self { sites, places }
+        Self {
+            epoch: view.epoch(),
+            sites,
+            places,
+        }
+    }
+
+    /// The epoch of the view whose trees these are.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Whether `member` is in the view.
+    pub fn contains(&self, member: WorkerId) -> bool {
+        self.place(member).is_some()
     }
 
     /// The members that `member` sends the message of `sender` with `key`

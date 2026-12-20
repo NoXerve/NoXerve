@@ -124,13 +124,13 @@ fn carried(message: &Message<u64, Entry>) -> Vec<&(u64, Entry)> {
         Message::Answer(replies) => replies
             .iter()
             .flat_map(|r| match &r.body {
-                Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, _) => {
+                Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, ..) => {
                     items.iter().collect()
                 }
                 _ => Vec::new(),
             })
             .collect(),
-        Message::Give(items, _) => items.iter().collect(),
+        Message::Give(items, ..) => items.iter().collect(),
     }
 }
 

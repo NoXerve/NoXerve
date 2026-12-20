@@ -80,7 +80,9 @@ fn it_asks_after_some_rounds_in_which_a_digest_differed() {
         for (from, digest) in [(2, shown), (3, equal), (4, shown)] {
             if !step(&mut a, Input::Showed(from, digest)).is_empty() {
                 asked.push((round, from));
-                step(&mut a, Input::Closed(from));
+                // It ends the exchange: a closed link would not, as the
+                // comparison is asked again once the link may open.
+                step(&mut a, Input::Gone(from));
             }
         }
         step(&mut a, Input::Round);
