@@ -1294,6 +1294,18 @@ enum Refusal {
     Awaiting,
 }
 
+/// Where the replicas of an operation's set stand in its current phase:
+/// [`Operation::standing`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// Those whose answer stands.
+    pub answered: Vec<WorkerId>,
+    /// Those that refused it, each with the other set it is pinned to.
+    pub pinned: Vec<(WorkerId, Vec<WorkerId>)>,
+    /// The others.
+    pub quiet: Vec<WorkerId>,
+}
+
 /// The recoveries an operation has learned of, and the answers of the
 /// current phase that still stand.
 #[derive(Clone, Debug)]
@@ -1659,6 +1671,32 @@ impl<V: Clone + PartialEq> Operation<V> {
             .filter(|r| !answered(r))
             .map(|&r| (r, request.clone()))
             .collect()
+    }
+
+    /// The replicas of its set whose answer to the current phase stands,
+    /// those that refused it naming another set they are pinned to, and the
+    /// others.
+    pub fn standing(&self) -> Standing {
+        let replicas = &self.config.replicas;
+        let answered = replicas
+            .iter()
+            .filter(|r| self.answers.current.contains_key(r));
+        let pinned = self.refused.iter().filter_map(|(&r, why)| match why {
+            Refusal::Pinned(set) => Some((r, set.clone())),
+            _ => None,
+        });
+        let pinned: Vec<_> = pinned.collect();
+        let quiet: Vec<WorkerId> = (replicas.iter())
+            .filter(|r| {
+                !self.answers.current.contains_key(r) && !pinned.iter().any(|(p, _)| p == *r)
+            })
+            .copied()
+            .collect();
+        Standing {
+            answered: answered.copied().collect(),
+            pinned,
+            quiet,
+        }
     }
 
     /// The request of the current phase.
