@@ -79,3 +79,69 @@ jobs:
           cd tree
           cargo test --release -p noxerve-runtime --lib --no-fail-fast -- strays --nocapture --test-threads=1 2>&1 | tee out.txt || true
           grep -E '^test |went wrong|panicked' out.txt
+
+  # The growth model's sweep: per size and planted bug, the runs that split
+  # and those that stall, with a told reason, without one in the one known
+  # shape that #172 closes, and without one.
+  model:
+    name: model counts from ${{ matrix.first }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [1000, 2000, 3000, 4000]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pinjoin-model
+      - name: Count
+        env:
+          NOXERVE_SIM_FIRST: ${{ matrix.first }}
+          NOXERVE_SIM_SEEDS: "1000"
+        run: |
+          cargo test --release -p noxerve-runtime --lib -- --ignored --nocapture --test-threads=1 growth_counts 2>&1 | tee out.txt || true
+          grep -E 'COUNTS|panicked|test result' out.txt
+
+  # The same runs of the whole library here and on master: groups that grow
+  # through crashes, from the same seeds.
+  regrowth:
+    name: regrowth on ${{ matrix.ref }} from ${{ matrix.first }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [pinjoin, master]
+        first: [1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500]
+    env:
+      TESTS: crates/noxerve-runtime/src/sim/tests
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: branch
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: tree
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tree
+          shared-key: strays-${{ matrix.ref }}
+      - name: Put the test in
+        run: |
+          cp branch/$TESTS/regrowth.rs tree/$TESTS/regrowth.rs
+          if ! grep -q '^mod regrowth;' tree/$TESTS.rs; then
+            sed -i 's/^mod passed;/mod passed;\nmod regrowth;/' tree/$TESTS.rs
+          fi
+      - name: Count
+        env:
+          NOXERVE_SIM_FIRST: ${{ matrix.first }}
+          NOXERVE_SIM_SEEDS: "500"
+        run: |
+          cd tree
+          cargo test --release -p noxerve-runtime --lib --no-fail-fast -- regrowth --include-ignored --nocapture --test-threads=1 2>&1 | tee out.txt || true
+          grep -E '^test |REGROWTH|split:|stalls:|panicked' out.txt
