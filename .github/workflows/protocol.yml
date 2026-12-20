@@ -59,6 +59,8 @@ jobs:
           - first set
           - first set downs
           - lost set
+          - lost set at once 1
+          - lost set at once 3
           - growth
           - reconcile model
           - joins
@@ -126,10 +128,15 @@ jobs:
       - name: First sets, every order with workers that go down
         if: ${{ matrix.check == 'first set downs' }}
         run: cargo test --release --locked -p noxerve-runtime --lib no_worker_down -- --nocapture --ignored
-      - name: One key with a loss of state as a worker joins or is down, every order
+      - name: One key with a loss of state after a worker joined, or while one is down, every order
         if: ${{ matrix.check == 'lost set' }}
         run: |
-          cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2
+          cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 --skip no_loss_during_a_join
+      - name: One key with a loss of state as a worker joins, every order, with worker 1 or 3 ranked last
+        if: ${{ startsWith(matrix.check, 'lost set at once') }}
+        run: |
+          cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
+            machines::lost_set::tests::no_loss_during_a_join_misses_a_write_if_worker_${{ matrix.check == 'lost set at once 1' && '1' || '3' }}_ranks_last
       - name: Groups that grow, 10,000 seeds of their cores, and 40 of whole workers that lose state
         if: ${{ matrix.check == 'growth' }}
         # Seeds of this night: day number × 10,000, and × 1,000.
