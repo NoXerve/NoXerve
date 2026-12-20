@@ -460,8 +460,9 @@ fn a_replica_leaves_a_stray_first_set() {
 /// Each key grows from three workers to five while worker 2 is cut off, and
 /// the others go down one by one. Workers 1 and 3 come back without their
 /// state while only worker 2 is up, which says the key is on the first
-/// three. Two of those three cannot tell, so each key is read again only if
-/// workers 1 and 3 take in the wider set once workers 4 and 5 are back.
+/// three. Their catch-ups wait, and name whom they wait for, so each key is
+/// read again only if workers 1 and 3 take in the wider set once workers 4
+/// and 5 are back.
 async fn a_growth_heard_of_late(g: Strays) -> Wrong {
     for m in 1..=3 {
         g.start(m).await;
@@ -490,17 +491,15 @@ async fn a_growth_heard_of_late(g: Strays) -> Wrong {
     for m in [1, 3] {
         g.begin(m, "empty").await;
         let worker = g.one(m);
-        // It cannot tell its sets, or it cannot catch up while workers it
-        // asks are down.
-        let blocked = || {
-            !worker
-                .mesh()
-                .state
-                .catch_up_blocked(worker.mesh())
-                .is_empty()
-        };
-        let waits = || !worker.is_catching_up() && worker.unresolved() > 0 || blocked();
-        g.until("a worker cannot tell its sets", waits).await;
+        // Its catch-up waits for the workers it asks, each of which
+        // answers only in part, and names them: worker 2 for worker 1, and
+        // workers 1 and 2 for worker 3.
+        let asked: &[u64] = if m == 1 { &[2] } else { &[1, 2] };
+        let mut named: Vec<_> = asked.iter().map(|&a| g.one(a).id()).collect();
+        named.sort_unstable();
+        let waits = || worker.mesh().state.catch_up_blocked(worker.mesh()) == named;
+        g.until("a worker's catch-up is told whom it waits for", waits)
+            .await;
     }
     for m in [4, 5] {
         g.start(m).await;
