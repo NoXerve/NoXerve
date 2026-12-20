@@ -59,6 +59,7 @@ pub mod query;
 pub mod reconcile;
 pub mod register;
 pub mod sets;
+pub mod spread;
 pub mod watch;
 pub mod zset;
 

@@ -1,0 +1,401 @@
+//! Questions that follow an answer by rank: a question by name goes only to
+//! the copy that named the ranks, and covers no more than that answer did;
+//! and items of equal rank that differ are sent all the same, on each path
+//! where ranks are compared: an answer by rank to ranks, to names, or to a
+//! digest, alone or beside items that differ in rank, whether the copies
+//! are known to differ or not.
+mod reconcile_net;
+
+use std::collections::VecDeque;
+
+use noxerve_machine::Machine;
+use noxerve_placement::WorkerId;
+use noxerve_replication::reconcile::{
+    Cover, Input, Item, Limits, Message, Output, Range, Reconciler,
+};
+use proptest::prelude::*;
+use reconcile_net::{Copy, Write};
+
+fn w(version: u64) -> Write {
+    Write {
+        version,
+        weight: 40,
+    }
+}
+
+fn step(c: &mut Copy, i: Input<u64, Write>) -> Vec<Output<u64, Write>> {
+    let mut out = Vec::new();
+    c.step(i, &mut out);
+    out
+}
+
+fn sends(out: &[Output<u64, Write>], to: WorkerId) -> Vec<Message<u64, Write>> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Send(t, m) if *t == to => Some(m.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Delivers every message between `copies`, whose ids are their places,
+/// until none is under way, starting with `out` of copy `from`: at most
+/// 10,000 frames, or it panics, as copies that never end would send for
+/// ever.
+fn settle<N: noxerve_replication::reconcile::Name, I: Item<N>>(
+    copies: &mut [&mut Reconciler<N, I>],
+    from: WorkerId,
+    out: Vec<Output<N, I>>,
+) -> usize {
+    let mut queue: VecDeque<_> = out.into_iter().map(|o| (from, o)).collect();
+    let mut frames = 0;
+    while let Some((from, o)) = queue.pop_front() {
+        if let Output::Send(to, m) = o {
+            frames += 1;
+            assert!(frames <= 10_000, "no end");
+            let mut out = Vec::new();
+            copies[to as usize].step(Input::Received(from, m), &mut out);
+            queue.extend(out.into_iter().map(|o| (to, o)));
+        }
+    }
+    frames
+}
+
+fn limits() -> Limits {
+    Limits {
+        parts: 2,
+        eager: 30,
+        piece: 1000,
+        sources: 2,
+        kept: 4,
+    }
+}
+
+/// B is whole but in doubt of every name: its one source left. It holds
+/// 1@1.
+fn in_doubt() -> Copy {
+    let mut b = Copy::joining(limits());
+    step(&mut b, Input::CatchUp(vec![9]));
+    step(&mut b, Input::Left(9));
+    assert!(b.is_whole());
+    assert_eq!(b.covers(&Range::all()), Cover::MayLack);
+    step(&mut b, Input::Join(1, w(1)));
+    b
+}
+
+/// C is sure, and holds 1@1 and 2@1.
+fn sure() -> Copy {
+    let mut c = Copy::founded(limits());
+    step(&mut c, Input::Join(1, w(1)));
+    step(&mut c, Input::Join(2, w(1)));
+    c
+}
+
+/// A joins, and already holds 1@0, from a delta: it claims its digest, B
+/// answers by rank, and A asks B for name 1 by name. Gives that question.
+fn asks_by_name(a: &mut Copy, b: &mut Copy, sources: Vec<WorkerId>) -> Message<u64, Write> {
+    let (ia, ib) = (0, 1);
+    step(a, Input::Join(1, w(0)));
+    let out = step(a, Input::CatchUp(sources));
+    let question = sends(&out, ib).remove(0);
+    let out = step(b, Input::Received(ia, question));
+    let answer = sends(&out, ia).remove(0);
+    let out = step(a, Input::Received(ib, answer));
+    let question = sends(&out, ib).remove(0);
+    let Message::Question(asks) = &question else {
+        panic!("a question: {question:?}");
+    };
+    assert!(format!("{asks:?}").contains("Named"), "{asks:?}");
+    question
+}
+
+/// The link to B closes with the question by name on it: C, a sure copy,
+/// is asked about the whole range, not by those names alone.
+#[test]
+fn a_question_by_name_is_asked_only_of_the_copy_that_named_the_ranks() {
+    let (mut a, mut b, mut c) = (Copy::joining(limits()), in_doubt(), sure());
+    asks_by_name(&mut a, &mut b, vec![1, 2]);
+    let out = step(&mut a, Input::Closed(1));
+    let asked = sends(&out, 2);
+    assert!(!format!("{asked:?}").contains("Named"), "{asked:?}");
+    settle(&mut [&mut a, &mut b, &mut c], 0, out);
+    let lacks = a.content().get(&2).is_none();
+    assert!(
+        !(a.covers(&Range::all()) == Cover::Yes && lacks),
+        "A is sure of every name and lacks 2, which the sure copy C held"
+    );
+    assert!(a.is_whole());
+}
+
+/// B's doubt ends before it hears the question by name: its answer covers
+/// no more than its answer by rank did, since A takes only what B held
+/// then.
+#[test]
+fn an_answer_by_name_covers_no_more_than_the_answer_by_rank() {
+    let (mut a, mut b, mut c) = (Copy::joining(limits()), in_doubt(), sure());
+    let question = asks_by_name(&mut a, &mut b, vec![1]);
+    let compare = Input::Compare {
+        with: 2,
+        range: Range::all(),
+        differs: false,
+    };
+    step(&mut b, Input::Entered(2));
+    let out = step(&mut b, compare);
+    settle(&mut [&mut a, &mut b, &mut c], 1, out);
+    assert_eq!(b.covers(&Range::all()), Cover::Yes, "B's doubt ended");
+    let out = step(&mut b, Input::Received(0, question));
+    settle(&mut [&mut a, &mut b, &mut c], 1, out);
+    let lacks = a.content().get(&2).is_none();
+    assert!(lacks, "only C and B hold 2");
+    assert_eq!(a.covers(&Range::all()), Cover::MayLack);
+}
+
+/// Joins by (version, tag); ranks by version and a 2-bit fingerprint of the
+/// tag, as member entries do with 62 bits: tags 1 and 5 have one rank.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Tagged {
+    version: u64,
+    tag: u64,
+}
+
+impl Item<u64> for Tagged {
+    fn join(&mut self, o: &Self) -> bool {
+        let key = |e: &Tagged| (e.version, e.tag % 4, e.tag);
+        let newer = key(o) > key(self);
+        if newer {
+            *self = o.clone();
+        }
+        newer
+    }
+
+    fn hash128(&self, n: &u64) -> u128 {
+        let h = blake3::hash(format!("{n} {} {}", self.version, self.tag).as_bytes());
+        u128::from_be_bytes(h.as_bytes()[..16].try_into().unwrap())
+    }
+
+    fn weight(&self, _: &u64) -> u64 {
+        80
+    }
+
+    const RANKED: bool = true;
+
+    fn rank(&self) -> Option<u128> {
+        Some(u128::from(self.version) << 64 | u128::from(self.tag % 4))
+    }
+}
+
+type Tags = Reconciler<u64, Tagged>;
+
+/// Compares `a` with `b` until they hold the same; gives the comparisons.
+fn compare_until_equal(a: &mut Tags, b: &mut Tags, differs: bool, most: usize) -> usize {
+    for round in 0..=most {
+        if a.content().digest(&Range::all()) == b.content().digest(&Range::all()) {
+            return round;
+        }
+        let mut out = Vec::new();
+        let compare = Input::Compare {
+            with: 1,
+            range: Range::all(),
+            differs,
+        };
+        a.step(Input::Entered(1), &mut Vec::new());
+        a.step(compare, &mut out);
+        settle(&mut [&mut *a, &mut *b], 0, out);
+        assert!(a.is_idle() && b.is_idle());
+    }
+    panic!("not equal after {most} comparisons");
+}
+
+/// Copies `a` and `b` that hold `items` each, and then their own.
+fn tags(
+    limits: Limits,
+    both: &[(u64, Tagged)],
+    a: &[(u64, Tagged)],
+    b: &[(u64, Tagged)],
+) -> (Tags, Tags) {
+    let (mut ca, mut cb) = (Tags::founded(limits), Tags::founded(limits));
+    // Each is in the other's view.
+    ca.step(Input::Entered(1), &mut Vec::new());
+    cb.step(Input::Entered(0), &mut Vec::new());
+    for (copy, own) in [(&mut ca, a), (&mut cb, b)] {
+        for (n, item) in both.iter().chain(own) {
+            copy.step(Input::Join(*n, item.clone()), &mut Vec::new());
+        }
+    }
+    (ca, cb)
+}
+
+fn tag(version: u64, tag: u64) -> Tagged {
+    Tagged { version, tag }
+}
+
+/// Items of equal rank that differ, in a large content and in one below
+/// `eager`, which is claimed by its ranks: one comparison sends them,
+/// whether the copies were known to differ or not.
+#[test]
+fn items_of_equal_rank_that_differ_are_sent() {
+    for (count, eager) in [(50, 0), (5, Limits::default().eager)] {
+        for differs in [false, true] {
+            let limits = Limits {
+                eager,
+                ..Limits::default()
+            };
+            let both: Vec<_> = (0..count).map(|n| (n, tag(1, 0))).collect();
+            let (mut a, mut b) = tags(limits, &both, &[(3, tag(2, 1))], &[(3, tag(2, 5))]);
+            let rounds = compare_until_equal(&mut a, &mut b, differs, 1);
+            println!("{count} names, differs {differs}: equal after {rounds} comparisons");
+            assert_eq!(a.content().get(&3), Some(&tag(2, 5)));
+        }
+    }
+}
+
+/// Records every message between `a` and `b` until none is under way: at
+/// most 100, or it panics, as copies that never end would send for ever.
+fn messages(a: &mut Tags, b: &mut Tags, out: Vec<Output<u64, Tagged>>) -> Vec<String> {
+    let mut queue: VecDeque<_> = out.into_iter().map(|o| (0, o)).collect();
+    let mut seen = Vec::new();
+    while let Some((from, o)) = queue.pop_front() {
+        if let Output::Send(to, m) = o {
+            assert!(seen.len() < 100, "no end: {:#?}", &seen[..10]);
+            seen.push(format!("{m:?}"));
+            let mut out = Vec::new();
+            let copy = if to == 0 { &mut *a } else { &mut *b };
+            copy.step(Input::Received(from, m), &mut out);
+            queue.extend(out.into_iter().map(|o| (to, o)));
+        }
+    }
+    seen
+}
+
+/// A copy behind in one name, and tied in another, asks by name; the
+/// answer gives the one it lacks, and the tie shows in its check. One
+/// comparison ends with both equal, with names claimed by their ranks at
+/// once (the default `eager`) or after a digest, whether the copies were
+/// known to differ or not.
+#[test]
+fn a_tie_beside_a_difference_in_an_answer_by_name() {
+    for eager in [Limits::default().eager, 0] {
+        for differs in [false, true] {
+            let limits = Limits {
+                eager,
+                ..Limits::default()
+            };
+            let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
+            let (mut a, mut b) = tags(
+                limits,
+                &both,
+                &[(3, tag(2, 1))],
+                &[(2, tag(2, 0)), (3, tag(2, 5))],
+            );
+            let mut out = Vec::new();
+            let compare = Input::Compare {
+                with: 1,
+                range: Range::all(),
+                differs,
+            };
+            a.step(Input::Entered(1), &mut Vec::new());
+            a.step(compare, &mut out);
+            let seen = messages(&mut a, &mut b, out);
+            // Known to differ, it claims its ranks at once, and needs no
+            // question by name.
+            let named = seen.iter().any(|m| m.contains("Named"));
+            assert!(named || differs, "eager {eager}: {seen:#?}");
+            assert_eq!(a.content().get(&2), Some(&tag(2, 0)));
+            let at = format!("eager {eager}, differs {differs}: {seen:#?}");
+            assert_eq!(a.content().get(&3), Some(&tag(2, 5)), "{at}");
+            assert_eq!(
+                a.content().digest(&Range::all()),
+                b.content().digest(&Range::all()),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// A copy that holds more of one name gives it, and the check it sends
+/// beside shows the tie in another: the other copy compares that range. One
+/// comparison ends with both equal, at the default `eager` and below it,
+/// whether the copies were known to differ or not.
+#[test]
+fn a_tie_beside_a_given_item() {
+    for eager in [Limits::default().eager, 0] {
+        for differs in [false, true] {
+            let limits = Limits {
+                eager,
+                ..Limits::default()
+            };
+            let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
+            let (mut a, mut b) = tags(
+                limits,
+                &both,
+                &[(2, tag(2, 0)), (3, tag(2, 1))],
+                &[(3, tag(2, 5))],
+            );
+            let mut out = Vec::new();
+            let compare = Input::Compare {
+                with: 1,
+                range: Range::all(),
+                differs,
+            };
+            a.step(Input::Entered(1), &mut Vec::new());
+            a.step(compare, &mut out);
+            let seen = messages(&mut a, &mut b, out);
+            // Known to differ, it claims its ranks at once, and the other
+            // copy answers them.
+            let given = seen.iter().any(|m| m.starts_with("Give"));
+            assert!(given || differs, "eager {eager}: {seen:#?}");
+            assert_eq!(b.content().get(&2), Some(&tag(2, 0)));
+            let at = format!("eager {eager}, differs {differs}: {seen:#?}");
+            assert_eq!(a.content().get(&3), Some(&tag(2, 5)), "{at}");
+            assert_eq!(
+                a.content().digest(&Range::all()),
+                b.content().digest(&Range::all()),
+                "{at}"
+            );
+        }
+    }
+}
+
+proptest! {
+    /// Whatever ties in rank, two copies end with the join of both. Each
+    /// comparison that ends with them still apart changed one of them, and
+    /// each name changes at most once in each copy. Half of the time the
+    /// copies differ in a tie alone: the same items, but for one of equal
+    /// rank.
+    #[test]
+    fn copies_with_tied_ranks_end_with_the_join(
+        a_items in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 1..24),
+        b_drawn in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 0..24),
+        pure in any::<bool>(),
+        tied in any::<prop::sample::Index>(),
+        eager in 0u64..400,
+        differs in any::<bool>(),
+    ) {
+        let b_items = if pure {
+            // The same, but one item whose tag differs in the same rank.
+            let mut b = a_items.clone();
+            let (_, (_, tag)) = b.iter_mut().nth(tied.index(a_items.len())).expect("an item");
+            *tag = (*tag + 4) % 8;
+            b
+        } else {
+            b_drawn
+        };
+        let limits = Limits { eager, ..Limits::default() };
+        let (mut a, mut b) = (Tags::founded(limits), Tags::founded(limits));
+        b.step(Input::Entered(0), &mut Vec::new());
+        let mut join = std::collections::BTreeMap::new();
+        for (copy, items) in [(&mut a, &a_items), (&mut b, &b_items)] {
+            for (&n, &(version, tag)) in items {
+                let item = Tagged { version, tag };
+                copy.step(Input::Join(n, item.clone()), &mut Vec::new());
+                join.entry(n).or_insert_with(|| item.clone()).join(&item);
+            }
+        }
+        let names = a_items.len() + b_items.len();
+        let rounds = compare_until_equal(&mut a, &mut b, differs, 2 * names + 1);
+        prop_assert!(rounds <= 2 * names + 1);
+        for (n, item) in &join {
+            prop_assert_eq!(a.content().get(n), Some(item));
+        }
+    }
+}
