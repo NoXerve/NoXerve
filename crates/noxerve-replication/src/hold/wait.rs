@@ -228,7 +228,9 @@ impl HoldVoter {
     /// The link to `from` closed: its pre-vote waits no more, and it is
     /// named no more.
     pub fn link_closed(&mut self, from: WorkerId) {
-        self.withdraw(
+        // Not a withdrawal: the candidate's attempt may go on, and ask
+        // again over the next link.
+        self.wait_no_more(
             from,
             RoundId {
                 incarnation: u64::MAX,
@@ -242,6 +244,12 @@ impl HoldVoter {
     pub fn withdraw(&mut self, from: WorkerId, round: RoundId) {
         let withdrawn = self.waiting.withdrawn.entry(from).or_insert(round);
         *withdrawn = (*withdrawn).max(round);
+        self.wait_no_more(from, round);
+    }
+
+    /// A pre-vote of `from` of `round` or an older one waits no more, and
+    /// one that named it names it no more.
+    fn wait_no_more(&mut self, from: WorkerId, round: RoundId) {
         if self
             .waiting
             .open

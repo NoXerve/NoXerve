@@ -459,3 +459,18 @@ fn a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere() {
     v.take_pre_vote(10, &late, &reply);
     assert_eq!(v.waiting().count(), 0);
 }
+
+/// The link to 10 closes: its pre-vote waits no more, but its attempt goes
+/// on, and the same round asked again over the next link waits again.
+#[test]
+fn a_pre_vote_asked_again_after_its_link_closed_waits_again() {
+    let mut v = held(None);
+    for _ in 0..2 {
+        let request = pre_vote(2);
+        let reply = v.vote(10, &request).reply;
+        v.take_pre_vote(10, &request, &reply);
+        assert_eq!(v.waiting().collect::<Vec<_>>(), vec![10]);
+        v.link_closed(10);
+        assert_eq!(v.waiting().count(), 0);
+    }
+}
