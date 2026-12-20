@@ -414,13 +414,23 @@ impl Replicas {
 
     /// This start ends: a catch-up that runs is over without catching up.
     pub(crate) fn end_catch_up(&self) {
+        self.finish(false);
+    }
+
+    /// Ends the catch-up that runs: caught up or not. Only a catch-up that
+    /// runs ends, so one that ended stays as it ended; one that caught up
+    /// no longer lost its state. Returns whether it ended here.
+    fn finish(&self, caught: bool) -> bool {
         self.caught_up.send_if_modified(|c| {
             let running = c.is_none();
             if running {
-                *c = Some(false);
+                if caught {
+                    self.amnesia.store(false, Ordering::Relaxed);
+                }
+                *c = Some(caught);
             }
             running
-        });
+        })
     }
 
     /// Waits until the catch-up after a loss of state is over: whether the
@@ -491,12 +501,12 @@ impl Replicas {
                     tokio::select! {
                         biased;
                         on = &mut tick => if on { break } else {
-                            this.caught_up.send_replace(Some(false));
+                            this.finish(false);
                             return;
                         },
                         answer = rx.recv() => {
                             let Some((from, name, keys, complete)) = answer else {
-                                this.caught_up.send_replace(Some(false));
+                                this.finish(false);
                                 return;
                             };
                             if complete && pending.remove(&(name.clone(), from)) {
@@ -525,12 +535,14 @@ impl Replicas {
                 if !this.commit(&mesh, k, next).await {
                     // Stays a worker that lost its state; a later start
                     // catches up again.
-                    this.caught_up.send_replace(Some(false));
+                    this.finish(false);
                     return;
                 }
             }
-            this.amnesia.store(false, Ordering::Relaxed);
-            this.caught_up.send_replace(Some(true));
+            if !this.finish(true) {
+                // This start ended meanwhile.
+                return;
+            }
             // A key no complete list holds was not kept here before the
             // loss: its replica, made recovering since, has answered
             // nothing, and starts empty instead.
@@ -1807,6 +1819,21 @@ fn undeclared(name: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A catch-up that the end of its start ended stays ended, also if it
+    /// would have caught up afterwards.
+    #[tokio::test]
+    async fn a_catch_up_that_ended_stays_ended() {
+        let replicas = Replicas::new(1, 1, BTreeMap::new());
+        assert!(replicas.caught_up().await);
+        replicas.lost_state().unwrap();
+        assert!(replicas.is_catching_up());
+        replicas.end_catch_up();
+        assert!(!replicas.finish(true));
+        assert!(!replicas.is_catching_up());
+        assert!(!replicas.caught_up().await);
+        assert!(replicas.is_amnesic());
+    }
 
     #[tokio::test]
     async fn a_failed_store_keeps_the_promise_and_sends_no_reply() {
