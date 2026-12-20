@@ -102,12 +102,6 @@ pub struct Config {
     /// answered probe lowers it by 1. 1 turns local health awareness off.
     /// Default 8.
     pub awareness_max: u32,
-    /// A member whose own probes went unanswered this many times in a row,
-    /// by the target and by every helper, while others are in its view and
-    /// no fresh heartbeat came from any of them, is degraded. It counts
-    /// probes and not rounds: a member that probes less often, because its
-    /// health is low, hears less from others that are well. Default 3.
-    pub degraded_probes: u32,
     /// With nobody but the target to compare with, a target that missed
     /// this many direct probes in a row is suspected. Default 3.
     pub alone_misses: u32,
@@ -150,7 +144,6 @@ impl Default for Config {
             rejoin_rounds: 10,
             lost_rounds: 3600,
             awareness_max: 8,
-            degraded_probes: 3,
             alone_misses: 3,
             cluster_aware: true,
             cross_cluster_share: 0.25,

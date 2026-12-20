@@ -616,14 +616,15 @@ fn the_first_accuser_tells_the_observers_who_probe_out_of_turn() {
 
 #[test]
 fn an_isolated_member_is_degraded_until_it_hears_progress() {
-    // Its first three probes end in the rounds 5, 6 and 7. It knows that it
-    // hears nobody once the direct phase of the first is over.
+    // Its first probe ends in round 5, unanswered by the target and by
+    // every helper. It knows that it hears nobody once the direct phase of
+    // that probe is over.
     let mut m = with_members([2, 3, 4]);
     m.tick();
     assert!(!m.hears_nobody());
     m.tick();
     assert!(m.hears_nobody());
-    drive(&mut m, 4, |_, _| vec![]);
+    drive(&mut m, 2, |_, _| vec![]);
     assert!(!m.is_degraded());
     m.tick();
     assert!(m.is_degraded());
