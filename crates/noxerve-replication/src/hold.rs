@@ -590,8 +590,8 @@ impl HoldVoter {
     /// [`observe_version`](Self::observe_version), once it is on stable
     /// storage.
     pub fn stored(&mut self, durable: VoterDurable) {
-        self.durable = durable;
-        self.waiting.stored(durable);
+        let before = std::mem::replace(&mut self.durable, durable);
+        self.waiting.stored(durable, before);
     }
 
     /// The state to store if the voter learns of state version `version`
@@ -1996,15 +1996,11 @@ impl HoldCandidate {
                     // that claims it: this one makes way as a holder would.
                     // It ends its attempt and releases that epoch, so that
                     // the voter can name the better one, and asks again.
-                    // Only for an epoch it never held nor let go: one it
-                    // did, a late answer names, and it was released or
-                    // handed over already.
+                    // An epoch it held and let go already counts too: a
+                    // voter that was down missed the release, and keeps
+                    // the epoch until it hears it again.
                     State::PreVote { .. }
-                        if claims
-                            && rank < self.rank
-                            && mine > Stamp::default()
-                            && !self.has_held(mine)
-                            && self.let_go.is_none_or(|g| mine > g) =>
+                        if claims && rank < self.rank && mine > Stamp::default() =>
                     {
                         self.stray = self.stray.max(Some(mine));
                         self.fail_attempt(false)

@@ -43,9 +43,10 @@ pub(super) struct Waiting {
     ranking: Option<(GroupSalt, Vec<u8>)>,
     /// The open pre-votes, by candidate: round and state version.
     open: BTreeMap<WorkerId, (RoundId, u64)>,
-    /// The member this voter last said yes to, with the round of that
-    /// pre-vote, until that one holds, goes or asks again.
-    named: Option<(WorkerId, RoundId)>,
+    /// The member this voter last said yes to, with the round and state
+    /// version of that pre-vote, until that one or another holds, it goes,
+    /// or it asks again.
+    named: Option<(WorkerId, RoundId, u64)>,
     /// The holder that waiters were last told of.
     told: Option<WorkerId>,
     /// A waiter that a handover made the holder: it is told so.
@@ -54,16 +55,27 @@ pub(super) struct Waiting {
 
 impl Waiting {
     /// A stored state: a member that the voter named holds now, or held
-    /// and released, and is named no more. A waiter that a handover made
-    /// the holder is told so once, in case its take-over is lost.
-    pub(super) fn stored(&mut self, durable: VoterDurable) {
+    /// and released, and is named no more. If another member came to hold
+    /// with it, by a grant or a handover, the naming ends too: the pre-vote of the
+    /// member named waits again, as one refused while another holds, and
+    /// the voter can name it, or a better one, once it is free to grant
+    /// again. A waiter that a handover made the holder is told so once, in
+    /// case its take-over is lost.
+    pub(super) fn stored(&mut self, durable: VoterDurable, before: VoterDurable) {
         let Some(holder) = durable.holder.map(|h| h.worker) else {
             return;
         };
-        if self.named.is_some_and(|(n, _)| n == holder) {
-            // The waiters rank after it: they need not hear of it.
-            self.named = None;
-            self.told = Some(holder);
+        match self.named {
+            Some((n, ..)) if n == holder => {
+                // The waiters rank after it: they need not hear of it.
+                self.named = None;
+                self.told = Some(holder);
+            }
+            Some((n, round, version)) if !durable.released && durable.holder != before.holder => {
+                self.named = None;
+                self.open.insert(n, (round, version));
+            }
+            _ => {}
         }
         if !durable.released && self.open.contains_key(&holder) {
             self.handed = Some(holder);
@@ -109,7 +121,7 @@ impl HoldVoter {
     /// The member the voter named last: it said yes to it, and says yes to
     /// nobody else until that member holds, goes or asks again.
     pub fn named(&self) -> Option<WorkerId> {
-        self.waiting.named.map(|(n, _)| n)
+        self.waiting.named.map(|(n, ..)| n)
     }
 
     /// The candidates whose pre-votes wait here.
@@ -149,7 +161,7 @@ impl HoldVoter {
             // A yes names it.
             HoldReply::PreVote { refusal: None, .. } => {
                 self.waiting.open.remove(&from);
-                self.waiting.named = Some((from, round));
+                self.waiting.named = Some((from, round, version));
             }
             _ => {
                 self.waiting.open.remove(&from);
@@ -183,7 +195,7 @@ impl HoldVoter {
         if self
             .waiting
             .named
-            .is_some_and(|(n, r)| n == from && r <= round)
+            .is_some_and(|(n, r, _)| n == from && r <= round)
         {
             self.waiting.named = None;
         }
@@ -195,7 +207,7 @@ impl HoldVoter {
     /// lifetimes included, and after [`withdraw`](Self::withdraw).
     pub fn due(&mut self) -> Option<(WorkerId, HoldReply)> {
         // A member named that is dead goes as if its link closed.
-        if let Some((n, _)) = self.waiting.named
+        if let Some((n, ..)) = self.waiting.named
             && self.dead.contains(&n)
         {
             self.waiting.named = None;
@@ -238,8 +250,8 @@ impl HoldVoter {
             return self.retell();
         }
         let best = self.waiting.best(can);
-        let (round, _) = self.waiting.open.remove(&best).expect("open");
-        self.waiting.named = Some((best, round));
+        let (round, version) = self.waiting.open.remove(&best).expect("open");
+        self.waiting.named = Some((best, round, version));
         let reply = HoldReply::PreVote {
             round,
             refusal: None,

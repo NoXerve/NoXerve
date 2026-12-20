@@ -132,3 +132,62 @@ fn an_attempt_under_way_sends_no_probe() {
     assert!(c.is_attempting());
     assert!(c.probe().is_empty());
 }
+
+/// A voter that was down when a holder let go keeps the epoch for it. When
+/// that member asks again and a better-ranked member claims the hold, named
+/// that epoch by that voter, it makes way: it releases the epoch once more,
+/// so that the voter can name the better one.
+#[test]
+fn a_waiting_candidate_releases_again_an_epoch_a_voter_missed() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    w.down.insert(3);
+    let out = w.cands.get_mut(&20).unwrap().release();
+    w.run(20, out);
+    w.down.clear();
+    assert_eq!(w.voters[&3].holding(), Some(lifetime(20)));
+    // 20 asks again, and before any answer comes, 10 claims the hold.
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    assert!(!c.resume().is_empty());
+    let back = PeerMessage::Back {
+        rank: 0,
+        version: 0,
+        incarnation: 1,
+        token: held,
+        claims: true,
+    };
+    let out = c.handle_peer(10, back);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
+    )));
+    // With 10 absent here, 20 asks again and holds a newer epoch, which
+    // voter 3 granted too.
+    w.run(20, out);
+    assert!(w.voters[&3].durable().highest > held);
+    assert_eq!(w.holders().len(), 1);
+}
+
+/// A voter names 20, and then grants the hold to 30, which asked of the
+/// others: the naming ends, and 20's pre-vote waits again. Once 30 is
+/// lost, the voter names a waiter again; still naming 20, it would name
+/// nobody, and with voters split between two such members nobody would
+/// ever have a majority.
+#[test]
+fn a_naming_ends_when_another_member_holds() {
+    let mut v = held(None);
+    ask(&mut v, &[20]);
+    v.verdict(9, Verdict::Dead);
+    assert_eq!(v.due().map(|(n, _)| n), Some(20));
+    assert_eq!(v.named(), Some(20));
+    let granted = v.handle(30, &grant(1, 2));
+    assert!(matches!(granted, HoldReply::Granted { .. }), "{granted:?}");
+    assert_eq!(v.named(), None);
+    assert_eq!(v.waiting().collect::<Vec<_>>(), vec![20]);
+    v.verdict(30, Verdict::Dead);
+    let (named, reply) = v.due().unwrap();
+    assert_eq!(named, 20);
+    assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
+}
