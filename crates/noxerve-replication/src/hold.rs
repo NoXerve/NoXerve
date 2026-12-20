@@ -747,8 +747,17 @@ impl HoldVoter {
                 let named = self
                     .named()
                     .filter(|&n| n != from && self.ranks_before(n, from));
+                // A successor behind the state version handed over with the
+                // hold hears that the voter keeps the epoch for it: it asks
+                // for that epoch, is refused, and releases it.
+                let handed = Holder {
+                    worker: from,
+                    incarnation: round.incarnation,
+                };
+                let kept = d.holder == Some(handed) && !d.released;
                 let refusal = match self.check(from, version) {
                     Ok(()) => named.map(|holder| Refusal::Held { holder }),
+                    Err(Refusal::Behind { .. }) if kept => Some(Refusal::Held { holder: from }),
                     Err(r) => Some(r),
                 };
                 Vote {
@@ -869,11 +878,13 @@ impl HoldVoter {
                     token: next,
                     holder: s,
                 },
+                // The successor holds under the state version handed over
+                // with the hold, or not at all.
                 store: Some(VoterDurable {
                     highest: next,
                     holder: Some(s),
                     released: false,
-                    version: d.version,
+                    version: d.version.max(version),
                 }),
             },
             None => {
@@ -1412,7 +1423,10 @@ impl HoldCandidate {
         if token.is_some() {
             out.extend(self.back_to(&round.held_by));
         }
-        let claimed = self.wish == Wish::Hold && !round.held_by.is_empty();
+        // A claim is a `back` to another holder; an epoch that voters
+        // keep for this member itself is released.
+        let me = self.id;
+        let claimed = self.wish == Wish::Hold && round.held_by.keys().any(|&h| h != me);
         match (token, self.stray) {
             // A holder that takes the claim hands over the epoch after its
             // own, which is the one asked for here as a rule: released now,
@@ -1737,12 +1751,15 @@ impl HoldCandidate {
                 if let Some(out) = self.settle_pending() {
                     return out;
                 }
-                if mine >= quorum
+                if mine > 0
+                    && mine + yes >= quorum
                     && let Some(token) = kept
                 {
-                    // A quorum keeps an epoch for this candidate, handed
-                    // to it by a take-over that has not come: it asks for
-                    // that epoch, and they vote for it again.
+                    // Voters keep an epoch for this candidate, handed to it
+                    // by a take-over that has not come, and with those that
+                    // said yes they are a quorum: it asks for that epoch.
+                    // Those that keep it vote for it again; the others grant
+                    // it, or refuse and end the attempt.
                     self.last = Some(token);
                     let round = self.new_round();
                     self.state = State::Grant { round, token };
