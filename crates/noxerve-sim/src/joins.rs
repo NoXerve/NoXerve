@@ -18,6 +18,9 @@
 //! it. With **nobody
 //! crashed**, newcomers join at every wrong suspicion and leave 20 rounds
 //! later: the members that keep running and are declared dead all the same.
+//! Starved groups of 300 or more also run both with nobody joining; with
+//! nobody crashed, they measure whether each refutation spreads at least
+//! as fast as the suspicion it answers.
 
 use crate::Args;
 use crate::membership::{convergence_bound, join_all, round, rounds, slowest_bound};
@@ -77,6 +80,9 @@ const STAY: u32 = 20;
 const WATCHED: u32 = 200;
 /// The longest wait for a verdict, in rounds.
 const LIMIT: u32 = 300;
+/// The age, in rounds since each began, at which a refutation's reach is
+/// compared with its suspicion's.
+const AGE: u32 = 16;
 
 /// A converged group of `n` members under `setting`.
 pub fn group(seed: u64, n: u64, setting: Setting) -> Sim {
@@ -181,8 +187,10 @@ fn crash(seed: u64, n: u64, setting: Setting, count: u64) -> (f64, f64) {
 /// The members that others declared dead while they ran, healthy and slow
 /// ones, when `count` newcomers join at every wrong suspicion and leave
 /// [`STAY`] rounds later; and the suspicions. A member counts once, however
-/// many others declared it dead.
-fn nobody_crashes(seed: u64, n: u64, setting: Setting, count: u64) -> [u64; 3] {
+/// many others declared it dead. With `reach`, also the refutations
+/// that reached at least as many members as the suspicion they answer,
+/// [`AGE`] rounds after each began, and the refutations compared.
+fn nobody_crashes(seed: u64, n: u64, setting: Setting, count: u64, reach: bool) -> [u64; 5] {
     let mut sim = group(seed, n, setting);
     let mut rng = Rng::new(seed ^ 0x202);
     let before = sim.stats().clone();
@@ -190,8 +198,12 @@ fn nobody_crashes(seed: u64, n: u64, setting: Setting, count: u64) -> [u64; 3] {
     let mut next = n;
     let mut guests: Option<(Range<WorkerId>, Duration)> = None;
     let end = sim.now() + round() * WATCHED;
+    let mut race = Race::new(&sim, n, sim.records().len());
     while sim.now() < end {
         sim.run_for(round() / 10);
+        if reach {
+            race.step(&sim, sim.now() + round() * AGE <= end);
+        }
         let anyone = suspected(&sim, &mut seen, None);
         match &guests {
             Some((ids, until)) if sim.now() >= *until => {
@@ -216,7 +228,108 @@ fn nobody_crashes(seed: u64, n: u64, setting: Setting, count: u64) -> [u64; 3] {
         }
     }
     let suspicions = after.false_suspicions - before.false_suspicions;
-    [dead[0], dead[1], suspicions]
+    [dead[0], dead[1], suspicions, race.ahead, race.compared]
+}
+
+/// When a suspicion was heard, and of which incarnation.
+type Heard = (Duration, u64);
+
+/// Refutations racing the suspicions they answer: for each member of the
+/// first `n`, when others suspected it since it last refuted, and at which
+/// incarnation; and the refutations not yet [`AGE`] rounds old.
+struct Race {
+    n: u64,
+    seen: usize,
+    incarnations: Vec<u64>,
+    suspected: Vec<Vec<Heard>>,
+    /// (member, incarnation, refuted at, the suspicions heard of it).
+    open: Vec<(WorkerId, u64, Duration, Vec<Heard>)>,
+    ahead: u64,
+    compared: u64,
+}
+
+impl Race {
+    fn new(sim: &Sim, n: u64, seen: usize) -> Self {
+        Race {
+            n,
+            seen,
+            incarnations: (0..n).map(|id| sim.member(id).incarnation()).collect(),
+            suspected: vec![Vec::new(); n as usize],
+            open: Vec::new(),
+            ahead: 0,
+            compared: 0,
+        }
+    }
+
+    /// Takes in what happened since the last step; with `start`, follows
+    /// the refutations made since.
+    fn step(&mut self, sim: &Sim, start: bool) {
+        for r in &sim.records()[self.seen..] {
+            if let Event::Suspected(v) = r.event
+                && v < self.n
+                && !sim.is_slow(r.observer)
+            {
+                // The incarnation suspected, as the observer holds it now.
+                let Some(held) = sim.member(r.observer).member(v) else {
+                    continue;
+                };
+                let heard = (r.at, held.incarnation);
+                self.suspected[v as usize].push(heard);
+                for o in self.open.iter_mut().filter(|o| o.0 == v) {
+                    o.3.push(heard);
+                }
+            }
+        }
+        self.seen = sim.records().len();
+        let now = sim.now();
+        for v in sim.running().into_iter().filter(|&v| v < self.n) {
+            let incarnation = sim.member(v).incarnation();
+            let i = v as usize;
+            if incarnation > self.incarnations[i] {
+                self.incarnations[i] = incarnation;
+                let times = std::mem::take(&mut self.suspected[i]);
+                if start && !times.is_empty() {
+                    self.open.push((v, incarnation, now, times));
+                }
+            }
+        }
+        // Among the members that keep up: a starved one lags behind any
+        // news by its own backlog.
+        let keeping_up = |id: WorkerId| !sim.is_slow(id);
+        let others = sim
+            .running()
+            .into_iter()
+            .filter(|&id| keeping_up(id))
+            .count();
+        let others = (others as f64).max(1.0);
+        let age = round() * AGE;
+        let mut open = std::mem::take(&mut self.open);
+        open.retain(|(v, incarnation, at, times)| {
+            if now < *at + age {
+                return true;
+            }
+            let holds = sim
+                .running()
+                .into_iter()
+                .filter(|&id| id != *v && keeping_up(id))
+                .filter(|&id| {
+                    sim.member(id)
+                        .member(*v)
+                        .is_some_and(|m| m.incarnation >= *incarnation)
+                })
+                .count() as f64;
+            // Only the suspicions it answers, not a later one.
+            let by = times[0].0 + age;
+            let accused = times
+                .iter()
+                .filter(|&&(t, i)| t <= by && i < *incarnation)
+                .count() as f64;
+            self.compared += 1;
+            self.ahead += u64::from(holds / others >= accused / others);
+            false
+        });
+        self.open = open;
+    }
 }
 
 pub fn run(args: &Args, r: &mut Report) {
@@ -227,6 +340,9 @@ pub fn run(args: &Args, r: &mut Report) {
             let many = n.clamp(10, 300);
             for count in [1, many] {
                 after_a_crash(r, n, setting, count, seeds.clone());
+            }
+            if setting == Setting::Starved && n >= 300 {
+                after_a_crash(r, n, setting, 0, seeds.clone());
             }
             if setting != Setting::Calm {
                 for count in [0, 1, many] {
@@ -252,6 +368,18 @@ fn after_a_crash(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Ra
     // message or a stall may cost a suspicion its confirmations.
     let bound = match setting {
         Setting::Calm => Limit::AtMost(slowest_bound(&Config::default(), n)),
+        // Deaths must still get through the refutations of starved members:
+        // passing every raise of an incarnation first held a crash up for
+        // 73.8 rounds at 1,000 and 259 at 3,000. A known excess: at 3,000
+        // the slowest takes 51.2 rounds (#158), more than the calm bound,
+        // because each worker passes on only so much per round and a
+        // starved suspect's own backlog delays its refutation by about 20
+        // rounds. An extra gossip frame a round under a backlog cuts it to 32
+        // rounds, but the frames go out in a calm group too: 92% more bytes
+        // there with two.
+        Setting::Starved if count == 0 && n <= 3_000 => {
+            Limit::AtMost(1.5 * slowest_bound(&Config::default(), n))
+        }
         _ => Limit::Report,
     };
     for (metric, value, limit) in [
@@ -266,10 +394,11 @@ fn after_a_crash(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Ra
 
 /// Reports the members that were declared dead while they ran.
 fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Range<u64>) {
-    let mut sum = [0; 3];
+    let mut sum = [0; 5];
     let watched = n * (seeds.end - seeds.start);
+    let reach = setting == Setting::Starved && count == 0 && n >= 300;
     for seed in seeds {
-        let run = nobody_crashes(seed, n, setting, count);
+        let run = nobody_crashes(seed, n, setting, count, reach);
         for (s, x) in sum.iter_mut().zip(run) {
             *s += x;
         }
@@ -286,9 +415,10 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
             // more in a larger group, where a member hears of a refutation
             // later.
             // Above 1,000 members with nobody joining it is not met yet:
-            // 58.6 ± 1.6 of 3,000 in 200 rounds, measured over 16 runs
-            // (#158, #147). Reported until then, so that nobody takes it
-            // for met.
+            // about 8 of 3,000 in 200 rounds, over seeds 201 to 208 (31
+            // before a raise of incarnation went ahead of failure news
+            // where an accusation was heard; #158, #147). Reported until
+            // then, so that nobody takes it for met.
             "slow declared dead" if setting == Setting::Starved && n > 1_000 && count == 0 => {
                 Limit::Report
             }
@@ -301,5 +431,24 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
         };
         let metric = format!("{what}, nobody crashed: {metric}");
         r.add(S, metric, value as f64, "", limit);
+    }
+    // A refutation must spread at least as fast as the suspicion it
+    // answers, to everyone the suspicion can reach. Among the members that
+    // keep up, it does for 99.8% at 1,000 starved members (97.3% before a
+    // raise went ahead of failure news where an accusation was heard), and
+    // for about 95% at 3,000 counted over all members (71% before). At 300
+    // it is 67% (59% before), for a reason not found yet: reported there,
+    // and above 3,000.
+    let [.., ahead, compared] = sum;
+    if reach && compared > 0 {
+        let limit = if (1_000..=3_000).contains(&n) {
+            Limit::AtLeast(0.95)
+        } else {
+            Limit::Report
+        };
+        let metric = format!(
+            "{what}, nobody crashed: refutations as far as their suspicion {AGE} rounds on"
+        );
+        r.add(S, metric, ahead as f64 / compared as f64, "", limit);
     }
 }
