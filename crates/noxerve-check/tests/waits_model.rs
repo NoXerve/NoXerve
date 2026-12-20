@@ -288,10 +288,12 @@ fn a_planted_bug_is_found() {
         "older-pre-vote-replaces" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
     };
+    // Depth first: a search breadth first keeps every state of a level,
+    // more than a runner's memory before the stall of `missed` is reached.
     let finish = HasDiscoveries::AnyOf([property].into());
     let c = (m.checker().threads(threads()))
         .finish_when(finish)
-        .spawn_bfs()
+        .spawn_dfs()
         .join();
     let path = c.discovery(property).expect("the bug is found");
     eprintln!("{property}: {:#?}", path.into_actions());
