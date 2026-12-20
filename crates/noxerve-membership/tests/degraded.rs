@@ -140,3 +140,51 @@ fn a_member_cut_off_is_degraded_after_its_first_unanswered_probes() {
         assert!(slowest <= bound, "{n} members: {slowest} rounds");
     }
 }
+
+/// When member 0 of a converged group of `n` is cut off: the rounds until
+/// another member first declares it dead, and until it is degraded (looked
+/// for until 30 rounds after that verdict).
+fn convicted_and_degraded(seed: u64, n: u64) -> (f64, f64) {
+    let mut sim = group(seed, n);
+    sim.isolate(0, true);
+    let (from, start) = (sim.records().len(), sim.now());
+    let step = sim.round() / 10;
+    let mut degraded = None;
+    let mut look = |s: &Sim| {
+        if degraded.is_none() && s.member(0).is_degraded() {
+            degraded = Some(s.rounds(s.now() - start));
+        }
+    };
+    let convicted = sim
+        .run_until_true(sim.round() * 60, step, |s| {
+            look(s);
+            s.records()[from..]
+                .iter()
+                .any(|r| r.observer != 0 && r.event == Event::Died(0))
+        })
+        .unwrap_or_else(|| panic!("{n} members, seed {seed}: never declared dead"));
+    sim.run_until_true(sim.round() * 30, step, |s| {
+        look(s);
+        s.member(0).is_degraded()
+    });
+    (sim.rounds(convicted), degraded.unwrap_or(f64::INFINITY))
+}
+
+/// A member cut off knows it no later than the others can declare it dead:
+/// it is degraded once it holds the evidence against itself that the
+/// others need to suspect it, and their verdict waits longer than that.
+#[test]
+fn a_member_cut_off_is_degraded_before_the_others_declare_it_dead() {
+    let mut late = Vec::new();
+    for n in [2, 3, 4, 5, 6, 7, 9, 16, 30] {
+        for seed in 0..20 {
+            let (convicted, degraded) = convicted_and_degraded(seed, n);
+            if degraded > convicted {
+                late.push(format!(
+                    "{n} members, seed {seed}: declared dead after {convicted:.1} rounds, degraded after {degraded:.1}"
+                ));
+            }
+        }
+    }
+    assert!(late.is_empty(), "{}", late.join("\n"));
+}
