@@ -326,11 +326,15 @@ impl Bus {
 
     /// Whether worker `id` catches up and is told whom its catch-up waits
     /// for, as `Replicas::catch_up_blocked` tells it: each of them is out of
-    /// its view, or answered in part, as it waits for others itself.
+    /// its membership view, or answered in part, as it waits for others
+    /// itself.
     pub(super) fn catch_up_blocked(&self, id: WorkerId) -> bool {
-        let p = self.workers[&id].pins();
-        let (awaited, partly, view) = (p.awaited(), p.cannot_answer(), p.view());
-        let stuck = |x: &WorkerId| !view.contains(x) || partly.contains(x);
+        let w = &self.workers[&id];
+        let p = w.pins();
+        let view = w.core.machine.view.as_ref().map(|v| v.membership().view());
+        let seen = |x: &WorkerId| view.as_ref().is_some_and(|v| v.members().contains(x));
+        let (awaited, partly) = (p.awaited(), p.cannot_answer());
+        let stuck = |x: &WorkerId| !seen(x) || partly.contains(x);
         p.is_catching_up() && !awaited.is_empty() && awaited.iter().all(stuck)
     }
 

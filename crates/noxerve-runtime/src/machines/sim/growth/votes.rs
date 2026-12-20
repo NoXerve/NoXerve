@@ -39,9 +39,11 @@ pub(in crate::machines::sim) struct Vote {
     /// The members of its voter's first pin that refused it, each pinned
     /// to another first set.
     elsewhere: BTreeSet<WorkerId>,
-    /// Per first set it asked, the members of it that refused it, and the
-    /// last set one of them named instead.
+    /// Per first set its candidate asks in this call, the members of it
+    /// that refused it, and the last set one of them named instead.
     refusing: BTreeMap<Vec<WorkerId>, Refusal>,
+    /// Its last call was told that the set it asked is dead (rule 7).
+    told: bool,
     /// The set it held on, or that a holder showed it a certificate of.
     certified: Option<Vec<WorkerId>>,
     /// The epochs it held, each with its set.
@@ -179,6 +181,7 @@ pub(in crate::machines::sim) enum VoterAnswer {
     Voters {
         set: Vec<WorkerId>,
         pinned: bool,
+        placed: Vec<WorkerId>,
     },
     /// A move made its pin: the set, the one it grew from and the epoch
     /// the voter promised.
@@ -247,6 +250,14 @@ impl Bus {
             .or_else(|| self.advertised(id))
             .or_else(|| w.named.clone())
             .unwrap_or_else(|| placed(self.salt, &w.pins().base(&[])));
+        // Each attempt is a call of the program, which counts the refusals
+        // afresh, as the runtime's `recount` does; what the last one was
+        // told stays told.
+        let told = self.first_sets(id);
+        let w = self.workers.get_mut(&id).expect("a worker");
+        w.vote.told = told;
+        w.vote.refusing.clear();
+        let w = &self.workers[&id];
         let askers = &w.vote.askers;
         let knew = w
             .pins()
@@ -360,9 +371,11 @@ impl Bus {
             VoterAnswer::Voters {
                 set: used,
                 pinned: false,
+                placed: Vec::new(),
             }
         } else {
-            let fits = placed(salt, &w.pins().base(&set)) == set;
+            let placing = placed(salt, &w.pins().base(&set));
+            let fits = placing == set;
             // A set it refused it pins only once a holder showed it a
             // certificate of it.
             let shown = w.vote.certified.as_ref() == Some(&set);
@@ -383,6 +396,7 @@ impl Bus {
                 (None, _) => VoterAnswer::Voters {
                     set: Vec::new(),
                     pinned: false,
+                    placed: placing,
                 },
                 (Some(own), Some(grew)) if *own != set => VoterAnswer::Moved {
                     set: own.clone(),
@@ -396,6 +410,7 @@ impl Bus {
                     VoterAnswer::Voters {
                         set: own.clone(),
                         pinned: true,
+                        placed: Vec::new(),
                     }
                 }
                 _ if epoch > v.promised || v.last == (epoch, from) => {
@@ -432,6 +447,14 @@ impl Bus {
         epoch: u64,
         answer: VoterAnswer,
     ) {
+        // What the voter placed over, the worker places over too, as the
+        // runtime's hold learns it from the answer.
+        if let VoterAnswer::Voters { placed, .. } = &answer
+            && !placed.is_empty()
+            && self.workers[&to].up
+        {
+            self.input(to, Input::Pins(pins::Input::Seen(placed.clone())));
+        }
         let plant = self.plant;
         let w = self.workers.get_mut(&to).expect("a worker");
         if !w.up || w.asking.0 != set || w.used.is_some() {
@@ -799,7 +822,8 @@ impl Bus {
         // that only a stem set reconciles with the one others hold on.
         let told = |w: WorkerId| {
             let gone = self.gone.is_some_and(|g| w == g || self.waits_for(w, g));
-            gone || self.catch_up_blocked(w) || self.first_sets(w)
+            let told = self.first_sets(w) || self.workers[&w].vote.told;
+            gone || self.catch_up_blocked(w) || told
         };
         let untold: Vec<_> = waiting.into_iter().filter(|&w| !told(w)).collect();
         // A member the group declared dead or left, as some worker's
