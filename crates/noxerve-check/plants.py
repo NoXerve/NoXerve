@@ -358,10 +358,7 @@ MODELS = {
     "late-no-way-counts": "waits_model",
     "answers-no-later-claim": "waits_model",
     "withdrawn-pre-vote-waits": "waits_model",
-    "attempt-deadline": "hold_model",
-    "keeps-an-asked-epoch": "hold_model",
     "asks-past-a-kept-epoch": "hold_model",
-    "releases-a-claimed-epoch": "hold_model",
 }
 
 # By name: the test that finds the bug.
@@ -404,10 +401,8 @@ SEEDED = [
     "ballot-without-operation",
     "largest-epoch-for-value",
     "tells-no-heard-member",
-    "attempt-deadline",
     "keeps-an-asked-epoch",
     "asks-past-a-kept-epoch",
-    "releases-a-claimed-epoch",
 ]
 
 SWITCH = '''

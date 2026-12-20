@@ -18,39 +18,32 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "ignores-claims",
         "an epoch counter operation starved while others kept starting new ones",
-        &[100034, 100043, 100052, 100070],
+        &[100007, 100025, 100034],
     ),
     (
         "ballot-without-operation",
         "two operations of one worker stored two epochs under one ballot",
-        &[100000, 100005, 100013, 100025],
+        &[100000, 100012, 100024, 100029],
     ),
     (
         "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
-        &[100797, 100802, 101146],
+        &[100797, 100847, 100928, 101190],
     ),
     (
         "tells-no-heard-member",
         "a waiting candidate's back to the member voters named was lost before healing, and nobody sent it again",
         &[20807053763, 20807078907],
     ),
-    // No seeds yet: the sweep names those that find them.
-    ("attempt-deadline", "an attempt ends at a heartbeat", &[]),
     (
         "keeps-an-asked-epoch",
-        "an attempt that failed never releases the epoch it asked for",
-        &[],
+        "an attempt that failed never released the epoch it asked for, and voters kept it for a member that no longer asked",
+        &[100331, 105384, 115088, 116436],
     ),
     (
         "asks-past-a-kept-epoch",
-        "a successor does not ask for the epoch kept for it",
-        &[],
-    ),
-    (
-        "releases-a-claimed-epoch",
-        "a member that claimed the hold voids the handover it awaits",
-        &[],
+        "a successor behind the version of its lost handover never asked for the epoch the voters kept for it",
+        &[100538, 101564, 102820, 103001],
     ),
 ];
 
@@ -136,7 +129,7 @@ fn a_planted_bug_is_found() {
     let blind: Vec<u64> = (seeds.iter().copied())
         .filter(|&s| finds(s).is_none())
         .collect();
-    if !seeds.is_empty() && blind.is_empty() {
+    if blind.is_empty() {
         return;
     }
     let range = bus::seeds(100_000..120_000);

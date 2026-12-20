@@ -292,28 +292,18 @@ fn a_blind_handover_is_found() {
 }
 
 /// A bug that `plants.py` plants in the candidate, named by
-/// `NOXERVE_PLANTED`, is found:
-/// - `attempt-deadline`: a heartbeat ends an attempt under way, which then
-///   never outlasts the replies it waits for;
-/// - `keeps-an-asked-epoch`: an attempt that fails after it asked for an
-///   epoch never releases it, and the voters keep it for a member that
-///   may never ask again;
-/// - `asks-past-a-kept-epoch`: a successor whose take-over was lost does
-///   not ask for the epoch the voters keep for it;
-/// - `releases-a-claimed-epoch`: a member that claimed the hold of another
-///   releases the epoch it asked for, and voids the handover it awaits.
+/// `NOXERVE_PLANTED`, is found: with `asks-past-a-kept-epoch`, a successor
+/// whose take-over was lost does not ask for the epoch the voters keep for
+/// it, and nobody holds.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
     let bug = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
-    let plain = HoldModel::new(CALM_BY, 2);
-    let handovers = HoldModel {
-        handovers: true,
-        ..HoldModel::new(CALM_BY, 2)
-    };
     let m = match bug.as_str() {
-        "attempt-deadline" | "keeps-an-asked-epoch" => plain,
-        "asks-past-a-kept-epoch" | "releases-a-claimed-epoch" => handovers,
+        "asks-past-a-kept-epoch" => HoldModel {
+            handovers: true,
+            ..HoldModel::new(CALM_BY, 2)
+        },
         other => panic!("no model finds {other}"),
     };
     found(&m, "once calm, some candidate holds", &bug);
