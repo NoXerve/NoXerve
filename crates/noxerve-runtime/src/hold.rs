@@ -425,15 +425,16 @@ pub enum HoldError {
     #[error("the voters refused: {:?}{}", .0, refusal_detail(*.0))]
     Refused(Refusal),
     /// This worker cannot make an attempt: it has not caught up, and waits
-    /// for workers that are down or wait for others themselves, one of
-    /// which may be the only one that knows the hold's voters.
+    /// for workers that are down, out of reach or wait for others
+    /// themselves, one of which may be the only one that knows the hold's
+    /// voters.
     /// [`Hold::waits_for`] names them; a person brings back those that are
     /// down, or replaces one gone for good by a worker with its peer key
     /// and an empty data directory.
     #[error(
-        "unavailable until the workers this worker's catch-up waits for answer, which are down \
-         or wait for others themselves; bring back those that are down, or replace one gone for \
-         good by a worker with its peer key and an empty data directory"
+        "unavailable until the workers this worker's catch-up waits for answer, which are down, \
+         out of reach or wait for others themselves; bring back those that are down, or replace \
+         one gone for good by a worker with its peer key and an empty data directory"
     )]
     CatchingUp,
     /// The first set this worker asks is refused by so many of its voters
@@ -1489,14 +1490,15 @@ impl HoldRt {
         self.run(mesh, st, out);
     }
 
-    /// Tells a release under way which voters membership declared dead or
-    /// departed: one that those left can no longer finish ends.
+    /// Tells an attempt or a release under way which voters membership
+    /// declared dead or departed: one that those left can no longer finish
+    /// ends.
     fn gone(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
-        let releasing = st
+        let under_way = st
             .candidate
             .as_ref()
-            .is_some_and(|c| c.is_releasing() && !c.is_handing_over());
-        let Some(voters) = st.voters.as_ref().filter(|_| releasing) else {
+            .is_some_and(|c| c.is_attempting() || (c.is_releasing() && !c.is_handing_over()));
+        let Some(voters) = st.voters.as_ref().filter(|_| under_way) else {
             return;
         };
         let gone: BTreeSet<WorkerId> = voters

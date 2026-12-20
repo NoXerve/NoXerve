@@ -356,13 +356,13 @@ impl Replicas {
     }
 
     /// The workers that this worker's catch-up waits for, once each of
-    /// them is down, out of its view, or answered only in part, as it
-    /// waits for others itself: none while it has caught up, or waits for
-    /// a worker that is up and answers soon.
+    /// them is out of its view, its last link closed, or it answered only
+    /// in part, as it waits for others itself: none while it has caught
+    /// up, or waits for a worker that is up and answers soon.
     pub(crate) fn catch_up_blocked(&self, mesh: &Mesh) -> Vec<WorkerId> {
         let view = mesh.view();
         let blocked = |p: &crate::machines::pins::Pins| {
-            let (awaited, partly) = (p.awaited(), p.answered_in_part());
+            let (awaited, partly) = (p.awaited(), p.cannot_answer());
             let stuck = |w: &WorkerId| !view.members().contains(w) || partly.contains(w);
             (p.is_catching_up() && awaited.iter().all(stuck)).then_some(awaited)
         };
