@@ -1,8 +1,12 @@
 //! A worker joins one that holds more pins than a frame: they come in
-//! parts, also when the link breaks between two of them.
+//! parts, also when the link breaks between two of them. A worker that
+//! joins answers a request `recovering` until it caught up, and then
+//! answers it again unasked.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::wire::{self, Frame, PinsMessage};
+use crate::wire::{self, Frame, PinsMessage, RegisterAnswer, StateFrame, StateMessage};
 
 /// The keys, whose pins take more than a frame of 1 MiB.
 const KEYS: u64 = 1_200;
@@ -108,4 +112,91 @@ fn more_pins_than_a_frame_holds_arrive_whole() {
         let group = Group::new(seed, &world);
         world.run(group.many_pins());
     }
+}
+
+impl Group {
+    /// Worker 1 reads a key whose replicas are worker 1 and worker 2, once
+    /// worker 2 joined and before it caught up: worker 2 answers
+    /// `recovering`, keeps the request, and answers it again once its
+    /// catch-up is stored. The read ends on that answer: it sends its query
+    /// no more after the catch-up. Gives how many `recovering` answers
+    /// worker 2 sent, and how often the read sent its query again in all.
+    async fn read_while_catching_up(self) -> (u64, u64) {
+        let (world, seed) = (&self.world, self.seed);
+        let one = self.start_with(1, &["marks"]).await;
+        let recovering = Arc::new(AtomicU64::new(0));
+        world.hold({
+            let recovering = recovering.clone();
+            move |from, _, frame| {
+                if let Frame::State(StateFrame {
+                    message: StateMessage::RegisterReply { reply, .. },
+                    ..
+                }) = frame
+                    && from == 2
+                    && matches!(reply.answer, RegisterAnswer::Recovering {})
+                {
+                    recovering.fetch_add(1, Ordering::Relaxed);
+                }
+                false
+            }
+        });
+        let two = self.start_with(2, &["marks"]).await;
+        let id = two.id();
+        let both = || one.mesh().pins(|p| p.base(&[])).contains(&id);
+        self.until("worker 1 places keys on worker 2", both).await;
+        assert!(
+            two.is_catching_up(),
+            "seed {seed}: caught up before the read"
+        );
+        // How often the read had sent its query again when the catch-up
+        // ended.
+        let resent = |w: &Worker| w.mesh().state.resent.load(Ordering::Relaxed);
+        let at_catch_up = Arc::new(Mutex::new(None));
+        world.look({
+            let (one, two, at) = (one.clone(), two.clone(), at_catch_up.clone());
+            move || {
+                let mut at = at.lock().unwrap();
+                if at.is_none() && !two.is_catching_up() {
+                    *at = Some(resent(&one));
+                }
+            }
+        });
+        let marks = one.register("marks").unwrap();
+        let got = marks.get(b"k").await;
+        assert!(matches!(got, Ok(None)), "seed {seed}: {got:?}");
+        let at = *at_catch_up.lock().unwrap();
+        assert_eq!(
+            at,
+            Some(resent(&one)),
+            "seed {seed}: sent again after the catch-up"
+        );
+        (recovering.load(Ordering::Relaxed), resent(&one))
+    }
+}
+
+/// A read that a joining replica answered `recovering` ends on the answer
+/// that replica sends unasked once it caught up, with no round between.
+#[test]
+fn a_read_that_a_joiner_answered_recovering_ends_when_it_caught_up() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let (recovering, _) = world.run(group.read_while_catching_up());
+        assert!(
+            recovering > 0,
+            "seed {seed}: worker 2 never answered recovering"
+        );
+    }
+}
+
+/// In seed 0 the catch-up ends between two rounds of the read: the read
+/// never sends its query again, where it would on its next round if
+/// nothing answered it unasked.
+#[test]
+fn a_catch_up_that_ends_between_two_rounds_answers_at_once() {
+    let world = World::new(0);
+    let group = Group::new(0, &world);
+    let (recovering, resent) = world.run(group.read_while_catching_up());
+    assert!(recovering > 0);
+    assert_eq!(resent, 0);
 }

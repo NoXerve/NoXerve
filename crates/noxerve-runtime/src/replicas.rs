@@ -58,6 +58,7 @@
 //! change to its copy, it passes the entries that strictly changed it on
 //! to the watches whose prefix they fall under.
 
+mod answers;
 #[cfg(test)]
 mod asking_tests;
 mod convert;
@@ -102,6 +103,7 @@ use crate::wire::{
     StateMessage, Stored,
 };
 
+use answers::reply_frame;
 use convert::*;
 pub(crate) use convert::{digest_to_bytes, from_entries, to_entries, wire_size};
 
@@ -243,8 +245,11 @@ pub(crate) struct Replicas {
     /// The growths this worker runs now, and the most it ran at a time.
     #[cfg(test)]
     growing: [AtomicU64; 2],
+    /// How often an operation of a register sent its phase again.
+    #[cfg(test)]
+    pub(crate) resent: AtomicU64,
     /// The requests that replicas without their state could not answer yet,
-    /// by key: the last of each worker that asked.
+    /// by key: the last of each worker that asked ([`answers`]).
     waiting: Mutex<BTreeMap<RegisterKey, Asked>>,
     /// The keys that are being resolved now.
     restoring: Mutex<BTreeSet<(String, Vec<u8>)>>,
@@ -382,6 +387,8 @@ impl Replicas {
             growths: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             growing: Default::default(),
+            #[cfg(test)]
+            resent: AtomicU64::new(0),
             watches: Watches::default(),
         }
     }
@@ -1493,6 +1500,8 @@ impl Replicas {
                     None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
                 },
                 on = mesh.ticks(RESEND_TICKS) => if on {
+                    #[cfg(test)]
+                    self.resent.fetch_add(1, Ordering::Relaxed);
                     let out = op.tick();
                     send(op.config().replicas(), out);
                 } else {
@@ -1532,8 +1541,7 @@ impl Replicas {
                     (mesh.clone(), replies.clone(), k.clone(), set.to_vec());
                 mesh.driver.clone().spawn(async move {
                     let this = &mesh.state;
-                    if let Some(reply) = this.serve(&mesh, &k.0, &k.1, this.me, &set, request).await
-                    {
+                    if let Some(reply) = this.answer(&mesh, &k, this.me, &set, request).await {
                         let _ = replies.send((this.me, reply));
                     }
                 });
@@ -1553,87 +1561,12 @@ impl Replicas {
         }
     }
 
-    /// Serves a request, as [`serve`](Self::serve) does, and gives the frame
-    /// to answer with. One that a replica without its state cannot answer
-    /// yet, and that only asks, is kept, and answered again as soon as it
-    /// can be ([`answer_waiting`](Self::answer_waiting)): whoever asked does
-    /// not have to find that out by asking.
-    async fn answer(
-        &self,
-        mesh: &Arc<Mesh>,
-        k: &RegisterKey,
-        from: WorkerId,
-        set: &[WorkerId],
-        request: Request<Vec<u8>>,
-    ) -> Option<StateFrame> {
-        let asks = match &request {
-            Request::Recover { .. } => true,
-            Request::Freeze { ballot, .. } => *ballot == register::Tag::default(),
-            _ => false,
-        };
-        // Kept before the state is read, so that a recovery that ends in
-        // between answers it.
-        if asks {
-            let mut waiting = self.waiting.lock().expect("waiting lock");
-            let of = waiting.entry(k.clone()).or_default();
-            of.insert(from, (set.to_vec(), request.clone()));
-        }
-        let reply = self.serve(mesh, &k.0, &k.1, from, set, request).await?;
-        let unknown = matches!(
-            reply.answer,
-            Answer::Recovering
-                | Answer::Record {
-                    resolved: false,
-                    ..
-                }
-        );
-        if asks && !unknown {
-            let mut waiting = self.waiting.lock().expect("waiting lock");
-            if let Some(of) = waiting.get_mut(k) {
-                of.remove(&from);
-                if of.is_empty() {
-                    waiting.remove(k);
-                }
-            }
-        }
-        Some(StateFrame {
-            name: k.0.clone(),
-            message: StateMessage::RegisterReply {
-                key: k.1.clone(),
-                reply: reply_to_wire(reply),
-            },
-        })
-    }
-
-    /// Answers those that asked the replica of `k`, or of every key, for
-    /// what it did not know then. Called when that may have changed; a
-    /// message that is lost is made up for by the one who asked.
-    pub(crate) fn answer_waiting(&self, mesh: &Arc<Mesh>, k: Option<&RegisterKey>) {
-        let waiting: Vec<_> = {
-            let mut waiting = self.waiting.lock().expect("waiting lock");
-            match k {
-                Some(k) => waiting.remove_entry(k).into_iter().collect(),
-                None => std::mem::take(&mut *waiting).into_iter().collect(),
-            }
-        };
-        for (k, asked) in waiting {
-            for (from, (set, request)) in asked {
-                let (mesh, k) = (mesh.clone(), k.clone());
-                mesh.driver.clone().spawn(async move {
-                    let this = &mesh.state;
-                    if let Some(reply) = this.answer(&mesh, &k, from, &set, request).await {
-                        mesh.send_state(from, reply);
-                    }
-                });
-            }
-        }
-    }
-
     /// Serves a request from `from`, which names the replica set `set`, to
-    /// this worker's replica of `key` of `name`. The replica decides on a
-    /// copy of its state, which [`Replicas::commit`] stores before it puts
-    /// it in place; if it cannot be stored, there is no reply, as from a
-    /// replica that is down. A replica that lost its state starts to find
+    /// this worker's replica of `key` of `name`, which can answer it
+    /// ([`answer`](Self::answer) says when it cannot). The replica decides
+    /// on a copy of its state, which [`Replicas::commit`] stores before it
+    /// puts it in place; if it cannot be stored, there is no reply, as from
+    /// a replica that is down. A replica that lost its state starts to find
     /// out what it held, if it does not already.
     async fn serve(
         &self,
@@ -1644,15 +1577,7 @@ impl Replicas {
         set: &[WorkerId],
         request: Request<Vec<u8>>,
     ) -> Option<Reply<Vec<u8>>> {
-        self.learn(mesh, set);
         let k = (name.to_string(), key.to_vec());
-        // A worker that joined without state answers nothing until it has
-        // learned every key's pin; nor does one that lost its state answer
-        // for a key that those it has not heard since may know.
-        let (catching_up, withheld) = mesh.pins(|p| (p.is_catching_up(), p.withholds(set)));
-        if catching_up || (withheld && self.is_unpinned(&k)) {
-            return Some(self.stateless(&request, Answer::Recovering));
-        }
         // Refused before anything is kept for the key: a request may name
         // any.
         if let Some(refused) = self.refused(mesh, &k, set, &request) {
@@ -2211,7 +2136,7 @@ impl Replicas {
                     let this = &mesh.state;
                     let (k, from) = ((name, key), link.worker);
                     if let Some(reply) = this.answer(&mesh, &k, from, &set, request).await {
-                        let _ = link.post(&Frame::State(reply));
+                        let _ = link.post(&Frame::State(reply_frame(&k, reply)));
                     }
                 });
             }
