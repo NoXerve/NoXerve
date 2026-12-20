@@ -76,7 +76,7 @@ const PROMISES: &[Promise] = &[
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
-    (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
+    (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
