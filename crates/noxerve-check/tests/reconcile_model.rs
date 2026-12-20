@@ -1,8 +1,9 @@
 //! Model checks of reconciliation with Stateright, over the real state
 //! machine: every order of every message between whole copies that compare,
 //! and between joining workers and their sources, with closed links,
-//! crashes and writes; and ten planted bugs, each of which must be found
-//! by the property that names its harm.
+//! crashes and writes, also when workers that join hold items from deltas
+//! before they cover anything; and eleven planted bugs, each of which must
+//! be found by the property that names its harm.
 //!
 //! `NOXERVE_MODEL_FAULTS` at 1 or more (the nightly run) adds a fault to the
 //! run with one joining worker, a closed link to the one that compares
@@ -108,6 +109,7 @@ fn comparing(differs: bool) -> ReconcileModel {
             (3, vec![(2, alive(2))]),
         ],
         joining: vec![],
+        early: vec![],
         partly: vec![],
         faults: 0,
         returns: false,
@@ -130,6 +132,7 @@ fn joining(two: bool, faults: u8, writes: u8) -> ReconcileModel {
             (2, vec![(1, alive(2)), (2, alive(1)), (3, alive(1))]),
         ],
         joining,
+        early: vec![],
         partly: vec![],
         faults,
         returns: false,
@@ -212,6 +215,29 @@ fn a_doubt_ends_name_by_name() {
     holds("partly in doubt, a closed link", m, &[]);
 }
 
+/// A worker that joins holds older items from deltas, and a name that only
+/// a delta brought: it claims its digest, and its sources answer by rank.
+/// The first one listed is whole but in doubt of every name, and the second
+/// is sure, and holds a name that the first lacks.
+fn with_deltas(faults: u8) -> ReconcileModel {
+    let mut m = joining(false, faults, 0);
+    m.whole = vec![(1, vec![(1, alive(2)), (2, alive(1))])];
+    m.partly = vec![Partly {
+        id: 2,
+        sure: vec![],
+        items: vec![(1, alive(2))],
+    }];
+    m.joining = vec![(4, vec![2, 1])];
+    m.early = vec![(0, alive(1)), (1, alive(1))];
+    m
+}
+
+#[test]
+fn a_joining_worker_with_deltas_lacks_nothing_it_covers() {
+    let m = with_deltas(1 + more_faults());
+    holds("joining with deltas, a closed link", m, &[MAY_LACK]);
+}
+
 #[test]
 fn every_planted_bug_is_found() {
     use ReconcileMutant::*;
@@ -265,4 +291,7 @@ fn every_planted_bug_is_found() {
         DeadLeftOut,
         "all copies end with the same",
     );
+    let mut m = joining(false, 0, 0);
+    m.early = vec![(0, alive(1)), (1, alive(1))];
+    finds(m, NamesLeftOut, "a covered name lacks nothing old");
 }

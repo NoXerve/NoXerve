@@ -34,14 +34,16 @@ fn pair() -> impl Strategy<Value = (Items, Items)> {
     })
 }
 
+/// Items that weigh more than their ranks.
+fn heavy(most: usize) -> impl Strategy<Value = Items> {
+    let write = (0u64..4, 40u64..120).prop_map(|(version, weight)| Write { version, weight });
+    prop::collection::btree_map(0..NAMES, write, 0..most)
+}
+
 /// Two contents that share most items, of items that weigh more than their
 /// ranks.
 fn heavy_pair() -> impl Strategy<Value = (Items, Items)> {
-    let heavy = || {
-        let write = (0u64..4, 40u64..120).prop_map(|(version, weight)| Write { version, weight });
-        prop::collection::btree_map(0..NAMES, write, 0..20)
-    };
-    (heavy(), heavy(), heavy()).prop_map(|(base, a, b)| {
+    (heavy(20), heavy(20), heavy(20)).prop_map(|(base, a, b)| {
         let with = |x: Items| base.clone().into_iter().chain(x).collect();
         (with(a), with(b))
     })
@@ -181,12 +183,14 @@ proptest! {
     /// Covered: at every step of a catch-up from several sources, one of
     /// which crashes and one of whose links closes, a worker holds at least
     /// what the group held in each range it covers; it ends whole, having
-    /// lacked nothing.
+    /// lacked nothing. The workers that join hold items from deltas before
+    /// they cover anything.
     #[test]
     fn a_covered_range_lacks_nothing(
         x in items(60),
         limits in limits(),
         late in items(6),
+        early in items(8),
         seed: u64,
     ) {
         let mut rng = Rng::new(seed);
@@ -196,8 +200,12 @@ proptest! {
         }
         // Worker 5 was admitted after 4 and names it as a source, which
         // answers it as far as it covers the names itself.
-        net.add(4, Copy::joining(limits));
-        net.add(5, Copy::joining(limits));
+        for id in [4, 5] {
+            net.add(id, Copy::joining(limits));
+            for (n, i) in &early {
+                net.step(id, Input::Join(*n, i.clone()));
+            }
+        }
         net.step(5, Input::CatchUp(vec![4, 2, 1]));
         net.step(4, Input::CatchUp(vec![2, 3, 1]));
         let (crash, close) = (rng.index(12), rng.index(12));
@@ -239,14 +247,72 @@ proptest! {
         }
     }
 
+    /// Sure: a worker that holds items from deltas takes the content from a
+    /// copy in doubt, which holds a part of it, and from a sure one, and one
+    /// of its links closes. Items weigh more than their ranks, so that the
+    /// sources answer by rank. At every step, in each range that it covers and
+    /// is not in doubt of, it holds at least what the sure copy held.
+    #[test]
+    fn a_range_covered_without_a_doubt_lacks_nothing(
+        x in heavy(30),
+        early in heavy(8),
+        limits in limits(),
+        seed: u64,
+    ) {
+        let mut rng = Rng::new(seed);
+        let mut net = Net::default();
+        net.found(1, limits, &x);
+        // Worker 2 lost its source before it took anything, and holds what
+        // deltas brought it.
+        let mut doubting = Copy::joining(limits);
+        doubting.step(Input::CatchUp(vec![9]), &mut Vec::new());
+        doubting.step(Input::Left(9), &mut Vec::new());
+        net.add(2, doubting);
+        for (n, i) in &x {
+            if rng.index(2) == 0 {
+                net.step(2, Input::Join(*n, Write { version: i.version.saturating_sub(1), ..*i }));
+            }
+        }
+        net.add(4, Copy::joining(limits));
+        for (n, i) in &early {
+            net.step(4, Input::Join(*n, i.clone()));
+        }
+        net.step(4, Input::CatchUp(vec![2, 1]));
+        let close = rng.index(12);
+        for at in 0.. {
+            if at == close {
+                net.close(4, 2);
+                net.step(4, Input::Round);
+                net.step(2, Input::Round);
+            }
+            let more = net.deliver(&mut rng);
+            let copy = &net.copies[&4];
+            let held = content(&net.items(4));
+            let doubt = |n: &u64| copy.doubtful().iter().any(|d| d.contains(n));
+            for r in copy.covered().iter() {
+                for (n, i) in x.iter().filter(|(n, _)| r.contains(n) && !doubt(n)) {
+                    let has = held.get(n).is_some_and(|h| h.version >= i.version);
+                    prop_assert!(has, "it is sure of {} and lacks {:?}", n, i);
+                }
+            }
+            if !more && at > close {
+                break;
+            }
+        }
+        prop_assert!(net.copies[&4].is_whole());
+    }
+
     /// A doubt ends: copies that joined after every member they could take
     /// the content from was lost tell so once, and go on telling it to those
     /// that join later; once the lost member is back, comparisons alone end
-    /// the doubt in all of them, and each tells that once.
+    /// the doubt in all of them, and each tells that once. The copies that
+    /// join hold items from deltas before they cover anything, and take the
+    /// rest from a copy in doubt.
     #[test]
     fn a_doubt_ends_with_a_copy_that_lacks_nothing(
         x in items(60),
         late in items(6),
+        early in items(6),
         limits in limits(),
         joining in 1u64..5,
         taken in 0usize..8,
@@ -260,6 +326,9 @@ proptest! {
         let ids: Vec<u64> = (2..2 + joining).collect();
         for &id in &ids {
             net.add(id, Copy::joining(limits));
+            for (n, i) in &early {
+                net.step(id, Input::Join(*n, i.clone()));
+            }
             if id == 2 {
                 // The first loses its source with a part of the content.
                 net.step(2, Input::Entered(1));

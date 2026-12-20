@@ -52,8 +52,9 @@ pub enum Body<N, I> {
     Later,
 }
 
-/// Whether a copy covers a range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Whether a copy covers a range. Ordered from the least to the most that
+/// it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cover {
     /// It does not, or not all of it.
     No,

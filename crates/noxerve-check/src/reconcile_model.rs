@@ -3,8 +3,9 @@
 //! # What is modelled
 //!
 //! - **Workers.** Some start whole, each with items of its own choice; some
-//!   join, and take the content from the members listed for them. There are
-//!   three names.
+//!   join, and take the content from the members listed for them. Those
+//!   that join may hold items from deltas before they cover anything. There
+//!   are three names, and a fourth that only deltas bring.
 //! - **Network.** A link delivers in order, and which link delivers next is
 //!   free, so every interleaving is explored. A link can close: what was
 //!   on it is lost, and each side hears of it at some later step. A worker
@@ -69,6 +70,10 @@ pub enum ReconcileMutant {
     BlindDigest,
     /// Messages leave dead items out.
     DeadLeftOut,
+    /// A question that follows an answer by rank names none of the names
+    /// under which the asker holds less: the answer covers the range all
+    /// the same.
+    NamesLeftOut,
 }
 
 /// What a name holds: the larger version wins, and of one version the dead
@@ -217,6 +222,9 @@ pub struct ReconcileModel {
     pub whole: Vec<(WorkerId, Vec<(u64, Record)>)>,
     /// The workers that join, with the members listed for each, best first.
     pub joining: Vec<(WorkerId, Vec<WorkerId>)>,
+    /// What each worker that joins holds from deltas before it covers
+    /// anything.
+    pub early: Vec<(u64, Record)>,
     /// Workers that joined before, and whose sources were gone by then.
     pub partly: Vec<Partly>,
     /// Links that close, and whole workers that crash.
@@ -272,6 +280,11 @@ impl ReconcileModel {
                 for a in &mut asks {
                     if let Claim::Items(items) = &mut a.claim {
                         keep(items);
+                    }
+                    if let Claim::Named(names) = &mut a.claim
+                        && self.mutant == ReconcileMutant::NamesLeftOut
+                    {
+                        names.clear();
                     }
                 }
                 Message::Question(asks)
@@ -492,7 +505,11 @@ impl Model for ReconcileModel {
             w.nodes.insert(*id, node);
         }
         for (id, _) in &self.joining {
-            w.nodes.insert(*id, node(Copy::joining(limits()), true));
+            let mut copy = Copy::joining(limits());
+            for (n, r) in &self.early {
+                copy.step(Input::Join(*n, self.record(r)), &mut Vec::new());
+            }
+            w.nodes.insert(*id, node(copy, true));
         }
         for (a, b) in Self::pairs(&w) {
             self.step(&mut w, a, Input::Entered(b));
