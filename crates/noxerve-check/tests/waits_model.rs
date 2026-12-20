@@ -113,9 +113,13 @@ fn candidates_that_cannot_win_make_way() {
 /// makes way for a better-ranked claim, and the members still send no more
 /// than the bound. 20 and 30 reach voters 1 and 2; 10 reaches none and
 /// never asks. As views change, their ranks may turn around once: each
-/// may then make way for the other, once per turn, and never more.
+/// may then make way for the other, once per turn, and never more. With
+/// `NOXERVE_WAITS=all` (the nightly run).
 #[test]
 fn waiting_candidates_make_way_within_the_bound() {
+    if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
+        return;
+    }
     const ONCE: &str = "a waiting candidate makes way for a better-ranked claim";
     const BOTH: &str = "20 and 30 make way for each other";
     for (reranks, sometimes) in [(0, ONCE), (1, BOTH)] {
@@ -205,9 +209,13 @@ fn least_renaming(bits: u16) -> u16 {
 /// released it while voter 2 was down, voter 2 keeps it, and names 30
 /// alone, while 20 and 10 have voters 1 and 3: each of the three has one
 /// voter. 30 makes way for the better-ranked claims on that epoch,
-/// releases it again, and a candidate holds.
+/// releases it again, and a candidate holds. With `NOXERVE_WAITS=all`
+/// (the nightly run).
 #[test]
 fn a_missed_release_is_released_again() {
+    if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
+        return;
+    }
     holds(&missed());
 }
 

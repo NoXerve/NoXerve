@@ -68,7 +68,9 @@ jobs:
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_WAITS: all
-        run: cargo test --release --locked -p noxerve-check --test waits_model -- --nocapture
+        # One check at a time: each takes the runner's cores and much of its
+        # memory.
+        run: cargo test --release --locked -p noxerve-check --test waits_model -- --nocapture --test-threads=1
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:
