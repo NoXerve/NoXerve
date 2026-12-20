@@ -16,6 +16,12 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
+/// 20 and 30 reach voters 1 and 2; 10 reaches none, and never asks.
+const TWO_MAKE_WAY: u16 = 0b0_1101_1000;
+
+/// Every candidate reaches every voter.
+const ALL_MAKE_WAY: u16 = 0b1_1111_1111;
+
 /// The stall of the planted bug: 10 reaches voter 1, 20 voter 2, and 30
 /// voters 2 and 3.
 fn stall() -> WaitsModel {
@@ -73,6 +79,49 @@ fn holds(m: &WaitsModel) -> u32 {
 #[test]
 fn candidates_that_cannot_win_make_way() {
     holds(&stall());
+}
+
+/// Waiting candidates make way for better-ranked claims, and the members
+/// still send no more than the bound: making way goes only to a better
+/// rank, so it never comes back. With two candidates that both reach two
+/// voters, the worse one makes way; with three that reach every voter, two
+/// make way in one run.
+#[test]
+fn waiting_candidates_make_way_within_the_bound() {
+    const ONCE: &str = "a waiting candidate makes way for a better-ranked claim";
+    const TWICE: &str = "waiting candidates make way twice in one run";
+    for (bits, sometimes) in [(TWO_MAKE_WAY, ONCE), (ALL_MAKE_WAY, TWICE)] {
+        let m = WaitsModel::pattern(bits);
+        let start = Instant::now();
+        let most = Arc::new(AtomicU32::new(0));
+        let seen = most.clone();
+        let c = (m.clone().checker().threads(threads()))
+            .visitor(move |p: Path<World, _>| {
+                seen.fetch_max(p.last_state().sent, Ordering::Relaxed);
+            })
+            .finish_when(HasDiscoveries::AnyFailures)
+            .spawn_dfs()
+            .join();
+        eprintln!(
+            "{:?}: {} states, at most {} messages, {:.1?}",
+            m.reach,
+            c.unique_state_count(),
+            most.load(Ordering::Relaxed),
+            start.elapsed(),
+        );
+        for name in [HOLDER, BOUNDED, ONE] {
+            if let Some(path) = c.discovery(name) {
+                for (state, action) in path.clone().into_vec() {
+                    eprintln!("{}ACTION {action:?}", state.in_flight());
+                }
+                panic!("{name}: {:?}", m.reach);
+            }
+        }
+        let path = c
+            .discovery(sometimes)
+            .unwrap_or_else(|| panic!("never: {sometimes}"));
+        eprintln!("{sometimes}: {:#?}", path.into_actions());
+    }
 }
 
 /// One pattern, by `NOXERVE_WAITS_BITS`.

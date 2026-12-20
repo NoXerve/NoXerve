@@ -119,3 +119,16 @@ fn a_better_ranked_member_is_named_at_once() {
     assert_eq!(v.named(), Some(order[0]));
     assert_eq!(v.waiting().collect::<Vec<_>>(), vec![order[2]]);
 }
+
+/// A candidate whose pre-vote waits at a voter probes no voter for its
+/// key: the probe's pre-vote would take the place of the waiting one, and
+/// its withdrawal would end that too, while the candidate counts on it.
+#[test]
+fn an_attempt_under_way_sends_no_probe() {
+    let mut c = HoldCandidate::new(10, 1, HoldConfig::new([1, 2, 3]).unwrap(), 1);
+    assert_eq!(c.probe().len(), 3, "idle, it knows no key");
+    let asked = c.resume();
+    assert_eq!(asked.len(), 3);
+    assert!(c.is_attempting());
+    assert!(c.probe().is_empty());
+}

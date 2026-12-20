@@ -1429,6 +1429,7 @@ impl HoldCandidate {
         // keep for this member itself is released.
         let me = self.id;
         let claimed = self.wish == Wish::Hold && round.held_by.keys().any(|&h| h != me);
+        let yields = self.claims.values().any(|&(rank, ..)| rank < self.rank);
         match (token, self.stray) {
             // A holder that takes the claim hands over the epoch after its
             // own, which is the one asked for here as a rule: released now,
@@ -1437,7 +1438,10 @@ impl HoldCandidate {
             // member no longer wants the hold; a take-over of it, or of a
             // newer epoch, makes it this member's own. One kept before is
             // released now, with this one.
-            (Some(token), None) if claimed => {
+            // A `back` that named this very epoch counts as nothing kept
+            // before. A better-ranked member that claimed the hold has it
+            // next: the epoch is released for it, as a holder hands over.
+            (Some(token), stray) if claimed && !yields && stray.is_none_or(|s| s == token) => {
                 self.stray = Some(self.release_token(token));
             }
             (Some(token), _) => {
@@ -1536,7 +1540,13 @@ impl HoldCandidate {
     /// Asks every voter whose key this candidate does not know yet for a
     /// pre-vote, in a round of its own: the signed answers show the keys
     /// ([`voter_keys`](Self::voter_keys)), and count toward nothing else.
+    /// Not while an attempt is under way: its own answers show the keys,
+    /// and a pre-vote of another round would take the place of the
+    /// attempt's at a voter where it waits.
     pub fn probe(&mut self) -> Vec<Output> {
+        if self.is_attempting() {
+            return Vec::new();
+        }
         let round = self.next_id();
         let request = HoldRequest::PreVote {
             round,
@@ -1751,7 +1761,8 @@ impl HoldCandidate {
                 }
                 // Only an epoch that it never held nor let go: voters that
                 // missed its release keep such an epoch for it too.
-                let fresh = kept.filter(|&t| !self.has_held(t) && self.let_go.is_none_or(|g| t > g));
+                let fresh =
+                    kept.filter(|&t| !self.has_held(t) && self.let_go.is_none_or(|g| t > g));
                 if mine > 0
                     && mine + yes >= quorum
                     && let Some(token) = fresh
@@ -1985,8 +1996,15 @@ impl HoldCandidate {
                     // that claims it: this one makes way as a holder would.
                     // It ends its attempt and releases that epoch, so that
                     // the voter can name the better one, and asks again.
+                    // Only for an epoch it never held nor let go: one it
+                    // did, a late answer names, and it was released or
+                    // handed over already.
                     State::PreVote { .. }
-                        if claims && rank < self.rank && mine > Stamp::default() =>
+                        if claims
+                            && rank < self.rank
+                            && mine > Stamp::default()
+                            && !self.has_held(mine)
+                            && self.let_go.is_none_or(|g| mine > g) =>
                     {
                         self.stray = self.stray.max(Some(mine));
                         self.fail_attempt(false)

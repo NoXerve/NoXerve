@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldVoter, Instance, Output, SignedReply, Verdict,
+    HoldCandidate, HoldConfig, HoldRequest, HoldVoter, Instance, Output, SignedReply, Verdict,
 };
 use stateright::{Model, Property};
 
@@ -60,7 +60,7 @@ pub const VOTERS: [WorkerId; 3] = [1, 2, 3];
 /// for the grant once; each voter answers every request and names at most
 /// one waiter per candidate; and candidates tell each other they are
 /// back. Counted generously: 3 candidates × 3 voters × 8.
-pub const BOUND: u32 = 72;
+pub const BOUND: u32 = 150;
 
 /// A state of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -75,6 +75,8 @@ pub struct World {
     links: BTreeMap<(WorkerId, WorkerId), VecDeque<Msg>>,
     /// Messages sent so far.
     pub sent: u32,
+    /// How often a candidate made way while it waited, up to two.
+    pub made_way: u8,
 }
 
 impl World {
@@ -232,7 +234,13 @@ impl WaitsModel {
             Msg::Peer(m) => {
                 // The dead holder takes nothing.
                 let Some(c) = Self::index(to) else { return };
+                let waited = w.candidates[c].is_attempting();
                 let out = w.candidates[c].handle_peer(from, m);
+                let releases = (out.iter())
+                    .any(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. })));
+                if waited && releases {
+                    w.made_way = (w.made_way + 1).min(2);
+                }
                 Self::outputs(w, c, out);
             }
             Msg::Effect(_) => {}
@@ -283,6 +291,7 @@ impl Model for WaitsModel {
             beats: vec![self.beats; CANDIDATES.len()],
             links: BTreeMap::new(),
             sent: 0,
+            made_way: 0,
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -355,6 +364,14 @@ impl Model for WaitsModel {
             Property::sometimes("a candidate holds", |_, w: &World| {
                 !Self::holders(w).is_empty()
             }),
+            Property::sometimes(
+                "a waiting candidate makes way for a better-ranked claim",
+                |_, w: &World| w.made_way >= 1,
+            ),
+            Property::sometimes(
+                "waiting candidates make way twice in one run",
+                |_, w: &World| w.made_way >= 2,
+            ),
         ]
     }
 }

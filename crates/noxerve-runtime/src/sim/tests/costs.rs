@@ -30,8 +30,10 @@ use crate::sim::meter::{Count, Of, Sent, all};
 /// How often each operation runs.
 const TIMES: u64 = 48;
 
-/// How often the hold is acquired, confirmed, handed over and released.
-const HOLDERS: u64 = 6;
+/// How often the hold is acquired, confirmed, handed over and released:
+/// often enough that the mean time to acquire, which depends on where in
+/// its round the worker drawn asks, stays the same from seed to seed.
+const HOLDERS: u64 = 24;
 
 /// The costs of a worker that does nothing, and of one while every worker
 /// waits for one hold.
@@ -198,7 +200,6 @@ impl Counted {
         self.world.count(of);
         let result = operation.await;
         let took = self.world.now() - begun;
-        if std::env::var_os("HOLD_TRACE").is_some() { eprintln!("TOOK {name} {took:?}"); }
         let (before, chain) = self.world.so_far(home);
         self.world.sleep(millis(settle)).await;
         let count = self.world.counted();
@@ -547,7 +548,6 @@ fn costs_of(members: u64, seed: u64) -> Json {
         told("whole");
         group.holds().await;
         told("counted the holds");
-        if std::env::var_os("HOLD_TRACE").is_some() { return json!({"members": members, "seed": seed, "costs": group.means()}); }
         // Until the news of the voters is everywhere.
         let rest = (60 + members / 4) as u32 * ROUND;
         group.world.sleep(rest).await;

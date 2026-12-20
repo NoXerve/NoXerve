@@ -47,6 +47,11 @@ const ANNOUNCEMENT: &str = "hold.holder";
 /// The largest group in which a cut-off holder is counted (#168).
 const CUT_UP_TO: u64 = 300;
 
+/// How often each loss is counted up to 300 workers: the frames asked
+/// after a loss differ from draw to draw, and their mean is what is
+/// promised. Larger groups take one draw, for the time a count takes.
+const DRAWS: u64 = 4;
+
 /// How often the state of the group is read.
 const LOOK: u64 = 10;
 
@@ -61,8 +66,13 @@ impl Counted {
             if loss == Loss::Cut && self.members() > CUT_UP_TO {
                 continue;
             }
-            self.settled().await;
-            costs.push((loss.cost().to_string(), self.replaced(loss).await));
+            let draws = if self.members() > CUT_UP_TO { 1 } else { DRAWS };
+            let mut drawn = Vec::new();
+            for _ in 0..draws {
+                self.settled().await;
+                drawn.push(self.replaced(loss).await);
+            }
+            costs.push((loss.cost().to_string(), mean_of(&drawn)));
         }
         self.settled().await;
         self.stop_contending().await;
@@ -232,6 +242,29 @@ impl Counted {
         }
         self.wait_for_the_hold(&back.0, &back.1);
     }
+}
+
+/// The mean of the numbers of `drawn`, which have one shape, key by key: a
+/// number one of them lacks, as a kind of frame it did not send, counts
+/// as zero.
+fn mean_of(drawn: &[Json]) -> Json {
+    let objects: Vec<&Map<String, Json>> = drawn.iter().filter_map(Json::as_object).collect();
+    if objects.is_empty() {
+        let numbers = drawn.iter().filter_map(Json::as_f64);
+        let sum: f64 = numbers.clone().sum();
+        return match numbers.count() {
+            0 => drawn.first().cloned().unwrap_or(Json::Null),
+            _ => json!(sum / drawn.len() as f64),
+        };
+    }
+    let keys: BTreeSet<&String> = objects.iter().flat_map(|o| o.keys()).collect();
+    let mean = keys.into_iter().map(|k| {
+        let values: Vec<Json> = (objects.iter())
+            .map(|o| o.get(k).cloned().unwrap_or(json!(0)))
+            .collect();
+        (k.clone(), mean_of(&values))
+    });
+    Json::Object(mean.collect())
 }
 
 /// Whether `w` has the hold.

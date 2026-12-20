@@ -439,11 +439,8 @@ impl Hold {
             }
             Waiting::begin(&self.rt, &mut st.calls, false)
         };
-        if std::env::var_os("HOLD_TRACE").is_some() { eprintln!("TRACE {} {} acquire", self.mesh.driver.now(), self.rt.me % 1000); }
         self.rt.wake.notify_one();
-        let r = self.wait_until(waiting, |_| None).await;
-        if std::env::var_os("HOLD_TRACE").is_some() { eprintln!("TRACE {} {} acquired", self.mesh.driver.now(), self.rt.me % 1000); }
-        r
+        self.wait_until(waiting, |_| None).await
     }
 
     /// Gets the hold if it is free, or fails: makes one attempt at once,
@@ -1309,7 +1306,6 @@ impl HoldRt {
     fn run(&self, mesh: &Arc<Mesh>, st: &mut RtState, out: Vec<Output>) {
         let mut queue: VecDeque<Output> = out.into();
         while let Some(o) = queue.pop_front() {
-            if std::env::var_os("HOLD_TRACE").is_some() { eprintln!("TRACE {} {} out {:?}", mesh.driver.now(), self.me % 1000, o); }
             match o {
                 Output::Request(to, request) => {
                     let voters = st.voters.clone().unwrap_or_default();
@@ -1399,7 +1395,6 @@ impl HoldRt {
     }
 
     fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: SignedReply) {
-        if std::env::var_os("HOLD_TRACE").is_some() { eprintln!("TRACE {} {} reply from {} {:?}", mesh.driver.now(), self.me % 1000, from % 1000, reply.reply); }
         match st.candidate_mut() {
             Some(c) => {
                 let out = c.handle(from, reply);
@@ -1706,7 +1701,6 @@ impl HoldRt {
     /// Handles a hold frame from worker `link` of this service.
     pub(crate) fn receive(&self, mesh: &Arc<Mesh>, link: &Arc<Link>, message: HoldMessage) {
         let from = link.worker;
-        if std::env::var_os("HOLD_TRACE").is_some() && !matches!(message, HoldMessage::Holder { .. }) { eprintln!("TRACE {} {} recv from {} {:?}", mesh.driver.now(), self.me % 1000, from % 1000, message); }
         if self.lock().stopped {
             return;
         }
