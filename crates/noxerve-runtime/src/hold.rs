@@ -982,8 +982,8 @@ struct RtState {
     /// it that refused it, and the last set one of them named instead.
     refusing: Refusals,
     /// The first set this worker asks, which too many refuse to grant it,
-    /// and another set that others hold on or a voter is pinned to, while
-    /// too few are pinned to others for its voter to drop it.
+    /// and its voter refused too, and another set that others hold on or a
+    /// voter is pinned to.
     first_sets: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
     /// Handovers a majority took, and those it did not.
     handed: u64,
@@ -1583,10 +1583,20 @@ impl HoldRt {
             return;
         };
         let rank = ranked.own() as u32;
-        let stale = st
-            .candidate
-            .as_ref()
-            .is_some_and(|c| c.is_idle() && (c.rank() != rank || st.cand_voters != voters));
+        // An attempt under way with another set gives its round up, as an
+        // idle candidate does: none goes on asking a set no longer used.
+        let other = st.cand_voters != voters;
+        let stale = st.candidate.as_ref().is_some_and(|c| {
+            c.is_idle() && c.rank() != rank || (c.is_idle() || c.is_attempting()) && other
+        });
+        if stale
+            && st
+                .candidate
+                .as_ref()
+                .is_some_and(HoldCandidate::is_attempting)
+        {
+            st.attempting = false;
+        }
         if st.candidate.is_none() || stale {
             let Ok(config) = self.options.config(voters.clone(), self.instance(mesh)) else {
                 return;

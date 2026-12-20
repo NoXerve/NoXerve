@@ -570,7 +570,8 @@ impl Bus {
 
     /// Whether worker `id` asks a first set that so many of its voters
     /// refuse for good that the rest are no majority, while its own voter
-    /// is pinned to it or refused it: its program is told (rule 7).
+    /// refused it: its program is told (rule 7). Its own voter pinned to it
+    /// drops it on the same answers.
     fn first_sets(&self, id: WorkerId) -> bool {
         let w = &self.workers[&id];
         let set = &w.asking.0;
@@ -583,8 +584,7 @@ impl Bus {
         };
         let _ = instead;
         let stuck = set.len() - refusers.len() <= set.len() / 2;
-        let own = w.chosen.as_ref() == Some(set) || w.vote.refused.contains(set);
-        stuck && own
+        stuck && w.vote.refused.contains(set)
     }
 
     /// The most first pins one voter dropped.

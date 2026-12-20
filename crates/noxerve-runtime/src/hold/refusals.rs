@@ -28,11 +28,12 @@ impl HoldRt {
     /// Counts voter `from`'s answer to this worker's request for `asked`,
     /// a first set, that names `set` instead, empty if it is not pinned
     /// and placement does not give `asked`: each never grants `asked`.
-    /// Once too few of its voters are left to grant it, and this worker's
-    /// own voter is pinned to it or refused it, the program hears that
-    /// this worker cannot get the hold ([`super::HoldError::FirstSets`]). Else
-    /// the set is one a voter named, or one placed over a universe that
-    /// has grown since: it places again.
+    /// Once too few of its voters are left to grant it: this worker's own
+    /// voter, if pinned to it, drops it on the same answers; if it refused
+    /// it, the program hears that this worker cannot get the hold
+    /// ([`super::HoldError::FirstSets`]). Else the set is one a voter
+    /// named, or one placed over a universe that has grown since: it places
+    /// again.
     pub(super) fn refusal(
         &self,
         mesh: &Arc<Mesh>,
@@ -53,8 +54,12 @@ impl HoldRt {
         if asked.len() - refusers.len() > asked.len() / 2 {
             return;
         }
-        let own = self.desk.pinned().as_deref() == Some(asked) || self.desk.refuses(asked);
-        if !own {
+        // This worker's voter pinned to it drops it on the same answers,
+        // and then refuses it (rule 7).
+        if self.desk.pinned().as_deref() == Some(asked) {
+            return;
+        }
+        if !self.desk.refuses(asked) {
             // A set a voter named is dead, and this worker's voter is free:
             // it places again if that gives another set (rule 3).
             if self.placed(mesh, &[]).is_some_and(|set| set != asked) {
@@ -122,8 +127,8 @@ impl HoldRt {
             }
             mesh.publish_meta();
             let mut st = rt.lock();
+            // The refusals counted in this call stay: each is for good.
             st.elsewhere = Default::default();
-            st.refusing = Default::default();
             st.first_sets = None;
             match then {
                 _ if st.stopped => {}

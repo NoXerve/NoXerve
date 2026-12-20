@@ -970,6 +970,23 @@ impl Desk {
     }
 }
 
+impl super::Hold {
+    /// Whether this worker's voter keeps the hold for nobody: it knows no
+    /// holder, or stored the release of the one it knows, and no tenure is
+    /// open.
+    #[cfg(test)]
+    pub(crate) fn voter_free(&self) -> bool {
+        let d = self.rt.desk.durable();
+        (d.holder.is_none() || d.released) && d.open.is_empty()
+    }
+
+    /// The set this worker's voter is pinned to.
+    #[cfg(test)]
+    pub(crate) fn voter_pin(&self) -> Option<Vec<WorkerId>> {
+        self.rt.desk.pinned()
+    }
+}
+
 #[cfg(test)]
 // The tests act as programs do: they start tasks and wait on the clock.
 #[allow(clippy::disallowed_methods)]
