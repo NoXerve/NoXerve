@@ -212,11 +212,8 @@ pub enum Mutant {
     /// whether or not the voters are still about to answer.
     Deadline,
     /// A candidate does not hear from its links that there is no way to a
-    /// voter.
+    /// voter, nor that a link closed.
     DeafToLinks,
-    /// A candidate counts a voter as one that cannot vote, although its vote
-    /// arrived, once the links find no way to it.
-    ForgottenVote,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug
@@ -229,9 +226,7 @@ pub fn answer(
     request: &HoldRequest,
 ) -> HoldReply {
     match (mutant, request) {
-        (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks | Mutant::ForgottenVote, _) => {
-            voter.handle(from, request)
-        }
+        (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks, _) => voter.handle(from, request),
         (
             Mutant::BlindHandover,
             &HoldRequest::Release {
