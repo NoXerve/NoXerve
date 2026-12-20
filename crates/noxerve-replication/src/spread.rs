@@ -13,11 +13,10 @@
 //! **One tree for each frame of a writer.** The writes that leave their
 //! writer in one frame share one tree, named in each of them: the tree of
 //! the first one's hash. So the writes that waited for the writer's last
-//! frame leave together, to two children, where one tree for each write
+//! frame leave together, to its one child, where one tree for each write
 //! would send each of them alone. The next frame takes another tree, and the
 //! load spreads over frames as it did over writes. A writer sends its next
-//! frame once the last one has left for both its children, or once a piece
-//! waits.
+//! frame once the last one has left, or once a piece waits.
 //!
 //! - **It ends.** A copy changes at most once by one write, so each worker
 //!   sends it on at most once, even if workers with different views form a

@@ -8,13 +8,15 @@
 //!    score of their id, the same for the whole view.
 //! 2. **Turn.** A message's key gives each site an offset, and its order
 //!    starts there and goes round. The sender is left out of the order.
-//! 3. **Lay out.** In the sender's site, the turned order fills a tree under
-//!    the sender level by level: the sender has [`FIRST`] children, and every
-//!    other member [`INNER`]. The places of a level go to the parents above
-//!    in turn, so a last level that isn't full is shared out evenly. The
-//!    first of every other site's turned order is its **head** for this
-//!    message, and the root of such a tree over its site. The heads form one
-//!    under the sender, in which each has up to [`BETWEEN`] children.
+//! 3. **Lay out.** The first of every site's turned order is its **head**
+//!    for this message. The sender sends to one member ([`FIRST`]): the head
+//!    of its own site, or the first head of another if it is alone in its
+//!    site. Below its head, the turned order of a site fills a tree level by
+//!    level, in which every member has up to [`INNER`] children. The places
+//!    of a level go to the parents above in turn, so a last level that isn't
+//!    full is shared out evenly. The heads form a tree as well, rooted at
+//!    the head of the sender's site, in which each has up to [`BETWEEN`]
+//!    heads among its children.
 //!
 //! # Guarantees
 //!
@@ -24,11 +26,10 @@
 //!   members, their sites, the sender and the key.
 //! - **Exactly once.** Every member but the sender has exactly one parent,
 //!   and the sender reaches all of them.
-//! - **Bounded fan-out.** The sender has at most [`FIRST`] children, so that
-//!   one that sends all the time sends about twice the mean, and any other
-//!   member at most [`INNER`].
-//! - **Equal parts.** Within a site, the parts below the sender's children
-//!   are equal in size, within one member.
+//! - **Bounded fan-out.** The sender has one child, so that one that sends
+//!   all the time sends a copy of each message, about the mean, and any
+//!   other member at most [`INNER`]. If that child crashes before it sends a
+//!   message on, everybody else misses it, and comparisons bring it to them.
 //! - **Few crossings.** A message enters each site but the sender's once.
 //! - **Balance.** The offsets are uniform, so each member stands at each
 //!   place of its site's tree equally often.
@@ -41,7 +42,7 @@ use crate::rank::Scorer;
 use crate::{GroupSalt, View, WorkerId};
 
 /// Children of the sender, in all.
-pub const FIRST: usize = 2;
+pub const FIRST: usize = 1;
 /// Children of any other member, at most.
 pub const INNER: usize = 8;
 /// Of these, the heads of other sites that the head of a site sends to.
@@ -102,25 +103,20 @@ impl RotatedTrees {
         };
         let mut out = Vec::with_capacity(INNER);
         if member == sender {
-            tree.heads_under(0, &mut out);
-            let first = FIRST - out.len();
-            let below = kids(0, first, INNER, tree.len(tree.home) + 1);
-            out.extend(below.map(|p| tree.at(tree.home, p - 1)));
+            if tree.len(tree.home) > 0 {
+                out.push(tree.at(tree.home, 0));
+            } else {
+                tree.heads_under(0, &mut out);
+            }
         } else if let Some((site, place)) = self.place(member) {
             let p = tree.turned(site, place);
-            if site == tree.home {
-                let first = FIRST - tree.heads_of_sender();
-                let below = kids(p + 1, first, INNER, tree.len(site) + 1);
-                out.extend(below.map(|p| tree.at(site, p - 1)));
-            } else {
-                let mut heads = Vec::new();
-                tree.heads_under(tree.head(site), &mut heads);
-                let below = kids(p, INNER - heads.len(), INNER, tree.len(site));
-                if p == 0 {
-                    out.append(&mut heads);
-                }
-                out.extend(below.map(|p| tree.at(site, p)));
+            let mut heads = Vec::new();
+            tree.heads_under(tree.head(site), &mut heads);
+            let below = kids(p, INNER - heads.len(), INNER, tree.len(site));
+            if p == 0 {
+                out.append(&mut heads);
             }
+            out.extend(below.map(|p| tree.at(site, p)));
         }
         out
     }
@@ -184,27 +180,26 @@ impl Tree<'_> {
         (place - usize::from(skip) + len - self.offset(site, len)) % len
     }
 
-    /// The place of `site`'s head among the heads; the sender has place 0.
+    /// The place of `site`'s head among the heads. Place 0 is the root: the
+    /// head of the sender's site, or the sender if it is alone there.
     fn head(&self, site: usize) -> usize {
+        if site == self.home {
+            return 0;
+        }
         let others = self.sites.len() - 1;
         let at = site - usize::from(site > self.home);
         (at + others - self.offset(usize::MAX, others)) % others + 1
     }
 
-    /// How many heads the sender sends to.
-    fn heads_of_sender(&self) -> usize {
-        let most = if self.len(self.home) > 0 {
-            FIRST - 1
-        } else {
-            FIRST
-        };
-        most.min(self.sites.len() - 1)
+    /// How many heads the root of the heads' tree sends to.
+    fn heads_of_root(&self) -> usize {
+        FIRST.min(self.sites.len() - 1)
     }
 
     /// The heads that the one at place `p` among them sends to.
     fn heads_under(&self, p: usize, out: &mut Vec<WorkerId>) {
         let others = self.sites.len() - 1;
-        for q in kids(p, self.heads_of_sender(), BETWEEN, others + 1) {
+        for q in kids(p, self.heads_of_root(), BETWEEN, others + 1) {
             let at = (q - 1 + self.offset(usize::MAX, others)) % others;
             let site = at + usize::from(at >= self.home);
             out.push(self.at(site, 0));

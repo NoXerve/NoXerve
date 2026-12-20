@@ -1,6 +1,6 @@
-//! The laws of the trees that each message turns: everyone once, few
-//! children, one crossing per site, the same tree for the same view, and an
-//! even load.
+//! The laws of the trees that each message turns: everyone once, one copy
+//! from the sender, one crossing per site, the same tree for the same view,
+//! and an even load.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -74,30 +74,29 @@ proptest! {
         let bound = if at.len() == 1 {
             levels(members.len() + usize::from(outside), FIRST, INNER)
         } else {
-            let head = levels(at.len(), 1, BETWEEN) + levels(largest, INNER - BETWEEN, INNER);
+            // From the sender to its site's head, then along the heads.
+            let head = 1 + levels(at.len(), 1, BETWEEN) + levels(largest, INNER - BETWEEN, INNER);
             head.max(levels(largest + 1, 1, INNER))
         };
         let deepest = *depth.values().max().unwrap();
         prop_assert!(deepest <= bound, "{deepest} levels, {bound} at most");
     }
 
-    /// Without sites, the parts below the sender's children are as large as
-    /// each other, within one member. So if one of them crashes, no more
-    /// than half of the members miss the message.
+    /// The sender sends one copy, to the head of its site, or to another
+    /// site's head if it is alone in its own.
     #[test]
-    fn the_parts_below_the_sender_are_equal(n in 2u64..3000, key: u64) {
-        let trees = trees(&(0..n).collect(), 1);
-        let sizes = trees.children(0, key, 0).into_iter().map(|c| {
-            let (mut size, mut next) = (0, vec![c]);
-            while let Some(w) = next.pop() {
-                size += 1;
-                next.extend(trees.children(0, key, w));
-            }
-            size
-        });
-        let sizes: Vec<u64> = sizes.collect();
-        let (least, most) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
-        prop_assert!(most - least <= 1, "{sizes:?}");
+    fn the_sender_sends_one_copy(
+        members in prop::collection::btree_set(0u64..2000, 2..200),
+        sites in 1u64..12,
+        sender in any::<prop::sample::Index>(),
+        key: u64,
+    ) {
+        let trees = trees(&members, sites);
+        let sender = *members.iter().nth(sender.index(members.len())).unwrap();
+        let children = trees.children(sender, key, sender);
+        prop_assert_eq!(children.len(), FIRST);
+        let alone = members.iter().all(|w| *w == sender || site(sites, *w) != site(sites, sender));
+        prop_assert_eq!(site(sites, children[0]) == site(sites, sender), !alone);
     }
 
     /// A member outside the view sends nothing on, and nobody to it.
@@ -138,8 +137,8 @@ fn the_load_is_even() {
             "  one sends: {:.2} times the mean, others up to {others:.2}",
             one[0]
         );
-        // It sends two copies, and the mean is a little below one.
-        assert!(one[0] <= 2.0 * n as f64 / (n - 1) as f64 + 1e-9);
+        // It sends one copy, and the mean is a little below one.
+        assert!(one[0] <= n as f64 / (n - 1) as f64 + 1e-9);
         assert!(others < 1.3, "{others}");
     }
 }
