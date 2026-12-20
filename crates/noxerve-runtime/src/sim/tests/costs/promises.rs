@@ -79,7 +79,7 @@ const PROMISES: &[Promise] = &[
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
-    (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
+    (POWER, "asked after/frames", CONSTANT, "the same", None),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)", None),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),

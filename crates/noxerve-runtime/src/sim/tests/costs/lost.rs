@@ -209,10 +209,22 @@ impl Counted {
                 }
             }
         }
-        let after_by = (after_by.iter())
+        let mut after_by = (after_by.iter())
             .map(|((role, kind), frames)| format!("{role} {kind} {frames}"))
             .collect::<Vec<_>>()
             .join(", ");
+        if next != order[1] {
+            // Who got it instead, and what the voters knew of the next.
+            let place = order.iter().position(|&w| w == next);
+            let knew = (others.iter())
+                .filter(|w| voters.contains(&w.id()))
+                .filter(|w| w.view().members().contains(&order[1]))
+                .count();
+            after_by += &format!(
+                "; out of order: {next} got it, at place {place:?}, and {knew} voters have the next, {}, in their views",
+                order[1]
+            );
+        }
         let (all, disk) = (count.total(), count.disk());
         let announced = count.kinds().get(ANNOUNCEMENT).copied();
         let announced = announced.unwrap_or_default();
