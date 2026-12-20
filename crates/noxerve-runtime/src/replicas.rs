@@ -406,6 +406,23 @@ impl Replicas {
         self.amnesia.load(Ordering::Relaxed)
     }
 
+    /// Whether the catch-up after a loss of state runs: this start lost its
+    /// state, and has neither caught up nor ended.
+    pub(crate) fn is_catching_up(&self) -> bool {
+        self.caught_up.borrow().is_none()
+    }
+
+    /// This start ends: a catch-up that runs is over without catching up.
+    pub(crate) fn end_catch_up(&self) {
+        self.caught_up.send_if_modified(|c| {
+            let running = c.is_none();
+            if running {
+                *c = Some(false);
+            }
+            running
+        });
+    }
+
     /// Waits until the catch-up after a loss of state is over: whether the
     /// worker caught up, or lost nothing.
     pub(crate) async fn caught_up(&self) -> bool {
