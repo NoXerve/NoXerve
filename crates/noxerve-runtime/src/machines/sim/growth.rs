@@ -623,14 +623,14 @@ fn a_joiner_that_comes_back_while_the_only_holder_is_down_waits_for_it() {
     assert_eq!(run_one(166, 5, true, Plant::None), None);
 }
 
-/// Counts of a sweep, for the checks of this branch alone: per size and
-/// planted bug, the runs that split, those where a worker waits for a told
-/// reason, those where one waits without in the one known shape (#172),
-/// and those where one waits without, with their seeds, and the runs in
-/// which a voter dropped a first pin (rule 7). `NOXERVE_SIM_FIRST` and
-/// `NOXERVE_SIM_SEEDS` give the seeds.
+/// Counts of a sweep, per size and planted bug: the runs that split, those
+/// where a worker waits for a told reason, those where one waits without
+/// in a known shape (item 26, #172, #171), and those where one waits
+/// without, with their seeds, and the runs in which a voter dropped a
+/// first pin (rule 7). `NOXERVE_SIM_FIRST` and `NOXERVE_SIM_SEEDS` give
+/// the seeds.
 #[test]
-#[ignore = "a sweep of the checks of this branch"]
+#[ignore = "a sweep of thousands of seeds"]
 fn growth_counts() {
     let number = |name| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
     let first = number("NOXERVE_SIM_FIRST").unwrap_or(1_000);

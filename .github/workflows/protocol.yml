@@ -59,10 +59,6 @@ jobs:
           - first set
           - first set downs
           - lost set
-          - lost set at once 1 0
-          - lost set at once 1 1
-          - lost set at once 3 0
-          - lost set at once 3 1
           - growth
           - reconcile model
           - joins
@@ -133,15 +129,7 @@ jobs:
       - name: One key with a loss of state after a worker joined, or while one is down, every order
         if: ${{ matrix.check == 'lost set' }}
         run: |
-          cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 --skip no_loss_during_a_join --skip a_search_runs
-      - name: One key with a loss of state as a worker joins, every order, with worker 1 or 3 ranked last, in two shares each
-        if: ${{ startsWith(matrix.check, 'lost set at once') }}
-        env:
-          CHECK: ${{ matrix.check }}
-        run: |
-          set -- ${CHECK#lost set at once }
-          NOXERVE_SHARE="$1 $2/2" cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
-            machines::lost_set::tests::no_loss_during_a_join_misses_a_write_in_a_share
+          cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 --skip no_loss_during_a_join
       - name: Groups that grow, 10,000 seeds of their cores, and 40 of whole workers that lose state
         if: ${{ matrix.check == 'growth' }}
         # Seeds of this night: day number × 10,000, and × 1,000.
@@ -228,6 +216,39 @@ jobs:
           path: failed-seeds.txt
           if-no-files-found: ignore
           retention-days: 90
+
+  # Every order of one key with a loss of state as a worker joins, with
+  # worker 1 or 3 ranked last, in two shares each: the losses of workers 2
+  # and 4, and those of workers 1 and 3.
+  lost-set-shares:
+    if: ${{ !inputs.repeat }}
+    name: Protocol checks (lost set at once, worker ${{ matrix.last }} last, share ${{ matrix.share }} of 2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        last: [1, 3]
+        share: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: protocol
+      - env:
+          NOXERVE_SHARE: ${{ matrix.last }} ${{ matrix.share }}/2
+        run: |
+          cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
+            machines::lost_set::tests::no_loss_during_a_join_misses_a_write_in_a_share
+
+  lost-set:
+    if: ${{ always() && !inputs.repeat }}
+    name: Protocol checks (lost set at once, every share passed)
+    needs: lost-set-shares
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.lost-set-shares.result }}" = success
 
   # A test of real threads and links fails now and then, if at all. This
   # counts how often, with more runs at once than the machine has cores.

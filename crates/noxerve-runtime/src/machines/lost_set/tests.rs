@@ -135,18 +135,6 @@ fn no_loss_during_a_join_misses_a_write_in_a_share() {
     assert!(found.wrong.is_none(), "{:?}", found.wrong);
 }
 
-/// A search of a loss during a join cut at `NOXERVE_SEARCH_STATES` states,
-/// five million unless it says otherwise, to time how fast a search runs.
-#[test]
-#[ignore = "a measure of a search's speed"]
-fn a_search_runs_so_many_states() {
-    let states = std::env::var("NOXERVE_SEARCH_STATES").ok();
-    let states = states.map_or(5_000_000, |s| s.parse().expect("a number"));
-    let found = search(RANKS[1], AT_ONCE, states);
-    eprintln!("{} states", found.states);
-    assert!(found.wrong.is_none(), "{:?}", found.wrong);
-}
-
 fn every_state(rules: Rules, rank: &[WorkerId]) {
     let found = search(rank, rules, 100_000_000);
     assert!(!found.cut, "{} states", found.states);
