@@ -221,7 +221,10 @@ fn an_attempt_goes_on_with_the_voters_it_is_told() {
                 let frame = HoldFrame {
                     name: "lead".into(),
                     key: None,
-                    message: HoldMessage::Voters(other),
+                    message: HoldMessage::Voters {
+                        set: other,
+                        asked: Vec::new(),
+                    },
                 };
                 let to = change.worker(asks).unwrap().id();
                 let from = change.worker(from).unwrap();

@@ -1027,8 +1027,15 @@ pub enum HoldMessage {
         recovered: Vec<HoldRecovery>,
     },
     /// From a voter to a candidate: the request named a voter set other
-    /// than the one this voter is pinned to, which is this one.
-    Voters(Vec<WorkerId>),
+    /// than the one this voter is pinned to.
+    Voters {
+        /// The set this voter is pinned to, a first set; empty from a voter
+        /// not pinned yet that does not place the request's set.
+        set: Vec<WorkerId>,
+        /// The set the request named.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        asked: Vec<WorkerId>,
+    },
     /// Between candidates.
     Peer {
         /// The voter set the sender uses, sorted.
