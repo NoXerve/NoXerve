@@ -260,17 +260,16 @@ fn deaths() -> Vec<Update> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// A refutation spreads at least as fast as what it answers: a worker
-    /// passes on a raise of `X`'s incarnation, with the same address and
-    /// metadata, ahead of failure news if it heard `X` suspected or
-    /// declared dead within one suspicion period, and as plain news
-    /// otherwise. So a worker that raises its incarnation at will, with
+    /// A raise of `X`'s incarnation, with the same address and metadata,
+    /// goes ahead of failure news where `X` was heard suspected or declared
+    /// dead within one suspicion period, up to its last round, and is plain
+    /// news otherwise. So a worker that raises its incarnation at will, with
     /// nobody accusing it, gains no room in others' messages.
     #[test]
     fn a_raise_goes_ahead_of_failure_news_only_after_an_accusation(
         heard in prop::option::of(prop_oneof![Just(Status::Suspect), Just(Status::Dead)]),
-        late in any::<bool>(),
-        early in 0u64..3,
+        // 0 to 2 rounds, one period, one more, or three periods.
+        wait in 0usize..6,
     ) {
         let mut m = knows_x();
         if let Some(status) = heard {
@@ -279,21 +278,52 @@ proptest! {
             while !acked(&mut m, vec![]).is_empty() {}
         }
         let period = Config::default().suspicion_rounds(m.view().members().len());
-        run_answered(&mut m, if late { 3 * period } else { early });
-        gossip(&mut m, deaths());
+        let rounds = [0, 1, 2, period, period + 1, 3 * period][wait];
+        run_answered(&mut m, rounds);
+        // The raise first: the deaths shrink the view, and the period with
+        // it.
         gossip(&mut m, vec![record(X, 2, Status::Alive)]);
+        gossip(&mut m, deaths());
         let ack = acked(&mut m, vec![]);
-        let first = heard.is_some() && !late;
+        let first = heard.is_some() && rounds <= period;
         prop_assert_eq!(ack.iter().any(|u| u.id == X && u.incarnation == 2), first);
     }
 
-    /// A worker that holds `X` alive at a higher incarnation than a
-    /// suspicion or a death of `X` it hears sends its record of `X` ahead
-    /// of failure news, even if it sent it as often as any rumor before:
-    /// the accusation still spreads, so the refutation must catch up.
+    /// A raise that changes the address or the metadata is a new start or
+    /// new metadata, not a refutation: plain news, also from a member that
+    /// was suspected.
     #[test]
-    fn a_stale_accusation_sends_its_refutation_first(
+    fn a_raise_with_other_strings_is_news(
+        heard in prop_oneof![Just(Status::Suspect), Just(Status::Dead)],
+        addr in any::<bool>(),
+    ) {
+        let mut m = knows_x();
+        // Fresh: X is suspected at incarnation 1, or was declared dead.
+        gossip(&mut m, vec![record(X, 1, heard)]);
+        while !acked(&mut m, vec![]).is_empty() {}
+        gossip(&mut m, deaths());
+        let mut raise = record(X, 2, Status::Alive);
+        if addr {
+            raise.addr = "quic://10.0.1.2:43100".into();
+        } else {
+            raise.meta.insert("start".into(), "2".into());
+        }
+        gossip(&mut m, vec![raise]);
+        let ack = acked(&mut m, vec![]);
+        prop_assert!(!ack.iter().any(|u| u.id == X && u.incarnation == 2));
+    }
+
+    /// A worker that holds `X` alive at a higher incarnation than a
+    /// suspicion or a death of `X` it hears, of the same address and
+    /// metadata, sends its record of `X` ahead of failure news, even if it
+    /// sent it as often as any rumor before: the accusation still spreads,
+    /// so the refutation must catch up. Once per incarnation: a later stale
+    /// copy finds the record sent as often as any rumor and adds nothing,
+    /// so stale copies cannot keep a refutation ahead of failure news.
+    #[test]
+    fn a_stale_accusation_sends_its_refutation_first_once(
         status in prop_oneof![Just(Status::Suspect), Just(Status::Dead)],
+        again in prop_oneof![Just(Status::Suspect), Just(Status::Dead)],
     ) {
         let mut m = knows_x();
         gossip(&mut m, deaths());
@@ -303,5 +333,26 @@ proptest! {
             ack.first().map(|u| (u.id, u.incarnation, u.status)),
             Some((X, 1, Status::Alive))
         );
+        while !acked(&mut m, vec![]).is_empty() {}
+        gossip(&mut m, deaths());
+        gossip(&mut m, vec![record(X, 0, again)]);
+        let ack = acked(&mut m, vec![]);
+        prop_assert!(!ack.iter().any(|u| u.id == X));
+    }
+
+    /// A stale accusation of another start of `X`, with another address or
+    /// other metadata, is not answered ahead of failure news: a restarted
+    /// worker does not gain room from the deaths of its earlier life.
+    #[test]
+    fn a_stale_accusation_of_another_start_is_not_answered(
+        status in prop_oneof![Just(Status::Suspect), Just(Status::Dead)],
+    ) {
+        let mut m = knows_x();
+        gossip(&mut m, deaths());
+        let mut old = record(X, 0, status);
+        old.addr = "quic://10.0.1.2:43100".into();
+        gossip(&mut m, vec![old]);
+        let ack = acked(&mut m, vec![]);
+        prop_assert!(!ack.iter().any(|u| u.id == X));
     }
 }

@@ -128,6 +128,7 @@ impl Membership {
         };
         if fresh {
             self.set_status(id, incarnation, Status::Suspect);
+            self.out.suspicions.push((id, incarnation));
             let mut s = Suspicion::new(accuser);
             s.inherited = !self.joined;
             self.suspects.insert(id, s);
@@ -477,10 +478,10 @@ impl Membership {
             return;
         };
         let (old_status, old_incarnation) = (r.status, r.incarnation);
-        let raise = u.status == Status::Alive
-            && u.incarnation > old_incarnation
-            && r.addr == u.addr
-            && r.meta == u.meta;
+        // The same start, with nothing new to say but that it is alive: a
+        // restart or new metadata is news, not a refutation.
+        let same = r.addr == u.addr && r.meta == u.meta;
+        let raise = u.status == Status::Alive && u.incarnation > old_incarnation && same;
         if matches!(u.status, Status::Suspect | Status::Dead) {
             self.accused.insert(u.id, self.round);
         }
@@ -503,7 +504,10 @@ impl Membership {
         // A raise with the same address and metadata refutes a suspicion or
         // a death. It goes ahead of failure news where one of those was
         // heard lately, and only there, so that a member that raises its
-        // incarnation at will gains no room in others' messages.
+        // incarnation at will gains no room in others' messages. Lately is
+        // one suspicion period at the least: a suspicion that waits longer
+        // for confirmations is still passed on by the members that hold it,
+        // and those correct their peers' stale copies (`answer_stale`).
         let refutes = raise
             && (old_status == Status::Dead
                 || self.accused.get(&u.id).is_some_and(|&at| {
@@ -543,7 +547,9 @@ impl Membership {
             }
         }
         let class = match u.status {
-            Status::Alive if old_status == Status::Suspect || refutes => Class::Refutation,
+            Status::Alive if (old_status == Status::Suspect && same) || refutes => {
+                Class::Refutation
+            }
             Status::Alive => Class::News,
             _ => Class::Failure,
         };
@@ -553,16 +559,22 @@ impl Membership {
     }
 
     /// A suspicion or a death of `u.id` older than the alive record this
-    /// member holds is still spreading: the record goes ahead of failure
-    /// news, so that the refutation catches up with it.
+    /// member holds, of the same start, is still spreading: the record goes
+    /// ahead of failure news again, so that the refutation catches up with
+    /// it. Once per incarnation: it is then sent as often as any rumor,
+    /// however many stale copies come.
     fn answer_stale(&mut self, u: &Update) {
         let Some(r) = self.members.get(&u.id) else {
             return;
         };
         if r.status == Status::Alive
             && r.incarnation > u.incarnation
+            && r.addr == u.addr
+            && r.meta == u.meta
             && self.rumors.class_of(u.id) != Some(Class::Refutation)
+            && self.renewed.get(&u.id) != Some(&r.incarnation)
         {
+            self.renewed.insert(u.id, r.incarnation);
             let update = self.update_of(u.id, r);
             self.rumors.push(update, Class::Refutation);
         }
@@ -604,6 +616,9 @@ impl Membership {
         let period = self.config.suspicion_rounds(self.len());
         let round = self.round;
         self.accused.retain(|_, &mut at| at + period >= round);
+        let members = &self.members;
+        self.renewed
+            .retain(|id, i| members.get(id).is_some_and(|r| r.incarnation == *i));
         while let Some(&(at, id, incarnation)) = self.graves.front() {
             if self.progress < at + self.config.tombstone_heartbeats {
                 break;

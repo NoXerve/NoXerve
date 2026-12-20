@@ -221,6 +221,10 @@ pub struct Output {
     pub messages: Vec<Outgoing>,
     /// Events, in the order they happened.
     pub events: Vec<Event>,
+    /// The suspicions the call began, with the incarnation suspected: also
+    /// one of a member already suspected at a lower incarnation, which
+    /// raises no event. For the simulator's measurements.
+    pub(crate) suspicions: Vec<(WorkerId, u64)>,
 }
 
 /// A read-only look at one known member.
@@ -318,6 +322,9 @@ pub struct Membership {
     /// it last did: for one suspicion period, a raise of theirs is passed on
     /// as a refutation.
     accused: BTreeMap<WorkerId, u64>,
+    /// Members whose alive record this member sent ahead of failure news
+    /// again on a stale accusation, and at which incarnation.
+    renewed: BTreeMap<WorkerId, u64>,
     quiet: bool,
     digest: u64,
     out: Output,
@@ -401,6 +408,7 @@ impl Membership {
             next_repair: 0,
             mismatch_since: None,
             accused: BTreeMap::new(),
+            renewed: BTreeMap::new(),
             quiet: false,
             digest: mix(id),
             out: Output::default(),
