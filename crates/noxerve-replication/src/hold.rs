@@ -1391,7 +1391,9 @@ impl HoldCandidate {
             return None;
         }
         let (t, c) = self.pending.take()?;
-        if self.highest <= t {
+        // A take-over of an epoch it held or let go since is over.
+        let over = self.has_held(t) || self.let_go.is_some_and(|g| t <= g);
+        if self.highest <= t && !over {
             return Some(self.hold(t, c));
         }
         self.stray = self.stray.max(Some(t));
@@ -1568,15 +1570,11 @@ impl HoldCandidate {
         if self.answers_older_copy(&reply) {
             // The voter's version is one this candidate has reached: the
             // refusal answers an older copy of the request, sent before the
-            // version rose. The voter stays unanswered. A pre-vote that
-            // waited there under the older version is asked again under
-            // the current one; a newer copy of any other request is on its
-            // way already.
-            let waited = matches!(reply, HoldReply::PreVote { .. });
+            // version rose. The voter stays unanswered, and is asked again
+            // under the current version, which it does not refuse as
+            // behind unless its own rose too.
             return match self.request() {
-                Some((round, request))
-                    if waited && round.id == reply.round() && !round.answered(from) =>
-                {
+                Some((round, request)) if round.id == reply.round() && !round.answered(from) => {
                     vec![Output::Request(from, request)]
                 }
                 _ => Vec::new(),
@@ -1751,9 +1749,12 @@ impl HoldCandidate {
                 if let Some(out) = self.settle_pending() {
                     return out;
                 }
+                // Only an epoch that it never held nor let go: voters that
+                // missed its release keep such an epoch for it too.
+                let fresh = kept.filter(|&t| !self.has_held(t) && self.let_go.is_none_or(|g| t > g));
                 if mine > 0
                     && mine + yes >= quorum
-                    && let Some(token) = kept
+                    && let Some(token) = fresh
                 {
                     // Voters keep an epoch for this candidate, handed to it
                     // by a take-over that has not come, and with those that
@@ -1868,6 +1869,7 @@ impl HoldCandidate {
     /// Holds `token` under `certificate` from now on.
     fn hold(&mut self, token: Stamp, certificate: Certificate) -> Vec<Output> {
         self.stray = self.stray.filter(|&s| s > token);
+        self.pending = self.pending.take().filter(|(t, _)| *t > token);
         self.last = self.last.max(Some(token));
         self.highest = self.highest.max(token);
         self.held = self.held.max(Some(token));
@@ -1978,6 +1980,17 @@ impl HoldCandidate {
                     // else once idle.
                     State::Idle if mine > Stamp::default() => self.start_release(mine, None),
                     State::Idle => Vec::new(),
+                    // A voter keeps an epoch for this member, which asks
+                    // for the hold, and names it to a better-ranked member
+                    // that claims it: this one makes way as a holder would.
+                    // It ends its attempt and releases that epoch, so that
+                    // the voter can name the better one, and asks again.
+                    State::PreVote { .. }
+                        if claims && rank < self.rank && mine > Stamp::default() =>
+                    {
+                        self.stray = self.stray.max(Some(mine));
+                        self.fail_attempt(false)
+                    }
                     // A member that claims the hold while this one asks for
                     // it has it next, once this one holds.
                     State::PreVote { .. } | State::Grant { .. } => {

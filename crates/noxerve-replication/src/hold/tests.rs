@@ -1629,7 +1629,12 @@ fn a_holder_ignores_a_refusal_of_its_own_older_confirm() {
     let refused = v1.handle(10, &request(&first, 1));
     assert_eq!(refusal(&refused), Some(Refusal::Behind { version: 23 }));
     let c = w.cands.get_mut(&10).unwrap();
-    assert!(c.handle(1, sign(1, 10, refused)).is_empty());
+    // The refusal only asks voter 1 again, under version 23.
+    let again = c.handle(1, sign(1, 10, refused));
+    assert!(matches!(
+        again.as_slice(),
+        [Output::Request(1, HoldRequest::Confirm { version: 23, .. })]
+    ));
     assert_eq!(c.holding(), Some(t));
     assert!(c.handle(1, sign(1, 10, granted)).is_empty());
     let reply = w

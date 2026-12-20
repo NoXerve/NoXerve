@@ -10,6 +10,7 @@ impl HoldRt {
     /// suspicion of this worker's own, after which a holder asks the voters
     /// at once whether it still has the hold.
     pub(crate) fn member_event(&self, mesh: &Arc<Mesh>, event: &MemberEvent) {
+        if std::env::var_os("HOLD_TRACE_MEMBERS").is_some() { eprintln!("TRACE {} member {:?}", self.me % 1000, event); }
         match *event {
             MemberEvent::Joined(id) | MemberEvent::Recovered(id) => {
                 self.desk.verdict(id, Verdict::Alive);

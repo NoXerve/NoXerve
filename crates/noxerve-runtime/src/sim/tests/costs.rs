@@ -198,6 +198,7 @@ impl Counted {
         self.world.count(of);
         let result = operation.await;
         let took = self.world.now() - begun;
+        if std::env::var_os("HOLD_TRACE").is_some() { eprintln!("TOOK {name} {took:?}"); }
         let (before, chain) = self.world.so_far(home);
         self.world.sleep(millis(settle)).await;
         let count = self.world.counted();
@@ -546,6 +547,7 @@ fn costs_of(members: u64, seed: u64) -> Json {
         told("whole");
         group.holds().await;
         told("counted the holds");
+        if std::env::var_os("HOLD_TRACE").is_some() { return json!({"members": members, "seed": seed, "costs": group.means()}); }
         // Until the news of the voters is everywhere.
         let rest = (60 + members / 4) as u32 * ROUND;
         group.world.sleep(rest).await;

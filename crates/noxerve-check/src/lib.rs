@@ -246,7 +246,8 @@ pub fn answer(
                 round,
                 token,
                 successor,
-                version: u64::MAX,
+                // The voter's own: it passes, and tells the voter nothing.
+                version: voter.durable().version,
             },
         ),
         (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => voter.vote(from, request).reply,
