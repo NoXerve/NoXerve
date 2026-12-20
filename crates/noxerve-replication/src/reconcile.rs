@@ -30,11 +30,14 @@
 //!   below): it may lack items there. This ends name by name, once it
 //!   compared with a copy that covers the name without a doubt, whatever
 //!   else either is in doubt of. One comparison speaks of up to
-//!   [`Limits::parts`] ranges in doubt, and the next one with the same copy
-//!   goes on after them. The program hears of the doubt once, and once of
+//!   [`Limits::parts`] ranges in doubt, as many as fit in a piece, and the
+//!   next one with the same copy goes on after them. The program hears of the doubt once, and once of
 //!   the end of all of it, however many others join or leave.
 //! - **Both get the join.** A comparison of the copies `x` and `y`, while
 //!   nobody writes to either, ends with `x ⊔ y` in both.
+//! - **Each item crosses once.** If the items of every name form a chain
+//!   and have ranks that weigh less than they do ([`Item::rank`]), such a
+//!   comparison sends no item to a copy that holds it, or more, already.
 //! - **Bounded.** A message weighs at most [`Limits::piece`], unless it
 //!   carries one item, or the names of one range, that weighs more. One
 //!   difference among `k` items is settled within `⌈log k⌉ + 1` questions,
@@ -48,7 +51,13 @@
 //! [`Reconciler`] is the state machine of one copy. It asks about ranges,
 //! each with the digest of what it holds there, or with the items
 //! themselves if they are few. The other copy answers with the items that
-//! are lacking, or with the digests of the parts it cut the range into. An
+//! are lacking, or with the digests of the parts it cut the range into.
+//! Where items have ranks, a few of them are named by rank instead of sent:
+//! the answer then carries the items the asker lacks and names those it
+//! holds more of, which the asker sends; or, to an asker that claimed a
+//! digest, it names its own by rank, and the asker sends what it holds more
+//! of and asks for the rest by its ranks of the names it was told. This
+//! takes one crossing more than sending the items. An
 //! **answer is a fact** about the copy that gave it: one that comes late,
 //! twice or unasked does no harm, whatever the asker did since. Two kinds,
 //! [`Body::Equal`] and [`Body::Lacks`], speak of what the asker claimed to
@@ -63,7 +72,9 @@
 //! then asked again.
 //!
 //! A worker that joins holds nothing, and takes the content from several
-//! **sources**, members that were listed as it was admitted. A source that
+//! **sources**, members that were listed as it was admitted: those whose
+//! copy is whole first, then the others, each part in a drawn order so that
+//! the load is shared, and it asks the first few that are up. A source that
 //! does not cover a range itself yet keeps the question, says so, and
 //! answers once it does. A worker waits for listed members only: of two
 //! workers, the one listed for the other was admitted before it, so they
@@ -83,6 +94,7 @@ mod content;
 mod machine;
 mod message;
 mod range;
+mod wire;
 
 #[cfg(test)]
 mod tests;
@@ -93,6 +105,7 @@ pub use content::Content;
 pub use machine::{Cause, Input, Output, Reconciler};
 pub use message::{Ask, Body, Claim, Cover, Message, Reply};
 pub use range::{Range, Ranges};
+pub use wire::{Encoded, Frame};
 
 /// A name in a content: an element of a chain, with the next one after it.
 pub trait Name: Clone + Debug + Ord {
@@ -141,6 +154,20 @@ pub trait Item<N>: Clone + Debug + PartialEq {
     fn counts(&self) -> bool {
         true
     }
+
+    /// Its place among the items a name can hold, if those form a chain:
+    /// one is below another exactly when its rank is, and two are equal
+    /// exactly when their ranks are. Where a comparison comes down to a few
+    /// names, a copy then names its items by rank, and each item crosses
+    /// only toward the copy that lacks it.
+    fn rank(&self) -> Option<u128> {
+        None
+    }
+
+    /// Whether its items have ranks: then [`Item::rank`] gives one for
+    /// each, and copies name items by rank. Without it no copy does, and a
+    /// message that names ranks is one that no copy sends.
+    const RANKED: bool = false;
 }
 
 /// The digest of a range of a content: see the module documentation.
@@ -188,7 +215,10 @@ impl Digest {
     }
 }
 
-/// The sizes of an exchange. All copies of a content may use their own.
+/// The sizes of an exchange. All copies of a content may use their own, up
+/// to [`Limits::MOST`]: a copy keeps to its own in what it asks and sends,
+/// and reads what others send against [`Limits::MOST`], which the protocol
+/// fixes for every copy alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// Into how many parts a range is cut at most, and how many ranges a
@@ -204,6 +234,33 @@ pub struct Limits {
     /// them. Above that it keeps one range that spans them all: the asker
     /// then hears more than it asked for, and misses nothing.
     pub kept: usize,
+}
+
+impl Limits {
+    /// The most that any copy's limits are, fixed by the protocol
+    /// (protocol.md, section 9.5): what a message holds is read against
+    /// these, whatever the reader's own limits.
+    pub const MOST: Self = Self {
+        parts: 64,
+        eager: 64 * 1024,
+        piece: 64 * 1024,
+        sources: 64,
+        kept: 64,
+    };
+
+    /// These limits, within what the protocol allows: at least 2 parts, and
+    /// none above [`Limits::MOST`].
+    #[must_use]
+    pub fn bounded(self) -> Self {
+        let most = Self::MOST;
+        Self {
+            parts: self.parts.clamp(2, most.parts),
+            eager: self.eager.min(most.eager),
+            piece: self.piece.min(most.piece),
+            sources: self.sources.clamp(1, most.sources),
+            kept: self.kept.min(most.kept),
+        }
+    }
 }
 
 impl Default for Limits {

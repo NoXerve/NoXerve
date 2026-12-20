@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 use noxerve_placement::balance::Rng;
-use noxerve_replication::reconcile::{Input, Item, Limits, Message, Output, Range, Reconciler};
+use noxerve_replication::reconcile::{
+    Body, Claim, Input, Item, Limits, Message, Name, Output, Range, Reconciler,
+};
 
 /// A write of `weight` bytes: the larger version wins.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -37,9 +39,49 @@ impl Item<u64> for Write {
     fn weight(&self, _: &u64) -> u64 {
         self.weight
     }
+
+    const RANKED: bool = true;
+
+    fn rank(&self) -> Option<u128> {
+        Some(u128::from(self.version) << 64 | u128::from(self.weight))
+    }
 }
 
 pub type Copy = Reconciler<u64, Write>;
+
+/// A name that takes 100 bytes in a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Long(pub u64);
+
+impl Name for Long {
+    fn successor(&self) -> Option<Self> {
+        self.0.checked_add(1).map(Long)
+    }
+
+    fn weight(&self) -> u64 {
+        100
+    }
+}
+
+impl Item<Long> for Write {
+    fn join(&mut self, other: &Self) -> bool {
+        Item::<u64>::join(self, other)
+    }
+
+    fn hash128(&self, name: &Long) -> u128 {
+        self.hash128(&name.0)
+    }
+
+    fn weight(&self, name: &Long) -> u64 {
+        name.weight() + self.weight
+    }
+
+    const RANKED: bool = true;
+
+    fn rank(&self) -> Option<u128> {
+        Item::<u64>::rank(self)
+    }
+}
 
 /// What a run sent.
 #[derive(Clone, Debug, Default)]
@@ -51,6 +93,21 @@ pub struct Sent {
     /// The heaviest message.
     pub heaviest: u64,
     pub questions: u64,
+    /// Items that messages carried, and those of them that their receiver
+    /// held already, or more, as they came.
+    pub items: u64,
+    pub in_vain: u64,
+}
+
+/// A bug planted in how the net carries messages, to show that a law finds
+/// it. The protocol's code is never changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Plant {
+    #[default]
+    None,
+    /// An answer that names what the asker lacks by rank carries every item
+    /// of its range instead, those the asker holds as well.
+    EqualItems,
 }
 
 #[derive(Default)]
@@ -61,10 +118,40 @@ pub struct Net {
     /// The copy of a member that is lost, and may return.
     pub away: Option<Copy>,
     pub told: Vec<(WorkerId, Output<u64, Write>)>,
+    pub plant: Plant,
+}
+
+/// The items that `message` carries.
+pub fn carried<N, I>(message: &Message<N, I>) -> Vec<&(N, I)> {
+    match message {
+        Message::Compare(..) => Vec::new(),
+        Message::Question(asks) => asks
+            .iter()
+            .flat_map(|a| match &a.claim {
+                Claim::Items(items) => items.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        Message::Answer(replies) => replies
+            .iter()
+            .flat_map(|r| match &r.body {
+                Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, ..) => {
+                    items.iter().collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect(),
+        Message::Give(items, ..) => items.iter().collect(),
+    }
 }
 
 impl Net {
-    pub fn add(&mut self, id: WorkerId, copy: Copy) {
+    /// Adds a copy: it and every other one are in each other's view.
+    pub fn add(&mut self, id: WorkerId, mut copy: Copy) {
+        for other in self.ids() {
+            copy.step(Input::Entered(other), &mut Vec::new());
+            self.step(other, Input::Entered(id));
+        }
         self.copies.insert(id, copy);
     }
 
@@ -82,10 +169,29 @@ impl Net {
         let Some(copy) = self.copies.get_mut(&id) else {
             return;
         };
+        if let Input::Received(_, message) = &input {
+            for (name, item) in carried(message) {
+                self.sent.items += 1;
+                let held = copy.content().get(name);
+                self.sent.in_vain +=
+                    u64::from(held.is_some_and(|h| !Item::<u64>::join(&mut h.clone(), item)));
+            }
+        }
         copy.step(input, &mut out);
         for o in out {
             match o {
-                Output::Send(to, message) => {
+                Output::Send(to, mut message) => {
+                    if self.plant == Plant::EqualItems
+                        && let Message::Answer(replies) = &mut message
+                    {
+                        let content = self.copies[&id].content();
+                        for r in replies {
+                            if let Body::Ranked(lacks, ..) = &mut r.body {
+                                let all = content.iter(&r.range);
+                                *lacks = all.map(|(n, i)| (*n, i.clone())).collect();
+                            }
+                        }
+                    }
                     let weight = message.weight();
                     self.sent.frames += 1;
                     self.sent.bytes += weight;
