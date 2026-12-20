@@ -1062,6 +1062,10 @@ pub enum HoldMessage {
         /// The set the request named.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         asked: Vec<WorkerId>,
+        /// The set this voter places with the request's set, from a voter
+        /// not pinned yet that does not place the request's set.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        placed: Vec<WorkerId>,
     },
     /// Between candidates.
     Peer {

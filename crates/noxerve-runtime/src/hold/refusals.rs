@@ -63,7 +63,9 @@ impl HoldRt {
         // A set a voter named is dead, and this worker's voter is free:
         // it places again if that gives another set (rule 3). One that is
         // no voter of the set, and places it again, is told: its voter
-        // never refuses it, and the same answers prove it dead.
+        // never refuses it, and the same answers prove it dead. It places
+        // over every set the refusers placed, which it learned with their
+        // answers, so another set would have shown.
         let again = self.placed(mesh, &[]);
         let outside = !asked.contains(&self.me) && again.as_deref() == Some(asked);
         if !self.desk.refuses(asked) && !outside {

@@ -273,6 +273,7 @@ fn an_attempt_goes_on_with_the_voters_it_is_told() {
                     message: HoldMessage::Voters {
                         set: other,
                         asked: Vec::new(),
+                        placed: Vec::new(),
                     },
                 };
                 let to = change.worker(asks).unwrap().id();
@@ -290,11 +291,13 @@ fn an_attempt_goes_on_with_the_voters_it_is_told() {
 /// for good by one of its three voters, a quorum is left: it is not told,
 /// and gets the hold on that set once the voters grant it. Refused by two,
 /// none is left, by the count a voter uses to drop its pin: its program is
-/// told that it cannot get the hold (rule 7).
+/// told that it cannot get the hold (rule 7). Unless the refusers place
+/// over a newcomer it has not heard of: it learns of the newcomer from
+/// them, places again, and is not told.
 #[test]
 fn a_worker_outside_a_dead_first_set_is_told() {
     for seed in seeds().0 {
-        for refusers in [1, 2] {
+        for (refusers, newcomer) in [(1, false), (2, false), (2, true)] {
             let world = World::new(seed);
             let group = Group::new(seed, &world);
             world.run(async move {
@@ -311,6 +314,30 @@ fn a_worker_outside_a_dead_first_set_is_told() {
                 let machine = |w: WorkerId| (1..=MACHINES).find(|&m| id(m) == w).unwrap();
                 let outside = machine(order[3]);
                 let hold = |m| group.worker(m).unwrap().hold("lead").unwrap();
+                // What the refusers place: in one case, over a newcomer this
+                // worker has not heard of, that ranks among the first three.
+                let newcomer = newcomer.then(|| {
+                    let ranked = |w: WorkerId| {
+                        let mut base: BTreeSet<WorkerId> =
+                            one.view().members().iter().copied().collect();
+                        base.insert(w);
+                        let order = succession(
+                            one.mesh().salt(),
+                            &noxerve_placement::View::new(0, base),
+                            b"lead",
+                        );
+                        let mut set = order[..3].to_vec();
+                        set.sort_unstable();
+                        set
+                    };
+                    let key = |m: u64| worker_id(&World::key(m).peer_id());
+                    let w = (5..).map(key).find(|&w| ranked(w) != placed).unwrap();
+                    (w, ranked(w))
+                });
+                let placing = newcomer
+                    .as_ref()
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_default();
 
                 // The voters are slow to store their grants; meanwhile, as
                 // soon as the attempt asks them, so many answer that they
@@ -327,6 +354,7 @@ fn a_worker_outside_a_dead_first_set_is_told() {
                             message: HoldMessage::Voters {
                                 set: Vec::new(),
                                 asked: asked.clone(),
+                                placed: placing.clone(),
                             },
                         };
                         refuse
@@ -338,7 +366,15 @@ fn a_worker_outside_a_dead_first_set_is_told() {
                 });
                 let got = hold(outside).try_acquire().await;
                 let told = hold(outside).first_sets().map(|(set, _)| set);
-                if refusers == 2 {
+                if let Some((w, _)) = newcomer {
+                    // It learns of the newcomer from the refusals, places
+                    // again, and asks the set placement gives now.
+                    assert_ne!(got, Err(HoldError::FirstSets), "seed {seed}");
+                    assert_eq!(told, None, "seed {seed}");
+                    let universe = group.worker(outside).unwrap().mesh().pins(|p| p.universe());
+                    assert!(universe.contains(&w), "seed {seed}");
+                    assert_ne!(hold(outside).voters(), Some(placed), "seed {seed}");
+                } else if refusers == 2 {
                     assert_eq!(got, Err(HoldError::FirstSets), "seed {seed}");
                     assert_eq!(told, Some(placed), "seed {seed}");
                 } else {

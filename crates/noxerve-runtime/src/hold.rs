@@ -1079,8 +1079,8 @@ impl RtState {
 enum Answer {
     Reply(SignedReply),
     /// The voter's pinned set, or none if it is not pinned and the request
-    /// named a set placement does not give.
-    Voters(Vec<WorkerId>),
+    /// named a set placement does not give; then the set it places.
+    Voters(Vec<WorkerId>, Vec<WorkerId>),
     /// The moves from the set the request named to the voter's.
     Moved(Vec<MoveCertificate>),
 }
@@ -2019,7 +2019,7 @@ impl HoldRt {
                     }
                     rt.take_reply(&mesh, &mut st, rt.me, reply);
                 }
-                Answer::Voters(set) => rt.adopt(&mesh, &mut st, rt.me, set, &voters),
+                Answer::Voters(set, _) => rt.adopt(&mesh, &mut st, rt.me, set, &voters),
                 Answer::Moved(chain) => rt.take_moves(&mesh, &mut st, chain),
             }
         });
@@ -2267,11 +2267,14 @@ impl HoldRt {
                 }
                 reply
             }
-            Decision::Voters(set) => return Some(Answer::Voters(set)),
+            Decision::Voters(set) => return Some(Answer::Voters(set, Vec::new())),
             Decision::Moved(chain) => return Some(Answer::Moved(chain)),
             // Not pinned: it says so, so that a candidate that knows moves
             // ending at the set it named installs them.
-            Decision::Disagree => return Some(Answer::Voters(Vec::new())),
+            Decision::Disagree => {
+                let placed = agreed.unwrap_or_default().to_vec();
+                return Some(Answer::Voters(Vec::new(), placed));
+            }
             Decision::Copy => return None,
             // Told so, the candidate need not wait for this voter.
             Decision::Failed(e) => {
@@ -2362,9 +2365,10 @@ impl HoldRt {
                             },
                             recovered: recoveries_to_wire(&rt.desk.recorded()),
                         },
-                        Some(Answer::Voters(set)) => HoldMessage::Voters {
+                        Some(Answer::Voters(set, placed)) => HoldMessage::Voters {
                             set,
                             asked: voters.clone(),
+                            placed,
                         },
                         Some(Answer::Moved(chain)) => HoldMessage::Moved(chain_to_wire(&chain)),
                         None => return,
@@ -2406,7 +2410,9 @@ impl HoldRt {
                 }
                 self.take_reply(mesh, &mut st, from, signed);
             }
-            HoldMessage::Voters { set, asked } => {
+            HoldMessage::Voters { set, asked, placed } => {
+                // What the voter placed over, this worker places over too.
+                mesh.state.learn(mesh, &placed);
                 self.adopt(mesh, &mut self.lock(), from, set, &asked);
             }
             HoldMessage::Moved(chain) => {
