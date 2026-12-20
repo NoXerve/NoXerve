@@ -621,6 +621,35 @@ sequenceDiagram
 
 **Failures.** A hold can be granted and confirmed while a majority of voters is up and reachable: `f = ⌊(n − 1) / 2⌋`. Without a majority, nobody is granted the hold, and a holder stops once its membership says that fewer voters than a majority are in reach. When a split leaves no side with a majority of the voters, nobody has the hold until it heals. A holder that crashes loses the hold once the voters' membership declares it dead, or once it restarts: a new start is a new incarnation, and the voters that hear from it know the old lifetime is over.
 
+### A candidate's rules, and what checks each
+
+The candidate rules of [protocol.md, section 9.5](protocol.md#95-replicated-state) as they stand, one per line, each with what finds it broken: a planted bug (`plants.py`), with the unit test, model or stored bus seeds that find it, or a unit test alone. Tests named `stall::` and `waits::` are in `hold/tests/`, the others in `hold/tests.rs`.
+
+| # | Rule | Planted bug | Found by |
+|---|---|---|---|
+| 1 | A candidate asks only with `q` voters in reach, and stays waiting only while it has them; below that the attempt fails, it withdraws, and it asks again when reach changes | `keeps-waiting` | `waits_model` |
+| 2 | A voter that comes back is in reach from then on, also during a release or while the candidate holds | `reach-forgets-a-voter-back` | `stall::a_voter_back_during_a_release_counts_for_the_next_attempt` (the model's links never change) |
+| 3 | A report that no way took a request counts for nothing once the voter answered the round or its pre-vote waits there; a voter that came back before it answered is asked once more on such a report, once per time it came back | `late-no-way-counts` | `waits_model` (`Reopen`), `stall::a_voter_that_answered_counts_in_reach_after_the_attempt` |
+| 4 | Each request goes once, and again only over the next link; answers count however late they come | | `votes::a_vote_counts_however_late_it_comes`, `stall::a_request_that_went_before_the_voter_was_back_is_sent_again` |
+| 5 | A pre-vote refused with `held` waits at the voter, and the candidate sends nothing while nothing changes | | `stall::a_waiting_candidate_sends_nothing_while_nothing_changes`, `waits_model` (its message bound) |
+| 6 | During an attempt the candidate sends no pre-vote of another round; a probe waits nowhere | `probe-kept-waiting`, `older-pre-vote-replaces` (voter side) | `waits_model`, `waits::an_attempt_under_way_sends_no_probe`, `waits::a_probe_waits_at_no_voter`, `waits::a_late_older_pre_vote_changes_nothing` |
+| 7 | The candidate withdraws when an attempt ends, when it holds (from the voters that did not vote for it), and when a pre-vote reply answers a round that is over | `keeps-waiting` | `waits_model` |
+| 8 | Voters that keep an epoch for the candidate, with those that answered yes, make `q`: it asks for that epoch | | `a_contender_keeps_its_epoch_for_the_handover_it_asks_for`, `a_successor_told_of_its_handover_before_the_take_over_claims_it` |
+| 9 | A refusal that names a holder for the first time in the round, or with a newer `highest` than the candidate told it of, sends `back` to it with that `highest` | `back-names-newest`, `tells-a-named-holder-once` | `a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells`, `waits::a_holder_named_with_a_newer_epoch_is_told_again` |
+| 10 | A candidate that ranks before a member that voters named tells it again whenever that member is heard of: its `holder` frame comes, or a link to it opens | `tells-no-heard-member` | `waits::a_named_member_that_is_heard_again_is_told_again`, bus seeds |
+| 11 | Such a candidate tells that member once more in the round when the member sends it `back` with `claims` | `answers-no-later-claim` | `waits::a_later_claim_of_a_named_holder_is_answered_once` |
+| 12 | An attempt that fails after it asked for an epoch releases it, unless the candidate sent `back` with `claims`; it releases it all the same once a better-ranked candidate sent it `back` with `claims`, when an attempt fails again, or when its program gives up | | `a_contender_that_gives_up_releases_the_epoch_it_kept`, `an_abandoned_attempt_leaves_no_grant_behind` |
+| 13 | A waiting candidate told by a better-ranked `back` with `claims` that voters keep that `token` for it makes way: it ends the attempt, releases the epoch and asks again; so does an idle one, before it asks | `makes-way-only-for-fresh`, `asks-before-making-way` | `waits_model`, `stall::candidates_that_cannot_win_make_way_for_one_that_can`, `waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks` |
+| 14 | A waiting candidate told that a voter keeps for it an epoch it held or let go, by a `held` answer that names it or by a `back` from any member, ends the attempt, releases that epoch once more and asks anew | `keeps-a-let-go-epoch-it-is-told-of`, `keeps-a-let-go-epoch-named-to-a-later-one` | `waits::a_candidate_releases_again_its_own_epoch_a_voter_kept`, `waits::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one` |
+| 15 | A `behind` refusal at or below the candidate's own version answers an older copy, and counts for nothing | `heeds-older-refusal` | `a_holder_ignores_a_refusal_of_its_own_older_confirm` |
+| 16 | A `take-over` is taken only with a certificate valid for this lifetime, newer than every epoch it released, not older than one it knows, and not ahead of its version; while reading the voters, only once more than `n - q` answered and none showed a newer epoch | `takes-superseded`, `takes-while-behind`, `unread-handover` | `a_successor_refuses_a_handover_it_cannot_act_on`, `an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists` |
+| 17 | A holder hands the hold to a better-ranked `back` with `claims` whose version is not behind its own | `hands-to-one-behind` | `a_holder_gives_way_to_no_claim_from_behind_its_state_version`, `a_holder_yields_to_an_earlier_candidate_that_is_back` |
+| 18 | A holder that handed over epoch `E` never releases `E` | `releases-successors-epoch` | `a_former_holder_never_releases_its_successors_epoch` |
+| 19 | An unconfirmed holder asks again the voters it lacks, also those that refused | `asks-a-refuser-once` | `an_unconfirmed_holder_asks_again_also_those_that_refused` |
+| 20 | A holder stops on a newer epoch only from a certified announcement or a sink's refusal, not from a rival that never won | `stops-on-a-newer-token` | `a_rival_that_never_won_does_not_stop_the_holder` |
+
+Rules 2 and 10 to 14 each came from a seed of the simulation bus that found no holder after healing. Every planted bug above is planted again on every run of the protocol checks, and the run fails if its tests, model or seeds no longer find it.
+
 ### Running a hold between workers
 
 Code: [`hold`](../crates/noxerve-runtime/src/hold.rs) in the runtime library.
