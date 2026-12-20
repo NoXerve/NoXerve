@@ -25,6 +25,9 @@ on:
       times:
         description: How many times
         default: "300"
+      only:
+        description: "Only these checks, by their names in the job names, separated by commas, such as: growth sweep, first set"
+        default: ""
 
 concurrency:
   group: protocol-${{ github.ref }}
@@ -40,35 +43,45 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
-  protocol:
+  # The checks to run: all, or those that `only` names. A name that no
+  # check has fails the run.
+  pick:
     if: ${{ !inputs.repeat }}
+    runs-on: ubuntu-latest
+    outputs:
+      checks: ${{ steps.pick.outputs.checks }}
+      sweep: ${{ steps.pick.outputs.sweep }}
+      lost: ${{ steps.pick.outputs.lost }}
+    steps:
+      - id: pick
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          all='["model", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
+          jobs='["growth sweep", "lost set at once"]'
+          if [ -z "$ONLY" ]; then
+            echo "checks=$all" >> "$GITHUB_OUTPUT"
+            echo "sweep=true" >> "$GITHUB_OUTPUT"
+            echo "lost=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          names=$(jq -cn --arg only "$ONLY" '$only | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))')
+          unknown=$(jq -cn --argjson n "$names" --argjson a "$all" --argjson j "$jobs" '$n - $a - $j')
+          [ "$unknown" = "[]" ] || { echo "::error::no check named $unknown"; exit 1; }
+          echo "checks=$(jq -cn --argjson n "$names" --argjson a "$all" '$a - ($a - $n)')" >> "$GITHUB_OUTPUT"
+          echo "sweep=$(jq -cn --argjson n "$names" '$n | index("growth sweep") != null')" >> "$GITHUB_OUTPUT"
+          echo "lost=$(jq -cn --argjson n "$names" '$n | index("lost set at once") != null')" >> "$GITHUB_OUTPUT"
+
+  protocol:
+    needs: pick
+    if: ${{ !inputs.repeat && needs.pick.outputs.checks != '[]' }}
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        check:
-          - model
-          - move model
-          - epoch model
-          - register model
-          - register growth
-          - register growth walks
-          - register loss walks
-          - first set
-          - first set downs
-          - lost set
-          - growth
-          - reconcile model
-          - joins
-          - calls
-          - planted bugs
-          - suspicions
-          - seeds 0
-          - seeds 1
-          - seeds 2
-          - seeds 3
+        check: ${{ fromJSON(needs.pick.outputs.checks) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -222,7 +235,8 @@ jobs:
   # worker 1 or 3 ranked last, in two shares each: the losses of workers 2
   # and 4, and those of workers 1 and 3.
   lost-set-shares:
-    if: ${{ !inputs.repeat }}
+    needs: pick
+    if: ${{ !inputs.repeat && needs.pick.outputs.lost == 'true' }}
     name: Protocol checks (lost set at once, worker ${{ matrix.last }} last, share ${{ matrix.share }} of 2)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -245,12 +259,41 @@ jobs:
             machines::lost_set::tests::no_loss_during_a_join_misses_a_write_in_a_share
 
   lost-set:
-    if: ${{ always() && !inputs.repeat }}
+    if: ${{ always() && !inputs.repeat && needs.pick.outputs.lost == 'true' }}
     name: Protocol checks (lost set at once, every share passed)
-    needs: lost-set-shares
+    needs: [pick, lost-set-shares]
     runs-on: ubuntu-latest
     steps:
       - run: test "${{ needs.lost-set-shares.result }}" = success
+
+  # The growth model's sweep: per size and planted bug, the runs that split
+  # and those where a worker waits, with a told reason, without one in a
+  # known shape, and without one, each with its seeds. Without a planted
+  # bug, none may split or wait untold. Seeds of this night and shard: day
+  # number × 10,000 + shard × 250.
+  growth-sweep:
+    needs: pick
+    if: ${{ !inputs.repeat && needs.pick.outputs.sweep == 'true' }}
+    name: Protocol checks (growth sweep, shard ${{ matrix.shard }} of 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: protocol
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: |
+          export NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 10000 + ${{ matrix.shard }} * 250 ))
+          export NOXERVE_SIM_SEEDS=250
+          echo "seeds $NOXERVE_SIM_FIRST..$(( NOXERVE_SIM_FIRST + 250 ))"
+          cargo test --release --locked -p noxerve-runtime --lib -- --ignored --exact --nocapture \
+            machines::sim::growth::growth_counts
 
   # A test of real threads and links fails now and then, if at all. This
   # counts how often, with more runs at once than the machine has cores.

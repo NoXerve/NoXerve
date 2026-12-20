@@ -290,18 +290,19 @@ impl Bus {
         if w.by == Some(gone) && !p.is_settled() {
             return true;
         }
-        if p.is_catching_up() {
-            return p.awaited().contains(&gone) || self.catch_up_blocked(id);
+        // Catching up, it is told whom it waits for only while it knows no
+        // set to ask; one that knows a set asks it.
+        if p.is_catching_up() && self.set_known(id).is_none() {
+            return self.catch_up_waits(id, gone);
         }
         // The set it asks, or, before it asks, the one its voter is pinned
         // to, which an attempt would ask.
         let pinned = w.chosen.as_ref().filter(|_| w.asking.0.is_empty());
         let set = pinned.unwrap_or(&w.asking.0);
-        // Those that wait for `gone`, and `gone` itself, answer nothing.
-        let blocked = |m: &WorkerId| {
-            let x = &self.workers[m];
-            *m == gone || (x.up && x.pins().is_catching_up() && self.waits_for(*m, gone))
-        };
+        // Those whose catch-up waits for `gone`, and `gone` itself, answer
+        // nothing.
+        let blocked =
+            |m: &WorkerId| *m == gone || (self.workers[m].up && self.catch_up_waits(*m, gone));
         // Those that grant it: up, waiting for nobody, and pinned to no
         // other set.
         let grants = |m: &WorkerId| {
@@ -322,6 +323,15 @@ impl Bus {
             set.iter().filter(|m| blocked(m)).count(),
         );
         granting <= set.len() / 2 && granting + waiting > set.len() / 2
+    }
+
+    /// Whether worker `id` catches up, and its catch-up waits for `gone`:
+    /// its join does, it awaits `gone`'s answer, or it is blocked.
+    fn catch_up_waits(&self, id: WorkerId, gone: WorkerId) -> bool {
+        let w = &self.workers[&id];
+        let p = w.pins();
+        let join = w.by == Some(gone) && !p.is_settled();
+        p.is_catching_up() && (join || p.awaited().contains(&gone) || self.catch_up_blocked(id))
     }
 
     /// Whether worker `id` catches up and is told whom its catch-up waits
@@ -662,7 +672,8 @@ fn a_joiner_that_comes_back_while_the_only_holder_is_down_waits_for_it() {
 /// in a known shape (item 26, #172, #171), and those where one waits
 /// without, with their seeds, and the runs in which a voter dropped a
 /// first pin (rule 7). `NOXERVE_SIM_FIRST` and `NOXERVE_SIM_SEEDS` give
-/// the seeds.
+/// the seeds. Without a planted bug, none may split, wait untold or be
+/// told too soon, nor more than [`ITEM_26_PER_10_000`] end in item 26.
 #[test]
 #[ignore = "a sweep of thousands of seeds"]
 fn growth_counts() {
@@ -671,12 +682,23 @@ fn growth_counts() {
     let seeds = first..first + number("NOXERVE_SIM_SEEDS").unwrap_or(4_000);
     let plants = [
         Plant::None,
+        Plant::BreakRule,
+        Plant::SkipCatchUp,
+        Plant::ForgetAsker,
+        Plant::NameNobody,
         Plant::ForgetAsking,
         Plant::GrantOverUsed,
+        Plant::IgnoreMoved,
+        Plant::IgnoreUnplaced,
+        Plant::KeepDeadNamed,
         Plant::ForgetBoth,
         Plant::AdvertiseUncertified,
         Plant::KeepDeadPin,
+        Plant::TellWhilePinned,
+        Plant::StaleAttempt,
+        Plant::SilentNonVoter,
     ];
+    let mut wrong = Vec::new();
     // Groups of seven and nine, where first sets can outlive a drop,
     // without planted bugs.
     let runs = (2..=5).flat_map(|n| plants.map(|p| (n, p)));
@@ -684,6 +706,9 @@ fn growth_counts() {
         let (mut split, mut told, mut known, mut untold) = (Vec::new(), 0, Vec::new(), Vec::new());
         let (mut item_26, mut refounded) = (Vec::new(), Vec::new());
         let (mut dropped, mut mistold) = (0, Vec::new());
+        // Seeds told for a catch-up, and for a dead set, apart from a
+        // worker gone for good: some of each, to pin in tests.
+        let (mut catching_up, mut dead) = (Vec::new(), Vec::new());
         for seed in seeds.clone() {
             let bus = ended(seed, n, true, plant);
             dropped += usize::from(bus.drops() > 0);
@@ -691,7 +716,16 @@ fn growth_counts() {
                 End::Whole => {}
                 End::Split(_) => split.push(seed),
                 End::Item26(_) => item_26.push(seed),
-                End::Told(_) => told += 1,
+                End::Told(what) => {
+                    told += 1;
+                    let some = |w: &str| !what.contains(&format!("{w} []"));
+                    if some("catching up") && catching_up.len() < 10 {
+                        catching_up.push(seed);
+                    }
+                    if some("dead set") && dead.len() < 10 {
+                        dead.push(seed);
+                    }
+                }
                 End::Known(_) => known.push(seed),
                 End::Refounded(_) => refounded.push(seed),
                 End::Untold(_) => untold.push(seed),
@@ -701,7 +735,8 @@ fn growth_counts() {
         println!(
             "COUNTS n {n} {plant:?}: split {} {split:?} split, known (item 26) {} {item_26:?} \
              told {told} untold, known (#172) {} {known:?} known (#171) {} {refounded:?} \
-             untold {} {untold:?}, runs with a dropped pin {dropped}, mistold {} {mistold:?}",
+             untold {} {untold:?}, runs with a dropped pin {dropped}, mistold {} {mistold:?}, \
+             told for a catch-up {catching_up:?}, for a dead set {dead:?}",
             split.len(),
             item_26.len(),
             known.len(),
@@ -709,7 +744,16 @@ fn growth_counts() {
             untold.len(),
             mistold.len()
         );
+        if plant == Plant::None {
+            let most = (seeds.clone().count() * ITEM_26_PER_10_000).div_ceil(10_000);
+            let many = (item_26.len() > most).then(|| format!("item 26 {item_26:?}"));
+            let bad = [(split, "split"), (untold, "untold"), (mistold, "mistold")];
+            let bad = bad.into_iter().filter(|(s, _)| !s.is_empty());
+            let bad = bad.map(|(s, what)| format!("{what} {s:?}")).chain(many);
+            wrong.extend(bad.map(|what| format!("{n} workers: {what}")));
+        }
     }
+    assert!(wrong.is_empty(), "without a planted bug: {wrong:?}");
 }
 
 /// Worker 1 pins a first set of its own, [1, 2, 4], that no other voter
