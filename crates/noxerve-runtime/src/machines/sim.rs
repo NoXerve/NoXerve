@@ -1129,7 +1129,8 @@ impl Bus {
                 // A new start: a fresh core, its lines kept after the
                 // earlier start's.
                 let lines = std::mem::take(&mut w.core.lines);
-                let vote = w.vote.restarted();
+                let knew = w.stored.iter().chain(&w.catch_up_list).copied();
+                let vote = w.vote.restarted(w.catching_up.then(|| knew.collect()));
                 let (chosen, used, stored, asking, catching_up) = (
                     w.chosen.take(),
                     w.used.take(),
