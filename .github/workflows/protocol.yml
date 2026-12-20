@@ -79,12 +79,12 @@ jobs:
           done
           exit $failed
       - name: How an attempt for a hold ends, two faults
-        if: ${{ matrix.check == 'model' }}
+        if: ${{ !cancelled() && matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "2"
         run: cargo test --no-fail-fast --release --locked -p noxerve-check --test votes_model -- --nocapture
       - name: Candidates that wait, every reach pattern of three candidates and three voters
-        if: ${{ matrix.check == 'model' }}
+        if: ${{ !cancelled() && matrix.check == 'model' }}
         env:
           NOXERVE_WAITS: all
         # One check at a time: each takes the runner's cores and much of its

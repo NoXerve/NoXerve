@@ -240,7 +240,11 @@ impl Counted {
                 "; voters place the next and it at: {places}; the next is a voter: {}, holds now: {}, holds: {:?}",
                 voters.contains(&order[1]),
                 has(&first),
-                others.iter().filter(|w| has(w)).map(Worker::id).collect::<Vec<_>>()
+                others
+                    .iter()
+                    .filter(|w| has(w))
+                    .map(Worker::id)
+                    .collect::<Vec<_>>()
             );
         }
         let (all, disk) = (count.total(), count.disk());

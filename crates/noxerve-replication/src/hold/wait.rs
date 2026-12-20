@@ -239,6 +239,20 @@ impl HoldVoter {
         );
     }
 
+    /// Forgets each withdrawn round for which `under_way(candidate, round)`
+    /// is false. Only a pre-vote of that round or an older one that comes
+    /// after reads it, so one that knows every message under way, as a
+    /// model does, forgets it once none is: no answer changes, and states
+    /// that differ only in it are one.
+    pub fn forget_withdrawn_unless(
+        &mut self,
+        mut under_way: impl FnMut(WorkerId, RoundId) -> bool,
+    ) {
+        self.waiting
+            .withdrawn
+            .retain(|&from, &mut round| under_way(from, round));
+    }
+
     /// `from` withdrew at `round`: a pre-vote of that round or an older one
     /// waits no more, and one that named it names it no more.
     pub fn withdraw(&mut self, from: WorkerId, round: RoundId) {

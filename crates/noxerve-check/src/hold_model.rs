@@ -412,6 +412,24 @@ impl HoldModel {
         self.config.voters()
     }
 
+    /// A voter's withdrawn round matters only to a pre-vote of it or an
+    /// older one still under way: once none is, it is forgotten, which
+    /// changes no answer and merges states that differ only in it.
+    fn forget_withdrawn(&self, w: &mut World) {
+        let net = &w.net;
+        for (&id, voter) in self.voters().iter().zip(&mut w.voters) {
+            if let Voter::Up(voter) = voter {
+                voter.forget_withdrawn_unless(|from, withdrawn| {
+                    net.0.iter().any(|(_, e, _)| {
+                        e.from == from
+                            && e.to == id
+                            && matches!(e.msg, Msg::Request(HoldRequest::PreVote { round, .. }) if round <= withdrawn)
+                    })
+                });
+            }
+        }
+    }
+
     fn voter_index(&self, id: WorkerId) -> Option<usize> {
         self.voters().iter().position(|&v| v == id)
     }
@@ -1072,6 +1090,7 @@ impl Model for HoldModel {
                 w.version = w.version.max(version);
             }
         }
+        self.forget_withdrawn(&mut w);
         Some(w)
     }
 
