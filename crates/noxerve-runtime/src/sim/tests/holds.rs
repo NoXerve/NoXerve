@@ -156,7 +156,8 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
             // The release ends once a majority of the voters stored it; the
             // others store it before the links break, so that none still
             // names worker 1 as the holder.
-            group.world.sleep(Duration::from_secs(1)).await;
+            let free = || (1..=MACHINES).all(|m| lead(m).voter_free());
+            group.until("every voter stored the release", free).await;
             let one = group.worker(1).unwrap();
             let order = succession(one.mesh().salt(), &one.view(), b"lead");
             let is_first = |m: &u64| group.worker(*m).unwrap().id() == order[0];
