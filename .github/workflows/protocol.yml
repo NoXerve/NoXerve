@@ -25,7 +25,7 @@ on:
         description: How many times
         default: "300"
       only:
-        description: "Only run one check of the matrix, such as: model"
+        description: 'Only run these checks of the matrix, as a JSON list, such as: ["model", "waits model"]'
         default: ""
 
 concurrency:
@@ -51,8 +51,8 @@ jobs:
       fail-fast: false
       matrix:
         check: >-
-          ${{ fromJSON(inputs.only && format('["{0}"]', inputs.only)
-          || '["model", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
+          ${{ fromJSON(inputs.only
+          || '["model", "waits model", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -67,7 +67,9 @@ jobs:
         # the waits model's below.
         run: |
           cargo test --release --locked -p noxerve-check --test hold_model --no-run
-          ulimit -v 12000000
+          # The largest check, with liveness, takes most of the runner's
+          # 16 GB of memory.
+          ulimit -v 15000000
           failed=0
           for check in $(cargo test --release --locked -p noxerve-check --test hold_model -- --list --format terse 2>/dev/null | sed -n 's/: test$//p'); do
             echo "::group::$check"
@@ -84,7 +86,7 @@ jobs:
           NOXERVE_MODEL_FAULTS: "2"
         run: cargo test --no-fail-fast --release --locked -p noxerve-check --test votes_model -- --nocapture
       - name: Candidates that wait, every reach pattern of three candidates and three voters
-        if: ${{ !cancelled() && matrix.check == 'model' }}
+        if: ${{ matrix.check == 'waits model' }}
         env:
           NOXERVE_WAITS: all
         # One check at a time: each takes the runner's cores and much of its

@@ -3,10 +3,35 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use noxerve_check::waits_model::{BOUND, WaitsModel, World};
+use stateright::report::{ReportData, ReportDiscovery, Reporter};
 use stateright::{Checker, HasDiscoveries, Model, Path};
+
+/// Prints how far a search got every half minute: a check that runs out
+/// of time shows how fast it went, and how deep.
+struct Progress;
+
+impl<M: Model> Reporter<M> for Progress {
+    fn report_checking(&mut self, data: ReportData) {
+        eprintln!(
+            "{:?}: {} states ({} unique), depth {}",
+            data.duration, data.total_states, data.unique_states, data.max_depth
+        );
+    }
+
+    fn report_discoveries(
+        &mut self,
+        _: &M,
+        _: std::collections::BTreeMap<&'static str, ReportDiscovery<M>>,
+    ) {
+    }
+
+    fn delay(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+}
 
 const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum leads to a holder";
 const BOUNDED: &str = "the messages stay within the bound";
@@ -55,7 +80,7 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
         // Depth first: it keeps the path it is on, not a whole level of
         // states, and stays within a runner's memory.
         .spawn_dfs()
-        .join();
+        .report(&mut Progress);
     if let Some(p) = longest.lock().unwrap().take() {
         for (state, action) in p.into_vec() {
             eprintln!("{}ACTION {action:?}", state.in_flight());
