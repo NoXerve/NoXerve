@@ -1409,9 +1409,11 @@ fn a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells() {
     assert_eq!(w.holders(), vec![(30, next_token(old))]);
     let mut c = HoldCandidate::new(20, 1, config(), 1);
     c.set_wish(Wish::Hold);
+    // Voters 1 and 2 answer first: the contender knows the newer epoch
+    // when voter 3, which missed the handover, names 10.
     let mut told = BTreeMap::new();
-    let mut out = c.ask_now();
-    while let Some(o) = out.pop() {
+    let mut out: std::collections::VecDeque<Output> = c.ask_now().into();
+    while let Some(o) = out.pop_front() {
         match o {
             Output::Request(v, request) => {
                 let reply = w.voters.get_mut(&v).unwrap().handle(20, &request);

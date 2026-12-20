@@ -925,6 +925,9 @@ struct Round {
     /// Members that voters named as holders in refusals, each with the
     /// newest epoch a voter that named it keeps for it.
     held_by: BTreeMap<WorkerId, Stamp>,
+    /// Voters that named this candidate itself as holder: a handover to it
+    /// whose take-over has not come.
+    mine: BTreeSet<WorkerId>,
     /// The votes among the yes answers, for a certificate.
     votes: Vec<SignedVote>,
 }
@@ -938,6 +941,7 @@ impl Round {
             no: BTreeSet::new(),
             lost: BTreeSet::new(),
             held_by: BTreeMap::new(),
+            mine: BTreeSet::new(),
             votes: Vec::new(),
         }
     }
@@ -1627,6 +1631,7 @@ impl HoldCandidate {
                 false => Vec::new(),
             };
         }
+        let me = self.id;
         let Some(round) = self.round_mut() else {
             return Vec::new();
         };
@@ -1647,6 +1652,9 @@ impl HoldCandidate {
         {
             if !round.held_by.contains_key(&holder) && pre_vote {
                 named.insert(holder, highest);
+            }
+            if holder == me && pre_vote {
+                round.mine.insert(from);
             }
             let kept = round.held_by.entry(holder).or_default();
             *kept = (*kept).max(highest);
@@ -1695,6 +1703,8 @@ impl HoldCandidate {
             return Vec::new();
         };
         let yes = round.yes.len();
+        let mine = round.mine.len();
+        let kept = round.held_by.get(&me.worker).copied();
         let votes = round.votes.clone();
         match &self.state {
             // A voter knows a newer state version: a grant under this one
@@ -1710,6 +1720,17 @@ impl HoldCandidate {
             State::PreVote { .. } => {
                 if let Some(out) = self.settle_pending() {
                     return out;
+                }
+                if mine >= quorum
+                    && let Some(token) = kept
+                {
+                    // A quorum keeps an epoch for this candidate, handed
+                    // to it by a take-over that has not come: it asks for
+                    // that epoch, and they vote for it again.
+                    self.last = Some(token);
+                    let round = self.new_round();
+                    self.state = State::Grant { round, token };
+                    return self.send_round();
                 }
                 if yes >= quorum {
                     let floor = self.last_token(self.highest).max(self.highest);

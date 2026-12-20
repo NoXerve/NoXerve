@@ -20,7 +20,10 @@
 //! The hold may pass to another member while pre-votes wait, by a
 //! handover, without the voter ever being free to grant. It then tells
 //! the best-ranked waiter who holds now, once: that one tells the new
-//! holder it is back, and a holder that does not hold lets go.
+//! holder it is back, and a holder that does not hold lets go. A waiter
+//! that the handover made the holder is told so: with a quorum of such
+//! answers it asks for the epoch kept for it, and holds it also when its
+//! take-over is lost.
 
 use std::collections::BTreeMap;
 
@@ -40,12 +43,14 @@ pub(super) struct Waiting {
     named: Option<(WorkerId, RoundId)>,
     /// The holder that waiters were last told of.
     told: Option<WorkerId>,
+    /// A waiter that a handover made the holder: it is told so.
+    handed: Option<WorkerId>,
 }
 
 impl Waiting {
     /// A stored state: a member that the voter named holds now, or held
     /// and released, and is named no more. A waiter that a handover made
-    /// the holder waits no more: its take-over is on its way.
+    /// the holder is told so once, in case its take-over is lost.
     pub(super) fn stored(&mut self, durable: VoterDurable) {
         let Some(holder) = durable.holder.map(|h| h.worker) else {
             return;
@@ -55,8 +60,8 @@ impl Waiting {
             self.named = None;
             self.told = Some(holder);
         }
-        if !durable.released {
-            self.open.remove(&holder);
+        if !durable.released && self.open.contains_key(&holder) {
+            self.handed = Some(holder);
         }
     }
 
@@ -189,6 +194,16 @@ impl HoldVoter {
             && self.dead.contains(&n)
         {
             self.waiting.named = None;
+        }
+        if let Some(holder) = self.waiting.handed.take()
+            && let Some((round, _)) = self.waiting.open.remove(&holder)
+        {
+            let reply = HoldReply::PreVote {
+                round,
+                refusal: Some(Refusal::Held { holder }),
+                highest: self.durable.highest,
+            };
+            return Some((holder, reply));
         }
         if self.waiting.named.is_some() || self.waiting.open.is_empty() {
             return None;

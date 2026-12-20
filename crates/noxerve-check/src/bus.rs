@@ -124,7 +124,7 @@ use noxerve_replication::epoch::{
 use noxerve_replication::hold::{
     Certificate, Faults, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest,
     HoldVoter, Holder, Instance, Output, PeerMessage, Proof, RoundId, SignedReply, SinkFence,
-    SinkRefusal, StopReason, Verdict, VoteSeal, VoterDurable, VoterKey, VoterSet, next_token,
+    SinkRefusal, StopReason, Verdict, VoteSeal, VoterDurable, VoterKey, VoterSet, Wish, next_token,
 };
 use noxerve_replication::register::{
     self, Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply,
@@ -833,6 +833,9 @@ impl Bus {
     /// on.
     fn on_round(&mut self, id: WorkerId) {
         let Some(c) = self.client(id) else { return };
+        // Every client's program wants the hold, also after it handed it
+        // over, as a program says at each step.
+        c.candidate.set_wish(Wish::Hold);
         let mut out = c.candidate.heartbeat();
         out.extend(c.candidate.resume());
         self.outputs(id, out);

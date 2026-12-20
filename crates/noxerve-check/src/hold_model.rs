@@ -83,7 +83,7 @@ use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
     Holder, Instance, Output, PeerMessage, Proof, RoundId, SignedReply, SinkFence, StopReason,
-    Verdict, VoteSeal, VoterDurable, VoterSet, next_token,
+    Verdict, VoteSeal, VoterDurable, VoterSet, Wish, next_token,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -938,6 +938,9 @@ impl Model for HoldModel {
             Action::Tick(id) => {
                 let c = self.candidate_index(id)?;
                 w.candidates[c].ticked = true;
+                // Every candidate's program wants the hold, also after it
+                // handed it over, as a program says at each step.
+                w.candidates[c].candidate.set_wish(Wish::Hold);
                 let mut out = w.candidates[c].candidate.heartbeat();
                 out.extend(w.candidates[c].candidate.resume());
                 self.outputs(&mut w, c, out);
