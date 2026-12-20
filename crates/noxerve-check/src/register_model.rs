@@ -251,6 +251,9 @@ impl Hash for ReplicaNode {
         self.incarnation.hash(state);
         self.replica.durable().hash(state);
         self.replica.is_recovering().hash(state);
+        // Empty while `Hear` fires only for grown sets; hashed all the same,
+        // so that two states that differ only in it are never merged.
+        self.replica.rivals().hash(state);
         hash_debug(&self.recovery, state);
     }
 }

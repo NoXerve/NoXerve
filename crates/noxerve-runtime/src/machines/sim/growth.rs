@@ -152,13 +152,15 @@ impl Bus {
         // group explicit, and once only.
         let again = self.workers[&id].incarnation > 1;
         if id == 1 && by.is_none() && again && self.workers.iter().any(|(&x, w)| x != id && w.up) {
-            self.workers.get_mut(&id).expect("a worker").vote.refound();
+            let (now, w) = (self.now, self.workers.get_mut(&id).expect("a worker"));
+            w.vote.refound(now, w.incarnation);
         }
         // Its data directory gives the start its universe and its mark of
         // not having caught up before any admission: a start that waits
         // for one grants as that mark says.
         let skip = self.plant == Plant::SkipCatchUp;
         let w = self.workers.get_mut(&id).expect("a worker");
+        w.vote.begin(self.now);
         let (stored, catching_up) = (w.stored.clone(), w.catching_up && !skip);
         if let Some(p) = w.core.machine.pins.as_mut() {
             p.restore(stored, catching_up);
@@ -418,28 +420,32 @@ fn grown(seeds: std::ops::Range<u64>, n: u64, crashes: bool, plant: Plant) -> Ve
     swept(seeds, n, crashes, plant).0
 }
 
-/// The runs of [`grown`] that went wrong, and those that split in one of
-/// the two shapes of protocol item 26, case 1, without a planted bug.
-fn swept(
-    seeds: std::ops::Range<u64>,
-    n: u64,
-    crashes: bool,
-    plant: Plant,
-) -> (Vec<(u64, String)>, Vec<u64>) {
-    let (mut wrong, mut item_26) = (Vec::new(), Vec::new());
-    // `NOXERVE_SIM_SEEDS` runs more of them, from `NOXERVE_SIM_FIRST` on.
+/// What a sweep gives: the runs that went wrong, and those that split in
+/// one of the two shapes of protocol item 26, case 1, without a planted
+/// bug, each with its seed.
+type Swept = (Vec<(u64, String)>, Vec<(u64, String)>);
+
+/// The seeds a sweep runs: `seeds`, or, without a planted bug,
+/// `NOXERVE_SIM_SEEDS` of them from `NOXERVE_SIM_FIRST` on.
+fn seeds_run(seeds: std::ops::Range<u64>, plant: Plant) -> std::ops::Range<u64> {
     let number = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
-    let seeds = match number("NOXERVE_SIM_SEEDS") {
+    match number("NOXERVE_SIM_SEEDS") {
         Some(more) if plant == Plant::None => {
             let first = number("NOXERVE_SIM_FIRST").unwrap_or(0);
             first..first + more
         }
         _ => seeds,
-    };
-    for seed in seeds {
+    }
+}
+
+/// The runs of [`grown`] that went wrong, and those that split in one of
+/// the two shapes of protocol item 26, case 1, without a planted bug.
+fn swept(seeds: std::ops::Range<u64>, n: u64, crashes: bool, plant: Plant) -> Swept {
+    let (mut wrong, mut item_26) = (Vec::new(), Vec::new());
+    for seed in seeds_run(seeds, plant) {
         let end = ended(seed, n, crashes, plant).end();
-        if plant == Plant::None && matches!(end, End::Item26(_)) {
-            item_26.push(seed);
+        if let (Plant::None, End::Item26(why)) = (plant, &end) {
+            item_26.push((seed, why.clone()));
         } else if let Some(used) = wrong_end(end, plant) {
             wrong.push((seed, used));
             if plant != Plant::None {
@@ -450,17 +456,40 @@ fn swept(
     (wrong, item_26)
 }
 
+/// The most runs of the shapes of item 26, case 1, that a sweep of 10,000
+/// seeds of one size may count. The nights so far counted at most six, at
+/// three workers that crash, and none at two or five; four thousand seeds
+/// of each size from two to five counted one or two. Twice the most seen
+/// leaves room for a night of bad luck, while a bug that the two shapes
+/// take in, as a worker that forgets its asker was taken in once every
+/// sixty seeds, counts many times more.
+const ITEM_26_PER_10_000: usize = 12;
+
 /// Every size of a sweep, also once one went wrong: what went wrong, by
-/// size, and per size the runs of the shapes of item 26, case 1.
+/// size, each run of the shapes of item 26, case 1, and, as wrong, more of
+/// them than [`ITEM_26_PER_10_000`] allows.
 fn sizes(seeds: std::ops::Range<u64>, crashes: bool) -> Vec<(u64, Vec<(u64, String)>)> {
     let mut wrong = Vec::new();
     for n in [2, 3, 5] {
-        let (bad, item_26) = swept(seeds.clone(), n, crashes, Plant::None);
+        let (mut bad, item_26) = swept(seeds.clone(), n, crashes, Plant::None);
+        for (seed, why) in &item_26 {
+            println!("{n} workers, seed {seed}: item 26, {why}");
+        }
+        let count = seeds_run(seeds.clone(), Plant::None).count();
+        let most = (count * ITEM_26_PER_10_000).div_ceil(10_000);
         println!(
-            "{n} workers: wrong {}, known, item 26 {} {item_26:?}",
+            "{n} workers: wrong {}, known, item 26 {} of at most {most}",
             bad.len(),
             item_26.len()
         );
+        if item_26.len() > most {
+            let seeds: Vec<u64> = item_26.iter().map(|(seed, _)| *seed).collect();
+            let many = format!(
+                "{} runs of item 26, more than {most}: {seeds:?}",
+                seeds.len()
+            );
+            bad.push((seeds[0], many));
+        }
         if !bad.is_empty() {
             wrong.push((n, bad));
         }
@@ -531,7 +560,8 @@ fn a_group_that_grows_through_crashes_pins_one_set() {
 }
 
 /// Without that rule, a worker joins while the only worker pinned to a set
-/// is down, and places a second set.
+/// is down, and places a second set. Seed 1657, the one run here that
+/// splits, splits the same way without the bug: item 26, case 1.
 #[test]
 fn a_group_that_breaks_the_rule_for_crashes_pins_two_sets() {
     assert!(!grown(1_600..1_700, 3, true, Plant::BreakRule).is_empty());
@@ -808,4 +838,51 @@ fn a_catch_up_that_waits_for_workers_out_of_view_is_told() {
 fn a_founder_started_again_while_the_others_are_up_starts_a_second_group() {
     let end = ended(2_593, 7, true, Plant::None).end();
     assert!(matches!(end, End::Refounded(_)), "{end:?}");
+}
+
+/// Each of these plants is found as the nightly sweep counts: as a split,
+/// or a program told wrongly. That sweep counts the two shapes of item 26,
+/// case 1, apart, while the plant tests above count them as found; a plant
+/// found only as item 26 would pass the sweep. A worker that forgets its
+/// asker was found only so, as a set of one its member placed without the
+/// workers that had asked it, until the shape asked that the member placed
+/// it over every worker it knew of. Breaking the rule for crashes is not
+/// here: seed 1657, the one its test finds, ends as item 26 without the
+/// bug too.
+#[test]
+fn plants_are_found_as_the_nightly_sweep_counts() {
+    let cases = [
+        (Plant::SkipCatchUp, 3, 30..60, false),
+        (Plant::ForgetAsker, 3, 50..60, true),
+        (Plant::NameNobody, 3, 70..80, true),
+        (Plant::StaleAttempt, 7, 4_623..4_624, true),
+    ];
+    for (plant, n, seeds, crashes) in cases {
+        let mut item_26 = Vec::new();
+        let found = seeds.clone().any(|seed| {
+            let end = ended(seed, n, crashes, plant).end();
+            if matches!(end, End::Item26(_)) {
+                item_26.push(seed);
+            }
+            matches!(end, End::Split(_) | End::Mistold(_))
+        });
+        assert!(
+            found,
+            "{plant:?}: no split in {seeds:?}, item 26 in {item_26:?}"
+        );
+    }
+}
+
+/// Plants that only `growth_counts` ran, which asserts nothing: a worker
+/// that advertises its voter's pin before a majority granted it splits
+/// seed 1887's group of five, which without the bug waits for a worker
+/// gone for good, told. A voter that keeps a first pin a majority of its
+/// set refused leaves seed 4341's worker 1 waiting untold, where without
+/// the bug it drops the pin and all use the object (above).
+#[test]
+fn plants_only_counted_are_found() {
+    let end = ended(1_887, 5, true, Plant::AdvertiseUncertified).end();
+    assert!(matches!(end, End::Split(_)), "{end:?}");
+    let end = ended(4_341, 4, true, Plant::KeepDeadPin).end();
+    assert!(matches!(end, End::Untold(_)), "{end:?}");
 }

@@ -779,7 +779,8 @@ fn no_first_set_a_voter_dropped_is_ever_certified() {
 
 /// With placement, as workers join one by one, crash, start again and
 /// lose their state, no set dropped is ever certified, and no two first
-/// sets are, but for two sets of one (protocol item 26).
+/// sets are, but for two sets of one (protocol item 26), only where a
+/// worker lost its state, and in few runs.
 #[test]
 fn with_placement_no_first_set_a_voter_dropped_is_ever_certified() {
     for n in [3, 5, 7] {
@@ -788,6 +789,10 @@ fn with_placement_no_first_set_a_voter_dropped_is_ever_certified() {
             let what = format!("{n} workers, losses {losses}");
             assert_eq!(s.broken, Vec::<u64>::new(), "{what}");
             assert_eq!(s.apart, Vec::<u64>::new(), "{what}");
+            // Two sets of one need a newcomer that lost its state (the test
+            // below), and are rare: one to three runs in 300 of each size.
+            let rare = if losses { 6 } else { 0 };
+            assert!(s.of_one.len() <= rare, "{what}: sets of one {:?}", s.of_one);
             assert!(!losses || s.losses > 300, "{what}: {} losses", s.losses);
             let counted = n == 3 || (s.moved > 0 && s.unplaced > 0);
             assert!(
