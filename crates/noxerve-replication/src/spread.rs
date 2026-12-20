@@ -51,9 +51,13 @@
 //! below the link learns that it is behind, each worker compares once, with
 //! its parent, after the parent caught up, and no worker is asked by more
 //! than its children. A link that closes meanwhile ends nothing: the copy
-//! compares again once it may. If the worker it compares with leaves the
-//! view, it compares with the writers of those trees instead, and with
-//! nobody for a writer that left as well.
+//! compares again once it may. A comparison that ends unfinished
+//! ([`Input::Ended`]) is asked again at the next event that may let it run:
+//! a notice from that worker, or a new view. If the worker it compares with
+//! leaves the view, it compares with the writers of those trees instead,
+//! and for a writer that left as well, with the nearest worker still in
+//! the view above the one that left, in that tree of the view before,
+//! which passed those writes on to it.
 //!
 //! **Only within one view.** A notice names the epoch of the sender's
 //! view. The trees of two views differ, so between workers whose views
@@ -149,9 +153,14 @@ pub enum Input<N, I> {
     /// it in those trees miss them.
     Missed(WorkerId, u64, Vec<Tree>),
     /// The comparisons with this worker that [`Output::Behind`] asked for
-    /// ran to their end: its copy's `Compared` with `completed`. One that
-    /// did not end so gives nothing here.
+    /// ran to their end: its copy's `Compared` with `completed`.
     Caught(WorkerId),
+    /// They ended unfinished: its copy's `Compared` without `completed`,
+    /// as that worker left the view, was passed by a later start of itself,
+    /// or was not in the copy's view. If it is in this view, they are asked
+    /// again at the next notice from it or the next view; if not, they go
+    /// to the workers that hold those writes, as for [`Input::View`].
+    Ended(WorkerId),
 }
 
 /// A tree: its writer, and what turns it.
@@ -262,11 +271,21 @@ pub struct Spreader<N, I> {
     own_weight: u64,
     /// The children that its last frame has not left for yet.
     unsent: Vec<WorkerId>,
-    /// Per worker whose copy this one's is compared with, the trees in which
-    /// it missed writes: its children in them are told once it caught up.
-    /// And whether it missed more since the comparison began, which then
-    /// takes another one.
-    catching: BTreeMap<WorkerId, (BTreeSet<Tree>, bool)>,
+    /// Per worker whose copy this one's is to be compared with, what for.
+    catching: BTreeMap<WorkerId, Catching>,
+}
+
+/// A comparison that this worker's copy is to run with another's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Catching {
+    /// The trees in which this worker missed writes that the other holds:
+    /// its children in them are told once it caught up.
+    trees: BTreeSet<Tree>,
+    /// It is asked for, and has not ended.
+    asked: bool,
+    /// This worker missed more since it was asked for, which then takes
+    /// another one.
+    again: bool,
 }
 
 impl<N: Name, I: Item<N>> Spreader<N, I> {
@@ -334,13 +353,77 @@ impl<N: Name, I: Item<N>> Spreader<N, I> {
     /// Compares with `from`, which holds writes of `trees` that this worker
     /// lacks: again if it compares with it already.
     fn catch(&mut self, from: WorkerId, trees: BTreeSet<Tree>, out: &mut Vec<Output<N, I>>) {
-        if let Some((missed, again)) = self.catching.get_mut(&from) {
-            missed.extend(trees);
-            *again = true;
+        let entry = self.catching.entry(from).or_insert_with(|| Catching {
+            trees: BTreeSet::new(),
+            asked: false,
+            again: false,
+        });
+        entry.trees.extend(trees);
+        if entry.asked {
+            entry.again = true;
         } else {
-            self.catching.insert(from, (trees, false));
+            entry.asked = true;
             out.push(behind(from));
         }
+    }
+
+    /// `from` left the view: what was to be compared with it goes to the
+    /// writers of its trees. For a writer that left as well, it goes to
+    /// the nearest worker above `from` in that tree of the view `before`
+    /// that is still here, which passed those writes on to it; failing
+    /// that, to this worker's parent in that tree under this view.
+    fn retarget(
+        &mut self,
+        from: WorkerId,
+        before: Option<&RotatedTrees>,
+        out: &mut Vec<Output<N, I>>,
+    ) {
+        let Some(catching) = self.catching.remove(&from) else {
+            return;
+        };
+        let mut by: BTreeMap<WorkerId, BTreeSet<Tree>> = BTreeMap::new();
+        let mut own = BTreeSet::new();
+        for (writer, tree) in catching.trees {
+            let key = u64::from(tree);
+            let holder = if writer == self.me {
+                own.insert((writer, tree));
+                continue;
+            } else if self.trees.contains(writer) {
+                Some(writer)
+            } else {
+                let above = before.and_then(|b| self.above(b, writer, key, from));
+                above.or_else(|| self.trees.parent(writer, key, self.me))
+            };
+            if let Some(holder) = holder {
+                by.entry(holder).or_default().insert((writer, tree));
+            }
+        }
+        if !own.is_empty() {
+            self.tell(own, out);
+        }
+        for (holder, trees) in by {
+            self.catch(holder, trees, out);
+        }
+    }
+
+    /// The nearest worker above `member` in the tree of `writer` and `key`
+    /// of `trees` that is in this view, other than this worker. At most as
+    /// many steps as the tree is deep.
+    fn above(
+        &self,
+        trees: &RotatedTrees,
+        writer: WorkerId,
+        key: u64,
+        member: WorkerId,
+    ) -> Option<WorkerId> {
+        let mut at = member;
+        while let Some(parent) = trees.parent(writer, key, at) {
+            if parent != self.me && self.trees.contains(parent) {
+                return Some(parent);
+            }
+            at = parent;
+        }
+        None
     }
 
     /// Sends the writes that wait as one frame, along the tree of the first.
@@ -382,27 +465,18 @@ impl<N: Name, I: Item<N>> Machine for Spreader<N, I> {
     fn step(&mut self, input: Input<N, I>, out: &mut Vec<Output<N, I>>) {
         match input {
             Input::View(trees) => {
-                self.trees = trees;
-                // Who left can't be compared with: the writers of the trees
-                // hold their writes.
-                let left: Vec<WorkerId> = self
-                    .catching
-                    .keys()
-                    .filter(|w| !self.trees.contains(**w))
-                    .copied()
-                    .collect();
-                for from in left {
-                    let (missed, _) = self.catching.remove(&from).expect("caught up from");
-                    let mut by_writer: BTreeMap<WorkerId, BTreeSet<Tree>> = BTreeMap::new();
-                    for tree in missed {
-                        by_writer.entry(tree.0).or_default().insert(tree);
-                    }
-                    for (writer, trees) in by_writer {
-                        if writer == self.me {
-                            self.tell(trees, out);
-                        } else if self.trees.contains(writer) {
-                            self.catch(writer, trees, out);
-                        }
+                let before = std::mem::replace(&mut self.trees, trees);
+                // Who left can't be compared with; a comparison that ended
+                // unfinished with one that is here is asked again.
+                let all: Vec<WorkerId> = self.catching.keys().copied().collect();
+                for from in all {
+                    if !self.trees.contains(from) {
+                        self.retarget(from, Some(&before), out);
+                    } else if let Some(c) = self.catching.get_mut(&from)
+                        && !c.asked
+                    {
+                        c.asked = true;
+                        out.push(behind(from));
                     }
                 }
             }
@@ -464,13 +538,24 @@ impl<N: Name, I: Item<N>> Machine for Spreader<N, I> {
             }
             Input::Had(trees) => self.tell(trees.into_iter().collect(), out),
             Input::Caught(from) => match self.catching.remove(&from) {
-                Some((missed, true)) => {
-                    self.catching.insert(from, (missed, false));
+                Some(mut c) if c.again => {
+                    (c.asked, c.again) = (true, false);
+                    self.catching.insert(from, c);
                     out.push(behind(from));
                 }
-                Some((missed, false)) => self.tell(missed, out),
+                Some(c) => self.tell(c.trees, out),
                 None => {}
             },
+            Input::Ended(from) => {
+                if !self.trees.contains(from) {
+                    self.retarget(from, None, out);
+                } else if let Some(c) = self.catching.get_mut(&from) {
+                    // Asked again at the next event that may let it run, not
+                    // at once: the copy's view may lack this worker for a
+                    // step, and would end it at once again.
+                    (c.asked, c.again) = (false, false);
+                }
+            }
         }
     }
 }

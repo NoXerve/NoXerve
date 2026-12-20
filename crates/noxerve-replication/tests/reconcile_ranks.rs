@@ -39,7 +39,9 @@ fn sends(out: &[Output<u64, Write>], to: WorkerId) -> Vec<Message<u64, Write>> {
 }
 
 /// Delivers every message between `copies`, whose ids are their places,
-/// until none is under way, starting with `out` of copy `from`.
+/// until none is under way, starting with `out` of copy `from`: at most
+/// 10,000 frames, or it panics, as copies that never end would send for
+/// ever.
 fn settle<N: noxerve_replication::reconcile::Name, I: Item<N>>(
     copies: &mut [&mut Reconciler<N, I>],
     from: WorkerId,
@@ -50,6 +52,7 @@ fn settle<N: noxerve_replication::reconcile::Name, I: Item<N>>(
     while let Some((from, o)) = queue.pop_front() {
         if let Output::Send(to, m) = o {
             frames += 1;
+            assert!(frames <= 10_000, "no end");
             let mut out = Vec::new();
             copies[to as usize].step(Input::Received(from, m), &mut out);
             queue.extend(out.into_iter().map(|o| (to, o)));
@@ -136,6 +139,7 @@ fn an_answer_by_name_covers_no_more_than_the_answer_by_rank() {
         range: Range::all(),
         differs: false,
     };
+    step(&mut b, Input::Entered(2));
     let out = step(&mut b, compare);
     settle(&mut [&mut a, &mut b, &mut c], 1, out);
     assert_eq!(b.covers(&Range::all()), Cover::Yes, "B's doubt ended");
@@ -194,6 +198,7 @@ fn compare_until_equal(a: &mut Tags, b: &mut Tags, differs: bool, most: usize) -
             range: Range::all(),
             differs,
         };
+        a.step(Input::Entered(1), &mut Vec::new());
         a.step(compare, &mut out);
         settle(&mut [&mut *a, &mut *b], 0, out);
         assert!(a.is_idle() && b.is_idle());
@@ -209,6 +214,9 @@ fn tags(
     b: &[(u64, Tagged)],
 ) -> (Tags, Tags) {
     let (mut ca, mut cb) = (Tags::founded(limits), Tags::founded(limits));
+    // Each is in the other's view.
+    ca.step(Input::Entered(1), &mut Vec::new());
+    cb.step(Input::Entered(0), &mut Vec::new());
     for (copy, own) in [(&mut ca, a), (&mut cb, b)] {
         for (n, item) in both.iter().chain(own) {
             copy.step(Input::Join(*n, item.clone()), &mut Vec::new());
@@ -241,12 +249,14 @@ fn items_of_equal_rank_that_differ_are_sent() {
     }
 }
 
-/// Records every message between `a` and `b` until none is under way.
+/// Records every message between `a` and `b` until none is under way: at
+/// most 100, or it panics, as copies that never end would send for ever.
 fn messages(a: &mut Tags, b: &mut Tags, out: Vec<Output<u64, Tagged>>) -> Vec<String> {
     let mut queue: VecDeque<_> = out.into_iter().map(|o| (0, o)).collect();
     let mut seen = Vec::new();
     while let Some((from, o)) = queue.pop_front() {
         if let Output::Send(to, m) = o {
+            assert!(seen.len() < 100, "no end: {:#?}", &seen[..10]);
             seen.push(format!("{m:?}"));
             let mut out = Vec::new();
             let copy = if to == 0 { &mut *a } else { &mut *b };
@@ -259,83 +269,120 @@ fn messages(a: &mut Tags, b: &mut Tags, out: Vec<Output<u64, Tagged>>) -> Vec<St
 
 /// A copy behind in one name, and tied in another, asks by name; the
 /// answer gives the one it lacks, and the tie shows in its check. One
-/// comparison ends with both equal.
+/// comparison ends with both equal, with names claimed by their ranks at
+/// once (the default `eager`) or after a digest, whether the copies were
+/// known to differ or not.
 #[test]
 fn a_tie_beside_a_difference_in_an_answer_by_name() {
-    let limits = Limits {
-        eager: 0,
-        ..Limits::default()
-    };
-    let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
-    let (mut a, mut b) = tags(
-        limits,
-        &both,
-        &[(3, tag(2, 1))],
-        &[(2, tag(2, 0)), (3, tag(2, 5))],
-    );
-    let mut out = Vec::new();
-    let compare = Input::Compare {
-        with: 1,
-        range: Range::all(),
-        differs: false,
-    };
-    a.step(compare, &mut out);
-    let seen = messages(&mut a, &mut b, out);
-    assert!(seen.iter().any(|m| m.contains("Named")), "{seen:#?}");
-    assert_eq!(a.content().get(&2), Some(&tag(2, 0)));
-    assert_eq!(a.content().get(&3), Some(&tag(2, 5)));
-    assert_eq!(
-        a.content().digest(&Range::all()),
-        b.content().digest(&Range::all())
-    );
+    for eager in [Limits::default().eager, 0] {
+        for differs in [false, true] {
+            let limits = Limits {
+                eager,
+                ..Limits::default()
+            };
+            let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
+            let (mut a, mut b) = tags(
+                limits,
+                &both,
+                &[(3, tag(2, 1))],
+                &[(2, tag(2, 0)), (3, tag(2, 5))],
+            );
+            let mut out = Vec::new();
+            let compare = Input::Compare {
+                with: 1,
+                range: Range::all(),
+                differs,
+            };
+            a.step(Input::Entered(1), &mut Vec::new());
+            a.step(compare, &mut out);
+            let seen = messages(&mut a, &mut b, out);
+            // Known to differ, it claims its ranks at once, and needs no
+            // question by name.
+            let named = seen.iter().any(|m| m.contains("Named"));
+            assert!(named || differs, "eager {eager}: {seen:#?}");
+            assert_eq!(a.content().get(&2), Some(&tag(2, 0)));
+            let at = format!("eager {eager}, differs {differs}: {seen:#?}");
+            assert_eq!(a.content().get(&3), Some(&tag(2, 5)), "{at}");
+            assert_eq!(
+                a.content().digest(&Range::all()),
+                b.content().digest(&Range::all()),
+                "{at}"
+            );
+        }
+    }
 }
 
 /// A copy that holds more of one name gives it, and the check it sends
 /// beside shows the tie in another: the other copy compares that range. One
-/// comparison ends with both equal.
+/// comparison ends with both equal, at the default `eager` and below it,
+/// whether the copies were known to differ or not.
 #[test]
 fn a_tie_beside_a_given_item() {
-    let limits = Limits {
-        eager: 0,
-        ..Limits::default()
-    };
-    let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
-    let (mut a, mut b) = tags(
-        limits,
-        &both,
-        &[(2, tag(2, 0)), (3, tag(2, 1))],
-        &[(3, tag(2, 5))],
-    );
-    let mut out = Vec::new();
-    let compare = Input::Compare {
-        with: 1,
-        range: Range::all(),
-        differs: false,
-    };
-    a.step(compare, &mut out);
-    let seen = messages(&mut a, &mut b, out);
-    assert!(seen.iter().any(|m| m.starts_with("Give")), "{seen:#?}");
-    assert_eq!(b.content().get(&2), Some(&tag(2, 0)));
-    assert_eq!(a.content().get(&3), Some(&tag(2, 5)));
-    assert_eq!(
-        a.content().digest(&Range::all()),
-        b.content().digest(&Range::all())
-    );
+    for eager in [Limits::default().eager, 0] {
+        for differs in [false, true] {
+            let limits = Limits {
+                eager,
+                ..Limits::default()
+            };
+            let both: Vec<_> = (0..6).map(|n| (n, tag(1, 0))).collect();
+            let (mut a, mut b) = tags(
+                limits,
+                &both,
+                &[(2, tag(2, 0)), (3, tag(2, 1))],
+                &[(3, tag(2, 5))],
+            );
+            let mut out = Vec::new();
+            let compare = Input::Compare {
+                with: 1,
+                range: Range::all(),
+                differs,
+            };
+            a.step(Input::Entered(1), &mut Vec::new());
+            a.step(compare, &mut out);
+            let seen = messages(&mut a, &mut b, out);
+            // Known to differ, it claims its ranks at once, and the other
+            // copy answers them.
+            let given = seen.iter().any(|m| m.starts_with("Give"));
+            assert!(given || differs, "eager {eager}: {seen:#?}");
+            assert_eq!(b.content().get(&2), Some(&tag(2, 0)));
+            let at = format!("eager {eager}, differs {differs}: {seen:#?}");
+            assert_eq!(a.content().get(&3), Some(&tag(2, 5)), "{at}");
+            assert_eq!(
+                a.content().digest(&Range::all()),
+                b.content().digest(&Range::all()),
+                "{at}"
+            );
+        }
+    }
 }
 
 proptest! {
     /// Whatever ties in rank, two copies end with the join of both. Each
     /// comparison that ends with them still apart changed one of them, and
-    /// each name changes at most once in each copy.
+    /// each name changes at most once in each copy. Half of the time the
+    /// copies differ in a tie alone: the same items, but for one of equal
+    /// rank.
     #[test]
     fn copies_with_tied_ranks_end_with_the_join(
-        a_items in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 0..24),
-        b_items in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 0..24),
+        a_items in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 1..24),
+        b_drawn in prop::collection::btree_map(0u64..24, (0u64..3, 0u64..8), 0..24),
+        pure in any::<bool>(),
+        tied in any::<prop::sample::Index>(),
         eager in 0u64..400,
         differs in any::<bool>(),
     ) {
+        let b_items = if pure {
+            // The same, but one item whose tag differs in the same rank.
+            let mut b = a_items.clone();
+            let (_, (_, tag)) = b.iter_mut().nth(tied.index(a_items.len())).expect("an item");
+            *tag = (*tag + 4) % 8;
+            b
+        } else {
+            b_drawn
+        };
         let limits = Limits { eager, ..Limits::default() };
         let (mut a, mut b) = (Tags::founded(limits), Tags::founded(limits));
+        b.step(Input::Entered(0), &mut Vec::new());
         let mut join = std::collections::BTreeMap::new();
         for (copy, items) in [(&mut a, &a_items), (&mut b, &b_items)] {
             for (&n, &(version, tag)) in items {

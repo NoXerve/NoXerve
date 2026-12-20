@@ -2,7 +2,8 @@
 //! read from bytes, between two copies run in memory: a content of names
 //! with texts, and a member list. The input is a script: deliver, drop or
 //! change a message in flight, hand a copy bytes as if a third worker sent
-//! them, compare, start a round, close a link, or write. The two copies may
+//! them, compare, open or close a link, let a worker leave or enter the
+//! view, or write. The two copies may
 //! have different limits. No bytes may make a copy panic, every message a
 //! copy sends is read, whatever the limits of the copy that reads it, bytes
 //! are read only as the encoding of what they give, and a copy that covers
@@ -157,6 +158,11 @@ where
     }
 
     fn run(mut self, script: &mut Script<'_>, item: impl Fn(&mut Script<'_>) -> (N, I)) {
+        for (at, others) in [(1, [2, OTHER]), (2, [1, OTHER])] {
+            for w in others {
+                self.step(at, Input::Entered(w));
+            }
+        }
         self.step(2, Input::CatchUp(vec![1, OTHER]));
         for _ in 0..STEPS {
             if script.is_empty() {
@@ -209,7 +215,17 @@ where
                         .retain(|(a, b, _)| !(*a == w && *b == at || *a == at && *b == w));
                     self.step(at, Input::Closed(w));
                 }
-                6 => self.step(at, Input::Round),
+                6 => {
+                    // A link opens, or the other worker leaves the view or
+                    // enters it again.
+                    let w = if arg & 4 == 4 { OTHER } else { 3 - at };
+                    let input = match arg % 3 {
+                        0 => Input::Opened(w),
+                        1 => Input::Left(w),
+                        _ => Input::Entered(w),
+                    };
+                    self.step(at, input);
+                }
                 7 => {
                     let (name, item) = item(script);
                     self.step(at, Input::Join(name, item));

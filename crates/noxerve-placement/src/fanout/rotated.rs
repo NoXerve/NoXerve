@@ -137,6 +137,21 @@ impl RotatedTrees {
         out
     }
 
+    /// The member that sends the message of `sender` with `key` on to
+    /// `member`. None for the sender, for a member outside the view, and for
+    /// the member that a sender outside the view sends to. It looks at the
+    /// children of every member, so it is for rare steps, such as a parent
+    /// that left: a few steps for each member of the view.
+    pub fn parent(&self, sender: WorkerId, key: u64, member: WorkerId) -> Option<WorkerId> {
+        if member == sender || self.place(member).is_none() {
+            return None;
+        }
+        let members = self.places.iter().map(|(w, ..)| *w);
+        members
+            .filter(|w| *w != member)
+            .find(|w| self.children(sender, key, *w).contains(&member))
+    }
+
     fn place(&self, w: WorkerId) -> Option<(usize, usize)> {
         let at = self.places.binary_search_by_key(&w, |(w, ..)| *w).ok()?;
         let (_, site, place) = self.places[at];

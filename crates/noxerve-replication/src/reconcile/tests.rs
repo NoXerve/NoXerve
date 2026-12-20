@@ -187,6 +187,7 @@ fn equal_copies_send_one_digest_and_its_answer() {
         step(&mut a, Input::Join(n, write(1)));
         step(&mut b, Input::Join(999 - n, write(1)));
     }
+    step(&mut a, Input::Entered(2));
     let compare = Input::Compare {
         with: 2,
         range: Range::all(),
@@ -372,7 +373,7 @@ fn a_question_kept_before_a_link_closed_is_asked_again() {
     };
     assert!(asks(&step(&mut new, Input::Received(4, later)), 1));
     step(&mut new, Input::Closed(4));
-    step(&mut new, Input::Round);
+    step(&mut new, Input::Opened(4));
     assert!(asks(&step(&mut new, Input::Left(1)), 4));
 }
 
@@ -390,6 +391,7 @@ fn equal_copies_end_a_doubt_by_the_answer_to_a_digest() {
     };
     // What b and then a say, beside the digest and its answer.
     let compare = |a: &mut Copy, b: &mut Copy| {
+        step(a, Input::Entered(2));
         let start = Input::Compare {
             with: 2,
             range: Range::all(),
@@ -450,6 +452,7 @@ fn compared(a: &mut Copy, b: &mut Copy) -> usize {
 
 /// The same, where `b` is worker `id`.
 fn compared_with(id: u64, a: &mut Copy, b: &mut Copy) -> usize {
+    step(a, Input::Entered(id));
     let start = Input::Compare {
         with: id,
         range: Range::all(),
@@ -536,8 +539,9 @@ fn a_write_that_only_lost_members_held_is_missing_without_a_doubt() {
 
 /// A copy compares with one other at a time, those that wait in the order
 /// they were asked for, and says when the comparisons with a worker ended.
-/// One whose link closes waits again, and ends only by its answers or by
-/// the worker leaving the view.
+/// One whose link closes waits again, until a link to that worker opens,
+/// and ends only by its answers or by the worker leaving the view. One with
+/// a worker outside the view ends at once.
 #[test]
 fn one_comparison_at_a_time() {
     let compare = |with, differs| Input::Compare {
@@ -561,6 +565,13 @@ fn one_comparison_at_a_time() {
         }])
     };
     let mut a = Copy::founded(Limits::default());
+    assert_eq!(
+        step(&mut a, compare(2, true)),
+        [ended(2, false)],
+        "2 is not in the view"
+    );
+    step(&mut a, Input::Entered(2));
+    step(&mut a, Input::Entered(3));
     assert_eq!(asks(&step(&mut a, compare(2, true))), [2]);
     assert_eq!(step(&mut a, compare(3, true)), []);
     assert_eq!(step(&mut a, compare(3, false)), []);
@@ -573,10 +584,68 @@ fn one_comparison_at_a_time() {
     assert!(!out.iter().any(|o| matches!(o, Output::Compared { .. })));
     assert_eq!(asks(&out), [2]);
     let out = step(&mut a, Input::Received(2, equal()));
-    assert_eq!(out, [ended(2, true)], "3's link rests until a round");
-    assert_eq!(asks(&step(&mut a, Input::Round)), [3]);
+    assert_eq!(out, [ended(2, true)], "3's link rests until it opens");
+    assert_eq!(asks(&step(&mut a, Input::Opened(3))), [3]);
     // 3 leaves before it answers: ended, not completed.
     assert_eq!(step(&mut a, Input::Left(3)), [ended(3, false)]);
+    assert!(a.is_idle());
+}
+
+/// A closed link rests until an event says that it may work again: a link
+/// that opens, a message from that worker, or its entering the view again.
+/// Nothing else wakes it, however many steps pass.
+#[test]
+fn a_closed_link_waits_for_an_event() {
+    let compare = Input::Compare {
+        with: 2,
+        range: Range::all(),
+        differs: true,
+    };
+    let asked = |out: &[Output<u64, Write>]| {
+        out.iter()
+            .any(|o| matches!(o, Output::Send(2, Message::Question(_))))
+    };
+    for wake in [
+        Input::Opened(2),
+        Input::Received(2, Message::Give(vec![], Some(Range::all()), vec![])),
+        Input::Entered(2),
+    ] {
+        let mut a = Copy::founded(Limits::default());
+        step(&mut a, Input::Entered(2));
+        assert!(asked(&step(&mut a, compare.clone())));
+        assert_eq!(step(&mut a, Input::Closed(2)), []);
+        for version in 1..6 {
+            assert!(!asked(&step(&mut a, Input::Join(1, write(version)))));
+            assert_eq!(step(&mut a, compare.clone()), []);
+        }
+        assert!(asked(&step(&mut a, wake.clone())), "woken by {wake:?}");
+    }
+}
+
+/// A comparison with a worker that left ends unfinished at once, also one
+/// asked after it left, and a closed link to it asks nothing again.
+#[test]
+fn a_comparison_with_a_worker_that_left_ends() {
+    let compare = Input::Compare {
+        with: 2,
+        range: Range::all(),
+        differs: true,
+    };
+    let ended = || Output::Compared {
+        with: 2,
+        completed: false,
+    };
+    let mut a = Copy::founded(Limits::default());
+    step(&mut a, Input::Entered(2));
+    step(&mut a, compare.clone());
+    assert_eq!(step(&mut a, Input::Left(2)), [ended()]);
+    assert_eq!(step(&mut a, compare.clone()), [ended()]);
+    assert_eq!(step(&mut a, Input::Closed(2)), []);
+    assert_eq!(step(&mut a, Input::Opened(2)), []);
+    assert!(a.is_idle());
+    // A gift from it starts no comparison either.
+    let give = Message::Give(vec![], Some(Range::all()), vec![]);
+    assert_eq!(step(&mut a, Input::Received(2, give)), []);
     assert!(a.is_idle());
 }
 
@@ -591,6 +660,8 @@ fn comparisons_by_digest_run_one_at_a_time() {
     };
     let mut a = Copy::founded(Limits::default());
     let mut b = Copy::founded(Limits::default());
+    step(&mut a, Input::Entered(2));
+    step(&mut a, Input::Entered(3));
     step(&mut a, Input::Join(1, write(1)));
     step(&mut b, Input::Join(1, write(1)));
     let out = step(&mut a, compare(2));

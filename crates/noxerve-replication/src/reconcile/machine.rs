@@ -26,16 +26,19 @@ pub enum Input<N, I> {
     /// is whole first, each part in a drawn order. Given once, to a copy that
     /// does not start whole.
     CatchUp(Vec<WorkerId>),
-    /// A worker entered the view.
+    /// A worker entered the view, or entered it again.
     Entered(WorkerId),
     /// A worker left the view, was declared dead, or was passed by a later
     /// start of the same worker. It is no source any more.
     Left(WorkerId),
-    /// The link to a worker closed, with what was under way on it. The next
-    /// [`Input::Round`] may open another.
+    /// The link to a worker closed, with what was under way on it. What is
+    /// asked of that worker, and a comparison with it, wait until a link to
+    /// it opens again ([`Input::Opened`]), a message comes from it, or it
+    /// enters the view again: events, never a time. A comparison with a
+    /// worker outside the view ends then, unfinished.
     Closed(WorkerId),
-    /// A round of the worker's loop.
-    Round,
+    /// A link to this worker opened.
+    Opened(WorkerId),
     /// Compares a range with another worker's copy. It waits while an
     /// exchange that this copy asks in is under way with any, as two at once
     /// could bring the same item twice, or while the link to that worker
@@ -44,7 +47,8 @@ pub enum Input<N, I> {
     /// the step that ends the exchange before. Comparisons with one worker
     /// that wait become one, of the span of their ranges, which knows that
     /// the copies differ if any of them did, and keeps the place of the
-    /// first. [`Output::Compared`] says when they ended.
+    /// first. [`Output::Compared`] says when they ended. A comparison with a
+    /// worker outside the view ([`Input::Entered`]) ends at once, unfinished.
     Compare {
         /// The other worker.
         with: WorkerId,
@@ -101,8 +105,9 @@ pub enum Output<N, I> {
     /// Every comparison with this worker that was asked for
     /// ([`Input::Compare`]) has ended, and none waits. If `completed`, the
     /// copy holds what that worker held, then, in each range compared. If
-    /// not, the worker left the view first. A link that closes ends no
-    /// comparison: it is asked again, once the link may open again.
+    /// not, the worker left the view first, or was not in it. A link that
+    /// closes ends no comparison with a worker in the view: it is asked
+    /// again once the link may work again ([`Input::Closed`]).
     Compared {
         /// The other worker.
         with: WorkerId,
@@ -187,7 +192,8 @@ struct Peer<N> {
     /// The question it has not answered yet: its ranges, and whether each
     /// is a task for any source.
     open: Vec<(Task<N>, bool)>,
-    /// Its link closed, and no round came since.
+    /// Its link closed, and since then no link to it opened, no message came
+    /// from it, and it did not enter the view again.
     resting: bool,
     /// The comparison that this exchange runs, if it runs one: its range,
     /// and whether the copies were known to differ there.
@@ -465,6 +471,13 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
+    /// The link to `w` may work again: what waits for it may start.
+    fn wake(&mut self, w: WorkerId) {
+        if let Some(peer) = self.peers.get_mut(&w) {
+            peer.resting = false;
+        }
+    }
+
     /// Whether a comparison with `with` waits.
     fn waits_for(&self, with: WorkerId) -> bool {
         self.later.iter().any(|(w, ..)| *w == with)
@@ -593,6 +606,11 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 // that this copy took them, holds items of equal rank that
                 // differ; and where the sender holds more, it is to be
                 // asked. Both are comparisons that wait, as others do.
+                // Not with a worker outside the view, which can't be compared
+                // with.
+                if !self.view.contains(&from) {
+                    return;
+                }
                 for (range, theirs) in checks {
                     if self.check_range(&range, &BTreeSet::new()) != theirs {
                         self.wait(from, range, true);
@@ -640,6 +658,7 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
             }
             Input::Entered(w) => {
                 self.view.insert(w);
+                self.wake(w);
             }
             Input::Left(w) => {
                 self.view.remove(&w);
@@ -659,23 +678,45 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
                 }
             }
             Input::Closed(w) => {
+                // A worker outside the view can't be compared with: what was
+                // to be compared with it ends here.
+                let outside = !self.view.contains(&w);
+                let comparing = self.peers.get(&w).is_some_and(|p| p.comparing.is_some());
+                let ended = outside && (comparing || self.waits_for(w));
                 self.close(w);
+                if outside {
+                    self.later.retain(|(x, ..)| *x != w);
+                }
+                if ended {
+                    out.push(Output::Compared {
+                        with: w,
+                        completed: false,
+                    });
+                }
                 self.peers.entry(w).or_default().resting = true;
                 if matches!(&self.phase, Phase::Remaining(left) if left.contains(&w)) {
                     self.ask_remaining(w);
                 }
             }
-            Input::Round => {
-                for p in self.peers.values_mut() {
-                    p.resting = false;
-                }
-            }
+            Input::Opened(w) => self.wake(w),
             Input::Compare {
                 with,
                 range,
                 differs,
-            } => self.wait(with, range, differs),
-            Input::Received(from, message) => self.receive(from, message, &mut changed, out),
+            } => {
+                if self.view.contains(&with) {
+                    self.wait(with, range, differs);
+                } else {
+                    out.push(Output::Compared {
+                        with,
+                        completed: false,
+                    });
+                }
+            }
+            Input::Received(from, message) => {
+                self.wake(from);
+                self.receive(from, message, &mut changed, out);
+            }
             Input::Need(id, range) => {
                 if !self.covered.covers(&range) {
                     self.shared.push_front(Task::new(range.clone(), None));

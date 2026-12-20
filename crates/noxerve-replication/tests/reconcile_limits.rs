@@ -102,6 +102,7 @@ fn copies_with_different_limits_read_each_other() {
     };
     for (la, lb) in [(least, most), (most, least)] {
         let (mut a, mut b) = (T::founded(la), T::founded(lb));
+        b.step(Input::Entered(0), &mut Vec::new());
         for n in 0..2000 {
             b.step(
                 Input::Join(n, Tagged { version: 1, tag: n }),
@@ -125,6 +126,7 @@ fn copies_with_different_limits_read_each_other() {
                 range: Range::all(),
                 differs,
             };
+            a.step(Input::Entered(1), &mut Vec::new());
             a.step(compare, &mut out);
             settle(&mut [&mut a, &mut b], out);
         }
@@ -149,6 +151,7 @@ fn flipped_bits_reach_each_refusal() {
         kept: 2,
     };
     let (mut a, mut b) = (T::founded(limits), T::founded(limits));
+    b.step(Input::Entered(0), &mut Vec::new());
     for n in 0..12 {
         b.step(
             Input::Join(n * 3, Tagged { version: 1, tag: n }),
@@ -167,6 +170,7 @@ fn flipped_bits_reach_each_refusal() {
         range: Range::all(),
         differs: true,
     };
+    a.step(Input::Entered(1), &mut Vec::new());
     a.step(compare, &mut out);
     let sent = settle(&mut [&mut a, &mut b], out);
     let (mut undecoded, mut refused, mut other_form, mut read) = (0, 0, 0, 0);
@@ -198,4 +202,57 @@ fn flipped_bits_reach_each_refusal() {
         sent.len()
     );
     assert!(undecoded > 0 && refused > 0 && other_form > 0);
+}
+
+/// An answer of many small replies, as a copy whose coverage is fragmented
+/// gives: the copy that takes it gives in each, and checks each range it
+/// gave in. Neighbours join into their span, so the gift carries no more
+/// checks than a copy reads, and the other copy reads it.
+#[test]
+fn a_gift_after_a_fragmented_answer_carries_few_checks() {
+    use noxerve_replication::reconcile::{Body, Cover, Reply};
+    let rank = |version: u64| u128::from(version) << 64;
+    let mut a = T::founded(Limits::MOST);
+    for n in 0..300 {
+        a.step(
+            Input::Join(n, Tagged { version: 1, tag: 0 }),
+            &mut Vec::new(),
+        );
+    }
+    a.step(Input::Entered(1), &mut Vec::new());
+    // A reply per even name, each of a range of its own, holding it older.
+    let replies = (0..150u64).map(|k| Reply {
+        range: Range::new(Some(2 * k), Some(2 * k + 1)),
+        body: Body::Ranks(vec![(2 * k, rank(0))]),
+        covers: Cover::Yes,
+    });
+    let mut out = Vec::new();
+    a.step(
+        Input::Received(1, Message::Answer(replies.collect())),
+        &mut out,
+    );
+    let gifts: Vec<_> = out
+        .iter()
+        .filter_map(|o| match o {
+            Output::Send(1, m @ Message::Give(items, _, checks)) => Some((m, items, checks)),
+            _ => None,
+        })
+        .collect();
+    let [(message, items, checks)] = gifts.as_slice() else {
+        panic!("{out:?}");
+    };
+    assert_eq!(items.len(), 150, "each reply gives its name");
+    assert!(
+        !checks.is_empty() && checks.len() <= Limits::MOST.parts,
+        "{}",
+        checks.len()
+    );
+    let read = Message::<u64, Tagged>::decode(&message.encode());
+    assert_eq!(read.as_ref(), Some(*message), "read by the other copy");
+    // The spans cover every range given in, in order and apart.
+    for k in 0..150 {
+        assert!(checks.iter().any(|(r, _)| r.contains(&(2 * k))), "{k}");
+    }
+    let ends: Vec<_> = checks.iter().map(|(r, _)| (r.from, r.to)).collect();
+    assert!(ends.windows(2).all(|w| w[0].1 <= w[1].0), "{ends:?}");
 }

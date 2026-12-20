@@ -291,6 +291,11 @@ fn every_planted_bug_is_found() {
         DeadLeftOut,
         "all copies end with the same",
     );
+    // One early item, so that it claims its ranks, and the name left out
+    // is one it lacks: a check can't see what neither side counts.
+    let mut m = joining(false, 0, 0);
+    m.early = vec![(1, alive(2))];
+    finds(m, LacksUnchecked, "a covered name lacks nothing old");
 }
 
 /// A question that follows an answer by rank and names none of the names

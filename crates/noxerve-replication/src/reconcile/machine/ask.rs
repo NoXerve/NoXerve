@@ -227,6 +227,19 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             }
             apart
         });
+        // At most `parts` of them, as no reader takes more: neighbours join
+        // into their span, whose digest is checked instead. A wider range
+        // that differs costs one comparison more, no more.
+        let most = self.limits.parts;
+        if checks.len() > most {
+            let per = checks.len().div_ceil(most);
+            let spans = checks.chunks(per).map(|c| {
+                let span = Range::new(c[0].0.from.clone(), c[c.len() - 1].0.to.clone());
+                let digest = self.check_range(&span, &BTreeSet::new());
+                (span, digest)
+            });
+            checks = spans.collect();
+        }
         if !give.is_empty() || rest.is_some() || !checks.is_empty() {
             out.push(Output::Send(from, Message::Give(give, rest, checks)));
         }
@@ -419,11 +432,13 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     }
 
     /// The link to `w` closed. What any source can answer goes to another,
-    /// and the comparison it ran waits again.
+    /// and the comparison it ran waits again, if `w` is in the view.
     pub(super) fn close(&mut self, w: WorkerId) {
         self.kept.remove(&w);
         if let Some(peer) = self.peers.remove(&w) {
-            if let Some((range, differs)) = peer.comparing {
+            if let Some((range, differs)) = peer.comparing
+                && self.view.contains(&w)
+            {
                 self.wait(w, range, differs);
             }
             // A question by name is one for this copy alone: another source

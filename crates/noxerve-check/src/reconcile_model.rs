@@ -33,12 +33,13 @@
 //!   may lack items and that it lacks nothing any more, and a program
 //!   writes (the model is not vacuous).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 use noxerve_replication::reconcile::{
-    Body, Cause, Claim, Cover, Input, Item, Limits, Message, Output, Range, Reconciler, Reply,
+    Body, Cause, Claim, Cover, Digest, Input, Item, Limits, Message, Output, Range, Reconciler,
+    Reply,
 };
 use stateright::{Model, Property};
 
@@ -75,6 +76,9 @@ pub enum ReconcileMutant {
     /// the same. Not a bug any more: the answer's check differs from what
     /// the asker holds of the names it meant, and it asks again.
     NamesLeftOut,
+    /// An answer by rank leaves out an item that the asker lacks, and its
+    /// check leaves the item out as well, so that the check can't see it.
+    LacksUnchecked,
 }
 
 /// What a name holds: the larger version wins, and of one version the dead
@@ -161,8 +165,8 @@ struct Node {
     joined: bool,
     /// It said that it may lack something, and not yet that it does not.
     may_lack: bool,
-    /// A link closed, and no round came since.
-    closed: bool,
+    /// The workers to which a link closed, and has not opened again.
+    closed: BTreeSet<WorkerId>,
     /// The name its program waits to write.
     writes: Option<u64>,
     /// It was cut off, and returned.
@@ -199,8 +203,8 @@ pub enum Action {
     Crash(WorkerId),
     /// A worker that was cut off returns with its copy.
     Return(WorkerId),
-    /// A round, after a link closed.
-    Round(WorkerId),
+    /// A link that closed opens again: to the second worker, at the first.
+    Open(WorkerId, WorkerId),
     /// The program of a joining worker is to write a name.
     Write(WorkerId, u64),
     /// A worker compares its copy with another's.
@@ -318,6 +322,12 @@ impl ReconcileModel {
                             ranks.retain(|(n, _)| Some(*n) != r.range.from);
                         }
                     }
+                    if self.mutant == ReconcileMutant::LacksUnchecked
+                        && let Body::Ranked(lacks, _, check) = &mut r.body
+                        && let Some((name, item)) = lacks.pop()
+                    {
+                        *check = check.minus(Digest::of(&name, &item));
+                    }
                     if let Body::Items(items) | Body::Lacks(items) | Body::Ranked(items, ..) =
                         &mut r.body
                     {
@@ -425,7 +435,11 @@ impl ReconcileModel {
         match frame {
             Frame::Message(m) => self.step(w, to, Input::Received(from, m)),
             Frame::Closed => {
-                w.nodes.get_mut(&to).expect("the receiver").closed = true;
+                w.nodes
+                    .get_mut(&to)
+                    .expect("the receiver")
+                    .closed
+                    .insert(from);
                 // It may have cut off a comparison of the two.
                 let both = [(from, to), (to, from)];
                 w.compared.retain(|pair| !both.contains(pair));
@@ -475,7 +489,7 @@ impl Model for ReconcileModel {
             copy,
             joined,
             may_lack: false,
-            closed: false,
+            closed: BTreeSet::new(),
             writes: None,
             returned: false,
         };
@@ -534,9 +548,7 @@ impl Model for ReconcileModel {
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
         actions.extend(w.links.keys().map(|&(a, b)| Action::Deliver(a, b)));
         for (&id, n) in &w.nodes {
-            if n.closed {
-                actions.push(Action::Round(id));
-            }
+            actions.extend(n.closed.iter().map(|&other| Action::Open(id, other)));
             if n.joined && w.writes > 0 && n.writes.is_none() {
                 actions.extend([1, 2, 3].map(|name| Action::Write(id, name)));
             }
@@ -561,7 +573,7 @@ impl Model for ReconcileModel {
         }
         if self.compare.is_some() {
             for (a, b) in Self::pairs(w) {
-                let free = w.nodes[&a].copy.is_idle() && !w.nodes[&a].closed;
+                let free = w.nodes[&a].copy.is_idle() && w.nodes[&a].closed.is_empty();
                 let quiet = !w.links.contains_key(&(a, b)) && !w.links.contains_key(&(b, a));
                 if free && quiet && !w.compared.contains(&(a, b)) {
                     actions.push(Action::Compare(a, b));
@@ -584,6 +596,10 @@ impl Model for ReconcileModel {
                 let lost = w.nodes.remove(&id)?;
                 w.compared.retain(|(a, b)| *a != id && *b != id);
                 w.links.retain(|(a, b), _| *a != id && *b != id);
+                // No link to it opens again; its return is a new one.
+                for node in w.nodes.values_mut() {
+                    node.closed.remove(&id);
+                }
                 for other in w.nodes.keys() {
                     w.links.insert((id, *other), VecDeque::from([Frame::Left]));
                 }
@@ -602,9 +618,9 @@ impl Model for ReconcileModel {
                     self.step(&mut w, other, Input::Entered(id));
                 }
             }
-            Action::Round(id) => {
-                w.nodes.get_mut(&id)?.closed = false;
-                self.step(&mut w, id, Input::Round);
+            Action::Open(id, other) => {
+                w.nodes.get_mut(&id)?.closed.remove(&other);
+                self.step(&mut w, id, Input::Opened(other));
             }
             Action::Write(id, name) => {
                 w.writes -= 1;

@@ -39,6 +39,9 @@ pub enum Input {
     Returned(WorkerId),
     /// The link to a member closed, with what was under way on it.
     Closed(WorkerId),
+    /// A link to a member opened: what waited for the one that closed may
+    /// go on.
+    Opened(WorkerId),
     /// This worker, which joins, was admitted: the members that were listed
     /// then, those to ask first at the front.
     Admitted(Vec<WorkerId>),
@@ -176,11 +179,9 @@ impl Machine for List {
             Input::Gone(id) => self.pass(None, To::Left(id), out),
             Input::Returned(id) => self.ask(id, out),
             Input::Closed(id) => self.pass(None, To::Closed(id), out),
+            Input::Opened(id) => self.pass(None, To::Opened(id), out),
             Input::Admitted(listed) => self.pass(None, To::CatchUp(listed), out),
-            Input::Round => {
-                self.counted = false;
-                self.pass(None, To::Round, out);
-            }
+            Input::Round => self.counted = false,
             // A copy that still takes the list is behind anyway.
             Input::Showed(from, digest) => {
                 if self.is_whole() && digest != self.digest() {

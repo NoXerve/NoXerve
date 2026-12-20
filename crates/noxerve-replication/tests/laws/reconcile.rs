@@ -218,8 +218,8 @@ proptest! {
             }
             if at == close {
                 net.close(5, 1);
-                net.step(5, Input::Round);
-                net.step(1, Input::Round);
+                net.step(5, Input::Opened(1));
+                net.step(1, Input::Opened(5));
             }
             // The sources are written to meanwhile.
             if let Some((n, i)) = late.next() {
@@ -284,8 +284,8 @@ proptest! {
         for at in 0.. {
             if at == close {
                 net.close(4, 2);
-                net.step(4, Input::Round);
-                net.step(2, Input::Round);
+                net.step(4, Input::Opened(2));
+                net.step(2, Input::Opened(4));
             }
             let more = net.deliver(&mut rng);
             let copy = &net.copies[&4];
@@ -495,6 +495,7 @@ proptest! {
         });
         a.step(Input::Received(9, Message::Answer(replies.collect())), &mut Vec::new());
         a.step(Input::Left(9), &mut Vec::new());
+        a.step(Input::Entered(2), &mut Vec::new());
         let mut b = Reconciler::founded(limits);
         joins(&mut a, &held);
         joins(&mut b, &held);
@@ -636,7 +637,7 @@ fn input() -> impl Strategy<Value = Input<u64, Write>> {
         1 => w().prop_map(Input::Entered),
         1 => w().prop_map(Input::Left),
         1 => w().prop_map(Input::Closed),
-        1 => Just(Input::Round),
+        1 => w().prop_map(Input::Opened),
         1 => (w(), range(), any::<bool>()).prop_map(|(with, range, differs)| Input::Compare {
             with,
             range,

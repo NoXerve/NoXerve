@@ -32,6 +32,36 @@ fn levels(n: usize, first: usize, inner: usize) -> usize {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
+    /// The parent of a member is the one whose children it is among: every
+    /// member but the sender has one, in the view, unless a sender outside
+    /// the view sends to it.
+    #[test]
+    fn a_parent_is_the_member_that_sends_on(
+        members in prop::collection::btree_set(0u64..2000, 2..60),
+        sites in 1u64..6,
+        sender in any::<prop::sample::Index>(),
+        outside: bool,
+        key: u64,
+    ) {
+        let trees = trees(&members, sites);
+        let sender = if outside { 5000 } else {
+            *members.iter().nth(sender.index(members.len())).unwrap()
+        };
+        for &m in &members {
+            let parent = trees.parent(sender, key, m);
+            if m == sender {
+                prop_assert_eq!(parent, None);
+            } else if outside && trees.children(sender, key, sender).contains(&m) {
+                prop_assert_eq!(parent, None, "{} is sent to by the sender", m);
+            } else {
+                let p = parent.expect("a parent in the view");
+                prop_assert!(members.contains(&p));
+                prop_assert!(trees.children(sender, key, p).contains(&m));
+            }
+        }
+        prop_assert_eq!(trees.parent(sender, key, 9999), None);
+    }
+
     #[test]
     fn everyone_gets_it_once_over_few_links(
         members in prop::collection::btree_set(0u64..2000, 1..200),

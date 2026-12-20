@@ -265,19 +265,35 @@ fn trees_of_another_view_are_told_of_to_nobody() {
 }
 
 /// If the worker it compares with leaves the view, it compares with the
-/// writers of the trees instead, and with nobody for a writer that left.
+/// writers of the trees instead, and for a writer that left as well, with
+/// the nearest worker above the one that left in that tree of the view
+/// before, which passed those writes on.
 #[test]
-fn a_worker_that_left_is_replaced_by_the_writers() {
+fn a_worker_that_left_is_replaced_by_the_workers_that_hold_its_writes() {
     let mut w = of(5, 40);
     let trees = vec![(1, 7), (1, 8), (2, 9), (39, 3)];
     assert_eq!(step(&mut w, Input::Missed(9, 0, trees)), [behind(9)]);
+    let before = w.trees.clone();
     let salt = GroupSalt::derive(b"spread");
     let view = View::new(1, (0..39).filter(|w| *w != 9));
-    let out = step(
-        &mut w,
-        Input::View(RotatedTrees::new(&salt, &view, |_| None)),
-    );
-    assert_eq!(out, [behind(1), behind(2)]);
+    let after = RotatedTrees::new(&salt, &view, |_| None);
+    // Above 9 in the tree of 39, the nearest that is still here.
+    let mut holder = 9;
+    while let Some(parent) = before.parent(39, 3, holder) {
+        holder = parent;
+        if holder != 5 && after.contains(holder) {
+            break;
+        }
+    }
+    assert!(after.contains(holder) && holder != 39, "{holder}");
+    let out = step(&mut w, Input::View(after));
+    let mut asked = vec![behind(1), behind(2), behind(holder)];
+    asked.sort_by_key(|o| match o {
+        Output::Behind(reconcile::Input::Compare { with, .. }) => *with,
+        _ => unreachable!(),
+    });
+    asked.dedup();
+    assert_eq!(out, asked);
     let told = |out: Vec<Output<u64, Flags>>| -> Vec<Tree> {
         let mut all: Vec<Tree> = out
             .into_iter()
@@ -291,10 +307,48 @@ fn a_worker_that_left_is_replaced_by_the_writers() {
         all
     };
     assert_eq!(step(&mut w, Input::Caught(9)), [], "9 is gone");
-    let first = told(step(&mut w, Input::Caught(1)));
-    assert!(first.iter().all(|t| t.0 == 1));
-    let second = told(step(&mut w, Input::Caught(2)));
-    assert!(second.iter().all(|t| t.0 == 2));
+    let mut all = Vec::new();
+    for from in [1, 2, holder] {
+        let trees = told(step(&mut w, Input::Caught(from)));
+        assert!(
+            trees.iter().all(|t| t.0 == from || t.0 == 39),
+            "{from}: {trees:?}"
+        );
+        all.extend(trees);
+    }
+    all.sort_unstable();
+    all.dedup();
+    let below = |(writer, tree): Tree| !w.trees.children(writer, u64::from(tree), 5).is_empty();
+    let expected: Vec<Tree> = [(1, 7), (1, 8), (2, 9), (39, 3)]
+        .into_iter()
+        .filter(|t| below(*t))
+        .collect();
+    assert_eq!(all, expected, "each tree is told of to the children in it");
+}
+
+/// A comparison that ended unfinished with a worker still in the view, as
+/// one passed by a later start of itself, is asked again at the next
+/// notice from it or the next view, never at once; with one that left, it
+/// goes to the writers.
+#[test]
+fn a_comparison_that_ended_unfinished_is_asked_again() {
+    let mut w = of(5, 40);
+    assert_eq!(step(&mut w, Input::Missed(9, 0, vec![(1, 7)])), [behind(9)]);
+    assert_eq!(step(&mut w, Input::Ended(9)), [], "not at once");
+    assert_eq!(step(&mut w, Input::Missed(9, 0, vec![(1, 8)])), [behind(9)]);
+    assert_eq!(step(&mut w, Input::Ended(9)), []);
+    let same = w.trees.clone();
+    assert_eq!(step(&mut w, Input::View(same)), [behind(9)]);
+    // Once it ran to its end, the children in both trees are told.
+    let tells = step(&mut of(5, 40), Input::Had(vec![(1, 7), (1, 8)]));
+    assert_eq!(step(&mut w, Input::Caught(9)), tells);
+    // With a worker that left the view: the writer instead.
+    let mut w = of(5, 40);
+    step(&mut w, Input::Missed(9, 0, vec![(1, 7)]));
+    let salt = GroupSalt::derive(b"spread");
+    let view = View::new(1, (0..40).filter(|w| *w != 9));
+    w.trees = RotatedTrees::new(&salt, &view, |_| None);
+    assert_eq!(step(&mut w, Input::Ended(9)), [behind(1)]);
 }
 
 proptest! {

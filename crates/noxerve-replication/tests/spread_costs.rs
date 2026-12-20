@@ -81,6 +81,8 @@ struct Group {
     held: BTreeSet<usize>,
     /// The tree that each write left its writer in.
     tree_of: BTreeMap<u64, spread::Tree>,
+    /// The workers that each copy heard to be in the view.
+    entered: BTreeSet<(usize, u64)>,
 }
 
 impl Group {
@@ -106,6 +108,7 @@ impl Group {
             missed: 0,
             held: BTreeSet::new(),
             tree_of: BTreeMap::new(),
+            entered: BTreeSet::new(),
         }
     }
 
@@ -145,6 +148,18 @@ impl Group {
 
     /// Takes a step of a copy. Returns whether what it holds changed.
     fn copy(&mut self, at: usize, input: reconcile::Input<u64, Entry>) -> bool {
+        // Every worker is in the view, crashed ones too, as nobody knows
+        // yet: each copy hears so before it first deals with one.
+        let other = match &input {
+            reconcile::Input::Received(w, _) => Some(*w),
+            reconcile::Input::Compare { with, .. } => Some(*with),
+            _ => None,
+        };
+        if let Some(w) = other
+            && self.entered.insert((at, w))
+        {
+            self.copies[at].step(reconcile::Input::Entered(w), &mut Vec::new());
+        }
         let mut out = Vec::new();
         self.copies[at].step(input, &mut out);
         let mut changed = false;
@@ -156,7 +171,9 @@ impl Group {
                     with,
                     completed: true,
                 } => self.spread(at, spread::Input::Caught(with)),
-                reconcile::Output::Compared { .. } => {}
+                reconcile::Output::Compared { with, .. } => {
+                    self.spread(at, spread::Input::Ended(with));
+                }
                 o => panic!("{o:?}"),
             }
         }
@@ -239,7 +256,6 @@ impl Group {
             let live: Vec<usize> = (0..n).filter(|a| !self.crashed.contains(a)).collect();
             for a in live {
                 let b = (a + 1 + rng.index(n - 1)) % n;
-                self.copy(a, reconcile::Input::Round);
                 let compare = reconcile::Input::Compare {
                     with: b as u64,
                     range: Range::all(),
@@ -266,11 +282,17 @@ impl Group {
 
     /// Bytes sent per byte delivered, and the busiest worker against the
     /// mean.
+    /// Bytes sent per byte delivered to the workers that run, and what the
+    /// busiest sends against the mean of those that run: a crashed worker
+    /// sends nothing, and would lower the mean.
     fn costs(&self) -> (f64, f64) {
         let all = self.sent.iter().sum::<u64>() as f64;
-        let n = self.sent.len() as f64;
+        let live = (self.sent.len() - self.crashed.len()) as f64;
         let most = *self.sent.iter().max().unwrap() as f64;
-        (all / (self.written as f64 * (n - 1.0)), most * n / all)
+        (
+            all / (self.written as f64 * (live - 1.0)),
+            most * live / all,
+        )
     }
 }
 
@@ -444,6 +466,10 @@ fn a_crash_under_a_busy_writer_is_repaired_by_comparisons() {
              {:.1} on average; {rounds} rounds of comparisons, {bytes:.2} bytes per byte \
              delivered, the busiest {busiest:.2} times the mean in bytes",
             all as f64 / count as f64
+        );
+        assert!(
+            busiest <= 2.0,
+            "{n}: the busiest {busiest:.2} times the mean"
         );
     }
 }

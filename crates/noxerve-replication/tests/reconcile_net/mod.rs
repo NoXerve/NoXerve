@@ -146,7 +146,12 @@ pub fn carried<N, I>(message: &Message<N, I>) -> Vec<&(N, I)> {
 }
 
 impl Net {
-    pub fn add(&mut self, id: WorkerId, copy: Copy) {
+    /// Adds a copy: it and every other one are in each other's view.
+    pub fn add(&mut self, id: WorkerId, mut copy: Copy) {
+        for other in self.ids() {
+            copy.step(Input::Entered(other), &mut Vec::new());
+            self.step(other, Input::Entered(id));
+        }
         self.copies.insert(id, copy);
     }
 

@@ -101,6 +101,9 @@ impl Group {
                     self.lists[a as usize].digest(),
                     self.lists[b as usize].digest(),
                 );
+                // Each is in the other's view.
+                self.step(b, Input::Entered(a));
+                self.step(a, Input::Entered(b));
                 self.step(b, Input::Showed(a, of_a));
                 self.step(a, Input::Showed(b, of_b));
                 self.step(a, Input::Round);

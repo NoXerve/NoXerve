@@ -30,11 +30,12 @@ fn step(list: &mut List, input: Input) -> Vec<Output> {
     out
 }
 
-/// A list that holds members 1 to `n`.
+/// A list that holds members 1 to `n`, all in its view.
 fn list(n: u64) -> List {
     let mut list = List::founded(Limits::default(), PATIENCE);
     for id in 1..=n {
         step(&mut list, Input::Learned(update(id, 0, Status::Alive)));
+        step(&mut list, Input::Entered(id));
     }
     list
 }
@@ -81,8 +82,10 @@ fn it_asks_after_some_rounds_in_which_a_digest_differed() {
             if !step(&mut a, Input::Showed(from, digest)).is_empty() {
                 asked.push((round, from));
                 // It ends the exchange: a closed link would not, as the
-                // comparison is asked again once the link may open.
+                // comparison is asked again once the link may open. The
+                // member comes back at once, as a later start of itself.
                 step(&mut a, Input::Gone(from));
+                step(&mut a, Input::Entered(from));
             }
         }
         step(&mut a, Input::Round);
