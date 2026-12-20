@@ -132,11 +132,13 @@ jobs:
             --nocapture --test-threads 1 $tests
       - name: First sets, every order of three workers, and walks of four with cut links or a worker down
         if: ${{ matrix.check == 'first set' }}
-        # A seed of this night, and the states of each walk.
+        # A seed of this night, and the states of each walk. One walk at a
+        # time: several of ten million states at once take more memory than
+        # the runner has.
         run: |
           NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 )) NOXERVE_WALK_STATES=10000000 \
             cargo test --release --locked -p noxerve-runtime --lib first_set:: -- \
-            --nocapture --include-ignored --skip no_worker_down
+            --nocapture --include-ignored --skip no_worker_down --test-threads 1
       - name: First sets, every order with workers that go down
         if: ${{ matrix.check == 'first set downs' }}
         run: cargo test --release --locked -p noxerve-runtime --lib no_worker_down -- --nocapture --ignored
@@ -276,7 +278,8 @@ jobs:
     if: ${{ !inputs.repeat && needs.pick.outputs.sweep == 'true' }}
     name: Protocol checks (growth sweep, shard ${{ matrix.shard }} of 16)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The slowest shard took 25 minutes, its build included.
+    timeout-minutes: 38
     strategy:
       fail-fast: false
       matrix:
