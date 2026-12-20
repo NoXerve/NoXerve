@@ -128,7 +128,8 @@ jobs:
         run: cargo test --release --locked -p noxerve-runtime --lib no_worker_down -- --nocapture --ignored
       - name: One key with a loss of state as a worker joins or is down, every order
         if: ${{ matrix.check == 'lost set' }}
-        run: cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2
+        run: |
+          cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2
       - name: Groups that grow, 10,000 seeds of their cores, and 40 of whole workers that lose state
         if: ${{ matrix.check == 'growth' }}
         # Seeds of this night: day number × 10,000, and × 1,000.
