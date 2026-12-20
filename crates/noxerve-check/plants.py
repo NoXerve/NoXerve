@@ -158,6 +158,20 @@ PLANTS = {
             f"            .any(|r| r > round)\n            && !{on('older-pre-vote-replaces')}\n        {{",
         )
     ],
+    "keeps-a-let-go-epoch-it-is-told-of": [
+        (
+            HOLD,
+            "if let Some(token) = kept.filter(|_| fresh.is_none()) {",
+            f"if let Some(token) = kept.filter(|_| fresh.is_none() && !{on('keeps-a-let-go-epoch-it-is-told-of')}) {{",
+        )
+    ],
+    "keeps-a-let-go-epoch-named-to-a-later-one": [
+        (
+            HOLD,
+            "                        if token > Stamp::default()\n",
+            f"                        if !{on('keeps-a-let-go-epoch-named-to-a-later-one')} && token > Stamp::default()\n",
+        )
+    ],
     "makes-way-only-for-fresh": [
         (
             HOLD,
@@ -247,6 +261,8 @@ TESTS = {
     "releases-successors-epoch": "hold::tests::a_former_holder_never_releases_its_successors_epoch",
     "asks-a-refuser-once": "hold::tests::an_unconfirmed_holder_asks_again_also_those_that_refused",
     "heeds-older-refusal": "hold::tests::a_holder_ignores_a_refusal_of_its_own_older_confirm",
+    "keeps-a-let-go-epoch-it-is-told-of": "hold::tests::waits::a_candidate_releases_again_its_own_epoch_a_voter_kept",
+    "keeps-a-let-go-epoch-named-to-a-later-one": "hold::tests::waits::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
     "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",
@@ -257,7 +273,14 @@ TESTS = {
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
-SEEDED = ["ignores-claims", "ballot-without-operation", "largest-epoch-for-value"]
+SEEDED = [
+    "ignores-claims",
+    "ballot-without-operation",
+    "largest-epoch-for-value",
+    "older-pre-vote-replaces",
+    "keeps-a-let-go-epoch-it-is-told-of",
+    "keeps-a-let-go-epoch-named-to-a-later-one",
+]
 
 SWITCH = '''
 /// Whether the planted bug `name` is on: see crates/noxerve-check/plants.py.

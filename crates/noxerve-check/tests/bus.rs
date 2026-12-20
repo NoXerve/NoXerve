@@ -30,6 +30,21 @@ const ONCE: &[(&str, &str, &[u64])] = &[
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
         &[100797, 100802, 101146],
     ),
+    (
+        "older-pre-vote-replaces",
+        "a late copy of an older pre-vote took the newer one's place at a voter, and the candidate waited there for nothing",
+        &[20807153115, 20807153404, 20807157400],
+    ),
+    (
+        "keeps-a-let-go-epoch-it-is-told-of",
+        "a voter that took a handover after its release kept the epoch, and the candidate it named ignored it",
+        &[20807100193, 20807108751],
+    ),
+    (
+        "keeps-a-let-go-epoch-named-to-a-later-one",
+        "a voter that missed a release named its candidate to a later-ranked one, which it ignored",
+        &[20807105169],
+    ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
