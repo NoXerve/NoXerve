@@ -134,6 +134,7 @@ impl Mesh {
     /// Stops every round, listener and hold, without a word to the group.
     pub(super) fn halt(&self) {
         self.driver.stop();
+        self.state.end_catch_up();
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }

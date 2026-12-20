@@ -1573,14 +1573,32 @@ impl Worker {
 
     /// Whether this worker started without state (it joined the group, or
     /// it was a member before this start and has no data directory, or one
-    /// without its state) and has not caught up yet: until then its
-    /// replicas of keyed state with `linearizable` consistency answer
-    /// nothing. One that lost its state then recovers the replicas it held
-    /// before they answer, and a second worker of a replica set that loses
-    /// its state meanwhile exceeds the fault bound.
+    /// without its state) and catches up: until it has, its replicas of
+    /// keyed state with `linearizable` consistency answer nothing. One that
+    /// lost its state then recovers the replicas it held before they
+    /// answer, and a second worker of a replica set that loses its state
+    /// meanwhile exceeds the fault bound. False once it caught up, and once
+    /// this start ended before it did; [`caught_up`](Self::caught_up) tells
+    /// which.
     pub fn is_catching_up(&self) -> bool {
-        self.mesh()
-            .pins(crate::machines::pins::Pins::is_catching_up)
+        let mesh = self.mesh();
+        !mesh.state.catch_up_ended() && mesh.pins(crate::machines::pins::Pins::is_catching_up)
+    }
+
+    /// Waits until this worker no longer [catches
+    /// up](Self::is_catching_up), and says how that ended.
+    ///
+    /// `true`: it caught up, or it started with its state and had nothing
+    /// to catch up on; that comes at once.
+    ///
+    /// `false`: this start ended before it caught up. Another worker knows
+    /// a later start of this worker id ([`Event::Superseded`]), or this
+    /// start left or could not store what it learned. It takes no more
+    /// work and will not catch up. Shut it down and start the worker again
+    /// with its data directory: the next start takes a later incarnation
+    /// and catches up again.
+    pub async fn caught_up(&self) -> bool {
+        self.mesh().state.caught_up().await
     }
 
     /// How many register keys (each with its epoch counter) and holds of
