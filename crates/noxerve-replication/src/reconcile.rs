@@ -163,6 +163,11 @@ pub trait Item<N>: Clone + Debug + PartialEq {
     fn rank(&self) -> Option<u128> {
         None
     }
+
+    /// Whether its items have ranks: then [`Item::rank`] gives one for
+    /// each, and copies name items by rank. Without it no copy does, and a
+    /// message that names ranks is one that no copy sends.
+    const RANKED: bool = false;
 }
 
 /// The digest of a range of a content: see the module documentation.

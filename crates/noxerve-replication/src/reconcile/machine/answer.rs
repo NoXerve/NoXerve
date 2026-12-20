@@ -22,9 +22,12 @@ pub(super) fn above<I: Item<N>, N>(item: &I, theirs: Option<&u128>) -> bool {
 }
 
 impl<N: Name, I: Item<N>> Reconciler<N, I> {
-    /// The ranks of what it holds in `range`, if its items there have
-    /// ranks and the ranks take fewer bytes than the items.
+    /// The ranks of what it holds in `range`, if its items have ranks
+    /// ([`Item::RANKED`]) and the ranks take fewer bytes than the items.
     pub(super) fn ranks(&self, range: &Range<N>) -> Option<Vec<(N, u128)>> {
+        if !I::RANKED {
+            return None;
+        }
         let mut ranks = Vec::new();
         let (mut named, mut whole) = (0, 0);
         for (name, item) in self.content.iter(range) {

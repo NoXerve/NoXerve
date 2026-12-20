@@ -40,6 +40,8 @@ impl Item<u64> for Write {
         self.weight
     }
 
+    const RANKED: bool = true;
+
     fn rank(&self) -> Option<u128> {
         Some(u128::from(self.version) << 64 | u128::from(self.weight))
     }
@@ -73,6 +75,8 @@ impl Item<Long> for Write {
     fn weight(&self, name: &Long) -> u64 {
         name.weight() + self.weight
     }
+
+    const RANKED: bool = true;
 
     fn rank(&self) -> Option<u128> {
         Item::<u64>::rank(self)

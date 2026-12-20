@@ -147,3 +147,83 @@ fn a_joining_worker_takes_the_list() {
     assert_eq!(told[0].last(), Some(&Output::Whole));
     assert_eq!(a.digest(), b.digest());
 }
+
+/// Delivers every message between `lists`, member `i + 1` at place `i`,
+/// starting with `out` of member `from`, until none is under way. Returns
+/// what each tells.
+fn settle(lists: &mut [&mut List], from: WorkerId, out: Vec<Output>) -> Vec<Vec<Output>> {
+    let mut told = vec![Vec::new(); lists.len()];
+    let mut sent: VecDeque<(WorkerId, Output)> = out.into_iter().map(|o| (from, o)).collect();
+    while let Some((by, o)) = sent.pop_front() {
+        match o {
+            Output::Send(to, message) => {
+                let out = step(lists[to as usize - 1], Input::Received(by, message));
+                sent.extend(out.into_iter().map(|o| (to, o)));
+            }
+            o => told[by as usize - 1].push(o),
+        }
+    }
+    told
+}
+
+/// A member that every copy forgot does not come back alive from a list
+/// that is older than its verdict, of any incarnation up to it; only a
+/// newer incarnation brings it back, everywhere.
+#[test]
+fn a_forgotten_member_comes_back_only_with_a_newer_incarnation() {
+    for verdict in [Status::Dead, Status::Left] {
+        for k in 0..3 {
+            for j in 0..=k + 1 {
+                let (mut a, mut b, mut old) = (list(9), list(9), list(9));
+                for l in [&mut a, &mut b] {
+                    step(l, Input::Learned(update(7, k, verdict)));
+                    step(l, Input::Forgot(7));
+                    assert!(l.content().get(&7).is_some_and(|e| e.is_forgotten()));
+                }
+                step(&mut old, Input::Learned(update(7, j, Status::Alive)));
+                let back = j > k;
+                let out = step(&mut a, Input::Returned(3));
+                let mut told = settle(&mut [&mut a, &mut b, &mut old], 1, out);
+                let out = step(&mut b, Input::Returned(1));
+                let more = settle(&mut [&mut a, &mut b, &mut old], 2, out);
+                for (all, some) in told.iter_mut().zip(more) {
+                    all.extend(some);
+                }
+                for l in [&a, &b, &old] {
+                    let entry = l.content().get(&7).expect("member 7");
+                    assert_eq!(entry.state() == State::Alive, back, "{verdict:?} {k} {j}");
+                    assert_eq!(entry.is_forgotten(), !back);
+                }
+                assert_eq!(a.digest(), old.digest());
+                // The copies that forgot hear of it alive only if it is back.
+                let alive = told[..2].iter().flatten().any(|o| match o {
+                    Output::Heard(_, updates) => updates
+                        .iter()
+                        .any(|u| u.id == 7 && u.status == Status::Alive),
+                    _ => false,
+                });
+                assert_eq!(alive, back);
+            }
+        }
+    }
+}
+
+/// A member that returns while the copy asks another is asked once that
+/// exchange ended: the comparison waits, it is not lost.
+#[test]
+fn a_comparison_asked_while_busy_starts_once_free() {
+    let (mut a, mut b, mut c) = (list(30), list(31), list(32));
+    let first = step(&mut a, Input::Returned(2));
+    assert!(
+        matches!(first.as_slice(), [Output::Send(2, _)]),
+        "{first:?}"
+    );
+    assert_eq!(step(&mut a, Input::Returned(3)), []);
+    let told = settle(&mut [&mut a, &mut b, &mut c], 1, first);
+    assert_eq!(a.digest(), c.digest(), "it asked 3 after 2");
+    let heard = told[0].iter().map(|o| match o {
+        Output::Heard(from, updates) => (*from, updates[0].id),
+        o => panic!("{o:?}"),
+    });
+    assert_eq!(heard.collect::<Vec<_>>(), [(2, 31), (3, 32)]);
+}

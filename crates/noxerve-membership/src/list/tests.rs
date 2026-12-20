@@ -122,3 +122,38 @@ fn a_weight_is_about_the_encoded_size() {
         assert!(weight >= size && weight <= size + 40, "{weight} for {size}");
     }
 }
+
+proptest! {
+    /// Ranks order entries exactly as join does: of two entries, the one of
+    /// the larger rank wins, and equal entries have equal ranks. Two
+    /// different entries have one rank only if their fingerprints collide,
+    /// which no generated pair does; the exchange then sends them whole.
+    #[test]
+    fn ranks_order_entries_as_join_does(a in update(), b in update()) {
+        let (x, y) = (Entry::new(&a), Entry::new(&b));
+        let (rx, ry) = (x.rank().expect("a rank"), y.rank().expect("a rank"));
+        prop_assert_eq!(rx.cmp(&ry), x.cmp(&y));
+        prop_assert_eq!(joined(&x, &y).rank(), Some(rx.max(ry)));
+        prop_assert_eq!(rx == ry, x == y);
+    }
+
+    /// A tombstone wins over the entry it was, and loses to a newer
+    /// incarnation.
+    #[test]
+    fn a_tombstone_wins_over_what_it_forgets(a in update(), b in update()) {
+        let x = Entry::new(&a);
+        let Some(tombstone) = x.forgotten() else {
+            prop_assert_eq!(x.state(), State::Alive);
+            return Ok(());
+        };
+        prop_assert!(tombstone >= x);
+        prop_assert!(tombstone.is_forgotten());
+        let y = Entry::new(&b);
+        if y.incarnation() < x.incarnation() {
+            prop_assert_eq!(joined(&tombstone, &y), tombstone.clone());
+        }
+        if y.incarnation() > x.incarnation() {
+            prop_assert_eq!(joined(&tombstone, &y), y);
+        }
+    }
+}

@@ -6,18 +6,27 @@
 //!
 //! Names are worker ids. An [`Entry`] is an element of a chain: the larger
 //! incarnation wins; of one incarnation, left wins over dead, and dead over
-//! alive; and of two entries that differ in address or metadata alone, the
-//! one whose strings have the larger fingerprint (62 bits of their hash),
-//! and of equal fingerprints the one that is larger as a pair of strings and
-//! pairs. Members make no two such entries, and the last rules make the
-//! order total for any input. Its rank ([`Item::rank`]) is the incarnation,
-//! the state and the fingerprint: two entries that differ in their strings
-//! alone and share a fingerprint have one rank, and a comparison that names
-//! ranks does not tell them apart.
+//! alive; of one state, a tombstone (below) wins over the entry it was;
+//! and of two entries that differ in address or metadata alone, the one
+//! whose strings have the larger fingerprint (61 bits of their hash), and
+//! of equal fingerprints the one that is larger as a pair of strings and
+//! pairs. A member makes no two entries of one incarnation, as its entries
+//! are signed by it (planned); the last rules make the order total for any
+//! input. Its rank ([`Item::rank`]) is the incarnation, the state, whether
+//! it is a tombstone, and the fingerprint: two entries that differ in their
+//! strings alone and share a fingerprint have one rank, and the exchange
+//! then sends them whole, as their digests still differ.
 //!
-//! - **Digests count members that are alive.** A member that is dead or left
-//!   is forgotten by each copy at its own count. It still travels with a
-//!   range that differs, so that an old list can't bring it back.
+//! - **Digests count members that are alive.** Dead and left entries still
+//!   travel with a range that differs.
+//! - **A verdict is forgotten, its order kept.** A copy forgets a member that
+//!   is dead or left by keeping a **tombstone**: the entry without its
+//!   address and metadata, a few bytes. It wins over the entry it was, so
+//!   forgetting spreads by itself, and over every entry of the member with
+//!   an older incarnation: no list, however old, brings the member back
+//!   alive. Only a new incarnation does, which the member takes as it
+//!   refutes. Tombstones go when the worker id is removed for good by
+//!   agreement (planned).
 //! - **A suspicion is not in the list.** A suspected member is alive there;
 //!   gossip carries the suspicion, and its verdict enters the list.
 //!
@@ -96,7 +105,21 @@ impl Entry {
         self.state
     }
 
-    /// 62 bits of the hash of its strings.
+    /// The tombstone that it leaves once a copy forgets it, if it is dead or
+    /// left: the same entry without its address and metadata.
+    pub fn forgotten(&self) -> Option<Self> {
+        (self.state != State::Alive).then(|| Self {
+            about: Arc::new((String::new(), Meta::new())),
+            ..self.clone()
+        })
+    }
+
+    /// Whether it is a tombstone: dead or left, without strings.
+    pub fn is_forgotten(&self) -> bool {
+        self.state != State::Alive && self.about.0.is_empty() && self.about.1.is_empty()
+    }
+
+    /// 61 bits of the hash of its strings.
     fn fingerprint(&self) -> u64 {
         let mut h = blake3::Hasher::new_derive_key("noxerve 2026 member list strings");
         for s in self.strings() {
@@ -104,7 +127,7 @@ impl Entry {
             h.update(s.as_bytes());
         }
         let hash = *h.finalize().as_bytes();
-        u64::from_be_bytes(hash[..8].try_into().expect("8 of 32 bytes")) >> 2
+        u64::from_be_bytes(hash[..8].try_into().expect("8 of 32 bytes")) >> 3
     }
 
     /// Its strings: the address, then each key and value.
@@ -123,8 +146,8 @@ impl Ord for Entry {
             let fingerprints = self.fingerprint().cmp(&other.fingerprint());
             fingerprints.then_with(|| self.about.cmp(&other.about))
         };
-        (self.incarnation, self.state)
-            .cmp(&(other.incarnation, other.state))
+        (self.incarnation, self.state, self.is_forgotten())
+            .cmp(&(other.incarnation, other.state, other.is_forgotten()))
             .then_with(strings)
     }
 }
@@ -175,9 +198,13 @@ impl Item<WorkerId> for Entry {
         self.state == State::Alive
     }
 
+    const RANKED: bool = true;
+
     fn rank(&self) -> Option<u128> {
         let state = u128::from(self.state as u8) << 62;
-        Some(u128::from(self.incarnation) << 64 | state | u128::from(self.fingerprint()))
+        let forgotten = u128::from(self.is_forgotten()) << 61;
+        let fingerprint = u128::from(self.fingerprint());
+        Some(u128::from(self.incarnation) << 64 | state | forgotten | fingerprint)
     }
 }
 

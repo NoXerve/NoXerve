@@ -28,7 +28,8 @@ pub enum Input {
     /// This worker learned something of a member, or of itself, other than
     /// from a list: by gossip, or by its own verdict.
     Learned(Update),
-    /// This worker forgets a member that is dead or left.
+    /// This worker forgets a member that is dead or left: the list keeps its
+    /// tombstone.
     Forgot(WorkerId),
     /// A member entered the view.
     Entered(WorkerId),
@@ -138,11 +139,14 @@ impl List {
                 Output::Heard(from, updates.collect())
             }),
             // No part of this worker waits for a name of the list.
-            reconcile::Output::Covered(_) | reconcile::Output::Unavailable(_) => None,
+            reconcile::Output::Covered(_)
+            | reconcile::Output::Unavailable(_)
+            | reconcile::Output::Compared(_) => None,
         }));
     }
 
     /// Compares the whole list with that of `with`, which is known to differ.
+    /// The copy starts the comparison once it asks nothing else.
     fn ask(&mut self, with: WorkerId, out: &mut Vec<Output>) {
         self.differed = 0;
         let compare = reconcile::Input::Compare {
@@ -162,7 +166,12 @@ impl Machine for List {
         use reconcile::Input as To;
         match input {
             Input::Learned(u) => self.pass(None, To::Join(u.id, Entry::new(&u)), out),
-            Input::Forgot(id) => self.pass(None, To::Forget(id), out),
+            Input::Forgot(id) => {
+                let tombstone = self.copy.content().get(&id).and_then(Entry::forgotten);
+                if let Some(tombstone) = tombstone {
+                    self.pass(None, To::Join(id, tombstone), out);
+                }
+            }
             Input::Entered(id) => self.pass(None, To::Entered(id), out),
             Input::Gone(id) => self.pass(None, To::Left(id), out),
             Input::Returned(id) => self.ask(id, out),

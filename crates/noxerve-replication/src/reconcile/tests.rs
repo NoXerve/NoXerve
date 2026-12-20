@@ -300,7 +300,11 @@ fn a_copy_whose_sources_are_gone_says_what_it_may_lack() {
             .all(|o| !matches!(o, Output::MayLack(_)))
     );
     let out = step(&mut new, Input::Left(2));
-    let [Output::Send(3, Message::Question(asks))] = out.as_slice() else {
+    let [
+        Output::Compared(2),
+        Output::Send(3, Message::Question(asks)),
+    ] = out.as_slice()
+    else {
         panic!("{out:?}");
     };
     assert!(
@@ -318,7 +322,11 @@ fn a_copy_whose_sources_are_gone_says_what_it_may_lack() {
         .filter(|o| !matches!(o, Output::Changed(_)))
         .collect();
     let may_lack = Output::MayLack(Cause::Gone(vec![1, 2]));
-    assert_eq!(told, [&may_lack, &Output::Whole, &Output::Covered(1)]);
+    let ended = Output::Compared(3);
+    assert_eq!(
+        told,
+        [&may_lack, &Output::Whole, &ended, &Output::Covered(1)]
+    );
 }
 
 /// A copy that takes names from one that may lack items says so as well,
@@ -335,7 +343,11 @@ fn a_doubt_travels_with_the_names() {
     let mut new = Copy::joining(Limits::default());
     step(&mut new, Input::CatchUp(vec![4]));
     let out = step(&mut new, Input::Received(4, reply(Cover::MayLack)));
-    assert_eq!(out, [Output::MayLack(Cause::Source(4)), Output::Whole]);
+    let ended = Output::Compared(4);
+    assert_eq!(
+        out,
+        [Output::MayLack(Cause::Source(4)), Output::Whole, ended]
+    );
     assert_eq!(new.covers(&Range::one(5)), Cover::MayLack);
     let out = step(&mut new, Input::Received(1, reply(Cover::Yes)));
     assert_eq!(out, [Output::LacksNothing]);
@@ -511,14 +523,19 @@ fn a_write_that_only_lost_members_held_is_missing_without_a_doubt() {
     assert!(new.content().get(&5).is_none());
 }
 
-/// A copy compares with one other at a time, and an exchange that ends, also
-/// by a closed link, makes room for the next.
+/// A copy compares with one other at a time: a comparison asked meanwhile
+/// waits, and starts at the step that ends the exchange, also by a closed
+/// link. Two that wait for one worker become one.
 #[test]
 fn one_comparison_at_a_time() {
     let compare = |with, differs| Input::Compare {
         with,
         range: Range::all(),
         differs,
+    };
+    let asked = |out: &[Output<u64, Write>], to| match out {
+        [Output::Compared(_), Output::Send(w, Message::Question(_))] => *w == to,
+        _ => false,
     };
     let mut a = Copy::founded(Limits::default());
     assert_eq!(step(&mut a, compare(2, true)).len(), 1);
@@ -529,10 +546,11 @@ fn one_comparison_at_a_time() {
         body: Body::Equal,
         covers: Cover::Yes,
     };
-    step(&mut a, Input::Received(2, Message::Answer(vec![equal])));
-    assert_eq!(step(&mut a, compare(3, true)).len(), 1);
-    step(&mut a, Input::Closed(3));
-    assert_eq!(step(&mut a, compare(2, true)).len(), 1);
+    let out = step(&mut a, Input::Received(2, Message::Answer(vec![equal])));
+    assert!(asked(&out, 3), "{out:?}");
+    assert_eq!(step(&mut a, compare(2, true)), []);
+    let out = step(&mut a, Input::Closed(3));
+    assert!(asked(&out, 2), "{out:?}");
 }
 
 /// A worker that is cut off still reads what its copy covers.

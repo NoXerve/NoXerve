@@ -115,6 +115,8 @@ impl Item<u64> for Record {
         !self.dead
     }
 
+    const RANKED: bool = true;
+
     fn rank(&self) -> Option<u128> {
         let tail = u128::from(self.dead) << 1 | u128::from(self.blind);
         Some(u128::from(self.version) << 64 | tail)
@@ -383,7 +385,7 @@ impl ReconcileModel {
                 Output::Covered(name) => self.write(w, id, name),
                 // Every copy here follows the protocol.
                 Output::Broken(from) => panic!("{id} takes an answer of {from} for a bad one"),
-                Output::Unavailable(_) | Output::Whole => {}
+                Output::Unavailable(_) | Output::Whole | Output::Compared(_) => {}
             }
         }
     }

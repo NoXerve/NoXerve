@@ -2,6 +2,7 @@
 //! and what is dropped.
 
 use noxerve_placement::{GroupSalt, View};
+use std::collections::BTreeMap;
 
 use super::*;
 
@@ -120,22 +121,131 @@ fn only_writes_that_say_something_wait() {
     assert_eq!(queue.weight, 182, "neither says what the other does");
 }
 
-/// A link that is too slow gets nothing that waits, and its worker is to be
-/// compared with.
+/// A link that is too slow gets nothing that waits, and its worker is told
+/// that it missed the writes of their trees.
 #[test]
 fn a_queue_is_bounded() {
     let mut w = worker();
-    let mut behind = 0;
-    for name in 0..=100 {
-        let out = step(&mut w, Input::Own(name, flags(1)));
-        behind += out.iter().filter(|o| **o == Output::Behind(2)).count();
+    let mut missed = Vec::new();
+    // Writes of 91 B: the bound is passed once.
+    for name in 0..=FRAMES * 1000 / 91 + 20 {
+        for o in step(&mut w, Input::Own(name, flags(1))) {
+            if let Output::Missed(to, trees) = o {
+                missed.push((to, trees));
+            }
+        }
         assert!(w.waiting() <= (FRAMES + 1) * 1000);
     }
-    assert_eq!(behind, 1);
+    assert_eq!(missed.len(), 1);
+    let (to, trees) = &missed[0];
+    assert_eq!(*to, 2);
+    assert!(!trees.is_empty() && trees.iter().all(|(writer, _)| *writer == 1));
     // A new link to it takes what waits for the writer's next frame.
     let out = step(&mut w, Input::Closed(2));
-    assert!(matches!(out.as_slice(), [Output::Send(2, writes)] if writes.len() == 10));
+    assert!(matches!(out.as_slice(), [Output::Send(2, writes)] if !writes.is_empty()));
     assert_eq!(w.waiting(), 0);
     assert_eq!(step(&mut w, Input::Own(300, flags(1))), []);
     assert_eq!(step(&mut w, Input::Sent(2)).len(), 1);
+}
+
+/// Worker `me` of a group of `n`.
+fn of(me: WorkerId, n: u64) -> Worker {
+    let salt = GroupSalt::derive(b"spread");
+    let trees = RotatedTrees::new(&salt, &View::new(0, 0..n), |_| None);
+    Spreader::new(me, trees, 1000)
+}
+
+/// All that waits for the links of a worker is bounded together, however
+/// many children it has across trees: beyond it, the link with the most
+/// loses all of it, and is told the trees.
+#[test]
+fn what_waits_is_bounded_for_all_links() {
+    let n = 40;
+    let mut w = of(5, n);
+    let mut missed = 0;
+    for name in 0..20 * FRAMES * 10 {
+        let writer = name % n;
+        if writer == 5 {
+            continue;
+        }
+        let write = Write {
+            writer,
+            tree: name as u32,
+            name,
+            item: flags(1),
+        };
+        for o in step(&mut w, Input::New(write)) {
+            if let Output::Missed(_, trees) = o {
+                assert!(!trees.is_empty());
+                missed += 1;
+            }
+        }
+        assert!(w.waiting() <= FRAMES * 1000, "{}", w.waiting());
+    }
+    assert!(missed > 0);
+}
+
+/// A worker told that it missed writes compares with the teller, once more
+/// if it missed more meanwhile, and tells its own children in those trees
+/// once it caught up.
+#[test]
+fn what_was_missed_is_told_down_the_trees_once_caught_up() {
+    let n = 40;
+    let mut w = of(5, n);
+    let trees: Vec<Tree> = (0..30)
+        .map(|t| (t % n, t as u32))
+        .filter(|(w, _)| *w != 5)
+        .collect();
+    assert_eq!(
+        step(&mut w, Input::Missed(9, trees[..10].to_vec())),
+        [Output::Behind(9)]
+    );
+    assert_eq!(step(&mut w, Input::Missed(9, trees[10..].to_vec())), []);
+    // It missed more since the comparison began: one more.
+    assert_eq!(step(&mut w, Input::Caught(9)), [Output::Behind(9)]);
+    let mut told: BTreeMap<WorkerId, Vec<Tree>> = BTreeMap::new();
+    for o in step(&mut w, Input::Caught(9)) {
+        let Output::Missed(to, trees) = o else {
+            panic!("{o:?}");
+        };
+        assert!(told.insert(to, trees).is_none(), "one message per child");
+    }
+    for &(writer, tree) in &trees {
+        for child in w.trees.children(writer, u64::from(tree), 5) {
+            assert!(told[&child].contains(&(writer, tree)));
+        }
+    }
+    let all: usize = told.values().map(Vec::len).sum();
+    let expected: usize = trees
+        .iter()
+        .map(|&(writer, tree)| w.trees.children(writer, u64::from(tree), 5).len())
+        .sum();
+    assert_eq!(all, expected);
+    assert_eq!(step(&mut w, Input::Caught(9)), [], "told once");
+}
+
+/// Writes that came along a tree and that the copy held already came by an
+/// exchange: the worker sends them on to nobody, and tells its children in
+/// their trees that they may lack them.
+#[test]
+fn what_was_had_already_is_told_down_its_trees() {
+    let n = 40;
+    let mut w = of(5, n);
+    let trees: Vec<Tree> = (0..30u64)
+        .map(|t| (t % n, t as u32))
+        .filter(|(w, _)| *w != 5)
+        .collect();
+    let mut told: BTreeMap<WorkerId, Vec<Tree>> = BTreeMap::new();
+    for o in step(&mut w, Input::Had(trees.clone())) {
+        let Output::Missed(to, trees) = o else {
+            panic!("{o:?}");
+        };
+        assert!(told.insert(to, trees).is_none(), "one message per child");
+    }
+    for &(writer, tree) in &trees {
+        for child in w.trees.children(writer, u64::from(tree), 5) {
+            assert!(told[&child].contains(&(writer, tree)));
+        }
+    }
+    assert!(!told.is_empty());
 }

@@ -7,8 +7,10 @@
 //!
 //! A worker sends on its own writes ([`Input::Own`]), and a write that came
 //! along the tree if its copy changed by it ([`Input::New`]). It sends
-//! nothing on that its copy held already, and nothing that came by an
-//! exchange.
+//! nothing on that came by an exchange. A write that came along the tree
+//! and that its copy held already, exactly, came to it by an exchange too,
+//! as one tree brings a write to a worker once: it tells its children in
+//! that tree that they may lack it ([`Input::Had`]), and they compare.
 //!
 //! **One tree for each frame of a writer.** The writes that leave their
 //! writer in one frame share one tree, named in each of them: the tree of
@@ -31,20 +33,36 @@
 //! leaves at once. One for a busy link waits, and what waits leaves as the
 //! next frame when the last one has left, so a burst takes few frames and
 //! nothing waits for time. Of two writes of one name that wait, the lesser
-//! is dropped. More than [`FRAMES`] frames don't wait for one link: then all
-//! of it is dropped, and the copies have to be compared
-//! ([`Output::Behind`]). So a slow worker costs the others little memory.
+//! is dropped.
+//!
+//! **What waits is bounded,** for all links of a worker together: no more
+//! than [`FRAMES`] frames' worth, two for each child that a worker has in
+//! one tree at most. Beyond that, all that waits for the link with the most
+//! is dropped, so a slow link or a slow worker costs a constant memory,
+//! however many children it has across trees.
+//!
+//! **What was dropped is caught up along the same trees.** The worker
+//! tells the child of the link that it missed the writes of those trees
+//! ([`Output::Missed`]), a message of a few bytes beside the frames. The
+//! child compares its copy with the worker's ([`Output::Behind`]), again if
+//! it missed more meanwhile, and once that has ended ([`Input::Caught`])
+//! tells its own children in those trees, which compare with it. So the
+//! whole subtree below the link learns that it is behind, each worker
+//! compares once, with its parent, after the parent caught up, and no
+//! worker is asked by more than its children.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
-use noxerve_placement::fanout::rotated::RotatedTrees;
+use noxerve_placement::fanout::rotated::{INNER, RotatedTrees};
 
 use crate::reconcile::{Item, Name};
 
-/// How many frames of writes may wait for one link.
-pub const FRAMES: u64 = 4;
+/// How many frames of writes may wait for all links of a worker together:
+/// two for each child that it has in one tree at most, so that a frame
+/// passed on to all of them waits, with the one before it.
+pub const FRAMES: u64 = 2 * INNER as u64;
 
 /// One write on its way: who made it, its tree, and the name with its item.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -92,11 +110,24 @@ pub enum Input<N, I> {
     /// A write that came along the tree, and by which this worker's copy
     /// changed.
     New(Write<N, I>),
+    /// Writes of these trees came along them, and this worker's copy held
+    /// them already, exactly: it took them by an exchange, and its children
+    /// in those trees may lack them.
+    Had(Vec<Tree>),
     /// The last frame for this worker has left.
     Sent(WorkerId),
     /// The link to this worker closed, or the worker left the view.
     Closed(WorkerId),
+    /// This worker dropped writes of these trees that waited for this one:
+    /// this one and all below it in those trees miss them.
+    Missed(WorkerId, Vec<Tree>),
+    /// The comparison with this worker that [`Output::Behind`] asked for has
+    /// ended.
+    Caught(WorkerId),
 }
+
+/// A tree: its writer, and what turns it.
+pub type Tree = (WorkerId, u32);
 
 /// What it asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,8 +135,13 @@ pub enum Output<N, I> {
     /// Sends these writes to a worker, in one frame. [`Input::Sent`] says
     /// that it has left.
     Send(WorkerId, Vec<Write<N, I>>),
-    /// This worker missed writes that waited for it: its copy has to be
-    /// compared.
+    /// Tells this worker that it missed writes of these trees, which
+    /// waited for it and were dropped: [`Input::Missed`] there. A message of
+    /// its own, which waits for no frame.
+    Missed(WorkerId, Vec<Tree>),
+    /// This worker's copy misses writes that this other worker's holds: it
+    /// is to be compared with it, and [`Input::Caught`] given once that has
+    /// ended.
     Behind(WorkerId),
 }
 
@@ -197,6 +233,11 @@ pub struct Spreader<N, I> {
     own_weight: u64,
     /// The children that its last frame has not left for yet.
     unsent: Vec<WorkerId>,
+    /// Per worker whose copy this one's is compared with, the trees in which
+    /// it missed writes: its children in them are told once it caught up.
+    /// And whether it missed more since the comparison began, which then
+    /// takes another one.
+    catching: BTreeMap<WorkerId, (BTreeSet<Tree>, bool)>,
 }
 
 impl<N: Name, I: Item<N>> Spreader<N, I> {
@@ -210,6 +251,7 @@ impl<N: Name, I: Item<N>> Spreader<N, I> {
             own: Vec::new(),
             own_weight: 0,
             unsent: Vec::new(),
+            catching: BTreeMap::new(),
         }
     }
 
@@ -228,9 +270,33 @@ impl<N: Name, I: Item<N>> Spreader<N, I> {
         for write in writes {
             queue.push(write);
         }
-        if queue.weight > FRAMES * self.piece && queue.writes.len() > 1 {
-            *queue = Queue::new();
-            out.push(Output::Behind(to));
+        // Beyond the bound, the link with the most waiting loses all of it.
+        while self.waiting() > FRAMES * self.piece {
+            let waits = self.busy.iter().filter(|(_, q)| q.weight > 0);
+            let most = waits.max_by_key(|(w, q)| (q.weight, std::cmp::Reverse(**w)));
+            let Some(to) = most.map(|(w, _)| *w) else {
+                break;
+            };
+            let dropped = std::mem::replace(self.busy.get_mut(&to).expect("busy"), Queue::new());
+            let trees: BTreeSet<Tree> = dropped
+                .writes
+                .values()
+                .map(|w| (w.writer, w.tree))
+                .collect();
+            out.push(Output::Missed(to, trees.into_iter().collect()));
+        }
+    }
+
+    /// Tells the children in `trees` that they missed writes of them.
+    fn tell(&mut self, trees: BTreeSet<Tree>, out: &mut Vec<Output<N, I>>) {
+        let mut children: BTreeMap<WorkerId, Vec<Tree>> = BTreeMap::new();
+        for (writer, tree) in trees {
+            for child in self.trees.children(writer, u64::from(tree), self.me) {
+                children.entry(child).or_default().push((writer, tree));
+            }
+        }
+        for (child, trees) in children {
+            out.push(Output::Missed(child, trees));
         }
     }
 
@@ -319,6 +385,25 @@ impl<N: Name, I: Item<N>> Machine for Spreader<N, I> {
                 self.busy.remove(&to);
                 self.left(to, out);
             }
+            Input::Missed(from, trees) => {
+                if let Some((missed, again)) = self.catching.get_mut(&from) {
+                    missed.extend(trees);
+                    *again = true;
+                } else {
+                    self.catching
+                        .insert(from, (trees.into_iter().collect(), false));
+                    out.push(Output::Behind(from));
+                }
+            }
+            Input::Had(trees) => self.tell(trees.into_iter().collect(), out),
+            Input::Caught(from) => match self.catching.remove(&from) {
+                Some((missed, true)) => {
+                    self.catching.insert(from, (missed, false));
+                    out.push(Output::Behind(from));
+                }
+                Some((missed, false)) => self.tell(missed, out),
+                None => {}
+            },
         }
     }
 }

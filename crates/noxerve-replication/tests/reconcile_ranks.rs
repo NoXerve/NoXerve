@@ -170,6 +170,8 @@ impl Item<u64> for Tagged {
         80
     }
 
+    const RANKED: bool = true;
+
     fn rank(&self) -> Option<u128> {
         Some(u128::from(self.version) << 64 | u128::from(self.tag % 4))
     }

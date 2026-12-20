@@ -60,9 +60,11 @@ type Spread = spread::Write<u64, Entry>;
 enum Carried {
     Writes(Vec<Spread>),
     Compared(Message<u64, Entry>),
+    Missed(Vec<spread::Tree>),
 }
 
 struct Group {
+    trees: RotatedTrees,
     copies: Vec<Copy>,
     spreaders: Vec<Spreader<u64, Entry>>,
     links: Vec<(usize, usize, Carried)>,
@@ -73,16 +75,26 @@ struct Group {
     frames: u64,
     /// Bytes of writes that their writers made, for one copy each.
     written: u64,
-    behind: u64,
+    /// Messages that told a worker that it missed writes.
+    missed: u64,
+    /// Workers whose links take no frames of writes for now.
+    held: BTreeSet<usize>,
+    /// The tree that each write left its writer in.
+    tree_of: BTreeMap<u64, spread::Tree>,
 }
 
 impl Group {
     fn of(n: usize) -> Self {
+        Self::with_frames(n, Limits::default().piece)
+    }
+
+    /// A group whose frames of writes take at most `piece` bytes.
+    fn with_frames(n: usize, piece: u64) -> Self {
         let view = View::new(0, 0..n as u64);
         let trees = RotatedTrees::new(&GroupSalt::derive(b"spread"), &view, |_| None);
-        let piece = Limits::default().piece;
         let spreader = |me| Spreader::new(me, trees.clone(), piece);
         Self {
+            trees: trees.clone(),
             copies: vec![Copy::founded(Limits::default()); n],
             spreaders: (0..n as u64).map(spreader).collect(),
             links: Vec::new(),
@@ -91,7 +103,9 @@ impl Group {
             writes_sent: vec![0; n],
             frames: 0,
             written: 0,
-            behind: 0,
+            missed: 0,
+            held: BTreeSet::new(),
+            tree_of: BTreeMap::new(),
         }
     }
 
@@ -99,9 +113,13 @@ impl Group {
         let weight = match &carried {
             Carried::Writes(writes) => {
                 self.writes_sent[from] += writes.len() as u64;
+                for w in writes.iter().filter(|w| w.writer == from as u64) {
+                    self.tree_of.insert(w.name, (w.writer, w.tree));
+                }
                 spread::weight(writes)
             }
             Carried::Compared(message) => message.weight(),
+            Carried::Missed(trees) => spread::TREE * trees.len() as u64,
         };
         self.frames += 1;
         self.sent[from] += frame() + weight;
@@ -114,7 +132,18 @@ impl Group {
         for o in out {
             match o {
                 spread::Output::Send(to, writes) => self.send(at, to, Carried::Writes(writes)),
-                spread::Output::Behind(_) => self.behind += 1,
+                spread::Output::Missed(to, trees) => {
+                    self.missed += 1;
+                    self.send(at, to, Carried::Missed(trees));
+                }
+                spread::Output::Behind(from) => {
+                    let compare = reconcile::Input::Compare {
+                        with: from,
+                        range: Range::all(),
+                        differs: true,
+                    };
+                    self.copy(at, compare);
+                }
             }
         }
     }
@@ -128,6 +157,7 @@ impl Group {
             match o {
                 reconcile::Output::Send(to, m) => self.send(at, to, Carried::Compared(m)),
                 reconcile::Output::Changed(_) => changed = true,
+                reconcile::Output::Compared(with) => self.spread(at, spread::Input::Caught(with)),
                 o => panic!("{o:?}"),
             }
         }
@@ -144,16 +174,27 @@ impl Group {
     /// Delivers all that is under way. Returns whether there was anything.
     fn cross(&mut self) -> bool {
         let links = std::mem::take(&mut self.links);
-        let any = !links.is_empty();
+        let mut any = false;
         for (from, to, carried) in links {
             let gone = self.crashed.contains(&to);
+            if self.held.contains(&to) && matches!(carried, Carried::Writes(_)) {
+                self.links.push((from, to, carried));
+                continue;
+            }
+            any = true;
             match carried {
                 Carried::Writes(writes) => {
+                    let mut had = BTreeSet::new();
                     for write in writes.into_iter().filter(|_| !gone) {
                         let join = reconcile::Input::Join(write.name, write.item.clone());
                         if self.copy(to, join) {
                             self.spread(to, spread::Input::New(write));
+                        } else if self.copies[to].content().get(&write.name) == Some(&write.item) {
+                            had.insert((write.writer, write.tree));
                         }
+                    }
+                    if !had.is_empty() {
+                        self.spread(to, spread::Input::Had(had.into_iter().collect()));
                     }
                     self.spread(from, spread::Input::Sent(to as u64));
                 }
@@ -163,6 +204,10 @@ impl Group {
                 Carried::Compared(_) => {
                     self.copy(from, reconcile::Input::Closed(to as u64));
                 }
+                Carried::Missed(trees) if !gone => {
+                    self.spread(to, spread::Input::Missed(from as u64, trees));
+                }
+                Carried::Missed(_) => {}
             }
         }
         any
@@ -208,6 +253,18 @@ impl Group {
         rounds
     }
 
+    /// How many workers are below `w` in a tree.
+    fn below(&self, (writer, tree): spread::Tree, w: usize) -> usize {
+        let mut count = 0;
+        let mut next = vec![w as u64];
+        while let Some(at) = next.pop() {
+            let children = self.trees.children(writer, u64::from(tree), at);
+            count += children.len();
+            next.extend(children);
+        }
+        count
+    }
+
     /// Bytes sent per byte delivered, and the busiest worker against the
     /// mean.
     fn costs(&self) -> (f64, f64) {
@@ -231,10 +288,10 @@ fn report(what: &str, group: &Group, crossings: u64) -> (f64, f64) {
     let (bytes, busiest) = group.costs();
     println!(
         "{what}, {} workers: {crossings} crossings, {} frames, {bytes:.2} bytes per byte delivered, \
-         busiest {busiest:.2} times the mean, {} queues dropped",
+         busiest {busiest:.2} times the mean, {} told that they missed writes",
         group.copies.len(),
         group.frames,
-        group.behind
+        group.missed
     );
     (bytes, busiest)
 }
@@ -287,6 +344,11 @@ fn a_busy_writer_and_busy_groups_spread_evenly() {
                 let what = format!("{what} {weight} B");
                 let (bytes, busiest) = report(&what, &group, crossings);
                 assert_eq!(group.behind(), 0);
+                // Ten writes of 1 KiB at most arrive at a worker in a
+                // crossing, and it has at most 8 children in their trees:
+                // far less than FRAMES pieces wait, and nothing comes by an
+                // exchange.
+                assert_eq!(group.missed, 0);
                 assert!(bytes <= 2.0, "{bytes}");
                 // A lone writer sends one copy of each write, where the
                 // mean is n - 1 copies for n workers.
@@ -371,7 +433,11 @@ fn a_crash_under_a_busy_writer_is_repaired_by_comparisons() {
         };
         let most = (0..count).map(missed).max().unwrap();
         let all: usize = (0..count).map(missed).sum();
-        assert!(most <= n - 2, "{most} of {n}");
+        // Exactly the workers below it in the tree of each write.
+        for name in 0..count {
+            let below = group.below(group.tree_of[&name], child);
+            assert_eq!(missed(name), below, "write {name}");
+        }
         let rounds = group.repair(&mut rng);
         let (bytes, busiest) = group.costs();
         println!(
@@ -380,5 +446,40 @@ fn a_crash_under_a_busy_writer_is_repaired_by_comparisons() {
              delivered, the busiest {busiest:.2} times the mean in bytes",
             all as f64 / count as f64
         );
+    }
+}
+
+/// A worker that takes no frames for a while under a busy writer: what
+/// waits for it is dropped, and the whole subtree below it in the trees of
+/// the dropped writes catches up, each worker by comparing with its parent
+/// once the parent did, with no other comparison. Frames of one write each,
+/// so that each of its parents, one in each tree, passes the bound.
+#[test]
+fn a_slow_link_is_caught_up_down_its_subtree() {
+    for n in sizes().into_iter().filter(|n| *n > 3) {
+        let mut group = Group::with_frames(n, 1024);
+        group.write(0, 0, 1024);
+        // The child of the writer in the tree of its first frame.
+        let child = group.links[0].1;
+        group.held.insert(child);
+        let count = 3000;
+        for name in 1..count {
+            group.write(0, name, 1024);
+            if name % 10 == 9 {
+                group.cross();
+            }
+        }
+        group.run();
+        let missed = group.missed;
+        assert!(missed > 0, "the bound was passed");
+        group.held.clear();
+        let crossings = group.run();
+        let (bytes, busiest) = group.costs();
+        println!(
+            "a slow link below a busy writer, {n} workers: told {missed} times that writes were \
+             missed, all equal {crossings} crossings after the link took frames again, {bytes:.2} \
+             bytes per byte delivered, the busiest {busiest:.2} times the mean"
+        );
+        assert_eq!(group.behind(), 0, "{n}");
     }
 }
