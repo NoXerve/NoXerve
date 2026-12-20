@@ -4,7 +4,7 @@
 use noxerve_placement::WorkerId;
 
 use super::probe::{CHECKS, tries};
-use super::record::{First, Lost, Record, Suspicion};
+use super::record::{FRESH_ROUNDS, First, Lost, Record, Suspicion};
 use super::rumors::Class;
 use super::{Event, Membership, Outgoing, mix};
 use crate::wire::{Message, Status, Update};
@@ -167,7 +167,7 @@ impl Membership {
             return;
         };
         let accusers = self.accusers_of(s);
-        let due_now = s.due_now(n, accusers, &self.config);
+        let due_now = s.due_now(n, accusers, self.witnesses_of(s), &self.config);
         if due_now && !s.inherited && accusers >= self.config.confirmations_in(n) {
             self.confirm_dead(id);
             return;
@@ -209,7 +209,7 @@ impl Membership {
         due.sort_unstable();
         let mut witnesses: Vec<WorkerId> = Vec::new();
         for (_, id) in &due {
-            for &w in &self.suspects[id].witnesses {
+            for &w in self.suspects[id].witnesses.keys() {
                 let alive = |r: &Record| r.status == Status::Alive;
                 if !witnesses.contains(&w) && self.members.get(&w).is_some_and(alive) {
                     witnesses.push(w);
@@ -243,6 +243,20 @@ impl Membership {
         }
     }
 
+    /// The witnesses of a suspicion that count now: those in the view, not
+    /// suspected, and heard in the last [`FRESH_ROUNDS`] rounds. Evidence of
+    /// a member that left, or that went silent since, counts no more.
+    fn witnesses_of(&self, s: &Suspicion) -> usize {
+        let fresh = |(id, &r): (&WorkerId, &u64)| {
+            r + FRESH_ROUNDS >= self.round
+                && self
+                    .members
+                    .get(id)
+                    .is_some_and(|m| m.status == Status::Alive)
+        };
+        s.witnesses.iter().filter(|&w| fresh(w)).count()
+    }
+
     /// The accusers of a suspicion among its first members. One that left
     /// meanwhile cannot tell that it found the suspect since, and the
     /// suspect may not know a newcomer yet, and so not answer it.
@@ -267,7 +281,7 @@ impl Membership {
     pub(super) fn check(&self, id: WorkerId) -> Option<(usize, u64)> {
         let s = self.suspects.get(&id).filter(|s| s.checking)?;
         let n = self.len();
-        if s.due_now(n, self.accusers_of(s), &self.config) {
+        if s.due_now(n, self.accusers_of(s), self.witnesses_of(s), &self.config) {
             return Some((self.config.witnesses_in(n).max(1), u64::MAX));
         }
         let first = s.first?;

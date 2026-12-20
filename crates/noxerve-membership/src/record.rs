@@ -1,7 +1,7 @@
 //! What a member keeps about each other member: its record, a suspicion
 //! that stands against it, and its entry once it is lost.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
@@ -37,6 +37,11 @@ impl Record {
     }
 }
 
+/// How many of its own rounds back a member counts what it heard from a
+/// witness: those in which the witness spoke last, and the one before. A
+/// witness that went silent since, or that left, no longer counts.
+pub(super) const FRESH_ROUNDS: u64 = 2;
+
 /// A running suspicion: who accused, and the progress of the others while
 /// it stood.
 #[derive(Clone, Debug, Default)]
@@ -55,8 +60,10 @@ pub(super) struct Suspicion {
     pub(super) progress: u64,
     /// This round is already counted as progress.
     pub(super) counted: bool,
-    /// Distinct members those heartbeats came from, up to `witnesses`.
-    pub(super) witnesses: BTreeSet<WorkerId>,
+    /// Distinct members those heartbeats came from, up to `witnesses`,
+    /// with this member's round of the latest. One that has not been heard
+    /// for [`FRESH_ROUNDS`] is replaced by the next one heard.
+    pub(super) witnesses: BTreeMap<WorkerId, u64>,
     /// The verdict is due, but the suspicion is not confirmed in the view
     /// of now: this member is probing the suspect itself before it gives
     /// one.
@@ -106,8 +113,34 @@ impl Suspicion {
 
     /// Whether a verdict is due in the view of now, of `n` members, as if
     /// all of them were first members.
-    pub(super) fn due_now(&self, n: usize, accusers: usize, config: &Config) -> bool {
-        self.witnesses.len() >= config.witnesses_in(n) && self.waited_in(n, accusers, config)
+    pub(super) fn due_now(
+        &self,
+        n: usize,
+        accusers: usize,
+        witnesses: usize,
+        config: &Config,
+    ) -> bool {
+        witnesses >= config.witnesses_in(n) && self.waited_in(n, accusers, config)
+    }
+
+    /// Records that witness `from` was heard in round `round`: in place of
+    /// one that went silent, if there are `most` already.
+    pub(super) fn witnessed(&mut self, from: WorkerId, round: u64, most: usize) {
+        if let Some(r) = self.witnesses.get_mut(&from) {
+            *r = round;
+            return;
+        }
+        if self.witnesses.len() >= most {
+            let silent = self
+                .witnesses
+                .iter()
+                .filter(|&(_, &r)| r + FRESH_ROUNDS < round)
+                .min_by_key(|&(&id, &r)| (r, id))
+                .map(|(&id, _)| id);
+            let Some(silent) = silent else { return };
+            self.witnesses.remove(&silent);
+        }
+        self.witnesses.insert(from, round);
     }
 
     /// The suspect was heard from: the count starts again.

@@ -20,6 +20,9 @@ fn group(seed: u64, n: u64) -> Sim {
     sim
 }
 
+/// Rounds in which what a member said last still counts.
+const FRESH: u32 = 2;
+
 /// How a member goes.
 #[derive(Clone, Copy, Debug)]
 enum Goes {
@@ -54,6 +57,63 @@ fn convictions(
             _ => unreachable!(),
         })
         .collect()
+}
+
+/// Evidence counts only from members that are in the view now and still
+/// speak. A side that is a majority of a group of 5 to 7, cut off from the
+/// rest, loses one member, early or while it is about to give verdicts. If
+/// the side convicted nobody before, the members left convict nobody: a
+/// crash leaves the view as it was, and they are no majority of it; a
+/// departure makes it one smaller, and they convict only if they are a
+/// majority of that. Of a crash, they cannot know at once: what the member
+/// said in its last rounds still counts for [`FRESH`] rounds, and a
+/// verdict in that time is theirs to give.
+#[test]
+fn a_side_convicts_nobody_with_the_evidence_of_a_member_that_is_gone() {
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for (n, m) in [(5, 3), (6, 4), (7, 4)] {
+        let side: Vec<WorkerId> = (0..m).collect();
+        let far: Vec<WorkerId> = (m..n).collect();
+        let goner = m - 1;
+        let left = &side[..goner as usize];
+        for seed in 0..6 {
+            for after in [1, 3, 5, 6, 7, 8] {
+                for how in [Goes::Leaves, Goes::Crashes] {
+                    let mut sim = group(seed, n);
+                    sim.partition(&[&side]);
+                    let start = sim.records().len();
+                    sim.run_for(sim.round() * after);
+                    if !convictions(&sim, start, &side, &far).is_empty() {
+                        continue;
+                    }
+                    checked += 1;
+                    go(&mut sim, goner, how);
+                    let (view, grace) = match how {
+                        Goes::Leaves => (n - 1, 0),
+                        Goes::Crashes => (n, FRESH),
+                    };
+                    let since = sim.records().len();
+                    sim.run_for(sim.round() * grace);
+                    let late = sim.records().len();
+                    // A verdict in that time shrinks the view, which is
+                    // the members' right while they were a majority.
+                    if !convictions(&sim, since, left, &far).is_empty() {
+                        continue;
+                    }
+                    sim.run_for(sim.round() * 200);
+                    let found = convictions(&sim, late, left, &far);
+                    if !found.is_empty() && 2 * (m - 1) <= view {
+                        wrong.push(format!(
+                            "{n} members, side {m}, seed {seed}, {how:?} after {after}: {found:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 100, "{checked}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Never do both sides of a cut of 3 to 7 members each declare a member of

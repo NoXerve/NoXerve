@@ -574,6 +574,7 @@ impl Membership {
             }
         }
         let q = self.config.witnesses;
+        let round = self.round;
         for (&id, s) in &mut self.suspects {
             if id == from {
                 s.restart();
@@ -583,9 +584,7 @@ impl Membership {
                 s.progress += 1;
                 s.counted = true;
             }
-            if s.witnesses.len() < q {
-                s.witnesses.insert(from);
-            }
+            s.witnessed(from, round, q);
         }
         // A suspect that talks to this member hears of its suspicion.
         if let Some(r) = self.members.get(&from)
