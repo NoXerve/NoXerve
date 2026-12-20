@@ -648,7 +648,7 @@ The candidate rules of [protocol.md, section 9.5](protocol.md#95-replicated-stat
 | 19 | An unconfirmed holder asks again the voters it lacks, also those that refused | `asks-a-refuser-once` | `an_unconfirmed_holder_asks_again_also_those_that_refused` |
 | 20 | A holder stops on a newer epoch only from a certified announcement or a sink's refusal, not from a rival that never won | `stops-on-a-newer-token` | `a_rival_that_never_won_does_not_stop_the_holder` |
 
-Rules 2 and 10 to 14 each came from a seed of the simulation bus that found no holder after healing. Every planted bug above is planted again on every run of the protocol checks, and the run fails if its tests, model or seeds no longer find it.
+Rules 2, 3, 9 (its newer `highest`), 10, 11, 13 (the idle candidate) and 14 each came from a seed of the simulation bus that found no holder after healing. Every planted bug above is planted again on every run of the protocol checks, and the run fails if its tests, model or seeds no longer find it.
 
 ### Running a hold between workers
 
