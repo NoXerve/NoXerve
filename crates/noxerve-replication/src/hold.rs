@@ -1774,6 +1774,16 @@ impl HoldCandidate {
                 // missed its release keep such an epoch for it too.
                 let fresh =
                     kept.filter(|&t| !self.has_held(t) && self.let_go.is_none_or(|g| t > g));
+                if let Some(token) = kept.filter(|_| fresh.is_none()) {
+                    // A voter keeps for this candidate an epoch that it held
+                    // or let go already: the voter missed the release, or
+                    // took a handover of that epoch after the release came.
+                    // It keeps the epoch until it hears the release again,
+                    // and gives nobody else the hold meanwhile: the attempt
+                    // ends, releases it once more, and asks anew.
+                    self.stray = self.stray.max(Some(token));
+                    return self.fail_attempt(false);
+                }
                 if mine > 0
                     && mine + yes >= quorum
                     && let Some(token) = fresh
@@ -2013,6 +2023,24 @@ impl HoldCandidate {
                     State::PreVote { .. }
                         if claims && rank < self.rank && mine > Stamp::default() =>
                     {
+                        self.stray = self.stray.max(Some(mine));
+                        self.fail_attempt(false)
+                    }
+                    // A voter names this member to another as holder of an
+                    // epoch that it held or let go already: the voter missed
+                    // the release, or took a handover of that epoch after
+                    // the release came. Whatever the rank of the one that
+                    // tells, the voter gives nobody the hold until it hears
+                    // the release again: the attempt ends, releases it once
+                    // more, and asks anew.
+                    State::PreVote { .. }
+                        if token > Stamp::default()
+                            && (self.has_held(token)
+                                || self.let_go.is_some_and(|g| token <= g)) =>
+                    {
+                        if claims {
+                            self.claims.insert(from, (rank, version, incarnation));
+                        }
                         self.stray = self.stray.max(Some(mine));
                         self.fail_attempt(false)
                     }

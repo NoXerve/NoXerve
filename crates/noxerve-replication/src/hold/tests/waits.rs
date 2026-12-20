@@ -230,6 +230,73 @@ fn a_waiting_candidate_releases_again_an_epoch_a_voter_missed() {
     assert_eq!(w.holders().len(), 1);
 }
 
+/// A voter answers 20's new attempt that it keeps an epoch for 20, which
+/// 20 let go already: it missed the release, or took a handover of that
+/// epoch after the release came. 20 releases it there once more, and asks
+/// anew: otherwise that voter would give nobody else the hold.
+#[test]
+fn a_candidate_releases_again_its_own_epoch_a_voter_kept() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    let out = w.cands.get_mut(&20).unwrap().release();
+    w.run(20, out);
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    let Some(Output::Request(_, HoldRequest::PreVote { round, .. })) = c.resume().first().cloned()
+    else {
+        panic!("20 asks");
+    };
+    let answer = |refusal| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: held,
+    };
+    assert!(c.handle(1, sign(1, 20, answer(None))).is_empty());
+    let kept = Some(Refusal::Held { holder: 20 });
+    let out = c.handle(3, sign(3, 20, answer(kept)));
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
+        )),
+        "{out:?}"
+    );
+}
+
+/// A voter that missed 20's release names 20 to 30 as holder. 30 ranks
+/// after 20, which asks for the hold again: 20 releases that epoch there
+/// once more all the same, as that voter would otherwise give nobody the
+/// hold.
+#[test]
+fn a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    w.down.insert(3);
+    let out = w.cands.get_mut(&20).unwrap().release();
+    w.run(20, out);
+    w.down.clear();
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    assert!(!c.resume().is_empty());
+    let back = PeerMessage::Back {
+        rank: 2,
+        version: 0,
+        incarnation: 1,
+        token: held,
+        claims: true,
+    };
+    let out = c.handle_peer(30, back);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
+        )),
+        "{out:?}"
+    );
+}
+
 /// A voter names 20, and then grants the hold to 30, which asked of the
 /// others: the naming ends, and 20's pre-vote waits again. Once 30 is
 /// lost, the voter names a waiter again; still naming 20, it would name
