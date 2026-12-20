@@ -128,6 +128,15 @@ impl Bus {
             1 => self.member_up(id),
             _ => Some(self.admitter(id)),
         };
+        // Its data directory gives the start its universe and its mark of
+        // not having caught up before any admission: a start that waits
+        // for one grants as that mark says.
+        let skip = self.plant == Plant::SkipCatchUp;
+        let w = self.workers.get_mut(&id).expect("a worker");
+        let (stored, catching_up) = (w.stored.clone(), w.catching_up && !skip);
+        if let Some(p) = w.core.machine.pins.as_mut() {
+            p.restore(stored, catching_up);
+        }
         // Only a worker that runs admits: while the one it joins through is
         // down, it asks again, as a worker's join does.
         if let Some(b) = by.filter(|b| !self.workers[b].up) {
@@ -141,17 +150,12 @@ impl Bus {
             return;
         }
         let members = by.map(|by| self.workers[&by].pins().view());
-        let skip = self.plant == Plant::SkipCatchUp;
         let w = self.workers.get_mut(&id).expect("a worker");
         w.by = by;
         // As a worker's start does: its first view is complete only once it
         // knows of every member its admission listed.
         if let Some(members) = members.clone().filter(|_| !self.calling) {
             w.core.machine.view = Some(super::view_machine(id, w.incarnation, Some(members)));
-        }
-        let (stored, catching_up) = (w.stored.clone(), w.catching_up && !skip);
-        if let Some(p) = w.core.machine.pins.as_mut() {
-            p.restore(stored, catching_up);
         }
         if let Some(members) = members.clone() {
             self.input(id, Input::Pins(pins::Input::Seen(members)));
