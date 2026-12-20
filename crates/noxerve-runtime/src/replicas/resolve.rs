@@ -25,10 +25,6 @@ const AT_ONCE: usize = 16;
 const REPLACE: &str = "replace a worker that is gone for good by a worker with its peer key \
                        and an empty data directory";
 
-/// How many times a replica asks those that did not answer whether a set is
-/// the key's. The next request that names the set starts over.
-const ASK_AGAIN: u32 = 3;
-
 /// How the reading of what a register replica is to hold went.
 enum Read {
     Found(Box<RegisterDurable<Vec<u8>>>),
@@ -235,7 +231,7 @@ impl Replicas {
         // takes that in.
         let placed = self.placed_first(mesh, k, &replica);
         let started = register::Recovery::start(self.me, &replica, &placed, op_no);
-        self.read(mesh, k, op_no, started, None).await
+        self.read(mesh, k, op_no, started, false).await
     }
 
     /// The first set that placement gives key `k` over everyone this worker
@@ -264,7 +260,9 @@ impl Replicas {
     /// counts on.
     ///
     /// It may ask before the others took the set, so a request that comes in
-    /// while it asks makes it ask once more.
+    /// while it asks makes it ask once more. It asks until it can tell, or
+    /// until each member it waits for is out of the view; the next request
+    /// that names the set starts again then.
     pub(super) fn confirm(&self, mesh: &Arc<Mesh>, k: &RegisterKey, set: &[WorkerId]) {
         if !set.contains(&self.me) || !self.may_go_over(k) {
             return;
@@ -296,7 +294,7 @@ impl Replicas {
         }
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let started = register::Recovery::confirm(self.me, self.incarnation, set, op_no);
-        if let Read::Found(found) = self.read(mesh, k, op_no, started, Some(ASK_AGAIN)).await {
+        if let Read::Found(found) = self.read(mesh, k, op_no, started, true).await {
             self.settle(mesh, k, |r| {
                 if r.register.may_go_over() {
                     r.register.recover(&found);
@@ -512,15 +510,15 @@ impl Replicas {
     }
 
     /// Runs a recovery that started as operation `op_no` until it ends or is
-    /// stuck, or until it asked `again` times without ending, if that is
-    /// given.
+    /// stuck, or, if it `ends_on_view`, until each member it waits for is
+    /// out of the view.
     async fn read(
         &self,
         mesh: &Arc<Mesh>,
         k: &RegisterKey,
         op_no: u64,
         (mut recovery, out): (register::Recovery<Vec<u8>>, Outgoing<Vec<u8>>),
-        mut again: Option<u32>,
+        ends_on_view: bool,
     ) -> Read {
         let (tx, mut replies) = mpsc::unbounded_channel();
         self.operations
@@ -551,6 +549,14 @@ impl Replicas {
             if recovery.is_stuck() {
                 break Read::Stuck;
             }
+            let awaited: Vec<WorkerId> = match ends_on_view {
+                true => recovery.resend().into_iter().map(|(w, _)| w).collect(),
+                false => Vec::new(),
+            };
+            let gone = |members: &[WorkerId]| {
+                let out = |w: &WorkerId| !members.contains(w);
+                awaited.iter().all(out).then_some(())
+            };
             tokio::select! {
                 biased;
                 reply = replies.recv() => match reply {
@@ -560,11 +566,16 @@ impl Replicas {
                     }
                     None => break Read::Ended,
                 },
+                () = async {
+                    match ends_on_view {
+                        true => self.when_viewed(mesh, gone).await,
+                        false => std::future::pending().await,
+                    }
+                } => break Read::Ended,
                 on = mesh.ticks(RESEND_TICKS) => {
-                    if !on || again == Some(0) {
+                    if !on {
                         break Read::Ended;
                     }
-                    again = again.map(|n| n - 1);
                     let (named, placed) = self.named(mesh, k);
                     for (set, from) in named {
                         recovery.name(&set, &from, &placed);
@@ -628,8 +639,112 @@ impl Replicas {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use super::*;
     use crate::Worker;
     use crate::sim::World;
+    use crate::wire::{Frame, RegisterAnswer};
+
+    /// Starts the worker of `machine`, with one register `r`, joining
+    /// through `joins`.
+    async fn start(world: &World, machine: u64, joins: &[u64]) -> Worker {
+        let key = World::key(machine);
+        let home = world.home(machine, &key);
+        let mut builder = Worker::builder("org.example.strays")
+            .key(key)
+            .admit_any()
+            .listen(format!("quic://127.0.0.1:{machine}"))
+            .register("r")
+            .driver(home.driver());
+        for other in joins {
+            builder = builder.join(format!("quic://127.0.0.1:{other}"));
+        }
+        builder.start().await.expect("a start")
+    }
+
+    /// Waits, a minute of the world's time at most, until `holds`.
+    async fn until(world: &World, what: &str, holds: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if holds() {
+                return;
+            }
+            world.sleep(Duration::from_millis(100)).await;
+        }
+        panic!("not within a minute: {what}");
+    }
+
+    /// Pins the replica of `k` on `worker` to `set`, empty.
+    async fn pin(worker: &Worker, k: &RegisterKey, set: &[WorkerId]) {
+        let (mesh, me) = (worker.mesh(), worker.id());
+        let incarnation = mesh.state.incarnation;
+        let learned = RegisterReplica::learned(me, set, &[], false, incarnation);
+        mesh.state.settle(mesh, k, |r| r.register = learned).await;
+    }
+
+    /// Worker 3's replica of a key is pinned to a stray first set, of
+    /// workers 2 and 3, and holds nothing; workers 1 and 2 are pinned to
+    /// the three. Worker 3 asks them whether the key is on the three, and
+    /// their answers come only after some rounds: it waits for them, as
+    /// both stay in its view, and then goes over to the three.
+    #[test]
+    fn a_replica_that_confirms_a_set_waits_for_answers_that_come_late() {
+        let world = World::new(0);
+        world.run({
+            let world = world.clone();
+            async move {
+                let one = start(&world, 1, &[]).await;
+                let two = start(&world, 2, &[1]).await;
+                let three = start(&world, 3, &[1, 2]).await;
+                let all = [&one, &two, &three];
+                let whole = || {
+                    all.iter()
+                        .all(|w| w.peers().len() == 3 && !w.is_catching_up())
+                };
+                until(&world, "the three see each other", whole).await;
+                let k = ("r".to_string(), b"k".to_vec());
+                let mut three_of = all.map(|w| w.id()).to_vec();
+                three_of.sort_unstable();
+                let mut stray = vec![two.id(), three.id()];
+                stray.sort_unstable();
+                pin(&one, &k, &three_of).await;
+                pin(&two, &k, &three_of).await;
+                pin(&three, &k, &stray).await;
+
+                let held = Arc::new(AtomicBool::new(false));
+                world.hold({
+                    let held = held.clone();
+                    move |from, to, frame| {
+                        let record = matches!(
+                            frame,
+                            Frame::State(StateFrame {
+                                message: StateMessage::RegisterReply { reply, .. },
+                                ..
+                            }) if matches!(reply.answer, RegisterAnswer::Record { .. })
+                        );
+                        let holds = to == 3 && from != 3 && record;
+                        if holds {
+                            held.store(true, Ordering::Relaxed);
+                        }
+                        holds
+                    }
+                });
+                let mesh = three.mesh();
+                mesh.state.confirm(mesh, &k, &three_of);
+                until(&world, "an answer is held", || held.load(Ordering::Relaxed)).await;
+                world.sleep(Duration::from_secs(2)).await;
+                world.hold(|_, _, _| false);
+                world.pass(1, 3);
+                world.pass(2, 3);
+                let on = || mesh.state.replica_of("r", b"k").map(|r| r.set().to_vec());
+                until(&world, "worker 3 went over", || {
+                    on() == Some(three_of.clone())
+                })
+                .await;
+            }
+        });
+    }
 
     /// A replica pinned alone to a stray first set goes over to a set that
     /// grew, outside it, that an operation completed on: it names that set
