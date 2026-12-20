@@ -181,10 +181,46 @@ struct State {
     /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
     steps: Vec<Step>,
+    /// What ran in the last [`STILL_FOR`].
+    still: Still,
     /// The frames sent, and their bytes, by the machines at their ends.
     traffic: BTreeMap<(u64, u64), (u64, u64)>,
     /// Counts what the links carry and the storage writes.
     meter: meter::Meter,
+}
+
+/// How many tasks may run within [`STILL_FOR`] of the clock: many times
+/// more than any run needs. More is a loop that never waits, or waits less
+/// each time, which a test would never see the end of.
+const STILL: u64 = 2_000_000;
+const STILL_FOR: Duration = Duration::from_millis(1);
+
+/// What ran since the clock last moved by [`STILL_FOR`].
+#[derive(Default)]
+struct Still {
+    since: Duration,
+    runs: u64,
+    /// Past half of [`STILL`]: the runs by machine, and the last frames sent.
+    by: BTreeMap<u64, u64>,
+    sent: VecDeque<String>,
+}
+
+impl Still {
+    fn ran(&mut self, home: u64) {
+        self.runs += 1;
+        if self.runs > STILL / 2 {
+            *self.by.entry(home).or_default() += 1;
+        }
+    }
+
+    fn sent(&mut self, frame: &[u8]) {
+        if self.runs > STILL / 2 {
+            if self.sent.len() == 40 {
+                self.sent.pop_front();
+            }
+            self.sent.push_back(links::head_of(frame));
+        }
+    }
 }
 
 impl State {
@@ -267,6 +303,7 @@ impl World {
                 noise: Vec::new(),
                 rootless: Vec::new(),
                 steps: Vec::new(),
+                still: Still::default(),
                 traffic: BTreeMap::new(),
                 meter: meter::Meter::default(),
             }),
@@ -396,6 +433,12 @@ impl World {
             };
             let now = s.now.max(at);
             s.now = now;
+            if now >= s.still.since + STILL_FOR {
+                s.still = Still {
+                    since: now,
+                    ..Still::default()
+                };
+            }
             let later = s.waits.split_off(&(now, u64::MAX));
             let due = std::mem::replace(&mut s.waits, later);
             drop(s);
@@ -416,6 +459,16 @@ impl World {
         let Some(mut task) = s.tasks.remove(&id) else {
             return true;
         };
+        s.still.ran(task.home);
+        if s.still.runs > STILL {
+            let (now, still) = (s.now, std::mem::take(&mut s.still));
+            drop(s);
+            panic!(
+                "the clock stands still: {STILL} tasks ran from {:?} to {now:?} and go on; runs \
+                 by machine in the second half: {:?}; the last frames sent: {:#?}",
+                still.since, still.by, still.sent
+            );
+        }
         s.running = Some((id, task.home, false));
         let ran = Step::Ran(s.now, id, task.home);
         if !s.meter.lean {
