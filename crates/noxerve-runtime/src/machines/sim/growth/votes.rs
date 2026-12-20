@@ -57,6 +57,9 @@ pub(in crate::machines::sim) struct Vote {
     pinned: Vec<(u64, Vec<WorkerId>, BTreeSet<WorkerId>)>,
     /// The candidate's attempt under way, in one start.
     attempt: Option<Attempt>,
+    /// The founder started a second group, started again while others
+    /// were up (#171).
+    refounded: bool,
     /// Its program was told it cannot use the object while its own voter
     /// was still pinned to the set: the voter drops it on the same
     /// answers, and no person need force anything (rule 7).
@@ -64,6 +67,11 @@ pub(in crate::machines::sim) struct Vote {
 }
 
 impl Vote {
+    /// The founder starts a second group: see [`End::Refounded`].
+    pub(in crate::machines::sim) fn refound(&mut self) {
+        self.refounded = true;
+    }
+
     /// Whether the voter refuses to pin `set`.
     pub(in crate::machines::sim) fn refuses(&self, set: &Vec<WorkerId>) -> bool {
         self.refused.contains(set) && self.certified.as_ref() != Some(set)
@@ -88,6 +96,7 @@ impl Vote {
             back,
             late: self.late.clone(),
             pinned: self.pinned.clone(),
+            refounded: self.refounded,
             mistold: self.mistold.clone(),
             ..Self::default()
         }
@@ -154,6 +163,14 @@ pub(in crate::machines::sim) enum End {
     /// waits for a member that the group buried before it joined, which
     /// #172 closes. Only this shape.
     Known(String),
+    /// A worker never used it, and nothing tells why, in the one shape that
+    /// #171 and #167 close: the founder, started again while the others were
+    /// up in a group it could not see, started a second group (#171, which
+    /// starts a group once). Each untold worker is on one side of that
+    /// split: one whose view lacks the founder, or the founder, whose
+    /// attempt asks voters that are all outside its view and so waits with
+    /// no deadline (#167, which ends such an operation at once).
+    Refounded(String),
     /// A worker never used it, and nothing tells why.
     Untold(String),
     /// A program was told it cannot use the object until a person forces
@@ -671,7 +688,7 @@ impl Bus {
         // that only a stem set reconciles with the one others hold on.
         let told = |w: WorkerId| {
             let gone = self.gone.is_some_and(|g| w == g || self.waits_for(w, g));
-            gone || self.first_sets(w)
+            gone || self.catch_up_blocked(w) || self.first_sets(w)
         };
         let untold: Vec<_> = waiting.into_iter().filter(|&w| !told(w)).collect();
         // A first view held back by a member buried before the join, of
@@ -682,8 +699,23 @@ impl Bus {
             let unrecorded = view.map(|v| v.unrecorded()).unwrap_or_default();
             x.up && !x.pins().is_catching_up() && !x.pins().is_settled() && !unrecorded.is_empty()
         };
+        // The founder's second group (#171), and its attempt that asks
+        // voters all outside its view (#167).
+        let founder = &self.workers[&1];
+        let apart = |w: &WorkerId| {
+            let x = &self.workers[w];
+            let view = x.pins().view();
+            if *w != 1 {
+                return !view.contains(&1);
+            }
+            let set = (x.chosen.as_ref()).filter(|_| x.asking.0.is_empty());
+            let set = set.unwrap_or(&x.asking.0);
+            !set.is_empty() && set.iter().all(|m| *m == 1 || !view.contains(m))
+        };
         if untold.is_empty() {
             End::Told(what)
+        } else if founder.vote.refounded && untold.iter().all(apart) {
+            End::Refounded(format!("{what}, a second group of the founder {untold:?}"))
         } else if untold.iter().all(buried) {
             End::Known(format!("{what}, held back by a buried member {untold:?}"))
         } else {
@@ -693,8 +725,9 @@ impl Bus {
 
     /// Whether worker `id` asks a first set that so many of its voters
     /// refuse for good that the rest are no majority, while its own voter
-    /// refused it: its program is told (rule 7). Its own voter pinned to it
-    /// drops it on the same answers.
+    /// refused it, or while it is no voter of it and places it again: its
+    /// program is told (rule 7). Its own voter pinned to it drops it on the
+    /// same answers.
     fn first_sets(&self, id: WorkerId) -> bool {
         let w = &self.workers[&id];
         let set = &w.asking.0;
@@ -710,9 +743,14 @@ impl Bus {
         // Its own voter pinned to the set drops it on the same answers;
         // the planted bug tells all the same.
         let pinned = w.chosen.as_ref() == Some(set);
+        // A worker outside the set, whose voter never refuses it, is told
+        // once it places it again: the same refusals prove it dead.
+        let outside = !set.contains(&id)
+            && placed(self.salt, &w.pins().base(&[])) == *set
+            && self.plant != Plant::SilentNonVoter;
         let told = match self.plant {
             Plant::TellWhilePinned => pinned || w.vote.refused.contains(set),
-            _ => !pinned && w.vote.refuses(set),
+            _ => !pinned && (w.vote.refuses(set) || outside),
         };
         stuck && told
     }
