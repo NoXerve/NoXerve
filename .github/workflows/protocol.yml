@@ -58,7 +58,21 @@ jobs:
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "4"
-        run: cargo test --no-fail-fast --release --locked -p noxerve-check --test hold_model -- --nocapture
+        # One check at a time, each under a memory and a time limit, as
+        # the waits model's below.
+        run: |
+          cargo test --release --locked -p noxerve-check --test hold_model --no-run
+          ulimit -v 12000000
+          failed=0
+          for check in $(cargo test --release --locked -p noxerve-check --test hold_model -- --list --format terse 2>/dev/null | sed -n 's/: test$//p'); do
+            echo "::group::$check"
+            start=$(date +%s)
+            timeout 20m cargo test --release --locked -p noxerve-check --test hold_model -- \
+              --exact "$check" --nocapture --test-threads=1 || { echo "$check failed: $?"; failed=1; }
+            echo "$check: $(( $(date +%s) - start )) s"
+            echo "::endgroup::"
+          done
+          exit $failed
       - name: How an attempt for a hold ends, two faults
         if: ${{ matrix.check == 'model' }}
         env:
