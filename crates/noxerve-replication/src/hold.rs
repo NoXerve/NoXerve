@@ -623,6 +623,7 @@ impl HoldVoter {
     /// is a lifetime that is over.
     pub fn lifetime(&mut self, member: WorkerId, incarnation: Incarnation) {
         self.lifetimes.insert(member, incarnation);
+        self.waiting.forget_withdrawn(member, incarnation);
     }
 
     /// The member this voter granted the hold to, if it holds it still:

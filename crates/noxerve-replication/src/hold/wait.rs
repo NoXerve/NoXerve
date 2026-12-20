@@ -51,9 +51,24 @@ pub(super) struct Waiting {
     told: Option<WorkerId>,
     /// A waiter that a handover made the holder: it is told so.
     handed: Option<WorkerId>,
+    /// The newest round that each candidate withdrew: a pre-vote of that
+    /// round or an older one that comes after came late.
+    withdrawn: BTreeMap<WorkerId, RoundId>,
 }
 
 impl Waiting {
+    /// `member` runs `incarnation` now: what an older lifetime withdrew
+    /// is older than every round of this one.
+    pub(super) fn forget_withdrawn(&mut self, member: WorkerId, incarnation: super::Incarnation) {
+        if self
+            .withdrawn
+            .get(&member)
+            .is_some_and(|w| w.incarnation < incarnation)
+        {
+            self.withdrawn.remove(&member);
+        }
+    }
+
     /// A stored state: a member that the voter named holds now, or held
     /// and released, and is named no more. If another member came to hold
     /// with it, by a grant or a handover, the naming ends too: the pre-vote of the
@@ -176,6 +191,16 @@ impl HoldVoter {
         {
             return;
         }
+        // So did one of a round that the candidate withdrew already, or of
+        // an older one: it would wait here for an attempt that is over.
+        if self
+            .waiting
+            .withdrawn
+            .get(&from)
+            .is_some_and(|&w| w >= round)
+        {
+            return;
+        }
         if self.named() == Some(from) {
             self.waiting.named = None;
         }
@@ -215,6 +240,8 @@ impl HoldVoter {
     /// `from` withdrew at `round`: a pre-vote of that round or an older one
     /// waits no more, and one that named it names it no more.
     pub fn withdraw(&mut self, from: WorkerId, round: RoundId) {
+        let withdrawn = self.waiting.withdrawn.entry(from).or_insert(round);
+        *withdrawn = (*withdrawn).max(round);
         if self
             .waiting
             .open

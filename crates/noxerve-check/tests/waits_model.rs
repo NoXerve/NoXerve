@@ -315,6 +315,8 @@ fn missed() -> WaitsModel {
 ///   the place of the newer one at the voter;
 /// - `late-no-way-counts`: a late report that no way took a request puts
 ///   a voter out of reach for good, and nobody gets the hold;
+/// - `withdrawn-pre-vote-waits`: a late pre-vote of a round that the
+///   candidate withdrew waits at the voter all the same;
 /// - `answers-no-later-claim`: a candidate that told a member of an epoch
 ///   kept for it does not answer that member's own claim, and the member
 ///   keeps a newer epoch that a grant held back gave it.
@@ -330,6 +332,7 @@ fn a_planted_bug_is_found() {
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
         "answers-no-later-claim" => (delayed(), HOLDER),
+        "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
     };
     // Depth first: a search breadth first keeps every state of a level,

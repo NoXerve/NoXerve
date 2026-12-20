@@ -265,6 +265,13 @@ PLANTS = {
             "            {",
         )
     ],
+    "withdrawn-pre-vote-waits": [
+        (
+            WAIT,
+            "if self.waiting.withdrawn.get(&from).is_some_and(|&w| w >= round) {",
+            f"if !{on('withdrawn-pre-vote-waits')} && self.waiting.withdrawn.get(&from).is_some_and(|&w| w >= round) {{",
+        )
+    ],
     "answers-no-later-claim": [
         (
             HOLD,
@@ -350,6 +357,7 @@ MODELS = {
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
     "answers-no-later-claim": "waits_model",
+    "withdrawn-pre-vote-waits": "waits_model",
     "attempt-deadline": "hold_model",
     "keeps-an-asked-epoch": "hold_model",
     "asks-past-a-kept-epoch": "hold_model",
@@ -375,6 +383,7 @@ TESTS = {
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
     "tells-no-heard-member": "hold::tests::waits::a_named_member_that_is_heard_again_is_told_again",
+    "withdrawn-pre-vote-waits": "hold::tests::waits::a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere",
     "attempt-deadline": "hold::tests::votes::a_vote_counts_however_late_it_comes",
     "asks-waiters-again": "hold::tests::stall::a_waiting_candidate_sends_nothing_while_nothing_changes",
     "asks-past-a-kept-epoch": "hold::tests::votes::a_successor_behind_asks_for_the_epoch_kept_for_it_and_lets_it_go",

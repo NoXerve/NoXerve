@@ -442,3 +442,20 @@ fn a_named_member_that_is_heard_again_is_told_again() {
     assert_eq!(told(&c.holder_heard(20), 20), 1, "each time it is heard");
     assert!(c.holder_heard(30).is_empty(), "30 was not named");
 }
+
+/// 10 withdrew round 2, and a copy of its pre-vote of round 1 comes late,
+/// over a link that closed: it waits nowhere, as the attempt it belongs to
+/// is over.
+#[test]
+fn a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere() {
+    let mut v = held(None);
+    let request = pre_vote(2);
+    let reply = v.vote(10, &request).reply;
+    v.take_pre_vote(10, &request, &reply);
+    assert_eq!(v.waiting().collect::<Vec<_>>(), vec![10]);
+    v.withdraw(10, r(2));
+    let late = pre_vote(1);
+    let reply = v.vote(10, &late).reply;
+    v.take_pre_vote(10, &late, &reply);
+    assert_eq!(v.waiting().count(), 0);
+}
