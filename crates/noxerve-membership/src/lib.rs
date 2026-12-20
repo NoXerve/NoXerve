@@ -54,12 +54,12 @@
 //!   then other failure news, then the rest, least-sent first within each
 //!   class, so the gossip per message stays bounded however large the
 //!   cluster, a burst of joins cannot delay a suspicion, and a burst of
-//!   failures cannot delay a refutation. A raise of incarnation with the
-//!   same address and metadata is a refutation where the member is held
-//!   suspected or dead, or a suspicion or death of it was heard within one
-//!   suspicion period, and plain news elsewhere; a stale suspicion or death
-//!   of the same start sends the newer record first again, once for each
-//!   incarnation.
+//!   failures cannot delay a refutation. A raise of incarnation is a
+//!   refutation where the member is held suspected or dead, whatever its
+//!   metadata; where a suspicion or death of it was heard within one
+//!   suspicion period, a raise of the same start ([`START_KEY`]) is one too,
+//!   and plain news elsewhere. A stale suspicion or death of the same start
+//!   sends the newer record first again, once for each incarnation.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
 //!   `repair_rounds` rounds exchanges full lists with a peer; this is how a
@@ -166,7 +166,9 @@ use rumors::Rumors;
 pub use config::Config;
 pub use machine::Input;
 pub use rng::Rng;
-pub use wire::{CLUSTER_KEY, DecodeError, Message, Meta, Status, Update, decode, encode};
+pub use wire::{
+    CLUSTER_KEY, DecodeError, Message, Meta, START_KEY, Status, Update, decode, encode,
+};
 
 /// The metadata a worker announces for its node: the cluster of the node
 /// profile, under [`CLUSTER_KEY`]. Callers may add keys of their own.
@@ -216,8 +218,9 @@ pub enum Event {
     },
 }
 
-/// What a call produced: messages to send and events to handle.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a call produced: messages to send and events to handle. Two are
+/// equal when they send and report the same.
+#[derive(Clone, Debug, Default)]
 pub struct Output {
     /// Messages to send, in order.
     pub messages: Vec<Outgoing>,
@@ -228,6 +231,14 @@ pub struct Output {
     /// raises no event. For the simulator's measurements.
     pub(crate) suspicions: Vec<(WorkerId, u64)>,
 }
+
+impl PartialEq for Output {
+    fn eq(&self, other: &Self) -> bool {
+        self.messages == other.messages && self.events == other.events
+    }
+}
+
+impl Eq for Output {}
 
 /// A read-only look at one known member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,9 +331,9 @@ pub struct Membership {
     next_sync: u64,
     next_repair: u64,
     mismatch_since: Option<u64>,
-    /// Members this member heard suspected or declared dead, and the round
-    /// it last did: for one suspicion period, a raise of theirs is passed on
-    /// as a refutation.
+    /// Members this member heard suspected or declared dead, and the last
+    /// round of one suspicion period since it last did, taken when it did:
+    /// until then, a raise of theirs is passed on as a refutation.
     accused: BTreeMap<WorkerId, u64>,
     /// Members whose alive record this member sent ahead of failure news
     /// again on a stale accusation, and at which incarnation.

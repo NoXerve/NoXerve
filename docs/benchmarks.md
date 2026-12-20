@@ -584,7 +584,7 @@ Two more limits have no measurement yet: after a crash, no call fails that anoth
 
 <!-- end -->
 
-The scale checks of `noxerve-sim` keep two more known excesses, with one worker in eight starved and nobody joining (`--only joins`, and nightly `--only joins-starved` at 3,000 workers):
+The scale checks of `noxerve-sim` keep two more known excesses, with one worker in eight starved and nobody joining (`--only joins`; at 3,000 workers each night, with `--seed 201`):
 
 | What has to change | Promises it breaks today |
 |---|---|

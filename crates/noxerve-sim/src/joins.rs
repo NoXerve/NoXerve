@@ -468,11 +468,13 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
     // Declared dead while they ran, starved members included: they are
     // the ones accused. A regression guard at 3,000 members, held to one in
     // 200 of the members watched (15 a run): a chosen factor, not a bound
-    // derived from a cause. With a raise of incarnation ahead of failure
-    // news only where the member was held suspected, 27 to 34 a run (mean
-    // 31); since it also goes ahead where an accusation was heard, 2 to 10
-    // (mean 6.5), seeds 201 to 208. A known excess all the same, for the
-    // cause below. At 1,000, both stay at 2 or fewer.
+    // derived from a cause. Measured with `--seed` 201 to 208, simulator
+    // seeds 201,000 to 208,000: with a raise of incarnation ahead of
+    // failure news only where the member was held suspected, 27 to 34 a
+    // run (mean 31); since it also goes ahead where an accusation was
+    // heard, 2 to 10 (mean 6.5). The nightly checks run `--seed 201`: 27
+    // before, 2 since. A known excess all the same, for the cause below.
+    // At 1,000, both stay at 2 or fewer.
     let dead = sum[0] + sum[1];
     let limit = if n > 1_000 && n <= 3_000 {
         Limit::AtMost((watched / 200) as f64)

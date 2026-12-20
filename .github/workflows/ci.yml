@@ -393,7 +393,8 @@ jobs:
           - { only: heterogeneous, members: "2,000" }
           - { only: partition, members: "2,000" }
           - { only: crashes, members: "3,000" }
-          - { only: joins, members: "3,000" }
+          # A seed measured for the false deaths guard (crates/noxerve-sim/src/joins.rs).
+          - { only: joins, members: "3,000", flags: "--seed 201" }
           - { only: stress-starved, members: "5,000" }
           - { only: stress-lossy, members: "5,000" }
           - { only: stress-slowed, members: "5,000" }
