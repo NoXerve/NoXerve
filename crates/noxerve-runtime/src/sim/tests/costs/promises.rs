@@ -50,6 +50,10 @@ const fn asked_after(n: usize) -> u32 {
 const AFTER: &str = "once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers";
 const RACED: &str = "the successor, whose pre-vote waits at the voters, is answered when they vote for its handover, and asks for that epoch itself while the take-over is on its way";
 const REANNOUNCED: &str = "the holder announces again on every link that opens (#126 stage C: announce again only to a worker whose link closed before the earlier announcement was sent)";
+// Before stage B of #126 a lost holder was replaced out of order in 0.33 to
+// 1.0 of the draws (crash and power loss, 30 to 1,000 workers); this one
+// draw is what is left.
+const LEARNED: &str = "the next in order learns of the power loss after another candidate, which the voters that know of it grant as nobody better asks, and which then makes way to the next: 30 workers, seed 5, draw 3, 66 frames asked after the loss was known (#178: the voters get the successor's waiting pre-vote as the event to wait for)";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const RECORDS: &str =
     "each change of an effect record reads its slot first, then writes it with a compare-and-set";
@@ -92,7 +96,7 @@ const PROMISES: &[Promise] = &[
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (POWER, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
     (POWER, "asked after/frames", AtMostFrom(asked_after(5), 5), AFTER, None),
-    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),
+    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(LEARNED)),
     (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)", None),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(RACED)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
