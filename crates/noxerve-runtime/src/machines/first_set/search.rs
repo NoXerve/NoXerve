@@ -150,9 +150,12 @@ pub(super) fn search_from(
     found
 }
 
+/// The most steps of one walk: many times more than any needs.
+const LONGEST: usize = 2_000;
+
 /// Random walks from `first`, each until all is done or no step is left,
 /// until they have seen `states` states or found a split. One `seed` gives
-/// one set of walks.
+/// one set of walks. A walk [`LONGEST`] steps long fails.
 pub(super) fn walks(
     first: &World,
     rank: &'static [WorkerId],
@@ -175,6 +178,15 @@ pub(super) fn walks(
                 found.all_used = true;
                 break;
             }
+            // Every worker that is up gets on, or waits for one that is
+            // down for good with no step left to it: a walk ends.
+            let tail = way.len().saturating_sub(80);
+            assert!(
+                way.len() < LONGEST,
+                "seed {seed}: a walk does not end after {LONGEST} steps; its last ones: {:#?}, \
+                 the world: {w:#?}",
+                &way[tail..]
+            );
             let mut steps = w.steps(rules);
             if steps.is_empty() {
                 found.stuck.get_or_insert(way);
