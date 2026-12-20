@@ -54,6 +54,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: protocol
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Hold model, four faults
         if: ${{ matrix.check == 'model' }}
         env:
@@ -162,6 +163,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - env:
           REPEAT: ${{ inputs.repeat }}
           TIMES: ${{ inputs.times }}
