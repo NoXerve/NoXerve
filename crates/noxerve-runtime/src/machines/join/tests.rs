@@ -198,3 +198,46 @@ fn beyond_the_bound_a_worker_reports_that_anyone_may_admit_it() {
     );
     assert_eq!(out[..2], [Output::Drop(0), Output::Pause(0)]);
 }
+
+/// After a raise, an admission counts only once every request made before
+/// it has been answered or its link closed: another member may know a
+/// still later start, and its refusal raises the start again. A request
+/// that is late is waited for; its answer to the start before admits
+/// nothing.
+#[test]
+fn an_admission_after_a_raise_waits_for_the_requests_made_before() {
+    let raised = |at, count: u64| Input::Raised {
+        at,
+        incarnation: count << 32,
+    };
+    let joined = |out: &[Output]| out.iter().any(|o| matches!(o, Output::Joined(_)));
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    assert_eq!(
+        step(&mut join, Input::Start),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    // Address 0 knows a later start; address 1 has not answered yet.
+    let out = step(&mut join, raised(0, 2));
+    assert!(out.contains(&Output::Ask(0)) && !out.contains(&Output::Drop(1)));
+    assert!(!joined(&step(&mut join, Input::Admitted(0))));
+    assert!(!joined(&step(&mut join, Input::Late(1))));
+    // Address 1 knew a still later start: the admission of the start
+    // before counts for nothing.
+    let out = step(&mut join, raised(1, 3));
+    assert!(out.contains(&Output::Ask(0)) && out.contains(&Output::Ask(1)));
+    assert!(joined(&step(&mut join, Input::Admitted(1))));
+
+    // An answer to the start before admits nothing; a closed link ends
+    // the wait.
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    step(&mut join, Input::Start);
+    step(&mut join, raised(0, 2));
+    let out = step(&mut join, Input::Admitted(1));
+    assert!(!joined(&out) && out.contains(&Output::Drop(1)));
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    step(&mut join, Input::Start);
+    step(&mut join, raised(0, 2));
+    step(&mut join, Input::Admitted(0));
+    let out = step(&mut join, Input::Unanswered(1, "the link closed".into()));
+    assert!(out.contains(&Output::Joined(0)));
+}

@@ -253,6 +253,8 @@ enum Answer {
     Refused(wire::Refused),
     /// Nothing, or the link closed.
     None(String),
+    /// Nothing within [`ASK_TICKS`]; the request goes on.
+    Late,
 }
 
 /// What happened to the door.
@@ -307,7 +309,8 @@ struct Task {
     links: BTreeMap<u64, Taken>,
     /// The number of the next request or link.
     next: u64,
-    admitted: Option<Admitted>,
+    /// The admissions this start has, by address, until one counts.
+    admitted: BTreeMap<usize, Admitted>,
     refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
 }
@@ -349,7 +352,7 @@ impl Task {
             pauses: BTreeMap::new(),
             links: BTreeMap::new(),
             next: 0,
-            admitted: None,
+            admitted: BTreeMap::new(),
             refusals: BTreeMap::new(),
             outcome: Some(outcome),
         }
@@ -421,13 +424,13 @@ impl Task {
                 if self.asks.get(&at).is_none_or(|(n, _)| *n != number) {
                     return;
                 }
-                if !matches!(answer, Answer::Joining(..)) {
+                if !matches!(answer, Answer::Joining(..) | Answer::Late) {
                     self.asks.remove(&at);
                 }
                 let input = match answer {
                     Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
                     Answer::Admitted(admitted) => {
-                        self.admitted = Some(admitted);
+                        self.admitted.insert(at, admitted);
                         join::Input::Admitted(at)
                     }
                     Answer::Refused(refused) => match self.raise(&refused) {
@@ -443,6 +446,7 @@ impl Task {
                         }
                     },
                     Answer::None(why) => join::Input::Unanswered(at, why),
+                    Answer::Late => join::Input::Late(at),
                 };
                 self.step(input);
             }
@@ -513,7 +517,7 @@ impl Task {
                     }
                 }
                 join::Output::Joined(at) => {
-                    let admitted = self.admitted.take().expect("the answer");
+                    let admitted = self.admitted.remove(&at).expect("the answer");
                     self.ended(Some((self.config.addrs[at].clone(), admitted)));
                 }
                 join::Output::Found => self.ended(None),
@@ -739,10 +743,19 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
         Ok::<_, String>((conn, from, first))
     };
     let deadline = driver.after(ASK_TICKS);
-    let (conn, mut from, mut answer) = match driver.within(deadline, open).await {
-        Ok(Ok(first)) => first,
-        Ok(Err(why)) => return answered(Answer::None(why)),
-        Err(_) => return answered(Answer::None("no answer".into())),
+    let mut open = std::pin::pin!(open);
+    // Past the deadline the request goes on: whoever asked decides whether
+    // to wait for it.
+    let first = match driver.within(deadline, open.as_mut()).await {
+        Ok(first) => first,
+        Err(_) => {
+            answered(Answer::Late);
+            open.await
+        }
+    };
+    let (conn, mut from, mut answer) = match first {
+        Ok(first) => first,
+        Err(why) => return answered(Answer::None(why)),
     };
     while matches!(answer, Answer::Joining(..)) {
         answered(answer);
