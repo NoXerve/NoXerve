@@ -954,9 +954,7 @@ impl Bus {
                     return;
                 }
                 // The asker is in the universe before the answer is read.
-                if self.plant != Plant::ForgetAsker {
-                    self.input(to, Input::Pins(pins::Input::Asked(from)));
-                }
+                self.asked(to, from);
                 let w = &self.workers[&to];
                 // One that is not pinned names the set it learned of.
                 let learned = w.used.clone().or_else(|| w.named.clone());
