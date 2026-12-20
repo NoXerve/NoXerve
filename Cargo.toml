@@ -51,11 +51,21 @@ opt-level = 3
 [profile.dev.package.noxerve-membership]
 opt-level = 3
 
-[profile.dev.package.curve25519-dalek]
-opt-level = 3
-
 [profile.dev.package.blake3]
 opt-level = 3
 
 [profile.dev.package.stateright]
+opt-level = 3
+
+# Every vote for a hold is signed and checked. Unoptimized, the signature
+# code is many times slower on x86-64 than on ARM, and the simulations of
+# holds spent most of their time in it: on Windows, the runtime's unit tests
+# took 259 s with it unoptimized and 126 s optimized.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3

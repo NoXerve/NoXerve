@@ -15,12 +15,14 @@
 //! its start until the last one that it causes, so neither membership nor
 //! the messages that open a link are in it; those are in what an idle
 //! worker sends, and the count of open links goes with them. What it costs
-//! to replace a lost holder is in [`lost`].
+//! to replace a lost holder is in [`lost`], and what it costs a group to
+//! form, until it is quiet, in [`forms`].
 
 use serde_json::{Map, Value as Json, json};
 
 use super::*;
 
+mod forms;
 mod least;
 mod lost;
 mod promises;
@@ -347,11 +349,13 @@ impl Counted {
     }
 
     async fn blobs(&self) {
-        for (name, size) in [
-            ("blob, put of 4 KiB", 4 << 10),
-            ("blob, put of 1 MiB", 1 << 20),
+        // Who asks whom for a blob's chunks varies from one put to the
+        // next, so the small one runs as often as the other operations.
+        for (name, size, times) in [
+            ("blob, put of 4 KiB", 4 << 10, TIMES),
+            ("blob, put of 1 MiB", 1 << 20, 3),
         ] {
-            for n in 0..3u64 {
+            for n in 0..times {
                 let (home, w) = self.any();
                 let bytes: Vec<u8> = (0..size as u64)
                     .map(|i| (i * 31 + i / 251 + n) as u8)
@@ -538,21 +542,18 @@ fn costs_of(members: u64, seed: u64) -> Json {
             let now = group.world.now();
             eprintln!("{members} members, seed {seed}, {now:?}: {what}");
         };
-        for machine in 1..=members {
-            group.start(machine).await;
-            group.world.sleep(millis(50)).await;
-        }
-        group.whole().await;
-        told("whole");
+        let forms = group.forms(members).await;
+        told("counted the group until it is quiet");
         group.holds().await;
         told("counted the holds");
-        // Until the news of the voters is everywhere.
-        let rest = (60 + members / 4) as u32 * ROUND;
-        group.world.sleep(rest).await;
+        // At least a minute, then until no news is left to pass on.
+        group.world.sleep(60 * ROUND).await;
+        group.quiet().await;
         let idle = group.idle().await;
         told("counted the idle group");
         group.contend().await;
         // Until the hold is with the worker that ranks first.
+        let rest = (60 + members / 4) as u32 * ROUND;
         group.world.sleep(rest).await;
         let contested = group.idle().await;
         group.stop_contending().await;
@@ -567,6 +568,7 @@ fn costs_of(members: u64, seed: u64) -> Json {
         told("counted the losses of a holder");
         let mut costs = group.means();
         costs.extend(losses);
+        costs.insert(forms::FORMS.into(), forms);
         costs.insert(IDLE.into(), idle);
         costs.insert(CONTESTED.into(), contested);
         costs.insert(EFFECT_KEPT.into(), kept);
