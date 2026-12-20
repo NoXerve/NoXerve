@@ -1,11 +1,11 @@
 //! Model checks of candidates that wait for a hold, with Stateright, over
 //! the real candidate and voter.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use noxerve_check::waits_model::{WaitsModel, World};
+use noxerve_check::waits_model::{BOUND, WaitsModel, World};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum leads to a holder";
@@ -31,70 +31,45 @@ fn stall() -> WaitsModel {
     WaitsModel::new(&[(10, &[1]), (20, &[2]), (30, &[2, 3])])
 }
 
-/// The most of each count over the states seen, one candidate at a time:
-/// rounds and requests by kind (pre-vote, grant, confirm, release),
-/// withdrawals, messages to members, and second answers.
-#[derive(Debug, Default)]
-struct Most {
-    rounds: [u8; 4],
-    requests: [u8; 4],
-    withdraws: u8,
-    peers: u8,
-    second: u8,
-}
-
-impl Most {
-    fn take(&mut self, w: &World) {
-        for (c, by) in w.by.iter().enumerate() {
-            for k in 0..4 {
-                self.rounds[k] = self.rounds[k].max(by.rounds[k]);
-                self.requests[k] = self.requests[k].max(by.requests[k]);
-            }
-            self.withdraws = self.withdraws.max(by.withdraws);
-            self.peers = self.peers.max(by.peers);
-            self.second = self.second.max(w.second[c]);
-        }
-    }
-}
-
-/// Checks `m` to the end: no counterexample, and an example of each of
-/// `sometimes`. Returns the most messages a run sent.
+/// Checks `m` to the end: no counterexample, no run past the bound, and an
+/// example of each of `sometimes`. Returns the most messages a run sent.
 fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
     let start = Instant::now();
-    let most = Arc::new(AtomicU32::new(0));
-    let seen = most.clone();
-    let longest = Arc::new(std::sync::Mutex::new(None));
-    let keep = longest.clone();
-    let counts = Arc::new(std::sync::Mutex::new(Most::default()));
-    let count = counts.clone();
-    let c = (m.clone().checker().threads(threads()))
-        .visitor(move |p: Path<World, _>| {
-            count.lock().unwrap().take(p.last_state());
-            let sent = p.last_state().sent;
-            if seen.fetch_max(sent, Ordering::Relaxed) < sent {
-                *keep.lock().unwrap() = Some(p);
+    let mut checker = m.clone().checker().threads(threads());
+    // The path of the run that sent the most, at the cost of a path for
+    // every state.
+    let longest = Arc::new(Mutex::new(None::<Path<World, _>>));
+    if std::env::var("WAITS_MOST").is_ok() {
+        let keep = longest.clone();
+        checker = checker.visitor(move |p: Path<World, _>| {
+            let mut keep = keep.lock().unwrap();
+            if keep
+                .as_ref()
+                .is_none_or(|k| k.last_state().sent < p.last_state().sent)
+            {
+                *keep = Some(p);
             }
-        })
-        .finish_when(HasDiscoveries::AnyFailures)
+        });
+    }
+    let c = (checker.finish_when(HasDiscoveries::AnyFailures))
         // Depth first: it keeps the path it is on, not a whole level of
         // states, and stays within a runner's memory.
         .spawn_dfs()
         .join();
-    let most = most.load(Ordering::Relaxed);
-    if std::env::var("WAITS_MOST").is_ok()
-        && let Some(p) = longest.lock().unwrap().take()
-    {
+    if let Some(p) = longest.lock().unwrap().take() {
         for (state, action) in p.into_vec() {
             eprintln!("{}ACTION {action:?}", state.in_flight());
         }
     }
+    let seen = &m.seen;
+    let most = seen.sent.load(Ordering::Relaxed);
+    let over = seen.over.load(Ordering::Relaxed);
     eprintln!(
-        "{:?}: {} states ({} unique), at most {most} messages, {:.1?}; per candidate {:?}",
+        "{:?}: {} states ({} unique), {over} past the bound, at most {most} messages, {:.1?}; per candidate {seen:?}",
         m.reach,
         c.state_count(),
         c.unique_state_count(),
         start.elapsed(),
-        counts.lock().unwrap(),
     );
     for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST] {
         if let Some(path) = c.discovery(name) {
@@ -106,6 +81,10 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
             panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());
         }
     }
+    assert_eq!(
+        over, 0,
+        "{over} states past the bound of {BOUND} messages: the search stopped there, and the check is incomplete"
+    );
     for name in sometimes {
         assert!(c.discovery(name).is_some(), "never: {name}");
     }
@@ -201,39 +180,7 @@ fn waiting_candidates_make_way_within_the_bound() {
     for (reranks, sometimes) in [(0, ONCE), (1, BOTH)] {
         let mut m = WaitsModel::pattern(TWO_MAKE_WAY);
         m.reranks = reranks;
-        let start = Instant::now();
-        let most = Arc::new(AtomicU32::new(0));
-        let seen = most.clone();
-        let counts = Arc::new(std::sync::Mutex::new(Most::default()));
-        let count = counts.clone();
-        let c = (m.clone().checker().threads(threads()))
-            .visitor(move |p: Path<World, _>| {
-                count.lock().unwrap().take(p.last_state());
-                seen.fetch_max(p.last_state().sent, Ordering::Relaxed);
-            })
-            .finish_when(HasDiscoveries::AnyFailures)
-            .spawn_dfs()
-            .join();
-        eprintln!(
-            "{:?}, {reranks} turns of rank: {} states, at most {} messages, {:.1?}; per candidate {:?}",
-            m.reach,
-            c.unique_state_count(),
-            most.load(Ordering::Relaxed),
-            start.elapsed(),
-            counts.lock().unwrap(),
-        );
-        for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST] {
-            if let Some(path) = c.discovery(name) {
-                for (state, action) in path.clone().into_vec() {
-                    eprintln!("{}ACTION {action:?}", state.in_flight());
-                }
-                panic!("{name}: {:?}, {reranks} turns", m.reach);
-            }
-        }
-        let path = c
-            .discovery(sometimes)
-            .unwrap_or_else(|| panic!("never: {sometimes}"));
-        eprintln!("{sometimes}: {:#?}", path.into_actions());
+        holds(&m, &[sometimes]);
     }
 }
 

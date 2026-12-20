@@ -92,6 +92,8 @@
 //! voter is out of reach for a while and then back.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
@@ -258,6 +260,48 @@ pub enum Action {
     Arrive(WorkerId, WorkerId),
 }
 
+/// What a check saw over the states it explored: the states past the
+/// bound, and the most of each count.
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// States in which the members had sent more than [`BOUND`] messages:
+    /// the search goes no further from them, so a check that has any is
+    /// incomplete.
+    pub over: AtomicUsize,
+    /// The most messages a run sent.
+    pub sent: AtomicU32,
+    /// Per candidate, the most rounds of each kind: pre-vote, grant,
+    /// confirm, release.
+    pub rounds: [AtomicU8; 4],
+    /// Per candidate, the most requests of each kind.
+    pub requests: [AtomicU8; 4],
+    /// Per candidate, the most withdrawals.
+    pub withdraws: AtomicU8,
+    /// Per candidate, the most messages to other members.
+    pub peers: AtomicU8,
+    /// Per candidate, the most second answers of voters.
+    pub second: AtomicU8,
+}
+
+impl Seen {
+    fn take(&self, w: &World) {
+        let max = |a: &AtomicU8, v: u8| a.fetch_max(v, Ordering::Relaxed);
+        self.sent.fetch_max(w.sent, Ordering::Relaxed);
+        if w.sent > BOUND {
+            self.over.fetch_add(1, Ordering::Relaxed);
+        }
+        for (c, by) in w.by.iter().enumerate() {
+            for k in 0..4 {
+                max(&self.rounds[k], by.rounds[k]);
+                max(&self.requests[k], by.requests[k]);
+            }
+            max(&self.withdraws, by.withdraws);
+            max(&self.peers, by.peers);
+            max(&self.second, w.second[c]);
+        }
+    }
+}
+
 /// The model: which links are up, and how many heartbeats come.
 #[derive(Clone, Debug)]
 pub struct WaitsModel {
@@ -278,6 +322,8 @@ pub struct WaitsModel {
     /// How many grants may come late, after the links reported that no
     /// way took them.
     pub delays: u8,
+    /// What the check saw, shared by every copy of the model.
+    pub seen: Arc<Seen>,
 }
 
 impl WaitsModel {
@@ -295,6 +341,7 @@ impl WaitsModel {
             lates: 0,
             reopens: 0,
             delays: 0,
+            seen: Arc::default(),
         }
     }
 
@@ -314,6 +361,7 @@ impl WaitsModel {
             lates: 0,
             reopens: 0,
             delays: 0,
+            seen: Arc::default(),
         }
     }
 
@@ -499,8 +547,8 @@ impl WaitsModel {
     /// Whether nothing can happen in `w` any more.
     fn is_end(&self, w: &World) -> bool {
         let mut actions = Vec::new();
-        self.actions(w, &mut actions);
-        (actions.into_iter()).all(|a| self.next_state(w, a).is_none())
+        self.enabled(w, &mut actions);
+        (actions.into_iter()).all(|a| self.step(w, a).is_none())
     }
 }
 
@@ -571,6 +619,27 @@ impl Model for WaitsModel {
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        self.seen.take(w);
+        self.enabled(w, actions);
+    }
+
+    fn next_state(&self, before: &World, action: Action) -> Option<World> {
+        self.step(before, action)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        self.checked()
+    }
+}
+
+impl WaitsModel {
+    /// The actions that may come next in `w`. A run that passed the bound
+    /// goes no further: the property says so, and the check counts it as
+    /// incomplete.
+    fn enabled(&self, w: &World, actions: &mut Vec<Action>) {
+        if w.sent > BOUND {
+            return;
+        }
         actions.extend(w.links.keys().map(|&(from, to)| Action::Deliver(from, to)));
         for v in VOTERS {
             if !w.knows.contains(&v) {
@@ -612,7 +681,7 @@ impl Model for WaitsModel {
         actions.extend(w.delayed.keys().map(|&(c, v)| Action::Arrive(c, v)));
     }
 
-    fn next_state(&self, before: &World, action: Action) -> Option<World> {
+    fn step(&self, before: &World, action: Action) -> Option<World> {
         let mut w = before.clone();
         match action {
             Action::Deliver(from, to) => {
@@ -723,12 +792,7 @@ impl Model for WaitsModel {
         Some(w)
     }
 
-    /// A run that passed the bound goes no further: the property says so.
-    fn within_boundary(&self, w: &World) -> bool {
-        w.sent <= BOUND + 1
-    }
-
-    fn properties(&self) -> Vec<Property<Self>> {
+    fn checked(&self) -> Vec<Property<Self>> {
         vec![
             // Every step sends a message, or uses up one in flight or a
             // budget ([`World::left`]): the states form no cycle, and
@@ -740,7 +804,10 @@ impl Model for WaitsModel {
             Property::always(
                 "once the holder is dead, a candidate that reaches a quorum leads to a holder",
                 |m: &Self, w: &World| {
-                    !m.some_reaches() || !Self::holders(w).is_empty() || !m.is_end(w)
+                    w.sent > BOUND
+                        || !m.some_reaches()
+                        || !Self::holders(w).is_empty()
+                        || !m.is_end(w)
                 },
             ),
             Property::always("the messages stay within the bound", |_, w: &World| {
