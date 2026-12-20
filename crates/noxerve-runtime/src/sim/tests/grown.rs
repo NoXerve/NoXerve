@@ -6,9 +6,13 @@
 //! move nor the certificates that lead a sink to it: it has to get the moves
 //! first.
 
+use std::task::{Context, Poll, Waker};
+
 use super::*;
 use crate::hold::{Certificate, Fence, HoldError, HoldEvent, HoldRt, Token};
-use crate::wire::{Frame, HoldMessage, HoldMoveRequest};
+use crate::wire::{
+    Frame, HoldFrame, HoldMessage, HoldMoveRequest, HoldPeer, HoldToken, PinsMessage,
+};
 
 /// Whether the frame installs a move.
 fn installs(f: &Frame) -> bool {
@@ -215,6 +219,78 @@ fn a_holder_keeps_its_hold_while_voters_recover_one_by_one() {
                 assert!(!ended, "seed {seed}: {e:?}");
             }
             assert_eq!(hold.held(), Some(t), "seed {seed}");
+        });
+    }
+}
+
+/// Worker 4 joins a group of three, and worker 3's answer to its catch-up
+/// stays on its way. Worker 1 names to it a set that a move made, whose
+/// voters nobody reaches: worker 4 awaits the moves, and its candidate
+/// asks for nothing. Worker 3 goes down. The program is told at once that
+/// worker 4 cannot make an attempt, and for whom it waits.
+#[test]
+fn a_worker_that_awaits_moves_as_its_catch_up_waits_is_told() {
+    for seed in 1..=2 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for m in 1..=3 {
+                group.start(m).await;
+            }
+            group.whole().await;
+            group.caught_up().await;
+            let answers = |f: &Frame| matches!(f, Frame::Pins(PinsMessage::Answer { .. }));
+            group
+                .world
+                .hold(move |from, to, f| from == 3 && to == 4 && answers(f));
+            group.start(4).await;
+            let (four, three) = (group.worker(4).unwrap(), group.worker(3).unwrap().id());
+            let mesh = four.mesh().clone();
+            let waits = || mesh.pins(|p| p.awaited()) == [three] && four.peers().contains(&three);
+            group.until("worker 4's catch-up waits for 3", waits).await;
+            // A set grown from one, of workers that never were.
+            let set = vec![91, 92, 93];
+            let back = HoldPeer::Back {
+                rank: 0,
+                version: 0,
+                incarnation: 1,
+                token: HoldToken {
+                    epoch: 1,
+                    sequence: 0,
+                },
+                claims: false,
+            };
+            let message = HoldMessage::Peer {
+                voters: set.clone(),
+                from: vec![91],
+                message: back,
+            };
+            let frame = HoldFrame {
+                name: "lead".into(),
+                key: None,
+                message,
+            };
+            group
+                .worker(1)
+                .unwrap()
+                .mesh()
+                .send_hold(four.id(), frame, None);
+            let lead = group.lead(4);
+            let awaits = || lead.awaited_set().as_ref() == Some(&set);
+            group.until("worker 4 awaits the moves", awaits).await;
+            group.crash(3);
+            let blocked = || mesh.state.catch_up_blocked(&mesh) == [three];
+            group
+                .until("worker 4's catch-up waits for 3, down", blocked)
+                .await;
+            let hold = four.hold("lead").unwrap();
+            let mut attempt = std::pin::pin!(hold.try_acquire());
+            let now = attempt
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let told = matches!(now, Poll::Ready(Err(HoldError::CatchingUp)));
+            assert!(told, "seed {seed}: {now:?}");
+            assert_eq!(hold.waits_for(), [three], "seed {seed}");
         });
     }
 }

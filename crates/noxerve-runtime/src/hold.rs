@@ -426,10 +426,11 @@ pub enum HoldError {
     /// The voters refused this worker's attempt; the most telling reason.
     #[error("the voters refused: {:?}{}", .0, refusal_detail(*.0))]
     Refused(Refusal),
-    /// This worker cannot make an attempt: it has not caught up, and waits
-    /// for workers that are down, out of reach or wait for others
+    /// This worker cannot make an attempt: it knows no voter set, or awaits
+    /// the moves to the one it knows, and has not caught up; its catch-up
+    /// waits for workers that are down, out of reach or wait for others
     /// themselves, one of which may be the only one that knows the hold's
-    /// voters.
+    /// voters or their moves.
     /// [`Hold::waits_for`] names them; a person brings back those that are
     /// down, or replaces one gone for good by a worker with its peer key
     /// and an empty data directory.
@@ -614,7 +615,9 @@ impl Hold {
     /// The workers that this worker's catch-up waits for and that are down,
     /// while no attempt can be made for that: see [`HoldError::CatchingUp`].
     pub fn waits_for(&self) -> Vec<WorkerId> {
-        self.mesh.state.catch_up_blocked(&self.mesh)
+        let unsettled = self.rt.lock().unsettled;
+        let blocked = self.mesh.state.catch_up_blocked(&self.mesh);
+        blocked.into_iter().filter(|_| unsettled).collect()
     }
 
     /// This worker's voter's first set, and the one that others hold on or
@@ -1560,11 +1563,8 @@ impl HoldRt {
         } else if open && let Some((set, from)) = self.known_set(mesh, st) {
             self.learn_name(st, set, from);
         }
-        if st.awaits.is_some() {
-            return;
-        }
-        let ranked = self.ranked(mesh);
-        let open = open && (st.voters.is_none() || st.chosen);
+        let awaits = st.awaits.is_some();
+        let open = open && !awaits && (st.voters.is_none() || st.chosen);
         // Chosen on the `pins` state machine's events: once it settled, and
         // again as the universe grows, never on a count of rounds.
         if open && st.rechoose && st.contends() && mesh.pins(Pins::is_settled) {
@@ -1574,15 +1574,17 @@ impl HoldRt {
                 st.chosen = true;
             }
         }
-        let unsettled = st.voters.is_none() && !mesh.state.catch_up_blocked(mesh).is_empty();
+        // Knowing no set, or awaiting its moves, it waits for its catch-up.
+        let blocked = || !mesh.state.catch_up_blocked(mesh).is_empty();
+        let unsettled = (st.voters.is_none() || awaits) && blocked();
         if st.unsettled != unsettled {
             st.unsettled = unsettled;
             self.changed.notify_waiters();
         }
-        let Some(voters) = st.voters.clone() else {
+        let Some(voters) = st.voters.clone().filter(|_| !awaits) else {
             return;
         };
-        let rank = ranked.own() as u32;
+        let rank = self.ranked(mesh).own() as u32;
         // An attempt under way with another set gives its round up, as an
         // idle candidate does: none goes on asking a set no longer used.
         let other = st.cand_voters != voters;
