@@ -249,7 +249,8 @@ pub(crate) struct Replicas {
     #[cfg(test)]
     pub(crate) resent: AtomicU64,
     /// The requests that replicas without their state could not answer yet,
-    /// by key: the last of each worker that asked ([`answers`]).
+    /// by key: the last of each kind of each worker that asked
+    /// ([`answers`]).
     waiting: Mutex<BTreeMap<RegisterKey, Asked>>,
     /// The keys that are being resolved now.
     restoring: Mutex<BTreeSet<(String, Vec<u8>)>>,
@@ -261,8 +262,9 @@ pub(crate) struct Replicas {
     pub(crate) watches: Watches,
 }
 
-/// The last request of each worker that asked, and the set it named.
-type Asked = BTreeMap<WorkerId, (Vec<WorkerId>, Request<Vec<u8>>)>;
+/// The last request of each worker that asked, of each kind, and the set
+/// it named.
+type Asked = BTreeMap<(WorkerId, answers::Kept), (Vec<WorkerId>, Request<Vec<u8>>)>;
 
 /// What a start found for the `pins` state machine, until it is handed
 /// over ([`Replicas::take_restored`]).
