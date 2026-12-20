@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use noxerve_runtime::{Worker, WorkerBuilder, WorkerId};
+use noxerve_runtime::{Event, Worker, WorkerBuilder, WorkerId};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::net::{Net, Slot};
 
@@ -176,19 +177,43 @@ impl Cluster {
     }
 
     /// Waits until each worker in `members` sees exactly `members` in its
-    /// view.
+    /// view: it looks at each one's view again each time it changes.
     pub async fn until_views(&self, members: &[usize]) {
         let ids: Vec<WorkerId> = {
             let mut ids: Vec<WorkerId> = members.iter().map(|&i| self.id(i)).collect();
             ids.sort_unstable();
             ids
         };
-        eventually(&format!("views of {members:?}"), || {
-            members
-                .iter()
-                .all(|&i| self.up(i).is_some_and(|w| w.peers() == ids))
-        })
-        .await;
+        for &i in members {
+            let w = self.up(i).unwrap_or_else(|| panic!("worker {i} is down"));
+            let mut events = w.events();
+            let mut seen = w.peers();
+            while seen != ids {
+                seen = match events.recv().await {
+                    Ok(Event::ViewChanged(view) | Event::ViewComplete(view)) => {
+                        view.members().to_vec()
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => w.peers(),
+                    Err(RecvError::Closed) => {
+                        panic!("worker {i} stopped before it saw {members:?}")
+                    }
+                };
+            }
+        }
+    }
+
+    /// Waits until worker `i` caught up after a loss of its state
+    /// ([`Worker::caught_up`]). A start of it that another start passed
+    /// ends ([`Event::Superseded`]), as it may when the workers it joins
+    /// through know different earlier starts of it: it is started again,
+    /// with its data directory, as a program does.
+    pub async fn until_caught_up(&mut self, i: usize) {
+        while !self.worker(i).caught_up().await {
+            eprintln!("worker {i}: this start ended before it caught up; starting it again");
+            let w = self.workers[i].take().expect("the worker is up");
+            w.shutdown().await;
+            self.boot(i).await;
+        }
     }
 
     /// Waits until worker `i` knows it is cut off: it hears none of the

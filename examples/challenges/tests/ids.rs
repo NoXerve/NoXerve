@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use noxerve_example_challenges::cluster::{Cluster, eventually};
+use noxerve_example_challenges::cluster::Cluster;
 use noxerve_example_challenges::ids::{self, BlockIds, Id, LocalIds};
 
 const SERVICE: &str = "org.example.challenges.ids";
@@ -36,10 +36,7 @@ async fn ids_stay_unique_across_restarts() {
         c.crash(i).await;
         c.restart(i, keep).await;
         add_local(take(&c, i, keep));
-        eventually("the restarted worker to catch up", || {
-            !c.worker(i).is_catching_up()
-        })
-        .await;
+        c.until_caught_up(i).await;
     }
     c.until_views(&[0, 1, 2]).await;
 

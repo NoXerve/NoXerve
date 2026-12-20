@@ -210,6 +210,10 @@ pub(crate) struct Replicas {
     /// This worker lost the state of its counter replicas: each one
     /// recovers before it answers.
     amnesia: AtomicBool,
+    /// How this start's catch-up ended: `None` while it runs, `Some(true)`
+    /// once it caught up (or if it had none), `Some(false)` if the start
+    /// ended first.
+    caught_up: tokio::sync::watch::Sender<Option<bool>>,
     /// Held for reading from the check of a key's first set until it is
     /// stored; a listing waits for those under way.
     firsts: tokio::sync::RwLock<()>,
@@ -377,6 +381,7 @@ impl Replicas {
             fences: Mutex::new(BTreeMap::new()),
             fencing: Mutex::new(BTreeMap::new()),
             amnesia: AtomicBool::new(false),
+            caught_up: tokio::sync::watch::channel(Some(true)).0,
             firsts: tokio::sync::RwLock::new(()),
             unresolved: Mutex::new(BTreeSet::new()),
             restored_now: tokio::sync::watch::Sender::new(false),
@@ -441,7 +446,10 @@ impl Replicas {
             restored.unheard = wire::from_cbor(&bytes).map_err(invalid)?;
         }
         restored.universe.clone_from(&known);
-        restored.catching_up |= catching_up;
+        if catching_up {
+            restored.catching_up = true;
+            self.caught_up.send_replace(None);
+        }
         drop(restored);
         self.open_nearby(&root)?;
         let mut registers = self.registers.lock().expect("registers lock");
@@ -519,7 +527,7 @@ impl Replicas {
                 self.lost_state();
                 root.join(LOST).write(&[])?;
             }
-            self.restored.lock().expect("restored lock").catching_up = true;
+            self.begin_catch_up();
             root.join(CATCHING_UP).write(&[])?;
         }
         // The universe file marks the directory as used from now on, so a
@@ -638,7 +646,7 @@ impl Replicas {
     /// Marks this worker as one that started without state: it learns
     /// every key's pin before its register replicas answer.
     pub(crate) fn started_empty(&self) -> std::io::Result<()> {
-        self.restored.lock().expect("restored lock").catching_up = true;
+        self.begin_catch_up();
         // A list an earlier start stored stays.
         if let Some(root) = self.dir.get()
             && root.join(CATCHING_UP).read()?.is_none()
@@ -682,13 +690,21 @@ impl Replicas {
             pins::Output::Learned(listed) => {
                 let mesh = mesh.clone();
                 mesh.driver.clone().spawn(async move {
-                    if Replicas::take_listed(&mesh, listed).await {
-                        mesh.step_pins(pins::Input::Stored);
-                        mesh.state.resolve_all(&mesh);
-                        mesh.state.answer_waiting(&mesh, None);
-                        for hold in mesh.holds.values() {
-                            hold.answer_waiting(&mesh);
-                        }
+                    // One that could not store it catches up in a later
+                    // start.
+                    if !Replicas::take_listed(&mesh, listed).await {
+                        mesh.state.finish(false);
+                        return;
+                    }
+                    mesh.step_pins(pins::Input::Stored);
+                    if !mesh.state.finish(true) {
+                        // This start ended meanwhile.
+                        return;
+                    }
+                    mesh.state.resolve_all(&mesh);
+                    mesh.state.answer_waiting(&mesh, None);
+                    for hold in mesh.holds.values() {
+                        hold.answer_waiting(&mesh);
                     }
                 });
             }
@@ -804,6 +820,44 @@ impl Replicas {
     /// Whether this worker lost its state and has not caught up yet.
     pub(crate) fn is_amnesic(&self) -> bool {
         self.amnesia.load(Ordering::Relaxed)
+    }
+
+    /// This start catches up, before the `pins` machine's first step.
+    fn begin_catch_up(&self) {
+        self.restored.lock().expect("restored lock").catching_up = true;
+        self.caught_up.send_replace(None);
+    }
+
+    /// Whether this start's catch-up has ended without catching up: the
+    /// start ended first, or could not store what it learned.
+    pub(crate) fn catch_up_ended(&self) -> bool {
+        *self.caught_up.borrow() == Some(false)
+    }
+
+    /// This start ends: a catch-up that runs is over without catching up.
+    pub(crate) fn end_catch_up(&self) {
+        self.finish(false);
+    }
+
+    /// Ends the catch-up that runs: caught up or not. Only a catch-up that
+    /// runs ends, so one that ended stays as it ended. Returns whether it
+    /// ended here.
+    fn finish(&self, caught: bool) -> bool {
+        self.caught_up.send_if_modified(|c| {
+            let running = c.is_none();
+            if running {
+                *c = Some(caught);
+            }
+            running
+        })
+    }
+
+    /// Waits until this start's catch-up is over: whether the worker caught
+    /// up, or had nothing to catch up on.
+    pub(crate) async fn caught_up(&self) -> bool {
+        let mut over = self.caught_up.subscribe();
+        let caught = over.wait_for(Option::is_some).await;
+        caught.is_ok_and(|c| *c == Some(true))
     }
 
     /// Catches up after a start without state: asks every other worker of
@@ -2262,6 +2316,22 @@ fn undeclared(name: &str) -> Failure {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// A catch-up that the end of its start ended stays ended, also if it
+    /// would have caught up afterwards.
+    #[tokio::test]
+    async fn a_catch_up_that_ended_stays_ended() {
+        let replicas = Replicas::new(1, 1, BTreeMap::new());
+        assert!(replicas.caught_up().await);
+        replicas.lost_state();
+        replicas.started_empty().unwrap();
+        assert!(!replicas.catch_up_ended());
+        replicas.end_catch_up();
+        assert!(!replicas.finish(true));
+        assert!(replicas.catch_up_ended());
+        assert!(!replicas.caught_up().await);
+        assert!(replicas.is_amnesic());
+    }
 
     #[tokio::test]
     async fn a_failed_store_keeps_the_promise_and_sends_no_reply() {
