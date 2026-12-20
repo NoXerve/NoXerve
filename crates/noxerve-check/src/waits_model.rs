@@ -103,6 +103,18 @@ pub struct World {
     pub by: [Count; 3],
     /// Answers of voters to a pre-vote that waited, to each candidate.
     pub second: [u8; 3],
+    /// Probes left.
+    probes: u8,
+    /// Late pre-votes left.
+    lates: u8,
+    /// The rounds of the probes sent, by candidate.
+    probed: BTreeSet<(WorkerId, RoundId)>,
+    /// The newest pre-vote that is no probe, by candidate and voter, as
+    /// it came; and the one before it, which may come again late.
+    newest: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
+    older: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
+    /// Whether an older pre-vote came late.
+    pub came_late: bool,
 }
 
 /// What one candidate sent: rounds and requests of each kind (pre-vote,
@@ -172,6 +184,11 @@ pub enum Action {
     /// The voter misses the release that the candidate sent it next, as
     /// one that is down then: its link says so.
     Miss(WorkerId, WorkerId),
+    /// The candidate asks the voters whose keys it does not know for them.
+    Probe(WorkerId),
+    /// A copy of the candidate's older pre-vote, sent over a link that
+    /// closed, comes to the voter after the newer one.
+    Late(WorkerId, WorkerId),
 }
 
 /// The model: which links are up, and how many heartbeats come.
@@ -185,6 +202,10 @@ pub struct WaitsModel {
     pub reranks: u8,
     /// How many releases voters may miss.
     pub misses: u8,
+    /// How often candidates may probe for keys, at any moment.
+    pub probes: u8,
+    /// How many older pre-votes may come late.
+    pub lates: u8,
 }
 
 impl WaitsModel {
@@ -198,6 +219,8 @@ impl WaitsModel {
             beats: 0,
             reranks: 0,
             misses: 0,
+            probes: 0,
+            lates: 0,
         }
     }
 
@@ -213,6 +236,8 @@ impl WaitsModel {
             beats: 0,
             reranks: 0,
             misses: 0,
+            probes: 0,
+            lates: 0,
         }
     }
 
@@ -259,6 +284,12 @@ impl WaitsModel {
             let (to, msg) = match o {
                 Output::Request(to, r) => {
                     by.request(&r);
+                    if let HoldRequest::PreVote {
+                        round, probe: true, ..
+                    } = r
+                    {
+                        w.probed.insert((from, round));
+                    }
                     (to, Msg::Request(r))
                 }
                 Output::Peer(to, m) => {
@@ -299,6 +330,20 @@ impl WaitsModel {
                     let out = w.candidates[c].unreachable(to, request.round());
                     Self::outputs(w, c, out);
                     return;
+                }
+                if let HoldRequest::PreVote {
+                    round,
+                    probe: false,
+                    ..
+                } = request
+                {
+                    let newest = w.newest.get(&(from, to)).map(HoldRequest::round);
+                    if newest.is_none_or(|n| n < round) {
+                        let before = w.newest.insert((from, to), request.clone());
+                        if let Some(before) = before {
+                            w.older.insert((from, to), before);
+                        }
+                    }
                 }
                 let voter = &mut w.voters[v];
                 voter.lifetime(from, 1);
@@ -387,6 +432,12 @@ impl Model for WaitsModel {
             misses: self.misses,
             by: Default::default(),
             second: [0; 3],
+            probes: self.probes,
+            lates: self.lates,
+            probed: BTreeSet::new(),
+            newest: BTreeMap::new(),
+            older: BTreeMap::new(),
+            came_late: false,
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -419,6 +470,12 @@ impl Model for WaitsModel {
                 )
             });
             actions.extend(releases.map(|(&(from, to), _)| Action::Miss(from, to)));
+        }
+        if w.probes > 0 {
+            actions.extend(CANDIDATES.map(Action::Probe));
+        }
+        if w.lates > 0 {
+            actions.extend(w.older.keys().map(|&(c, v)| Action::Late(c, v)));
         }
     }
 
@@ -460,6 +517,28 @@ impl Model for WaitsModel {
                 let out = w.candidates[2].set_rank(a);
                 Self::outputs(&mut w, 2, out);
             }
+            Action::Probe(id) => {
+                let c = Self::index(id)?;
+                let out = w.candidates[c].probe();
+                if out.is_empty() {
+                    return None;
+                }
+                w.probes -= 1;
+                Self::outputs(&mut w, c, out);
+            }
+            Action::Late(from, to) => {
+                let request = w.older.remove(&(from, to))?;
+                w.lates -= 1;
+                w.came_late = true;
+                self.deliver(
+                    &mut w,
+                    Envelope {
+                        from,
+                        to,
+                        msg: Msg::Request(request),
+                    },
+                );
+            }
             Action::Heartbeat(id) => {
                 let c = Self::index(id)?;
                 w.beats[c] -= 1;
@@ -498,6 +577,27 @@ impl Model for WaitsModel {
                     })
                 },
             ),
+            Property::always(
+                "a voter names only a candidate that asked to wait",
+                |_, w: &World| {
+                    (VOTERS.iter().zip(&w.voters)).all(|(_, v)| {
+                        v.named().is_none_or(|n| {
+                            v.kept_round(n).is_none_or(|r| !w.probed.contains(&(n, r)))
+                        })
+                    })
+                },
+            ),
+            Property::always(
+                "a voter keeps the newest pre-vote of each candidate",
+                |_, w: &World| {
+                    w.newest.iter().all(|(&(c, v), newest)| {
+                        let v = VOTERS.iter().position(|&x| x == v).expect("a voter");
+                        let kept = w.voters[v].kept_round(c);
+                        kept.is_none_or(|r| r >= newest.round())
+                    })
+                },
+            ),
+            Property::sometimes("an older pre-vote comes late", |_, w: &World| w.came_late),
             Property::sometimes("a candidate holds", |_, w: &World| {
                 !Self::holders(w).is_empty()
             }),

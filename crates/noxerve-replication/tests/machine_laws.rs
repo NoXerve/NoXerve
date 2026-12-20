@@ -101,8 +101,13 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
         incarnation,
     });
     let request = prop_oneof![
-        (round.clone(), 0u64..3)
-            .prop_map(|(round, version)| HoldRequest::PreVote { round, version }),
+        (round.clone(), 0u64..3, any::<bool>()).prop_map(|(round, version, probe)| {
+            HoldRequest::PreVote {
+                round,
+                version,
+                probe,
+            }
+        }),
         (round.clone(), token.clone(), 0u64..3).prop_map(|(round, token, version)| {
             HoldRequest::Grant {
                 round,

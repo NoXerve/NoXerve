@@ -12,6 +12,9 @@ const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum
 const BOUNDED: &str = "the messages stay within the bound";
 const ONE: &str = "no two candidates hold at once";
 const NAMING: &str = "a voter names nobody while another member holds there";
+const ASKED: &str = "a voter names only a candidate that asked to wait";
+const NEWEST: &str = "a voter keeps the newest pre-vote of each candidate";
+const LATE: &str = "an older pre-vote comes late";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -52,9 +55,9 @@ impl Most {
     }
 }
 
-/// Checks `m` to the end: no counterexample. Returns the most messages a
-/// run sent.
-fn holds(m: &WaitsModel) -> u32 {
+/// Checks `m` to the end: no counterexample, and an example of each of
+/// `sometimes`. Returns the most messages a run sent.
+fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
     let start = Instant::now();
     let most = Arc::new(AtomicU32::new(0));
     let seen = most.clone();
@@ -89,7 +92,7 @@ fn holds(m: &WaitsModel) -> u32 {
         start.elapsed(),
         counts.lock().unwrap(),
     );
-    for name in [HOLDER, BOUNDED, ONE, NAMING] {
+    for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST] {
         if let Some(path) = c.discovery(name) {
             if std::env::var("WAITS_TRACE").is_ok() {
                 for (state, action) in path.clone().into_vec() {
@@ -99,6 +102,9 @@ fn holds(m: &WaitsModel) -> u32 {
             panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());
         }
     }
+    for name in sometimes {
+        assert!(c.discovery(name).is_some(), "never: {name}");
+    }
     most
 }
 
@@ -106,7 +112,40 @@ fn holds(m: &WaitsModel) -> u32 {
 /// the stall of the planted bug resolves.
 #[test]
 fn candidates_that_cannot_win_make_way() {
-    holds(&stall());
+    holds(&stall(), &[]);
+}
+
+/// A candidate probes the voters for their keys at any moment, also while
+/// its attempt waits: no voter keeps a probe waiting or names its
+/// candidate by it, and a probe takes the place of no waiting pre-vote.
+#[test]
+fn a_probe_waits_for_nothing() {
+    holds(&probing(), &[]);
+}
+
+/// The stall's reach, and one probe: 10 and 20, which reach one voter
+/// each and never ask, know no voter's key, and 30 knows none until its
+/// answers come.
+fn probing() -> WaitsModel {
+    let mut m = stall();
+    m.probes = 1;
+    m
+}
+
+/// A copy of an older pre-vote comes to a voter after the newer one: the
+/// voter keeps the newer one, waiting or named, and a candidate holds.
+/// 10 reaches voters 1 and 2, and 20 voters 2 and 3: when both win a
+/// voter's yes and race for the grant, the one that loses asks again.
+#[test]
+fn a_late_pre_vote_takes_no_newer_ones_place() {
+    holds(&late(), &[LATE]);
+}
+
+/// The model of [`a_late_pre_vote_takes_no_newer_ones_place`].
+fn late() -> WaitsModel {
+    let mut m = WaitsModel::pattern(0b0_0011_0011);
+    m.lates = 1;
+    m
 }
 
 /// A waiting candidate that voters name holder of an epoch kept for it
@@ -146,7 +185,7 @@ fn waiting_candidates_make_way_within_the_bound() {
             start.elapsed(),
             counts.lock().unwrap(),
         );
-        for name in [HOLDER, BOUNDED, ONE, NAMING] {
+        for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST] {
             if let Some(path) = c.discovery(name) {
                 for (state, action) in path.clone().into_vec() {
                     eprintln!("{}ACTION {action:?}", state.in_flight());
@@ -165,7 +204,7 @@ fn waiting_candidates_make_way_within_the_bound() {
 #[test]
 fn one_pattern() {
     if let Ok(bits) = std::env::var("NOXERVE_WAITS_BITS") {
-        holds(&WaitsModel::pattern(bits.parse().expect("bits")));
+        holds(&WaitsModel::pattern(bits.parse().expect("bits")), &[]);
     }
 }
 
@@ -180,7 +219,7 @@ fn every_reach_pattern() {
     // voters turns into one another.
     let most = (0..1u16 << 9)
         .filter(|&bits| bits == least_renaming(bits))
-        .map(|bits| holds(&WaitsModel::pattern(bits)))
+        .map(|bits| holds(&WaitsModel::pattern(bits), &[]))
         .max();
     eprintln!("at most {most:?} messages in any pattern");
 }
@@ -216,7 +255,7 @@ fn a_missed_release_is_released_again() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
         return;
     }
-    holds(&missed());
+    holds(&missed(), &[]);
 }
 
 /// The model of [`a_missed_release_is_released_again`].
@@ -232,7 +271,11 @@ fn missed() -> WaitsModel {
 /// - `names-past-a-grant`: a voter keeps naming a member after another
 ///   came to hold there;
 /// - `makes-way-only-for-fresh`: a voter that missed a release keeps the
-///   epoch for good, and nobody gets the hold.
+///   epoch for good, and nobody gets the hold;
+/// - `probe-kept-waiting`: a voter keeps a probe waiting, and names the
+///   candidate that only asked for its key;
+/// - `older-pre-vote-replaces`: an older pre-vote that comes late takes
+///   the place of the newer one at the voter.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
@@ -241,6 +284,8 @@ fn a_planted_bug_is_found() {
         "keeps-waiting" => (stall(), HOLDER),
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
         "makes-way-only-for-fresh" => (missed(), HOLDER),
+        "probe-kept-waiting" => (probing(), ASKED),
+        "older-pre-vote-replaces" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
     };
     let finish = HasDiscoveries::AnyOf([property].into());

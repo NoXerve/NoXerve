@@ -1094,6 +1094,10 @@ pub enum HoldRequest {
         round: HoldRound,
         /// The candidate's state version.
         version: u64,
+        /// The candidate only asks for the voter's key: the pre-vote waits
+        /// nowhere. Absent when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        probe: bool,
     },
     /// "Grant me the hold under this token."
     Grant {

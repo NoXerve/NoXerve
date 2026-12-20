@@ -214,6 +214,9 @@ pub enum HoldRequest {
         round: RoundId,
         /// The candidate's state version.
         version: u64,
+        /// The candidate only asks for the voter's key: the pre-vote waits
+        /// nowhere, and the voter names nobody by it.
+        probe: bool,
     },
     /// "Grant me the hold under this token."
     Grant {
@@ -742,7 +745,7 @@ impl HoldVoter {
     pub fn vote(&self, from: WorkerId, request: &HoldRequest) -> Vote {
         let d = self.durable;
         match *request {
-            HoldRequest::PreVote { round, version } => {
+            HoldRequest::PreVote { round, version, .. } => {
                 // A voter that named a better-ranked member waits for it.
                 let named = self
                     .named()
@@ -1014,6 +1017,8 @@ pub struct HoldCandidate {
     /// The newest token it released or gave up: a handover of this token
     /// or an older one, arriving late, is not taken.
     let_go: Option<Stamp>,
+    /// The round of the last probe for voters' keys.
+    probed: Option<RoundId>,
     /// The handover under way answers a `back`.
     answers_back: bool,
     /// While holding: the members whose `back` claimed the hold while they
@@ -1061,6 +1066,7 @@ impl HoldCandidate {
             pending: None,
             held: None,
             let_go: None,
+            probed: None,
             answers_back: false,
             claims: BTreeMap::new(),
             handed: None,
@@ -1262,6 +1268,7 @@ impl HoldCandidate {
                 HoldRequest::PreVote {
                     round: round.id,
                     version,
+                    probe: false,
                 },
             ),
             State::Grant { round, token } => (
@@ -1542,27 +1549,24 @@ impl HoldCandidate {
     /// ([`voter_keys`](Self::voter_keys)), and count toward nothing else.
     /// Not while an attempt is under way: its own answers show the keys,
     /// and a pre-vote of another round would take the place of the
-    /// attempt's at a voter where it waits. Each pre-vote is withdrawn as
-    /// soon as it is sent: the voter answers it first, and it waits
-    /// nowhere, as a voter would name a worker that does not want the hold.
+    /// attempt's at a voter where it waits. The pre-vote says that it
+    /// only asks for the key: it waits nowhere, as a voter would otherwise
+    /// name a worker that may not want the hold, and needs no withdrawal.
     pub fn probe(&mut self) -> Vec<Output> {
         if self.is_attempting() {
             return Vec::new();
         }
         let round = self.next_id();
+        self.probed = Some(round);
         let request = HoldRequest::PreVote {
             round,
             version: self.version,
+            probe: true,
         };
         let voters = self.config.voters.iter();
         let unknown = voters.filter(|v| !self.keys.contains_key(v));
         unknown
-            .flat_map(|&v| {
-                [
-                    Output::Request(v, request.clone()),
-                    Output::Withdraw(v, round),
-                ]
-            })
+            .map(|&v| Output::Request(v, request.clone()))
             .collect()
     }
 
@@ -1662,14 +1666,15 @@ impl HoldCandidate {
             );
         if self.round_mut().map(|r| r.id) != Some(reply.round()) {
             // A pre-vote of a round that is over, which may wait at the
-            // voter or name this member there: it is withdrawn.
+            // voter or name this member there: it is withdrawn. A probe's
+            // waits nowhere.
             let open = matches!(
                 reply,
                 HoldReply::PreVote {
                     refusal: None | Some(Refusal::Held { .. }),
                     ..
                 }
-            );
+            ) && self.probed != Some(reply.round());
             return match open {
                 true => vec![Output::Withdraw(from, reply.round())],
                 false => Vec::new(),

@@ -129,14 +129,28 @@ impl HoldVoter {
         self.waiting.open.keys().copied()
     }
 
+    /// The round of `from`'s pre-vote that waits here, or that the voter
+    /// named.
+    pub fn kept_round(&self, from: WorkerId) -> Option<RoundId> {
+        let named = self.waiting.named.filter(|&(n, ..)| n == from);
+        let open = self.waiting.open.get(&from).map(|&(r, _)| r);
+        open.or(named.map(|(_, r, _)| r))
+    }
+
     /// Takes in a pre-vote from `from` and the reply that
     /// [`vote`](Self::vote) gave it: a pre-vote refused because another
     /// member holds the hold, or because the voter named another, stays
     /// open, and one answered yes names its candidate. A new pre-vote of
     /// the member named ends the naming first: it asks again, so its last
-    /// attempt failed.
+    /// attempt failed. A probe, and a pre-vote of an older round than the
+    /// one that waits or was named, change nothing.
     pub fn take_pre_vote(&mut self, from: WorkerId, request: &HoldRequest, reply: &HoldReply) {
-        let &HoldRequest::PreVote { round, version } = request else {
+        let &HoldRequest::PreVote {
+            round,
+            version,
+            probe,
+        } = request
+        else {
             // A member granted the hold waits here no more.
             if let HoldReply::Granted { holder, .. } = reply
                 && holder.worker == from
@@ -145,6 +159,23 @@ impl HoldVoter {
             }
             return;
         };
+        // A probe only asks for the voter's key: it waits for nothing.
+        if probe {
+            return;
+        }
+        // A pre-vote older than the one of `from` that waits here or that
+        // the voter named came late, over a link that closed since: it
+        // takes the place of neither, or the candidate, which withdraws
+        // the old round, would wait here for nothing.
+        let named = self.waiting.named.filter(|&(n, ..)| n == from);
+        let kept = self.waiting.open.get(&from).map(|&(r, _)| r);
+        if kept
+            .into_iter()
+            .chain(named.map(|(_, r, _)| r))
+            .any(|r| r > round)
+        {
+            return;
+        }
         if self.named() == Some(from) {
             self.waiting.named = None;
         }

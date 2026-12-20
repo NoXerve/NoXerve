@@ -7,6 +7,7 @@ fn pre_vote(seq: u64) -> HoldRequest {
     HoldRequest::PreVote {
         round: r(seq),
         version: 0,
+        probe: false,
     }
 }
 
@@ -138,9 +139,32 @@ fn an_attempt_under_way_sends_no_probe() {
     assert!(c.probe().is_empty());
 }
 
+/// A pre-vote of an older round, which came late over another link, takes
+/// the place of neither the newer one that waits nor the one named: the
+/// candidate withdraws the old round when its answer comes, and would wait
+/// at this voter for nothing.
+#[test]
+fn a_late_older_pre_vote_changes_nothing() {
+    let mut v = held(None);
+    let ask_in = |v: &mut HoldVoter, seq| {
+        let request = pre_vote(seq);
+        let reply = v.vote(20, &request).reply;
+        v.take_pre_vote(20, &request, &reply);
+    };
+    ask_in(&mut v, 2);
+    ask_in(&mut v, 1);
+    v.withdraw(20, r(1));
+    assert_eq!(v.waiting().collect::<Vec<_>>(), vec![20]);
+    v.verdict(9, Verdict::Dead);
+    assert_eq!(v.due().map(|(n, _)| n), Some(20));
+    ask_in(&mut v, 1);
+    v.withdraw(20, r(1));
+    assert_eq!(v.named(), Some(20));
+}
+
 /// A worker that only asks for the voters' keys, while another one holds,
-/// leaves no pre-vote waiting: once the holder lets go, no voter names the
-/// worker, which does not want the hold, in the place of one that does.
+/// leaves no pre-vote waiting, and withdraws none: once the holder lets
+/// go, no voter names the worker, which does not want the hold.
 #[test]
 fn a_probe_waits_at_no_voter() {
     let mut w = World::new(&[(20, 1)]);
@@ -148,6 +172,10 @@ fn a_probe_waits_at_no_voter() {
     assert_eq!(w.holders().len(), 1);
     let mut c = HoldCandidate::new(10, 1, config(), 0);
     let out = c.probe();
+    assert!(out.iter().all(|o| matches!(
+        o,
+        Output::Request(_, HoldRequest::PreVote { probe: true, .. })
+    )));
     w.cands.insert(10, c);
     w.run(10, out);
     assert_eq!(

@@ -2119,9 +2119,14 @@ fn refusal_from_wire(r: HoldRefusal) -> Refusal {
 
 pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
     match r {
-        HoldRequest::PreVote { round, version } => wire::HoldRequest::PreVote {
+        HoldRequest::PreVote {
+            round,
+            version,
+            probe,
+        } => wire::HoldRequest::PreVote {
             round: round_to_wire(round),
             version,
+            probe,
         },
         HoldRequest::Grant {
             round,
@@ -2157,9 +2162,14 @@ pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
 
 pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
     match r {
-        wire::HoldRequest::PreVote { round, version } => HoldRequest::PreVote {
+        wire::HoldRequest::PreVote {
+            round,
+            version,
+            probe,
+        } => HoldRequest::PreVote {
             round: round_from_wire(round),
             version,
+            probe,
         },
         wire::HoldRequest::Grant {
             round,

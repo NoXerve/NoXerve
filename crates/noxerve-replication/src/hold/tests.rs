@@ -261,6 +261,7 @@ fn pre_vote(seq: u64) -> HoldRequest {
     HoldRequest::PreVote {
         round: r(seq),
         version: 0,
+        probe: false,
     }
 }
 
@@ -685,6 +686,7 @@ fn a_pre_vote_records_nothing() {
             &HoldRequest::PreVote {
                 round: r(9),
                 version,
+                probe: false,
             },
         );
         assert_eq!(vote.store, None);
@@ -698,6 +700,7 @@ fn a_pre_vote_records_nothing() {
                 &HoldRequest::PreVote {
                     round: r(9),
                     version: 3,
+                    probe: false,
                 },
             )
             .reply,
@@ -784,7 +787,8 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
             20,
             &HoldRequest::PreVote {
                 round: r(3),
-                version: 4
+                version: 4,
+                probe: false,
             }
         )),
         behind
@@ -2268,7 +2272,7 @@ mod voter_properties {
                         lifetimes.clear();
                         continue;
                     }
-                    Step::PreVote { version, .. } => HoldRequest::PreVote { round: r(1), version },
+                    Step::PreVote { version, .. } => HoldRequest::PreVote { round: r(1), version, probe: false },
                     Step::Grant { inc, epoch, version, .. } => HoldRequest::Grant {
                         round: RoundId { incarnation: inc, seq: 1 },
                         token: token(epoch),
@@ -2396,6 +2400,7 @@ fn a_handover_under_an_older_version_becomes_a_release() {
         &HoldRequest::PreVote {
             round: r(1),
             version: 0,
+            probe: false,
         },
     );
     let mut d = w.voters[&2].durable();

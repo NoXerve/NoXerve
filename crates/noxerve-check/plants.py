@@ -139,6 +139,20 @@ PLANTS = {
             f"if !durable.released && durable.holder != before.holder && !{on('names-past-a-grant')} =>",
         )
     ],
+    "probe-kept-waiting": [
+        (
+            WAIT,
+            "        if probe {",
+            f"        if probe && !{on('probe-kept-waiting')} {{",
+        )
+    ],
+    "older-pre-vote-replaces": [
+        (
+            WAIT,
+            "            .any(|r| r > round)\n        {",
+            f"            .any(|r| r > round)\n            && !{on('older-pre-vote-replaces')}\n        {{",
+        )
+    ],
     "makes-way-only-for-fresh": [
         (
             HOLD,
@@ -213,6 +227,8 @@ MODELS = {
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
     "makes-way-only-for-fresh": "waits_model",
+    "probe-kept-waiting": "waits_model",
+    "older-pre-vote-replaces": "waits_model",
 }
 
 # By name: the test that finds the bug.

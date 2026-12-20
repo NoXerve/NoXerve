@@ -436,6 +436,15 @@ fn frames() -> Vec<(&'static str, Frame)> {
             ask(HoldRequest::PreVote {
                 round: ROUND,
                 version: 2,
+                probe: false,
+            }),
+        ),
+        (
+            "hold pre-vote that only asks for the key",
+            ask(HoldRequest::PreVote {
+                round: ROUND,
+                version: 2,
+                probe: true,
             }),
         ),
         (

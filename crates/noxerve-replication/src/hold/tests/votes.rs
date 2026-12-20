@@ -52,6 +52,7 @@ fn an_attempt_ends_once_too_few_voters_can_be_reached() {
         &HoldRequest::PreVote {
             round: next,
             version: 0,
+            probe: false,
         },
     );
     c.evict(sign(2, 10, reply).key);
