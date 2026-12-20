@@ -2837,16 +2837,10 @@ impl HoldRt {
             if c.config().voters() == end.as_slice() {
                 st.cand_voters.clone_from(&end);
                 self.run(mesh, st, out);
-            } else if c.is_idle() || c.is_attempting() {
+            } else {
                 // A candidate on a set of its own choice: a new one on the
                 // set the moves end at goes on from it.
-                let earlier = c.clone();
-                st.candidate = None;
-                st.attempting = false;
-                self.refresh(mesh, st);
-                if let Some(c) = st.candidate.as_mut() {
-                    c.continue_from(&earlier);
-                }
+                self.go_on(mesh, st);
             }
         }
         let behind = match self.desk.pinned_moves() {
@@ -2932,19 +2926,7 @@ impl HoldRt {
         }
         st.voters = Some(set);
         st.chosen = false;
-        // A candidate under way with the old set gives its round up; a new
-        // one with the set the voter named goes on from it.
-        if let Some(c) = st.candidate.as_ref()
-            && (c.is_idle() || c.is_attempting())
-        {
-            let earlier = c.clone();
-            st.candidate = None;
-            st.attempting = false;
-            self.refresh(mesh, st);
-            if let Some(c) = st.candidate_mut() {
-                c.continue_from(&earlier);
-            }
-        }
+        self.go_on(mesh, st);
     }
 }
 

@@ -142,4 +142,20 @@ impl HoldRt {
             }
         });
     }
+
+    /// A candidate under way with a set no longer used gives its round up;
+    /// a new one with the set used now goes on from it.
+    pub(super) fn go_on(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if let Some(c) = st.candidate.as_ref()
+            && (c.is_idle() || c.is_attempting())
+        {
+            let earlier = c.clone();
+            st.candidate = None;
+            st.attempting = false;
+            self.refresh(mesh, st);
+            if let Some(c) = st.candidate_mut() {
+                c.continue_from(&earlier);
+            }
+        }
+    }
 }
