@@ -485,7 +485,11 @@ fn a_confirmed_suspicion_waits_for_the_others_progress() {
         m.receive(6 + beat % 3, gossip(2_000 + beat, vec![]));
         assert!(!m.tick().events.contains(&Event::Died(2)));
     }
-    m.receive(6, gossip(3_000, vec![]));
+    // The witnesses count while they are fresh: all three in the last
+    // round.
+    for witness in 6..9 {
+        m.receive(witness, gossip(3_000, vec![]));
+    }
     let out = m.tick();
     assert!(out.events.contains(&Event::Died(2)), "{:?}", out.events);
 }

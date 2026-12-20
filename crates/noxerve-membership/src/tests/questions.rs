@@ -4,7 +4,7 @@ use super::*;
 
 /// Member 1 among 40, in whose view members `suspects` are suspected by
 /// enough others. They never answer it; everybody else does, as `answer`
-/// says. Returns the events with the rounds they came in, and how many
+/// says, and members 30 to 32 talk to it every round. Returns the events with the rounds they came in, and how many
 /// questions member 1 sent in each round: pings that carry a suspicion of
 /// one of the suspects to somebody else, in rounds without a verdict.
 fn judge(
@@ -20,7 +20,12 @@ fn judge(
         m.receive(3, gossip(0, accused.collect()));
     }
     let mut events = Vec::new();
-    for _ in 0..60 {
+    for beat in 1..=60 {
+        // Three members are heard every round, so that they are fresh
+        // witnesses whether or not anybody answers.
+        for witness in 30..=32 {
+            m.receive(witness, gossip(beat, vec![]));
+        }
         let silent = |o: &Outgoing| match o.message {
             Message::Ping { target, .. } | Message::PingReq { target, .. } => {
                 suspects.contains(&target)
