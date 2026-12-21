@@ -169,6 +169,45 @@ fn alone_the_leave_ends_at_once_and_a_newcomer_is_asked_while_it_runs() {
     asked::<1>(&step(&mut m, Input::Lost(attempt)), 3);
 }
 
+/// A member that joined before the leave started is asked, also when the
+/// start does not name it: the worker read its view before the member was
+/// in it, and the leave started after the join was done.
+#[test]
+fn a_member_that_joined_before_the_start_is_asked() {
+    let mut m = Leave::default();
+    step(&mut m, Input::Joining(1));
+    assert_eq!(step(&mut m, Input::Joined(2)), []);
+    assert_eq!(step(&mut m, Input::InGroup), []);
+    let start = Input::Start {
+        maps: ["a".to_string()].into(),
+        workers: Vec::new(),
+        width: 1,
+    };
+    let out = step(&mut m, start);
+    let (_, [question]) = asked(&out, 2);
+    assert_eq!(
+        step(&mut m, answer(2, question, true)),
+        [Output::Over(Some(2))]
+    );
+
+    // One that left meanwhile is not.
+    let mut m = Leave::default();
+    step(&mut m, Input::Joined(2));
+    step(&mut m, Input::Gone(2));
+    assert_eq!(start_again(&mut m), [Output::Over(None)]);
+}
+
+fn start_again(m: &mut Leave) -> Vec<Output> {
+    step(
+        m,
+        Input::Start {
+            maps: ["a".to_string()].into(),
+            workers: Vec::new(),
+            width: 1,
+        },
+    )
+}
+
 /// A worker that leaves before its join is done asks the members once
 /// it is, and gives up after some requests that nobody answers.
 #[test]
