@@ -70,6 +70,14 @@ pub(crate) trait Link: Send + Sync + 'static {
         addr: &'a LinkAddr,
     ) -> BoxFuture<'a, Result<Box<dyn Listener>, ServeError>>;
 
+    /// Listens with QUIC on `socket`, a UDP socket the program bound.
+    fn listen_on(&self, socket: std::net::UdpSocket) -> Result<Box<dyn Listener>, ServeError> {
+        let _ = socket;
+        Err(ServeError::Invalid(
+            "this system cannot listen on a socket the program bound".into(),
+        ))
+    }
+
     /// Opens a link to `addr`, however long that takes: the driver bounds
     /// it by [`DIAL_TICKS`].
     fn connect<'a>(
@@ -165,6 +173,10 @@ impl Link for OsLinks {
         addr: &'a LinkAddr,
     ) -> BoxFuture<'a, Result<Box<dyn Listener>, ServeError>> {
         Box::pin(crate::serve::listen(self.key.clone(), addr))
+    }
+
+    fn listen_on(&self, socket: std::net::UdpSocket) -> Result<Box<dyn Listener>, ServeError> {
+        Ok(QuicLink::new(&self.key)?.listen_on(socket)?)
     }
 
     fn connect<'a>(
@@ -516,6 +528,14 @@ impl Driver {
     /// Listens on `addr` through the [`Link`] interface.
     pub(crate) async fn listen(&self, addr: &LinkAddr) -> Result<Box<dyn Listener>, ServeError> {
         self.links.listen(addr).await
+    }
+
+    /// Listens with QUIC on `socket`, a UDP socket the program bound.
+    pub(crate) fn listen_on(
+        &self,
+        socket: std::net::UdpSocket,
+    ) -> Result<Box<dyn Listener>, ServeError> {
+        self.links.listen_on(socket)
     }
 
     /// Opens a link to `addr` through the [`Link`] interface, within
