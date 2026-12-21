@@ -331,8 +331,8 @@ PLANTS = {
     "names-a-worse-waiter": [
         (
             WAIT,
-            "            .filter(|&w| self.ranks_before(w, named))",
-            f"            .filter(|&w| {on('names-a-worse-waiter')} || self.ranks_before(w, named))",
+            "            .filter(|&(w, ..)| self.ranks_before(w, named))",
+            f"            .filter(|&(w, ..)| {on('names-a-worse-waiter')} || self.ranks_before(w, named))",
         )
     ],
     "keeps-a-behind-waiter-silent": [
