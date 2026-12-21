@@ -45,16 +45,21 @@ pub(crate) enum Rule {
     /// Planted: a worker that goes on as a later start takes an admission
     /// before every request made as the start before has been answered.
     Unwaited,
-    /// Planted: a worker counts an address that admitted it, or one asked
-    /// by the start before, as settled, as it counts any other.
+    /// Planted: a worker counts an address that admitted it as settled, as
+    /// it counts any other.
     Unheld,
+    /// Planted: so does it one that the start before asked, whose answer
+    /// it waits for.
+    Unawaited,
 }
 
 impl Rule {
     pub(crate) fn closed(self, closed: bool, me: Start, known: &Reports) -> bool {
         let on = |s: Start| known.get(&s).and_then(|r| r.on.clone());
         match self {
-            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unheld => closed,
+            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unheld | Rule::Unawaited => {
+                closed
+            }
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -388,6 +393,9 @@ impl World {
                         Output::Found => self.in_hand(i, "founds")?,
                         _ => self.unpassed(s, i)?,
                     }
+                    if o == Output::Found {
+                        self.unawaited(i, "founds")?;
+                    }
                     self.held.retain(|&(w, _)| w != i);
                     if o == Output::Found {
                         let others = self.admitters(s, i, false);
@@ -419,6 +427,7 @@ impl World {
                 }
                 Output::Refused(_) | Output::Unreachable(_) => {
                     self.in_hand(i, "fails")?;
+                    self.unawaited(i, "fails")?;
                     let others = self.admitters(s, i, false);
                     if let Some(m) = self
                         .in_a_group(&others)

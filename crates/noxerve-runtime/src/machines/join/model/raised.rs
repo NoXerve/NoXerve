@@ -2,8 +2,9 @@
 //! go on as a start after that one, in the middle of their join. Whoever
 //! waits for them then goes by that start alone ([`World::agree`]). No
 //! worker joins as a start that a member asked before a raise, whose answer
-//! is on its way, knows to be passed ([`World::unpassed`]), and none fails or founds with an
-//! admission in hand ([`World::in_hand`]).
+//! is on its way, knows to be passed ([`World::unpassed`]). None fails or
+//! founds with an admission in hand ([`World::in_hand`]), nor while a
+//! request it made before a raise is open ([`World::unawaited`]).
 
 use super::*;
 
@@ -60,6 +61,21 @@ impl World {
             Some((_, j)) => Err(format!("{i} {does} with an admission of {j} in hand")),
             None => Ok(()),
         }
+    }
+
+    /// Worker `i` fails or founds, as `does` says: no request that a start
+    /// before the one it is made is still open. Its answer may admit it.
+    pub(super) fn unawaited(&self, i: usize, does: &str) -> Result<(), String> {
+        let now = self.incarnations[i];
+        for (&(from, m), link) in &self.links {
+            let asked = self.askers[&(from, m)];
+            if from == i && *link == Link::Asked && asked < now {
+                return Err(format!(
+                    "{i} {does} as {now} while the request of its start {asked} to {m} is open"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Both ends of a link with nothing on its way go by the start that the
@@ -151,9 +167,8 @@ fn a_worker_whose_members_crash_ends_with_what_it_holds() {
     }
 }
 
-/// The planted rule: a worker that counts an address that admitted it, or
-/// one asked by the start before, as settled fails with the admission in
-/// hand.
+/// The planted rule: a worker that counts an address that admitted it as
+/// settled fails with the admission in hand.
 #[test]
 fn a_worker_that_counts_a_held_admission_as_settled_is_found() {
     let swept = run(&members_that_crash(FAIL, Rule::Unheld), "Unheld");
@@ -161,15 +176,29 @@ fn a_worker_that_counts_a_held_admission_as_settled_is_found() {
     assert!(broken.contains("fails with an admission"), "{broken}");
 }
 
+/// The planted rule: a worker that counts an address that the start before
+/// asked as settled, while it waits for its answer, fails with that request
+/// open.
+#[test]
+fn a_worker_that_counts_an_open_earlier_request_as_settled_is_found() {
+    let swept = run(&members_that_crash(FAIL, Rule::Unawaited), "Unawaited");
+    let (_, broken) = swept.broken.first().expect("a broken law");
+    assert!(broken.contains("fails as 2 while the request"), "{broken}");
+}
+
 /// The planted rule: a worker that goes on as a later start without asking
-/// again as that start is admitted as the one it was, or joins while what
-/// it asked as the one it was may still name a later start.
+/// again as that start is admitted as the one it was, or joins or founds
+/// while what it asked as the one it was may still name a later start.
 #[test]
 fn a_worker_that_does_not_ask_again_as_the_later_start_is_found() {
     let founding = [FOUND, WAIT, WAIT, MEMBER];
     let swept = sweep(&founding, 3, false, (0, 1), Rule::Unasked, true);
     let (_, broken) = swept.broken.first().expect("a broken law");
-    let found = ["admits the start", "whose answer is on its way"];
+    let found = [
+        "admits the start",
+        "whose answer is on its way",
+        "while the request",
+    ];
     assert!(found.iter().any(|f| broken.contains(f)), "{broken}");
 }
 

@@ -286,7 +286,11 @@ impl Join {
         // settled their addresses were.
         let pending = |a: &Address| a.at == At::Held || a.earlier;
         #[cfg(test)]
-        let pending = |a: &Address| self.config.rule != model::Rule::Unheld && pending(a);
+        let pending = |a: &Address| match self.config.rule {
+            model::Rule::Unheld => a.earlier,
+            model::Rule::Unawaited => a.at == At::Held,
+            _ => pending(a),
+        };
         if self.end.is_some() || self.addresses.iter().any(pending) {
             return None;
         }
