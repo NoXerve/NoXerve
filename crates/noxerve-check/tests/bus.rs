@@ -104,6 +104,13 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         20_000,
     ),
     (
+        "names-past-a-holder-alive-again",
+        "a voter that took its holder for dead by mistake kept naming a waiter once the holder was alive again, and told the waiters ranking before it nothing",
+        "told",
+        &[20808155509],
+        20_000,
+    ),
+    (
         "answers-a-pre-vote-on-release",
         "a voter counted the pre-vote that its holder sent before releasing as answered by the release, and kept no later copy of it",
         "waiting",

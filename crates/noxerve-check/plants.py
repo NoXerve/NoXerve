@@ -382,6 +382,13 @@ PLANTS = {
             f"            Some((n, round, _)) if n == holder && (!durable.released || {on('answers-a-pre-vote-on-release')}) => {{",
         )
     ],
+    "names-past-a-holder-alive-again": [
+        (
+            HOLD,
+            "                if self.dead.remove(&member)\n",
+            f"                if self.dead.remove(&member) && !{on('names-past-a-holder-alive-again')}\n",
+        )
+    ],
     "stores-a-refused-release": [
         (
             HOLD,
@@ -608,6 +615,7 @@ TESTS = {
     "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
     "retries-at-once": "hold::tests::waits::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "grants-past-a-naming": "hold::tests::waits::a_voter_that_names_a_member_grants_only_that_one",
+    "names-past-a-holder-alive-again": "hold::tests::waits::a_holder_taken_for_dead_by_mistake_holds_again_for_the_waiters",
     "answers-a-pre-vote-on-release": "hold::tests::waits::a_holder_that_asks_again_before_its_release_stays_named",
     "stores-a-refused-release": "hold::tests::waits::a_voter_that_names_a_member_grants_only_that_one",
     "makes-way-where-withdrawn": "hold::tests::waits::a_candidate_makes_no_way_at_a_voter_that_spoke_again",
@@ -657,6 +665,7 @@ SEEDED = [
     "releases-where-refused-named",
     "makes-way-where-withdrawn",
     "answers-a-pre-vote-on-release",
+    "names-past-a-holder-alive-again",
 ]
 
 SWITCH = '''
