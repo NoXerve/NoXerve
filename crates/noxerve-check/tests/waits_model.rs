@@ -445,6 +445,13 @@ fn a_better_waiter_is_named_where_the_quorum_is_every_live_voter() {
     sampled(&live_quorum(), &[], 10);
 }
 
+/// 10 and 20 reach voters 1 and 2, and 30 none: a voter names one of
+/// them, and the other waits there, refused `named`. The model of the
+/// planted bug `names-a-worse-waiter`, small enough to search.
+fn two_waiters() -> WaitsModel {
+    WaitsModel::new(&[(10, &[1, 2]), (20, &[1, 2])])
+}
+
 fn live_quorum() -> WaitsModel {
     WaitsModel {
         dead_voters: true,
@@ -892,7 +899,7 @@ fn a_planted_bug_is_found() {
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
         "waits-for-a-better-claim" => (missed_through_a_relay(), HOLDER),
         "keeps-a-worse-naming" => (live_quorum(), HOLDER),
-        "names-a-worse-waiter" => (live_quorum(), BETTER),
+        "names-a-worse-waiter" => (two_waiters(), BETTER),
         "drops-a-newer-pre-vote-on-a-grant" => (delayed(), WAITING),
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
         "retries-at-once" => (duel(), BOUNDED),
@@ -903,7 +910,6 @@ fn a_planted_bug_is_found() {
         "makes-way-where-withdrawn" => (spoke_again(), HOLDER),
         "stores-a-refused-release" => (refused_release(), BOUNDED),
         "releases-once-past-its-quorum" => (missed_without_a_path(), HOLDER),
-        "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),

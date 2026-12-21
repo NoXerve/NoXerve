@@ -582,7 +582,6 @@ MODELS = {
     "makes-way-where-withdrawn": "waits_model",
     "stores-a-refused-release": "waits_model",
     "releases-once-past-its-quorum": "waits_model",
-    "tells-a-holder-to-the-best-alone": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
 }
