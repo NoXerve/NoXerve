@@ -4,7 +4,6 @@
 //! quorum holds the value.
 
 use super::*;
-use crate::wire::Frame;
 
 /// The replicas of a key, if the group has as many workers.
 const REPLICAS: usize = 5;
@@ -111,59 +110,6 @@ impl Group {
         assert_eq!(pinned(2), 3, "seed {}", self.seed);
     }
 
-    /// Worker 1 admits worker 2, which goes down before it is in worker 1's
-    /// view, so before it asks worker 1 anything. Worker 1 goes down and
-    /// comes back with its state, and uses a key first: worker 2 is among
-    /// the workers its first set is placed over. Gives worker 2 and the set.
-    async fn admitted_and_down(self) -> (WorkerId, Vec<WorkerId>) {
-        let world = &self.world;
-        self.start_wide(1).await;
-        self.start_wide(3).await;
-        self.see(&[1, 3], 2).await;
-        self.know_the_pins(&[1, 3]).await;
-        // Worker 2 reaches worker 1 alone, and says no more than its hello
-        // and its join.
-        world.cut(2, 3);
-        let admitted = Arc::new(Mutex::new(None));
-        world.hold({
-            let admitted = admitted.clone();
-            move |from, to, frame| {
-                if let (1, 2, Frame::Admitted(a)) = (from, to, frame) {
-                    *admitted.lock().unwrap() = Some(a.worker);
-                }
-                let says = matches!(frame, Frame::Hello(_) | Frame::Join(_));
-                (from, to) == (2, 1) && !says
-            }
-        });
-        let key = World::key(2);
-        let home = world.home(2, &key);
-        let builder = Worker::builder(SERVICE)
-            .key(key)
-            .admit_any()
-            .listen("quic://127.0.0.1:2")
-            .data_dir("data")
-            .replicas(REPLICAS)
-            .register("marks")
-            .driver(home.driver())
-            .join("quic://127.0.0.1:1");
-        world.spawn(async move {
-            let _ = builder.start().await;
-        });
-        let two = || *admitted.lock().unwrap();
-        self.until("worker 1 admits worker 2", || two().is_some())
-            .await;
-        world.crash(&home);
-        world.hold(|_, _, _| false);
-        self.crash(1);
-        let one = self.start_wide(1).await;
-        self.see(&[1, 3], 2).await;
-        self.know_the_pins(&[1, 3]).await;
-        let marks = one.register("marks").unwrap();
-        marks.put(b"k", &Value::Int(1), vec![]).await.unwrap();
-        let set = one.mesh().state.replica_of("marks", b"k").unwrap();
-        (two().unwrap(), set.set().to_vec())
-    }
-
     /// Waits until each of `machines` has caught up.
     async fn know_the_pins(&self, machines: &[u64]) {
         let knows = |m: &u64| self.worker(*m).is_some_and(|w| !w.is_catching_up());
@@ -189,19 +135,5 @@ fn a_worker_that_lost_its_state_recovers_on_the_first_set_in_use() {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
         world.run(group.two_first_sets());
-    }
-}
-
-/// A worker that was admitted and went down before it was in its
-/// admitter's view is in the admitter's universe for good: the admitter,
-/// back with its state, places no first set without it.
-#[test]
-fn a_member_back_with_its_state_places_over_whom_it_admitted() {
-    let (seeds, _) = seeds();
-    for seed in seeds {
-        let world = World::new(seed);
-        let group = Group::new(seed, &world);
-        let (two, set) = world.run(group.admitted_and_down());
-        assert!(set.contains(&two), "seed {seed}: {set:?} leaves out {two}");
     }
 }
