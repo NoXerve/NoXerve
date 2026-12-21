@@ -835,3 +835,23 @@ fn a_worker_that_comes_back_is_asked_for_all_it_knows() {
     };
     assert!(matches!(&out[..], [o] if asked(o)), "{out:?}");
 }
+
+/// A first set is in use once a majority of its own members are known to
+/// be pinned to it, from any source, or once it is certified. A pin named
+/// twice counts once, and one of a worker outside the set not at all.
+#[test]
+fn first_sets_in_use_count_each_member_once() {
+    let firsts = |pinned: &[(&[WorkerId], WorkerId)], certified: &[&[WorkerId]]| {
+        let pinned = pinned.iter().map(|(s, w)| (s.to_vec(), *w));
+        Pins::firsts_in_use(pinned, certified.iter().map(|s| s.to_vec()), [])
+    };
+    let three: &[WorkerId] = &[1, 3, 4];
+    assert!(firsts(&[(three, 1), (three, 1), (three, 2)], &[]).is_empty());
+    assert_eq!(firsts(&[(three, 1), (three, 3)], &[]), [three]);
+    let two = firsts(&[(&[4], 4), (three, 1), (three, 3)], &[]);
+    assert_eq!(two, [three.to_vec(), vec![4]]);
+    assert_eq!(firsts(&[(&[4], 4)], &[three, three]).len(), 2);
+    let pinned = [(vec![4], 4)].into_iter();
+    let grown = Pins::firsts_in_use(pinned, [three.to_vec()], [vec![4]]);
+    assert_eq!(grown, [three], "a first set that grew is in use no more");
+}

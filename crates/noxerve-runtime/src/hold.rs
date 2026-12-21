@@ -163,6 +163,7 @@ pub(crate) mod desk;
 mod order;
 mod refusals;
 mod send;
+mod split;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -989,6 +990,8 @@ struct RtState {
     first_sets: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
     /// The first pin this worker's voter drops now, on its answers.
     dropping: Option<Vec<WorkerId>>,
+    /// The first sets in use that it knows of.
+    firsts: split::Firsts,
     /// Handovers a majority took, and those it did not.
     handed: u64,
     not_handed: u64,
@@ -1069,7 +1072,7 @@ impl RtState {
 
     /// How much this worker wants the hold now.
     fn wish(&self) -> Wish {
-        match self.leaving {
+        match self.leaving || self.firsts.two.is_some() {
             true => Wish::Nothing,
             false => self.calls.wish(),
         }
@@ -1242,6 +1245,7 @@ impl HoldRt {
                 refusing: Default::default(),
                 first_sets: None,
                 dropping: None,
+                firsts: Default::default(),
                 handed: 0,
                 not_handed: 0,
                 lifetimes: BTreeMap::new(),
@@ -1566,6 +1570,7 @@ impl HoldRt {
     /// Learns a pinned voter set, pins one if this worker contends and none
     /// is known, and keeps the candidate in line with the set and the view.
     fn refresh(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        self.look_in_use(mesh, st);
         // A set of its own choice that no voter named yet follows what this
         // worker learns, between attempts: the candidate counts votes for
         // the set its requests name.

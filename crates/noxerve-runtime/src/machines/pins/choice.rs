@@ -1,7 +1,7 @@
 //! Whom a worker asks as it catches up, which of the sets named for an
 //! object it takes, and which first set it grants.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
@@ -25,12 +25,13 @@ impl Pins {
     }
 
     /// The first set a member of an object that is not pinned grants: the
-    /// set an operation of its worker completed on, `used`, a quorum of
-    /// which holds the object, so that the member grants no other first set
-    /// and names that one instead; else the set placement gives. A register
-    /// key's replica and a hold's voter take it from here, and the models
-    /// alike. The worker keeps `used` in memory alone: a later start grants
-    /// by placement (protocol, section 13, item 26).
+    /// set an operation of its worker completed on, a quorum of which holds
+    /// the object, or for a hold the one first set its worker knows in use
+    /// ([`Pins::firsts_in_use`]), `used`, so that the member grants no
+    /// other first set and names that one instead; else the set placement
+    /// gives. A register key's replica and a hold's voter take it from here,
+    /// and the models alike. The worker keeps `used` in memory alone: a
+    /// later start grants by placement (protocol, section 13, item 26).
     pub(crate) fn first_granted<W, S: AsRef<[W]>>(
         used: Option<S>,
         placed: impl FnOnce() -> S,
@@ -118,6 +119,62 @@ impl Pins {
         let mut named = self.named(name).to_vec();
         named.retain(|(w, _)| scope(*w));
         self.set_of(&named)
+    }
+
+    /// The set a member pinned to the first set `pinned` stands on: the one
+    /// first set its worker knows in use, `in_use`, if that is another, so
+    /// that it refuses its own pin, in memory alone, and names that set;
+    /// else its pin. A pin that is not in use never grows into a second
+    /// set beside one that is (protocol, voter set, rule 3).
+    pub(crate) fn pin_in_use<'a, W: PartialEq>(
+        pinned: &'a [W],
+        in_use: Option<&'a [W]>,
+    ) -> &'a [W] {
+        in_use.filter(|u| !u.is_empty()).unwrap_or(pinned)
+    }
+
+    /// The first sets of hold `name` that workers in `scope` named as they
+    /// answered this worker's catch-up, each with a worker that named it
+    /// as pinned to it ([`Pins::firsts_in_use`]).
+    pub(crate) fn hold_pins(
+        &self,
+        name: &str,
+        scope: impl Fn(WorkerId) -> bool,
+    ) -> Vec<(Vec<WorkerId>, WorkerId)> {
+        let named = self.named(name).iter().filter(|(w, _)| scope(*w));
+        let first = named.filter(|(_, p)| p.pinned && !p.is_grown());
+        first.map(|(w, p)| (p.set.clone(), *w)).collect()
+    }
+
+    /// The first sets of an object known to be in use, sorted, each once:
+    /// each that a majority of its members are known to be pinned to, by
+    /// `pinned`, sets with a worker pinned to them, from any source (its own
+    /// voter, a voter's answer, a catch-up), and each `certified`, which a
+    /// majority granted; but none known to have grown, in `grown`, which
+    /// lives on in the set it grew to. A first set a majority of whose
+    /// members are pinned to it is never dropped (rule 7), and may have been
+    /// granted: two of them are two sets in use, of which a worker holds
+    /// neither (protocol, section 13, item 26). The runtime's hold and the
+    /// models take them from here alike.
+    pub(crate) fn firsts_in_use(
+        pinned: impl IntoIterator<Item = (Vec<WorkerId>, WorkerId)>,
+        certified: impl IntoIterator<Item = Vec<WorkerId>>,
+        grown: impl IntoIterator<Item = Vec<WorkerId>>,
+    ) -> Vec<Vec<WorkerId>> {
+        let grown: BTreeSet<Vec<WorkerId>> = grown.into_iter().collect();
+        let mut members: BTreeMap<Vec<WorkerId>, BTreeSet<WorkerId>> = BTreeMap::new();
+        for (set, w) in pinned {
+            if set.contains(&w) {
+                members.entry(set).or_default().insert(w);
+            }
+        }
+        let most = members
+            .into_iter()
+            .filter(|(set, w)| w.len() > set.len() / 2);
+        let sets = most.map(|(set, _)| set).chain(certified);
+        let sets = sets.filter(|set| !set.is_empty() && !grown.contains(set));
+        let sets: BTreeSet<_> = sets.collect();
+        sets.into_iter().collect()
     }
 
     /// The workers that named `set` for hold `name`.
