@@ -601,6 +601,9 @@ impl Hold {
                 if st.stopped {
                     return Err(HoldError::Stopped);
                 }
+                if st.firsts.two.is_some() {
+                    return Err(HoldError::FirstSets);
+                }
                 if let Some(result) = waiting.result(&mut st.calls) {
                     return result;
                 }
@@ -1337,7 +1340,7 @@ impl HoldRt {
     }
 
     fn holding(st: &RtState) -> Option<Token> {
-        if st.stopped {
+        if st.stopped || st.firsts.two.is_some() {
             return None;
         }
         st.candidate.as_ref()?.holding()
@@ -2057,6 +2060,10 @@ impl HoldRt {
             Some(c) => {
                 let out = c.handle(from, reply);
                 self.run(mesh, st, out);
+                // A hold just certified may be the second first set in use
+                // that this worker knows: it then holds neither, and its
+                // program is never handed the token (rule 3).
+                self.look_in_use(mesh, st);
             }
             None => self.after(st),
         }
