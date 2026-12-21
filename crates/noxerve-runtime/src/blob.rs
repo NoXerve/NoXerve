@@ -249,7 +249,7 @@ impl Blob {
     /// the blob is stored here and each other worker of its replica set
     /// has confirmed the pin, answered that it declares no such `blob`
     /// object, or been lost: the pin could not be sent to it, or
-    /// membership suspects it or declared it dead or gone. The members of
+    /// membership declared it dead or gone. The members of
     /// the replica set pull the blob in the background; a read on any
     /// worker after this returns finds it while this worker or one of
     /// them holds it. [`Written`] says whether another worker confirmed.
@@ -1216,16 +1216,15 @@ impl BlobRt {
                 unreachable.lock().expect("blob lock").insert(to);
             }) as crate::mesh::post::Failed
         });
-        match link {
-            Some(link) if link.worker == to => {
-                if link.post(&Frame::Blob(frame)).is_err()
-                    && let Some(failed) = failed
-                {
-                    failed();
-                }
-            }
-            _ => mesh.send_blob(to, frame, failed),
+        // The link a message came in on answers it, if it still takes
+        // frames; if not, as when it closes, another link to the worker
+        // does.
+        if let Some(link) = link.filter(|l| l.worker == to)
+            && link.post(&Frame::Blob(frame.clone())).is_ok()
+        {
+            return;
         }
+        mesh.send_blob(to, frame, failed);
     }
 
     fn to_wire(&self, message: BlobMessage) -> wire::BlobMessage {

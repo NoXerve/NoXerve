@@ -45,6 +45,8 @@ pub(crate) struct Core {
     pub(crate) blobs: BTreeMap<String, blobs::Blobs>,
     /// When their rounds come.
     blob_round: pacer::Every,
+    /// The members membership suspected at the last of those rounds.
+    suspected: BTreeSet<WorkerId>,
 }
 
 /// One input to the core.
@@ -95,6 +97,7 @@ impl Core {
             leave: leave::Leave::default(),
             blobs,
             blob_round: pacer::Every::pace(blobs::ROUND),
+            suspected: BTreeSet::new(),
         }
     }
 
@@ -252,13 +255,15 @@ impl Core {
     }
 
     /// A tick for the `blobs` machines: their round, if one falls on it.
-    /// Requests out to a member that membership suspects go elsewhere at
-    /// once.
+    /// Requests out to a member that membership began to suspect are
+    /// asked again, of another source if there is one. A suspicion does
+    /// not lose the member: it may refute it, and only a verdict, or a
+    /// request that cannot be sent, does.
     fn tick_blobs(&mut self, out: &mut Vec<Output>) {
         if !self.blob_round.tick() || self.blobs.is_empty() {
             return;
         }
-        let mut suspects = Vec::new();
+        let mut suspects = BTreeSet::new();
         if let Some(view) = &self.view {
             let membership = view.membership();
             if membership.status(membership.id()) == Some(Status::Left) {
@@ -271,8 +276,10 @@ impl Core {
                     .map(|m| m.id),
             );
         }
-        if !suspects.is_empty() {
-            self.every_blob(&blobs::Input::Unreachable(suspects), out);
+        let new: Vec<WorkerId> = suspects.difference(&self.suspected).copied().collect();
+        self.suspected = suspects;
+        if !new.is_empty() {
+            self.every_blob(&blobs::Input::Closed(new), out);
         }
         self.every_blob(&blobs::Input::Tick, out);
     }

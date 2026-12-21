@@ -97,7 +97,7 @@ impl<S: Storage> BlobStore<S> {
     }
 
     /// The caller could not reach `source`: a request could not be sent
-    /// to it, or membership suspects it or declared it dead or gone. Every
+    /// to it, or membership declared it dead or gone. Every
     /// request out to it is overdue and goes to another source, and it is
     /// spent for every item until a message from it arrives.
     pub fn unreachable(&mut self, source: WorkerId) -> Vec<BlobOutput> {
@@ -119,8 +119,8 @@ impl<S: Storage> BlobStore<S> {
         out
     }
 
-    /// A link to `source` closed: the requests sent over it, and their
-    /// answers, may be lost. Each request out to it is asked again, of
+    /// The answers of `source` may not come: a link to it closed, or
+    /// membership began to suspect it. Each request out to it is asked again, of
     /// whichever source is best now, `source` included: it may still be
     /// reached over another link. If it cannot, sending fails and the
     /// caller reports it [unreachable](Self::unreachable).
