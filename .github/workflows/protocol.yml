@@ -89,7 +89,7 @@ jobs:
       matrix:
         check: >-
           ${{ fromJSON(inputs.only
-          || '["model", "waits model", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
+          || '["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -123,9 +123,13 @@ jobs:
           NOXERVE_MODEL_FAULTS: "2"
         run: cargo test --no-fail-fast --release --locked -p noxerve-check --test votes_model -- --nocapture
       - name: Candidates that wait, every reach pattern of three candidates and three voters
-        if: ${{ matrix.check == 'waits model' }}
+        if: ${{ matrix.check == 'waits model' || startsWith(matrix.check, 'waits graphs') }}
         env:
           NOXERVE_WAITS: all
+          # The graphs of every_reach_pattern, in four jobs at once: "waits
+          # graphs i" checks every fourth graph from the ith. Each graph is
+          # searched for 10 s, and walked if its search does not end.
+          MATRIX_CHECK: ${{ matrix.check }}
           # Each night, the checks too large to end on every run are
           # searched in full for 15 minutes each, and say "incomplete" with
           # their count of states when they stop there; every run samples
@@ -148,6 +152,8 @@ jobs:
         # out of memory loses the log of the whole job.
         run: |
           failed=0
+          shard=
+          [[ $MATRIX_CHECK != "waits graphs "* ]] || shard="${MATRIX_CHECK##* }/4"
           # Each plant is on only under its name in NOXERVE_PLANTED.
           planted=$(tr ' ' '\n' <<< "${WAITS_PLANTS:-}" | grep -vx 'none' | tr '\n' ' ' || true)
           [[ -z ${planted// } ]] || python3 crates/noxerve-check/plants.py --plant $planted
@@ -179,10 +185,20 @@ jobs:
                 waiting_candidates_make_way_within_the_bound \
                 every_reach_pattern; do
               [[ -z ${WAITS_CHECKS:-} || " $WAITS_CHECKS " == *" $check "* ]] || continue
+              # A shard job checks its graphs alone; the other job all else,
+              # unless asked for this check by name.
+              if [[ -n $shard ]]; then
+                [[ $check == every_reach_pattern ]] || continue
+              elif [[ -z ${WAITS_CHECKS:-} ]]; then
+                [[ $check != every_reach_pattern ]] || continue
+              fi
+              limit=${WAITS_LIMIT:-15m}
+              [[ -z $shard ]] || limit=45m
               echo "::group::$check ($plant)"
               start=$(date +%s)
               (ulimit -v 15000000
-               timeout "${WAITS_LIMIT:-15m}" cargo test --release --locked -p noxerve-check --test waits_model -- \
+               [[ -z $shard ]] || export WAITS_PATTERN_SHARD=$shard WAITS_SEARCH_LIMIT=
+               timeout "$limit" cargo test --release --locked -p noxerve-check --test waits_model -- \
                  --exact "$check" --nocapture --test-threads=1) || { echo "$check failed: $?"; failed=1; }
               echo "$check: $(( $(date +%s) - start )) s"
               echo "::endgroup::"

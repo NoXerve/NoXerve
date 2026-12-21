@@ -476,6 +476,9 @@ fn one_pattern() {
 /// walks of `WAITS_PATTERN_WALK` states, 2,000,000 by default: until its
 /// search ends, it is a sample, never a pass (#183). `WAITS_PATTERN_BUDGETS`
 /// gives every graph budgets of faults, such as `misses=1,delays=1`.
+/// `WAITS_PATTERN_SHARD=i/n` checks only every `n`th graph from the `i`th,
+/// counted from 0, so that CI checks them in `n` jobs at once. Each graph
+/// says on one line whether it was searched to the end or only walked.
 #[test]
 fn every_reach_pattern() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
@@ -511,16 +514,42 @@ fn every_reach_pattern() {
         let m = WaitsModel::graph(bits);
         reaches.entry(least_renaming(m.reach())).or_insert(bits);
     }
-    eprintln!("{} graphs that differ in who reaches whom", reaches.len());
+    let (shard, shards) = env("WAITS_PATTERN_SHARD").map_or((0, 1), |v| {
+        let (i, n) = v.split_once('/').expect("i/n");
+        (
+            i.parse::<usize>().expect("i"),
+            n.parse::<usize>().expect("n"),
+        )
+    });
+    eprintln!(
+        "{} graphs that differ in who reaches whom; shard {shard} of {shards}",
+        reaches.len()
+    );
     let mut most = 0;
     let mut sampled = Vec::new();
-    for (&reach, &bits) in &reaches {
+    for (i, (&reach, &bits)) in reaches.iter().enumerate() {
+        if i % shards != shard {
+            continue;
+        }
         let m = with_budgets(WaitsModel::graph(bits));
+        let start = Instant::now();
         match search(&m, &[], Some(limit)) {
-            Some(sent) => most = most.max(sent),
+            Some(sent) => {
+                most = most.max(sent);
+                eprintln!(
+                    "GRAPH {i} {:?}: searched to the end, at most {sent} messages, {:.1?}",
+                    m.links,
+                    start.elapsed()
+                );
+            }
             None => {
                 walk_for(&m, u64::from(reach), states);
                 sampled.push(bits);
+                eprintln!(
+                    "GRAPH {i} {:?}: walked only, a sample, {:.1?}",
+                    m.links,
+                    start.elapsed()
+                );
             }
         }
     }
