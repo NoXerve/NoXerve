@@ -165,9 +165,10 @@ impl HoldVoter {
         self.waiting.ranking.is_some()
     }
 
-    /// Whether `a` ranks before `b` in the order of the waiters.
+    /// Whether `a` ranks before `b` in the order of the waiters: never
+    /// when they are the same member.
     pub fn ranks_before(&self, a: WorkerId, b: WorkerId) -> bool {
-        self.waiting.best(vec![a, b]) == a
+        a != b && self.waiting.best(vec![a, b]) == a
     }
 
     /// The member the voter named last: it said yes to it, and says yes to

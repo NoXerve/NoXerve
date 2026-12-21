@@ -586,8 +586,17 @@ impl WaitsModel {
 
 /// Takes in what voter `voter` says to `candidate`: of a pre-vote, its
 /// round and its refusal.
+/// Records `reply` as the last word of `voter` to `candidate`, unless it
+/// answers a pre-vote other than the one the voter keeps for it: a probe,
+/// or a late or a refused pre-vote, says nothing of the one that waits
+/// there.
 fn say(w: &mut World, voter: WorkerId, candidate: WorkerId, reply: &HoldReply) {
     if let &HoldReply::PreVote { round, refusal, .. } = reply {
+        let kept = (VOTERS.iter().position(|&v| v == voter))
+            .and_then(|i| w.voters[i].kept_round(candidate));
+        if kept.is_some_and(|k| k != round) {
+            return;
+        }
         w.said.insert((voter, candidate), (round, refusal));
     }
 }

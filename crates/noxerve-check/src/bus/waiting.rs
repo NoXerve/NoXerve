@@ -112,9 +112,18 @@ impl Bus {
     /// Takes in what a voter says to a candidate: of a pre-vote, its round,
     /// and whether the answer makes the candidate wait there.
     pub(super) fn say(&mut self, voter: WorkerId, client: WorkerId, msg: &Msg) {
+        // The answer of a pre-vote other than the one the voter keeps for
+        // the candidate says nothing of the one that waits there: a probe,
+        // or a late or a refused pre-vote.
         if let Msg::HoldReply(r) = msg
             && let HoldReply::PreVote { round, refusal, .. } = r.reply
         {
+            let kept = (self.nodes.get(&voter))
+                .and_then(|n| n.voter.as_ref())
+                .and_then(|v| v.kept_round(client));
+            if kept.is_some_and(|k| k != round) {
+                return;
+            }
             self.said.insert((voter, client), (round, refusal));
         }
     }
