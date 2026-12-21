@@ -233,7 +233,10 @@ async fn the_goodbye_waits_for_the_link_that_opens_for_it() {
     // The goodbye's link is being opened: the worker waits for it.
     let answer = dialed.recv().await.unwrap();
     ticks(&mesh, 100).await;
-    assert!(!mesh.is_over(), "the links closed before the goodbye was queued");
+    assert!(
+        !mesh.is_over(),
+        "the links closed before the goodbye was queued"
+    );
     let (mine, theirs) = pair(key.peer_id(), peer, 64);
     let hello = Mesh::hello_from("org.example.starts", "", at, 3, &[], &Detail::default());
     theirs

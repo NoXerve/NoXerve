@@ -3,8 +3,8 @@
 //! the maps it holds, or once there is none. [`machines::leave`] decides;
 //! this carries it out over the worker's links.
 //!
-//! From then on the start is over: it takes no link and no frame, and
-//! writes nothing to its data directory, so that a later start of the
+//! From then on the start is over: it takes no link and acts on no frame,
+//! and writes nothing to its data directory, so that a later start of the
 //! worker is the only one that acts.
 //!
 //! A start that a later one passed ([`starts`]) ends like one that crashes:
@@ -176,7 +176,8 @@ impl Mesh {
         let _ = self.driver.block(move || mesh.state.close()).await;
     }
 
-    /// Whether this worker has left, and takes no link or frame.
+    /// Whether this worker has left, and takes no link and acts on no
+    /// frame.
     pub(crate) fn is_over(&self) -> bool {
         self.over.load(Ordering::Relaxed)
     }

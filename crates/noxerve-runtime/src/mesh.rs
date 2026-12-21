@@ -229,7 +229,7 @@ pub(crate) struct Mesh {
     pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
     /// Set, under the `links` lock, once this worker has left: from then on
-    /// it takes no link and no frame.
+    /// it takes no link and acts on no frame.
     over: AtomicBool,
     dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// A later start of this worker is known, and this one ends.
