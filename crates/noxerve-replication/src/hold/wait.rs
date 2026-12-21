@@ -497,8 +497,9 @@ impl HoldVoter {
     /// again. A better-ranked waiter that the voter, free to grant, may not
     /// name only because it asked under an older state version hears
     /// `behind`, as when the voter names nobody: it asks again under its
-    /// own version, which may have caught up since, and is named then. A yes binds nobody: the voter grants whoever asks first while
-    /// it is free, and naming the best waiter it may name is what lets the
+    /// own version, which may have caught up since, and is named then. A
+    /// yes binds nobody: the voter grants whoever asks first while it is
+    /// free, and naming the best waiter it may name is what lets the
     /// best candidate gather a quorum where it needs every voter that lives
     /// (protocol section 7.5). A waiter is one whose pre-vote came over a
     /// link that is still open, so it reaches the voter.

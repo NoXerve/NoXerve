@@ -927,14 +927,17 @@ fn a_planted_bug_is_found() {
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
     };
-    // Depth first, for three minutes: a search breadth first keeps every
-    // state of a level, more than a runner's memory before the stall of
-    // `missed` is reached. Then random walks, which reach deep runs of the
-    // models too large to search.
+    // Depth first, for three minutes or 60 million states: a search
+    // breadth first keeps every state of a level, more than a runner's
+    // memory before the stall of `missed` is reached, and one depth first
+    // keeps every state it saw, past the memory of a runner in three
+    // minutes on some models. Then random walks, which reach deep runs of
+    // the models too large to search.
     let finish = || HasDiscoveries::AnyOf([property].into());
     let c = (m.clone().checker().threads(threads()))
         .finish_when(finish())
         .timeout(Duration::from_secs(180))
+        .target_state_count(60_000_000)
         .spawn_dfs()
         .join();
     let path = c.discovery(property).or_else(|| {
