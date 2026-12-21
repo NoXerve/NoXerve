@@ -41,6 +41,18 @@ impl HoldCandidate {
         }
     }
 
+    /// The candidate's rank changed while it asks: each member that voters
+    /// named as holder in the attempt under way hears again that it is
+    /// back, now with its new rank. The claim it sent carries the old one,
+    /// and a member that now ranks after it would not make way for it, nor
+    /// would anything else tell it.
+    pub(super) fn tell_new_rank(&self) -> Vec<Output> {
+        match &self.state {
+            State::PreVote { round } | State::Grant { round, .. } => self.back_to(&round.held_by),
+            _ => Vec::new(),
+        }
+    }
+
     /// Tells `member`, which voters named as holder in the attempt under
     /// way and which claims the hold, once more in this round that this
     /// candidate is back, with the epoch those voters keep for it.

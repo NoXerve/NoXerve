@@ -1115,8 +1115,13 @@ impl HoldCandidate {
     /// the best-ranked member whose `back` claimed it, once it ranks below
     /// that one.
     pub fn set_rank(&mut self, rank: u32) -> Vec<Output> {
+        let changed = rank != self.rank;
         self.rank = rank;
-        self.make_way()
+        let mut out = self.make_way();
+        if changed {
+            out.extend(self.tell_new_rank());
+        }
+        out
     }
 
     /// A holder hands the hold to the best-ranked member whose `back`

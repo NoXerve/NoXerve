@@ -231,6 +231,13 @@ PLANTS = {
             f"        match round.held_by.get(&holder).filter(|_| !{on('tells-no-heard-member')}) {{\n            Some(&kept) => self.back_to",
         )
     ],
+    "tells-no-new-rank": [
+        (
+            HOLD,
+            "        if changed {\n            out.extend(self.tell_new_rank());",
+            f"        if changed && !{on('tells-no-new-rank')} {{\n            out.extend(self.tell_new_rank());",
+        )
+    ],
     "attempt-deadline": [
         (
             KEEP,
@@ -398,6 +405,7 @@ TESTS = {
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
     "tells-no-heard-member": "hold::tests::waits::a_named_member_that_is_heard_again_is_told_again",
+    "tells-no-new-rank": "hold::tests::waits::a_waiting_candidate_tells_its_new_rank",
     "withdrawn-pre-vote-waits": "hold::tests::waits::a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere",
     "attempt-deadline": "hold::tests::votes::a_vote_counts_however_late_it_comes",
     "asks-waiters-again": "hold::tests::stall::a_waiting_candidate_sends_nothing_while_nothing_changes",
