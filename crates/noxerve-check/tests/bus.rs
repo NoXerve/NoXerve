@@ -148,8 +148,12 @@ fn a_seed_gives_the_same_log_every_time() {
 const PLANTED_FROM: u64 = 100_000;
 
 /// With the bugs of `plants.py` in the code, and the one that
-/// `NOXERVE_PLANTED` names turned on: some seed of its range finds it. The
-/// test names the first it finds, and which stored seeds still find it.
+/// `NOXERVE_PLANTED` names turned on: some seed of its range fails with
+/// it, and passes without it, run again in a process of its own where no
+/// bug is on (the switch is read once a process). A seed that fails
+/// without the bug too finds a fault of the code, not the bug: the test
+/// names it and fails. It names the first seed that finds the bug, and
+/// which stored seeds still do.
 #[test]
 #[ignore = "needs the bugs of plants.py in the code"]
 fn a_planted_bug_is_found() {
@@ -160,6 +164,7 @@ fn a_planted_bug_is_found() {
     let range = PLANTED_FROM..PLANTED_FROM + within;
     let next = AtomicU64::new(range.start);
     let found = Mutex::new(None);
+    let faults = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
             s.spawn(|| {
@@ -168,17 +173,24 @@ fn a_planted_bug_is_found() {
                     if seed >= range.end {
                         break;
                     }
-                    if let Some(e) = finds(seed) {
-                        found.lock().unwrap().get_or_insert((seed, e));
+                    let Some(e) = finds(seed) else { continue };
+                    match passes_unplanted(seed) {
+                        true => _ = found.lock().unwrap().get_or_insert((seed, e)),
+                        false => faults.lock().unwrap().push((seed, e)),
                     }
                 }
             });
         }
     });
     let still: Vec<u64> = (stored.iter().copied())
-        .filter(|&s| finds(s).is_some())
+        .filter(|&s| finds(s).is_some() && passes_unplanted(s))
         .collect();
     eprintln!("{name}: of the stored seeds {stored:?}, these still find it: {still:?}");
+    let faults = faults.into_inner().unwrap();
+    assert!(
+        faults.is_empty(),
+        "{name}: these seeds fail without the bug too, a fault of the code: {faults:#?}"
+    );
     match found.into_inner().unwrap() {
         Some((seed, e)) => eprintln!("{name} ({what}): seed {seed} finds it: {e}"),
         None => panic!(
@@ -186,6 +198,28 @@ fn a_planted_bug_is_found() {
              than its range"
         ),
     }
+}
+
+/// Whether `seed` passes with no planted bug on: run in a process of its
+/// own, as the switch of the bugs is read once a process.
+fn passes_unplanted(seed: u64) -> bool {
+    let out = std::process::Command::new(std::env::current_exe().expect("this test"))
+        .args([
+            "--ignored",
+            "--exact",
+            "the_seeds_asked_for_run",
+            "--nocapture",
+        ])
+        .env_remove("NOXERVE_PLANTED")
+        .env("NOXERVE_SIM_SEEDS", format!("{seed}..{}", seed + 1))
+        .output()
+        .expect("run the seed");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains(&format!("seed {seed}: ")),
+        "the seed did not run: {text}"
+    );
+    text.contains(&format!("seed {seed}: passes"))
 }
 
 /// Each seed of [`MISSED_GRANT`] passes, and finds the planted bug. If one
