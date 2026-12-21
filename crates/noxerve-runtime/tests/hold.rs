@@ -275,7 +275,9 @@ async fn one_holder_per_epoch(n: usize) {
             Ok(t) => break t,
             // Refused by a worker that holds nothing: a stray grant, or a
             // voter that has not taken the release yet.
-            Err(HoldError::Refused(Refusal::Held { holder }))
+            // Or refused by a voter that names a better-ranked contender of
+            // the first race whose withdrawal has not reached it yet.
+            Err(HoldError::Refused(Refusal::Held { holder } | Refusal::Named { holder }))
                 if refusals.len() < 8 && holds[index(holder)].held().is_none() =>
             {
                 refusals.push(holder);
@@ -315,7 +317,17 @@ async fn one_holder_per_epoch(n: usize) {
     if handed.is_ok() {
         assert_eq!(third.epoch, second.epoch + 1, "no gap");
     }
-    assert_eq!(holds[c].held(), Some(third));
+    if holds[c].held() != Some(third) {
+        let mut after = Vec::new();
+        while let Ok(e) = news.try_recv() {
+            after.push(e);
+        }
+        panic!(
+            "{:?} held {third:?} and then {:?}; its events since: {after:?}",
+            ids[c],
+            holds[c].held()
+        );
+    }
     assert!(holds[b].held().is_none());
     let certificate = holds[c].certificate().unwrap();
     assert_eq!(certificate.holder.worker, ids[c]);
