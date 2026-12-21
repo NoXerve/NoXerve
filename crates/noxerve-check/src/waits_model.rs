@@ -646,7 +646,8 @@ impl Model for WaitsModel {
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
-        self.seen.take(w, w.sent > self.allowance(w));
+        self.seen
+            .take(w, self.events(w), w.sent > self.allowance(w));
         self.enabled(w, actions);
     }
 

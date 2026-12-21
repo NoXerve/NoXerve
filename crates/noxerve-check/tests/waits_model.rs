@@ -161,11 +161,16 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
     let seen = &m.seen;
     let most = seen.sent.load(Ordering::Relaxed);
     let over = seen.over.load(Ordering::Relaxed);
+    let to_holder = seen.to_holder.load(Ordering::Relaxed);
+    let per_event = seen.per_event.load(Ordering::Relaxed);
     eprintln!(
         "{:?}: a sample, not a search: random walks from seed {seed} visited {} states, \
-         {over} past the bound, at most {most} messages, {:.1?}",
+         {over} past the bound, at most {most} messages, {to_holder} before a holder, \
+         {}.{:02} per event, {:.1?}",
         m.links,
         c.state_count(),
+        per_event / 100,
+        per_event % 100,
         start.elapsed(),
     );
     if m.cut > 0 {

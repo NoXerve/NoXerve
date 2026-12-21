@@ -50,6 +50,12 @@ pub struct Seen {
     pub over: AtomicUsize,
     /// The most messages a run sent.
     pub sent: AtomicU32,
+    /// The most messages a run sent before any candidate held: what it
+    /// cost to reach a holder.
+    pub to_holder: AtomicU32,
+    /// The most messages a run sent per event and the start
+    /// ([`WaitsModel::events`](super::WaitsModel::events)), in hundredths.
+    pub per_event: AtomicU32,
     /// Per candidate, the most rounds of each kind: pre-vote, grant,
     /// confirm, release.
     pub rounds: [AtomicU8; 4],
@@ -80,8 +86,12 @@ pub struct Longest {
 }
 
 impl Seen {
-    pub(super) fn take(&self, w: &World, over: bool) {
+    pub(super) fn take(&self, w: &World, events: u32, over: bool) {
         let max = |a: &AtomicU8, v: u8| a.fetch_max(v, Ordering::Relaxed);
+        if w.holds == 0 {
+            self.to_holder.fetch_max(w.sent, Ordering::Relaxed);
+        }
+        (self.per_event).fetch_max(w.sent * 100 / (1 + events), Ordering::Relaxed);
         if self.sent.fetch_max(w.sent, Ordering::Relaxed) < w.sent {
             let mut longest = self.longest.lock().expect("not poisoned");
             if longest.as_ref().is_none_or(|l| l.sent < w.sent) {
