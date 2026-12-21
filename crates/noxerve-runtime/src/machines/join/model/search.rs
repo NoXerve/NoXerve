@@ -1,0 +1,128 @@
+//! The search through every order of events: the states seen, by a hash
+//! of each, and the settings swept.
+
+use super::*;
+
+/// A fast hash of 128 bits.
+pub(super) struct Fingerprint(pub(super) u64, pub(super) u64);
+
+impl Hasher for Fingerprint {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0 ^ word)
+            .wrapping_mul(0xFF51_AFD7_ED55_8CCD)
+            .rotate_left(31);
+        self.1 = (self.1.rotate_left(27) ^ word).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        self.1 ^= self.1 >> 29;
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n.into());
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n.into());
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.1
+    }
+}
+
+/// Runs `s` through every order of events: the states, or the first law
+/// that broke, with the events that led there.
+pub(super) fn explore(s: &Setting) -> Result<usize, String> {
+    walk(s, false).map_err(|_| walk(s, true).expect_err("the same order of events"))
+}
+
+/// Walks the states of `s`, with the events that led to each if `paths`.
+fn walk(s: &Setting, paths: bool) -> Result<usize, String> {
+    let first = s.world();
+    let mut seen = HashSet::from([first.fingerprint()]);
+    let mut todo = vec![(first, Vec::new())];
+    while let Some((world, path)) = todo.pop() {
+        let events = world.events(s);
+        if events.is_empty() {
+            world
+                .settled(s)
+                .map_err(|e| format!("{e}\n{s:?}\n{path:?}"))?;
+        }
+        for event in events {
+            let mut next = world.clone();
+            let mut path = path.clone();
+            if paths {
+                path.push(event);
+            }
+            next.take(s, event)
+                .and_then(|()| next.agree(s))
+                .map_err(|e| format!("{e}\n{s:?}\n{path:?}"))?;
+            next.renumber();
+            if seen.insert(next.fingerprint()) {
+                todo.push((next, path));
+            }
+        }
+    }
+    Ok(seen.len())
+}
+
+/// Every way to give each of `n` workers but the members up to `most` of
+/// the others' addresses.
+pub(super) fn graphs(founding: &[Option<Founding>], most: usize) -> Vec<Vec<BTreeSet<usize>>> {
+    let n = founding.len();
+    let mut graphs = vec![Vec::new()];
+    for (i, f) in founding.iter().enumerate() {
+        let sets: Vec<BTreeSet<usize>> = (0..1usize << n)
+            .map(|bits| (0..n).filter(|j| bits >> j & 1 == 1).collect())
+            .filter(|set: &BTreeSet<usize>| {
+                !set.contains(&i) && set.len() <= most && (f.is_some() || set.is_empty())
+            })
+            .collect();
+        graphs = graphs
+            .into_iter()
+            .flat_map(|g| {
+                sets.iter().map(move |set| {
+                    let mut g = g.clone();
+                    g.push(set.clone());
+                    g
+                })
+            })
+            .collect();
+    }
+    graphs
+}
+
+/// Whether `g` comes first among the graphs that differ from it only in
+/// which of the workers with one setting is which.
+pub(super) fn is_canonical(g: &[BTreeSet<usize>], founding: &[Option<Founding>]) -> bool {
+    let n = g.len();
+    let mut orders: Vec<Vec<usize>> = vec![Vec::new()];
+    for i in 0..n {
+        orders = orders
+            .into_iter()
+            .flat_map(|o| {
+                (0..n)
+                    .filter(|&j| !o.contains(&j) && founding[i] == founding[j])
+                    .map(|j| [o.clone(), vec![j]].concat())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    orders.iter().all(|order| {
+        let mut renamed = vec![BTreeSet::new(); n];
+        for (i, set) in g.iter().enumerate() {
+            renamed[order[i]] = set.iter().map(|&j| order[j]).collect();
+        }
+        g <= &renamed[..]
+    })
+}

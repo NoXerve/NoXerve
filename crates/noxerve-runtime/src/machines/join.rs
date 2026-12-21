@@ -28,7 +28,9 @@
 //! start it was. Another member may know a still later start: until every
 //! request made before the raise has been answered, or its link closed,
 //! an admission waits, and a refusal among those answers raises the start
-//! again.
+//! again. Meanwhile the worker depends on someone that can admit it: it
+//! neither fails nor founds with an admission in hand, or a request made
+//! before the raise open.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -279,7 +281,13 @@ impl Join {
     /// The starts that can still admit this worker, if all of them are
     /// joining themselves; `None` while anyone else can.
     fn on(&self) -> Option<Vec<Start>> {
-        if self.end.is_some() {
+        // An admission in hand, and a request made before a raise, whose
+        // answer it waits for to take one, can still admit it, however
+        // settled their addresses were.
+        let pending = |a: &Address| a.at == At::Held || a.earlier;
+        #[cfg(test)]
+        let pending = |a: &Address| self.config.rule != model::Rule::Unheld && pending(a);
+        if self.end.is_some() || self.addresses.iter().any(pending) {
             return None;
         }
         let mut on = BTreeSet::new();
