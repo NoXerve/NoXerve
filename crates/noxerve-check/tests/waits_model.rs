@@ -452,6 +452,14 @@ fn two_waiters() -> WaitsModel {
     WaitsModel::new(&[(10, &[1, 2]), (20, &[1, 2])])
 }
 
+/// [`two_waiters`], where a grant may come late: the model of the planted
+/// bug `drops-a-newer-pre-vote-on-a-grant`, small enough to search.
+fn two_waiters_delayed() -> WaitsModel {
+    let mut m = two_waiters();
+    m.delays = 1;
+    m
+}
+
 fn live_quorum() -> WaitsModel {
     WaitsModel {
         dead_voters: true,
@@ -900,7 +908,7 @@ fn a_planted_bug_is_found() {
         "waits-for-a-better-claim" => (missed_through_a_relay(), HOLDER),
         "keeps-a-worse-naming" => (live_quorum(), HOLDER),
         "names-a-worse-waiter" => (two_waiters(), BETTER),
-        "drops-a-newer-pre-vote-on-a-grant" => (delayed(), WAITING),
+        "drops-a-newer-pre-vote-on-a-grant" => (two_waiters_delayed(), WAITING),
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
         "retries-at-once" => (duel(), BOUNDED),
         "grants-past-a-naming" => (duel(), BOUNDED),
