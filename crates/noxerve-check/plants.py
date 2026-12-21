@@ -29,10 +29,15 @@ HOLD = REPLICATION + "hold.rs"
 REGISTER = REPLICATION + "register.rs"
 MEMBERSHIP = "crates/noxerve-membership/src/"
 VERDICT = MEMBERSHIP + "verdict.rs"
+RUNTIME = "crates/noxerve-runtime/src/"
 
 
 def on(name):
     return f'crate::planted("{name}")'
+
+
+def on_runtime(name):
+    return f'noxerve_replication::planted("{name}")'
 
 
 # By name: the file, the text there, and the text that plants the bug.
@@ -196,6 +201,20 @@ PLANTS |= {
     ],
 }
 
+# The runtime: a worker admitted, and not in the group yet, that answers
+# a later start of the member that admitted it that it is joining, so that
+# each waits for the other (crates/noxerve-runtime/src/mesh/admission.rs).
+NAMED = "Some((false, false)) if self.named(link.worker) => break,"
+PLANTS |= {
+    "admits-no-named-member": [
+        (
+            RUNTIME + "mesh/admission.rs",
+            NAMED,
+            NAMED.replace(" if ", f" if !{on_runtime('admits-no-named-member')} && "),
+        )
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -210,6 +229,9 @@ CHECKS = {
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
+    "admits-no-named-member": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_admitted_by_a_member_that_crashed_admits_its_later_start",
 }
 
 # By name: the test that finds the bug.

@@ -47,6 +47,8 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
         falls,
         lates,
         limbo: true,
+        rising: None,
+        amnesia: false,
         frames: true,
     };
     let mut world = s.world();

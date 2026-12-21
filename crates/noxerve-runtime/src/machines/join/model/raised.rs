@@ -83,7 +83,7 @@ impl World {
     /// are kept apart, as each end forgets some after each frame.
     pub(super) fn agree(&self, s: &Setting) -> Result<(), String> {
         for (&(i, j), link) in &self.links {
-            let (Worker::Joining(asks), Worker::Joining(asked) | Worker::Admitted(asked)) =
+            let (Worker::Joining(asks), Worker::Joining(asked) | Worker::Admitted(asked, ..)) =
                 (&self.workers[i], &self.workers[j])
             else {
                 continue;
@@ -147,6 +147,8 @@ fn members_that_crash(founding: Option<Founding>, rule: Rule) -> Vec<Setting> {
         falls: 3,
         lates,
         limbo: false,
+        rising: None,
+        amnesia: false,
         frames: false,
     };
     let mut settings = vec![setting(1, 0)];

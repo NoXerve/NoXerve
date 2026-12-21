@@ -146,6 +146,12 @@ impl ViewMachine {
         &self.membership
     }
 
+    /// The members the join answer named; `None` if this worker started
+    /// the group.
+    pub(crate) fn listed(&self) -> Option<&[WorkerId]> {
+        self.listed.as_deref()
+    }
+
     /// The other members of the view that do not serve as usual, by id.
     pub(crate) fn unwell(&self) -> Vec<(WorkerId, Health)> {
         (self.membership.members())
