@@ -188,9 +188,14 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// `source` cannot give `hash` for now.
+    /// `source` cannot give `hash` for now: it answered the request out to
+    /// it so, or was lost meanwhile. An answer to no request out, such as
+    /// a copy of an earlier one, spends nothing: the item is asked again
+    /// only after it was reported, and a source spent then would never be.
     pub(super) fn spend(&mut self, source: WorkerId, hash: &Hash) {
-        if let Some(w) = self.wants.get_mut(hash) {
+        if let Some(w) = self.wants.get_mut(hash)
+            && w.asked.is_some_and(|a| a.from == source)
+        {
             w.spent.insert(source);
         }
     }

@@ -841,3 +841,31 @@ fn an_overtaken_source_is_asked_again_once_the_others_lack_the_item() {
     }
     assert_eq!(b.read(m.id()), Some(d));
 }
+
+/// A copy of a `missing` answer that arrives after the item was reported
+/// unavailable answers no request: the pinned blob still asks for the item
+/// again once the recheck allows.
+#[test]
+fn a_copy_of_an_answer_spends_no_source() {
+    let d = data(SMALL as usize, 13);
+    let mut a = store(1);
+    let m = a.put(&d, SMALL, b"w", &[]).unwrap();
+    let h = m.chunks()[0];
+    let mut b = store(2);
+    b.pin(m.id(), Some(m.clone()), b"r", &[1]).unwrap();
+    assert_eq!(sends(&b.tick()), vec![(1, BlobMessage::Get(h))]);
+    let missing = || BlobMessage::Missing {
+        hash: h,
+        sources: Vec::new(),
+    };
+    let out = b.handle(1, missing());
+    assert_eq!(events(&out), vec![BlobEvent::Unavailable(h)]);
+    // The network delivers the answer twice.
+    let out = b.handle(1, missing());
+    assert!(out.is_empty(), "{out:?}");
+    let asked = (0..=config().recheck_ticks).any(|_| {
+        let out = b.tick();
+        sends(&out).contains(&(1, BlobMessage::Get(h)))
+    });
+    assert!(asked, "the item was never asked for again");
+}
