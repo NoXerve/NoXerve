@@ -393,3 +393,6 @@ pub(crate) fn lost(mesh: &Arc<Mesh>, link: u64) {
         mesh.step_leave(Input::Lost(attempt));
     }
 }
+
+#[cfg(test)]
+mod tests;
