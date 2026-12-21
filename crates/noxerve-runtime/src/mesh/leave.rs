@@ -51,7 +51,7 @@ pub(crate) struct Leaving {
     /// Told whether a worker holds the maps.
     over: Mutex<Option<oneshot::Sender<bool>>>,
     /// Once the worker says goodbye: the announcements under way. Each
-    /// ends once its link has taken it, or will not.
+    /// ends once it is queued on its link, or will not be.
     farewells: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
 }
 
@@ -71,18 +71,17 @@ impl Leaving {
         *self.farewells.lock().expect("farewells lock") = Some(Vec::new());
     }
 
-    /// What to call once an announcement is on its link, if the worker
-    /// says goodbye.
-    pub(crate) fn farewell(&self) -> Option<Box<dyn FnOnce() + Send>> {
+    /// What an announcement keeps, if the worker says goodbye, until it is
+    /// queued on its link or will not be: dropping it ends the wait.
+    pub(crate) fn farewell(&self) -> Option<oneshot::Sender<()>> {
         let mut farewells = self.farewells.lock().expect("farewells lock");
         let (done, waits) = oneshot::channel();
         farewells.as_mut()?.push(waits);
-        Some(Box::new(move || {
-            let _ = done.send(());
-        }))
+        Some(done)
     }
 
-    /// Waits until every announcement is on its link, or will not be.
+    /// Waits until every announcement is queued on its link, or will not
+    /// be: its link opened, or failed to, or the member had left the view.
     pub(crate) async fn farewells(&self) {
         let waits = self.farewells.lock().expect("farewells lock").take();
         for wait in waits.into_iter().flatten() {
@@ -122,10 +121,8 @@ impl Mesh {
         if !self.is_passed() {
             self.leaving.say_goodbye();
             self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
-            // Every frame queued goes out before its link closes. No state
-            // depends on it any more: a link that takes none is given up.
-            let closed = self.driver.deadline(Duration::from_secs(3));
-            let _ = self.driver.within(closed, self.leaving.farewells()).await;
+            // The announcements are on the links that close below.
+            self.leaving.farewells().await;
         }
         self.end().await;
         handover
@@ -153,7 +150,10 @@ impl Mesh {
             self.oversized.close();
             links.values().cloned().collect()
         };
-        let closed = self.driver.deadline(Duration::from_secs(3));
+        // Each link closes once its connection took every frame queued on
+        // it, or once it closed. A peer that has left too still reads
+        // (see `Mesh::adopt`), so two that leave at once do not wait for
+        // each other.
         let closing: Vec<_> = (links.iter().cloned())
             .map(|link| {
                 self.driver.run(async move {
@@ -162,12 +162,9 @@ impl Mesh {
                 })
             })
             .collect();
-        let all = async {
-            for link in closing {
-                link.join().await;
-            }
-        };
-        let _ = self.driver.within(closed, all).await;
+        for link in closing {
+            link.join().await;
+        }
         for link in links {
             link.shut();
         }
@@ -388,3 +385,6 @@ pub(crate) fn lost(mesh: &Arc<Mesh>, link: u64) {
         mesh.step_leave(Input::Lost(attempt));
     }
 }
+
+#[cfg(test)]
+mod tests;

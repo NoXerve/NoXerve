@@ -957,9 +957,15 @@ impl Mesh {
         let reader = link.clone();
         self.driver.spawn(async move {
             while let Ok(Some(bytes)) = reader.conn.recv().await {
-                let Some(m) = mesh.upgrade().filter(|m| !m.is_over()) else {
+                let Some(m) = mesh.upgrade() else {
                     break;
                 };
+                // A start that is over acts on no frame, but takes each until
+                // the link closes: the peer closes it once its own frames
+                // are written, also when it leaves at the same time.
+                if m.is_over() {
+                    continue;
+                }
                 match wire::decode(&bytes) {
                     Ok(frame) => m.dispatch(&reader, frame),
                     Err(_) => break,
@@ -2464,6 +2470,16 @@ mod tests {
         key: Arc<PeerKey>,
         state: BTreeMap<String, noxerve_pkg::StateKind>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        let driver = crate::driver::Driver::os(key.clone());
+        alone_on(key, state, driver)
+    }
+
+    /// The same, on `driver`.
+    pub(super) fn alone_on(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        driver: Arc<Driver>,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
             key: key.clone(),
             service: "org.example.starts".into(),
@@ -2487,7 +2503,7 @@ mod tests {
             },
             incarnation: 1,
             starts: Arc::default(),
-            driver: crate::driver::Driver::os(key.clone()),
+            driver,
         })
     }
 
