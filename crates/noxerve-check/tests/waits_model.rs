@@ -751,10 +751,9 @@ fn missed_without_a_path() -> WaitsModel {
 /// epoch from the voter anyway: a pre-vote that waits there is answered
 /// again (voter rule 7), and a grant asked there is refused naming the
 /// member with a newer `highest`, which sends it `back` again (rule 9).
-/// An answer that
-/// a closing link loses is asked for again once the voter is back. So rule
-/// 11 tells the member one answer earlier, and no run that the model
-/// makes needs it to reach a holder.
+/// An answer that a closing link loses is asked for again once the voter
+/// is back. So rule 11 tells the member one answer earlier, and no run
+/// that the model makes needs it to reach a holder.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
