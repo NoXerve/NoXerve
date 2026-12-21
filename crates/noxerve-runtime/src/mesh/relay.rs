@@ -2,17 +2,22 @@
 //! no link to, through members that link to both.
 //!
 //! **Reachability.** A worker learns that it cannot link to a member when
-//! opening the link fails. Its `links` state machine remembers that for
-//! [`DIRECT_TICKS`](crate::machines::links::DIRECT_TICKS) ticks of the
-//! pacer, and the worker goes through a relay meanwhile. Each worker advertises, in its membership
-//! metadata (`via`), up to [`VIA_COUNT`] members that hold a direct link to
-//! it: a few worker ids, whatever the size of the group.
+//! opening the link fails, to reach the member or to use it as a relay.
+//! Its `links` state machine marks the member unlinked for
+//! [`UNLINKED_ROUNDS`](crate::machines::links::UNLINKED_ROUNDS) membership
+//! rounds, or until a direct link to it opens: the worker reaches it
+//! through relays meanwhile, and does not dial it as a relay. Each worker
+//! advertises, in its membership metadata (`via`), up to [`VIA_COUNT`]
+//! members that hold a direct link to it: a few worker ids, whatever the
+//! size of the group.
 //!
-//! **Path choice.** The candidate relays for a destination are the members
-//! of the view, those that the destination lists in `via` first, each part
-//! ranked by a rendezvous score keyed by the destination. Every member
-//! ranks them alike, without messages. The worker tries up to
-//! [`RELAY_TRIES`] of them in that order, each over its own direct link.
+//! **Path choice.** [`noxerve_placement::relays::order`] ranks the
+//! candidate relays for a destination from the `via` lists and this
+//! worker's own links: those the destination lists first, then those this
+//! worker links to that a listed link joins to one of them. Whenever a
+//! listed path exists, the first stream goes along it. One attempt opens
+//! at most [`RELAY_TRIES`] streams and dials at most [`DIALS`] members; a
+//! relay that passes the stream on orders its own candidates alike.
 //!
 //! **The stream.** The worker sends [`Frame::RelayOpen`] to the relay,
 //! naming the destination and the source by peer ID, a hop limit and the
@@ -50,11 +55,12 @@
 //! waits for credit instead of filling the relay's memory. Every stream has
 //! windows of its own, so one stream never waits for another's.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Weak;
 
 use async_trait::async_trait;
 use noxerve_net::{Carrier, RelaySession};
+use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES, VIA_COUNT};
 
 use super::*;
 use crate::wire::{
@@ -65,19 +71,12 @@ use crate::wire::{
 /// How many relays a stream may pass through, by default.
 pub(crate) const HOP_LIMIT: u8 = 2;
 
-/// How many relays a worker tries for one destination, and how many times
-/// a call that may repeat is sent through a relay.
-pub(crate) const RELAY_TRIES: usize = 3;
-
 /// How long opening a relayed stream may take, end to end.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The ticks of the pacer that the handshake of a relayed session may take
 /// (10 s at the pace).
 const HANDSHAKE_TICKS: u64 = 1_000;
-
-/// How many members a worker lists in its `via` metadata.
-pub(crate) const VIA_COUNT: usize = 3;
 
 /// How often, at most, a worker announces a new `via` list.
 const VIA_EVERY: Duration = Duration::from_secs(1);
@@ -583,27 +582,47 @@ impl Mesh {
             .unwrap_or_default()
     }
 
-    /// The relays to try for `to`, best first: the members `to` lists in
-    /// `via`, then the rest of the view, each part ranked by a rendezvous
-    /// score keyed by `to`.
-    fn relay_candidates(&self, to: WorkerId, exclude: &[WorkerId]) -> Vec<WorkerId> {
-        let via = self.member_via(to);
-        let (listed, rest): (Vec<WorkerId>, Vec<WorkerId>) = self
-            .view()
-            .members()
-            .iter()
-            .copied()
-            .filter(|&w| w != self.me && w != to && !exclude.contains(&w))
-            .partition(|w| via.contains(w));
+    /// The relays to try for `to`, best first, leaving out `exclude`, for a
+    /// path that may still pass through `relays` of them
+    /// ([`relays::order`]).
+    fn relay_candidates(&self, to: WorkerId, exclude: &[WorkerId], relays: u8) -> Vec<Candidate> {
         let domain = [self.service.as_bytes(), b"/relay"].concat();
-        let key = to.to_be_bytes();
-        let rank = |ids: Vec<WorkerId>| {
-            let n = ids.len();
-            noxerve_placement::place(&self.salt, &View::new(0, ids), &domain, &key, n)
+        let known = Known {
+            mesh: self,
+            linked: self.direct_links(),
+            unlinked: self.unlinked(),
         };
-        let mut ranked = rank(listed);
-        ranked.extend(rank(rest));
-        ranked
+        let view = self.view();
+        relays::order(
+            &self.salt, &domain, &view, self.me, to, exclude, relays, &known,
+        )
+    }
+
+    /// The members this worker holds an open direct link to.
+    fn direct_links(&self) -> BTreeSet<WorkerId> {
+        let open = |l: &&Arc<Link>| !l.relayed && !l.is_closed() && l.is_member();
+        let pool = self.pool.lock().expect("pool lock");
+        pool.values().filter(open).map(|l| l.worker).collect()
+    }
+
+    /// The direct link to `relay`, to pass a stream through it: `None` if
+    /// the deadline passed. A member that cannot be linked to is unlinked.
+    async fn relay_link(
+        self: &Arc<Self>,
+        relay: WorkerId,
+        deadline: Deadline,
+    ) -> Option<Result<Arc<Link>, Failure>> {
+        let linked = self
+            .driver
+            .within(deadline, self.direct_link(relay))
+            .await
+            .ok()?;
+        if let Err(f) = &linked
+            && f.kind != FailureKind::NotFound
+        {
+            self.step_links(links::Input::DirectFailed(relay, true));
+        }
+        Some(linked)
     }
 
     /// A direct link to worker `id`: one that is open, or a new one. Never
@@ -685,17 +704,22 @@ impl Mesh {
         let deadline = self.driver.deadline(OPEN_TIMEOUT);
         let me = self.key.peer_id();
         // A relay's answer tells more than a relay that cannot be reached.
-        let mut last = direct;
-        let mut answered = None;
-        for relay in self.relay_candidates(to, &[]).into_iter().take(RELAY_TRIES) {
-            let first = match self.driver.within(deadline, self.direct_link(relay)).await {
-                Ok(Ok(link)) => link,
-                Ok(Err(f)) => {
+        let (mut answered, mut last) = (None, direct);
+        let mut budget = Budget::default();
+        for c in self.relay_candidates(to, &[], hops) {
+            if !budget.admits(&c) {
+                continue;
+            }
+            let relay = c.worker;
+            let first = match self.relay_link(relay, deadline).await {
+                Some(Ok(link)) => link,
+                Some(Err(f)) => {
                     last = f;
                     continue;
                 }
-                Err(_) => break,
+                None => break,
             };
+            budget.opened += 1;
             let (key, credit) = match self.open_stream(&first, &peer, &me, hops, deadline).await {
                 Ok(opened) => opened,
                 Err(refusal) => {
@@ -751,6 +775,11 @@ impl Mesh {
     /// between the same two workers, both keep the one opened by the
     /// worker with the smaller peer ID, so that both use the same path.
     pub(crate) fn pool_member(&self, link: &Arc<Link>) {
+        // A direct link opened, whichever side opened it: the member is
+        // linked again.
+        if !link.relayed {
+            self.step_links(links::Input::DirectFailed(link.worker, false));
+        }
         let opener = |l: &Link| if l.opened { self.key.peer_id() } else { l.peer };
         let mut pool = self.pool.lock().expect("pool lock");
         let replace = match pool.get(&link.worker) {
@@ -1214,15 +1243,17 @@ impl Mesh {
         }
         if opened.is_none() && hops > 0 {
             let exclude = [link.worker, worker_id(&from)];
-            for relay in self
-                .relay_candidates(to_worker, &exclude)
-                .into_iter()
-                .take(RELAY_TRIES)
-            {
-                let Ok(Ok(next)) = self.driver.within(deadline, self.direct_link(relay)).await
-                else {
+            let mut budget = Budget::default();
+            for c in self.relay_candidates(to_worker, &exclude, hops) {
+                if !budget.admits(&c) {
                     continue;
+                }
+                let next = match self.relay_link(c.worker, deadline).await {
+                    Some(Ok(next)) => next,
+                    Some(Err(_)) => continue,
+                    None => break,
                 };
+                budget.opened += 1;
                 match self.open_stream(&next, &to, &from, hops, deadline).await {
                     Ok((next_key, credit)) => {
                         opened = Some((next, next_key, credit));
@@ -1320,6 +1351,44 @@ impl Mesh {
             *via = (text, Some(now));
         }
         self.publish_meta();
+    }
+}
+
+/// What one attempt to open a relayed stream has spent: streams opened, and
+/// members dialled to pass it through.
+#[derive(Default)]
+struct Budget {
+    opened: usize,
+    dials: usize,
+}
+
+impl Budget {
+    /// Whether `c` may still be tried; a dial it needs counts.
+    fn admits(&mut self, c: &Candidate) -> bool {
+        if self.opened == RELAY_TRIES || (c.dial && self.dials == DIALS) {
+            return false;
+        }
+        self.dials += usize::from(c.dial);
+        true
+    }
+}
+
+/// What a worker knows of links as it orders relays.
+struct Known<'a> {
+    mesh: &'a Mesh,
+    linked: BTreeSet<WorkerId>,
+    unlinked: BTreeSet<WorkerId>,
+}
+
+impl relays::Links for Known<'_> {
+    fn via(&self, worker: WorkerId) -> Vec<WorkerId> {
+        self.mesh.member_via(worker)
+    }
+    fn linked(&self, worker: WorkerId) -> bool {
+        self.linked.contains(&worker)
+    }
+    fn unlinked(&self, worker: WorkerId) -> bool {
+        self.unlinked.contains(&worker)
     }
 }
 

@@ -1,14 +1,15 @@
 //! The `links` state machine: what this worker decides about its links.
 //!
-//! Today it holds two gates, both counted in ticks of the pacer:
+//! Today it holds two gates:
 //!
 //! - **Dials.** After an attempt to open a link to an address fails, the
-//!   address is not dialed again for [`BACKOFF_TICKS`], and what was meant
-//!   for it is dropped meanwhile (membership and every other sender
-//!   tolerate lost messages).
-//! - **Direct links.** After a direct link to a member fails, the worker
-//!   goes through relays for [`DIRECT_TICKS`] before it tries a direct link
-//!   again.
+//!   address is not dialed again for [`BACKOFF_TICKS`] ticks of the pacer,
+//!   and what was meant for it is dropped meanwhile (membership and every
+//!   other sender tolerate lost messages).
+//! - **Direct links.** After a direct link to a member fails, the member is
+//!   **unlinked**: for [`UNLINKED_ROUNDS`] membership rounds the worker
+//!   reaches it through relays, and does not dial it as a relay either. A
+//!   direct link to it that opens, from either side, ends that at once.
 //!
 //! The rest of the link table moves here next (docs/architecture.md, "The
 //! deterministic core").
@@ -22,15 +23,17 @@ use noxerve_placement::WorkerId;
 /// again.
 pub(crate) const BACKOFF_TICKS: u64 = 50;
 
-/// After a direct link to a member failed, the ticks the worker goes
-/// through relays before it tries a direct link again.
-pub(crate) const DIRECT_TICKS: u64 = 3_000;
+/// After a direct link to a member failed, the membership rounds the
+/// member stays unlinked, unless a direct link to it opens first.
+pub(crate) const UNLINKED_ROUNDS: u64 = 30;
 
 /// One input to the `links` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
     /// A tick of the pacer.
     Tick,
+    /// A membership round.
+    Round,
     /// A link to this address is wanted, and none is pooled.
     Dial(String),
     /// An attempt to open a link to this address failed.
@@ -39,7 +42,8 @@ pub(crate) enum Input {
     Opened(String),
     /// A link to this member is wanted: directly, or through relays?
     Direct(WorkerId),
-    /// A direct link to this member failed (`true`) or opened (`false`).
+    /// A direct link to this member failed (`true`) or opened (`false`),
+    /// whichever side opened it.
     DirectFailed(WorkerId, bool),
 }
 
@@ -64,10 +68,19 @@ pub(crate) enum Output {
 pub(crate) struct LinksMachine {
     /// Ticks so far.
     now: u64,
+    /// Membership rounds so far.
+    rounds: u64,
     /// The tick of the last failed attempt, by address, while it counts.
     failed: BTreeMap<String, u64>,
-    /// The tick a direct link to a member last failed, while it counts.
+    /// The round a direct link to a member last failed, while it counts.
     direct: BTreeMap<WorkerId, u64>,
+}
+
+impl LinksMachine {
+    /// The members that are unlinked now.
+    pub(crate) fn unlinked(&self) -> impl Iterator<Item = WorkerId> + '_ {
+        self.direct.keys().copied()
+    }
 }
 
 impl Machine for LinksMachine {
@@ -80,7 +93,11 @@ impl Machine for LinksMachine {
                 self.now += 1;
                 let now = self.now;
                 self.failed.retain(|_, &mut at| now - at < BACKOFF_TICKS);
-                self.direct.retain(|_, &mut at| now - at < DIRECT_TICKS);
+            }
+            Input::Round => {
+                self.rounds += 1;
+                let now = self.rounds;
+                self.direct.retain(|_, &mut at| now - at < UNLINKED_ROUNDS);
             }
             Input::Dial(addr) => match self.failed.get(&addr) {
                 Some(&at) => out.push(Output::Refuse {
@@ -97,7 +114,7 @@ impl Machine for LinksMachine {
             }
             Input::Direct(id) => out.push(Output::Direct(id, !self.direct.contains_key(&id))),
             Input::DirectFailed(id, true) => {
-                self.direct.insert(id, self.now);
+                self.direct.insert(id, self.rounds);
             }
             Input::DirectFailed(id, false) => {
                 self.direct.remove(&id);
@@ -133,6 +150,29 @@ mod tests {
         assert_eq!(out, [Output::Dial(a())]);
     }
 
+    /// A member stays unlinked for its rounds, however many ticks pass,
+    /// and no longer once a direct link to it opens.
+    #[test]
+    fn a_member_stays_unlinked_for_its_rounds_or_until_a_link_opens() {
+        let mut m = LinksMachine::default();
+        let direct = |m: &mut LinksMachine| run(m, [Input::Direct(7)])[0].clone();
+        m.step(Input::DirectFailed(7, true), &mut Vec::new());
+        for _ in 0..100 * UNLINKED_ROUNDS {
+            m.step(Input::Tick, &mut Vec::new());
+        }
+        assert_eq!(direct(&mut m), [Output::Direct(7, false)]);
+        for _ in 0..UNLINKED_ROUNDS - 1 {
+            m.step(Input::Round, &mut Vec::new());
+        }
+        assert_eq!(direct(&mut m), [Output::Direct(7, false)]);
+        m.step(Input::Round, &mut Vec::new());
+        assert_eq!(direct(&mut m), [Output::Direct(7, true)]);
+
+        m.step(Input::DirectFailed(7, true), &mut Vec::new());
+        m.step(Input::DirectFailed(7, false), &mut Vec::new());
+        assert_eq!(direct(&mut m), [Output::Direct(7, true)]);
+    }
+
     #[test]
     fn the_links_machine_obeys_the_laws_of_state_machines() {
         let mut x = 7u64;
@@ -147,6 +187,7 @@ mod tests {
                     0 => Input::Failed(addr),
                     1 => Input::Opened(addr),
                     2 | 3 => Input::Dial(addr),
+                    4 => Input::Round,
                     _ => Input::Tick,
                 }
             })

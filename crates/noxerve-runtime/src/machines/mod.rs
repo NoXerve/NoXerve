@@ -182,6 +182,7 @@ impl Core {
             self.calls(calls::Input::Doubted(doubted), out);
         }
         if round {
+            self.links(links::Input::Round, out);
             let mut overdue = Vec::new();
             self.calls.step(calls::Input::Round(heard), &mut overdue);
             for o in overdue {

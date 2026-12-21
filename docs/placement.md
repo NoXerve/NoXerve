@@ -100,7 +100,21 @@ For many small writes, [`RotatedTrees`](../crates/noxerve-placement/src/fanout/r
 
 ### Relays
 
-Rendezvous scores also choose relays. When a worker cannot open a link to a worker `d` of its group, it reaches `d` through another worker that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the workers of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every worker ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few workers, and when one fails, every worker moves to the same next one. Each memberships at most three such workers, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per worker, never a routing table.
+Rendezvous scores also choose relays. When a worker `s` cannot open a link to a worker `d` of its group, it reaches `d` through workers that link to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)), one or two of them. Each worker lists in its metadata, under `via`, at most three workers that hold a direct link to it, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per worker, never a routing table.
+
+**Listed links and paths.** A link between two workers is **listed** when either one lists the other in `via`. A **listed path** from `s` to `d` is either `s, v, d` or `s, x, v, d`, where `s` holds an open direct link to the first relay, `d` lists `v`, and, on the longer path, the link between `x` and `v` is listed. Whether a listed path exists is judged on the `via` lists as `s`'s membership records have them. This is the notion of "reaches through relays" that other rules of the platform cite.
+
+**The order.** `s` orders the candidates in five classes ([`relays::order`](../crates/noxerve-placement/src/relays.rs)), each ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`:
+
+1. the workers `d` lists that `s` holds a link to;
+2. the other workers `d` lists;
+3. the workers `s` holds a link to that a listed link joins to a worker `d` lists;
+4. the other workers `s` holds a link to;
+5. the rest of the view.
+
+Classes 3 and 4 need a second relay. A worker that a direct link from `s` failed to lately is **unlinked** for 30 membership rounds, or until a direct link with it opens: `s` does not dial it as a relay meanwhile. A relay that passes a stream on orders its own candidates the same way, for a path of one relay fewer. Every worker that knows the same ranks the candidates alike, without messages, so the relayed traffic for `d` gathers on the same few workers, and when one fails, every worker moves to the same next one. Class 4 depends on the links `s` holds, and its order is fixed by them and by the scores: it is deterministic. A relay of class 4 that cannot pass the stream on is no longer a link of `s` once it fails, or is unlinked, so the next attempt moves on.
+
+**What it promises.** With current records, whenever a listed path from `s` to `d` exists, the first stream `s` opens goes along one. One attempt opens at most three streams and dials at most six workers, whatever the size of the group. A path made only of links that neither end lists is found only through classes 4 and 5, and not surely: finding every such path would take asking every worker `s` links to, which is a flood.
 
 **Measured.** `noxerve-sim` applies this rule to 1,000 workers on every change, and 5,000 nightly, of which a tenth accept no links and hold direct links only to the eight workers each dialled. Every worker that needs a relay to such a worker ranks the same first relay, and that relay holds a direct link to it, so every relayed pair is one hop apart. No worker relays for more than 2 of them (3 at 5,000 workers), against a mean of 1.06. When the busiest relay fails, every worker moves its targets to the same next relay. A target that listed the failed worker without relaying through it lists another in its place, and that one can outrank its first relay: at 5,000 workers, one target of 502 changed relays this way.
 

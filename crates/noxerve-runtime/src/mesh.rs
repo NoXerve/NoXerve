@@ -717,6 +717,13 @@ impl Mesh {
             .collect()
     }
 
+    /// The members that are unlinked now: a direct link to them failed
+    /// lately ([`links::UNLINKED_ROUNDS`]).
+    pub(crate) fn unlinked(&self) -> BTreeSet<WorkerId> {
+        let core = self.core.lock().expect("core lock");
+        core.links.unlinked().collect()
+    }
+
     /// Feeds `input` to the `effects` state machine, and gives what it
     /// gives: the outputs of the attempt the input was for.
     pub(crate) fn step_effects(

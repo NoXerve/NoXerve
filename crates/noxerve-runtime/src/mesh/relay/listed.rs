@@ -51,6 +51,11 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
     let link = pooled(&s, &t).expect("a pooled link to t");
     assert!(link.relayed && link.opened);
     assert_eq!(link.via, Some(x.worker.id()));
+    // Each member it could not dial is unlinked: the next attempt dials
+    // none of them.
+    let unlinked = mesh.unlinked();
+    assert!(listed.iter().all(|v| unlinked.contains(v)), "{unlinked:?}");
+
     for m in [t, v3, v2, v1, x, s] {
         m.worker.shutdown().await;
     }

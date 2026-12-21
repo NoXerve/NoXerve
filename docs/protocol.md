@@ -1944,15 +1944,23 @@ Credit is counted in bytes per stream, so a stream never waits for another strea
 | `busy` | the receiver passes on as many streams as it allows |
 | `invalid` | `to` or `from` is not 32 bytes |
 
-**Reachability.** A worker learns that it cannot link to a worker when opening a direct link to it fails (section 9.2) or times out. It then reaches that worker through relays, and tries a direct link again only after 30 seconds, when it next needs a link. Each worker lists in its membership metadata, under `via`, up to three workers that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), 3)`, and announces a change at most once a second. This is the only reachability state that travels: a few worker ids per worker, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing.
+**Reachability.** A worker learns that it cannot link to a worker when opening a direct link to it fails (section 9.2) or times out, whether it wanted the worker as an end or as a relay. That worker is then **unlinked** for `unlinked-rounds` of the worker's own membership rounds (section 9.2), 30 in the reference implementation, or until a direct link with it opens, whichever side opens it: meanwhile the worker reaches it through relays, and does not dial it as a relay. Each worker lists in its membership metadata, under `via`, up to three workers that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), 3)`, and announces a change at most once a second. This is the only reachability state that travels: a few worker ids per worker, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing.
 
-**Path choice.** The opening end ranks candidate relays for the worker `d` it wants to reach: the workers of its view other than itself and `d`, those that `d` lists in `via` first, each of the two parts ranked by
+**Path choice.** The opening end orders candidate relays for the worker `d` it wants to reach in five classes, leaving out itself, `d` and unlinked workers that it would have to dial ([placement.md, "Relays"](placement.md#relays), which also defines a listed path):
+
+1. the workers that `d` lists in `via` that it holds an open direct link to;
+2. the other workers that `d` lists;
+3. the workers it holds an open direct link to that a listed link joins to a worker `d` lists: one lists the other in `via`;
+4. the other workers it holds an open direct link to;
+5. the rest of its view.
+
+Classes 3 and 4 come only while the stream may still pass through two relays; for the last relay, the workers it holds a link to come as one class after the second. Each class is ranked by
 
 ```text
-place(salt, part, service_id || "/relay", u64be(d), len(part))
+place(salt, class, service_id || "/relay", u64be(d), len(class))
 ```
 
-so that every worker ranks them alike, without messages. It tries up to three candidates in that order, each over its own direct link to the candidate, and sends `relay-open` with `to` and `from` set to the two ends' peer IDs (`to` from `d`'s `peer` metadata, which MUST hash to `d`'s worker id, section 2.4), `hops` set to its hop limit (2 by default), and the time it waits, 5 seconds in the reference implementation, as `deadline-ms`.
+so that every worker that knows the same ranks them alike, without messages. It tries the candidates in that order, each over its own direct link, opening at most three streams and dialing at most six candidates in one attempt, and sends `relay-open` with `to` and `from` set to the two ends' peer IDs (`to` from `d`'s `peer` metadata, which MUST hash to `d`'s worker id, section 2.4), `hops` set to its hop limit (2 by default), and the time it waits, 5 seconds in the reference implementation, as `deadline-ms`. Whenever a listed path to `d` exists, the first stream goes along one.
 
 **At a relay.** A worker that receives `relay-open` for another worker:
 
@@ -1960,7 +1968,7 @@ so that every worker ranks them alike, without messages. It tries up to three ca
 2. refuses with `unreachable` while it is leaving its group, and when `to` names no worker of its view;
 3. refuses with `hop-limit` if `hops` is 0;
 4. refuses with `busy` when it already passes on its maximum of streams (256 in the reference implementation), or of streams that came in on that connection (32), or when the two windows of a new stream would not fit in its total; otherwise it reserves them;
-5. otherwise opens a stream to the worker `to` over a direct link, with `hops - 1` and the time left; if it has none, and `hops - 1` is at least 1, it tries its own candidate relays for `to` (as above, without the sender and `from`) instead;
+5. otherwise opens a stream to the worker `to` over a direct link, with `hops - 1` and the time left; if it has none, and `hops - 1` is at least 1, it tries its own candidate relays for `to` (as above, for a path of `hops - 1` relays, without the sender and `from`) instead;
 6. answers `relay-opened` with its first credit once the next hop did, grants the next hop its first credit, and then passes the bytes of every `relay-data` of either stream on to the other as the other's credit allows, and every `relay-close`; or answers `relay-refused` with the last reason it got.
 
 A stream therefore passes through at most as many relays as the opening end's hop limit. A relay reads only these routing fields and the credit: `data` is the TLS session of section 4.4, which a relay passes on unchanged, though not necessarily cut into the same frames.
