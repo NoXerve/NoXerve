@@ -438,8 +438,12 @@ impl Bus {
         let absent: BTreeSet<WorkerId> = self.absent().into_iter().chain(unseen.copied()).collect();
         let known = self.workers[&from].vote.knew.clone();
         self.learn_in_use(to);
-        let in_use = self.one_in_use(to);
-        let in_use = in_use.or_else(|| self.workers[&to].vote.certified.clone());
+        // Pinned, it stands on the set its worker knows in use alone; not
+        // pinned, also on the one it held on or was shown (rules 1 and 3).
+        let one = self.one_in_use(to);
+        let w = &self.workers[&to];
+        let shown = w.chosen.is_none() || self.plant == Plant::PinnedStandsOnShown;
+        let in_use = one.or_else(|| w.vote.certified.clone().filter(|_| shown));
         let w = self.workers.get_mut(&to).expect("a worker");
         w.vote.answers += 1;
         // Rule 1: a voter not pinned decides by placement and its pin

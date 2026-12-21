@@ -586,7 +586,9 @@ async fn an_unpinned_voter_stands_on_the_set_its_worker_held_on() {
 /// A voter pinned to a first set that is not in use, whose worker knows
 /// another first set in use, stands on that one: to a request for its own
 /// set it names the set in use, and stores nothing, since its worker keeps
-/// what it knows in memory alone. Knowing none, it grants its pin again.
+/// what it knows in memory alone. Knowing none, it grants its pin again,
+/// also once it was shown a certificate of another set: that set may have
+/// grown since, into its own.
 #[tokio::test(flavor = "current_thread")]
 async fn a_voter_pinned_to_a_set_not_in_use_names_the_set_in_use() {
     let kept = Arc::new(Kept::default());
@@ -607,6 +609,7 @@ async fn a_voter_pinned_to_a_set_not_in_use_names_the_set_in_use() {
     assert_eq!(kept.0.lock().unwrap().len(), stored);
     assert!(!desk.refuses(&pin));
     desk.in_use(None);
+    desk.shown(&in_use);
     let d = vote(&desk, 10, &pin, &grant(2, 2), Some(&pin)).await;
     assert!(matches!(&d, Decision::Reply { .. }), "{d:?}");
 }
