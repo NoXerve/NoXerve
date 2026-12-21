@@ -2770,11 +2770,11 @@ fn a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from() {
         successor: Some(lifetime(30)),
         version: 0,
     };
-    let reply = v.handle_seeing(10, &handover, |m| m != 30);
+    let reply = v.handle_on(10, 0, &handover, |m| m != 30);
     assert_eq!(refusal(&reply), Some(Refusal::NoPath));
     assert_eq!(v.holding(), None, "it keeps no epoch for 30");
     assert!(v.durable().released);
-    let reply = v.handle_seeing(10, &handover, |_| true);
+    let reply = v.handle_on(10, 0, &handover, |_| true);
     assert!(
         matches!(reply, HoldReply::Granted { holder, .. } if holder == lifetime(30)),
         "{reply:?}"
@@ -3170,7 +3170,14 @@ mod composite {
                     let n = self.wire.len();
                     match self.wire.remove(i % n) {
                         Wire::Request(from, v, request) => {
-                            self.voter(v, VoterInput::Request { from, request });
+                            self.voter(
+                                v,
+                                VoterInput::Request {
+                                    from,
+                                    link: 0,
+                                    request,
+                                },
+                            );
                         }
                         Wire::Withdraw(from, v, round) => {
                             self.voter(v, VoterInput::Withdraw { from, round });

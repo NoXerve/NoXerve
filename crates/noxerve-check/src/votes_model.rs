@@ -204,7 +204,7 @@ impl VotesModel {
         if self.mutant == Mutant::DeafToLinks {
             return;
         }
-        w.voters[voter as usize - 1].link_closed(ASKS);
+        w.voters[voter as usize - 1].link_closed(ASKS, 0);
         let was = w.candidate.is_attempting();
         let out = w.candidate.link_closed(voter);
         Self::outputs(w, was, out);
@@ -276,7 +276,7 @@ impl Model for VotesModel {
                     Msg::Request(request) => {
                         let voter = &mut w.voters[e.to as usize - 1];
                         voter.lifetime(ASKS, 1);
-                        let reply = answer(self.mutant, voter, ASKS, &request);
+                        let reply = answer(self.mutant, voter, ASKS, 0, &request);
                         let (instance, key) = (Instance::default(), ModelKey(e.to));
                         let signed = SignedReply::sign(reply, ASKS, &instance, 0, &key);
                         w.net.insert(Envelope {

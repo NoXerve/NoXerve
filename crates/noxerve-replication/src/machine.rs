@@ -29,6 +29,8 @@ pub enum VoterInput {
     Request {
         /// The candidate, as its link proved.
         from: WorkerId,
+        /// The link it came on.
+        link: u64,
         /// The request.
         request: HoldRequest,
     },
@@ -49,8 +51,9 @@ pub enum VoterInput {
         /// Its round when it withdrew.
         round: RoundId,
     },
-    /// The link to this member closed: [`HoldVoter::link_closed`].
-    LinkClosed(WorkerId),
+    /// The link with this id to this member closed:
+    /// [`HoldVoter::link_closed`].
+    LinkClosed(WorkerId, u64),
 }
 
 /// What a hold voter gives: a reply to a candidate, with the state to
@@ -72,9 +75,13 @@ impl Machine for HoldVoter {
 
     fn step(&mut self, input: VoterInput, out: &mut Vec<VoterOutput>) {
         match input {
-            VoterInput::Request { from, request } => {
+            VoterInput::Request {
+                from,
+                link,
+                request,
+            } => {
                 let vote = self.vote(from, &request);
-                self.take_pre_vote(from, &request, &vote.reply);
+                self.take_pre_vote(from, link, &request, &vote.reply);
                 out.push(VoterOutput {
                     to: from,
                     reply: vote.reply,
@@ -85,7 +92,7 @@ impl Machine for HoldVoter {
             VoterInput::Verdict(member, verdict) => self.verdict(member, verdict),
             VoterInput::Lifetime(member, incarnation) => self.lifetime(member, incarnation),
             VoterInput::Withdraw { from, round } => self.withdraw(from, round),
-            VoterInput::LinkClosed(from) => self.link_closed(from),
+            VoterInput::LinkClosed(from, link) => self.link_closed(from, link),
         }
         if let Some((to, reply)) = self.due() {
             out.push(VoterOutput {

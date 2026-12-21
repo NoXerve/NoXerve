@@ -960,19 +960,21 @@ impl HoldVoter {
     /// as simulations. A late answer that the store made due is for
     /// [`due`](Self::due).
     pub fn handle(&mut self, from: WorkerId, request: &HoldRequest) -> HoldReply {
-        self.handle_seeing(from, request, |_| true)
+        self.handle_on(from, 0, request, |_| true)
     }
 
-    /// [`handle`](Self::handle), for a voter that sees a path from a member
-    /// only where `reaches` says so ([`vote_seeing`](Self::vote_seeing)).
-    pub fn handle_seeing(
+    /// [`handle`](Self::handle), for a request that came on `from`'s link
+    /// `link`, to a voter that sees a path from a member only where
+    /// `reaches` says so ([`vote_seeing`](Self::vote_seeing)).
+    pub fn handle_on(
         &mut self,
         from: WorkerId,
+        link: u64,
         request: &HoldRequest,
         reaches: impl Fn(WorkerId) -> bool,
     ) -> HoldReply {
         let vote = self.vote_seeing(from, request, reaches);
-        self.take_pre_vote(from, request, &vote.reply);
+        self.take_pre_vote(from, link, request, &vote.reply);
         if let Some(durable) = vote.store {
             self.stored(durable);
         }

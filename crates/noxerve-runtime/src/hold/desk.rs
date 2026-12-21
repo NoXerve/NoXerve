@@ -12,7 +12,7 @@
 //! answer arrived: nobody counts on the vote, and the voter only refuses more
 //! than it would have.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use noxerve_placement::{GroupSalt, WorkerId};
@@ -112,9 +112,6 @@ pub(crate) enum Decision {
 struct DeskState {
     voter: HoldVoter,
     pinned: Option<Vec<WorkerId>>,
-    /// The link each candidate's last pre-vote came on: a pre-vote waits
-    /// as long as that link lasts, and its late answer goes on it.
-    links: BTreeMap<WorkerId, u64>,
 }
 
 impl DeskState {
@@ -123,7 +120,7 @@ impl DeskState {
     fn due(&mut self) -> Vec<(From, HoldReply)> {
         let mut due = Vec::new();
         while let Some((to, reply)) = self.voter.due() {
-            let link = self.links.get(&to).copied().unwrap_or_default();
+            let link = self.voter.link(to).unwrap_or_default();
             due.push(((to, link), reply));
         }
         due
@@ -176,7 +173,6 @@ impl Desk {
             state: Mutex::new(DeskState {
                 voter: HoldVoter::from_durable(durable),
                 pinned,
-                links: BTreeMap::new(),
             }),
             turn: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeSet::new()),
@@ -223,11 +219,7 @@ impl Desk {
 
     /// Link `from` closed: a pre-vote that waited on it waits no more.
     pub(crate) fn link_closed(&self, from: From) {
-        let mut st = self.lock();
-        if st.links.get(&from.0) == Some(&from.1) {
-            st.links.remove(&from.0);
-            st.voter.link_closed(from.0);
-        }
+        self.lock().voter.link_closed(from.0, from.1);
     }
 
     /// The answers to waiting pre-votes that are due now. A decision under
@@ -310,10 +302,7 @@ impl Desk {
             }
         }
         let mut st = self.lock();
-        st.voter.take_pre_vote(from.0, request, &vote.reply);
-        if matches!(request, HoldRequest::PreVote { .. }) {
-            st.links.insert(from.0, from.1);
-        }
+        st.voter.take_pre_vote(from.0, from.1, request, &vote.reply);
         Decision::Reply {
             reply: vote.reply,
             pinned: pin,

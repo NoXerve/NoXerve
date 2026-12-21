@@ -51,6 +51,10 @@ pub(super) struct Waiting {
     told: Option<WorkerId>,
     /// A waiter that a handover made the holder: it is told so.
     handed: Option<WorkerId>,
+    /// The link that each candidate's kept pre-vote came on: it waits, or
+    /// stays named, as long as that link lasts, and its late answer goes
+    /// on it.
+    links: BTreeMap<WorkerId, u64>,
     /// The newest round that each candidate withdrew: a pre-vote of that
     /// round or an older one that comes after came late.
     withdrawn: BTreeMap<WorkerId, RoundId>,
@@ -165,6 +169,12 @@ impl HoldVoter {
         self.waiting.open.keys().copied()
     }
 
+    /// The link that `from`'s kept pre-vote came on, the one its late
+    /// answer goes on.
+    pub fn link(&self, from: WorkerId) -> Option<u64> {
+        self.waiting.links.get(&from).copied()
+    }
+
     /// The round of `from`'s pre-vote that waits here, or that the voter
     /// named.
     pub fn kept_round(&self, from: WorkerId) -> Option<RoundId> {
@@ -173,14 +183,21 @@ impl HoldVoter {
         open.or(named.map(|(_, r, _)| r))
     }
 
-    /// Takes in a pre-vote from `from` and the reply that
-    /// [`vote`](Self::vote) gave it: a pre-vote refused because another
-    /// member holds the hold, or because the voter named another, stays
-    /// open, and one answered yes names its candidate. A new pre-vote of
-    /// the member named ends the naming first: it asks again, so its last
-    /// attempt failed. A probe, and a pre-vote of an older round than the
-    /// one that waits or was named, change nothing.
-    pub fn take_pre_vote(&mut self, from: WorkerId, request: &HoldRequest, reply: &HoldReply) {
+    /// Takes in a pre-vote from `from`, which came on its link `link`, and
+    /// the reply that [`vote`](Self::vote) gave it: a pre-vote refused
+    /// because another member holds the hold, or because the voter named
+    /// another, stays open, and one answered yes names its candidate. A new
+    /// pre-vote of the member named ends the naming first: it asks again,
+    /// so its last attempt failed. A probe, and a pre-vote of an older
+    /// round than the one that waits or was named, change nothing, and so
+    /// leave the link of the kept one as it was.
+    pub fn take_pre_vote(
+        &mut self,
+        from: WorkerId,
+        link: u64,
+        request: &HoldRequest,
+        reply: &HoldReply,
+    ) {
         let &HoldRequest::PreVote {
             round,
             version,
@@ -231,6 +248,7 @@ impl HoldVoter {
         if self.named() == Some(from) {
             self.waiting.named = None;
         }
+        self.waiting.links.insert(from, link);
         match reply {
             HoldReply::PreVote {
                 refusal: Some(Refusal::Held { holder }),
@@ -256,9 +274,15 @@ impl HoldVoter {
         }
     }
 
-    /// The link to `from` closed: its pre-vote waits no more, and it is
-    /// named no more.
-    pub fn link_closed(&mut self, from: WorkerId) {
+    /// The link `link` to `from` closed: a pre-vote that came on it waits
+    /// no more, and is named no more. One that came on another link, newer
+    /// or older, stays: the close of one link says nothing of another, and
+    /// may be taken in after a pre-vote that came on the next one.
+    pub fn link_closed(&mut self, from: WorkerId, link: u64) {
+        if self.waiting.links.get(&from) != Some(&link) {
+            return;
+        }
+        self.waiting.links.remove(&from);
         // Not a withdrawal: the candidate's attempt may go on, and ask
         // again over the next link.
         self.wait_no_more(

@@ -216,17 +216,21 @@ pub enum Mutant {
     DeafToLinks,
 }
 
-/// Hands `request` from candidate `from` to `voter`, with the planted bug
-/// `mutant`, and returns the reply. The voter stores what it decides at
+/// Hands `request` from candidate `from`, which came on its link `link`, to
+/// `voter`, with the planted bug `mutant`, and returns the reply. The voter stores what it decides at
 /// once, as a voter whose storage never fails.
 pub fn answer(
     mutant: Mutant,
     voter: &mut HoldVoter,
     from: WorkerId,
+    link: u64,
     request: &HoldRequest,
 ) -> HoldReply {
+    let handle = |voter: &mut HoldVoter, request: &HoldRequest| {
+        voter.handle_on(from, link, request, |_| true)
+    };
     match (mutant, request) {
-        (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks, _) => voter.handle(from, request),
+        (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks, _) => handle(voter, request),
         (
             Mutant::BlindHandover,
             &HoldRequest::Release {
@@ -235,8 +239,8 @@ pub fn answer(
                 successor,
                 ..
             },
-        ) => voter.handle(
-            from,
+        ) => handle(
+            voter,
             &HoldRequest::Release {
                 round,
                 token,
@@ -251,7 +255,7 @@ pub fn answer(
             let of_record =
                 durable.highest == token && durable.holder.is_some_and(|h| h.worker == from);
             let reply = if of_record {
-                voter.handle(from, request)
+                handle(voter, request)
             } else {
                 HoldReply::Refused {
                     round,
@@ -270,6 +274,6 @@ pub fn answer(
                 reply => reply,
             }
         }
-        _ => voter.handle(from, request),
+        _ => handle(voter, request),
     }
 }

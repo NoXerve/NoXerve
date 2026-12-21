@@ -637,7 +637,7 @@ impl HoldModel {
                 let reply = if self.liar == Some(to) {
                     lie(from, incarnation, &request)
                 } else {
-                    answer(self.mutant, voter, from, &request)
+                    answer(self.mutant, voter, from, 0, &request)
                 };
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
                 w.net.insert(Envelope {
@@ -758,7 +758,7 @@ impl HoldModel {
             return;
         };
         if let Voter::Up(up) = &mut w.voters[v] {
-            up.link_closed(candidate);
+            up.link_closed(candidate, 0);
             self.due(w, v);
         }
         let out = w.candidates[c].candidate.link_closed(voter);
@@ -1074,7 +1074,7 @@ impl Model for HoldModel {
                     // The voters' links to it close.
                     for v in 0..w.voters.len() {
                         if let Voter::Up(voter) = &mut w.voters[v] {
-                            voter.link_closed(id);
+                            voter.link_closed(id, 0);
                             self.due(&mut w, v);
                         }
                     }

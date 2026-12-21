@@ -137,7 +137,7 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
         Just(Verdict::Dead)
     ];
     prop_oneof![
-        4 => (1u64..4, request).prop_map(|(from, request)| VoterInput::Request { from, request }),
+        4 => (1u64..4, request).prop_map(|(from, request)| VoterInput::Request { from, link: 0, request }),
         1 => (1u64..4, verdict).prop_map(|(m, v)| VoterInput::Verdict(m, v)),
         1 => (1u64..4, 0u64..3).prop_map(|(m, i)| VoterInput::Lifetime(m, i)),
     ]

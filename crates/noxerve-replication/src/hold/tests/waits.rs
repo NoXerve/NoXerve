@@ -27,7 +27,7 @@ fn ask(v: &mut HoldVoter, from: &[WorkerId]) -> Vec<HoldReply> {
     for &f in from {
         let request = pre_vote(1);
         let reply = v.vote(f, &request).reply;
-        v.take_pre_vote(f, &request, &reply);
+        v.take_pre_vote(f, 0, &request, &reply);
         replies.push(reply);
     }
     replies
@@ -53,7 +53,7 @@ fn a_voter_names_the_best_ranked_waiter_once_it_can_grant() {
         assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
         // Nobody else until the one named holds, goes or asks again.
         assert_eq!(v.due(), None);
-        v.link_closed(order[0]);
+        v.link_closed(order[0], 0);
         let (next, _) = v.due().unwrap();
         assert_eq!(next, order[1]);
     }
@@ -63,7 +63,7 @@ fn a_voter_names_the_best_ranked_waiter_once_it_can_grant() {
 fn a_waiter_whose_link_closes_is_not_named() {
     let mut v = held(None);
     ask(&mut v, &[10, 20]);
-    v.link_closed(10);
+    v.link_closed(10, 0);
     let release = HoldRequest::Release {
         round: r(1),
         token: token(1),
@@ -157,7 +157,7 @@ fn a_voter_names_nobody_once_a_member_that_released_holds_again() {
         probe: false,
     };
     let reply = v.vote(20, &again).reply;
-    v.take_pre_vote(20, &again, &reply);
+    v.take_pre_vote(20, 0, &again, &reply);
     assert!(yes(&reply));
     assert!(yes(&ask(&mut v, &[10])[0]));
     assert_eq!(v.named(), Some(10));
@@ -181,7 +181,7 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
         probe: false,
     };
     let reply = v.vote(10, &newer).reply;
-    v.take_pre_vote(10, &newer, &reply);
+    v.take_pre_vote(10, 0, &newer, &reply);
     assert_eq!(v.kept_round(10), Some(r(3)));
     let handover = HoldRequest::Release {
         round: r(2),
@@ -218,7 +218,7 @@ fn a_late_pre_vote_of_a_member_named_before_a_better_one_waits_nowhere() {
     let mut v = HoldVoter::new().with_ranking(salt, b"lead");
     let newer = pre_vote(3);
     let reply = v.vote(order[1], &newer).reply;
-    v.take_pre_vote(order[1], &newer, &reply);
+    v.take_pre_vote(order[1], 0, &newer, &reply);
     assert_eq!(v.named(), Some(order[1]));
     ask(&mut v, &[order[0]]);
     assert_eq!(v.named(), Some(order[0]));
@@ -231,7 +231,7 @@ fn a_late_pre_vote_of_a_member_named_before_a_better_one_waits_nowhere() {
             ..
         }
     ));
-    v.take_pre_vote(order[1], &late, &reply);
+    v.take_pre_vote(order[1], 0, &late, &reply);
     assert_eq!(v.kept_round(order[1]), None, "the late copy waits nowhere");
 }
 
@@ -242,13 +242,13 @@ fn a_late_pre_vote_of_a_member_named_that_came_to_hold_waits_nowhere() {
     let mut v = HoldVoter::new();
     let newer = pre_vote(2);
     let reply = v.vote(10, &newer).reply;
-    v.take_pre_vote(10, &newer, &reply);
+    v.take_pre_vote(10, 0, &newer, &reply);
     assert_eq!(v.named(), Some(10));
     v.handle(10, &grant(3, 2));
     assert_eq!(v.named(), None);
     let late = pre_vote(1);
     let reply = v.vote(10, &late).reply;
-    v.take_pre_vote(10, &late, &reply);
+    v.take_pre_vote(10, 0, &late, &reply);
     assert_eq!(v.kept_round(10), None, "the late copy waits nowhere");
 }
 
@@ -306,7 +306,7 @@ fn a_late_older_pre_vote_changes_nothing() {
     let ask_in = |v: &mut HoldVoter, seq| {
         let request = pre_vote(seq);
         let reply = v.vote(20, &request).reply;
-        v.take_pre_vote(20, &request, &reply);
+        v.take_pre_vote(20, 0, &request, &reply);
     };
     ask_in(&mut v, 2);
     ask_in(&mut v, 1);
@@ -640,12 +640,12 @@ fn a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere() {
     let mut v = held(None);
     let request = pre_vote(2);
     let reply = v.vote(10, &request).reply;
-    v.take_pre_vote(10, &request, &reply);
+    v.take_pre_vote(10, 0, &request, &reply);
     assert_eq!(v.waiting().collect::<Vec<_>>(), vec![10]);
     v.withdraw(10, r(2));
     let late = pre_vote(1);
     let reply = v.vote(10, &late).reply;
-    v.take_pre_vote(10, &late, &reply);
+    v.take_pre_vote(10, 0, &late, &reply);
     assert_eq!(v.waiting().count(), 0);
 }
 
@@ -657,9 +657,9 @@ fn a_pre_vote_asked_again_after_its_link_closed_waits_again() {
     for _ in 0..2 {
         let request = pre_vote(2);
         let reply = v.vote(10, &request).reply;
-        v.take_pre_vote(10, &request, &reply);
+        v.take_pre_vote(10, 0, &request, &reply);
         assert_eq!(v.waiting().collect::<Vec<_>>(), vec![10]);
-        v.link_closed(10);
+        v.link_closed(10, 0);
         assert_eq!(v.waiting().count(), 0);
     }
 }
@@ -719,7 +719,7 @@ fn a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another() {
         probe: false,
     };
     let reply = v.vote(10, &again).reply;
-    v.take_pre_vote(10, &again, &reply);
+    v.take_pre_vote(10, 0, &again, &reply);
     assert!(
         yes(&reply),
         "a better-ranked member that asks is named at once"
@@ -737,7 +737,7 @@ fn a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting() {
     let mut v = held(None);
     let request = pre_vote(10);
     let reply = v.vote(10, &request).reply;
-    v.take_pre_vote(10, &request, &reply);
+    v.take_pre_vote(10, 0, &request, &reply);
     assert_eq!(v.kept_round(10), Some(r(10)));
     v.verdict(9, Verdict::Dead);
     let late = HoldRequest::Grant {
@@ -758,4 +758,25 @@ fn a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting() {
             ..
         } if round == r(10)
     ));
+}
+
+/// 10's pre-vote comes on link 1 and waits; link 1 closes, 10 asks again on
+/// link 2, and the voter takes in the close of link 1 only after the new
+/// pre-vote: the runtime does not order the close of one link against the
+/// frames of another. The new pre-vote still waits; the close of link 2
+/// ends it.
+#[test]
+fn the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting() {
+    let mut v = held(None);
+    let first = pre_vote(1);
+    let reply = v.vote(10, &first).reply;
+    v.take_pre_vote(10, 1, &first, &reply);
+    let again = pre_vote(2);
+    let reply = v.vote(10, &again).reply;
+    v.take_pre_vote(10, 2, &again, &reply);
+    v.link_closed(10, 1);
+    assert_eq!(v.kept_round(10), Some(r(2)), "it came on link 2");
+    assert_eq!(v.link(10), Some(2));
+    v.link_closed(10, 2);
+    assert_eq!(v.kept_round(10), None);
 }

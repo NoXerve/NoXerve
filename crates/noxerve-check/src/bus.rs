@@ -1160,7 +1160,7 @@ impl Bus {
                     return;
                 }
                 if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
-                    v.link_closed(client);
+                    v.link_closed(client, 0);
                     self.due(server);
                 }
             }
@@ -1584,7 +1584,7 @@ impl Bus {
                 let reply = if self.liar == Some(to) {
                     lie(from, lifetime.unwrap_or_default(), &r)
                 } else {
-                    answer(mutant, voter, from, &r)
+                    answer(mutant, voter, from, 0, &r)
                 };
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
