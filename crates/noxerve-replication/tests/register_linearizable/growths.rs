@@ -55,7 +55,8 @@ fn run_checked(sim: &mut GrowSim, until: u64) {
 /// Whether the key of `sim` stopped before its first value was stored: some
 /// operations never end, and no write, swap or value was ever told to a
 /// client. A replica that lost its state cannot tell a first set that no
-/// value was stored on from one that too few replicas took (task #107).
+/// value was stored on from one that too few replicas took, until the
+/// agreed stem set (protocol.md, section 13, item 26).
 fn stopped_unwritten(sim: &GrowSim) -> bool {
     let told = |h: &HistOp| {
         h.response.is_some()
@@ -112,7 +113,7 @@ fn grow_sweep_with(
             sim.at(at, GrowEvent::Lose);
         }
         run_checked(&mut sim, 2_000_000);
-        // Only for losses, and only until task #107 is done.
+        // Only for losses, and only until the agreed stem set.
         let stops = losses > 0 && stopped_unwritten(&sim);
         swept.stopped += usize::from(stops);
         assert!(
@@ -173,8 +174,8 @@ fn a_grown_set_survives_a_crashed_joiner() {
 /// Workers lose their state one after another while the group grows, each
 /// as soon as every set in use can spare it. A key may stop only before its
 /// first value is stored, and then in few of the runs, though every loss
-/// here comes within seconds of its first use. Task #107 ends that: then no
-/// key may stop.
+/// here comes within seconds of its first use. The agreed stem set ends
+/// that: then no key may stop.
 #[test]
 fn a_growing_set_survives_states_lost_one_after_another() {
     for (first, total) in [(1, 3), (2, 5), (3, 5)] {

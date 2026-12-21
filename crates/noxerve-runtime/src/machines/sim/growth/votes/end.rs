@@ -107,7 +107,7 @@ impl Bus {
                     let (others, ones) = (pins(other), pins(one));
                     // Others may hold it too, on m's grant, as a joiner
                     // that learned it from m: none knowing of the other.
-                    // The agreed stem set closes this shape too (#107).
+                    // The agreed stem set closes this shape too.
                     let held = (self.workers.iter()).flat_map(|(&w, x)| {
                         (x.vote.held.iter())
                             .filter(|h| h.1 == *one)
@@ -191,7 +191,7 @@ impl Bus {
             !self.workers[m].up || self.workers.values().any(buried)
         };
         // A first view held back by a member buried before the join, of
-        // which the program is not told (#172): each listed member the
+        // which the program is not told yet: each listed member the
         // membership has no record of was declared dead, or is down.
         let buried = |w: &WorkerId| {
             let x = &self.workers[w];
@@ -200,8 +200,8 @@ impl Bus {
             let held = x.up && !x.pins().is_catching_up() && !x.pins().is_settled();
             held && !unrecorded.is_empty() && unrecorded.iter().all(dead)
         };
-        // The founder's second group (#171), and its attempt that asks
-        // voters all outside its view (#167). The founder is still in the
+        // The founder's second group, and its attempt that asks voters all
+        // outside its view. The founder is still in the
         // start that refounded, up: the second group stands at the end. Each
         // untold worker began to wait after the refound.
         let founder = &self.workers[&1];

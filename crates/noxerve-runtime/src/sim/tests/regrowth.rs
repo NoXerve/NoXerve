@@ -481,7 +481,7 @@ impl Regrowth {
 /// founder, started again, and the joiner pin a second set. The worker of
 /// the set of one comes back knowing its own pin, and learns the other
 /// set: it holds neither, and its program is told (voter set, rule 3).
-/// The agreed stem set closes the case (#107).
+/// The agreed stem set closes the case.
 #[test]
 fn an_only_voter_down_while_the_group_grows_again_holds_neither_set() {
     let mut shaped = None;
@@ -539,9 +539,9 @@ impl Regrowth {
 }
 
 /// Every new key can be written by the three left after two of five left
-/// as planned. Placement does not retire workers that left yet (#169).
+/// as planned. Placement does not retire workers that left yet.
 #[test]
-#[ignore = "fails until placement retires workers that left (#169)"]
+#[ignore = "fails until placement retires workers that left"]
 fn new_keys_are_written_after_two_of_five_leave() {
     let world = World::new(1);
     let unwritten = world.run(Regrowth::new(1, &world, 5).after_leaves());

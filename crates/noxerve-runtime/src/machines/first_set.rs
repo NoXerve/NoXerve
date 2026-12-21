@@ -701,7 +701,7 @@ impl World {
     /// Two workers used the object on two sets, or one does not know of
     /// the only one.
     /// Whether the split is the gap that protocol item 26 leaves, which the
-    /// agreed stem set closes (#107): a worker placed a set of one over a
+    /// agreed stem set closes: a worker placed a set of one over a
     /// universe without a worker admitted by then, and its member was down
     /// or out of the view of the worker that picked the other set.
     fn item_26(&self) -> bool {

@@ -33,7 +33,7 @@
 //! its join answer listed for their pins, then every worker that enters its
 //! view, and every worker in the view of one that answered, again every
 //! [`RESEND_TICKS`] ticks of the pacer, until each has answered. That
-//! resend is to go (#161): one that answered in part is to answer again
+//! resend is to go (roadmap, hardening): one that answered in part is to answer again
 //! once its answer is complete, and the asker to ask again only when a link
 //! to one it waits for opens. One question covers every object. A worker
 //! that is asked adds the asker to its universe before it reads its pins,
