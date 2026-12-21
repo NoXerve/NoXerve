@@ -835,8 +835,9 @@ fn a_voter_that_names_a_member_grants_only_that_one() {
 
 /// 20 counted the yeses of voters 1 and 2, but they named 10, which
 /// ranks before it, meanwhile: they refuse its grant naming 10. 20 makes
-/// way: its pre-votes stay at 1 and 2, and it asks again neither at once
-/// nor at the heartbeat, only once voter 1 says more of its pre-vote.
+/// way: it releases its epoch only where it may be stored, its pre-votes
+/// stay at 1 and 2, and it asks again neither at once nor at the
+/// heartbeat, only once voter 1 says more of its pre-vote.
 #[test]
 fn a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more() {
     let mut c = HoldCandidate::new(20, 1, config(), 1);
@@ -863,21 +864,21 @@ fn a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_mo
     };
     let mut out = c.handle(1, sign(1, 20, named));
     out.extend(c.handle(2, sign(2, 20, named)));
-    // It releases the epoch it asked for, at 3 that may have granted it.
-    let Some(Output::Request(_, HoldRequest::Release { round: release, .. })) = (out.iter())
-        .find(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. })))
-        .cloned()
-    else {
-        panic!("{out:?}");
-    };
+    // It releases the epoch it asked for at 3, which may have granted it,
+    // and not at 1 and 2, which stored nothing: a release stored there
+    // would void a grant of the same epoch to 10. The two make a quorum
+    // that keeps nothing for it, so the release is over.
+    let released: Vec<WorkerId> = (out.iter())
+        .filter_map(|o| match o {
+            Output::Request(v, HoldRequest::Release { .. }) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(released, [3], "{out:?}");
     assert!(
         !out.iter().any(|o| matches!(o, Output::Withdraw(1 | 2, _))),
         "its pre-votes stay at 1 and 2: {out:?}"
     );
-    for v in [1, 2, 3] {
-        let released = HoldReply::Released { round: release };
-        out.extend(c.handle(v, sign(v, 20, released)));
-    }
     assert!(c.is_idle());
     let asks = |out: &[Output]| {
         out.iter()

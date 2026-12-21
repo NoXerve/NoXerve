@@ -456,6 +456,16 @@ fn a_late_no_way_report_keeps_the_voter_in_reach() {
     holds(&reopened(), &[REOPENED]);
 }
 
+/// The graph where two candidates chose the same epoch, and the one that
+/// made way released it at the voters that refused it `named`, voiding
+/// the other's grant there, again and again: 10 reaches voters 2 and 3,
+/// 20 voter 1, and voter 1 voter 2.
+fn voided() -> WaitsModel {
+    let mut m = WaitsModel::new(&[(10, &[2, 3]), (20, &[1])]);
+    m.links.insert((1, 2));
+    m
+}
+
 /// The graph where a voter took a handover after the release of its epoch
 /// came, and the waiter there told the new holder of that epoch only once:
 /// 30 reaches voters 1 and 3, 20 voter 2, 10 only 20, and voter 1 voter 2.
@@ -865,6 +875,7 @@ fn a_planted_bug_is_found() {
         "grants-past-a-naming" => (duel(), BOUNDED),
         "tells-a-holder-once" => (told_again(), TOLD),
         "tells-a-holder-again-never" => (released_late(), HOLDER),
+        "releases-where-refused-named" => (voided(), BOUNDED),
         "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),

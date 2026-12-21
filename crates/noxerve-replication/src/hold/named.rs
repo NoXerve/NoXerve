@@ -41,6 +41,13 @@ impl HoldCandidate {
     /// at each such voter, and it starts no attempt until one of them
     /// says more of it ([`woken`](Self::woken)); otherwise the attempt
     /// fails as one that met another member's grants, and it asks again.
+    ///
+    /// A voter that refused the grant `named` stored nothing, and keeps no
+    /// epoch for this member, as it names only while nobody holds there:
+    /// the release of the epoch asked for skips it. Stored there, that
+    /// release would void a grant of the same epoch to the member it names,
+    /// which chose its epoch from what the same voters said, and the two
+    /// would go on voiding each other's.
     pub(super) fn fail_grant(&mut self) -> Vec<Output> {
         if self.made_way_at.is_empty() {
             return self.fail_attempt(false);
@@ -48,7 +55,19 @@ impl HoldCandidate {
         let at = self.made_way_at.clone();
         let mut out = self.fail_attempt(false);
         out.retain(|o| !matches!(o, Output::Withdraw(v, _) if at.contains(v)));
-        self.open.extend(at);
+        self.open.extend(at.iter().copied());
+        if let State::Releasing {
+            round,
+            successor: None,
+            ..
+        } = &mut self.state
+        {
+            out.retain(
+                |o| !matches!(o, Output::Request(v, HoldRequest::Release { .. }) if at.contains(v)),
+            );
+            round.yes.extend(at);
+            out.extend(self.tally(false));
+        }
         out
     }
 

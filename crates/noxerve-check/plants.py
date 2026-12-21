@@ -38,6 +38,7 @@ KEEP = REPLICATION + "hold/keep.rs"
 ATTEMPT = REPLICATION + "hold/attempt.rs"
 UNRELEASED = REPLICATION + "hold/unreleased.rs"
 WAIT = REPLICATION + "hold/wait.rs"
+NAMED = REPLICATION + "hold/named.rs"
 VOTES = REPLICATION + "hold/votes.rs"
 REGISTER = REPLICATION + "register.rs"
 
@@ -374,6 +375,13 @@ PLANTS = {
             "                    && self.check(from, version).is_ok()",
         )
     ],
+    "releases-where-refused-named": [
+        (
+            NAMED,
+            "        } = &mut self.state\n        {\n            out.retain(",
+            f"        }} = &mut self.state\n            && !{on('releases-where-refused-named')}\n        {{\n            out.retain(",
+        )
+    ],
     "tells-a-holder-again-never": [
         (
             HOLD,
@@ -523,6 +531,7 @@ MODELS = {
     "grants-past-a-naming": "waits_model",
     "tells-a-holder-once": "waits_model",
     "tells-a-holder-again-never": "waits_model",
+    "releases-where-refused-named": "waits_model",
     "tells-a-holder-to-the-best-alone": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
@@ -564,6 +573,7 @@ TESTS = {
     "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
     "retries-at-once": "hold::tests::waits::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "grants-past-a-naming": "hold::tests::waits::a_voter_that_names_a_member_grants_only_that_one",
+    "releases-where-refused-named": "hold::tests::waits::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "tells-a-holder-again-never": "hold::tests::a_candidate_tells_a_holder_again_when_a_voter_keeps_an_epoch_it_let_go",
     "tells-a-holder-once": "hold::tests::waits::a_waiter_hears_of_a_holder_again_under_each_epoch",
     "tells-a-holder-to-the-best-alone": "hold::tests::waits::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
@@ -605,6 +615,7 @@ SEEDED = [
     "tells-waiters-no-holder",
     "tells-a-holder-once",
     "tells-a-holder-again-never",
+    "releases-where-refused-named",
 ]
 
 SWITCH = '''

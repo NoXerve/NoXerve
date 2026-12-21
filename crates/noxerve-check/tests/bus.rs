@@ -104,6 +104,13 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         20_000,
     ),
     (
+        "releases-where-refused-named",
+        "a candidate that made way released its epoch at the voters that refused it named, voiding a grant of that epoch to the one they named",
+        "liveness: no holder",
+        &[],
+        20_000,
+    ),
+    (
         "tells-a-holder-again-never",
         "a candidate told a holder once that it is back, and not again when a waiting voter kept an epoch that the holder let go at another",
         "liveness: no holder",
