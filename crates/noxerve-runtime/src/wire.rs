@@ -1195,6 +1195,12 @@ pub enum HoldRefusal {
     /// The voter sees no path from the successor of a handover: it took
     /// the release and votes for no successor.
     NoPath,
+    /// The voter named a better-ranked member, and grants only that one
+    /// while it names it.
+    Named {
+        /// The member named.
+        holder: WorkerId,
+    },
 }
 
 /// A message between candidates.

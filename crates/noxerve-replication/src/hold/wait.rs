@@ -175,6 +175,35 @@ impl HoldVoter {
         self.waiting.named.map(|(n, ..)| n)
     }
 
+    /// The member named, if it ranks before `from`: a grant of `from` is
+    /// refused naming it ([`Refusal::Named`]).
+    pub(super) fn named_before(&self, from: WorkerId) -> Option<WorkerId> {
+        self.named()
+            .filter(|&n| n != from && self.ranks_before(n, from))
+    }
+
+    /// The grant `request` of `from`, which came on `link`, was refused
+    /// naming a better-ranked member: `from` makes way, and asks again
+    /// only once this voter says more of its pre-vote. One that this
+    /// voter keeps waits on; otherwise the grant's round waits in its
+    /// place, unless `from` withdrew it, so that the voter's next word
+    /// reaches `from` whatever became of its pre-vote here.
+    fn made_way(&mut self, from: WorkerId, link: u64, request: &HoldRequest) {
+        let &HoldRequest::Grant { round, version, .. } = request else {
+            return;
+        };
+        let w = &self.waiting;
+        if self.kept_round(from).is_some()
+            || (w.withdrawn.get(&from).into_iter())
+                .chain(w.answered.get(&from))
+                .any(|&w| w >= round)
+        {
+            return;
+        }
+        self.waiting.open.insert(from, (round, version));
+        self.waiting.links.insert(from, link);
+    }
+
     /// The candidates whose pre-votes wait here.
     pub fn waiting(&self) -> impl Iterator<Item = WorkerId> + '_ {
         self.waiting.open.keys().copied()
@@ -226,6 +255,13 @@ impl HoldVoter {
             {
                 self.waiting.open.remove(&from);
                 self.waiting.let_go(from, round);
+            }
+            if let HoldReply::Refused {
+                refusal: Refusal::Named { .. },
+                ..
+            } = reply
+            {
+                self.made_way(from, link, request);
             }
             return;
         };

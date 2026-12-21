@@ -164,6 +164,9 @@ impl hold::HostHolding for WorkerState {
                 Refusal::Superseded => hold::Refusal::Superseded,
                 // Only a handover is refused so, never an attempt.
                 Refusal::NoPath => hold::Refusal::NoMajority,
+                // A member that makes way asks again by itself: as far as
+                // the program goes, no majority granted it this time.
+                Refusal::Named { .. } => hold::Refusal::NoMajority,
             })),
             // It had the hold, and a newer epoch may have come since.
             Err(HoldError::Ended(..)) => Ok(Err(hold::Refusal::Superseded)),

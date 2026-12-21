@@ -291,6 +291,7 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
         Some(Refusal::Stale) => (4, 0),
         Some(Refusal::Superseded) => (5, 0),
         Some(Refusal::NoPath) => (6, 0),
+        Some(Refusal::Named { holder }) => (7, holder),
     }
 }
 

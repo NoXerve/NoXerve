@@ -93,7 +93,9 @@ impl HoldCandidate {
         if let Some(round) = self.round_mut() {
             round.waits.remove(&voter);
         }
-        self.ask([voter])
+        let mut out = self.ask([voter]);
+        out.extend(self.made_way_ends(voter));
+        out
     }
 
     /// Takes in that `voter` is back, after a suspicion or a death, or that
@@ -193,7 +195,11 @@ impl HoldCandidate {
         if self.gone != gone {
             self.unreached.clear();
         }
+        let made_way_ends = self.made_way_at.iter().any(|v| gone.contains(v));
         self.gone = gone;
+        if made_way_ends {
+            self.made_way_at.clear();
+        }
         match self.state {
             State::Idle => return self.resume(),
             State::PreVote { .. } | State::Grant { .. } => return self.tally(false),

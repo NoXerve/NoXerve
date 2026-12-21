@@ -139,32 +139,24 @@ fn a_voter_names_nobody_once_a_member_that_released_holds_again() {
     let mut v = held(None);
     v.verdict(9, Verdict::Dead);
     let yes = |r: &HoldReply| matches!(r, HoldReply::PreVote { refusal: None, .. });
-    assert!(yes(&ask(&mut v, &[20])[0]));
-    v.handle(20, &grant(2, 2));
+    assert!(yes(&ask(&mut v, &[10])[0]));
+    v.handle(10, &grant(2, 2));
     let release = HoldRequest::Release {
         round: r(3),
         token: token(2),
         successor: None,
         version: 0,
     };
-    v.handle(20, &release);
-    assert_eq!(v.holding(), None, "20 released");
-    // 20 asks anew and is named; 10, which ranks before it, is named at
-    // once; 20's grant, sent on the yes it had, comes after.
-    let again = HoldRequest::PreVote {
-        round: r(4),
-        version: 0,
-        probe: false,
-    };
-    let reply = v.vote(20, &again).reply;
-    v.take_pre_vote(20, 0, &again, &reply);
-    assert!(yes(&reply));
-    assert!(yes(&ask(&mut v, &[10])[0]));
-    assert_eq!(v.named(), Some(10));
-    v.handle(20, &grant(5, 3));
-    assert_eq!(v.holding().map(|h| h.worker), Some(20));
-    assert_eq!(v.named(), None, "20 holds here");
-    assert!(v.waiting().any(|w| w == 10), "10 waits again");
+    v.handle(10, &release);
+    assert_eq!(v.holding(), None, "10 released");
+    // 20 asks and is named; 10, which ranks before it, asks for a newer
+    // epoch on the yeses it had of the others.
+    assert!(yes(&ask(&mut v, &[20])[0]));
+    assert_eq!(v.named(), Some(20));
+    v.handle(10, &grant(5, 3));
+    assert_eq!(v.holding().map(|h| h.worker), Some(10));
+    assert_eq!(v.named(), None, "10 holds here");
+    assert!(v.waiting().any(|w| w == 20), "20 waits again");
 }
 
 /// A handover makes 10 the holder while its pre-vote of round 3 waits:
@@ -458,11 +450,11 @@ fn a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one() {
     );
 }
 
-/// A voter names 20, and then grants the hold to 30, which asked of the
-/// others: the naming ends, and 20's pre-vote waits again. Once 30 is
-/// lost, the voter names a waiter again; still naming 20, it would name
-/// nobody, and with voters split between two such members nobody would
-/// ever have a majority.
+/// A voter names 20, and then grants the hold to 10, which ranks before
+/// it and asked of the others: the naming ends, and 20's pre-vote waits
+/// again. Once 10 is lost, the voter names a waiter again; still naming
+/// 20, it would name nobody, and with voters split between two such
+/// members nobody would ever have a majority.
 #[test]
 fn a_naming_ends_when_another_member_holds() {
     let mut v = held(None);
@@ -470,11 +462,11 @@ fn a_naming_ends_when_another_member_holds() {
     v.verdict(9, Verdict::Dead);
     assert_eq!(v.due().map(|(n, _)| n), Some(20));
     assert_eq!(v.named(), Some(20));
-    let granted = v.handle(30, &grant(1, 2));
+    let granted = v.handle(10, &grant(1, 2));
     assert!(matches!(granted, HoldReply::Granted { .. }), "{granted:?}");
     assert_eq!(v.named(), None);
     assert_eq!(v.waiting().collect::<Vec<_>>(), vec![20]);
-    v.verdict(30, Verdict::Dead);
+    v.verdict(10, Verdict::Dead);
     let (named, reply) = v.due().unwrap();
     assert_eq!(named, 20);
     assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
@@ -785,25 +777,25 @@ fn the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting() {
     assert_eq!(v.kept_round(10), None);
 }
 
-/// The run of the waits model, voters 4 and 5 dead, that stalled: voter 3
-/// names 10 while 20 waits, and grants 30, which counted the yes it lost.
-/// 10's claim finds no way to 30, which keeps the epoch for a handover
-/// from 10 and asks again at voters that name 20. Every waiter that ranks
-/// before 30 hears that 30 holds here, so 20 claims the hold from 30, and
-/// 30 makes way.
+/// From the run of the waits model, voters 4 and 5 dead, that stalled:
+/// 10 and 20 wait at a voter, and 30, which ranks after both, comes to
+/// hold there, here by a handover. 10's claim may find no way to 30, as
+/// it found none there; 20's does. Every waiter that ranks before 30
+/// hears that 30 holds here, so 20 claims the hold from 30, and 30 makes
+/// way.
 #[test]
 fn each_waiter_that_ranks_before_a_new_holder_hears_of_it() {
     let mut v = held(None);
     ask(&mut v, &[10, 20]);
-    v.verdict(9, Verdict::Dead);
-    assert_eq!(v.due().map(|(w, _)| w), Some(10), "named");
-    let lost_yes = HoldRequest::Grant {
+    let handover = HoldRequest::Release {
         round: r(2),
-        token: token(2),
+        token: token(1),
+        successor: Some(lifetime(30)),
         version: 0,
     };
-    let reply = v.handle(30, &lost_yes);
+    let reply = v.handle(9, &handover);
     assert!(matches!(reply, HoldReply::Granted { .. }), "{reply:?}");
+    assert_eq!(v.holding().map(|h| h.worker), Some(30));
     let mut told = Vec::new();
     while let Some((to, reply)) = v.due() {
         assert!(
@@ -819,4 +811,87 @@ fn each_waiter_that_ranks_before_a_new_holder_hears_of_it() {
         told.push(to);
     }
     assert_eq!(told, [10, 20], "each once, the best-ranked first");
+}
+
+/// A voter that names 10 grants only 10: 20, which counted the yes it had
+/// there before 10 was named, is refused naming 10, and its pre-vote
+/// waits, for the voter's next word.
+#[test]
+fn a_voter_that_names_a_member_grants_only_that_one() {
+    let mut v = held(None);
+    ask(&mut v, &[20]);
+    v.verdict(9, Verdict::Dead);
+    assert_eq!(v.due().map(|(w, _)| w), Some(20), "20 named");
+    ask(&mut v, &[10]);
+    assert_eq!(v.named(), Some(10), "10 ranks before it");
+    let reply = v.handle(20, &grant(2, 2));
+    assert_eq!(refusal(&reply), Some(Refusal::Named { holder: 10 }));
+    assert_eq!(v.holding(), None);
+    assert_eq!(v.kept_round(20), Some(r(1)), "20 waits");
+    // A better-ranked member's grant is no lost yes: 10 is granted.
+    let reply = v.handle(10, &grant(3, 2));
+    assert!(matches!(reply, HoldReply::Granted { .. }), "{reply:?}");
+}
+
+/// 20 counted the yeses of voters 1 and 2, but they named 10, which
+/// ranks before it, meanwhile: they refuse its grant naming 10. 20 makes
+/// way: its pre-votes stay at 1 and 2, and it asks again neither at once
+/// nor at the heartbeat, only once voter 1 says more of its pre-vote.
+#[test]
+fn a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let pre_votes = c.resume();
+    let Some(Output::Request(_, HoldRequest::PreVote { round: asked, .. })) =
+        pre_votes.first().cloned()
+    else {
+        panic!("{pre_votes:?}");
+    };
+    let yes = HoldReply::PreVote {
+        round: asked,
+        refusal: None,
+        highest: token(0),
+    };
+    let mut out = c.handle(1, sign(1, 20, yes.clone()));
+    out.extend(c.handle(2, sign(2, 20, yes)));
+    let Some(Output::Request(_, HoldRequest::Grant { round, .. })) = out.last().cloned() else {
+        panic!("{out:?}");
+    };
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    let mut out = c.handle(1, sign(1, 20, named.clone()));
+    out.extend(c.handle(2, sign(2, 20, named)));
+    // It releases the epoch it asked for, at 3 that may have granted it.
+    let Some(Output::Request(_, HoldRequest::Release { round: release, .. })) = (out.iter())
+        .find(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. })))
+        .cloned()
+    else {
+        panic!("{out:?}");
+    };
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::Withdraw(1 | 2, _))),
+        "its pre-votes stay at 1 and 2: {out:?}"
+    );
+    for v in [1, 2, 3] {
+        let released = HoldReply::Released { round: release };
+        out.extend(c.handle(v, sign(v, 20, released)));
+    }
+    assert!(c.is_idle());
+    let asks = |out: &[Output]| {
+        out.iter()
+            .any(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. })))
+    };
+    assert!(!asks(&out), "no attempt at once: {out:?}");
+    assert_eq!(c.made_way_at(), &BTreeSet::from([1, 2]));
+    assert!(!asks(&c.heartbeat()), "nor at the heartbeat");
+    let held = HoldReply::PreVote {
+        round: asked,
+        refusal: Some(Refusal::Held { holder: 10 }),
+        highest: token(1),
+    };
+    let out = c.handle(1, sign(1, 20, held));
+    assert!(asks(&out), "voter 1 said more: {out:?}");
+    assert!(c.made_way_at().is_empty());
 }

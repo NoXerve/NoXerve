@@ -106,6 +106,7 @@ use crate::{Error, Incarnation, Stamp};
 
 mod attempt;
 mod keep;
+mod named;
 mod signed;
 mod unreleased;
 mod votes;
@@ -288,6 +289,14 @@ pub enum Refusal {
     /// it took the release, and votes for no successor, so that it keeps
     /// no epoch for a member whose release could not reach it.
     NoPath,
+    /// The voter named another member, which ranks before the one that
+    /// asks for the grant: it grants only that one while it names it. The
+    /// candidate makes way: its pre-vote waits at the voter, and it asks
+    /// again once the voter says more of it.
+    Named {
+        /// The member named.
+        holder: WorkerId,
+    },
 }
 
 /// A voter's reply. Provisional: the wire format is defined by the protocol
@@ -812,6 +821,20 @@ impl HoldVoter {
                 if self.of_record(from, round, token) {
                     // A copy of a grant already given.
                     self.again(from, round, token, version)
+                } else if let Some(holder) = self.named_before(from)
+                    && self.check(from, version).is_ok()
+                {
+                    // A voter that names a better-ranked member grants
+                    // only that one: a yes it gave before binds nobody,
+                    // and the one it lost makes way.
+                    Vote {
+                        reply: HoldReply::Refused {
+                            round,
+                            refusal: Refusal::Named { holder },
+                            highest: d.highest,
+                        },
+                        store: None,
+                    }
                 } else {
                     self.grant(from, round, token, version)
                 }
@@ -1123,6 +1146,10 @@ pub struct HoldCandidate {
     /// The voters at which a pre-vote of the attempt under way, or of the
     /// last one, may wait or name this member: those it withdraws from.
     open: BTreeSet<WorkerId>,
+    /// Voters that refused a grant of this member naming a better-ranked
+    /// member: its pre-vote waits at each, and it asks again only once
+    /// one of them says more of it.
+    made_way_at: BTreeSet<WorkerId>,
     /// The last attempt failed for a reason that no event announces: the
     /// next one waits for the heartbeat, or for a voter to come back.
     stalled: bool,
@@ -1163,6 +1190,7 @@ impl HoldCandidate {
             evicted: BTreeSet::new(),
             gone: BTreeSet::new(),
             open: BTreeSet::new(),
+            made_way_at: BTreeSet::new(),
             stalled: false,
             unreached: BTreeSet::new(),
             next_round: 0,
@@ -1436,6 +1464,7 @@ impl HoldCandidate {
         let round = self.new_round();
         self.state = State::PreVote { round };
         self.stalled = false;
+        self.made_way_at.clear();
         self.send_round()
     }
 
@@ -1723,6 +1752,10 @@ impl HoldCandidate {
         self.keys.insert(from, signed.key);
         let reply = signed.reply;
         self.heard_from(from, &reply);
+        self.note_named(from, &reply);
+        if let Some(out) = self.woken(from, &reply) {
+            return out;
+        }
         if let HoldReply::PreVote { highest, .. } | HoldReply::Refused { highest, .. } = reply {
             self.highest = self.highest.max(highest);
         }
@@ -1971,8 +2004,9 @@ impl HoldCandidate {
                     self.hold(token, certificate)
                 } else if able < quorum || self.reach() < quorum {
                     // Another member got the epoch first: it asks again at
-                    // once, and its pre-vote waits.
-                    self.fail_attempt(false)
+                    // once, and its pre-vote waits; or a voter names a
+                    // better-ranked member, and it makes way.
+                    self.fail_grant()
                 } else {
                     Vec::new()
                 }

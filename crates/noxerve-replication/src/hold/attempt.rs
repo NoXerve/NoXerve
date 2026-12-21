@@ -113,7 +113,7 @@ impl HoldCandidate {
     /// whenever the member comes to want the hold; the candidate calls it
     /// itself on every other event that may allow an attempt.
     pub fn resume(&mut self) -> Vec<Output> {
-        let wants = self.wish == Wish::Hold && !self.stalled;
+        let wants = self.wish == Wish::Hold && !self.stalled && self.made_way_at.is_empty();
         if !self.is_idle() || !wants || self.reach() < self.config.quorum() {
             return Vec::new();
         }
