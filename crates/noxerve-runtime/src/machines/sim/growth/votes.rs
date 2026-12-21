@@ -288,6 +288,16 @@ impl Bus {
         let Some(set) = known.clone().or_else(place) else {
             return;
         };
+        // A set a move made, which it knows by an advertisement alone, it
+        // asks only with the moves, which it installs on its own voter
+        // pinned to nothing (rule 6), as its catch-up would.
+        let w = &self.workers[&id];
+        let view = w.pins().view().into_iter().map(|m| &self.workers[&m]);
+        let mut grew = view.filter(|x| x.up && x.chosen.as_ref() == Some(&set));
+        let grew = grew.find_map(|x| x.vote.from.clone());
+        if let Some(grew) = grew.filter(|_| w.chosen.is_none() && set.contains(&id)) {
+            self.learned(id, set.clone(), grew);
+        }
         // Each attempt is a call of the program, which counts the refusals
         // afresh, as the runtime's `recount` does; what the last one was
         // told stays told.
