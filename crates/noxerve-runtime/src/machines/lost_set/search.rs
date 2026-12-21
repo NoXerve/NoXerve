@@ -99,7 +99,12 @@ pub(super) fn search(rank: &[WorkerId], rules: Rules, limit: usize) -> Found {
 
 /// One of `of` shares of a search, the `index`-th, counted from 0: the
 /// worlds in which no worker lost its state yet, which every share sees,
-/// and those in which a worker whose id leaves `index` divided by `of` did.
+/// and those in which worker `id` lost it, starting again through worker
+/// `by`, where `id + 4 × by` leaves `index` divided by `of`. With `of` up
+/// to 4 that is the worker that lost its state alone; 8 and 16 split the
+/// losses of one worker by the worker it starts again through. Shares of
+/// different `of` can be put together: `1/16`, `9/16` and `13/16` are the
+/// losses of worker 1, through worker 4, 2 and 3.
 /// A run has one loss at most, and each loss is in one share alone, so the
 /// shares together see every world, and only the worlds before a loss
 /// twice. Shares of the worlds some steps away instead would each reach
@@ -113,7 +118,9 @@ pub(super) struct Share {
 impl Share {
     fn takes(self, step: &Step) -> bool {
         match step {
-            Step::Lose(id, _) => (*id % WorkerId::from(self.of)) == WorkerId::from(self.index),
+            Step::Lose(id, by) => {
+                (id + 4 * by) % WorkerId::from(self.of) == WorkerId::from(self.index)
+            }
             _ => true,
         }
     }
@@ -125,6 +132,7 @@ pub(super) fn search_share(rank: &[WorkerId], rules: Rules, limit: usize, share:
         share.of == 1 || rules.losses <= 1,
         "one loss at most, in one share"
     );
+    assert!(rules.workers <= 4, "workers 1 to 4, for the shares");
     let first = World::new(rules);
     let mut seen = BTreeSet::from([print(&first)]);
     let mut left = vec![(first, Rc::new(Way(None)))];

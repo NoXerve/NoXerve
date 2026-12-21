@@ -155,8 +155,8 @@ jobs:
             --nocapture --ignored --test-threads 1
       - name: One key with a loss of state after a worker joined, or as its set grows, every order
         if: ${{ matrix.check == 'lost set' }}
-        # About 1.5 times the longest run, 9.5 minutes, build included.
-        timeout-minutes: 15
+        # About 1.5 times the longest run, 12.1 minutes, build included.
+        timeout-minutes: 18
         run: |
           cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 \
             --skip no_loss_during_a_join --skip no_loss_misses_a_write_while_another_worker_is_down
@@ -301,17 +301,20 @@ jobs:
       - run: test "${{ needs.lost-set-shares.result }}" = success
 
   # Every order of one key with a loss of state while another worker is
-  # down, in four shares: the losses of each worker.
+  # down, in six shares: the losses of workers 4, 2 and 3, and those of
+  # worker 1, which are the most, through worker 4, 2 and 3 (the shares of
+  # the search say how). About 1.5 times the longest share; it ran 18.7
+  # minutes with the losses of worker 4, build included.
   lost-set-down-shares:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.down == 'true' }}
-    name: Protocol checks (lost set while down, share ${{ matrix.share }} of 4)
+    name: Protocol checks (lost set while down, share ${{ matrix.share }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        share: [0, 1, 2, 3]
+        share: ["0/4", "2/4", "3/4", "1/16", "9/16", "13/16"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -320,7 +323,7 @@ jobs:
           shared-key: protocol
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - env:
-          NOXERVE_SHARE: ${{ matrix.share }}/4
+          NOXERVE_SHARE: ${{ matrix.share }}
         run: |
           cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
             machines::lost_set::tests::no_loss_misses_a_write_while_another_worker_is_down_in_a_share
