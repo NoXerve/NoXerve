@@ -37,9 +37,13 @@ impl HoldCandidate {
     /// The request of the release `round`, which a quorum took, found no
     /// way to `voter`: the voter keeps that epoch for this member, and
     /// gives nobody else the hold until the release reaches it. The
-    /// members that claimed its hold hear so, as while the release goes on,
-    /// and the request goes again once the voter is back
-    /// ([`Self::voter_back`]), as every request lost with its link does.
+    /// members that claimed its hold hear so once, as while the release
+    /// goes on, unless membership says the voter is out of this member's
+    /// reach: dead or cut off from the group, it is out of theirs too, and
+    /// a group of hundreds is not told of a crashed voter by each member
+    /// whose release it missed. The request goes again once the voter is
+    /// back ([`Self::voter_back`]), as every request lost with its link
+    /// does.
     pub(super) fn ended_release_unreachable(
         &mut self,
         voter: WorkerId,
@@ -47,8 +51,10 @@ impl HoldCandidate {
     ) -> Vec<Output> {
         match self.last_release {
             Some((r, token)) if r == round && self.config.voters.binary_search(&voter).is_ok() => {
-                self.lost_releases.insert(voter);
-                self.tell_unreleased(token, voter)
+                match self.lost_releases.insert(voter) && !self.gone.contains(&voter) {
+                    true => self.tell_unreleased(token, voter),
+                    false => Vec::new(),
+                }
             }
             _ => Vec::new(),
         }

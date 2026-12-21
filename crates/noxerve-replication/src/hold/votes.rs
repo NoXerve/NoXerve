@@ -152,10 +152,9 @@ impl HoldCandidate {
             if current.backed.remove(&voter) {
                 return self.ask([voter]);
             }
-            current.lost.insert(voter);
             // A release, not a handover: the voter keeps the epoch for this
-            // member, and those that claim its hold hear so.
-            if successor.is_none() {
+            // member, and those that claim its hold hear so, once.
+            if current.lost.insert(voter) && successor.is_none() {
                 let token = *token;
                 return self.tell_unreleased(token, voter);
             }
