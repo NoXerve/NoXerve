@@ -851,7 +851,7 @@ fn a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_mo
         refusal: None,
         highest: token(0),
     };
-    let mut out = c.handle(1, sign(1, 20, yes.clone()));
+    let mut out = c.handle(1, sign(1, 20, yes));
     out.extend(c.handle(2, sign(2, 20, yes)));
     let Some(Output::Request(_, HoldRequest::Grant { round, .. })) = out.last().cloned() else {
         panic!("{out:?}");
@@ -861,7 +861,7 @@ fn a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_mo
         refusal: Refusal::Named { holder: 10 },
         highest: token(0),
     };
-    let mut out = c.handle(1, sign(1, 20, named.clone()));
+    let mut out = c.handle(1, sign(1, 20, named));
     out.extend(c.handle(2, sign(2, 20, named)));
     // It releases the epoch it asked for, at 3 that may have granted it.
     let Some(Output::Request(_, HoldRequest::Release { round: release, .. })) = (out.iter())
