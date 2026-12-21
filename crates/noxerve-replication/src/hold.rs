@@ -1038,6 +1038,9 @@ pub struct HoldCandidate {
     /// to them, by that member: out of reach of the attempts that wait on
     /// them, until this candidate hears from them again.
     unreleased: BTreeMap<WorkerId, WorkerId>,
+    /// Members that told this one, by a `back` with `claims`, that voters
+    /// name it as holder: they hear if its release finds no way to one.
+    told: BTreeSet<WorkerId>,
     /// How much the member wants the hold.
     wish: Wish,
     /// A handover that reached it while its pre-vote was reading the
@@ -1097,6 +1100,7 @@ impl HoldCandidate {
             kept_for: BTreeSet::new(),
             lost_backs: BTreeSet::new(),
             unreleased: BTreeMap::new(),
+            told: BTreeSet::new(),
             wish: Wish::Hold,
             pending: None,
             held: None,
@@ -2048,6 +2052,9 @@ impl HoldCandidate {
             } => {
                 if from == self.id {
                     return Vec::new();
+                }
+                if claims {
+                    self.told.insert(from);
                 }
                 self.highest = self.highest.max(token);
                 let mine = self.release_token(token);

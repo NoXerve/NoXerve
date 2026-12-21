@@ -21,11 +21,11 @@ impl HoldCandidate {
     }
 
     /// The release round of `token` found no way to `voter`: each member
-    /// that told this one it claims the hold, and so waits on the voters
-    /// that name this one, hears that `voter` keeps `token` for this one
-    /// still ([`PeerMessage::Unreleased`]).
+    /// that told this one, by a `back` with `claims`, that voters name it
+    /// as holder, and so may wait on them, hears that `voter` keeps `token`
+    /// for this one still ([`PeerMessage::Unreleased`]).
     pub(super) fn tell_unreleased(&self, token: Stamp, voter: WorkerId) -> Vec<Output> {
-        (self.claims.keys())
+        (self.told.iter())
             .filter(|&&m| m != self.id)
             .map(|&m| Output::Peer(m, PeerMessage::Unreleased { token, voter }))
             .collect()

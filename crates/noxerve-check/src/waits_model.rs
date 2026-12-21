@@ -31,7 +31,10 @@
 //!   ([`HoldCandidate::set_rank`]); the voters' order stays.
 //! - **Missed releases.** A voter may miss a release, as one that is down
 //!   when it comes, up to [`WaitsModel::misses`] times: its link tells the
-//!   candidate so, and the voter keeps the epoch for that candidate.
+//!   candidate so, and the voter keeps the epoch for that candidate. The
+//!   voter is back later, and the candidate hears so at any moment after
+//!   ([`HoldCandidate::voter_back`]): a release round still under way asks
+//!   it again, but one that ended with a quorum does not.
 //! - **Probes.** A candidate may ask the voters whose keys it does not
 //!   know for them, at any moment, up to [`WaitsModel::probes`] times
 //!   ([`HoldCandidate::probe`]).
@@ -186,8 +189,9 @@ pub struct World {
     /// each comes to the voter later. Grants that may still be held back.
     delayed: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
     delays: u8,
-    /// Links that opened again for a grant that came late, by candidate
-    /// and voter, which the candidate has not heard of yet.
+    /// Links that opened again, for a grant that came late or to a voter
+    /// that missed a release, by candidate and voter, which the candidate
+    /// has not heard of yet.
     opened: BTreeSet<(WorkerId, WorkerId)>,
     /// Holds taken so far: each time a candidate came to hold that did not
     /// hold before.
@@ -305,7 +309,7 @@ pub enum Action {
     /// comes.
     Arrive(WorkerId, WorkerId),
     /// The candidate hears that the voter is back, over the link that
-    /// opened again for a grant that came late.
+    /// opened again for a grant that came late or after a missed release.
     Reopened(WorkerId, WorkerId),
 }
 
@@ -668,10 +672,13 @@ impl World {
             self.probes,
             self.lates,
             self.reopens,
-            self.delays,
         ];
         queued
-            + self.delayed.len()
+            // A grant that may still be held back, and one held back,
+            // count twice: once for itself, once for the news of the link
+            // that opens for it.
+            + 2 * usize::from(self.delays)
+            + 2 * self.delayed.len()
             + self.opened.len()
             + self.older.len()
             + (VOTERS.len() - self.knows.len())
@@ -819,6 +826,8 @@ impl WaitsModel {
                     w.links.remove(&(from, to));
                 }
                 w.misses -= 1;
+                // The voter is back later: the candidate hears so.
+                w.opened.insert((from, to));
                 let c = Self::index(from)?;
                 let out = w.candidates[c].unreachable(to, request.round());
                 Self::outputs(&mut w, c, out);
