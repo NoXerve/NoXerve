@@ -1397,10 +1397,10 @@ fn a_candidate_leaves_its_pre_votes_at_every_voter_it_counts_out() {
 
 /// 10's grant round fails with a claim on 20's hold, and 10 keeps the
 /// epoch it asked for. Its next attempt waits at voters 1 and 2, which
-/// name 20, and 20 says that its release found no way to either: 10 counts
-/// them out, makes way, and releases the epoch it kept. Voter 1 answers
-/// that release without naming 20, so it counts in reach again: once the
-/// release ends, 10 asks anew.
+/// name 20, with voter 3 out of reach, and 20 says that its release found
+/// no way to voter 1: 10 counts it out, makes way, and releases the epoch
+/// it kept. Voter 1 answers that release without naming 20, so it counts
+/// in reach again; once voter 2's answer ends the release, 10 asks anew.
 #[test]
 fn a_candidate_whose_voter_counts_in_again_during_a_release_asks_anew_after_it() {
     let mut c = HoldCandidate::new(10, 1, config(), 1);
@@ -1410,6 +1410,7 @@ fn a_candidate_whose_voter_counts_in_again_during_a_release_asks_anew_after_it()
         highest: token(2),
     };
     let held = Some(Refusal::Held { holder: 20 });
+    c.voters_out_of_reach([3].into());
     c.resume();
     c.handle(1, sign(1, 10, pre_vote(r(1), None)));
     c.handle(2, sign(2, 10, pre_vote(r(1), None)));
@@ -1425,18 +1426,14 @@ fn a_candidate_whose_voter_counts_in_again_during_a_release_asks_anew_after_it()
         highest: token(2),
     };
     c.handle(2, sign(2, 10, refused));
-    c.unreachable(3, r(2));
     assert!(c.is_attempting(), "10 asks anew, keeping epoch 2");
     c.handle(1, sign(1, 10, pre_vote(r(3), held)));
     c.handle(2, sign(2, 10, pre_vote(r(3), held)));
-    let mut out = Vec::new();
-    for voter in [1, 2] {
-        let unreleased = PeerMessage::Unreleased {
-            token: token(1),
-            voter,
-        };
-        out.extend(c.handle_peer(20, unreleased));
-    }
+    let unreleased = PeerMessage::Unreleased {
+        token: token(1),
+        voter: 1,
+    };
+    let out = c.handle_peer(20, unreleased);
     assert!(
         out.iter()
             .any(|o| matches!(o, Output::Request(1, HoldRequest::Release { .. }))),
