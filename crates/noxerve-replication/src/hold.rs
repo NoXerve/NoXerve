@@ -2527,9 +2527,15 @@ impl HoldCandidate {
     /// the hold: after a grant was asked for, it releases the token, so
     /// that no voter keeps a grant of it and a late grant finds it used.
     /// The token it kept after a failed attempt, and a handover held back
-    /// while it read the voters, are released too.
-    /// Does nothing while holding or releasing.
+    /// while it read the voters, are released too. The claims of
+    /// better-ranked members that it heard while it asked go: one that
+    /// still wants the hold claims again once this member holds, as by a
+    /// handover, which it then owes no member that has given up since.
+    /// Does nothing else while holding or releasing.
     pub fn abandon(&mut self) -> Vec<Output> {
+        if self.holding().is_none() {
+            self.claims.clear();
+        }
         if self.is_idle() {
             return self.release_kept();
         }

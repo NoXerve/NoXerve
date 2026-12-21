@@ -881,6 +881,48 @@ fn a_release_runs_until_a_quorum_took_it_or_cannot() {
     );
 }
 
+/// 30 asks while 20 holds, and hears 10 claim the hold, which ranks
+/// before it; then it gives up asking. Handed the hold later, it keeps it:
+/// a claim it heard while it asked binds it no more, and 10, which gave up
+/// too, would only let it go.
+#[test]
+fn a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up() {
+    let mut w = World::new(&[(20, 1), (30, 2)]);
+    w.rounds(6);
+    assert_eq!(w.holders()[0].0, 20);
+    let c = w.cands.get_mut(&30).unwrap();
+    assert!(c.is_attempting(), "30 waits");
+    let back = PeerMessage::Back {
+        rank: 0,
+        version: 0,
+        incarnation: 1,
+        token: Stamp::default(),
+        claims: true,
+    };
+    let out = c.handle_peer(10, back);
+    w.run(30, out);
+    let c = w.cands.get_mut(&30).unwrap();
+    c.set_wish(Wish::Nothing);
+    let out = c.abandon();
+    w.run(30, out);
+    w.take_events();
+    let out = w.cands.get_mut(&20).unwrap().hand_over(lifetime(30));
+    w.run(20, out);
+    let events = w.take_events();
+    assert!(
+        !events.iter().any(|(id, e)| *id == 30
+            && matches!(
+                e,
+                HoldEvent::Stopped {
+                    reason: StopReason::HandingOver { .. },
+                    ..
+                }
+            )),
+        "{events:?}"
+    );
+    assert_eq!(w.holders()[0].0, 30);
+}
+
 #[test]
 fn a_planned_handover_has_no_gap() {
     let mut w = World::new(&[(10, 0), (20, 1), (30, 2)]);
