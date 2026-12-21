@@ -43,6 +43,7 @@
 //! The process cannot change or forge it.
 
 use std::future::Future;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -426,16 +427,21 @@ struct UnixConnection {
     peer: PeerId,
     local: Option<LocalPeer>,
     framed: Framed<OwnedReadHalf, OwnedWriteHalf>,
+    /// The socket once more, to shut down while a send waits with the
+    /// writer: [`Connection::abort`].
+    socket: Option<OwnedFd>,
 }
 
 impl UnixConnection {
     fn new(stream: UnixStream, peer: PeerId, max_frame_size: usize) -> Self {
         let local = local_peer(&stream);
+        let socket = stream.as_fd().try_clone_to_owned().ok();
         let (read, write) = stream.into_split();
         UnixConnection {
             peer,
             local,
             framed: Framed::new(read, write, max_frame_size),
+            socket,
         }
     }
 }
@@ -466,6 +472,12 @@ impl Connection for UnixConnection {
 
     async fn close(&self) {
         let _ = self.framed.shutdown().await;
+    }
+
+    fn abort(&self) {
+        if let Some(socket) = &self.socket {
+            let _ = rustix::net::shutdown(socket, rustix::net::Shutdown::Both);
+        }
     }
 
     fn local_peer(&self) -> Option<LocalPeer> {

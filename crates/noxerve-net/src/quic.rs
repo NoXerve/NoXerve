@@ -575,6 +575,10 @@ impl Connection for QuicConnection {
         }
         self.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"");
     }
+
+    fn abort(&self) {
+        self.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"");
+    }
 }
 
 /// The self-signed certificate made from a peer key, and the key in the

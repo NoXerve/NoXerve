@@ -412,4 +412,10 @@ impl Connection for RelayedConnection {
         }
         self.carrier.close();
     }
+
+    /// The carrier never waits for the peer but for its flow control, which
+    /// ending the stream releases.
+    fn abort(&self) {
+        self.carrier.close();
+    }
 }

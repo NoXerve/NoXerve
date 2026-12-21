@@ -121,6 +121,32 @@ async fn oversized_frames(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
     .await;
 }
 
+/// A peer that takes no frame fills the link until a send waits for room.
+/// `abort` ends that send with an error, and the peer's `recv` ends once it
+/// has read what arrived: nothing waits for the peer.
+async fn abort_cuts_a_waiting_send(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
+    let (_listener, a_end, b_end) = pair(a, b, addr, None).await;
+    let b_end: Arc<dyn Connection> = Arc::from(b_end);
+    let sender = b_end.clone();
+    // More than any socket buffer, ring or flow-control window holds.
+    let sending = tokio::spawn(async move {
+        let frame = Bytes::from(vec![5u8; 512 * 1024]);
+        for _ in 0..64 {
+            sender.send(frame.clone()).await?;
+        }
+        Ok::<(), LinkError>(())
+    });
+    // Let the sends fill what they can; the test holds whenever it aborts.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    b_end.abort();
+    let sent = within(sending).await.unwrap();
+    assert!(sent.is_err(), "every send went out to a peer that took none");
+    within(async {
+        while let Ok(Some(_)) = a_end.recv().await {}
+    })
+    .await;
+}
+
 mod quic {
     use super::*;
     use noxerve_net::QuicLink;
@@ -135,6 +161,13 @@ mod quic {
         let a = QuicLink::new(&ka).unwrap();
         let b = QuicLink::new(&kb).unwrap();
         super::frames_both_ways(&a, ka.peer_id(), &b, kb.peer_id(), &loopback()).await;
+    }
+
+    #[tokio::test]
+    async fn abort_cuts_a_waiting_send() {
+        let a = QuicLink::new(&key()).unwrap();
+        let b = QuicLink::new(&key()).unwrap();
+        super::abort_cuts_a_waiting_send(&a, &b, &loopback()).await;
     }
 
     #[tokio::test]
@@ -252,6 +285,13 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn abort_cuts_a_waiting_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (UnixLink::new(key()), UnixLink::new(key()));
+        super::abort_cuts_a_waiting_send(&a, &b, &socket(&dir)).await;
+    }
+
+    #[tokio::test]
     async fn wrong_expected_peer_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let (ka, kb) = (key(), key());
@@ -315,6 +355,13 @@ mod shm {
         let a = ShmLink::new(ka);
         let b = ShmLink::new(kb);
         super::frames_both_ways(&a, a_id, &b, b_id, &socket(&dir)).await;
+    }
+
+    #[tokio::test]
+    async fn abort_cuts_a_waiting_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (ShmLink::new(key()), ShmLink::new(key()));
+        super::abort_cuts_a_waiting_send(&a, &b, &socket(&dir)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
