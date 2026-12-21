@@ -34,6 +34,43 @@ impl HoldCandidate {
             .collect()
     }
 
+    /// The request of the release `round`, which a quorum took, found no
+    /// way to `voter`: the voter keeps that epoch for this member, and
+    /// gives nobody else the hold until the release reaches it. The
+    /// members that claimed its hold hear so, as while the release goes on,
+    /// and the request goes again once the voter is back
+    /// ([`Self::voter_back`]), as every request lost with its link does.
+    pub(super) fn ended_release_unreachable(
+        &mut self,
+        voter: WorkerId,
+        round: RoundId,
+    ) -> Vec<Output> {
+        match self.last_release {
+            Some((r, token)) if r == round && self.config.voters.binary_search(&voter).is_ok() => {
+                self.lost_releases.insert(voter);
+                self.tell_unreleased(token, voter)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The last release again to `voter`, if its request found no way
+    /// there after a quorum took it: the voter is back.
+    pub(super) fn release_again(&mut self, voter: WorkerId) -> Vec<Output> {
+        match self.last_release {
+            Some((round, token)) if self.lost_releases.remove(&voter) => {
+                let request = HoldRequest::Release {
+                    round,
+                    token,
+                    successor: None,
+                    version: self.version,
+                };
+                vec![Output::Request(voter, request)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Member `from` says that its release of `token` found no way to
     /// `voter`, which keeps that epoch for it. If the attempt under way met
     /// voters that named `from` as holder, and `voter` has not said yes, it

@@ -1149,6 +1149,11 @@ pub struct HoldCandidate {
     /// Members that told this one, by a `back` with `claims`, that voters
     /// name it as holder: they hear if its release finds no way to one.
     told: BTreeSet<WorkerId>,
+    /// The round and the epoch of its last release without a successor.
+    last_release: Option<(RoundId, Stamp)>,
+    /// Voters that the request of that release found no way to after a
+    /// quorum took it: each is sent it again once it is back.
+    lost_releases: BTreeSet<WorkerId>,
     /// How much the member wants the hold.
     wish: Wish,
     /// A handover that reached it while its pre-vote was reading the
@@ -1213,6 +1218,8 @@ impl HoldCandidate {
             lost_backs: BTreeSet::new(),
             unreleased: BTreeMap::new(),
             told: BTreeSet::new(),
+            last_release: None,
+            lost_releases: BTreeSet::new(),
             wish: Wish::Hold,
             pending: None,
             held: None,
@@ -1521,6 +1528,10 @@ impl HoldCandidate {
         }
         self.let_go = self.let_go.max(Some(token));
         let round = self.new_round();
+        if successor.is_none() {
+            self.last_release = Some((round.id, token));
+            self.lost_releases.clear();
+        }
         self.state = State::Releasing {
             round,
             token,

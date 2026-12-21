@@ -141,17 +141,22 @@ impl HoldCandidate {
         if self.holding().is_some() {
             return self.ask_once_more();
         }
+        // A release that a quorum took, whose request found no way to it,
+        // goes again.
+        let mut out = self.release_again(voter);
         if self.is_idle() {
-            return self.unstall();
+            out.extend(self.unstall());
+            return out;
         }
         let Some(round) = self.round_mut() else {
-            return Vec::new();
+            return out;
         };
         let lost = round.lost.remove(&voter);
         if !round.answered(voter) {
             round.backed.insert(voter);
         }
-        self.ask(lost.then_some(voter))
+        out.extend(self.ask(lost.then_some(voter)));
+        out
     }
 
     /// The current round's request, to those of `voters` that have not

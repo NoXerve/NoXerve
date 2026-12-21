@@ -116,8 +116,10 @@ impl HoldCandidate {
                 confirm: Some(round),
                 ..
             } => round,
-            State::Releasing { .. } => return self.release_unreachable(voter, round),
-            _ => return Vec::new(),
+            State::Releasing { round: r, .. } if r.id == round => {
+                return self.release_unreachable(voter, round);
+            }
+            _ => return self.ended_release_unreachable(voter, round),
         };
         if current.id != round || !self.config.voters.contains(&voter) {
             return Vec::new();

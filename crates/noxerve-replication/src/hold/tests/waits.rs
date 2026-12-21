@@ -782,3 +782,45 @@ fn the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting() {
     v.link_closed(10, 2);
     assert_eq!(v.kept_round(10), None);
 }
+
+/// 20 releases, and a quorum takes the release before its request to voter
+/// 3 is lost with its link: voter 3 keeps the epoch for 20. When the voter
+/// is back, 20 sends it the release again, as any request lost with its
+/// link. Otherwise voter 3 would give nobody else the hold, unless a
+/// waiter there claimed it from 20 after that, which one that claimed
+/// before does not do again.
+#[test]
+fn a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    w.down.insert(3);
+    let out = w.cands.get_mut(&20).unwrap().release();
+    let round = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Request(3, HoldRequest::Release { round, .. }) => Some(*round),
+            _ => None,
+        })
+        .expect("a release to voter 3");
+    w.run(20, out);
+    w.down.clear();
+    assert_eq!(w.voters[&3].holding(), Some(lifetime(20)));
+    let c = w.cands.get_mut(&20).unwrap();
+    assert!(c.is_idle(), "a quorum took the release");
+    assert!(c.unreachable(3, round).is_empty());
+    let out = c.voter_back(3);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
+        )),
+        "{out:?}"
+    );
+    w.run(20, out);
+    assert_eq!(w.voters[&3].holding(), None);
+    assert!(
+        w.cands.get_mut(&20).unwrap().voter_back(3).is_empty(),
+        "once"
+    );
+}
