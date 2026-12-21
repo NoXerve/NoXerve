@@ -126,6 +126,9 @@ jobs:
         env:
           NOXERVE_MEMBERS: "3000"
         run: cargo test --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
+      - name: Crashes and false deaths among 3,000 members, one in eight starved
+        if: ${{ matrix.check == 'suspicions' }}
+        run: cargo run --release --locked -p noxerve-sim -- --members 3000 --seed 201 --only joins-starved --summary "$GITHUB_STEP_SUMMARY"
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
         run: |
@@ -139,6 +142,11 @@ jobs:
             NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-replication --lib \
               "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
           done < tests.txt
+          python3 crates/noxerve-check/plants.py --checks > checks.txt
+          while read -r bug check; do
+            echo "== $bug: $check"
+            NOXERVE_PLANTED=$bug bash -c "$check" < /dev/null || blind="$blind $bug"
+          done < checks.txt
           for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
             echo "== $bug"
             NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test bus \
