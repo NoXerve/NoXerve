@@ -323,19 +323,32 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
             let failed = Arc::new(AtomicBool::new(false));
             let mut met = 0;
             for _ in 0..20 {
-                let link = one.mesh().member_link(two).await.unwrap();
+                // The direct link: after the breaks before, the worker may
+                // reach two through a relay for a while.
+                let link = one.mesh().direct_link(two).await.unwrap();
                 group.world.break_way(1, 2);
-                // The link hears of it as it sends.
-                link.post(&Frame::Hold(announcement())).unwrap();
-                while !link.is_closed() {
-                    if link.post(&Frame::Hold(announcement())).is_err() && !link.is_closed() {
-                        met += 1;
-                        let failed = failed.clone();
-                        let told = move || failed.store(true, Ordering::Relaxed);
-                        (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
-                        break;
+                // The link hears of it as it sends. Each frame is written or
+                // dropped as the link closes; the next is posted once that is
+                // known.
+                loop {
+                    let (sent, written) = tokio::sync::oneshot::channel();
+                    let sent = Box::new(move || {
+                        let _ = sent.send(());
+                    });
+                    match link.post_then(&Frame::Hold(announcement()), Some(sent)) {
+                        Err(_) if !link.is_closed() => {
+                            met += 1;
+                            let failed = failed.clone();
+                            let told = move || failed.store(true, Ordering::Relaxed);
+                            (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
+                            break;
+                        }
+                        Err(_) => break,
+                        Ok(()) => {
+                            let out = written.await.is_ok();
+                            assert!(!out, "seed {seed}: a frame went out on a way that broke");
+                        }
                     }
-                    tokio::task::yield_now().await;
                 }
                 let got = hold.try_acquire().await;
                 assert!(got.is_ok(), "seed {seed}: {got:?}");

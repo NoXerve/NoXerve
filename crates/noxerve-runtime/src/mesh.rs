@@ -41,7 +41,7 @@ pub(crate) mod post;
 mod ranking;
 pub(crate) mod relay;
 mod routing;
-mod starts;
+pub(crate) mod starts;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -635,7 +635,7 @@ impl Mesh {
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
                         Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
-                            m.driver.spawn(async move { conn.close().await });
+                            conn.abort();
                         }
                         Ok(conn) => {
                             m.adopt(conn);
@@ -927,7 +927,7 @@ impl Mesh {
             if self.is_over() {
                 drop(links);
                 link.shut();
-                self.driver.spawn(async move { conn.close().await });
+                conn.abort();
                 return link;
             }
             links.insert(id, link.clone());
@@ -1044,7 +1044,7 @@ impl Mesh {
         let limit = self.driver.after(DIAL_TICKS);
         let conn = match self.driver.dial(&parsed).await {
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
-                conn.close().await;
+                conn.abort();
                 self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: no direct link")));
             }
@@ -1093,8 +1093,7 @@ impl Mesh {
             ),
             Err(_) => Failure::new(FailureKind::Timeout, "the peer did not say hello"),
         };
-        let conn = link.conn.clone();
-        self.driver.spawn(async move { conn.close().await });
+        link.conn.abort();
         Err(failure)
     }
 
@@ -1136,7 +1135,7 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
-                        self.driver.spawn(async move { link.conn.close().await });
+                        link.conn.abort();
                     }
                 }
                 view::Output::Event(e) => self.events.emit(e),
@@ -1217,8 +1216,7 @@ impl Mesh {
                     self.superseded(newest);
                 }
                 link.shut();
-                let conn = link.conn.clone();
-                self.driver.spawn(async move { conn.close().await });
+                link.conn.abort();
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => {
@@ -1419,13 +1417,13 @@ impl Mesh {
         let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
-        let conn = link.conn.clone();
-        let driver = self.driver.clone();
-        self.driver.spawn(async move {
-            // Let the refusal go out first.
-            driver.platform().sleep(Duration::from_millis(200)).await;
-            conn.close().await;
-        });
+        // The refusal goes out first: the link closes once the peer has
+        // it, or once the connection failed and will take nothing. A peer
+        // that takes nothing for a whole round of membership is cut.
+        let link = link.clone();
+        let rounds = self.leaving.rounds.subscribe();
+        self.driver
+            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
     /// Whether the newcomer on `link` may join, and if so what it needs.
@@ -1508,7 +1506,7 @@ impl Mesh {
             .cloned()
             .collect();
         for other in earlier {
-            self.driver.spawn(async move { other.conn.close().await });
+            other.conn.abort();
         }
         let fits = self.list_fits(link.worker);
         // Every member's answer, so the newcomer's join ends: it starts no
@@ -2279,7 +2277,7 @@ async fn write_loop(
         // link: one that takes no frame is not left open.
         if !frame.bytes.is_empty() {
             if conn.send(frame.bytes).await.is_err() {
-                conn.close().await;
+                conn.abort();
                 break;
             }
             queues.written.fetch_add(1, Ordering::Relaxed);
@@ -2328,6 +2326,7 @@ mod tests {
             std::future::pending().await
         }
         async fn close(&self) {}
+        fn abort(&self) {}
     }
 
     #[tokio::test]
@@ -2452,6 +2451,9 @@ mod tests {
             }
         }
         async fn close(&self) {
+            self.abort();
+        }
+        fn abort(&self) {
             self.closed.store(true, Ordering::Relaxed);
             self.closing.notify_one();
         }
@@ -2496,6 +2498,25 @@ mod tests {
         state: BTreeMap<String, noxerve_pkg::StateKind>,
         driver: Arc<Driver>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        alone_full(key, state, Arc::default(), driver)
+    }
+
+    /// The same, with these starts of other workers.
+    pub(super) fn alone_storing(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        starts: Arc<KnownStarts>,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        let driver = crate::driver::Driver::os(key.clone());
+        alone_full(key, state, starts, driver)
+    }
+
+    fn alone_full(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        starts: Arc<KnownStarts>,
+        driver: Arc<Driver>,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
             key: key.clone(),
             service: "org.example.starts".into(),
@@ -2518,7 +2539,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
-            starts: Arc::default(),
+            starts,
             driver,
         })
     }
@@ -2597,6 +2618,9 @@ mod tests {
             }
             async fn close(&self) {
                 self.0.close().await
+            }
+            fn abort(&self) {
+                self.0.abort();
             }
         }
         mesh.adopt(Box::new(Shared(fed.clone())));

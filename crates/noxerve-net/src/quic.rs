@@ -71,8 +71,6 @@ const STREAM_HEADER: [u8; 4] = *b"NXL1";
 pub(crate) const SERVER_NAME: &str = "noxerve.invalid";
 /// How long a handshake, including the stream headers, may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long `close` waits for the peer to acknowledge the last frames.
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// QUIC application error codes.
 const CLOSE_NORMAL: u32 = 0;
 const CLOSE_PROTOCOL: u32 = 1;
@@ -117,6 +115,8 @@ impl QuicLink {
             let mut transport = TransportConfig::default();
             transport
                 .keep_alive_interval(Some(Duration::from_secs(10)))
+                // 30 s without a packet ends a link (protocol.md, section 4.2.1).
+                .max_idle_timeout(Some(VarInt::from_u32(30_000).into()))
                 .max_concurrent_bidi_streams(VarInt::from_u32(bidi))
                 .max_concurrent_uni_streams(VarInt::from_u32(0));
             Arc::new(transport)
@@ -568,10 +568,13 @@ impl Connection for QuicConnection {
         }
     }
 
+    /// Finishes the stream and waits until the peer acknowledged all of
+    /// it: a live peer's QUIC stack acknowledges what arrives within the
+    /// credit it gave, whether its program reads or not.
     async fn close(&self) {
         if self.framed.shutdown().await.is_ok() {
             let stopped = self.framed.with_writer(|send| send.stopped()).await;
-            let _ = tokio::time::timeout(CLOSE_GRACE, stopped).await;
+            let _ = stopped.await;
         }
         self.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"");
     }
