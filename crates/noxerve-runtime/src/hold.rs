@@ -1348,15 +1348,16 @@ impl HoldRt {
                             queue.extend(c.handle_peer(self.me, message));
                         }
                     } else {
+                        let claims = matches!(message, PeerMessage::Back { claims: true, .. });
                         let voters = st.voters.clone().unwrap_or_default();
-                        self.send(
-                            mesh,
-                            to,
-                            HoldMessage::Peer {
-                                voters,
-                                message: peer_to_wire(message),
-                            },
-                        );
+                        let message = HoldMessage::Peer {
+                            voters,
+                            message: peer_to_wire(message),
+                        };
+                        match claims {
+                            true => self.claim(mesh, to, message),
+                            false => self.send(mesh, to, message),
+                        }
                     }
                 }
                 Output::Withdraw(to, round) if to == self.me => {

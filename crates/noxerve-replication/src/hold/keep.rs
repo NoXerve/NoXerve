@@ -102,6 +102,9 @@ impl HoldCandidate {
     /// it lacks. A holder also asks one that missed the grant, which takes
     /// the confirm as that.
     pub fn voter_back(&mut self, voter: WorkerId) -> Vec<Output> {
+        // A `back` to that member may find a way again: a claim of its hold
+        // counts once more.
+        self.lost_backs.remove(&voter);
         if self.config.voters.binary_search(&voter).is_err() {
             return Vec::new();
         }

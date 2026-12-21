@@ -32,12 +32,37 @@ impl HoldCandidate {
     /// `holder`: the holder hands the hold to such a one, and to nobody
     /// after it, and a member that does not hold makes way for it.
     pub fn holder_heard(&mut self, holder: WorkerId) -> Vec<Output> {
+        self.lost_backs.remove(&holder);
         let State::PreVote { round } = &self.state else {
             return Vec::new();
         };
         match round.held_by.get(&holder) {
             Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),
             None => Vec::new(),
+        }
+    }
+
+    /// No way took a `back` with `claims` to `member`: the claim counts as
+    /// not made until `member` is heard of again ([`holder_heard`]), or a
+    /// way to it may be back ([`voter_back`]). An
+    /// epoch kept for a handover from `member` alone, which then never
+    /// comes, is released as when an attempt fails again (rule 12): now if
+    /// the candidate is idle, and by ending the attempt and asking anew if
+    /// it waits. A member that is told no more changes nothing.
+    ///
+    /// [`holder_heard`]: Self::holder_heard
+    /// [`voter_back`]: Self::voter_back
+    pub fn back_lost(&mut self, member: WorkerId) -> Vec<Output> {
+        if self.wish != Wish::Hold || !self.lost_backs.insert(member) {
+            return Vec::new();
+        }
+        if self.stray.is_none() || !self.kept_for.remove(&member) || !self.kept_for.is_empty() {
+            return Vec::new();
+        }
+        match self.state {
+            State::Idle => self.release_kept(),
+            State::PreVote { .. } => self.fail_attempt(false),
+            _ => Vec::new(),
         }
     }
 

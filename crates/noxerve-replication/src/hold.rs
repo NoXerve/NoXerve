@@ -1016,6 +1016,12 @@ pub struct HoldCandidate {
     /// A voter may keep a token for this member, up to this one, that it
     /// does not hold: once idle, it releases it.
     stray: Option<Stamp>,
+    /// The members whose handover the token in `stray` is kept for: those
+    /// it claimed the hold of when its attempt failed.
+    kept_for: BTreeSet<WorkerId>,
+    /// Members that no way took a `back` with `claims` to: a claim of
+    /// their hold counts as not made, until they are heard of again.
+    lost_backs: BTreeSet<WorkerId>,
     /// How much the member wants the hold.
     wish: Wish,
     /// A handover that reached it while its pre-vote was reading the
@@ -1072,6 +1078,8 @@ impl HoldCandidate {
             highest: Stamp::default(),
             last: None,
             stray: None,
+            kept_for: BTreeSet::new(),
+            lost_backs: BTreeSet::new(),
             wish: Wish::Hold,
             pending: None,
             held: None,
@@ -1364,6 +1372,7 @@ impl HoldCandidate {
     fn start_release(&mut self, token: Stamp, successor: Option<Holder>) -> Vec<Output> {
         if self.stray.is_some_and(|s| token >= s) {
             self.stray = None;
+            self.kept_for.clear();
         }
         self.let_go = self.let_go.max(Some(token));
         let round = self.new_round();
@@ -1455,10 +1464,14 @@ impl HoldCandidate {
         if token.is_some() {
             out.extend(self.back_to(&round.held_by));
         }
-        // A claim is a `back` to another holder; an epoch that voters
-        // keep for this member itself is released.
+        // A claim is a `back` to another holder that a way took; an epoch
+        // that voters keep for this member itself is released.
         let me = self.id;
-        let claimed = self.wish == Wish::Hold && round.held_by.keys().any(|&h| h != me);
+        let claims = self.wish == Wish::Hold;
+        let claimed: BTreeSet<WorkerId> = (round.held_by.keys())
+            .filter(|&&h| claims && h != me && !self.lost_backs.contains(&h))
+            .copied()
+            .collect();
         let yields = self.claims.values().any(|&(rank, ..)| rank < self.rank);
         match (token, self.stray) {
             // A holder that takes the claim hands over the epoch after its
@@ -1471,8 +1484,11 @@ impl HoldCandidate {
             // A `back` that named this very epoch counts as nothing kept
             // before. A better-ranked member that claimed the hold has it
             // next: the epoch is released for it, as a holder hands over.
-            (Some(token), stray) if claimed && !yields && stray.is_none_or(|s| s == token) => {
+            (Some(token), stray)
+                if !claimed.is_empty() && !yields && stray.is_none_or(|s| s == token) =>
+            {
                 self.stray = Some(self.release_token(token));
+                self.kept_for = claimed;
             }
             (Some(token), _) => {
                 let last = self.release_token(token);

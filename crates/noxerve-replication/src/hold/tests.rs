@@ -1120,6 +1120,43 @@ fn a_contender_that_gives_up_releases_the_epoch_it_kept() {
     assert!(w.cands.get_mut(&30).unwrap().abandon().is_empty());
 }
 
+/// 30 keeps the epoch its failed attempt asked for, for the handover that
+/// its claim on 10's hold may bring. When no way took that claim, the
+/// claim counts as not made: 30 releases the epoch at once, as when an
+/// attempt fails again, and asks anew; a second report changes nothing.
+#[test]
+fn a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept() {
+    let mut w = World::new(&[(10, 0)]);
+    w.rounds(5);
+    w.cands.insert(30, HoldCandidate::new(30, 1, config(), 5));
+    let out = w.cands.get_mut(&30).unwrap().resume();
+    let mut grants = Vec::new();
+    for o in out {
+        if let Output::Request(v, HoldRequest::PreVote { round, .. }) = o
+            && v != 3
+        {
+            let reply = HoldReply::PreVote {
+                round,
+                refusal: None,
+                highest: token(1),
+            };
+            grants.extend(w.cands.get_mut(&30).unwrap().handle(v, sign(v, 30, reply)));
+        }
+    }
+    w.run(30, grants);
+    assert!(w.cands[&30].is_attempting(), "it asks again, and waits");
+    let c = w.cands.get_mut(&30).unwrap();
+    let out = c.back_lost(10);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Request(_, HoldRequest::Release { token: t, successor: None, .. }) if *t == token(2)
+        )),
+        "{out:?}"
+    );
+    assert!(c.back_lost(10).is_empty(), "once");
+}
+
 #[test]
 fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
     let mut w = World::new(&[(10, 1)]);

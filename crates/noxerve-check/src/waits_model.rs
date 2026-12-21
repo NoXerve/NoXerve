@@ -99,8 +99,8 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldRequest, HoldVoter, Instance, Output, RoundId, SignedReply,
-    Verdict,
+    HoldCandidate, HoldConfig, HoldRequest, HoldVoter, Instance, Output, PeerMessage, RoundId,
+    SignedReply, Verdict,
 };
 use stateright::{Model, Property};
 
@@ -515,11 +515,18 @@ impl WaitsModel {
             }
             Msg::Peer(m) => {
                 // The dead holder takes nothing, and a member that no way
-                // reaches hears nothing.
-                let Some(c) = Self::index(to) else { return };
-                if !self.reaches(from, to) {
+                // reaches hears nothing; the sender of a claim hears that
+                // no way took it.
+                let reached = Self::index(to).filter(|_| self.reaches(from, to));
+                let Some(c) = reached else {
+                    if let (PeerMessage::Back { claims: true, .. }, Some(s)) =
+                        (&m, Self::index(from))
+                    {
+                        let out = w.candidates[s].back_lost(to);
+                        Self::outputs(w, s, out);
+                    }
                     return;
-                }
+                };
                 let waited = w.candidates[c].is_attempting();
                 let out = w.candidates[c].handle_peer(from, m);
                 let releases = (out.iter())

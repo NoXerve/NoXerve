@@ -245,6 +245,13 @@ PLANTS = {
             f"        if changed && !{on('tells-no-new-rank')} {{\n            out.extend(self.tell_new_rank());",
         )
     ],
+    "keeps-for-a-lost-claim": [
+        (
+            ATTEMPT,
+            "if self.wish != Wish::Hold || !self.lost_backs.insert(member) {",
+            f"if self.wish != Wish::Hold || {on('keeps-for-a-lost-claim')} || !self.lost_backs.insert(member) {{",
+        )
+    ],
     "attempt-deadline": [
         (
             KEEP,
@@ -394,6 +401,7 @@ COSTS = {
 
 # By name: the test that finds the bug.
 TESTS = {
+    "keeps-for-a-lost-claim": "hold::tests::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
