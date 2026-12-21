@@ -18,7 +18,7 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "ignores-claims",
         "an epoch counter operation starved while others kept starting new ones",
-        &[100007, 100025, 100034],
+        &[100007, 100025, 100052],
     ),
     (
         "ballot-without-operation",
@@ -38,12 +38,12 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "keeps-an-asked-epoch",
         "an attempt that failed never released the epoch it asked for, and voters kept it for a member that no longer asked",
-        &[100331, 105384, 115088, 116436],
+        &[100331, 105384, 115088],
     ),
     (
         "asks-past-a-kept-epoch",
         "a successor behind the version of its lost handover never asked for the epoch the voters kept for it",
-        &[100538, 101564, 102820, 103001],
+        &[100014, 100545, 101564, 102820, 103001],
     ),
     (
         "releases-a-claimed-epoch",
