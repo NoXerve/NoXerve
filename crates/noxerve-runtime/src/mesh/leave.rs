@@ -233,15 +233,14 @@ pub(crate) async fn hand_over(mesh: &Arc<Mesh>) -> Handover {
     }
     let (done, over) = oneshot::channel();
     *mesh.leaving.over.lock().expect("leave lock") = Some(done);
-    let others = mesh.view().members().to_vec();
-    let others = others.into_iter().filter(|&w| w != mesh.me());
-    // Each worker that leaves asks the others in an order of its own.
-    let workers = mesh.place_among(others, b"leave", &mesh.me().to_be_bytes(), usize::MAX);
-    mesh.step_leave(Input::Start {
-        maps,
-        workers,
-        width: mesh.declared_replicas(),
-    });
+    let width = mesh.declared_replicas();
+    let me = mesh.me().to_be_bytes();
+    // The members are those of the view as of the step that starts the
+    // leave: one that a join answer brings in before it is asked, and one
+    // that comes after it joins the running leave. Each worker that leaves
+    // asks the others in an order of its own.
+    let order = |others| mesh.place_among(others, b"leave", &me, usize::MAX);
+    mesh.step_core_with(|core, out| core.start_leave(maps, width, order, out), || {});
     match over.await {
         Ok(true) => Handover::Complete,
         _ => Handover::Incomplete,
