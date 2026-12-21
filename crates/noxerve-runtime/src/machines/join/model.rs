@@ -14,8 +14,9 @@
 //! that asked, and refuse it, crash and come back, or answer late;
 //! [`rejoin`] has members crash and come back as starts that join, through
 //! workers that are admitted and not in the group yet. Where no event is
-//! left, no worker waits to enter the group: once the members named in
-//! the answers are up, every start ends joined or failed.
+//! left, no worker waits to enter the group unless the worker that admitted
+//! it is down for good: once the workers that gave the answers are up,
+//! every start ends joined or failed.
 //!
 //! A crash is checked with one founder alone: when a worker between two of
 //! them stops, one may found by what it settled meanwhile, and the other by
@@ -53,18 +54,15 @@ pub(crate) enum Rule {
     /// whose answer it waits for, as settled, as it counts any other.
     Unawaited,
     /// Planted: a worker that is admitted, and not in the group yet,
-    /// answers each worker that asks it that it is joining, also a later
-    /// start of a member that its admission named.
-    Unnamed,
+    /// answers each worker that asks it that it is joining.
+    Limbo,
 }
 
 impl Rule {
     pub(crate) fn closed(self, closed: bool, me: Start, known: &Reports) -> bool {
         let on = |s: Start| known.get(&s).and_then(|r| r.on.clone());
         match self {
-            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unawaited | Rule::Unnamed => {
-                closed
-            }
+            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unawaited | Rule::Limbo => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -147,9 +145,8 @@ enum Worker {
     /// Its join runs.
     Joining(Join),
     /// It was admitted, and is not in the group yet: the worker that
-    /// admitted it, which it gossips through, and the workers its admission
-    /// named.
-    Admitted(Join, usize, BTreeSet<usize>),
+    /// admitted it, which it gossips through.
+    Admitted(Join, usize),
     /// It is in a group.
     Member,
     /// Its start failed.
@@ -321,30 +318,14 @@ impl World {
             .find(|&i| matches!(self.workers[i], Worker::Member | Worker::Admitted(..)))
     }
 
-    /// Whether worker `j` admits `i` as soon as it asks: it is a member, or
-    /// it is admitted, not in the group yet, and its admission named `i`.
-    fn admits(&self, s: &Setting, i: usize, j: usize) -> bool {
+    /// Whether worker `j` admits a worker as soon as it asks: it is a
+    /// member, or it is admitted and not in the group yet.
+    fn admits(&self, s: &Setting, j: usize) -> bool {
         match &self.workers[j] {
             Worker::Member => true,
-            Worker::Admitted(_, _, named) => s.rule != Rule::Unnamed && named.contains(&i),
+            Worker::Admitted(..) => s.rule != Rule::Limbo,
             _ => false,
         }
-    }
-
-    /// The workers that the admission of `i` by `through` names: those its
-    /// own admission named, if it is not in the group yet, and otherwise
-    /// those in the group.
-    fn named(&self, s: &Setting, i: usize, through: usize) -> BTreeSet<usize> {
-        let named: BTreeSet<usize> = match &self.workers[through] {
-            Worker::Admitted(_, _, named) => named | &BTreeSet::from([through]),
-            _ => (0..self.workers.len())
-                .filter(|&k| {
-                    s.founding[k].is_none()
-                        || matches!(self.workers[k], Worker::Member | Worker::Admitted(..))
-                })
-                .collect(),
-        };
-        named.into_iter().filter(|&k| k != i).collect()
     }
 
     fn founder(&self, s: &Setting, workers: &BTreeSet<usize>) -> Option<usize> {
@@ -457,10 +438,9 @@ impl World {
                         Output::Joined(place) if s.limbo => Some(to(place)),
                         _ => None,
                     };
-                    let named = through.map(|t| (t, self.named(s, i, t)));
                     let was = std::mem::replace(&mut self.workers[i], Worker::Member);
-                    if let (Worker::Joining(join), Some((through, named))) = (was, named) {
-                        self.workers[i] = Worker::Admitted(join, through, named);
+                    if let (Worker::Joining(join), Some(through)) = (was, through) {
+                        self.workers[i] = Worker::Admitted(join, through);
                     }
                     if self.workers[i] == Worker::Member {
                         // Its answers to those that asked follow.
@@ -492,7 +472,7 @@ impl World {
         for (&(i, j), link) in &self.links {
             let moves = match link {
                 Link::Asked | Link::Closed => true,
-                Link::Open(frames) => !frames.is_empty() || self.admits(s, i, j),
+                Link::Open(frames) => !frames.is_empty() || self.admits(s, j),
             };
             // A request that reaches a joining worker commutes with every
             // other event, as the frames that wait on its link are
@@ -537,7 +517,7 @@ impl World {
             match w {
                 Worker::Joining(_) if self.crashes > 0 => events.push(Event::Crash(i)),
                 // Once the worker that admitted it answers its gossip.
-                Worker::Admitted(_, through, _)
+                Worker::Admitted(_, through)
                     if matches!(
                         self.workers[*through],
                         Worker::Member | Worker::Admitted(..)
@@ -616,7 +596,7 @@ impl World {
             Event::Link(i, j) => {
                 let at = s.place(i, j);
                 let up = s.can_reach(i, j) && self.is_up(j);
-                let admits = self.admits(s, i, j);
+                let admits = self.admits(s, j);
                 let link = self.links.get_mut(&(i, j)).expect("a link");
                 match link {
                     Link::Asked if up && !admits => {
@@ -669,7 +649,7 @@ impl World {
     /// Where no event is left, nobody that can reach a group, or a worker
     /// that may found one, waits outside it, and nobody set to fail waits.
     fn settled(&self, s: &Setting) -> Result<(), String> {
-        if let Some(i) = (0..self.workers.len()).find(|&i| self.is_admitted(i)) {
+        if let Some(i) = (0..self.workers.len()).find(|&i| self.waits_to_enter(i)) {
             return Err(format!("a cycle of joining waits: {}", self.waits(i)));
         }
         for (i, w) in self.workers.iter().enumerate() {
