@@ -105,10 +105,15 @@ impl HoldCandidate {
         // A `back` to that member may find a way again: a claim of its hold
         // counts once more.
         self.lost_backs.remove(&voter);
-        // A link to it opened: it counts in reach again.
-        self.unreleased.remove(&voter);
+        // A link to it opened: it counts in reach again, and so do the
+        // voters that keep an epoch for it, as a claim may now reach it.
+        let marked = self.unreleased.len();
+        self.unreleased.retain(|&v, m| v != voter && *m != voter);
         if self.config.voters.binary_search(&voter).is_err() {
-            return Vec::new();
+            return match self.stalled && self.unreleased.len() < marked {
+                true => self.unstall(),
+                false => Vec::new(),
+            };
         }
         // The next attempt counts it in reach, even one that starts after
         // a release or a hold under way now ends.

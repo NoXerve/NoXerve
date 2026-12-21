@@ -50,20 +50,33 @@ impl HoldCandidate {
     /// the candidate is idle, and by ending the attempt and asking anew if
     /// it waits. A member that is told no more changes nothing.
     ///
+    /// An attempt still under way counts the voters that named `member` as
+    /// holder out of reach, as it does on `member`'s own word that its
+    /// release found no way to a voter ([`PeerMessage::Unreleased`]):
+    /// `member` does not hear that it should make way, and those voters
+    /// keep its epoch.
+    ///
+    /// [`PeerMessage::Unreleased`]: super::PeerMessage::Unreleased
+    ///
     /// [`holder_heard`]: Self::holder_heard
     /// [`voter_back`]: Self::voter_back
     pub fn back_lost(&mut self, member: WorkerId) -> Vec<Output> {
-        if self.wish != Wish::Hold || !self.lost_backs.insert(member) {
+        if self.wish != Wish::Hold {
             return Vec::new();
         }
-        if self.stray.is_none() || !self.kept_for.remove(&member) || !self.kept_for.is_empty() {
-            return Vec::new();
+        let fresh = self.lost_backs.insert(member);
+        let kept_for_it = fresh
+            && self.stray.is_some()
+            && self.kept_for.remove(&member)
+            && self.kept_for.is_empty();
+        if kept_for_it {
+            return match self.state {
+                State::Idle => self.release_kept(),
+                State::PreVote { .. } => self.fail_attempt(false),
+                _ => Vec::new(),
+            };
         }
-        match self.state {
-            State::Idle => self.release_kept(),
-            State::PreVote { .. } => self.fail_attempt(false),
-            _ => Vec::new(),
-        }
+        self.holder_unreached(member)
     }
 
     /// The candidate's rank changed while it asks: each member that voters

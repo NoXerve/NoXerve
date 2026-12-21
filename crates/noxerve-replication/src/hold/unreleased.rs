@@ -1,13 +1,16 @@
 //! A voter that keeps an epoch for a member whose release finds no way to
 //! it: that member says so to those that claim its hold, and a candidate
 //! that waits for that voter makes way, until it hears from the voter
-//! again.
+//! again. A candidate whose claim finds no way to the member that voters
+//! name does the same.
 
 use super::*;
 
 impl HoldCandidate {
     /// The voters this candidate counts out of reach as keeping an epoch
-    /// for a member whose release found no way to them, by that member.
+    /// for a member that cannot release it there, by that member: its
+    /// release found no way to them, or this candidate's claim found no
+    /// way to it.
     pub fn unreleased(&self) -> &BTreeMap<WorkerId, WorkerId> {
         &self.unreleased
     }
@@ -53,6 +56,23 @@ impl HoldCandidate {
             return Vec::new();
         }
         self.unreleased.insert(voter, from);
+        self.make_way_for_unreleased()
+    }
+
+    /// No way took a claim to `member`: the attempt under way counts each
+    /// voter that named `member` as holder, and has not said yes, out of
+    /// reach, as on `member`'s word that its release found no way there.
+    pub(super) fn holder_unreached(&mut self, member: WorkerId) -> Vec<Output> {
+        let Some(round) = self.attempt_round() else {
+            return Vec::new();
+        };
+        let voters: Vec<WorkerId> = (round.naming.iter())
+            .filter(|&(v, &h)| h == member && !round.yes.contains(v))
+            .map(|(&v, _)| v)
+            .collect();
+        for voter in voters {
+            self.unreleased.insert(voter, member);
+        }
         self.make_way_for_unreleased()
     }
 

@@ -959,6 +959,8 @@ struct Round {
     /// Members that voters named as holders in refusals, each with the
     /// newest epoch a voter that named it keeps for it.
     held_by: BTreeMap<WorkerId, Stamp>,
+    /// The holder each voter named last in a refusal of this round.
+    naming: BTreeMap<WorkerId, WorkerId>,
     /// Voters that named this candidate itself as holder: a handover to it
     /// whose take-over has not come.
     mine: BTreeSet<WorkerId>,
@@ -977,6 +979,7 @@ impl Round {
             backed: BTreeSet::new(),
             told_again: BTreeSet::new(),
             held_by: BTreeMap::new(),
+            naming: BTreeMap::new(),
             mine: BTreeSet::new(),
             votes: Vec::new(),
         }
@@ -1783,6 +1786,7 @@ impl HoldCandidate {
             }
             let kept = round.held_by.entry(holder).or_default();
             *kept = (*kept).max(highest);
+            round.naming.insert(from, holder);
         }
         if ok {
             round.waits.remove(&from);

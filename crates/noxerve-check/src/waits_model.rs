@@ -68,8 +68,9 @@
 //!   search for cycles needs;
 //! - always: the members send at most the allowance ([`WaitsModel::allowance`]) messages in a run;
 //! - always: a candidate counts a voter out of reach on another member's
-//!   word that its release found no way there (`unreleased`) only until
-//!   the voter answers it without naming that member as holder;
+//!   word that its release found no way there (`unreleased`), or as its
+//!   own claim found no way to the holder that voter named, only until the
+//!   voter answers it without naming that member as holder;
 //! - always: no two candidates hold at once;
 //! - always: a voter names nobody while another member holds there;
 //! - always: a voter names only a candidate that asked to wait, never one
@@ -197,8 +198,9 @@ pub struct World {
     /// hold before.
     pub holds: u8,
     /// Per candidate and voter, once the candidate heard that a release
-    /// found no way to that voter: `None` until the voter answers it after
-    /// that, then the holder that the last answer named, if any.
+    /// found no way to that voter, or its claim no way to the holder that
+    /// voter named: `None` until the voter answers it after that, then the
+    /// holder that the last answer named, if any.
     heard: BTreeMap<(WorkerId, WorkerId), Option<Option<WorkerId>>>,
     /// Whether a grant held back came.
     pub came_delayed: bool,
@@ -596,6 +598,15 @@ impl WaitsModel {
                         (&m, Self::index(from))
                     {
                         let out = w.candidates[s].back_lost(to);
+                        // The voters it counts out for that member count
+                        // as reported now.
+                        let marked = (w.candidates[s].unreleased().iter())
+                            .filter(|&(_, &h)| h == to)
+                            .map(|(&v, _)| (from, v))
+                            .collect::<Vec<_>>();
+                        for key in marked {
+                            w.heard.insert(key, None);
+                        }
                         Self::outputs(w, s, out);
                     }
                     return;

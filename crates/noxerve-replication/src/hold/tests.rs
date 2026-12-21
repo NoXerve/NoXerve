@@ -1273,6 +1273,47 @@ fn a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch() {
     assert!(c.unreleased().is_empty());
 }
 
+/// 10 waits for voters 1 and 2, as voter 3 is out of its reach; voter 1
+/// names 20 as holder, and no way takes 10's claim to 20. 10 counts voter
+/// 1 out, has too few voters left, and makes way, so that voter 2 may name
+/// another member; once a link to 20 opens, it asks again.
+#[test]
+fn a_candidate_whose_claim_finds_no_way_makes_way() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |round, refusal, e| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(e),
+    };
+    c.voters_out_of_reach([3].into());
+    c.resume();
+    c.unreachable(3, r(1));
+    c.handle(2, sign(2, 10, pre_vote(r(1), None, 2)));
+    let out = c.handle(
+        1,
+        sign(1, 10, pre_vote(r(1), Some(Refusal::Held { holder: 20 }), 2)),
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Peer(20, PeerMessage::Back { claims: true, .. }))),
+        "{out:?}"
+    );
+    let out = c.back_lost(20);
+    assert!(
+        out.iter().any(|o| matches!(o, Output::Withdraw(2, _))),
+        "{out:?}"
+    );
+    assert!(c.is_stalled());
+    assert_eq!(c.unreleased().get(&1), Some(&20));
+    let out = c.voter_back(20);
+    assert!(c.unreleased().is_empty());
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(1, HoldRequest::PreVote { .. }))),
+        "{out:?}"
+    );
+}
+
 /// 30 keeps the epoch its failed attempt asked for, for the handover that
 /// its claim on 10's hold may bring. When no way took that claim, the
 /// claim counts as not made: 30 releases the epoch at once, as when an
