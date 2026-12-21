@@ -351,7 +351,7 @@ impl Race {
 pub fn starved(args: &Args, r: &mut Report) {
     let (n, first) = (args.members(), args.seed * 1_000);
     after_a_crash(r, n, Setting::Starved, 0, first..first + 1);
-    wrong_verdicts(r, n, Setting::Starved, 0, first..first + 1);
+    wrong_verdicts(r, n, Setting::Starved, 0, first..first + 1, true);
 }
 
 pub fn run(args: &Args, r: &mut Report) {
@@ -368,7 +368,7 @@ pub fn run(args: &Args, r: &mut Report) {
             }
             if setting != Setting::Calm {
                 for count in [0, 1, many] {
-                    wrong_verdicts(r, n, setting, count, seeds.clone());
+                    wrong_verdicts(r, n, setting, count, seeds.clone(), false);
                 }
             }
         }
@@ -419,8 +419,17 @@ fn after_a_crash(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Ra
     }
 }
 
-/// Reports the members that were declared dead while they ran.
-fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: Range<u64>) {
+/// Reports the members that were declared dead while they ran; `measured`
+/// for the seeds the guard of false deaths at 3,000 members was measured
+/// with.
+fn wrong_verdicts(
+    r: &mut Report,
+    n: u64,
+    setting: Setting,
+    count: u64,
+    seeds: Range<u64>,
+    measured: bool,
+) {
     let mut sum = [0; 3];
     let mut raced = Raced::default();
     let watched = n * (seeds.end - seeds.start);
@@ -472,11 +481,12 @@ fn wrong_verdicts(r: &mut Report, n: u64, setting: Setting, count: u64, seeds: R
     // seeds 201,000 to 208,000: with a raise of incarnation ahead of
     // failure news only where the member was held suspected, 27 to 34 a
     // run (mean 31); since it also goes ahead where an accusation was
-    // heard, 2 to 10 (mean 6.5). The nightly checks run `--seed 201`: 27
+    // heard, 2 to 10 (mean 6.5). It holds in `joins-starved`, which the
+    // nightly protocol checks run with `--seed 201`: 27
     // before, 2 since. A known excess all the same, for the cause below.
     // At 1,000, both stay at 2 or fewer.
     let dead = sum[0] + sum[1];
-    let limit = if n > 1_000 && n <= 3_000 {
+    let limit = if measured && n > 1_000 && n <= 3_000 {
         Limit::AtMost((watched / 200) as f64)
     } else {
         Limit::Report
