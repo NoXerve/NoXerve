@@ -1550,17 +1550,6 @@ impl Bus {
 
     /// Sends what voter `server` answers waiting pre-votes now.
     fn due(&mut self, server: WorkerId) {
-        if let Some(v) = self.nodes[&server].voter.as_ref() {
-            let line = format!(
-                "VOTER {server} named {:?} waiting {:?} holding {:?} highest {:?} released {}",
-                v.named(),
-                v.waiting().collect::<Vec<_>>(),
-                v.holding(),
-                v.durable().highest,
-                v.durable().released
-            );
-            self.log(format_args!("{line}"));
-        }
         loop {
             let node = self.nodes.get_mut(&server).unwrap();
             let Some((to, reply)) = node.voter.as_mut().and_then(|v| v.due()) else {
@@ -2112,14 +2101,6 @@ impl Bus {
                     self.report.held_settled = held(first) as f64 / (end - first) as f64;
                 }
                 _ => {
-                    for id in self.members() {
-                        if let Some(c) = self.nodes[&id].client.as_ref() {
-                            eprintln!("CANDIDATE {id} {:?}", c.candidate);
-                        }
-                        if let Some(v) = self.nodes[&id].voter.as_ref() {
-                            eprintln!("VOTERSTATE {id} {v:?}");
-                        }
-                    }
                     return Err(format!(
                         "liveness: no holder within {} µs of healing at {healed}",
                         self.p.progress
@@ -2203,7 +2184,7 @@ impl Bus {
 /// log, which is written there.
 pub fn run(p: Params, seed: u64) -> Result<Report, String> {
     let result = Bus::new(p, seed, false).run();
-    if (result.is_err() || std::env::var("NOXERVE_SIM_LOG_ALL").is_ok())
+    if result.is_err()
         && let Ok(path) = std::env::var("NOXERVE_SIM_LOG")
     {
         let mut bus = Bus::new(p, seed, true);
