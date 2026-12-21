@@ -1395,6 +1395,65 @@ fn a_candidate_leaves_its_pre_votes_at_every_voter_it_counts_out() {
     );
 }
 
+/// 10's grant round fails with a claim on 20's hold, and 10 keeps the
+/// epoch it asked for. Its next attempt waits at voters 1 and 2, which
+/// name 20, and 20 says that its release found no way to either: 10 counts
+/// them out, makes way, and releases the epoch it kept. Voter 1 answers
+/// that release without naming 20, so it counts in reach again: once the
+/// release ends, 10 asks anew.
+#[test]
+fn a_candidate_whose_voter_counts_in_again_during_a_release_asks_anew_after_it() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |round, refusal| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(2),
+    };
+    let held = Some(Refusal::Held { holder: 20 });
+    c.resume();
+    c.handle(1, sign(1, 10, pre_vote(r(1), None)));
+    c.handle(2, sign(2, 10, pre_vote(r(1), None)));
+    let granted = HoldReply::Granted {
+        round: r(2),
+        token: token(2),
+        holder: lifetime(10),
+    };
+    c.handle(1, sign(1, 10, granted));
+    let refused = HoldReply::Refused {
+        round: r(2),
+        refusal: Refusal::Held { holder: 20 },
+        highest: token(2),
+    };
+    c.handle(2, sign(2, 10, refused));
+    c.unreachable(3, r(2));
+    assert!(c.is_attempting(), "10 asks anew, keeping epoch 2");
+    c.handle(1, sign(1, 10, pre_vote(r(3), held)));
+    c.handle(2, sign(2, 10, pre_vote(r(3), held)));
+    let mut out = Vec::new();
+    for voter in [1, 2] {
+        let unreleased = PeerMessage::Unreleased {
+            token: token(1),
+            voter,
+        };
+        out.extend(c.handle_peer(20, unreleased));
+    }
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(1, HoldRequest::Release { .. }))),
+        "{out:?}"
+    );
+    assert!(!c.is_attempting());
+    c.handle(1, sign(1, 10, HoldReply::Released { round: r(4) }));
+    assert_eq!(c.unreleased().get(&1), None);
+    let out = c.handle(2, sign(2, 10, HoldReply::Released { round: r(4) }));
+    assert!(c.is_attempting(), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. }))),
+        "{out:?}"
+    );
+}
+
 /// 30 keeps the epoch its failed attempt asked for, for the handover that
 /// its claim on 10's hold may bring. When no way took that claim, the
 /// claim counts as not made: 30 releases the epoch at once, as when an
