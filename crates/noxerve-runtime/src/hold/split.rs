@@ -1,0 +1,112 @@
+//! The first sets in use that a worker knows (protocol, voter set, rule 3):
+//! one it asks before its own pin, and its voter stands on; of two it holds
+//! neither, and its program is told so, until a person forces one
+//! (section 13, item 26).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use noxerve_placement::WorkerId;
+
+use super::{HoldRt, RtState};
+use crate::machines::pins::Pins;
+use crate::mesh::Mesh;
+
+/// What this worker's candidate knows of the first sets in use, in one
+/// start.
+#[derive(Default)]
+pub(super) struct Firsts {
+    /// The first sets voters answered they are pinned to, each with them.
+    named: BTreeMap<Vec<WorkerId>, BTreeSet<WorkerId>>,
+    /// What it last looked at: the changes to what it knows of the group,
+    /// how many sets its catch-up and the voters named, and how many moves
+    /// it knows.
+    looked: Option<(u64, usize, usize, usize)>,
+    /// The one first set in use it knows of, if it knows one alone.
+    one: Option<Vec<WorkerId>>,
+    /// Two first sets in use, once it knows them.
+    pub(super) two: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
+}
+
+impl Firsts {
+    /// Voter `from` answered that it is pinned to the first set `set`.
+    pub(super) fn named(&mut self, from: WorkerId, set: &[WorkerId]) {
+        if !set.is_empty() {
+            self.named.entry(set.to_vec()).or_default().insert(from);
+        }
+    }
+}
+
+impl HoldRt {
+    /// Looks at the first sets in use that this worker knows: its voter's
+    /// pin, the sets voters answered with, those its catch-up learned, and
+    /// those certified, which a member advertises or this worker held on.
+    /// One it asks before its own first pin, and its voter stands on it. Once it
+    /// knows two, it wants the hold no more, and lets go of one it holds,
+    /// and every call of its program is told
+    /// ([`super::HoldError::FirstSets`]).
+    pub(super) fn look_in_use(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if let Some(two) = &st.firsts.two {
+            st.first_sets.get_or_insert_with(|| two.clone());
+            return;
+        }
+        self.look_for_two(mesh, st);
+        let Some(one) = st.firsts.one.clone().filter(|_| st.awaits.is_none()) else {
+            return;
+        };
+        // It comes before its own voter's first pin that is not in use.
+        let pin = self
+            .desk
+            .pinned_moves()
+            .filter(|(_, moves)| moves.is_empty());
+        let on_pin = pin.is_some_and(|(p, _)| st.voters.as_ref() == Some(&p));
+        if on_pin && st.voters.as_ref() != Some(&one) && st.moves.is_empty() {
+            st.voters = Some(one);
+            st.chosen = false;
+        }
+    }
+
+    fn look_for_two(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        let near = self.in_scope(mesh);
+        let learned = mesh.pins(|p| p.hold_pins(&self.name, near));
+        let voters: usize = st.firsts.named.values().map(BTreeSet::len).sum();
+        let now = (mesh.changes(), learned.len(), voters, st.moves.len());
+        if st.firsts.looked.replace(now) == Some(now) {
+            return;
+        }
+        // The first sets it knows grew: its pin's, its own, and those its
+        // catch-up or an advertisement named a move from.
+        let pin = self.desk.pinned_moves();
+        let pin_grew = pin
+            .iter()
+            .flat_map(|(_, m)| m.first().map(|m| m.from.clone()));
+        let mut grown: Vec<Vec<WorkerId>> = pin_grew.collect();
+        grown.extend(st.moves.first().map(|m| m.from.clone()));
+        let own = pin.filter(|(_, moves)| moves.is_empty());
+        let own = own.map(|(set, _)| (set, self.me));
+        let named = st.firsts.named.iter();
+        let named = named.flat_map(|(set, ws)| ws.iter().map(|&w| (set.clone(), w)));
+        let pinned: Vec<_> = learned.into_iter().chain(own).chain(named).collect();
+        let named = mesh.pins(|p| p.named(&self.name).to_vec());
+        grown.extend(named.into_iter().map(|(_, p)| p.from));
+        let advertised = self.advertised(mesh);
+        grown.extend(advertised.iter().map(|(_, (_, from))| from.clone()));
+        let advertised = advertised.into_iter();
+        let advertised = advertised.filter(|(_, (_, from))| from.is_empty());
+        let first = st.moves.is_empty().then(|| st.voters.clone()).flatten();
+        let certified = self.certified.lock().expect("certified lock").clone();
+        let held = certified.filter(|c| first.as_ref() == Some(c));
+        let certified = advertised.map(|(_, (set, _))| set).chain(held);
+        match &Pins::firsts_in_use(pinned, certified, grown)[..] {
+            [a, b, ..] => {
+                st.firsts.two = Some((a.clone(), b.clone()));
+                st.firsts.one = None;
+                st.first_sets = Some((a.clone(), b.clone()));
+                self.changed.notify_waiters();
+            }
+            [one] => st.firsts.one = Some(one.clone()),
+            [] => st.firsts.one = None,
+        }
+        self.desk.in_use(st.firsts.one.clone());
+    }
+}

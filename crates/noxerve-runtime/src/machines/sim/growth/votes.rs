@@ -11,11 +11,13 @@ use noxerve_placement::WorkerId;
 use super::super::{Bus, Event};
 use super::{HOLD, Plant, placed, ranked};
 use crate::machines::{Input, pins};
-use noxerve_membership::Status;
 
 /// The voters that refused a first set, and the last set one of them named
 /// instead.
 type Refusal = (BTreeSet<WorkerId>, Option<Vec<WorkerId>>);
+
+mod end;
+mod in_use;
 
 /// What a voter keeps across restarts, what its worker's candidate knows in
 /// one start, and what the run saw of it.
@@ -42,8 +44,23 @@ pub(in crate::machines::sim) struct Vote {
     /// Per first set its candidate asks in this call, the members of it
     /// that refused it, and the last set one of them named instead.
     refusing: BTreeMap<Vec<WorkerId>, Refusal>,
-    /// Its last call was told that the set it asked is dead (rule 7).
+    /// Its last call was told that the set it asked is dead (rule 7), or
+    /// that it knows two first sets in use (rule 3).
     told: bool,
+    /// The first sets voters answered they stand on, each with them.
+    named_by: BTreeMap<Vec<WorkerId>, BTreeSet<WorkerId>>,
+    /// The first sets in use it knew of in this start, each with the
+    /// number of answers its voter gave before; and that number.
+    learned: BTreeMap<Vec<WorkerId>, u64>,
+    answers: u64,
+    /// Those it forgot as it started again before its voter answered
+    /// once, and the sets it granted or held on since it forgot one.
+    forgot: BTreeSet<Vec<WorkerId>>,
+    since: BTreeSet<Vec<WorkerId>>,
+    /// The sets voters answered it moves grew from, in this start.
+    grew: BTreeSet<Vec<WorkerId>>,
+    /// The sets it held on, each with the first sets it knew in use then.
+    knowing: Vec<(Vec<WorkerId>, Vec<Vec<WorkerId>>)>,
     /// The set it held on, or that a holder showed it a certificate of.
     certified: Option<Vec<WorkerId>>,
     /// The epochs it held, each with its set and the sets it knew of then.
@@ -137,6 +154,9 @@ impl Vote {
             askers: self.askers.clone(),
             refounded: self.refounded,
             mistold: self.mistold.clone(),
+            forgot: self.forgets(),
+            knowing: self.knowing.clone(),
+            since: self.since.clone(),
             ..Self::default()
         }
     }
@@ -251,15 +271,21 @@ impl Bus {
             return;
         }
         self.at(60, Event::Use(id));
-        let w = &self.workers[&id];
-        if !w.up {
+        if !self.workers[&id].up {
             return;
         }
+        self.learn_in_use(id);
+        if self.two_in_use(id) {
+            self.workers.get_mut(&id).expect("a worker").vote.told = true;
+            return;
+        }
+        let w = &self.workers[&id];
         // A set it knows it asks, settled or not, as the runtime's
         // `refresh` takes one; it places one only once settled (rule 4).
         let settled = w.pins().is_settled();
         let place = || settled.then(|| placed(self.salt, &w.pins().base(&[])));
-        let Some(set) = self.set_known(id).or_else(place) else {
+        let known = self.set_known(id);
+        let Some(set) = known.clone().or_else(place) else {
             return;
         };
         // Each attempt is a call of the program, which counts the refusals
@@ -282,7 +308,9 @@ impl Bus {
             w.vote.elsewhere.clear();
         }
         w.vote.knew = knew;
-        w.vote.heard.insert(set.clone());
+        // A set it placed itself it knows of once a voter pins it: none
+        // told it that set is in use.
+        w.vote.heard.extend(known);
         w.vote.asked_at.get_or_insert(self.now);
         // An attempt under way with a set no longer used gives its round
         // up, and a new one asks the voters of the set used now, as the
@@ -328,7 +356,15 @@ impl Bus {
     /// catch-up named, unless its voter refused it since; the one others
     /// advertise (rule 3).
     pub(in crate::machines::sim) fn set_known(&self, id: WorkerId) -> Option<Vec<WorkerId>> {
+        if self.two_in_use(id) {
+            return None;
+        }
         let w = &self.workers[&id];
+        // A set in use comes before its own first pin that is not.
+        let first = w.chosen.clone().filter(|_| w.vote.from.is_none());
+        if let Some(one) = first.and_then(|_| self.one_in_use(id)) {
+            return Some(one);
+        }
         let listed = || w.pins().hold_set(HOLD, |_| true).map(|p| p.set);
         let live = |set: &Vec<WorkerId>| !w.vote.dead(set);
         (w.chosen.clone())
@@ -387,7 +423,11 @@ impl Bus {
         }
         let absent = self.absent();
         let known = self.workers[&from].vote.knew.clone();
+        self.learn_in_use(to);
+        let in_use = self.one_in_use(to);
+        let in_use = in_use.or_else(|| self.workers[&to].vote.certified.clone());
         let w = self.workers.get_mut(&to).expect("a worker");
+        w.vote.answers += 1;
         // Rule 1: a voter not pinned decides by placement and its pin
         // alone, as the runtime's does, also if its worker used another set.
         let answer = {
@@ -397,7 +437,9 @@ impl Bus {
             // certificate of it.
             let shown = w.vote.certified.as_ref() == Some(&set);
             let refused = !shown && w.vote.refused.contains(&set);
-            if w.chosen.is_none() && fits && !refused {
+            let stands = in_use.as_ref() == Some(&set);
+            let free = in_use.is_none() && fits && !refused;
+            if w.chosen.is_none() && (stands || free) {
                 w.chosen = Some(set.clone());
                 w.vote.from = None;
                 w.vote.pinned.push(Pinned {
@@ -410,6 +452,24 @@ impl Bus {
             }
             let v = &mut w.vote;
             match (&w.chosen, &v.from) {
+                // Not pinned, it stands on the set its worker knows in use,
+                // held on or was shown; pinned to a first set not in use, on
+                // the set in use, in memory alone (rules 1 and 3).
+                (None, _) if in_use.is_some() => {
+                    v.refused.insert(set.clone());
+                    VoterAnswer::Voters {
+                        set: in_use.expect("a set"),
+                        pinned: true,
+                        placed: Vec::new(),
+                    }
+                }
+                (Some(own), None) if *own == set && in_use.as_ref().is_some_and(|u| *u != set) => {
+                    VoterAnswer::Voters {
+                        set: in_use.expect("a set"),
+                        pinned: true,
+                        placed: Vec::new(),
+                    }
+                }
                 (None, _) => VoterAnswer::Voters {
                     set: Vec::new(),
                     pinned: false,
@@ -433,6 +493,9 @@ impl Bus {
                 _ if epoch > v.promised || v.last == (epoch, from) => {
                     v.promised = epoch;
                     v.last = (epoch, from);
+                    if !v.forgot.is_empty() {
+                        v.since.insert(set.clone());
+                    }
                     VoterAnswer::Granted
                 }
                 _ => VoterAnswer::Stale(v.promised),
@@ -488,12 +551,16 @@ impl Bus {
             // asks.
             VoterAnswer::Granted if epoch == w.vote.epoch => {
                 w.asking.1.insert(from);
+                w.vote.heard.insert(set.clone());
                 let asked = w
                     .vote
                     .attempt
                     .as_ref()
                     .map_or(set.len(), |a| a.voters.len());
-                if w.asking.1.len() > asked / 2 {
+                if w.asking.1.len() <= asked / 2 {
+                } else if self.two_in_use(to) {
+                    self.workers.get_mut(&to).expect("a worker").vote.told = true;
+                } else {
                     self.hold(to, set, epoch);
                 }
                 return;
@@ -506,9 +573,18 @@ impl Bus {
                     a.stale.insert(from);
                 }
             }
-            VoterAnswer::Voters { set: other, .. } => {
+            VoterAnswer::Voters {
+                set: other, pinned, ..
+            } => {
                 if !other.is_empty() {
                     w.vote.heard.insert(other.clone());
+                }
+                if pinned {
+                    w.vote
+                        .named_by
+                        .entry(other.clone())
+                        .or_default()
+                        .insert(from);
                 }
                 // A set its own voter refused for good, or that this call
                 // found dead, it does not take.
@@ -538,6 +614,7 @@ impl Bus {
                 w.vote.highest = w.vote.highest.max(promised);
                 w.named = Some(grown.clone());
                 w.vote.heard.extend([grown.clone(), grew.clone()]);
+                w.vote.grew.insert(grew.clone());
                 // It installs the moves on its own voter (rule 6): one
                 // pinned to nothing, or to a set inside the grown one.
                 let inside =
@@ -592,6 +669,7 @@ impl Bus {
         {
             w.named = None;
         }
+        self.learn_in_use(to);
         if let Some((grew, promised)) = install {
             let v = self.workers.get_mut(&from).expect("a worker");
             if v.up && v.chosen.as_ref() == Some(&grew) {
@@ -609,8 +687,13 @@ impl Bus {
     fn hold(&mut self, id: WorkerId, set: Vec<WorkerId>, epoch: u64) {
         let down = (self.workers.iter()).filter(|(_, x)| !x.up);
         let down: BTreeSet<WorkerId> = down.map(|(&x, _)| x).collect();
+        let in_use = self.in_use(id);
         let w = self.workers.get_mut(&id).expect("a worker");
         w.used = Some(set.clone());
+        w.vote.knowing.push((set.clone(), in_use));
+        if !w.vote.forgot.is_empty() {
+            w.vote.since.insert(set.clone());
+        }
         let heard = w.vote.heard.clone();
         w.vote.held.push((epoch, set.clone(), heard));
         if w.vote.back.is_some() {
@@ -721,205 +804,6 @@ impl Bus {
             .filter(|(_, x)| absent(x))
             .map(|(&x, _)| x)
             .collect()
-    }
-
-    /// How the run ended: by the laws, and else whether every worker used
-    /// the object, or one waits, and for what.
-    pub(in crate::machines::sim) fn end(&self) -> End {
-        if let Some(why) = self.workers.values().find_map(|w| w.vote.mistold.clone()) {
-            return End::Mistold(why);
-        }
-        let mut holders: BTreeMap<u64, BTreeSet<(WorkerId, &Vec<WorkerId>)>> = BTreeMap::new();
-        let mut grew: BTreeMap<&Vec<WorkerId>, &Vec<WorkerId>> = BTreeMap::new();
-        for (&id, w) in &self.workers {
-            for (epoch, set, _) in &w.vote.held {
-                holders.entry(*epoch).or_default().insert((id, set));
-            }
-            for (from, to) in &w.vote.moves {
-                grew.insert(to, from);
-            }
-        }
-        let first = |set: &Vec<WorkerId>| {
-            let mut set = set.clone();
-            while let Some(from) = grew.get(&set) {
-                set = (*from).clone();
-            }
-            set
-        };
-        let firsts: BTreeSet<Vec<WorkerId>> = (holders.values().flatten())
-            .map(|(_, set)| first(set))
-            .collect();
-        let twice: Vec<_> = holders.iter().filter(|(_, h)| h.len() > 1).collect();
-        if firsts.len() > 1 || !twice.is_empty() {
-            let why = format!("first sets {firsts:?}, epochs {twice:?}");
-            // The holders of each first set.
-            let of = |f: &Vec<WorkerId>| -> BTreeSet<WorkerId> {
-                let held = |(_, s): &&(WorkerId, &Vec<WorkerId>)| first(s) == *f;
-                (holders.values().flatten())
-                    .filter(held)
-                    .map(|(w, _)| *w)
-                    .collect()
-            };
-            // Each epoch held twice is held on the two first sets.
-            let apart = twice.iter().all(|(_, h)| {
-                let sets: BTreeSet<_> = h.iter().map(|(_, s)| first(s)).collect();
-                sets.len() == h.len()
-            });
-            // Whether sets a worker knew of name `f`, or one grown from it.
-            let knows = |heard: &BTreeSet<Vec<WorkerId>>, f: &Vec<WorkerId>| {
-                heard.iter().any(|s| first(s) == *f)
-            };
-            // The first sets voters pinned on a request, by first set.
-            let pins = |f: &Vec<WorkerId>| -> Vec<&Pinned> {
-                (self.workers.values())
-                    .flat_map(|w| &w.vote.pinned)
-                    .filter(|p| first(&p.set) == *f)
-                    .collect()
-            };
-            // The cause of case 1, not only its shape: every voter that
-            // pinned `f` on a request knew nothing of `x` then. A voter that
-            // knew of it and pinned another all the same is no case of
-            // item 26.
-            let blind =
-                |f: &Vec<WorkerId>, x: &Vec<WorkerId>| pins(f).iter().all(|p| !knows(&p.heard, x));
-            let item_26 = firsts.len() == 2
-                && apart
-                && firsts.iter().any(|x| {
-                    let only = of(x);
-                    let other = firsts.iter().find(|y| *y != x).expect("two sets");
-                    only.is_disjoint(&of(other))
-                        && blind(other, x)
-                        && (self.workers.values()).any(|w| {
-                            let knew = w.vote.back.as_ref();
-                            let late = w.vote.late.iter();
-                            knew.is_some_and(|k| k.is_disjoint(&only))
-                                && late.into_iter().any(|(s, down, heard)| {
-                                    first(s) == *other && only.is_subset(down) && !knows(heard, x)
-                                })
-                        })
-                });
-            // Or a set of one, {m}, beside a set that every voter pinned
-            // on a request while m was down or catching up, knowing nothing
-            // of {m}: m could name its set to none of them (case 1, the set
-            // of one). And m pinned {m} knowing nothing of the other set,
-            // on a request of its own that placed a set of one over every
-            // worker it knew of, those that asked it as they caught up too:
-            // one that asked it is in its universe before it is answered.
-            let set_of_one = firsts.len() == 2
-                && apart
-                && firsts.iter().any(|one| {
-                    let [m] = one[..] else {
-                        return false;
-                    };
-                    let other = firsts.iter().find(|y| *y != one).expect("two sets");
-                    let alone = |p: &&Pinned| {
-                        let known = p.known.iter().copied().chain([m]).collect();
-                        !knows(&p.heard, other) && placed(self.salt, &known) == *one
-                    };
-                    let (others, ones) = (pins(other), pins(one));
-                    // Others may hold it too, on m's grant, as a joiner
-                    // that learned it from m: none knowing of the other.
-                    // The agreed stem set closes this shape too (#107).
-                    let held = (self.workers.iter()).flat_map(|(&w, x)| {
-                        (x.vote.held.iter())
-                            .filter(|h| h.1 == *one)
-                            .map(move |h| (w, &h.2))
-                    });
-                    let held: Vec<_> = held.collect();
-                    other.contains(&m)
-                        && held.iter().any(|(w, _)| *w == m)
-                        && held.iter().all(|(_, heard)| !knows(heard, other))
-                        && !others.is_empty()
-                        && others.iter().all(|p| p.absent.contains(&m))
-                        && blind(other, one)
-                        && ones.iter().all(alone)
-                });
-            return if item_26 || set_of_one {
-                End::Item26(why)
-            } else {
-                End::Split(why)
-            };
-        }
-        let waiting: Vec<WorkerId> = (self.workers.iter())
-            .filter(|(_, w)| w.used.is_none())
-            .map(|(&w, _)| w)
-            .collect();
-        if waiting.is_empty() {
-            return End::Whole;
-        }
-        let used: BTreeMap<_, _> = (self.workers.iter()).map(|(w, x)| (w, &x.used)).collect();
-        let what = format!("{used:?}, gone {:?}, waiting {waiting:?}", self.gone);
-        // It waits for a worker that never comes back, or on a first set
-        // that only a stem set reconciles with the one others hold on.
-        let gone = |w: WorkerId| self.gone.is_some_and(|g| w == g || self.waits_for(w, g));
-        let dead = |w: WorkerId| self.first_sets(w) || self.workers[&w].vote.told;
-        // Its catch-up is told of only while it knows no set to ask, as the
-        // runtime's `HoldError::CatchingUp` is.
-        let catch_up = |w: WorkerId| self.catch_up_blocked(w) && self.set_known(w).is_none();
-        let told = |w: &WorkerId| gone(*w) || catch_up(*w) || dead(*w);
-        let by = |why: &dyn Fn(WorkerId) -> bool| -> Vec<WorkerId> {
-            waiting
-                .iter()
-                .copied()
-                .filter(|&w| !gone(w) && why(w))
-                .collect()
-        };
-        let what = format!(
-            "{what}, catching up {:?}, dead set {:?}",
-            by(&catch_up),
-            by(&dead)
-        );
-        let untold: Vec<_> = waiting.into_iter().filter(|w| !told(w)).collect();
-        // A member the group declared dead or left, as some worker's
-        // membership records it, or one that is down.
-        let dead = |m: &WorkerId| {
-            let status = |x: &super::Worker| {
-                let view = x.core.machine.view.as_ref();
-                view.and_then(|v| v.membership().status(*m))
-            };
-            let buried = |x| matches!(status(x), Some(Status::Dead | Status::Left));
-            !self.workers[m].up || self.workers.values().any(buried)
-        };
-        // A first view held back by a member buried before the join, of
-        // which the program is not told (#172): each listed member the
-        // membership has no record of was declared dead, or is down.
-        let buried = |w: &WorkerId| {
-            let x = &self.workers[w];
-            let view = x.core.machine.view.as_ref();
-            let unrecorded = view.map(|v| v.unrecorded()).unwrap_or_default();
-            let held = x.up && !x.pins().is_catching_up() && !x.pins().is_settled();
-            held && !unrecorded.is_empty() && unrecorded.iter().all(dead)
-        };
-        // The founder's second group (#171), and its attempt that asks
-        // voters all outside its view (#167). The founder is still in the
-        // start that refounded, up: the second group stands at the end. Each
-        // untold worker began to wait after the refound.
-        let founder = &self.workers[&1];
-        let refound = (founder.vote.refounded)
-            .filter(|&(_, start)| founder.up && founder.incarnation == start);
-        // The refound came before the wait it excuses.
-        let after =
-            |w: &WorkerId| refound.is_some_and(|(at, _)| at <= self.workers[w].vote.waits_since());
-        let apart = |w: &WorkerId| {
-            let x = &self.workers[w];
-            let view = x.pins().view();
-            if *w != 1 {
-                // Apart from the founder's group: neither sees the other.
-                return !view.contains(&1) && !founder.pins().view().contains(w);
-            }
-            let set = (x.chosen.as_ref()).filter(|_| x.asking.0.is_empty());
-            let set = set.unwrap_or(&x.asking.0);
-            !set.is_empty() && set.iter().all(|m| *m == 1 || !view.contains(m))
-        };
-        if untold.is_empty() {
-            End::Told(what)
-        } else if untold.iter().all(|w| after(w) && apart(w)) {
-            End::Refounded(format!("{what}, a second group of the founder {untold:?}"))
-        } else if untold.iter().all(buried) {
-            End::Known(format!("{what}, held back by a buried member {untold:?}"))
-        } else {
-            End::Untold(format!("{what}, untold {untold:?}"))
-        }
     }
 
     /// Whether worker `id` asks a first set that so many of its voters

@@ -374,6 +374,12 @@ enum Shape {
     FounderWaits,
     /// The worker back could not take it while the founder holds it.
     OneHolder,
+    /// The worker back knows both first sets: it holds neither, and its
+    /// program is told, as the founder's is once it hears of the other.
+    KnowsTwo {
+        /// The founder still holds on its set.
+        founder_holds: bool,
+    },
 }
 
 impl Regrowth {
@@ -451,10 +457,17 @@ impl Regrowth {
         self.note(&format!("{f} holds, with {c}"));
         self.clone().begin(m).await;
         self.see(&[f, c, m]).await;
-        if !self.takes(m, 60).await {
-            return Shape::OneHolder;
-        }
         let founder = self.up.lock().unwrap()[&f].1.clone();
+        if !self.takes(m, 60).await {
+            let back = self.up.lock().unwrap()[&m].1.clone();
+            let hold = back.hold(HOLD).unwrap();
+            let told = matches!(hold.try_acquire().await, Err(crate::HoldError::FirstSets));
+            if !told || hold.first_sets().is_none() {
+                return Shape::OneHolder;
+            }
+            let founder_holds = founder.hold(HOLD).unwrap().confirm().await.is_ok();
+            return Shape::KnowsTwo { founder_holds };
+        }
         match founder.hold(HOLD).unwrap().confirm().await {
             Ok(_) => Shape::TwoHolders,
             Err(_) => Shape::OneHolder,
@@ -465,11 +478,12 @@ impl Regrowth {
 /// Item 26's first case of docs/protocol.md, as the growth model's seed
 /// 1889 found it: a set of one, pinned by a worker that is down while the
 /// group grows on, is named to no worker that joins meanwhile, and the
-/// founder, started again, and the joiner pin a second set. Two workers
-/// hold the hold at once. The agreed stem set closes it (#107); this test
-/// then expects one holder.
+/// founder, started again, and the joiner pin a second set. The worker of
+/// the set of one comes back knowing its own pin, and learns the other
+/// set: it holds neither, and its program is told (voter set, rule 3).
+/// The agreed stem set closes the case (#107).
 #[test]
-fn an_only_voter_down_while_the_group_grows_again_leaves_two_holders() {
+fn an_only_voter_down_while_the_group_grows_again_holds_neither_set() {
     let mut shaped = None;
     'pairs: for f in 1..=4 {
         for m in (1..=4).filter(|&m| m != f) {
@@ -484,7 +498,9 @@ fn an_only_voter_down_while_the_group_grows_again_leaves_two_holders() {
     }
     assert_eq!(
         shaped.as_ref().map(|(_, end)| end),
-        Some(&Shape::TwoHolders),
+        Some(&Shape::KnowsTwo {
+            founder_holds: false
+        }),
         "{shaped:?}"
     );
 }

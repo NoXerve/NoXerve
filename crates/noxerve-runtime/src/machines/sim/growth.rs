@@ -76,6 +76,12 @@ pub(super) enum Plant {
     /// is never told: its voter refuses nothing, and it asks the set for
     /// ever.
     SilentNonVoter,
+    /// A worker that knows two first sets in use asks and holds one of
+    /// them all the same.
+    HoldsKnowingTwoSets,
+    /// A worker that knows one first set in use asks its own pin all the
+    /// same, and its voter grants that pin.
+    AsksOwnPastOneInUse,
 }
 
 impl Bus {
@@ -670,6 +676,20 @@ fn a_joiner_that_comes_back_while_the_only_holder_is_down_waits_for_it() {
     assert_eq!(run_one(166, 5, true, Plant::None), None);
 }
 
+/// Seed 208080101 of four: worker 4 holds [4] alone while 1 is down, and
+/// goes down; 1 and 3 hold [1, 3, 4] while it is down (item 26, case 1).
+/// Worker 2 joins through 4 once it is back, takes [4] from its answer as
+/// it catches up, and learns [1, 3, 4] from 1 and 3: knowing two first
+/// sets in use, it holds neither, and its program is told (rule 3).
+/// Holding [4] all the same, it would extend one side of the split.
+#[test]
+fn a_worker_that_knows_two_first_sets_in_use_holds_neither() {
+    let end = ended(208_080_101, 4, true, Plant::None).end();
+    assert!(matches!(end, End::Item26(_)), "{end:?}");
+    let end = ended(208_080_101, 4, true, Plant::HoldsKnowingTwoSets).end();
+    assert!(matches!(end, End::Split(_)), "{end:?}");
+}
+
 /// Counts of a sweep, per size and planted bug: the runs that split, those
 /// where a worker waits for a told reason, those where one waits without
 /// in a known shape (item 26, #172, #171), and those where one waits
@@ -698,6 +718,8 @@ fn growth_counts() {
         Plant::TellWhilePinned,
         Plant::StaleAttempt,
         Plant::SilentNonVoter,
+        Plant::HoldsKnowingTwoSets,
+        Plant::AsksOwnPastOneInUse,
     ];
     let mut wrong = Vec::new();
     // Groups of seven and nine, where first sets can outlive a drop,

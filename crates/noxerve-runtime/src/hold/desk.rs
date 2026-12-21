@@ -340,6 +340,8 @@ struct DeskState {
     /// The set a holder showed this worker a certificate of, in this
     /// start: the voter pins it also if it refused it.
     shown: Option<Vec<WorkerId>>,
+    /// The one first set its worker knows in use, in this start.
+    in_use: Option<Vec<WorkerId>>,
 }
 
 impl DeskState {
@@ -413,6 +415,7 @@ impl Desk {
                 named,
                 refused,
                 shown: None,
+                in_use: None,
             }),
             turn: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeSet::new()),
@@ -671,6 +674,11 @@ impl Desk {
         self.lock().shown = Some(set.to_vec());
     }
 
+    /// Takes in the one first set its worker knows in use, if any (rule 3).
+    pub(crate) fn in_use(&self, set: Option<Vec<WorkerId>>) {
+        self.lock().in_use = set;
+    }
+
     /// Drops the voter's pin to the first set `set`, which more than half
     /// of its voters refused, each pinned to another first set: no majority
     /// of it ever granted an epoch, nor ever will, so its grants there
@@ -878,11 +886,17 @@ impl Desk {
         let Some(agreed) = agreed.or(st.pinned.as_ref().map(|_| voters)) else {
             return Decided::Now(recovering());
         };
-        // Not pinned, the voter stands on the set its worker held the hold
-        // on, or was shown a certificate of, as on a pin (rule 1).
+        // Not pinned, the voter stands on the set its worker knows in use,
+        // held the hold on, or was shown a certificate of, as on a pin
+        // (rule 1); pinned to a first set not in use, on the set in use.
+        let in_use = st.in_use.as_deref().or(st.shown.as_deref());
+        let first = st.voter.moving().moves.is_empty();
         let own = match st.pinned.as_deref() {
+            Some(p) if p == voters && first && Pins::pin_in_use(p, in_use) != p => {
+                return Decided::Now(Decision::Voters(Pins::pin_in_use(p, in_use).to_vec()));
+            }
             Some(p) => Some(p),
-            None => Pins::first_granted(st.shown.as_deref(), || agreed).used(),
+            None => Pins::first_granted(in_use, || agreed).used(),
         };
         match own {
             // A set that a move made is never named without its moves:

@@ -174,6 +174,7 @@ impl HoldRt {
         set: Vec<WorkerId>,
         asked: &[WorkerId],
     ) {
+        st.firsts.named(from, &set);
         self.refusal(mesh, st, from, &set, asked);
         if st.voters.as_ref() == Some(&set) {
             return;
