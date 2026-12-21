@@ -811,12 +811,22 @@ async fn next_answer(
                     let worker = worker_id(&conn.peer_id());
                     // So that it refuses an earlier start of that worker
                     // from its first answer on (protocol.md, section 2.5).
-                    // A store that fails is tried again by the mesh.
-                    let heard =
-                        starts::hear(&config.driver, &config.starts, worker, incarnation, |_| {});
-                    // What a start that a known one passes says counts
-                    // for nothing, as the mesh refuses it.
+                    // A store that fails is tried again, and reported, once
+                    // the mesh runs.
+                    let heard = starts::hear(&config.driver, &config.starts, worker, incarnation);
+                    // What a start that a known one passes says counts for
+                    // nothing. It is told, as the mesh tells it, and ends.
                     if let Err(newest) = heard {
+                        let refused = Frame::Refused(wire::Refused {
+                            id: 0,
+                            reason: RefusedReason::Superseded,
+                            message: format!("start {newest} of this worker is known"),
+                            incarnation: Some(newest),
+                        });
+                        if let Ok(bytes) = wire::encode(&refused) {
+                            let _ = conn.send(bytes).await;
+                        }
+                        conn.close().await;
                         return Err(format!(
                             "it is start {incarnation} of worker {worker}, and start {newest} is known"
                         ));
@@ -888,3 +898,6 @@ impl Connection for Replayed {
         self.conn.local_peer()
     }
 }
+
+#[cfg(test)]
+mod tests;

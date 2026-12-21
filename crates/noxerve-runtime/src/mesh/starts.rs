@@ -29,24 +29,28 @@ impl Mesh {
         worker: WorkerId,
         incarnation: Incarnation,
     ) -> Result<(), Incarnation> {
-        let mesh = self.clone();
-        let fault = move |e| mesh.fault(e);
-        hear(&self.driver, &self.starts, worker, incarnation, fault)
+        hear(&self.driver, &self.starts, worker, incarnation)
     }
 
     /// Takes in these starts as [`hear`](Self::hear) does, those a start
     /// known passes left out, and stores what the joining worker heard and
-    /// could not store.
+    /// could not store. From here on the program hears of each store that
+    /// failed, and first of those that failed while it joined.
     pub(crate) fn hear_all(
         self: &Arc<Self>,
         starts: impl IntoIterator<Item = (WorkerId, Incarnation)>,
     ) {
+        let mesh = Arc::downgrade(self);
+        self.starts.report_to(move |e| {
+            if let Some(mesh) = mesh.upgrade() {
+                mesh.fault(e);
+            }
+        });
         for (worker, incarnation) in starts {
             let _ = self.hear(worker, incarnation);
         }
         if self.starts.unstored() {
-            let mesh = self.clone();
-            store(&self.driver, &self.starts, move |e| mesh.fault(e));
+            store(&self.driver, &self.starts);
         }
     }
 
@@ -124,36 +128,36 @@ impl Mesh {
 
 /// Takes in that `worker` started as `incarnation`, and stores what is
 /// known in the background if that is news: the mesh does so, and a
-/// joining worker of the members it asks. `fault` hears of a store that
-/// failed; the next news tries it again. Fails with the newest start known
-/// if that passes this one.
+/// joining worker of the members it asks. A store that fails is reported
+/// as [`KnownStarts::report_to`] says; the next news tries it again. Fails
+/// with the newest start known if that passes this one.
 pub(crate) fn hear(
     driver: &Arc<Driver>,
     starts: &Arc<KnownStarts>,
     worker: WorkerId,
     incarnation: Incarnation,
-    fault: impl FnOnce(String) + Send + 'static,
 ) -> Result<(), Incarnation> {
     if starts.hear(worker, incarnation)? {
-        store(driver, starts, fault);
+        store(driver, starts);
     }
     Ok(())
 }
 
-/// Stores the starts known in the background, as [`hear`] asked.
-fn store(
-    driver: &Arc<Driver>,
-    starts: &Arc<KnownStarts>,
-    fault: impl FnOnce(String) + Send + 'static,
-) {
+/// Stores the starts known in the background, as [`hear`] asked. A driver
+/// that stopped runs nothing: the store is left to the next start.
+fn store(driver: &Arc<Driver>, starts: &Arc<KnownStarts>) {
     if driver.stopped() {
-        return;
+        return starts.unclaim();
     }
-    let (blocking, starts) = (driver.clone(), starts.clone());
+    // The write runs whether or not the task that waits for it does.
+    let stored = driver.block({
+        let starts = starts.clone();
+        move || starts.store()
+    });
+    let starts = starts.clone();
     driver.spawn(async move {
-        let stored = blocking.block(move || starts.store()).await;
-        if let Err(e) = stored.flatten() {
-            fault(format!("cannot store the starts of other workers: {e}"));
+        if let Err(e) = stored.await.flatten() {
+            starts.failed(format!("cannot store the starts of other workers: {e}"));
         }
     });
 }
@@ -180,6 +184,52 @@ mod tests {
             KnownStarts::open(Some(&files())).unwrap().workers() == [5, 6]
         })
         .await;
+        mesh.leave().await;
+    }
+
+    /// A store that a stopped driver leaves undone is asked for again by
+    /// the next news.
+    #[tokio::test]
+    async fn a_store_a_stopped_driver_left_is_asked_for_by_the_next_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::storage::StoragePath::files(dir.path());
+        let starts = Arc::new(KnownStarts::open(Some(&files)).unwrap());
+        let driver = Driver::os(Arc::new(PeerKey::generate().unwrap()));
+        driver.stop();
+        assert_eq!(hear(&driver, &starts, 5, 7 << 32), Ok(()));
+        assert_eq!(starts.hear(6, 3 << 32), Ok(true));
+    }
+
+    /// A store that failed while the worker joined is reported once the
+    /// mesh runs, also while another write is under way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_failed_while_joining_is_reported_once_the_mesh_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let files = crate::storage::StoragePath::files(data.clone());
+        let starts = Arc::new(KnownStarts::open(Some(&files)).unwrap());
+        // A file where the directory was: every write fails.
+        std::fs::remove_dir(&data).unwrap();
+        std::fs::write(&data, b"").unwrap();
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let joining = Driver::os(key.clone());
+        assert_eq!(hear(&joining, &starts, 5, 7 << 32), Ok(()));
+        // Once it failed, another write is under way as the mesh starts.
+        until("the store failed", || starts.unstored()).await;
+
+        let (mesh, _jobs) = alone_storing(key, BTreeMap::new(), starts);
+        let mut events = mesh.events.channel.subscribe();
+        mesh.hear_all([]);
+        let fault = async {
+            loop {
+                if let Event::Fault(message) = events.recv().await.unwrap() {
+                    break message;
+                }
+            }
+        };
+        let fault = tokio::time::timeout(Duration::from_secs(60), fault).await;
+        assert!(fault.unwrap().contains("cannot store the starts"));
         mesh.leave().await;
     }
 
