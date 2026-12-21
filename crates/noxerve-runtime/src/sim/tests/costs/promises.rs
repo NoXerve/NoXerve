@@ -79,10 +79,7 @@ const PROMISES: &[Promise] = &[
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // This one holds only by the draws of the seeds: single runs ask 12 to
-    // 35 frames at 30 workers and 21 to 54 at 300, so a run that draws
-    // differently may break it while waiting workers ask again and again.
-    (POWER, "asked after/frames", CONSTANT, "the same", None),
+    (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
