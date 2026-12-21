@@ -351,7 +351,11 @@ impl Mesh {
         let pooled = self.pool.lock().expect("pool lock").get(&to).cloned();
         let pooled = pooled.filter(|l| !l.is_closed());
         let refused = match pooled.map(|link| (link.post(&frame), link)) {
-            Some((Ok(()), _)) => return,
+            Some((Ok(()), _link)) => {
+                #[cfg(test)]
+                self.sent_hold(&frame, &_link);
+                return;
+            }
             Some((Err(why), link)) => Some((why, link)),
             None => None,
         };
@@ -378,7 +382,11 @@ impl Mesh {
             None => {
                 let link = self.member_link(to).await?;
                 match link.post(frame) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        #[cfg(test)]
+                        self.sent_hold(frame, &link);
+                        return Ok(());
+                    }
                     Err(why) => (why, link),
                 }
             }
@@ -388,7 +396,23 @@ impl Mesh {
         }
         // The link closes: once it is gone, a new one is opened.
         link.gone().await;
-        self.member_link(to).await?.post(frame)
+        let link = self.member_link(to).await?;
+        link.post(frame)?;
+        #[cfg(test)]
+        self.sent_hold(frame, &link);
+        Ok(())
+    }
+
+    /// Notes that a hold frame went on `link` (tests only).
+    #[cfg(test)]
+    fn sent_hold(&self, frame: &Frame, link: &Link) {
+        if matches!(frame, Frame::Hold(_)) {
+            let seen = crate::mesh::HoldLinkSeen::Sent {
+                to: link.worker,
+                link: link.id,
+            };
+            self.hold_links.lock().expect("hold links lock").push(seen);
+        }
     }
 }
 

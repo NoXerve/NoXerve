@@ -254,6 +254,38 @@ pub(crate) struct Mesh {
     pub(crate) blobs: BTreeMap<String, Arc<BlobRt>>,
     lending: BTreeMap<String, Arc<Lending>>,
     pub(crate) relays: relay::Relays,
+    /// What this worker's member links did with hold frames, in order: for
+    /// the conformance test of the links machine (tests only).
+    #[cfg(test)]
+    pub(crate) hold_links: Mutex<Vec<HoldLinkSeen>>,
+}
+
+/// What a member link did, as the conformance test of the links machine
+/// reads it (tests only).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldLinkSeen {
+    /// A hold frame from `from` came on this worker's link `link`.
+    Frame {
+        /// The sender.
+        from: WorkerId,
+        /// This worker's id of the link.
+        link: u64,
+    },
+    /// This worker sent a hold frame to `to` on its link `link`.
+    Sent {
+        /// The receiver.
+        to: WorkerId,
+        /// This worker's id of the link.
+        link: u64,
+    },
+    /// This worker's link `link` to `worker` closed.
+    Closed {
+        /// The other end.
+        worker: WorkerId,
+        /// This worker's id of the link.
+        link: u64,
+    },
 }
 
 impl std::fmt::Debug for Mesh {
@@ -336,6 +368,8 @@ impl Mesh {
             blobs,
             lending: config.lending,
             relays: relay::Relays::new(config.relay_limits),
+            #[cfg(test)]
+            hold_links: Mutex::default(),
         });
         (mesh, inbox)
     }
@@ -990,6 +1024,13 @@ impl Mesh {
         for lending in self.lending.values() {
             lending.closed(self, link.id);
         }
+        #[cfg(test)]
+        if link.is_member() {
+            (self.hold_links.lock().expect("hold links lock")).push(HoldLinkSeen::Closed {
+                worker: link.worker,
+                link: link.id,
+            });
+        }
         if link.is_member() && !self.is_over() {
             for hold in self.holds.values() {
                 hold.link_closed(self, link.worker, link.id);
@@ -1338,6 +1379,13 @@ impl Mesh {
                 }
             }
             Frame::Hold(HoldFrame { name, key, message }) => {
+                #[cfg(test)]
+                if link.is_member() {
+                    (self.hold_links.lock().expect("hold links lock")).push(HoldLinkSeen::Frame {
+                        from: link.worker,
+                        link: link.id,
+                    });
+                }
                 // Every declared hold has one instance per scope; a frame
                 // for a per-key instance names none of them.
                 if link.is_member()
