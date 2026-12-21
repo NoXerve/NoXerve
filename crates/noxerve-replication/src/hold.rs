@@ -1271,15 +1271,12 @@ impl HoldCandidate {
     /// Takes a new succession rank, when the view changed: a holder that
     /// took the hold while it ranked first in a smaller view hands it to
     /// the best-ranked member whose `back` claimed it, once it ranks below
-    /// that one.
+    /// that one. A waiting candidate whose rank changed tells each member
+    /// named in its attempt that it now ranks before its new rank
+    /// ([`Self::tell_rank`]).
     pub fn set_rank(&mut self, rank: u32) -> Vec<Output> {
-        let changed = rank != self.rank;
         self.rank = rank;
-        let mut out = self.make_way();
-        if changed {
-            out.extend(self.tell_new_rank());
-        }
-        out
+        self.make_way()
     }
 
     /// A holder hands the hold to the best-ranked member whose `back`

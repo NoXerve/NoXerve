@@ -1277,7 +1277,16 @@ impl HoldRt {
             st.candidate = Some(candidate);
             self.tell_reach(mesh, st);
         } else if let Some(c) = st.candidate_mut() {
-            let out = c.set_rank(rank);
+            let changed = c.rank() != rank;
+            let mut out = c.set_rank(rank);
+            // Each member named in the attempt that this one now ranks
+            // before hears its new rank; one that left the view, nothing.
+            let after = |h: &WorkerId| ranked.rank(*h).is_some_and(|o| (rank as usize) < o);
+            if changed {
+                for holder in c.named_holders().iter().filter(|h| after(h)) {
+                    out.extend(c.tell_rank(*holder));
+                }
+            }
             self.run(mesh, st, out);
         }
         self.take_ranked(mesh, st);

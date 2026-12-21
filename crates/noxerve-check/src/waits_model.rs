@@ -832,10 +832,20 @@ impl WaitsModel {
             Action::Rerank => {
                 w.reranks -= 1;
                 let (a, b) = (w.candidates[1].rank(), w.candidates[2].rank());
-                let out = w.candidates[1].set_rank(b);
-                Self::outputs(&mut w, 1, out);
-                let out = w.candidates[2].set_rank(a);
-                Self::outputs(&mut w, 2, out);
+                for (c, rank) in [(1, b), (2, a)] {
+                    let mut out = w.candidates[c].set_rank(rank);
+                    // It tells each member named in its attempt that now
+                    // ranks after it, as the runtime does.
+                    let after = |h: WorkerId| {
+                        (Self::index(h)).is_some_and(|i| w.candidates[i].rank() > rank)
+                    };
+                    for holder in w.candidates[c].named_holders() {
+                        if after(holder) {
+                            out.extend(w.candidates[c].tell_rank(holder));
+                        }
+                    }
+                    Self::outputs(&mut w, c, out);
+                }
             }
             Action::Probe(id) => {
                 let c = Self::index(id)?;

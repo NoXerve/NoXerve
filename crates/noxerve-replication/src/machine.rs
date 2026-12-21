@@ -148,6 +148,9 @@ pub enum CandidateInput {
     Evict(VoterKey),
     /// This candidate's rank among the candidates: [`HoldCandidate::set_rank`].
     SetRank(u32),
+    /// Tell a member named holder this candidate's new rank, as it now
+    /// ranks before it: [`HoldCandidate::tell_rank`].
+    TellRank(WorkerId),
     /// The version of the state this candidate has:
     /// [`HoldCandidate::set_version`].
     SetVersion(u64),
@@ -180,6 +183,7 @@ impl Machine for HoldCandidate {
             CandidateInput::Abandon => self.abandon(),
             CandidateInput::Evict(key) => self.evict(key),
             CandidateInput::SetRank(rank) => self.set_rank(rank),
+            CandidateInput::TellRank(holder) => self.tell_rank(holder),
             CandidateInput::SetVersion(version) => {
                 self.set_version(version);
                 Vec::new()

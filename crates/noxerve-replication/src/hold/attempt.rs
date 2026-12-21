@@ -79,14 +79,32 @@ impl HoldCandidate {
         self.holder_unreached(member)
     }
 
-    /// The candidate's rank changed while it asks: each member that voters
-    /// named as holder in the attempt under way hears again that it is
-    /// back, now with its new rank. The claim it sent carries the old one,
-    /// and a member that now ranks after it would not make way for it, nor
-    /// would anything else tell it.
-    pub(super) fn tell_new_rank(&self) -> Vec<Output> {
+    /// The members that voters named as holders in the attempt under way.
+    pub fn named_holders(&self) -> Vec<WorkerId> {
         match &self.state {
-            State::PreVote { round } | State::Grant { round, .. } => self.back_to(&round.held_by),
+            State::PreVote { round } | State::Grant { round, .. } => {
+                round.held_by.keys().copied().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The candidate's rank changed while it asks, and it now ranks before
+    /// `holder`, a member that voters named as holder in the attempt under
+    /// way: `holder` hears again that this one is back, now with its new
+    /// rank. The claim it sent carries the old one, and a holder that now
+    /// ranks after it would not make way for it, nor would anything else
+    /// tell it. A member that ranks before this one is told nothing again:
+    /// it would not make way for it whatever rank it heard, and what else
+    /// a `back` tells it, it heard with the first.
+    pub fn tell_rank(&self, holder: WorkerId) -> Vec<Output> {
+        match &self.state {
+            State::PreVote { round } | State::Grant { round, .. } => {
+                match round.held_by.get(&holder) {
+                    Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),
+                    None => Vec::new(),
+                }
+            }
             _ => Vec::new(),
         }
     }

@@ -568,9 +568,11 @@ fn a_later_claim_of_a_named_holder_is_answered_once() {
 }
 
 /// Voters named 20 to 10, and 10 told it that it is back, with its rank.
-/// When the ranks change, 10 tells 20 again with its new one: 20, which
-/// took the old rank for a worse one, may now make way. A rank that does
-/// not change tells nothing.
+/// When the ranks change and 10 now ranks before 20, 10 tells 20 again
+/// with its new one: 20, which took the old rank for a worse one, may now
+/// make way. Only a member named in the attempt hears it, and the rank
+/// alone changes nothing: a holder that ranks before 10 is told nothing
+/// again.
 #[test]
 fn a_waiting_candidate_tells_its_new_rank() {
     let mut w = World::new(&[(10, 0)]);
@@ -594,8 +596,10 @@ fn a_waiting_candidate_tells_its_new_rank() {
             .count()
     };
     assert_eq!(told(&c.handle(1, sign(1, 10, held)), 3), 1);
-    assert_eq!(told(&c.set_rank(1), 1), 1, "its new rank");
-    assert!(c.set_rank(1).is_empty(), "no change");
+    assert!(c.set_rank(1).is_empty(), "the rank alone tells nobody");
+    assert_eq!(c.named_holders(), vec![20]);
+    assert_eq!(told(&c.tell_rank(20), 1), 1, "its new rank");
+    assert!(c.tell_rank(30).is_empty(), "a member not named");
     assert!(c.is_attempting());
 }
 

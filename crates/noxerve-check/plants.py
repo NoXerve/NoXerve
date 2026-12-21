@@ -242,9 +242,9 @@ PLANTS = {
     ],
     "tells-no-new-rank": [
         (
-            HOLD,
-            "        if changed {\n            out.extend(self.tell_new_rank());",
-            f"        if changed && !{on('tells-no-new-rank')} {{\n            out.extend(self.tell_new_rank());",
+            ATTEMPT,
+            "            State::PreVote { round } | State::Grant { round, .. } => match round.held_by.get(&holder) {",
+            f"            State::PreVote {{ round }} | State::Grant {{ round, .. }} => match round.held_by.get(&holder).filter(|_| !{on('tells-no-new-rank')}) {{",
         )
     ],
     "votes-for-an-unseen-successor": [
