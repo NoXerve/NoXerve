@@ -362,6 +362,9 @@ pub struct WaitsModel {
     /// only in those counts end in the same state: the check then shows
     /// the most messages a run sent, and not their kinds.
     pub counts: bool,
+    /// A run stops once the members sent more than this many messages:
+    /// [`BOUND`], unless a check measures how far runs go.
+    pub cut: u32,
 }
 
 impl WaitsModel {
@@ -382,6 +385,7 @@ impl WaitsModel {
             seen: Arc::default(),
             prune: true,
             counts: true,
+            cut: BOUND,
         }
     }
 
@@ -404,6 +408,7 @@ impl WaitsModel {
             seen: Arc::default(),
             prune: true,
             counts: true,
+            cut: BOUND,
         }
     }
 
@@ -689,7 +694,7 @@ impl WaitsModel {
     /// goes no further: the property says so, and the check counts it as
     /// incomplete.
     fn enabled(&self, w: &World, actions: &mut Vec<Action>) {
-        if w.sent > BOUND {
+        if w.sent > self.cut {
             return;
         }
         actions.extend(w.links.keys().map(|&(from, to)| Action::Deliver(from, to)));

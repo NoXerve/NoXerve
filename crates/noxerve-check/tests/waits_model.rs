@@ -109,10 +109,19 @@ fn walk(m: &WaitsModel, seed: u64) {
     let start = Instant::now();
     let mut m = m.clone();
     m.seen = Arc::default();
+    // `WAITS_CUT=<n>` lets runs go on past the bound, up to n messages, to
+    // measure how far they go; the bound still fails such a run.
+    if let Some(cut) = std::env::var("WAITS_CUT").ok().filter(|v| !v.is_empty()) {
+        m.cut = cut.parse().expect("WAITS_CUT is a number");
+    }
     let c = (m.clone().checker().threads(threads()))
         .target_state_count(walk_states())
-        .target_max_depth(10 * BOUND as usize)
-        .finish_when(HasDiscoveries::AnyFailures)
+        .target_max_depth(10 * m.cut as usize)
+        .finish_when(match m.cut > BOUND {
+            // Past the bound fails at once: what else fails ends the walk.
+            true => HasDiscoveries::AnyOf([HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN].into()),
+            false => HasDiscoveries::AnyFailures,
+        })
         .spawn_simulation(seed, UniformChooser)
         .report(&mut Progress(Duration::from_secs(30), m.seen.clone()));
     let seen = &m.seen;
@@ -125,6 +134,13 @@ fn walk(m: &WaitsModel, seed: u64) {
         c.state_count(),
         start.elapsed(),
     );
+    if m.cut > BOUND {
+        eprintln!("measured only: runs went up to {most} messages");
+        for name in [HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN] {
+            assert!(c.discovery(name).is_none(), "{name}");
+        }
+        return;
+    }
     failures(&m, &c);
     assert_eq!(over, 0, "{over} states past the bound of {BOUND} messages");
 }
