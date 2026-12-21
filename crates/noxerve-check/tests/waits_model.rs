@@ -519,10 +519,15 @@ fn every_reach_pattern() {
         }
         m
     };
-    let mut reaches = BTreeMap::new();
+    // One graph of each class, one whose `via` records list every link
+    // where the class has one.
+    let mut reaches = BTreeMap::<u16, u16>::new();
     for bits in 0..1u16 << 15 {
         let m = WaitsModel::graph(bits);
-        reaches.entry(least_renaming(m.reach())).or_insert(bits);
+        let held = reaches.entry(least_renaming(m.reach())).or_insert(bits);
+        if WaitsModel::graph(*held).via_chooses() && !m.via_chooses() {
+            *held = bits;
+        }
     }
     let (shard, shards) = env("WAITS_PATTERN_SHARD").map_or((0, 1), |v| {
         let (i, n) = v.split_once('/').expect("i/n");
@@ -542,12 +547,24 @@ fn every_reach_pattern() {
             continue;
         }
         let m = with_budgets(WaitsModel::graph(bits));
+        // A holder is promised only where some candidate reaches a quorum
+        // (protocol section 7.5, when a holder comes): elsewhere the law
+        // of a holder holds by its premise, and the safety laws are
+        // checked alone.
+        let condition = match m.some_reaches() {
+            true => "in the condition",
+            false => "outside the condition, no holder promised",
+        };
+        let via = match m.via_chooses() {
+            true => "; the model chose a via record",
+            false => "",
+        };
         let start = Instant::now();
         match search(&m, &[], Some(limit)) {
             Some(sent) => {
                 most = most.max(sent);
                 eprintln!(
-                    "GRAPH {i} {:?}: searched to the end, at most {sent} messages, {:.1?}",
+                    "GRAPH {i} {:?}, {condition}{via}: searched to the end, at most {sent} messages, {:.1?}",
                     m.links,
                     start.elapsed()
                 );
@@ -556,7 +573,7 @@ fn every_reach_pattern() {
                 walk_for(&m, u64::from(reach), states);
                 sampled.push(bits);
                 eprintln!(
-                    "GRAPH {i} {:?}: walked only, a sample, {:.1?}",
+                    "GRAPH {i} {:?}, {condition}{via}: walked only, a sample, {:.1?}",
                     m.links,
                     start.elapsed()
                 );

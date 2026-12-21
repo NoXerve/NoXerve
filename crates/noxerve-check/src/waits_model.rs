@@ -11,16 +11,14 @@
 //! - **Links.** The links among all six members are up or cut, by a
 //!   graph that holds from the start ([`WaitsModel::links`]): the links
 //!   stop changing at once. A hold message goes over a direct link or
-//!   through one member that links to both ends, as the runtime's relays
-//!   carry it ([`WaitsModel::reaches`]). A request that no way takes
+//!   through one or two relays along links that `via` records list, the
+//!   paths that the runtime's relay order is sure to try
+//!   ([`WaitsModel::reaches`], [`links`]). A request that no way takes
 //!   arrives nowhere, and the candidate's links say so
 //!   ([`HoldCandidate::unreachable`]); a `back` that no way takes is
 //!   lost, and its sender hears so ([`HoldCandidate::back_lost`]).
 //!   Membership has told each candidate which voters are out of its
-//!   reach ([`HoldCandidate::voters_out_of_reach`]). The model is
-//!   optimistic about relays: it counts every path within two relays,
-//!   while the runtime tries a few relays at each step, in an order that
-//!   may miss one that links to the destination.
+//!   reach ([`HoldCandidate::voters_out_of_reach`]).
 //! - **Time.** There is none. Each link carries its messages in order, and
 //!   the next message of any link may arrive next. A voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
 //!   that changed it. Membership's heartbeat comes to each candidate

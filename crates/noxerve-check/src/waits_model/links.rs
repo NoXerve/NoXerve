@@ -6,12 +6,25 @@
 //! other members, as the runtime's relays carry it (`member_link`, with a
 //! hop limit of two relays): every member relays, voters included. A
 //! reply goes back the way its request came.
+//!
+//! The model counts only the paths that the relay order is sure to try:
+//! those whose links membership's `via` records list (protocol section
+//! 9.8). A path from `s` to `t` takes a direct link; or one relay `m` that
+//! `t` lists; or relays `a` then `b`, where `t` lists `b` and one of `a`
+//! and `b` lists the other; the first link is always `s`'s own. Each
+//! member lists up to [`VIA_COUNT`] members it links to; the runtime
+//! picks them by `place`, and the model takes the least ids instead, the
+//! same choice wherever a member has no more links than that
+//! ([`WaitsModel::via_chooses`]).
 
 use std::collections::BTreeSet;
 
 use noxerve_placement::WorkerId;
 
 use super::{CANDIDATES, VOTERS, WaitsModel};
+
+/// The most members that one lists in its `via` record.
+pub const VIA_COUNT: usize = 3;
 
 /// Every member that sends or relays hold messages.
 const MEMBERS: [WorkerId; 6] = [
@@ -92,15 +105,49 @@ impl WaitsModel {
         self.links.contains(&pair(a, b))
     }
 
+    /// The members that `member` lists in its `via` record: the least of
+    /// those it links to, up to [`VIA_COUNT`].
+    fn via(&self, member: WorkerId) -> impl Iterator<Item = WorkerId> + '_ {
+        let mut linked: Vec<WorkerId> = (MEMBERS.into_iter())
+            .filter(|&m| m != member && self.linked(m, member))
+            .collect();
+        linked.sort_unstable();
+        linked.into_iter().take(VIA_COUNT)
+    }
+
+    fn lists(&self, member: WorkerId, other: WorkerId) -> bool {
+        self.via(member).any(|m| m == other)
+    }
+
+    /// Whether some member links to more than [`VIA_COUNT`] others, so
+    /// that the model's choice of its `via` record, the least ids, may not
+    /// be the runtime's.
+    pub fn via_chooses(&self) -> bool {
+        MEMBERS.into_iter().any(|m| {
+            let links = MEMBERS
+                .iter()
+                .filter(|&&o| o != m && self.linked(o, m))
+                .count();
+            links > VIA_COUNT
+        })
+    }
+
     /// Whether a hold message from `from` comes to `to`: over a direct
-    /// link, or through one or two relays, a path of at most three links.
+    /// link, or through one or two relays along links that `via` records
+    /// list, a path of at most three links (see the module's doc).
     pub fn reaches(&self, from: WorkerId, to: WorkerId) -> bool {
         let relays = || MEMBERS.into_iter().filter(move |&m| m != from && m != to);
         self.linked(from, to)
-            || relays().any(|m| {
-                self.linked(from, m)
-                    && (self.linked(m, to)
-                        || relays().any(|n| n != m && self.linked(m, n) && self.linked(n, to)))
+            || relays().any(|b| {
+                self.linked(b, to)
+                    && self.lists(to, b)
+                    && (self.linked(from, b)
+                        || relays().any(|a| {
+                            a != b
+                                && self.linked(from, a)
+                                && self.linked(a, b)
+                                && (self.lists(a, b) || self.lists(b, a))
+                        }))
             })
     }
 
@@ -118,13 +165,14 @@ impl WaitsModel {
     }
 
     /// Who reaches whom: bit `3c + v` set when candidate `c` reaches voter
-    /// `v`, and bits 9 to 11 when 10 and 20, 10 and 30, and 20 and 30
-    /// reach each other. Two models alike in it behave alike.
+    /// `v`, and bits 9 to 14 when 10 reaches 20, 10 reaches 30, 20 reaches
+    /// 30, and the other way around, in that order. Two models alike in it
+    /// behave alike.
     pub fn reach(&self) -> u16 {
         let voters = (0..9)
             .filter(|i| self.reaches(CANDIDATES[i / 3], VOTERS[i % 3]))
             .map(|i| 1 << i);
-        let peers = [(0, 1), (0, 2), (1, 2)]
+        let peers = [(0, 1), (0, 2), (1, 2), (1, 0), (2, 0), (2, 1)]
             .into_iter()
             .enumerate()
             .filter(|&(_, (a, b))| self.reaches(CANDIDATES[a], CANDIDATES[b]))
