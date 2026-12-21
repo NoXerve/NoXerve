@@ -163,18 +163,19 @@ fn three_workers_that_would_wait_in_a_ring_join() {
     holds(&run(&three_in_a_ring(Rule::Closed), "three in a ring"));
 }
 
-/// The planted rule: a worker that answers whoever asks it that it is
+/// The planted rules: a worker that answers whoever asks it that it is
 /// joining, until it is in the group, waits for the later start of the
 /// member that admitted it, and that start for it, directly or through
-/// others.
+/// others. One that admits that start alone still waits in the ring.
 #[test]
 fn a_worker_that_admits_nobody_before_it_enters_is_found() {
-    for settings in [
-        admitter_comes_back(Rule::Limbo),
-        three_in_a_ring(Rule::Limbo),
-    ] {
-        let swept = run(&settings, "Limbo");
+    let cycle = |settings: Vec<Setting>, label: &str| {
+        let swept = run(&settings, label);
         let (_, broken) = swept.broken.first().expect("a broken law");
         assert!(broken.contains("a cycle of joining waits"), "{broken}");
-    }
+    };
+    cycle(admitter_comes_back(Rule::Limbo), "Limbo");
+    cycle(three_in_a_ring(Rule::Limbo), "Limbo");
+    holds(&run(&admitter_comes_back(Rule::Admitter), "Admitter"));
+    cycle(three_in_a_ring(Rule::Admitter), "Admitter");
 }

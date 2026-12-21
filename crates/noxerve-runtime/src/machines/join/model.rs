@@ -56,13 +56,21 @@ pub(crate) enum Rule {
     /// Planted: a worker that is admitted, and not in the group yet,
     /// answers each worker that asks it that it is joining.
     Limbo,
+    /// Planted: such a worker admits only a later start of the worker that
+    /// admitted it, and answers any other that it is joining.
+    Admitter,
 }
 
 impl Rule {
     pub(crate) fn closed(self, closed: bool, me: Start, known: &Reports) -> bool {
         let on = |s: Start| known.get(&s).and_then(|r| r.on.clone());
         match self {
-            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unawaited | Rule::Limbo => closed,
+            Rule::Closed
+            | Rule::Unasked
+            | Rule::Unwaited
+            | Rule::Unawaited
+            | Rule::Limbo
+            | Rule::Admitter => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -318,12 +326,16 @@ impl World {
             .find(|&i| matches!(self.workers[i], Worker::Member | Worker::Admitted(..)))
     }
 
-    /// Whether worker `j` admits a worker as soon as it asks: it is a
-    /// member, or it is admitted and not in the group yet.
-    fn admits(&self, s: &Setting, j: usize) -> bool {
+    /// Whether worker `j` admits `i` as soon as it asks: it is a member,
+    /// or it is admitted and not in the group yet.
+    fn admits(&self, s: &Setting, i: usize, j: usize) -> bool {
         match &self.workers[j] {
             Worker::Member => true,
-            Worker::Admitted(..) => s.rule != Rule::Limbo,
+            Worker::Admitted(_, through) => match s.rule {
+                Rule::Limbo => false,
+                Rule::Admitter => i == *through,
+                _ => true,
+            },
             _ => false,
         }
     }
@@ -472,7 +484,7 @@ impl World {
         for (&(i, j), link) in &self.links {
             let moves = match link {
                 Link::Asked | Link::Closed => true,
-                Link::Open(frames) => !frames.is_empty() || self.admits(s, j),
+                Link::Open(frames) => !frames.is_empty() || self.admits(s, i, j),
             };
             // A request that reaches a joining worker commutes with every
             // other event, as the frames that wait on its link are
@@ -596,7 +608,7 @@ impl World {
             Event::Link(i, j) => {
                 let at = s.place(i, j);
                 let up = s.can_reach(i, j) && self.is_up(j);
-                let admits = self.admits(s, j);
+                let admits = self.admits(s, i, j);
                 let link = self.links.get_mut(&(i, j)).expect("a link");
                 match link {
                     Link::Asked if up && !admits => {
