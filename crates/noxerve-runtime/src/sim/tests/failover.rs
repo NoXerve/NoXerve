@@ -634,6 +634,33 @@ fn a_once_call_that_left_is_not_known_once_its_worker_ends() {
     }
 }
 
+/// A call that may not repeat, whose link to its first worker broke
+/// before it left, goes on to the next worker, and runs there once.
+#[test]
+fn a_once_call_whose_link_broke_before_it_left_goes_on() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let ledger = group.ledger.clone();
+        world.run(async move {
+            group.of(5).await;
+            let key = group.key_of_two().await;
+            let one = group.worker(1).unwrap();
+            let two = group.worker(2).unwrap().id();
+            one.mesh().member_link(two).await.unwrap();
+            // Its links break, and nobody listens there: no link opens.
+            group.crash(2);
+            group.world.sleep(millis(100)).await;
+            let args = vec![Value::Text("gone on".into())];
+            let got = one.call_key(&key, "w.tally", args, vec![]).await;
+            let reply = got.unwrap_or_else(|f| panic!("seed {seed}: {f:?}"));
+            assert_ne!(reply.value, Value::Text(two.to_string()), "seed {seed}");
+        });
+        let runs = ledger.lock().unwrap().runs.get("gone on").copied();
+        assert_eq!(runs, Some(1), "seed {seed}");
+    }
+}
+
 /// One worker, as a front that others call, waits for 290 calls that take
 /// two rounds each when five of 30 lose their power. All are answered. The
 /// last attempts run on the front itself, which is the surest worker.
