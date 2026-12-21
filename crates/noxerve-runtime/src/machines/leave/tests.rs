@@ -169,45 +169,6 @@ fn alone_the_leave_ends_at_once_and_a_newcomer_is_asked_while_it_runs() {
     asked::<1>(&step(&mut m, Input::Lost(attempt)), 3);
 }
 
-/// A member that joined before the leave started is asked, also when the
-/// start does not name it: the worker read its view before the member was
-/// in it, and the leave started after the join was done.
-#[test]
-fn a_member_that_joined_before_the_start_is_asked() {
-    let mut m = Leave::default();
-    step(&mut m, Input::Joining(1));
-    assert_eq!(step(&mut m, Input::Joined(2)), []);
-    assert_eq!(step(&mut m, Input::InGroup), []);
-    let start = Input::Start {
-        maps: ["a".to_string()].into(),
-        workers: Vec::new(),
-        width: 1,
-    };
-    let out = step(&mut m, start);
-    let (_, [question]) = asked(&out, 2);
-    assert_eq!(
-        step(&mut m, answer(2, question, true)),
-        [Output::Over(Some(2))]
-    );
-
-    // One that left meanwhile is not.
-    let mut m = Leave::default();
-    step(&mut m, Input::Joined(2));
-    step(&mut m, Input::Gone(2));
-    assert_eq!(start_again(&mut m), [Output::Over(None)]);
-}
-
-fn start_again(m: &mut Leave) -> Vec<Output> {
-    step(
-        m,
-        Input::Start {
-            maps: ["a".to_string()].into(),
-            workers: Vec::new(),
-            width: 1,
-        },
-    )
-}
-
 /// A worker that leaves before its join is done asks the members once
 /// it is, and gives up after some requests that nobody answers.
 #[test]
@@ -307,4 +268,136 @@ fn a_start_that_was_passed_hands_nothing_over() {
         width: 2,
     };
     assert_eq!(step(&mut m, input), [Output::Over(None)]);
+}
+
+/// Two cores, worker 1 joining through worker 2, which started the group,
+/// and the messages between them carried until none is left.
+mod joined {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use super::*;
+    use crate::machines::{Core, Input as CoreInput, Output as CoreOutput, calls::Calls, view};
+    use noxerve_membership::{Config, Membership, Meta};
+    use noxerve_placement::draw::{DrawKey, NodeDraws};
+
+    fn addr(id: WorkerId) -> String {
+        format!("quic://10.0.0.{id}:43100")
+    }
+
+    fn core(id: WorkerId) -> Core {
+        let key = || DrawKey::derive(b"leave");
+        let draws = NodeDraws::new(key(), id, 1);
+        let membership = Membership::new(id, addr(id), Meta::new(), Config::default(), draws);
+        let mut core = Core::new(Calls::new(key(), Default::default()), BTreeMap::new());
+        core.view = Some(view::ViewMachine::new(membership, None));
+        core
+    }
+
+    /// Worker 2 has started the group; worker 1 has sent its join request,
+    /// which is not answered yet.
+    fn joining() -> (Core, Core, VecDeque<(WorkerId, CoreOutput)>) {
+        let (mut founder, mut joiner) = (core(2), core(1));
+        founder.step(
+            CoreInput::View(view::Input::Join(vec![addr(2)])),
+            &mut Vec::new(),
+        );
+        let mut out = Vec::new();
+        joiner.step(CoreInput::View(view::Input::Join(vec![addr(2)])), &mut out);
+        let queue = out.into_iter().map(|o| (1, o)).collect();
+        (founder, joiner, queue)
+    }
+
+    /// Carries the membership messages in `queue`, and those they give,
+    /// until none is left. Returns what the joiner's leave gave meanwhile.
+    fn carry(
+        founder: &mut Core,
+        joiner: &mut Core,
+        mut queue: VecDeque<(WorkerId, CoreOutput)>,
+    ) -> Vec<Output> {
+        let mut left = Vec::new();
+        while let Some((from, o)) = queue.pop_front() {
+            let (to, message) = match o {
+                CoreOutput::View(view::Output::Send {
+                    to,
+                    addr: a,
+                    via,
+                    message,
+                }) => {
+                    let by_addr = a.map(|a| if a == addr(1) { 1 } else { 2 });
+                    (to.or(by_addr).or(via), message)
+                }
+                CoreOutput::Leave(o) if from == 1 => {
+                    left.push(o);
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(to) = to else { continue };
+            let core = if to == 1 { &mut *joiner } else { &mut *founder };
+            let receive = view::Input::Receive {
+                from,
+                link: from,
+                message,
+            };
+            let mut out = Vec::new();
+            core.step(CoreInput::View(receive), &mut out);
+            queue.extend(out.into_iter().map(|o| (to, o)));
+        }
+        left
+    }
+
+    fn maps() -> BTreeSet<String> {
+        ["a".to_string()].into()
+    }
+
+    /// A list of members read before the join answer, and a leave started
+    /// with it after the answer, asks nobody: the answer's member came in
+    /// between. A leave started with the view as of its own step asks it.
+    #[test]
+    fn a_leave_asks_the_members_of_the_view_as_of_its_start() {
+        let (mut founder, mut joiner, queue) = joining();
+        let read: Vec<WorkerId> = Vec::new();
+        carry(&mut founder, &mut joiner, queue);
+        let start = Input::Start {
+            maps: maps(),
+            workers: read,
+            width: 1,
+        };
+        let mut out = Vec::new();
+        joiner.step(CoreInput::Leave(start), &mut out);
+        assert_eq!(out, [CoreOutput::Leave(Output::Over(None))]);
+
+        let (mut founder, mut joiner, queue) = joining();
+        carry(&mut founder, &mut joiner, queue);
+        let mut out = Vec::new();
+        joiner.start_leave(maps(), 1, |others| others, &mut out);
+        let asked: Vec<WorkerId> = (out.iter())
+            .filter_map(|o| match o {
+                CoreOutput::Leave(Output::Ask { to, .. }) => Some(*to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [2]);
+    }
+
+    /// A leave that starts before the join answer waits for it, and asks
+    /// the member that the answer brings in.
+    #[test]
+    fn a_member_that_joins_while_the_leave_runs_is_asked() {
+        let (mut founder, mut joiner, queue) = joining();
+        let mut out = Vec::new();
+        joiner.start_leave(maps(), 1, |others| others, &mut out);
+        assert!(
+            !out.iter().any(|o| matches!(o, CoreOutput::Leave(_))),
+            "{out:?}"
+        );
+        let left = carry(&mut founder, &mut joiner, queue);
+        let asked: Vec<WorkerId> = (left.iter())
+            .filter_map(|o| match o {
+                Output::Ask { to, .. } => Some(*to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [2]);
+    }
 }

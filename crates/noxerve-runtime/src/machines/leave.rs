@@ -22,11 +22,6 @@
 //!   after [`REST_TICKS`], [`TRIES`] times in all; meanwhile the next one is
 //!   asked.
 //!
-//! The workers to ask are those the start names, in its order, then the
-//! others the machine heard join the view and not leave it: a member that
-//! joined between the moment the worker read its view and the start is
-//! asked too.
-//!
 //! The leave is **over** once one worker holds every map, or once no worker
 //! is left to ask: none is in the view, each said that it leaves, or every
 //! try to reach each of them failed. A worker whose join is still under way
@@ -139,9 +134,6 @@ struct Attempt {
 pub(crate) struct Leave {
     /// Started, and not over.
     running: bool,
-    /// The workers heard to join the view and not heard to leave it,
-    /// whether the leave runs or not.
-    members: BTreeSet<WorkerId>,
     maps: BTreeSet<String>,
     width: usize,
     /// Ticks since the start.
@@ -226,18 +218,11 @@ impl Machine for Leave {
             width,
         } = input
         {
-            let mut next: VecDeque<WorkerId> = workers.into();
-            for &m in &self.members {
-                if !next.contains(&m) {
-                    next.push_back(m);
-                }
-            }
             *self = Self {
                 running: true,
                 maps,
                 width: width.max(1),
-                next,
-                members: std::mem::take(&mut self.members),
+                next: workers.into(),
                 joining: self.joining,
                 passed: self.passed,
                 last: self.last,
@@ -253,12 +238,6 @@ impl Machine for Leave {
             Input::Joining(addrs) => self.joining = Some(addrs * TRIES as usize),
             Input::InGroup => self.joining = None,
             Input::Passed => self.passed = true,
-            Input::Joined(id) => {
-                self.members.insert(id);
-            }
-            Input::Gone(id) => {
-                self.members.remove(&id);
-            }
             _ => {}
         }
         if !self.running {

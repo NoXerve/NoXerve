@@ -775,11 +775,22 @@ impl Mesh {
     /// gives is taken while it is locked, so that the worker's view follows
     /// the core's steps in order.
     fn step_core_then(self: &Arc<Self>, input: machines::Input, then: impl FnOnce()) {
+        self.step_core_with(|core, out| core.step(input, out), then);
+    }
+
+    /// Steps the core with `step`, which reads it as it stands under the
+    /// lock, and carries out what it gives, as
+    /// [`step_core_then`](Self::step_core_then) does.
+    pub(crate) fn step_core_with(
+        self: &Arc<Self>,
+        step: impl FnOnce(&mut machines::Core, &mut Vec<machines::Output>),
+        then: impl FnOnce(),
+    ) {
         let mut out = Vec::new();
         let mut blobs = Vec::new();
         {
             let mut core = self.core.lock().expect("core lock");
-            core.step(input, &mut out);
+            step(&mut core, &mut out);
             // What the `blobs` machines give is queued in the order of the
             // core's steps, and carried out once the core is free.
             let mut batches: BTreeMap<String, Vec<machines::blobs::Output>> = BTreeMap::new();
