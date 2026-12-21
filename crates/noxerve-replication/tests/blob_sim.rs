@@ -189,6 +189,11 @@ impl Sim {
     }
 
     fn send(&mut self, from: WorkerId, to: WorkerId, mut msg: BlobMessage) {
+        // No link opens to a worker that does not exist.
+        if !self.stores.contains_key(&to) {
+            self.lost(from, to, &msg);
+            return;
+        }
         let mut corrupt = false;
         if !self.healed {
             if self.is_cut(from) || self.is_cut(to) || self.rng.chance(self.p.loss) {
@@ -546,10 +551,9 @@ fn a_blob_survives_with_one_source_left() {
         sim.route(id, out);
     }
     sim.healed = true;
-    // Workers 4 and 5 do not exist: every request to them times out.
+    // Workers 4 and 5 do not exist: no request to them can be sent.
     while !(2..=3).all(|id| sim.stores[&id].is_complete(m.id())) {
         assert!(sim.now < 30_000, "no convergence");
-        sim.net.retain(|f| f.to <= 3);
         sim.step();
     }
     assert_eq!(sim.stores[&3].read(m.id()), Some(data));

@@ -197,8 +197,8 @@ pub enum Written {
     /// lost.
     Replicated(BlobId),
     /// Stored on this worker only: no other worker of the replica set
-    /// confirmed the pin, because each was lost, or the set holds only
-    /// this worker. This worker keeps pinning the blob on the set as the
+    /// confirmed the pin, because each was lost or declares no such
+    /// `blob` object, or the set holds only this worker. This worker keeps pinning the blob on the set as the
     /// view changes; until a member pulls it, the blob is only in this
     /// worker's storage.
     WriterOnly(BlobId),
@@ -247,8 +247,9 @@ impl Blob {
     /// Stores what `reader` gives, up to its end, as a blob, and pins it
     /// for this worker. Holds one chunk in memory at a time. Returns once
     /// the blob is stored here and each other worker of its replica set
-    /// has confirmed the pin or been lost: the pin could not be sent to
-    /// it, or membership suspects it or declared it dead or gone. The members of
+    /// has confirmed the pin, answered that it declares no such `blob`
+    /// object, or been lost: the pin could not be sent to it, or
+    /// membership suspects it or declared it dead or gone. The members of
     /// the replica set pull the blob in the background; a read on any
     /// worker after this returns finds it while this worker or one of
     /// them holds it. [`Written`] says whether another worker confirmed.
@@ -1475,6 +1476,20 @@ impl BlobRt {
             }
         });
     }
+}
+
+/// Answers a member that sent `message` to a `blob` object this worker
+/// does not declare: a `get` or a `pin` gets `missing`, naming no source,
+/// so the sender does not wait for an answer that would never come.
+pub(crate) fn undeclared(link: &Arc<Link>, name: String, message: wire::BlobMessage) {
+    let hash = match message {
+        wire::BlobMessage::Get { hash } => hash,
+        wire::BlobMessage::Pin { blob, .. } => blob,
+        _ => return,
+    };
+    let sources = Vec::new();
+    let message = wire::BlobMessage::Missing { hash, sources };
+    let _ = link.post(&Frame::Blob(BlobFrame { name, message }));
 }
 
 /// The blob whose pins `message` is about.

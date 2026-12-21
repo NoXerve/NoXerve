@@ -1350,10 +1350,11 @@ impl Mesh {
                 }
             }
             Frame::Blob(BlobFrame { name, message }) => {
-                if link.is_member()
-                    && let Some(blob) = self.blobs.get(&name)
-                {
-                    blob.receive(self, link, message);
+                if link.is_member() {
+                    match self.blobs.get(&name) {
+                        Some(blob) => blob.receive(self, link, message),
+                        None => crate::blob::undeclared(link, name, message),
+                    }
                 }
             }
             Frame::LocalHold(request) => {

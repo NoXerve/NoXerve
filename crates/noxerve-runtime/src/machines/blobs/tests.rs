@@ -538,7 +538,8 @@ fn a_write_is_placed_once_each_replica_confirmed_or_was_lost() {
     let first = ranked(&members);
     let writer = *members.iter().find(|w| !first.contains(w)).unwrap();
     let set: Vec<WorkerId> = first[..2].to_vec();
-    // Every replica is lost: the blob is on the writer only.
+    // No replica takes it: one is lost, the other declares no such blob
+    // object. The blob is on the writer only.
     let mut m = Blobs::new(settings(writer), Restored::default()).0;
     step(&mut m, Input::View(members.clone()));
     write(&mut m);
@@ -547,7 +548,12 @@ fn a_write_is_placed_once_each_replica_confirmed_or_was_lost() {
     assert_eq!(m.placed(1), None);
     step(&mut m, Input::Unreachable(vec![set[0]]));
     assert_eq!(m.placed(1), None);
-    let out = step(&mut m, Input::Unreachable(vec![set[1]]));
+    let sources = Vec::new();
+    let missing = BlobMessage::Missing {
+        hash: id.0,
+        sources,
+    };
+    let out = step(&mut m, Input::Receive(set[1], missing));
     assert!(out.contains(&Output::Changed));
     assert_eq!(m.placed(1), Some(false));
     // One confirms and the other is lost.

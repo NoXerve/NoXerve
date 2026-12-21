@@ -292,6 +292,18 @@ impl Blobs {
         }
     }
 
+    /// Member `by` answered the pin of `blob` with `missing`: it declares
+    /// no such `blob` object, and a write that waits for it counts it lost.
+    fn unpinnable(&mut self, by: WorkerId, blob: BlobId, acts: &mut Acts) {
+        let mut placed = false;
+        for p in self.placing.values_mut().filter(|p| p.blob == blob) {
+            placed |= p.waiting.remove(&by) && p.waiting.is_empty();
+        }
+        if placed {
+            acts.rest.push(Output::Changed);
+        }
+    }
+
     /// The replica set of `id` in the current view.
     pub(crate) fn replica_set(&self, id: BlobId) -> Vec<WorkerId> {
         let known = self.sets.get(&id).cloned();
@@ -766,9 +778,11 @@ impl Blobs {
                     acts.persist.insert(*blob);
                 }
                 // Only members are sources, as many as a `missing` names.
-                if let BlobMessage::Missing { sources, .. } = &mut message {
+                if let BlobMessage::Missing { hash, sources } = &mut message {
                     sources.retain(|&w| self.view.contains(w));
                     sources.truncate(MISSING_SOURCES);
+                    // A worker without this blob object answers a pin so.
+                    self.unpinnable(from, BlobId(*hash), acts);
                 }
                 let out = self.store.handle(from, message);
                 self.store_outputs(out, acts);
