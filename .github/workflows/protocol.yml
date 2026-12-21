@@ -234,12 +234,15 @@ jobs:
         run: |
           python3 crates/noxerve-check/plants.py
           cargo test --release --locked -p noxerve-replication --lib --no-run
+          cargo test --release --locked -p noxerve-runtime --lib --no-run
           cargo test --release --locked -p noxerve-check --test bus --no-run
           python3 crates/noxerve-check/plants.py --tests > tests.txt
           blind=
-          while read -r bug test; do
-            echo "== $bug: $test"
-            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-replication --lib \
+          # A law of the runtime's simulation runs on one seed.
+          while read -r bug package test; do
+            echo "== $bug: $package $test"
+            NOXERVE_PLANTED=$bug NOXERVE_SIM_FIRST=20808010 NOXERVE_SIM_SEEDS=1 \
+              cargo test --release --locked -p "$package" --lib \
               "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
           done < tests.txt
           for bug in $(python3 crates/noxerve-check/plants.py --seeded); do

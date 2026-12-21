@@ -1737,7 +1737,7 @@ k = (P + B + 2d)                      the membership join, sent again every roun
   + (n + 1) · (R + 2d)                each hold: one read per set of its lineage
 ```
 
-Each read ends within one resend and an answer, since every member it asks is up and linked; and a search reads each set of the key's lineage once, its first set and each set a move made, so it reads at most `n + 1` sets with the counter. A key with one first set always ends its search (first sets, above); one with two possible first sets is the case of section 13, item 26, and has no bound. The admission itself has none either: a link that carried `joining` counts no attempt, however long it stays open (section 9.7), and that no cycle of such waits forms is what the join machine's checks show, not a count of rounds.
+Each read ends within one resend and an answer, since every member it asks is up and linked; and a search reads each set of the key's lineage once, its first set and each set a move made, so it reads at most `n + 1` sets with the counter. A key with one first set always ends its search (first sets, above); one with two possible first sets is the case of section 13, item 26, and has no bound until the agreed stem set closes that case (issue #107). The admission itself has none either: a link that carried `joining` counts no attempt, however long it stays open (section 9.7), and that no cycle of such waits forms is what the join machine's checks show, not a count of rounds.
 
 **Register epochs.** Each key also has an epoch counter (section 7.8), kept by the key's replica set with majority quorums and carried by `epoch-request` and `epoch-reply` frames. The epoch a register operation carries is an epoch **number** of that counter:
 
