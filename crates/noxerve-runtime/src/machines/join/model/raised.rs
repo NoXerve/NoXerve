@@ -55,13 +55,15 @@ fn a_worker_that_goes_on_as_a_later_start_breaks_no_law() {
 }
 
 /// The planted rule: a worker that goes on as a later start without asking
-/// again as that start is admitted as the one it was.
+/// again as that start is admitted as the one it was, or joins while what
+/// it asked as the one it was may still name a later start.
 #[test]
 fn a_worker_that_does_not_ask_again_as_the_later_start_is_found() {
     let founding = [FOUND, WAIT, WAIT, MEMBER];
     let swept = sweep(&founding, 3, false, (0, 1), Rule::Unasked, true);
     let (_, broken) = swept.broken.first().expect("a broken law");
-    assert!(broken.contains("admits the start"), "{broken}");
+    let found = ["admits the start", "may name a later start"];
+    assert!(found.iter().any(|f| broken.contains(f)), "{broken}");
 }
 
 /// The planted rule: a worker that goes on as a later start and takes an
