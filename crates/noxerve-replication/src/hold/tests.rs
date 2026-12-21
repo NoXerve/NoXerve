@@ -1356,6 +1356,45 @@ fn a_candidate_that_made_way_for_a_dead_holder_asks_anew_when_its_voter_answers(
     );
 }
 
+/// Voters 1 and 2 name the dead 9, which no claim reaches, and voter 3 is
+/// out of reach: 10 makes way. Voter 1 answers once it learns 9 dead, and
+/// 10 asks anew, but voter 2 still counts out and it makes way again: its
+/// pre-vote stays at voter 2, which answers in turn, and 10 asks anew.
+#[test]
+fn a_candidate_leaves_its_pre_votes_at_every_voter_it_counts_out() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |round, refusal| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(1),
+    };
+    let held = Some(Refusal::Held { holder: 9 });
+    c.voters_out_of_reach([3].into());
+    c.resume();
+    c.unreachable(3, r(1));
+    c.handle(1, sign(1, 10, pre_vote(r(1), held)));
+    c.handle(2, sign(2, 10, pre_vote(r(1), held)));
+    let out = c.back_lost(9);
+    assert!(c.is_stalled());
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::Withdraw(..))),
+        "{out:?}"
+    );
+    let out = c.handle(1, sign(1, 10, pre_vote(r(1), None)));
+    assert!(c.is_stalled(), "voter 2 still counts out");
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::Withdraw(2, _))),
+        "{out:?}"
+    );
+    let out = c.handle(2, sign(2, 10, pre_vote(r(2), None)));
+    assert!(!c.is_stalled());
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(2, HoldRequest::PreVote { .. }))),
+        "{out:?}"
+    );
+}
+
 /// 30 keeps the epoch its failed attempt asked for, for the handover that
 /// its claim on 10's hold may bring. When no way took that claim, the
 /// claim counts as not made: 30 releases the epoch at once, as when an

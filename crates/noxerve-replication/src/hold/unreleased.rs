@@ -93,14 +93,13 @@ impl HoldCandidate {
         if out.is_empty() || self.reach().saturating_sub(out.len()) >= self.config.quorum() {
             return Vec::new();
         }
-        // The pre-votes stay where they wait at a voter counted out: once
-        // that voter can grant, as when membership tells it the member it
-        // keeps the epoch for is dead, it answers, and this candidate,
-        // hearing it, asks anew.
-        let stay: BTreeSet<WorkerId> = out.intersection(&round.waits).copied().collect();
+        // The pre-votes stay at the voters counted out, where they wait or
+        // are on their way: once such a voter can grant, as when membership
+        // tells it the member it keeps the epoch for is dead, it answers,
+        // and this candidate, hearing it, asks anew.
         let mut made_way = self.fail_attempt(true);
-        made_way.retain(|o| !matches!(o, Output::Withdraw(v, _) if stay.contains(v)));
-        self.open.extend(stay);
+        made_way.retain(|o| !matches!(o, Output::Withdraw(v, _) if out.contains(v)));
+        self.open.extend(out);
         made_way
     }
 
