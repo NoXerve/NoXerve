@@ -389,6 +389,13 @@ PLANTS = {
             f"                if self.dead.remove(&member) && !{on('names-past-a-holder-alive-again')}\n",
         )
     ],
+    "keeps-claims-after-giving-up": [
+        (
+            HOLD,
+            "        if self.holding().is_none() {\n            self.claims.clear();",
+            f"        if self.holding().is_none() && !{on('keeps-claims-after-giving-up')} {{\n            self.claims.clear();",
+        )
+    ],
     "releases-once-past-its-quorum": [
         (
             UNRELEASED,
@@ -648,6 +655,7 @@ TESTS = {
     "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
+    "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
