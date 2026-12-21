@@ -56,8 +56,8 @@ impl Membership {
 
     /// Leaves the cluster: tells `indirect_checks` members directly and
     /// lets the announcement spread with gossip. The member stops probing,
-    /// but keeps answering probes (which carry the announcement) until the
-    /// caller stops driving it.
+    /// but those it [`watch`](Self::watch)es, and keeps answering probes
+    /// (which carry the announcement) until the caller stops driving it.
     pub fn leave(&mut self) -> Output {
         self.init();
         if self.left {
@@ -140,6 +140,8 @@ impl Membership {
                     );
                 }
             }
+        } else if !self.watching.is_empty() {
+            self.watch_round();
         }
         let round = self.round;
         self.forwards
@@ -381,7 +383,7 @@ impl Membership {
         Ok(self.receive(from, message))
     }
 
-    fn init(&mut self) {
+    pub(super) fn init(&mut self) {
         if !self.started {
             self.started = true;
             self.last_fresh = self.round;
@@ -394,7 +396,7 @@ impl Membership {
 
     /// Ends a call: hands out what it produced, every message stamped with
     /// this member's heartbeat.
-    fn take_output(&mut self) -> Output {
+    pub(super) fn take_output(&mut self) -> Output {
         self.settle_first();
         let mut out = std::mem::take(&mut self.out);
         for o in &mut out.messages {
