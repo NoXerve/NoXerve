@@ -94,7 +94,7 @@ pub(in crate::machines::sim) struct Vote {
     /// The candidate's attempt under way, in one start.
     attempt: Option<Attempt>,
     /// The founder started a second group, started again while others
-    /// were up (#171): the bus time, and the start that did.
+    /// were up: the bus time, and the start that did.
     refounded: Option<(u64, u64)>,
     /// The bus time this start began, and the time its candidate first
     /// asked for a set in it: since then it waits.
@@ -247,16 +247,17 @@ pub(in crate::machines::sim) enum End {
     /// A worker never used it, for a reason its program is told.
     Told(String),
     /// A worker never used it, and nothing tells why: its first view
-    /// waits for a member that the group buried before it joined, which
-    /// #172 closes: one declared dead, or down. Only this shape.
+    /// waits for a member that the group buried before it joined, of which
+    /// its program is not told yet: one declared dead, or down. Only this
+    /// shape.
     Known(String),
     /// A worker never used it, and nothing tells why, in the one shape that
-    /// #171 and #167 close: the founder, started again while the others were
-    /// up in a group it could not see, started a second group (#171, which
-    /// starts a group once). Each untold worker is on one side of that
+    /// a group started once, and an operation that ends at once when it
+    /// can reach none it asks, close: the founder, started again while the
+    /// others were up in a group it could not see, started a second group. Each untold worker is on one side of that
     /// split: one whose view lacks the founder, or the founder, whose
     /// attempt asks voters that are all outside its view and so waits with
-    /// no deadline (#167, which ends such an operation at once). The
+    /// no deadline. The
     /// founder is up in the start that refounded, the untold workers are
     /// out of its view, and each began to wait after the refound.
     Refounded(String),

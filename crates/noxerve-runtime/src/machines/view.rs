@@ -124,7 +124,7 @@ pub(crate) struct ViewMachine {
 impl ViewMachine {
     /// The members the join answer listed that the joined membership has
     /// no record of, while they hold the first view back: buried by the
-    /// group before this worker joined (#172).
+    /// group before this worker joined.
     #[cfg(test)]
     pub(crate) fn unrecorded(&self) -> Vec<WorkerId> {
         let m = &self.membership;

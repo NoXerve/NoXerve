@@ -157,8 +157,8 @@ impl Bus {
             _ => Some(self.admitter(id)),
         };
         // Started again, it starts a second group while others are up in a
-        // group of their own that it cannot see: #171 makes starting a
-        // group explicit, and once only.
+        // group of their own that it cannot see, until starting a group is
+        // explicit and happens once.
         let again = self.workers[&id].incarnation > 1;
         if id == 1 && by.is_none() && again && self.workers.iter().any(|(&x, w)| x != id && w.up) {
             let (now, w) = (self.now, self.workers.get_mut(&id).expect("a worker"));
@@ -651,8 +651,8 @@ fn a_set_of_one_beside_a_set_pinned_while_its_member_was_away_is_case_1() {
 /// one that then goes down for good; the group buries it before the
 /// worker's membership joins, which then has no record of it, and the
 /// worker's first view waits for it, untold: worker 4 in seed 208070141.
-/// #172 closes it; until then the sweep counts this shape, and only this
-/// one, apart.
+/// Until the program is told of such a member, the sweep counts this
+/// shape, and only this one, apart.
 #[test]
 fn a_member_buried_before_a_join_holds_the_first_view_back() {
     let end = ended(208_070_141, 4, true, Plant::None).end();
@@ -711,7 +711,7 @@ fn a_move_into_the_members_of_another_first_set_is_not_made() {
 
 /// Counts of a sweep, per size and planted bug: the runs that split, those
 /// where a worker waits for a told reason, those where one waits without
-/// in a known shape (item 26, #172, #171), and those where one waits
+/// in a known shape (item 26, a buried member, a second group), and those where one waits
 /// without, with their seeds, and the runs in which a voter dropped a
 /// first pin (rule 7). `NOXERVE_SIM_FIRST` and `NOXERVE_SIM_SEEDS` give
 /// the seeds. Without a planted bug, none may split, wait untold or be
@@ -778,7 +778,7 @@ fn growth_counts() {
         }
         println!(
             "COUNTS n {n} {plant:?}: split {} {split:?} split, known (item 26) {} {item_26:?} \
-             told {told} untold, known (#172) {} {known:?} known (#171) {} {refounded:?} \
+             told {told} untold, known (buried) {} {known:?} known (refounded) {} {refounded:?} \
              untold {} {untold:?}, runs with a dropped pin {dropped}, mistold {} {mistold:?}, \
              told for a catch-up {catching_up:?}, for a dead set {dead:?}",
             split.len(),

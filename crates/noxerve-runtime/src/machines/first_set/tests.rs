@@ -392,7 +392,7 @@ const ITEM_26_PER_10M: usize = 10;
 /// whoever goes down, at any step, the newcomer included, for good or not,
 /// as often as `NOXERVE_FIRST_SET_DOWNS` says (twice by default), but in
 /// the gap that protocol item 26 leaves and the agreed stem set closes
-/// (#107; the night of seed 20808 found it with worker 1 second, when a
+/// (the night of seed 20808 found it with worker 1 second, when a
 /// worker could still join while another caught up): a worker places a set
 /// of one over a universe without a worker admitted by then, and goes down,
 /// or is out of view, as another worker places a larger set. The walks
