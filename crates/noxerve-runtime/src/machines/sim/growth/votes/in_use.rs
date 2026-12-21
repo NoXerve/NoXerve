@@ -42,7 +42,8 @@ impl Bus {
     /// Whether worker `id` knows two first sets in use: it then holds
     /// neither, and its program is told (rule 3).
     pub(super) fn two_in_use(&self, id: WorkerId) -> bool {
-        let two = self.in_use(id).len() > 1;
+        let other = !self.workers[&id].vote.lineages.is_empty();
+        let two = other || self.in_use(id).len() > 1;
         two && self.plant != Plant::HoldsKnowingTwoSets
     }
 

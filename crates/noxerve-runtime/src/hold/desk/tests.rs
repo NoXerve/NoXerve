@@ -273,6 +273,7 @@ fn a_voter_pinned_to_a_first_set_names_it_to_a_move_of_another_lineage() {
         ..Loaded::default()
     };
     let desk = Desk::new(7, None, Some(loaded));
+    let pinned = pinned.map(super::super::split::Elsewhere::First);
     assert_eq!(desk.looks_elsewhere(&[7]), pinned);
     assert_eq!(desk.looks_elsewhere(&[3, 7]), pinned);
     assert_eq!(desk.looks_elsewhere(&[5, 7, 9]), None);
@@ -389,6 +390,13 @@ async fn a_voter_a_move_installed_names_the_moves_and_votes() {
     assert_eq!(desk.moves(), chain);
     assert_eq!(desk.awaits(), None);
     assert_eq!(desk.named_pin(), Some((to.clone(), from.clone())));
+    // It is ready for a move from a set its moves passed through, and
+    // names them to one of another lineage.
+    use super::super::split::Elsewhere;
+    assert_eq!(desk.looks_elsewhere(&from), None);
+    assert_eq!(desk.looks_elsewhere(&to), None);
+    let other = desk.looks_elsewhere(&[7]);
+    assert_eq!(other, Some(Elsewhere::Moved(chain.clone())));
     // A request for the old set gets the moves.
     let d = vote(&desk, 10, &from, &grant(1, 5), None).await;
     assert!(matches!(&d, Decision::Moved(c) if *c == chain), "{d:?}");

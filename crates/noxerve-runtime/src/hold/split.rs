@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
+use noxerve_replication::hold::{MoveCertificate, follow};
+
 use super::desk::Desk;
 use super::{HoldRt, RtState};
 use crate::machines::pins::Pins;
@@ -40,31 +42,70 @@ impl Firsts {
     }
 }
 
+/// What a voter pinned to a set of another lineage than a move's answers
+/// its `look` with: its first set, or the moves that made its pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Elsewhere {
+    First(Vec<WorkerId>),
+    Moved(Vec<MoveCertificate>),
+}
+
 impl Desk {
-    /// The first set of another lineage this voter is pinned to, which it
-    /// names to a move's `look` from `from` instead of `ready`: inside no
-    /// set of the move's lineage, its members keep epochs that no floor of
-    /// the move reaches (protocol, voter set, moves).
-    pub(super) fn looks_elsewhere(&self, from: &[WorkerId]) -> Option<Vec<WorkerId>> {
+    /// The set of another lineage this voter is pinned to, which it names
+    /// to a move's `look` from `from` instead of `ready`: inside no set of
+    /// the move's lineage, its members keep epochs that no floor of the
+    /// move reaches (protocol, voter set, moves).
+    pub(super) fn looks_elsewhere(&self, from: &[WorkerId]) -> Option<Elsewhere> {
         let (pin, moves) = self.pinned_moves()?;
-        (moves.is_empty() && !Pins::on_lineage(&pin, from)).then_some(pin)
+        let first = moves.first().map_or(pin.as_slice(), |m| m.from.as_slice());
+        let passed = std::iter::once(first).chain(moves.iter().map(|m| m.to.as_slice()));
+        if Pins::on_lineage(&pin, passed, from) {
+            return None;
+        }
+        Some(match moves.is_empty() {
+            true => Elsewhere::First(pin),
+            false => Elsewhere::Moved(moves),
+        })
     }
 }
 
 impl HoldRt {
     /// Voter `from` of the set a move of this worker's goes to answered its
-    /// `look` with `set`, a first set of another lineage it is pinned to:
-    /// it takes no part in the move, and this worker knows one more set in
-    /// use, and holds neither of two (rule 3).
+    /// `look` with a set of another lineage it is pinned to: it takes no
+    /// part in the move. A first set this worker counts as a pin of it; it
+    /// holds neither of two first sets in use (rule 3). Moves, valid from
+    /// a first set this worker's own lineage did not start from, show that
+    /// lineage in use beside its own, which it holds on: it holds neither.
     pub(super) fn look_refused(
         &self,
         mesh: &Arc<Mesh>,
         st: &mut RtState,
         from: WorkerId,
-        set: Vec<WorkerId>,
+        elsewhere: Elsewhere,
     ) {
-        st.firsts.named(from, &set);
-        self.look_in_use(mesh, st);
+        let chain = match elsewhere {
+            Elsewhere::First(set) => {
+                st.firsts.named(from, &set);
+                return self.look_in_use(mesh, st);
+            }
+            Elsewhere::Moved(chain) => chain,
+        };
+        let (Some(first), Some(own)) = (chain.first(), st.voters.clone()) else {
+            return;
+        };
+        let own = st.moves.first().map_or(own, |m| m.from.clone());
+        let Ok(config) = self.options.config(first.from.clone(), self.instance(mesh)) else {
+            return;
+        };
+        let (instance, faults, scheme) = (config.instance(), config.faults(), config.scheme());
+        if own == first.from || follow(&chain, &first.from, instance, faults, scheme).is_err() {
+            return;
+        }
+        let two = (own, first.from.clone());
+        st.firsts.two = Some(two.clone());
+        st.firsts.one = None;
+        st.first_sets = Some(two);
+        self.changed.notify_waiters();
     }
 
     /// Looks at the first sets in use that this worker knows: its voter's
