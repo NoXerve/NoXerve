@@ -900,6 +900,7 @@ fn a_planted_bug_is_found() {
         "releases-where-refused-named" => (voided(), BOUNDED),
         "makes-way-where-withdrawn" => (spoke_again(), HOLDER),
         "stores-a-refused-release" => (refused_release(), BOUNDED),
+        "releases-once-past-its-quorum" => (missed_without_a_path(), HOLDER),
         "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),

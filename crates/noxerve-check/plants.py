@@ -389,6 +389,13 @@ PLANTS = {
             f"                if self.dead.remove(&member) && !{on('names-past-a-holder-alive-again')}\n",
         )
     ],
+    "releases-once-past-its-quorum": [
+        (
+            UNRELEASED,
+            "Some((round, token)) if self.lost_releases.remove(&voter) => {",
+            f"Some((round, token)) if self.lost_releases.remove(&voter) && !{on('releases-once-past-its-quorum')} => {{",
+        )
+    ],
     "stores-a-refused-release": [
         (
             HOLD,
@@ -574,6 +581,7 @@ MODELS = {
     "keeps-a-way-made-when-granted": "hold_model",
     "makes-way-where-withdrawn": "waits_model",
     "stores-a-refused-release": "waits_model",
+    "releases-once-past-its-quorum": "waits_model",
     "tells-a-holder-to-the-best-alone": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
