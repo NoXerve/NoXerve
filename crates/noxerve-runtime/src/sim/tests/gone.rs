@@ -75,7 +75,9 @@ impl Group {
         let lead = one.hold("lead").unwrap();
         lead.acquire().await.unwrap();
         lead.release().await.unwrap();
-        let blob = one.blob("files").unwrap().put(b"some bytes").await.unwrap();
+        let blob = (one.blob("files").unwrap().put(b"some bytes").await)
+            .unwrap()
+            .id();
         world.sleep(millis(1_000)).await;
 
         let to = gone.id();

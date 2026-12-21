@@ -114,6 +114,9 @@ pub(crate) enum Input {
     Unpin(BlobId, Vec<u8>),
     /// A read of the blob begins; its manifest, if it is stored here.
     Read(BlobId, Option<Manifest>),
+    /// A read waits for this item: if it was reported unavailable, ask its
+    /// sources once more.
+    Wait(Hash),
     /// A read of the blob ended.
     ReadOver(BlobId),
     /// A message came, other than a `get` or an item. A `pin` carries the
@@ -135,6 +138,8 @@ pub(crate) enum Input {
     /// An item that arrived whole was checked, and stored unless it is
     /// corrupt.
     Checked(WorkerId, Hash, Checked),
+    /// An item that arrived whole could not be stored.
+    Unkept(WorkerId, Hash),
     /// An item stored here is gone or damaged.
     Lost(Hash),
     /// The blob's pins could not be written or removed: they are given
@@ -163,8 +168,11 @@ pub(crate) enum Output {
     Arrived(WorkerId, Hash, Vec<Vec<u8>>),
     /// This worker sent an item that does not match its hash.
     Corrupt(WorkerId),
-    /// A manifest or a chunk was stored: reads look again.
+    /// A manifest or a chunk was stored, or a write placed: reads and
+    /// writes look again.
     Changed,
+    /// No source can give this item for now: reads that wait for it end.
+    Unavailable(Hash),
     /// A blob is not scanned to its end: give [`Input::Continue`], other
     /// inputs first, for as long as [`Blobs::is_busy`](super::Blobs::is_busy).
     Continue,

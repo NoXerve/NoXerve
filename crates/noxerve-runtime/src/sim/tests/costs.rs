@@ -362,7 +362,7 @@ impl Counted {
                     .collect();
                 let files = w.blob("files").unwrap();
                 let put = self.cost(name, BLOB, 3_000, &home, files.put(&bytes));
-                put.await.unwrap();
+                let _ = put.await.unwrap();
             }
         }
     }

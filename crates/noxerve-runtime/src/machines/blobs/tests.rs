@@ -239,7 +239,7 @@ fn pins_that_could_not_be_written_are_given_again_at_the_next_repair() {
 }
 
 #[test]
-fn pieces_out_of_order_drop_the_item() {
+fn pieces_out_of_order_fail_the_answer() {
     let mut m = machine(1);
     step(&mut m, pin());
     let hash = content().0.chunks()[0];
@@ -255,8 +255,19 @@ fn pieces_out_of_order_drop_the_item() {
         data: data.to_vec(),
     };
     assert_eq!(step(&mut m, piece(0, b"on")), []);
-    assert_eq!(step(&mut m, piece(3, b" ")), []);
+    // Its only source sent it out of order: it is spent for the item.
+    let out = step(&mut m, piece(3, b" "));
+    assert!(out.contains(&Output::Corrupt(from)), "{out:?}");
+    assert!(out.contains(&Output::Unavailable(hash)), "{out:?}");
     assert_eq!(step(&mut m, piece(2, b"e ")), []);
+    // A read that waits for it has it asked for again, once the source's
+    // back-off is over.
+    step(&mut m, Input::Wait(hash));
+    let asked = (0..10).any(|_| {
+        let out = step(&mut m, Input::Tick);
+        out.contains(&Output::Send(from, BlobMessage::Get(hash)))
+    });
+    assert!(asked);
     step(&mut m, piece(0, b"on"));
     let whole = vec![b"on".to_vec(), b"e ".to_vec()];
     assert_eq!(
@@ -350,4 +361,218 @@ fn the_blobs_machine_obeys_the_laws_of_state_machines() {
     let out: Vec<Output> = inputs.into_iter().flat_map(|i| step(&mut m, i)).collect();
     assert!(out.contains(&Output::Persist(id, None)), "{out:?}");
     assert!(out.contains(&Output::Remove(hash)), "{out:?}");
+}
+
+/// Whether a message from the first worker to the second is held back.
+type Held = Box<dyn Fn(WorkerId, WorkerId, &BlobMessage) -> bool>;
+
+/// Machines of several workers, with the driver's storage: every message
+/// is delivered at once, a `get` answered from the storage or with
+/// `missing`, unless `held` holds it back.
+struct Net {
+    machines: BTreeMap<WorkerId, Blobs>,
+    items: BTreeMap<WorkerId, BTreeMap<Hash, Vec<u8>>>,
+    held: Held,
+    unavailable: Vec<(WorkerId, Hash)>,
+}
+
+impl Net {
+    fn new(
+        members: &[WorkerId],
+        held: impl Fn(WorkerId, WorkerId, &BlobMessage) -> bool + 'static,
+    ) -> Self {
+        let mut net = Net {
+            machines: BTreeMap::new(),
+            items: BTreeMap::new(),
+            held: Box::new(held),
+            unavailable: Vec::new(),
+        };
+        for &w in members {
+            let mut m = Blobs::new(settings(w), Restored::default()).0;
+            step(&mut m, Input::View(members.to_vec()));
+            net.machines.insert(w, m);
+            net.items.insert(w, BTreeMap::new());
+        }
+        net
+    }
+
+    /// Feeds `input` to worker `at`, and everything that follows.
+    fn run(&mut self, at: WorkerId, input: Input) {
+        let mut queue = std::collections::VecDeque::from([(at, input)]);
+        while let Some((at, input)) = queue.pop_front() {
+            let Some(m) = self.machines.get_mut(&at) else {
+                continue;
+            };
+            for o in step(m, input) {
+                match o {
+                    Output::Store(hash, bytes) => {
+                        self.items.get_mut(&at).unwrap().insert(hash, bytes);
+                    }
+                    Output::Send(to, message) if (self.held)(at, to, &message) => {}
+                    Output::Send(to, BlobMessage::Get(hash)) => {
+                        let answer = match self.items[&to].get(&hash) {
+                            Some(bytes) => Input::Piece {
+                                from: to,
+                                hash,
+                                offset: 0,
+                                size: bytes.len() as u64,
+                                data: bytes.clone(),
+                            },
+                            None => {
+                                let sources = self.machines[&to].named(&hash);
+                                Input::Receive(to, BlobMessage::Missing { hash, sources })
+                            }
+                        };
+                        queue.push_back((at, answer));
+                    }
+                    Output::Send(to, message) => queue.push_back((to, Input::Receive(at, message))),
+                    Output::Arrived(from, hash, pieces) => {
+                        let bytes = pieces.concat();
+                        let item = Checked::of(&hash, &bytes);
+                        if item != Checked::Corrupt {
+                            self.items.get_mut(&at).unwrap().insert(hash, bytes);
+                        }
+                        queue.push_back((at, Input::Checked(from, hash, item)));
+                    }
+                    Output::Unavailable(hash) => self.unavailable.push((at, hash)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Worker `at` writes the content, as a put does.
+    fn put(&mut self, at: WorkerId, write: u64) {
+        let (manifest, chunks) = content();
+        for (hash, bytes) in manifest.chunks().iter().zip(chunks) {
+            self.items.get_mut(&at).unwrap().insert(*hash, bytes);
+            self.run(at, Input::Stored(*hash));
+        }
+        let id = manifest.id();
+        self.items
+            .get_mut(&at)
+            .unwrap()
+            .insert(id.0, manifest.encode());
+        self.run(at, Input::Stored(id.0));
+        self.run(at, written(write));
+    }
+}
+
+/// The workers a read asks first, by the ranking of the content's blob.
+fn ranked(members: &[WorkerId]) -> Vec<WorkerId> {
+    let s = settings(0);
+    let view = View::new(0, members.iter().copied());
+    place(
+        &s.salt,
+        &view,
+        &s.domain,
+        &content().0.id().0,
+        s.replicas + SPARE,
+    )
+}
+
+#[test]
+fn a_read_right_after_a_put_finds_a_writer_it_did_not_rank() {
+    // Seven workers: the replica set and the spares are four of them, and
+    // the writer and the reader are two of the others. The replicas have
+    // their pins and have not pulled a thing: what they ask for is held
+    // back. Their `missing` names the writer, which the reader asks next.
+    let members: Vec<WorkerId> = (1..=7).collect();
+    let first = ranked(&members);
+    let mut others = members.iter().copied().filter(|w| !first.contains(w));
+    let (writer, reader) = (others.next().unwrap(), others.next().unwrap());
+    let mut net = Net::new(&members, move |from, _, m| {
+        matches!(m, BlobMessage::Get(_)) && from != reader
+    });
+    let id = content().0.id();
+    net.put(writer, 1);
+    // The put returns: every replica confirmed its pin.
+    assert_eq!(net.machines[&writer].placed(1), Some(true));
+    net.run(writer, over(1));
+    net.run(reader, Input::Read(id, None));
+    net.run(reader, Input::Wait(id.0));
+    assert_eq!(net.unavailable, []);
+    let r = &net.machines[&reader];
+    assert!(r.store().is_complete(id), "no tick passed, and it is whole");
+    // The replicas have the chunk list from the pin, and no chunk.
+    let chunks = content().0.chunks().to_vec();
+    for w in r.replica_set(id) {
+        assert!(chunks.iter().all(|h| !net.items[&w].contains_key(h)));
+    }
+}
+
+#[test]
+fn replicas_that_name_each_other_end_a_read_at_once() {
+    // The writer is gone before either replica holds a chunk: the
+    // replicas, the spares and the writer are each asked once, and the
+    // read ends without a tick.
+    let members: Vec<WorkerId> = (1..=7).collect();
+    let first = ranked(&members);
+    let mut others = members.iter().copied().filter(|w| !first.contains(w));
+    let (writer, reader) = (others.next().unwrap(), others.next().unwrap());
+    let mut net = Net::new(&members, |_, _, m| matches!(m, BlobMessage::Get(_)));
+    let id = content().0.id();
+    net.put(writer, 1);
+    net.run(writer, over(1));
+    net.machines.remove(&writer);
+    net.held = Box::new(move |_, to, m| to == writer && matches!(m, BlobMessage::Get(_)));
+    net.run(reader, Input::Read(id, None));
+    net.run(reader, Input::Wait(id.0));
+    // The replicas gave the chunk list from their pins. Every chunk waits
+    // for the writer alone, until it cannot be reached: its link closed.
+    assert_eq!(net.unavailable, []);
+    net.run(reader, Input::Unreachable(vec![writer]));
+    let first = content().0.chunks()[0];
+    assert!(
+        net.unavailable.contains(&(reader, first)),
+        "{:?}",
+        net.unavailable
+    );
+}
+
+#[test]
+fn a_write_is_placed_once_each_replica_confirmed_or_was_lost() {
+    let members: Vec<WorkerId> = (1..=7).collect();
+    let id = content().0.id();
+    let first = ranked(&members);
+    let writer = *members.iter().find(|w| !first.contains(w)).unwrap();
+    let set: Vec<WorkerId> = first[..2].to_vec();
+    // Every replica is lost: the blob is on the writer only.
+    let mut m = Blobs::new(settings(writer), Restored::default()).0;
+    step(&mut m, Input::View(members.clone()));
+    write(&mut m);
+    step(&mut m, Input::Stored(id.0));
+    step(&mut m, written(1));
+    assert_eq!(m.placed(1), None);
+    step(&mut m, Input::Unreachable(vec![set[0]]));
+    assert_eq!(m.placed(1), None);
+    let out = step(&mut m, Input::Unreachable(vec![set[1]]));
+    assert!(out.contains(&Output::Changed));
+    assert_eq!(m.placed(1), Some(false));
+    // One confirms and the other is lost.
+    let mut m = Blobs::new(settings(writer), Restored::default()).0;
+    step(&mut m, Input::View(members.clone()));
+    write(&mut m);
+    step(&mut m, Input::Stored(id.0));
+    let out = step(&mut m, written(1));
+    let number = out.iter().find_map(|o| match o {
+        Output::Send(_, BlobMessage::Pin { number, .. }) => Some(*number),
+        _ => None,
+    });
+    let pinned = BlobMessage::Pinned {
+        blob: id,
+        holder: b"a".to_vec(),
+        number: number.expect("a pin went out"),
+    };
+    step(&mut m, Input::Receive(set[0], pinned));
+    assert_eq!(m.placed(1), None);
+    step(&mut m, Input::Unreachable(vec![set[1]]));
+    assert_eq!(m.placed(1), Some(true));
+    // A worker alone keeps it on itself only.
+    let mut m = Blobs::new(settings(1), Restored::default()).0;
+    write(&mut m);
+    step(&mut m, Input::Stored(id.0));
+    let out = step(&mut m, written(1));
+    assert!(out.contains(&Output::Changed));
+    assert_eq!(m.placed(1), Some(false));
 }

@@ -5,7 +5,9 @@
 //! machine last gave them. While faults last, a write of either may fail,
 //! a worker may crash between two outputs of one step, a stored item may be
 //! damaged, an item may be damaged on its way, and a link may break, which
-//! loses what is in flight on it. A link keeps the order of its messages,
+//! loses what is in flight on it and tells both ends, as a closed link
+//! does; so does a crash, to every other worker. A link keeps the order of
+//! its messages,
 //! but two workers may have a second link, over which a message about a pin
 //! comes late or early.
 //!
@@ -288,6 +290,11 @@ impl Bus {
     fn on_link(&mut self, from: WorkerId, to: WorkerId) -> Option<(u64, u64)> {
         if self.blob_chance(15) {
             self.blobs.break_link(from, to);
+            for (at, other) in [(from, to), (to, from)] {
+                if self.workers[&at].up {
+                    self.blobs_input(at, Input::Unreachable(vec![other]));
+                }
+            }
             return None;
         }
         let delay = 1 + self.blobs.rng.below(30);
@@ -297,9 +304,11 @@ impl Bus {
     }
 
     fn send_blob(&mut self, from: WorkerId, to: WorkerId, message: BlobMessage) {
-        // A `get` that cannot go out makes its source unreachable.
-        if matches!(message, BlobMessage::Get(_)) && !self.workers[&to].up {
-            self.blobs.saw("a get could not go out");
+        // A `get` or a `pin` that cannot go out makes its worker
+        // unreachable.
+        let asks = matches!(message, BlobMessage::Get(_) | BlobMessage::Pin { .. });
+        if asks && !self.workers[&to].up {
+            self.blobs.saw("a get or a pin could not go out");
             self.blobs_input(from, Input::Unreachable(vec![to]));
             return;
         }
@@ -367,6 +376,7 @@ impl Bus {
                 Output::WriteOver(_, whole) => self.blobs.whole = whole,
                 Output::Corrupt(_) => self.blobs.saw("a corrupt item came"),
                 Output::Changed => {}
+                Output::Unavailable(_) => self.blobs.saw("an item was unavailable"),
                 Output::Continue => {
                     let event = Event::Continue(self.start(id));
                     self.at(1, BusEvent::Blob(event));
@@ -689,7 +699,11 @@ impl Bus {
             }
             return;
         }
-        self.send_blob(id, to, BlobMessage::Missing(hash));
+        let sources = self.files(id).named(&hash);
+        if !sources.is_empty() {
+            self.blobs.saw("a missing named sources");
+        }
+        self.send_blob(id, to, BlobMessage::Missing { hash, sources });
     }
 
     /// Whether what was sent in life `life` of the link still arrives.
@@ -741,8 +755,8 @@ impl Bus {
                 let item = Checked::of(&hash, &bytes);
                 if item != Checked::Corrupt {
                     if self.blob_chance(20) {
-                        // Asked for again once the request is overdue.
-                        return;
+                        self.blobs.saw("an item could not be stored");
+                        return self.blobs_input(at.0, Input::Unkept(from, hash));
                     }
                     let disk = self.blobs.disks.get_mut(&at.0).expect("a disk");
                     disk.items.entry(hash).or_insert(bytes);
@@ -808,6 +822,17 @@ impl Bus {
             }
         }
         self.blobs_input(at.0, Input::ReadOver(blob(n)));
+    }
+
+    /// Worker `id` crashed: the others' links to it close.
+    pub(super) fn blobs_crashed(&mut self, id: WorkerId) {
+        let up: Vec<WorkerId> = (self.workers.iter())
+            .filter(|(w, s)| **w != id && s.up)
+            .map(|(w, _)| *w)
+            .collect();
+        for w in up {
+            self.blobs_input(w, Input::Unreachable(vec![id]));
+        }
     }
 
     /// The machine of worker `id`.

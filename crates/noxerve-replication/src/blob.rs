@@ -28,16 +28,26 @@
 //!   fewest failures in a row, then the least busy, and spreads items over
 //!   equal sources.
 //! - **Retries.** A request is **overdue** when its source answered
-//!   `overtaken` requests sent after it, when the caller reports the source
-//!   [unreachable](BlobStore::unreachable) (its link closed, or membership
-//!   suspects it), or, as a last resort, after `timeout_ticks` ticks of the
-//!   store without a piece of the answer. An overdue request counts as a
-//!   failure of its source and goes to another. A source that failed `f`
+//!   `overtaken` requests sent after it, or when the caller reports the
+//!   source [unreachable](BlobStore::unreachable): its link closed or
+//!   failed to open, or membership suspects it or declared it dead or
+//!   gone. No time makes a request overdue: a source that is reachable
+//!   answers. An overdue request counts as a failure of its source and
+//!   goes to another. A source that failed `f`
 //!   times in a row is skipped for `backoff_ticks × 2^(f-1)` ticks. A
 //!   source that answered [`Missing`](BlobMessage::Missing), or sent an
 //!   item that does not match its hash, is not asked for that item again
 //!   until `recheck_fetches` other items arrived, the view changed, or, as
-//!   a last resort, `recheck_ticks` ticks passed.
+//!   a last resort, `recheck_ticks` ticks passed. A `missing` answer names
+//!   where the item may still be: the answering replica's own sources and
+//!   pinners for it, which become sources too.
+//! - **Unavailable.** Each source is asked for an item at most once until
+//!   the item is [unavailable](BlobEvent::Unavailable): every source the
+//!   store knows for it answered `missing`, sent it corrupt or could not
+//!   be reached. The store reports that, and a read that waits for the
+//!   item ends there; a pinned blob goes on pulling it, as the back-offs
+//!   and rechecks allow. The sources are finite, so this ends on answers
+//!   alone, also when replicas that lack the item name each other.
 //! - **Checks.** Every item is checked against its hash before it is
 //!   stored. A corrupt one is dropped and reported
 //!   ([`BlobEvent::Corrupt`]).
@@ -78,6 +88,13 @@ pub use messages::{BlobEvent, BlobMessage, BlobOutput, Checked, ItemState};
 pub use pins::{Holder, PinNumber, Pinner};
 pub use storage::{MemoryStorage, Storage};
 
+/// The most workers a `missing` answer names. It names the sources and
+/// the pinners of the blobs that use the item on the answering replica:
+/// a replica set of `[workers] replicas` workers and the writer that pins
+/// the blob, with room for the workers that pin it later. The rest of
+/// them are named by the workers named.
+pub const MISSING_SOURCES: usize = 16;
+
 /// Limits of a [`BlobStore`], in ticks of the store's own loop and in
 /// counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,9 +102,6 @@ pub struct BlobConfig {
     /// A request whose source answered this many requests sent after it,
     /// with no piece of its own answer since, is overdue.
     pub overtaken: u32,
-    /// The last resort: a request with no piece of its answer for this many
-    /// ticks is overdue.
-    pub timeout_ticks: u64,
     /// The back-off after a source's first failure in a row, in ticks; it
     /// doubles with every further one.
     pub backoff_ticks: u64,
@@ -112,14 +126,13 @@ pub struct BlobConfig {
 }
 
 impl Default for BlobConfig {
-    /// For a loop that ticks every 100 ms: overdue after 4 later answers or
-    /// 20 ticks, back-off from 2 to 256 ticks, a lacking source asked again
+    /// For a loop that ticks every 100 ms: overdue after 4 later answers,
+    /// back-off from 2 to 256 ticks, a lacking source asked again
     /// after 16 other fetches or 50 ticks, 16 requests in flight and 4 per
     /// source, 6000 ticks of grace, and 1024 chunks a call.
     fn default() -> Self {
         Self {
             overtaken: 4,
-            timeout_ticks: 20,
             backoff_ticks: 2,
             max_backoff_ticks: 256,
             recheck_fetches: 16,
@@ -198,6 +211,9 @@ pub struct BlobStore<S> {
     /// (source, item) pairs not to ask for, until the count of fetched
     /// items, or of ticks, reaches the numbers given.
     lacks: BTreeMap<(WorkerId, Hash), (u64, u64)>,
+    /// Sources reported unreachable and not heard from since: spent for
+    /// every item, though asked again once their back-off allows.
+    down: BTreeSet<WorkerId>,
     /// The ticks run so far.
     ticks: u64,
     /// Items fetched so far.
@@ -225,6 +241,7 @@ impl<S: Storage> BlobStore<S> {
             asked: BTreeSet::new(),
             sources: BTreeMap::new(),
             lacks: BTreeMap::new(),
+            down: BTreeSet::new(),
             ticks: 0,
             fetched: 0,
             requests: 0,
@@ -413,8 +430,8 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// Runs one tick: moves on requests overdue for `timeout_ticks`, and
-    /// sends new ones. Call it at a steady pace, such as every 100 ms.
+    /// Runs one tick: sends the requests that the back-offs and rechecks
+    /// held back. Call it at a steady pace, such as every 100 ms.
     pub fn tick(&mut self) -> Vec<BlobOutput> {
         self.ticks += 1;
         self.poll()
@@ -446,7 +463,8 @@ impl<S: Storage> BlobStore<S> {
     /// events to report.
     pub fn handle(&mut self, from: WorkerId, msg: BlobMessage) -> Vec<BlobOutput> {
         let mut out = Vec::new();
-        if let BlobMessage::Item { hash, .. } | BlobMessage::Missing(hash) = &msg {
+        self.down.remove(&from);
+        if let BlobMessage::Item { hash, .. } | BlobMessage::Missing { hash, .. } = &msg {
             self.overtake(from, hash);
         }
         match msg {
@@ -509,17 +527,34 @@ impl<S: Storage> BlobStore<S> {
             BlobMessage::Get(hash) => {
                 let reply = match self.storage.get(&hash) {
                     Some(bytes) => BlobMessage::Item { hash, bytes },
-                    None => BlobMessage::Missing(hash),
+                    None => BlobMessage::Missing {
+                        hash,
+                        sources: self.named(&hash, |_| true),
+                    },
                 };
                 out.push(BlobOutput::Send(from, reply));
             }
             BlobMessage::Item { hash, bytes } => self.receive(from, hash, bytes, &mut out),
-            BlobMessage::Missing(hash) => {
+            BlobMessage::Missing { hash, sources } => {
                 self.lack(from, hash);
+                self.spend(from, &hash);
                 self.unask(&hash, Some(from));
+                self.learn(&hash, &sources);
             }
         }
         self.scan();
+        self.schedule(&mut out);
+        out
+    }
+
+    /// The item `from` sent for `hash` could not be stored here: the
+    /// request ends, and `from` is not asked for the item again for a
+    /// while, as after `missing`.
+    pub fn unkept(&mut self, from: WorkerId, hash: Hash) -> Vec<BlobOutput> {
+        let mut out = Vec::new();
+        self.lack(from, hash);
+        self.spend(from, &hash);
+        self.unask(&hash, Some(from));
         self.schedule(&mut out);
         out
     }
@@ -531,6 +566,7 @@ impl<S: Storage> BlobStore<S> {
     /// with [`BlobMessage::Item`] does both here.
     pub fn checked(&mut self, from: WorkerId, hash: Hash, item: Checked) -> Vec<BlobOutput> {
         let mut out = Vec::new();
+        self.down.remove(&from);
         self.overtake(from, &hash);
         match self.need_or_asked(&hash) {
             Some(need) => self.take(from, hash, need, item, &mut out),

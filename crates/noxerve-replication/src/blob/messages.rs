@@ -66,8 +66,15 @@ pub enum BlobMessage {
         /// Its bytes.
         bytes: Vec<u8>,
     },
-    /// "I do not have this item."
-    Missing(Hash),
+    /// "I do not have this item; these workers may": the sources and the
+    /// pinners of the blobs that use it on the answering replica, at most
+    /// [`MISSING_SOURCES`](super::MISSING_SOURCES) of them.
+    Missing {
+        /// The item's hash.
+        hash: Hash,
+        /// Where the item may still be found.
+        sources: Vec<WorkerId>,
+    },
 }
 
 /// Something the caller should know about.
@@ -82,6 +89,10 @@ pub enum BlobEvent {
         /// The item's hash.
         hash: Hash,
     },
+    /// No source can give the item for now: each source of the blobs that
+    /// use it answered `missing`, sent it corrupt, or could not be reached,
+    /// since the item was last reported so. Reported once each time.
+    Unavailable(Hash),
     /// A replica confirmed a pin.
     Pinned {
         /// The replica.

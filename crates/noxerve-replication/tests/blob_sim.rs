@@ -8,7 +8,9 @@
 //! others make the replica pull it first. Some blobs share chunks. During a
 //! chaos phase the network loses, duplicates, delays and reorders messages,
 //! replicas are cut off for a while, and one replica corrupts some of the
-//! chunks it serves. Then the network heals, every replica must complete,
+//! chunks it serves. A request or an answer that is lost is reported to
+//! the replica that asked, as the closing of a link would be: no time
+//! moves a request on. Then the network heals, every replica must complete,
 //! and holders unpin half the blobs: after the grace period those, and only
 //! those, are gone.
 
@@ -103,7 +105,6 @@ impl Params {
 fn config() -> BlobConfig {
     BlobConfig {
         overtaken: 4,
-        timeout_ticks: 30,
         backoff_ticks: 10,
         max_backoff_ticks: 300,
         recheck_fetches: 8,
@@ -143,6 +144,8 @@ struct Sim {
     pending: Vec<Pending>,
     corrupt_events: usize,
     corrupted: usize,
+    /// Pairs of (the replica that asked, its source) to report unreachable.
+    unreachable: Vec<(WorkerId, WorkerId)>,
 }
 
 impl Sim {
@@ -161,6 +164,7 @@ impl Sim {
             pending: Vec::new(),
             corrupt_events: 0,
             corrupted: 0,
+            unreachable: Vec::new(),
         }
     }
 
@@ -172,10 +176,23 @@ impl Sim {
         self.cut_until.get(&id).is_some_and(|&t| t > self.now)
     }
 
+    /// A request or its answer between `from` and `to` was lost: the
+    /// replica that asked hears that its source could not be reached.
+    fn lost(&mut self, from: WorkerId, to: WorkerId, msg: &BlobMessage) {
+        match msg {
+            BlobMessage::Get(_) => self.unreachable.push((from, to)),
+            BlobMessage::Item { .. } | BlobMessage::Missing { .. } => {
+                self.unreachable.push((to, from));
+            }
+            _ => {}
+        }
+    }
+
     fn send(&mut self, from: WorkerId, to: WorkerId, mut msg: BlobMessage) {
         let mut corrupt = false;
         if !self.healed {
             if self.is_cut(from) || self.is_cut(to) || self.rng.chance(self.p.loss) {
+                self.lost(from, to, &msg);
                 return;
             }
             if from == 1
@@ -249,7 +266,7 @@ impl Sim {
                         number,
                     },
                 ),
-                BlobOutput::Event(BlobEvent::Complete(_)) => {}
+                BlobOutput::Event(BlobEvent::Complete(_) | BlobEvent::Unavailable(_)) => {}
             }
         }
     }
@@ -308,10 +325,15 @@ impl Sim {
         due.sort_by_key(|m| (m.at, m.seq));
         for m in due {
             if !self.healed && self.is_cut(m.to) {
+                self.lost(m.from, m.to, &m.msg);
                 continue;
             }
             let out = self.stores.get_mut(&m.to).unwrap().handle(m.from, m.msg);
             self.route(m.to, out);
+        }
+        while let Some((asker, source)) = self.unreachable.pop() {
+            let out = self.stores.get_mut(&asker).unwrap().unreachable(source);
+            self.route(asker, out);
         }
         for id in self.ids() {
             let out = self.stores.get_mut(&id).unwrap().tick();

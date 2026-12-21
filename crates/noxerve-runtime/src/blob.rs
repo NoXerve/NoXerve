@@ -23,7 +23,7 @@
 //!     .await?;
 //! let files = worker.blob("files")?;
 //! let file = tokio::fs::File::open("checkpoint.bin").await?;
-//! let id = files.put_reader(file).await?;     // stored here, then on the replicas
+//! let id = files.put_reader(file).await?.id(); // stored here, pinned on the replicas
 //! let mut reader = files.get(id).await?;       // from here, or from the replicas
 //! let mut bytes = Vec::new();
 //! reader.read_to_end(&mut bytes).await?;
@@ -39,7 +39,9 @@
 //! [`BlobOptions::replicas`] or `[workers].replicas`. A write is stored on
 //! the writer first, then the writer pins the blob on every member of the
 //! replica set, which pull its chunks from the writer and from each other.
-//! The writer keeps its own copy as long as it pins the blob.
+//! The write returns once each member confirmed the pin or was lost, and
+//! says, as [`Written`], whether any confirmed. The writer keeps its own
+//! copy as long as it pins the blob.
 //!
 //! **Holders.** A blob is kept while a holder pins it. [`Blob::put`] and
 //! [`Blob::pin`] pin it for this worker; [`Blob::pin_as`] names another
@@ -52,10 +54,14 @@
 //!
 //! **Reads.** [`Blob::get`] reads from this worker's storage what it holds,
 //! and fetches the rest from the replica set and the next workers in the
-//! ranking. What it fetched stays for the grace period after the read, as
-//! a cache. Every chunk is checked against its hash when it arrives and
-//! when it is read from storage; a chunk that fails is dropped and fetched
-//! again.
+//! ranking. A worker that lacks an item answers with the workers that may
+//! have it, its own sources and pinners for it, and the read asks those
+//! too. It asks each worker at most once for an item, and fails with
+//! `not-found` once each one it knows answered that it lacks the item or
+//! could not be reached: no time limit ends a read. What it fetched stays
+//! for the grace period after the read, as a cache. Every chunk is checked
+//! against its hash when it arrives and when it is read from storage; a
+//! chunk that fails is dropped and fetched again.
 //!
 //! **Repair.** Every worker keeps pulling the chunks of the blobs pinned on
 //! it until it holds them all, from the blob's sources and from the
@@ -88,7 +94,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -103,7 +109,6 @@ use noxerve_replication::blob::{
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
-use crate::driver::Deadline;
 use crate::hold::hex;
 use crate::machines::blobs::{
     Blobs, Input, MAX_ITEM, MyPin, Output, Pins, READ_HOLDER, ROUND, Restored, Settings,
@@ -122,20 +127,16 @@ pub struct BlobOptions {
     replicas: Option<usize>,
     chunk_size: u32,
     grace: Duration,
-    timeout: Duration,
-    wait: Duration,
 }
 
 impl Default for BlobOptions {
-    /// `[workers].replicas` replicas, chunks of 1 MiB, 10 minutes of grace,
-    /// a request timeout of 2 s, and 30 s for a read to make progress.
+    /// `[workers].replicas` replicas, chunks of 1 MiB and 10 minutes of
+    /// grace.
     fn default() -> Self {
         Self {
             replicas: None,
             chunk_size: CHUNK_SIZE,
             grace: Duration::from_secs(600),
-            timeout: Duration::from_secs(2),
-            wait: Duration::from_secs(30),
         }
     }
 }
@@ -166,24 +167,6 @@ impl BlobOptions {
         self
     }
 
-    /// The last resort for a request for an item: how long it may go
-    /// without an answer, or a piece of one, before it goes to another
-    /// worker, counted in ticks of the store's loop. A request moves on
-    /// sooner when its worker answers later requests first, its link fails
-    /// or membership suspects it. Also sent to the serving worker as the
-    /// request's deadline.
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// How long a read waits for the manifest, or for the next chunk,
-    /// before it fails.
-    pub fn wait(mut self, wait: Duration) -> Self {
-        self.wait = wait;
-        self
-    }
-
     pub(crate) fn check(&self) -> Result<(), String> {
         if self.replicas == Some(0) {
             return Err("a blob needs at least one replica".into());
@@ -194,17 +177,38 @@ impl BlobOptions {
                 self.chunk_size
             ));
         }
-        if self.timeout.is_zero() || self.wait.is_zero() {
-            return Err("the timeout and the wait must be positive".into());
-        }
         Ok(())
     }
 
     fn config(&self) -> BlobConfig {
         BlobConfig {
-            timeout_ticks: ticks(self.timeout),
             grace_ticks: ticks(self.grace),
             ..BlobConfig::default()
+        }
+    }
+}
+
+/// Where [`Blob::put`] left a blob when it returned.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// Stored here and pinned on the replica set: another worker of the
+    /// set confirmed the pin, and each of the others confirmed it or was
+    /// lost.
+    Replicated(BlobId),
+    /// Stored on this worker only: no other worker of the replica set
+    /// confirmed the pin, because each was lost, or the set holds only
+    /// this worker. This worker keeps pinning the blob on the set as the
+    /// view changes; until a member pulls it, the blob is only in this
+    /// worker's storage.
+    WriterOnly(BlobId),
+}
+
+impl Written {
+    /// The blob's id.
+    pub fn id(self) -> BlobId {
+        match self {
+            Written::Replicated(id) | Written::WriterOnly(id) => id,
         }
     }
 }
@@ -235,16 +239,24 @@ impl Blob {
     }
 
     /// Stores `bytes` as a blob, pins it for this worker, and returns its
-    /// id. See [`Blob::put_reader`].
-    pub async fn put(&self, bytes: &[u8]) -> Result<BlobId, Failure> {
+    /// id and where it is. See [`Blob::put_reader`].
+    pub async fn put(&self, bytes: &[u8]) -> Result<Written, Failure> {
         self.put_reader(bytes).await
     }
 
     /// Stores what `reader` gives, up to its end, as a blob, and pins it
-    /// for this worker. Holds one chunk in memory at a time. The blob is
-    /// stored here when this returns; the members of its replica set pull
-    /// it in the background.
-    pub async fn put_reader<R: AsyncRead + Unpin>(&self, mut reader: R) -> Result<BlobId, Failure> {
+    /// for this worker. Holds one chunk in memory at a time. Returns once
+    /// the blob is stored here and each other worker of its replica set
+    /// has confirmed the pin or been lost: its link closed or failed, or
+    /// membership suspects it or declared it dead or gone. The members of
+    /// the replica set pull the blob in the background; a read on any
+    /// worker after this returns finds it while this worker or one of
+    /// them holds it. [`Written`] says whether another worker confirmed.
+    /// Fails with `unavailable` if the worker leaves meanwhile.
+    pub async fn put_reader<R: AsyncRead + Unpin>(
+        &self,
+        mut reader: R,
+    ) -> Result<Written, Failure> {
         self.mesh.takes_writes()?;
         let _writing = self.rt.collecting.read().await;
         let chunk_size = self.rt.options.chunk_size;
@@ -300,6 +312,7 @@ impl Blob {
             self.rt.step(&self.mesh, Input::Continue);
             tokio::task::yield_now().await;
         }
+        let replicated = self.rt.placed(&self.mesh, write.write).await?;
         if !write.over(true) {
             // A read found a chunk damaged since it was stored, and dropped
             // it.
@@ -308,14 +321,20 @@ impl Blob {
                 format!("blob storage: a chunk of blob {id} was damaged as it was written"),
             ));
         }
-        Ok(id)
+        Ok(if replicated {
+            Written::Replicated(id)
+        } else {
+            Written::WriterOnly(id)
+        })
     }
 
     /// Opens blob `id` for reading. Waits until its manifest is known,
     /// from this worker's storage or from a worker that has it; fails with
-    /// `not-found` if none answers within the wait
-    /// ([`BlobOptions::wait`]). The reader gives the chunks in order, as
-    /// they arrive.
+    /// `not-found` once every worker it knows to ask has answered that it
+    /// lacks it or could not be reached. It asks the replica set and the
+    /// next workers in the ranking, and the workers their answers name.
+    /// The reader gives the chunks in order, as they arrive, and ends with
+    /// `not-found` the same way for a chunk.
     pub async fn get(&self, id: BlobId) -> Result<BlobReader, Failure> {
         let mut read = Reading::start(&self.mesh, &self.rt, id);
         let manifest = read.manifest().await?;
@@ -532,33 +551,40 @@ impl Reading {
         }
     }
 
-    /// Waits until something changes, or the wait runs out.
-    async fn changed(&mut self) -> Result<(), Failure> {
-        let driver = &self.mesh.driver;
-        let wait = driver.deadline(self.rt.options.wait);
-        match driver.within(wait, self.changed.changed()).await {
-            Ok(_) => Ok(()),
-            Err(_) => Err(Failure::new(
-                FailureKind::Timeout,
-                format!("no part of blob {} arrived in time", self.id),
-            )),
+    /// Waits until `here` holds, or until every source of item `hash`
+    /// failed it once since this wait began: answered `missing`, sent it
+    /// corrupt or could not be reached. `Ok(false)` then.
+    async fn wait(&mut self, hash: Hash, here: impl Fn(&Self) -> bool) -> Result<bool, Failure> {
+        let waiting = Waiting::new(&self.rt, hash);
+        self.rt.step(&self.mesh, Input::Wait(hash));
+        loop {
+            self.changed.borrow_and_update();
+            if here(self) {
+                return Ok(true);
+            }
+            if waiting.reported() {
+                return Ok(false);
+            }
+            if self.rt.stopped.load(Ordering::Relaxed) {
+                return Err(left());
+            }
+            // The sender lives as long as `self.rt`.
+            let _ = self.changed.changed().await;
         }
     }
 
     async fn manifest(&mut self) -> Result<Manifest, Failure> {
-        loop {
-            let id = self.id;
-            let known = self.rt.ask(&self.mesh, |b| b.store().manifest(id).cloned());
-            if let Some(m) = known {
-                return Ok(m);
-            }
-            if self.changed().await.is_err() {
-                return Err(Failure::new(
-                    FailureKind::NotFound,
-                    format!("no worker answered with blob {}", self.id),
-                ));
-            }
+        let id = self.id;
+        let known = |r: &Self| r.rt.ask(&r.mesh, |b| b.store().manifest(id).cloned());
+        if self.wait(id.0, |r| known(r).is_some()).await?
+            && let Some(m) = known(self)
+        {
+            return Ok(m);
         }
+        Err(Failure::new(
+            FailureKind::NotFound,
+            format!("no worker holds blob {id}"),
+        ))
     }
 
     /// Sends the chunks, in order, as they are stored here.
@@ -573,13 +599,60 @@ impl Reading {
                     }
                 }
                 self.rt.missing(&self.mesh, hash);
-                if let Err(f) = self.changed().await {
-                    break Err(f);
+                match self.wait(hash, |r| r.rt.items.has(&hash)).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        break Err(Failure::new(
+                            FailureKind::NotFound,
+                            format!("no worker holds a chunk of blob {}", self.id),
+                        ));
+                    }
+                    Err(f) => break Err(f),
                 }
             };
             let failed = chunk.is_err();
             if tx.send(chunk).await.is_err() || failed {
                 return;
+            }
+        }
+    }
+}
+
+/// A read's wait for one item, counted in [`BlobRt`] while it lasts.
+struct Waiting {
+    rt: Arc<BlobRt>,
+    hash: Hash,
+    /// How many times the item was reported before the wait began.
+    from: u64,
+}
+
+impl Waiting {
+    fn new(rt: &Arc<BlobRt>, hash: Hash) -> Self {
+        let mut waits = rt.waits.lock().expect("blob waits lock");
+        let (readers, reports) = waits.entry(hash).or_default();
+        *readers += 1;
+        let from = *reports;
+        Self {
+            rt: rt.clone(),
+            hash,
+            from,
+        }
+    }
+
+    /// Whether the item was reported unavailable since the wait began.
+    fn reported(&self) -> bool {
+        let waits = self.rt.waits.lock().expect("blob waits lock");
+        waits.get(&self.hash).is_some_and(|&(_, n)| n > self.from)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut waits = self.rt.waits.lock().expect("blob waits lock");
+        if let Some((readers, _)) = waits.get_mut(&self.hash) {
+            *readers -= 1;
+            if *readers == 0 {
+                waits.remove(&self.hash);
             }
         }
     }
@@ -632,10 +705,18 @@ pub(crate) struct BlobRt {
     /// storage as the state machine gave them: no message about them goes
     /// out.
     carrying: Mutex<BTreeSet<BlobId>>,
-    /// Members a request could not be sent to, for the next tick.
+    /// Members a request or a pin could not be sent to, whose link
+    /// closed, or that membership suspects or declared dead or gone, for
+    /// the next round.
     unreachable: Arc<Mutex<BTreeSet<WorkerId>>>,
-    /// Bumped whenever an item is stored, for reads.
+    /// Bumped whenever an item is stored, an item is reported unavailable,
+    /// a write is placed or the worker leaves, for reads and writes.
     changed: watch::Sender<u64>,
+    /// The items reads wait for: how many reads wait, and how many times
+    /// the item was reported unavailable while one waited.
+    waits: Mutex<BTreeMap<Hash, (usize, u64)>>,
+    /// The worker left: what waits ends.
+    stopped: AtomicBool,
     /// Writes hold it shared, collection exclusive, so that a collection
     /// never removes a chunk a write stored and has not pinned yet.
     collecting: tokio::sync::RwLock<()>,
@@ -786,6 +867,8 @@ impl BlobRt {
             carrying: Mutex::default(),
             unreachable: Arc::default(),
             changed: watch::channel(0).0,
+            waits: Mutex::default(),
+            stopped: AtomicBool::new(false),
             collecting: tokio::sync::RwLock::new(()),
             corrupt: AtomicU64::new(0),
         };
@@ -955,6 +1038,14 @@ impl BlobRt {
                         self.changed.send_modify(|n| *n += 1);
                         None
                     }
+                    Output::Unavailable(hash) => {
+                        let mut waits = self.waits.lock().expect("blob waits lock");
+                        if let Some((_, reports)) = waits.get_mut(&hash) {
+                            *reports += 1;
+                            self.changed.send_modify(|n| *n += 1);
+                        }
+                        None
+                    }
                     Output::Continue => {
                         self.go_on(mesh);
                         None
@@ -1056,6 +1147,36 @@ impl BlobRt {
         self.step(mesh, Input::Lost(hash));
     }
 
+    /// Member `worker` cannot be reached: its link closed, or membership
+    /// suspects it or declared it dead or gone. Given to the state machine
+    /// at the next round.
+    pub(crate) fn lost(&self, worker: WorkerId) {
+        self.unreachable.lock().expect("blob lock").insert(worker);
+    }
+
+    /// The worker left: every read and write that waits ends.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.changed.send_modify(|n| *n += 1);
+    }
+
+    /// Waits until write `write` is placed: whether another worker of the
+    /// replica set confirmed its pin.
+    async fn placed(&self, mesh: &Arc<Mesh>, write: u64) -> Result<bool, Failure> {
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            if let Some(placed) = self.ask(mesh, |b| b.placed(write)) {
+                return Ok(placed);
+            }
+            if self.stopped.load(Ordering::Relaxed) {
+                return Err(left());
+            }
+            // The sender lives as long as `self`.
+            let _ = changed.changed().await;
+        }
+    }
+
     /// Hands the members a request could not be sent to since the last
     /// round to the state machine.
     pub(crate) fn unreachable(&self, mesh: &Arc<Mesh>) {
@@ -1076,9 +1197,14 @@ impl BlobRt {
             name: self.name.clone(),
             message,
         };
-        // A request that cannot go out makes its source unreachable for
-        // the store at the next round.
-        let failed = matches!(frame.message, wire::BlobMessage::Get { .. }).then(|| {
+        // A request or a pin that cannot go out makes its worker
+        // unreachable for the store, and lost for a write that waits for
+        // its pin, at the next round.
+        let asks = matches!(
+            frame.message,
+            wire::BlobMessage::Get { .. } | wire::BlobMessage::Pin { .. }
+        );
+        let failed = asks.then(|| {
             let unreachable = self.unreachable.clone();
             Box::new(move || {
                 unreachable.lock().expect("blob lock").insert(to);
@@ -1140,11 +1266,13 @@ impl BlobRt {
             },
             BlobMessage::Get(hash) => wire::BlobMessage::Get {
                 hash: hash.to_vec(),
-                deadline_ms: millis(self.options.timeout),
             },
-            // The store never sends items itself: `serve` does, in pieces.
-            BlobMessage::Item { hash, .. } | BlobMessage::Missing(hash) => {
-                wire::BlobMessage::Missing(hash.to_vec())
+            // The store never answers a `get` itself: `serve` does.
+            BlobMessage::Item { hash, .. } | BlobMessage::Missing { hash, .. } => {
+                wire::BlobMessage::Missing {
+                    hash: hash.to_vec(),
+                    sources: Vec::new(),
+                }
             }
         }
     }
@@ -1158,15 +1286,10 @@ impl BlobRt {
     ) {
         let from = link.worker;
         let message = match message {
-            wire::BlobMessage::Get { hash, deadline_ms } => {
+            wire::BlobMessage::Get { hash } => {
                 if let Some(hash) = hash32(&hash) {
-                    let deadline = mesh.driver.deadline(Duration::from_millis(deadline_ms));
-                    mesh.driver.spawn(self.clone().serve(
-                        mesh.clone(),
-                        link.clone(),
-                        hash,
-                        deadline,
-                    ));
+                    mesh.driver
+                        .spawn(self.clone().serve(mesh.clone(), link.clone(), hash));
                 }
                 return;
             }
@@ -1247,8 +1370,8 @@ impl BlobRt {
                 },
                 None => return,
             },
-            wire::BlobMessage::Missing(hash) => match hash32(&hash) {
-                Some(hash) => BlobMessage::Missing(hash),
+            wire::BlobMessage::Missing { hash, sources } => match hash32(&hash) {
+                Some(hash) => BlobMessage::Missing { hash, sources },
                 None => return,
             },
         };
@@ -1262,14 +1385,8 @@ impl BlobRt {
     }
 
     /// Answers a `get`: the item in pieces on the link's bulk queue, or
-    /// `missing`.
-    async fn serve(
-        self: Arc<Self>,
-        mesh: Arc<Mesh>,
-        link: Arc<Link>,
-        hash: Hash,
-        deadline: Deadline,
-    ) {
+    /// `missing` with the members that may have it.
+    async fn serve(self: Arc<Self>, mesh: Arc<Mesh>, link: Arc<Link>, hash: Hash) {
         let items = self.items.clone();
         let read = mesh.driver.block(move || items.read(&hash)).await;
         let bytes = match read {
@@ -1311,12 +1428,16 @@ impl BlobRt {
                     break;
                 }
             }
-            link.post_bulk(&frames, deadline).is_ok()
+            link.post_bulk(&frames).is_ok()
         });
         if !sent {
+            let sources = self.ask(&mesh, |b| b.named(&hash));
             let _ = link.post(&Frame::Blob(BlobFrame {
                 name: self.name.clone(),
-                message: wire::BlobMessage::Missing(hash.to_vec()),
+                message: wire::BlobMessage::Missing {
+                    hash: hash.to_vec(),
+                    sources,
+                },
             }));
         }
     }
@@ -1343,6 +1464,7 @@ impl BlobRt {
                 Ok(Ok(item)) => rt.step(&mesh, Input::Checked(from, hash, item)),
                 Ok(Err(e)) => {
                     mesh.fault(format!("blob {}: storing an item: {e}", rt.name));
+                    rt.step(&mesh, Input::Unkept(from, hash));
                 }
                 Err(_) => {}
             }
@@ -1357,7 +1479,7 @@ pub(crate) fn about(message: &BlobMessage) -> Option<BlobId> {
         | BlobMessage::Unpin { blob, .. }
         | BlobMessage::Pinned { blob, .. }
         | BlobMessage::Unpinned { blob, .. } => Some(*blob),
-        BlobMessage::Get(_) | BlobMessage::Item { .. } | BlobMessage::Missing(_) => None,
+        BlobMessage::Get(_) | BlobMessage::Item { .. } | BlobMessage::Missing { .. } => None,
     }
 }
 
@@ -1495,14 +1617,15 @@ fn hash32(bytes: &[u8]) -> Option<Hash> {
     bytes.try_into().ok()
 }
 
-fn millis(d: Duration) -> u64 {
-    d.as_millis().try_into().unwrap_or(u64::MAX)
-}
-
 /// `d` in rounds of the object, at least one.
 fn ticks(d: Duration) -> u64 {
     let n = d.as_nanos().div_ceil(ROUND.as_nanos());
     u64::try_from(n).unwrap_or(u64::MAX).max(1)
+}
+
+/// The worker left while a read or a write waited.
+fn left() -> Failure {
+    Failure::new(FailureKind::Unavailable, "the worker left")
 }
 
 fn storage_failure(e: std::io::Error) -> Failure {
@@ -1524,7 +1647,6 @@ mod tests {
                 .check()
                 .is_err()
         );
-        assert!(BlobOptions::new().timeout(Duration::ZERO).check().is_err());
     }
 
     #[test]

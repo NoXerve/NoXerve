@@ -1327,8 +1327,6 @@ pub enum BlobMessage {
         /// The hash.
         #[serde(with = "plain_bytes")]
         hash: Vec<u8>,
-        /// How long the asker waits for the first piece, in milliseconds.
-        deadline_ms: u64,
     },
     /// One piece of an item: bytes `offset .. offset + data.len()` of the
     /// `size` bytes stored under `hash`.
@@ -1344,8 +1342,16 @@ pub enum BlobMessage {
         #[serde(with = "plain_bytes")]
         data: Vec<u8>,
     },
-    /// "I do not have this item, or cannot send it now."
-    Missing(#[serde(with = "plain_bytes")] Vec<u8>),
+    /// "I do not have this item, or cannot send it now; these members may
+    /// have it": the sources and pinners of the blobs that use it on the
+    /// answering worker.
+    Missing {
+        /// The hash.
+        #[serde(with = "plain_bytes")]
+        hash: Vec<u8>,
+        /// Where the item may still be found.
+        sources: Vec<WorkerId>,
+    },
 }
 
 /// A local client's request about the hold `name`, which the receiving
@@ -2474,14 +2480,8 @@ mod tests {
                 ),
             ),
             (
-                BlobMessage::Get {
-                    hash: id.clone(),
-                    deadline_ms: 2000,
-                },
-                kind(
-                    "get",
-                    fields(vec![("hash", bytes(&id)), ("deadline-ms", 2000.into())]),
-                ),
+                BlobMessage::Get { hash: id.clone() },
+                kind("get", fields(vec![("hash", bytes(&id))])),
             ),
             (
                 BlobMessage::Item {
@@ -2501,8 +2501,17 @@ mod tests {
                 ),
             ),
             (
-                BlobMessage::Missing(id.clone()),
-                kind("missing", bytes(&id)),
+                BlobMessage::Missing {
+                    hash: id.clone(),
+                    sources: vec![7, 9],
+                },
+                kind(
+                    "missing",
+                    fields(vec![
+                        ("hash", bytes(&id)),
+                        ("sources", Cbor::Array(vec![7.into(), 9.into()])),
+                    ]),
+                ),
             ),
         ];
         for (message, expected) in cases {

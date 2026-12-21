@@ -378,8 +378,12 @@ impl Group {
         let mut bytes = vec![0; 1 + self.world.draw(3_000) as usize];
         bytes[0] = self.world.draw(250) as u8;
         let files = worker.blob("files").unwrap();
-        if let Ok(id) = files.put(&bytes).await {
-            self.ledger.lock().unwrap().blobs.insert(id, bytes);
+        if let Ok(written) = files.put(&bytes).await {
+            self.ledger
+                .lock()
+                .unwrap()
+                .blobs
+                .insert(written.id(), bytes);
         }
     }
 }

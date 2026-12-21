@@ -6,10 +6,10 @@ use std::ops::Bound;
 
 use noxerve_placement::WorkerId;
 
-use super::BlobStore;
 use super::manifest::{BlobId, Hash};
 use super::messages::{BlobEvent, BlobMessage, BlobOutput, Checked};
 use super::storage::Storage;
+use super::{BlobStore, MISSING_SOURCES};
 
 /// An item asked for, now or before, and not stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -17,7 +17,13 @@ pub(super) struct Want {
     /// The request out for it, if any.
     pub(super) asked: Option<Asked>,
     /// Sources asked for it before.
-    tried: BTreeSet<WorkerId>,
+    pub(super) tried: BTreeSet<WorkerId>,
+    /// Sources that cannot give it for now: they answered `missing`, sent
+    /// it corrupt, or failed while asked. None of them is asked for it
+    /// again until it is reported unavailable.
+    spent: BTreeSet<WorkerId>,
+    /// It was reported unavailable, and no source was asked since.
+    reported: bool,
 }
 
 /// What a pinned blob needs under a hash.
@@ -79,6 +85,7 @@ impl<S: Storage> BlobStore<S> {
     /// the request starts over its counts, so that a large item on a slow
     /// link is not taken for a lost one.
     pub fn touch(&mut self, from: WorkerId, hash: &Hash) {
+        self.down.remove(&from);
         let now = self.ticks;
         if let Some(w) = self.wants.get_mut(hash)
             && let Some(a) = &mut w.asked
@@ -90,9 +97,11 @@ impl<S: Storage> BlobStore<S> {
     }
 
     /// The caller could not reach `source`: its link closed or failed to
-    /// open, or membership suspects it. Every request out to it is overdue
-    /// and goes to another source.
+    /// open, or membership suspects it or declared it dead or gone. Every
+    /// request out to it is overdue and goes to another source, and it is
+    /// spent for every item until a message from it arrives.
     pub fn unreachable(&mut self, source: WorkerId) -> Vec<BlobOutput> {
+        self.down.insert(source);
         let late: Vec<Hash> = self
             .requests()
             .filter(|(_, a)| a.from == source)
@@ -100,6 +109,7 @@ impl<S: Storage> BlobStore<S> {
             .collect();
         if !late.is_empty() {
             for h in &late {
+                self.spend(source, h);
                 self.unask(h, Some(source));
             }
             self.fail(source);
@@ -107,6 +117,85 @@ impl<S: Storage> BlobStore<S> {
         let mut out = Vec::new();
         self.schedule(&mut out);
         out
+    }
+
+    /// The workers a `missing` answer for `hash` names: the pinners, then
+    /// the sources, of the blobs here that use it, other than this one and
+    /// those `keep` refuses, at most [`MISSING_SOURCES`].
+    pub fn named(&self, hash: &Hash, keep: impl Fn(WorkerId) -> bool) -> Vec<WorkerId> {
+        let mut named: Vec<WorkerId> = Vec::new();
+        let blobs: Vec<BlobId> = (self.users(hash).into_iter().map(|(id, _)| id))
+            .chain([BlobId(*hash)])
+            .collect();
+        let pinners = blobs
+            .iter()
+            .flat_map(|id| self.pinners(*id).map(|p| p.worker));
+        let sources = blobs.iter().flat_map(|id| self.sources(*id));
+        for w in pinners.chain(sources) {
+            if named.len() == MISSING_SOURCES {
+                break;
+            }
+            if w != self.id && keep(w) && !named.contains(&w) {
+                named.push(w);
+            }
+        }
+        named
+    }
+
+    /// Takes the workers a `missing` answer for `hash` named as sources of
+    /// the blobs here that pull it.
+    pub(super) fn learn(&mut self, hash: &Hash, named: &[WorkerId]) {
+        let blobs: Vec<BlobId> = (self.users(hash).into_iter().map(|(id, _)| id))
+            .chain([BlobId(*hash)])
+            .filter(|id| self.pulling.contains(id))
+            .collect();
+        let named = &named[..named.len().min(MISSING_SOURCES)];
+        for id in blobs {
+            self.add_sources(id, named);
+        }
+    }
+
+    /// A read begins to wait for `hash`: if it was reported unavailable,
+    /// each of its sources is asked once more, at once, and the item is
+    /// reported again if none has it. A wait that began before the report
+    /// saw it already.
+    pub fn renew(&mut self, hash: &Hash) {
+        let Some(w) = self.wants.get_mut(hash) else {
+            return;
+        };
+        if w.reported {
+            w.reported = false;
+            w.spent.clear();
+            self.lacks.retain(|(_, l), _| l != hash);
+        }
+    }
+
+    /// `source` cannot give `hash` for now.
+    pub(super) fn spend(&mut self, source: WorkerId, hash: &Hash) {
+        if let Some(w) = self.wants.get_mut(hash) {
+            w.spent.insert(source);
+        }
+    }
+
+    /// The sources of the blobs here that pull `hash`, other than this one.
+    fn sources_of(&self, hash: &Hash) -> BTreeSet<WorkerId> {
+        (self.users(hash).into_iter().map(|(id, _)| id))
+            .chain([BlobId(*hash)])
+            .filter(|id| self.pulling.contains(id))
+            .flat_map(|id| self.sources(id).collect::<Vec<_>>())
+            .filter(|&w| w != self.id)
+            .collect()
+    }
+
+    /// Whether every source of `hash` is spent for it, or down, and it was
+    /// not reported so since a source was last asked.
+    fn exhausted(&self, hash: &Hash) -> bool {
+        let want = self.wants.get(hash);
+        if want.is_some_and(|w| w.reported) {
+            return false;
+        }
+        let spent = |s: &WorkerId| want.is_some_and(|w| w.spent.contains(s));
+        (self.sources_of(hash).iter()).all(|s| spent(s) || self.down.contains(s))
     }
 
     /// What a pinned blob needs under `hash`, if it is not stored.
@@ -185,6 +274,7 @@ impl<S: Storage> BlobStore<S> {
     fn corrupt(&mut self, from: WorkerId, hash: Hash, out: &mut Vec<BlobOutput>) {
         out.push(BlobOutput::Event(BlobEvent::Corrupt { from, hash }));
         self.lack(from, hash);
+        self.spend(from, &hash);
         self.unask(&hash, Some(from));
         self.fail(from);
     }
@@ -237,6 +327,7 @@ impl<S: Storage> BlobStore<S> {
         }
         if !late.is_empty() {
             for h in &late {
+                self.spend(from, h);
                 self.unask(h, Some(from));
             }
             self.fail(from);
@@ -297,8 +388,9 @@ impl<S: Storage> BlobStore<S> {
             .map(|&(position, hash)| (true, position, hash))
     }
 
-    /// Reports blobs that became complete, moves on overdue requests, then
-    /// asks sources for wanted items, manifests first, up to the window.
+    /// Reports blobs that became complete, then asks sources for wanted
+    /// items, manifests first, up to the window, and reports each item
+    /// whose every source is spent as unavailable.
     pub(super) fn schedule(&mut self, out: &mut Vec<BlobOutput>) {
         let now = self.ticks;
         let fetched = self.fetched;
@@ -306,16 +398,6 @@ impl<S: Storage> BlobStore<S> {
             .retain(|_, (fetches, ticks)| *fetches > fetched && *ticks > now);
         for id in std::mem::take(&mut self.completed) {
             out.push(BlobOutput::Event(BlobEvent::Complete(id)));
-        }
-        let timeout = self.config.timeout_ticks;
-        let late: Vec<(Hash, WorkerId)> = self
-            .requests()
-            .filter(|(_, a)| now >= a.since.saturating_add(timeout))
-            .map(|(h, a)| (h, a.from))
-            .collect();
-        for (h, from) in late {
-            self.unask(&h, Some(from));
-            self.fail(from);
         }
         if self.asked.len() >= self.config.window {
             return;
@@ -334,9 +416,12 @@ impl<S: Storage> BlobStore<S> {
             && let Some((rank, id)) = first.pop_first()
         {
             let h = rank.2;
-            if !self.asked.contains(&h)
-                && let Some(source) = self.pick(&h, &mut stuck)
-            {
+            let picked = if self.asked.contains(&h) {
+                None
+            } else {
+                self.pick(&h, &mut stuck)
+            };
+            if let Some(source) = picked {
                 self.requests += 1;
                 let w = self.wants.entry(h).or_default();
                 w.asked = Some(Asked {
@@ -346,9 +431,17 @@ impl<S: Storage> BlobStore<S> {
                     overtaken: 0,
                 });
                 w.tried.insert(source);
+                w.reported = false;
                 self.asked.insert(h);
                 self.sources.entry(source).or_default().in_flight += 1;
                 out.push(BlobOutput::Send(source, BlobMessage::Get(h)));
+            } else if !self.asked.contains(&h) && self.exhausted(&h) {
+                // Every source failed it once: report it, and let the
+                // back-offs and rechecks pace the next round of asks.
+                let w = self.wants.entry(h).or_default();
+                w.spent.clear();
+                w.reported = true;
+                out.push(BlobOutput::Event(BlobEvent::Unavailable(h)));
             }
             if !stuck.contains(&id)
                 && let Some(next) = self.next_wanted(id, Some(rank))
@@ -391,8 +484,10 @@ impl<S: Storage> BlobStore<S> {
             }
         }
         let tried = self.wants.get(hash).map(|w| &w.tried);
+        let spent = self.wants.get(hash).map(|w| &w.spent);
         free.into_iter()
             .filter(|&p| !self.lacks.contains_key(&(p, *hash)))
+            .filter(|p| spent.is_none_or(|s| !s.contains(p)))
             .min_by_key(|&p| {
                 let s = self.sources.get(&p).copied().unwrap_or_default();
                 let tried = tried.is_some_and(|t| t.contains(&p));

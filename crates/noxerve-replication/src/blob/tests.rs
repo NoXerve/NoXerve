@@ -9,7 +9,6 @@ const SMALL: u32 = 1024;
 fn config() -> BlobConfig {
     BlobConfig {
         overtaken: 3,
-        timeout_ticks: 10,
         backoff_ticks: 2,
         max_backoff_ticks: 64,
         recheck_fetches: 4,
@@ -21,11 +20,12 @@ fn config() -> BlobConfig {
     }
 }
 
-/// Runs `n` ticks of store `at`, delivering everything after each.
+/// Runs `n` ticks of store `at`, delivering everything after each; a
+/// worker without a store cannot be reached.
 fn run(stores: &mut BTreeMap<WorkerId, BlobStore<MemoryStorage>>, at: WorkerId, n: usize) {
     for _ in 0..n {
         let out = stores.get_mut(&at).unwrap().tick();
-        pump(stores, at, out);
+        pump_lost(stores, at, out);
     }
 }
 
@@ -231,7 +231,14 @@ fn a_replica_pulls_a_blob_and_rejects_corrupt_chunks() {
             bytes: vec![0; 10],
         },
     );
-    assert_eq!(events(&out), vec![BlobEvent::Corrupt { from: 1, hash: h }]);
+    // Its only source is spent for it: it is unavailable for now.
+    assert_eq!(
+        events(&out),
+        vec![
+            BlobEvent::Corrupt { from: 1, hash: h },
+            BlobEvent::Unavailable(h)
+        ]
+    );
     assert!(!b.storage().contains(&h));
     assert_eq!(b.item(&h), ItemState::Want);
     // Deliver honestly from now on.
@@ -241,12 +248,12 @@ fn a_replica_pulls_a_blob_and_rejects_corrupt_chunks() {
 }
 
 #[test]
-fn a_missing_or_silent_source_is_replaced() {
+fn a_missing_or_unreachable_source_is_replaced() {
     let d = data(3_000, 9);
     let mut a = store(1);
     let m = a.put(&d, SMALL, b"w", &[]).unwrap();
     let id = m.id();
-    // Source 3 has nothing; source 4 never answers.
+    // Source 3 has nothing; source 4 cannot be reached.
     let mut stores = BTreeMap::from([(1, a), (3, store(3))]);
     let mut b = store(2);
     b.pin(id, None, b"r", &[1, 3, 4]).unwrap();
@@ -347,14 +354,26 @@ fn a_lacking_source_is_asked_again_after_other_fetches_or_a_view_change() {
     let mut b = store(2);
     b.pin(m.id(), Some(m.clone()), b"r", &[1]).unwrap();
     assert_eq!(sends(&b.tick()), vec![(1, BlobMessage::Get(h))]);
-    let out = b.handle(1, BlobMessage::Missing(h));
+    let out = b.handle(
+        1,
+        BlobMessage::Missing {
+            hash: h,
+            sources: vec![],
+        },
+    );
     assert!(sends(&out).is_empty(), "the only source lacks it");
     for _ in 0..10 {
         assert!(sends(&b.tick()).is_empty(), "not asked again yet");
     }
     assert_eq!(sends(&b.view_changed()), vec![(1, BlobMessage::Get(h))]);
     // Lacking again: asked again after the last resort.
-    b.handle(1, BlobMessage::Missing(h));
+    b.handle(
+        1,
+        BlobMessage::Missing {
+            hash: h,
+            sources: vec![],
+        },
+    );
     let at = (0..100).find(|_| !sends(&b.tick()).is_empty());
     assert_eq!(at, Some(config().recheck_ticks as usize - 1));
 }
@@ -380,7 +399,10 @@ fn a_wrong_manifest_is_refused() {
     );
     assert!(matches!(
         events(&out)[..],
-        [BlobEvent::Corrupt { from: 1, .. }]
+        [
+            BlobEvent::Corrupt { from: 1, .. },
+            BlobEvent::Unavailable(_)
+        ]
     ));
     assert_eq!(b.manifest(m.id()), None);
     let out = b.handle(
@@ -489,18 +511,15 @@ fn chunks_are_fetched_in_order_and_lost_ones_again() {
         })
         .collect();
     assert_eq!(asked, m.chunks()[..2].to_vec());
-    // Progress keeps a slow request alive past its timeout.
-    let timeout = config().timeout_ticks;
+    // No count of ticks moves a request on: a slow source keeps it.
     let s = stores.get_mut(&b).unwrap();
-    for _ in 0..timeout - 1 {
-        s.tick();
-    }
-    s.touch(a, &asked[0]);
-    let out: Vec<_> = (0..timeout - 1).flat_map(|_| s.tick()).collect();
+    let later: Vec<_> = (0..1_000).flat_map(|_| s.tick()).collect();
     assert!(
-        !sends(&out).contains(&(a, BlobMessage::Get(asked[0]))),
-        "a request that made progress is not sent again yet"
+        !sends(&later).contains(&(a, BlobMessage::Get(asked[0]))),
+        "a request was sent again while its source was reachable"
     );
+    // The answers come at last.
+    pump(&mut stores, b, out);
     run(&mut stores, b, 60);
     assert_eq!(stores[&b].read(id).unwrap(), d);
     // A chunk lost from the storage is fetched again.
@@ -621,4 +640,122 @@ proptest::proptest! {
             .collect();
         proptest::prop_assert!(s.storage().hashes().all(|h| used.contains(h)));
     }
+}
+
+/// Delivers every message at once until none is left, as [`pump`]; a
+/// message to a worker without a store is lost, and its sender is told
+/// that the worker cannot be reached, as a closed link tells it.
+fn pump_lost(
+    stores: &mut BTreeMap<WorkerId, BlobStore<MemoryStorage>>,
+    from: WorkerId,
+    out: Vec<BlobOutput>,
+) -> Vec<(WorkerId, BlobEvent)> {
+    let mut queue: Vec<(WorkerId, Vec<BlobOutput>)> = vec![(from, out)];
+    let mut seen = Vec::new();
+    while let Some((at, out)) = queue.pop() {
+        seen.extend(events(&out).into_iter().map(|e| (at, e)));
+        for (to, msg) in sends(&out) {
+            let next = match stores.get_mut(&to) {
+                Some(s) => (to, s.handle(at, msg)),
+                None => (at, stores.get_mut(&at).unwrap().unreachable(to)),
+            };
+            queue.push(next);
+        }
+    }
+    seen
+}
+
+#[test]
+fn replicas_that_name_each_other_end_once_every_source_answered() {
+    // The writer pins a blob on two replicas and is gone before either
+    // holds a chunk. Each replica's `missing` names the other and the
+    // writer: every source is asked once, and the store reports each
+    // item unavailable without a tick passing.
+    let d = data(3 * SMALL as usize, 9);
+    let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
+    let pin = BlobMessage::Pin {
+        blob: m.id(),
+        manifest: Some(m.clone()),
+        holder: b"w".to_vec(),
+        number: PinNumber::default(),
+        sources: vec![1, 2, 3],
+    };
+    let mut stores: BTreeMap<_, _> = [(2, store(2)), (3, store(3))].into();
+    let outs: Vec<_> = (stores.iter_mut())
+        .map(|(&at, s)| (at, s.handle(1, pin.clone())))
+        .collect();
+    let seen: Vec<_> = (outs.into_iter())
+        .flat_map(|(at, out)| pump_lost(&mut stores, at, out))
+        .collect();
+    let unavailable = |at: WorkerId, seen: &[(WorkerId, BlobEvent)]| -> BTreeSet<Hash> {
+        (seen.iter())
+            .filter_map(|(w, e)| match e {
+                BlobEvent::Unavailable(h) if *w == at => Some(*h),
+                _ => None,
+            })
+            .collect()
+    };
+    // Each replica reports the first chunk at once, and each next one as
+    // its schedule reaches it, with no source asked twice.
+    for at in [2, 3] {
+        assert!(unavailable(at, &seen).contains(&m.chunks()[0]), "{seen:?}");
+        let s = &stores[&at];
+        let others = BTreeSet::from([1, 5 - at]);
+        for h in m.chunks() {
+            assert!(s.wants.get(h).is_none_or(|w| w.tried.is_subset(&others)));
+        }
+    }
+    let s = stores.get_mut(&2).unwrap();
+    // Nothing is asked again until the rechecks: the sources lack it.
+    let out = s.tick();
+    assert!(sends(&out).is_empty(), "{:?}", sends(&out));
+    // A new read asks each source once more, and ends the same way.
+    s.renew(&m.chunks()[0]);
+    let out = s.tick();
+    let again = pump_lost(&mut stores, 2, out);
+    assert!(unavailable(2, &again).contains(&m.chunks()[0]), "{again:?}");
+}
+
+#[test]
+fn missing_names_the_answerers_sources_and_pinners() {
+    // A reader asks a replica that does not hold the chunk yet: the
+    // replica names the writer, which pinned it there, and the reader gets
+    // the chunk from the writer.
+    let d = data(SMALL as usize, 10);
+    let mut a = store(1);
+    let m = a.put(&d, SMALL, b"w", &[]).unwrap();
+    let mut b = store(2);
+    let pin = BlobMessage::Pin {
+        blob: m.id(),
+        manifest: Some(m.clone()),
+        holder: b"w".to_vec(),
+        number: PinNumber::default(),
+        sources: vec![2, 3],
+    };
+    b.handle(1, pin);
+    let h = m.chunks()[0];
+    assert_eq!(b.named(&h, |_| true), vec![1, 3]);
+    assert_eq!(b.named(&h, |w| w != 1), vec![3]);
+    let mut stores: BTreeMap<_, _> = [(1, a), (2, b), (4, store(4))].into();
+    let r = stores.get_mut(&4).unwrap();
+    r.pin(m.id(), Some(m.clone()), b"read", &[2]).unwrap();
+    let out = stores.get_mut(&4).unwrap().tick();
+    let seen = pump_lost(&mut stores, 4, out);
+    assert!(seen.contains(&(4, BlobEvent::Complete(m.id()))), "{seen:?}");
+    assert_eq!(stores[&4].read(m.id()).unwrap(), d);
+}
+
+#[test]
+fn a_missing_answer_names_at_most_the_bound() {
+    let d = data(SMALL as usize, 11);
+    let mut b = store(2);
+    let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
+    let many: Vec<WorkerId> = (10..100).collect();
+    b.pin(m.id(), Some(m.clone()), b"h", &many).unwrap();
+    b.scan();
+    let out = b.handle(5, BlobMessage::Get(m.chunks()[0]));
+    let Some((5, BlobMessage::Missing { sources, .. })) = sends(&out).into_iter().next() else {
+        panic!("{out:?}");
+    };
+    assert_eq!(sources.len(), MISSING_SOURCES);
 }
