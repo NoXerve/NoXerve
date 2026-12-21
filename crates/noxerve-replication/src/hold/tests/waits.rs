@@ -172,6 +172,33 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
     assert_eq!(v.named(), None);
 }
 
+/// A member named, which a better-ranked one then takes the place of, was
+/// answered yes: a copy of its older pre-vote that comes late waits
+/// nowhere, and the voter keeps no pre-vote of it older than the newest.
+#[test]
+fn a_late_pre_vote_of_a_member_named_before_a_better_one_waits_nowhere() {
+    let salt = GroupSalt::derive(b"test");
+    let order = succession(&salt, &View::new(0, [10, 20, 30]), b"lead");
+    let mut v = HoldVoter::new().with_ranking(salt, b"lead");
+    let newer = pre_vote(3);
+    let reply = v.vote(order[1], &newer).reply;
+    v.take_pre_vote(order[1], &newer, &reply);
+    assert_eq!(v.named(), Some(order[1]));
+    ask(&mut v, &[order[0]]);
+    assert_eq!(v.named(), Some(order[0]));
+    let late = pre_vote(1);
+    let reply = v.vote(order[1], &late).reply;
+    assert!(matches!(
+        reply,
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Held { .. }),
+            ..
+        }
+    ));
+    v.take_pre_vote(order[1], &late, &reply);
+    assert_eq!(v.kept_round(order[1]), None, "the late copy waits nowhere");
+}
+
 /// A member that ranks before the one named is named at once; one that
 /// ranks after waits.
 #[test]

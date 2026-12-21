@@ -232,10 +232,14 @@ impl HoldVoter {
                     self.waiting.told = Some(*holder);
                 }
             }
-            // A yes names it.
+            // A yes names it. A member named before it, which ranks after
+            // it, was answered yes and is let go of.
             HoldReply::PreVote { refusal: None, .. } => {
                 self.waiting.open.remove(&from);
-                self.waiting.named = Some((from, round, version));
+                let before = self.waiting.named.replace((from, round, version));
+                if let Some((n, r, _)) = before.filter(|&(n, ..)| n != from) {
+                    self.waiting.let_go(n, r);
+                }
             }
             _ => {
                 self.waiting.open.remove(&from);
