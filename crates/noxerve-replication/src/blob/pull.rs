@@ -343,9 +343,10 @@ impl<S: Storage> BlobStore<S> {
                 }
             }
         }
+        // The answer may still come, as answers are served in parallel:
+        // the source is not spent for the item, only asked last.
         if !late.is_empty() {
             for h in &late {
-                self.spend(from, h);
                 self.unask(h, Some(from));
             }
             self.fail(from);

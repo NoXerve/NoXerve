@@ -778,3 +778,66 @@ fn a_request_whose_link_closed_is_asked_again_without_a_failure() {
     pump(&mut stores, 2, out);
     assert_eq!(stores[&2].read(m.id()), Some(d));
 }
+
+/// A source serves requests in parallel, so its answers can come out of
+/// order: one it overtook is asked of another source, and when that one
+/// lacks the item, of the first again, not reported unavailable.
+#[test]
+fn an_overtaken_source_is_asked_again_once_the_others_lack_the_item() {
+    let d = data(8 * SMALL as usize, 4);
+    let mut a = store(1);
+    let m = a.put(&d, SMALL, b"w", &[]).unwrap();
+    let mut b = BlobStore::new(
+        2,
+        BlobConfig {
+            per_source: 8,
+            window: 8,
+            ..config()
+        },
+        MemoryStorage::new(),
+    );
+    b.pin(m.id(), Some(m.clone()), b"r", &[1]).unwrap();
+    let asked: Vec<Hash> = sends(&b.tick())
+        .into_iter()
+        .filter_map(|(_, msg)| match msg {
+            BlobMessage::Get(h) => Some(h),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 8);
+    // Worker 3, which has nothing yet, becomes a source too.
+    b.add_sources(m.id(), &[3]);
+    let item = |h: &Hash| BlobMessage::Item {
+        hash: *h,
+        bytes: a.storage().get(h).unwrap(),
+    };
+    let mut out = Vec::new();
+    for h in &asked[1..4] {
+        out.extend(b.handle(1, item(h)));
+    }
+    // Overtaken: asked of 3, which has not asked for it before.
+    assert!(
+        sends(&out).contains(&(3, BlobMessage::Get(asked[0]))),
+        "{out:?}"
+    );
+    let sources = Vec::new();
+    let missing = BlobMessage::Missing {
+        hash: asked[0],
+        sources,
+    };
+    let out = b.handle(3, missing);
+    assert!(events(&out).is_empty(), "{out:?}");
+    assert!(
+        sends(&out).contains(&(1, BlobMessage::Get(asked[0]))),
+        "{out:?}"
+    );
+    for h in asked[..1].iter().chain(&asked[4..]) {
+        let out = b.handle(1, item(h));
+        assert!(
+            events(&out)
+                .iter()
+                .all(|e| !matches!(e, BlobEvent::Unavailable(_)))
+        );
+    }
+    assert_eq!(b.read(m.id()), Some(d));
+}
