@@ -1,0 +1,94 @@
+//! What the waits model checks of every state it reaches.
+
+use stateright::Property;
+
+use super::*;
+
+impl WaitsModel {
+    pub(super) fn checked(&self) -> Vec<Property<Self>> {
+        vec![
+            // Every step sends a message, or uses up one in flight or a
+            // budget ([`World::left`]): the states form no cycle, and
+            // every run ends where nothing can happen any more. So a
+            // holder comes on every run exactly when every such end has
+            // one, a property of states alone, checked without a search
+            // for cycles. By then every voter knows the holder dead, as a
+            // voter that does not can still learn it.
+            Property::always(
+                "once the holder is dead, a candidate that reaches a quorum leads to a holder",
+                |m: &Self, w: &World| {
+                    w.sent > m.allowance(w)
+                        || !m.some_reaches()
+                        || !Self::holders(w).is_empty()
+                        || !m.is_end(w)
+                },
+            ),
+            Property::always(
+                "the messages stay within the bound",
+                |m: &Self, w: &World| w.sent <= m.allowance(w),
+            ),
+            Property::always(
+                "no pre-vote goes out of a round withdrawn at its voter",
+                |_, w: &World| !w.late_pre_vote,
+            ),
+            Property::always(
+                "a voter counts out of reach on a report only until the candidate hears from it otherwise",
+                |_, w: &World| {
+                    (CANDIDATES.iter().zip(&w.candidates)).all(|(&c, cand)| {
+                        (cand.unreleased().iter()).all(|(&v, &m)| match w.heard.get(&(c, v)) {
+                            Some(None) => true,
+                            Some(Some(named)) => *named == Some(m),
+                            None => false,
+                        })
+                    })
+                },
+            ),
+            Property::always("no two candidates hold at once", |_, w: &World| {
+                Self::holders(w).len() <= 1
+            }),
+            Property::always(
+                "a voter names nobody while another member holds there",
+                |_, w: &World| {
+                    w.voters.iter().all(|v| match (v.named(), v.holding()) {
+                        (Some(n), Some(h)) => h.worker == n,
+                        _ => true,
+                    })
+                },
+            ),
+            Property::always(
+                "a voter names only a candidate that asked to wait",
+                |_, w: &World| {
+                    (VOTERS.iter().zip(&w.voters)).all(|(_, v)| {
+                        v.named().is_none_or(|n| {
+                            v.kept_round(n).is_none_or(|r| !w.probed.contains(&(n, r)))
+                        })
+                    })
+                },
+            ),
+            Property::always(
+                "a voter keeps the newest pre-vote of each candidate",
+                |_, w: &World| {
+                    w.newest.iter().all(|(&(c, v), newest)| {
+                        let v = VOTERS.iter().position(|&x| x == v).expect("a voter");
+                        let kept = w.voters[v].kept_round(c);
+                        kept.is_none_or(|r| r >= newest.round())
+                    })
+                },
+            ),
+            Property::sometimes("an older pre-vote comes late", |_, w: &World| w.came_late),
+            Property::sometimes("a link opens again", |_, w: &World| w.reopened),
+            Property::sometimes("a grant comes late", |_, w: &World| w.came_delayed),
+            Property::sometimes("a candidate holds", |_, w: &World| {
+                !Self::holders(w).is_empty()
+            }),
+            Property::sometimes(
+                "a waiting candidate makes way for a better-ranked claim",
+                |_, w: &World| w.made_way != 0,
+            ),
+            Property::sometimes("20 and 30 make way for each other", |_, w: &World| {
+                // 20 for 30, and 30 for 20.
+                w.made_way & (1 << 5) != 0 && w.made_way & (1 << 7) != 0
+            }),
+        ]
+    }
+}

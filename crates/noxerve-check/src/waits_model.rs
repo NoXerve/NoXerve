@@ -108,8 +108,7 @@
 //! voter is out of reach for a while and then back.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
@@ -118,7 +117,11 @@ use noxerve_replication::hold::{
 };
 use stateright::{Model, Property};
 
+mod laws;
 pub mod links;
+mod seen;
+
+pub use seen::{Count, Longest, Seen};
 
 use crate::hold_model::{Envelope, Msg};
 use crate::{MODEL, ModelKey};
@@ -209,38 +212,6 @@ pub struct World {
     pub late_pre_vote: bool,
 }
 
-/// What one candidate sent: rounds and requests of each kind (pre-vote,
-/// grant, confirm, release), withdrawals, and messages to other members.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Count {
-    /// Rounds begun, by kind.
-    pub rounds: [u8; 4],
-    /// Requests sent, by kind.
-    pub requests: [u8; 4],
-    /// Withdrawals.
-    pub withdraws: u8,
-    /// Messages to other members.
-    pub peers: u8,
-    /// The last round of each kind.
-    last: [Option<RoundId>; 4],
-}
-
-impl Count {
-    fn request(&mut self, r: &HoldRequest) {
-        let k = match r {
-            HoldRequest::PreVote { .. } => 0,
-            HoldRequest::Grant { .. } => 1,
-            HoldRequest::Confirm { .. } => 2,
-            HoldRequest::Release { .. } => 3,
-        };
-        if self.last[k] != Some(r.round()) {
-            self.last[k] = Some(r.round());
-            self.rounds[k] = self.rounds[k].saturating_add(1);
-        }
-        self.requests[k] = self.requests[k].saturating_add(1);
-    }
-}
-
 impl World {
     /// Who holds in its own eyes, with the epoch, and what each voter keeps
     /// and names, on one line.
@@ -313,75 +284,6 @@ pub enum Action {
     /// The candidate hears that the voter is back, over the link that
     /// opened again for a grant that came late or after a missed release.
     Reopened(WorkerId, WorkerId),
-}
-
-/// What a check saw over the states it explored: the states past the
-/// bound, and the most of each count.
-#[derive(Debug, Default)]
-pub struct Seen {
-    /// States in which the members had sent more than their allowance
-    /// ([`WaitsModel::allowance`]):
-    /// the search goes no further from them, so a check that has any is
-    /// incomplete.
-    pub over: AtomicUsize,
-    /// The most messages a run sent.
-    pub sent: AtomicU32,
-    /// Per candidate, the most rounds of each kind: pre-vote, grant,
-    /// confirm, release.
-    pub rounds: [AtomicU8; 4],
-    /// Per candidate, the most requests of each kind.
-    pub requests: [AtomicU8; 4],
-    /// Per candidate, the most withdrawals.
-    pub withdraws: AtomicU8,
-    /// Per candidate, the most messages to other members.
-    pub peers: AtomicU8,
-    /// Per candidate, the most second answers of voters.
-    pub second: AtomicU8,
-    /// What each candidate sent on a run that sent the most, and the
-    /// rounds it was in at its end: which messages make a run long.
-    pub longest: Mutex<Option<Longest>>,
-}
-
-/// A run that sent the most messages, as far as it went.
-#[derive(Clone, Debug)]
-pub struct Longest {
-    /// Messages sent.
-    pub sent: u32,
-    /// What each candidate sent.
-    pub by: [Count; 3],
-    /// Answers of voters to a pre-vote that waited, to each candidate.
-    pub second: [u8; 3],
-    /// The messages in flight at its end.
-    pub in_flight: String,
-}
-
-impl Seen {
-    fn take(&self, w: &World, over: bool) {
-        let max = |a: &AtomicU8, v: u8| a.fetch_max(v, Ordering::Relaxed);
-        if self.sent.fetch_max(w.sent, Ordering::Relaxed) < w.sent {
-            let mut longest = self.longest.lock().expect("not poisoned");
-            if longest.as_ref().is_none_or(|l| l.sent < w.sent) {
-                *longest = Some(Longest {
-                    sent: w.sent,
-                    by: w.by.clone(),
-                    second: w.second,
-                    in_flight: w.in_flight(),
-                });
-            }
-        }
-        if over {
-            self.over.fetch_add(1, Ordering::Relaxed);
-        }
-        for (c, by) in w.by.iter().enumerate() {
-            for k in 0..4 {
-                max(&self.rounds[k], by.rounds[k]);
-                max(&self.requests[k], by.requests[k]);
-            }
-            max(&self.withdraws, by.withdraws);
-            max(&self.peers, by.peers);
-            max(&self.second, w.second[c]);
-        }
-    }
 }
 
 /// The model: which links are up, and how many heartbeats come.
@@ -978,92 +880,5 @@ impl WaitsModel {
                 on_link || late
             });
         }
-    }
-
-    fn checked(&self) -> Vec<Property<Self>> {
-        vec![
-            // Every step sends a message, or uses up one in flight or a
-            // budget ([`World::left`]): the states form no cycle, and
-            // every run ends where nothing can happen any more. So a
-            // holder comes on every run exactly when every such end has
-            // one, a property of states alone, checked without a search
-            // for cycles. By then every voter knows the holder dead, as a
-            // voter that does not can still learn it.
-            Property::always(
-                "once the holder is dead, a candidate that reaches a quorum leads to a holder",
-                |m: &Self, w: &World| {
-                    w.sent > m.allowance(w)
-                        || !m.some_reaches()
-                        || !Self::holders(w).is_empty()
-                        || !m.is_end(w)
-                },
-            ),
-            Property::always(
-                "the messages stay within the bound",
-                |m: &Self, w: &World| w.sent <= m.allowance(w),
-            ),
-            Property::always(
-                "no pre-vote goes out of a round withdrawn at its voter",
-                |_, w: &World| !w.late_pre_vote,
-            ),
-            Property::always(
-                "a voter counts out of reach on a report only until the candidate hears from it otherwise",
-                |_, w: &World| {
-                    (CANDIDATES.iter().zip(&w.candidates)).all(|(&c, cand)| {
-                        (cand.unreleased().iter()).all(|(&v, &m)| match w.heard.get(&(c, v)) {
-                            Some(None) => true,
-                            Some(Some(named)) => *named == Some(m),
-                            None => false,
-                        })
-                    })
-                },
-            ),
-            Property::always("no two candidates hold at once", |_, w: &World| {
-                Self::holders(w).len() <= 1
-            }),
-            Property::always(
-                "a voter names nobody while another member holds there",
-                |_, w: &World| {
-                    w.voters.iter().all(|v| match (v.named(), v.holding()) {
-                        (Some(n), Some(h)) => h.worker == n,
-                        _ => true,
-                    })
-                },
-            ),
-            Property::always(
-                "a voter names only a candidate that asked to wait",
-                |_, w: &World| {
-                    (VOTERS.iter().zip(&w.voters)).all(|(_, v)| {
-                        v.named().is_none_or(|n| {
-                            v.kept_round(n).is_none_or(|r| !w.probed.contains(&(n, r)))
-                        })
-                    })
-                },
-            ),
-            Property::always(
-                "a voter keeps the newest pre-vote of each candidate",
-                |_, w: &World| {
-                    w.newest.iter().all(|(&(c, v), newest)| {
-                        let v = VOTERS.iter().position(|&x| x == v).expect("a voter");
-                        let kept = w.voters[v].kept_round(c);
-                        kept.is_none_or(|r| r >= newest.round())
-                    })
-                },
-            ),
-            Property::sometimes("an older pre-vote comes late", |_, w: &World| w.came_late),
-            Property::sometimes("a link opens again", |_, w: &World| w.reopened),
-            Property::sometimes("a grant comes late", |_, w: &World| w.came_delayed),
-            Property::sometimes("a candidate holds", |_, w: &World| {
-                !Self::holders(w).is_empty()
-            }),
-            Property::sometimes(
-                "a waiting candidate makes way for a better-ranked claim",
-                |_, w: &World| w.made_way != 0,
-            ),
-            Property::sometimes("20 and 30 make way for each other", |_, w: &World| {
-                // 20 for 30, and 30 for 20.
-                w.made_way & (1 << 5) != 0 && w.made_way & (1 << 7) != 0
-            }),
-        ]
     }
 }
