@@ -950,10 +950,6 @@ struct Round {
     /// Voters that named this candidate itself as holder: a handover to it
     /// whose take-over has not come.
     mine: BTreeSet<WorkerId>,
-    /// Voters that named another member as holder in this round, each with
-    /// the newest epoch it keeps: such a voter keeps no older epoch for
-    /// this candidate, now or later, as its epochs only rise.
-    moved: BTreeMap<WorkerId, Stamp>,
     /// The votes among the yes answers, for a certificate.
     votes: Vec<SignedVote>,
 }
@@ -970,7 +966,6 @@ impl Round {
             told_again: BTreeSet::new(),
             held_by: BTreeMap::new(),
             mine: BTreeSet::new(),
-            moved: BTreeMap::new(),
             votes: Vec::new(),
         }
     }
@@ -1731,10 +1726,6 @@ impl HoldCandidate {
             if holder == me && pre_vote {
                 round.mine.insert(from);
             }
-            if holder != me {
-                let moved = round.moved.entry(from).or_default();
-                *moved = (*moved).max(highest);
-            }
             let kept = round.held_by.entry(holder).or_default();
             *kept = (*kept).max(highest);
         }
@@ -2068,10 +2059,7 @@ impl HoldCandidate {
                     // voter that was down missed the release, and keeps
                     // the epoch until it hears it again.
                     State::PreVote { .. }
-                        if claims
-                            && rank < self.rank
-                            && mine > Stamp::default()
-                            && !self.moved_past(mine) =>
+                        if claims && rank < self.rank && mine > Stamp::default() =>
                     {
                         self.stray = self.stray.max(Some(mine));
                         self.fail_attempt(false)
@@ -2086,8 +2074,7 @@ impl HoldCandidate {
                     State::PreVote { .. }
                         if token > Stamp::default()
                             && (self.has_held(token)
-                                || self.let_go.is_some_and(|g| token <= g))
-                            && !self.moved_past(self.release_token(token)) =>
+                                || self.let_go.is_some_and(|g| token <= g)) =>
                     {
                         if claims {
                             self.claims.insert(from, (rank, version, incarnation));
