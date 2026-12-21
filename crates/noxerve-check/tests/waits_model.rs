@@ -663,7 +663,7 @@ fn a_missed_release_with_no_path() {
     let m = missed_without_a_path();
     // 10 reaches voters 2 and 3, 20 voters 1 and 2, 30 every voter, and
     // the candidates one another, both ways.
-    assert_eq!(m.reach(), 0b111_111_111_111_011_110);
+    assert_eq!(m.reach(), 0b111_111_111_011_110);
     sampled(&m, &[], 6);
 }
 
