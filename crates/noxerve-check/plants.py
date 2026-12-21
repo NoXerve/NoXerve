@@ -387,6 +387,7 @@ PLANTS = {
 # By name: the model that finds the bug, as the test target of
 # noxerve-check whose ignored test `a_planted_bug_is_found` finds it.
 MODELS = {
+    "counts-an-older-back-as-kept": "waits_model",
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
     "makes-way-only-for-fresh": "waits_model",

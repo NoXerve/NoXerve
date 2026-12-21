@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use noxerve_placement::WorkerId;
 
-use super::{BOUND, CANDIDATES, VOTERS, WaitsModel};
+use super::{CANDIDATES, VOTERS, WaitsModel};
 
 /// Every member that sends or relays hold messages.
 const MEMBERS: [WorkerId; 6] = [
@@ -50,7 +50,7 @@ impl WaitsModel {
             seen: Default::default(),
             prune: true,
             counts: true,
-            cut: BOUND,
+            cut: 0,
         }
     }
 

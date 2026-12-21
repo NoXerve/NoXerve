@@ -63,7 +63,7 @@
 //!   property is that every such end has a holder: a property of states,
 //!   which the search checks as it goes, without keeping the graph that a
 //!   search for cycles needs;
-//! - always: the members send at most [`BOUND`] messages in a run;
+//! - always: the members send at most the allowance ([`WaitsModel::allowance`]) messages in a run;
 //! - always: no two candidates hold at once;
 //! - always: a voter names nobody while another member holds there;
 //! - always: a voter names only a candidate that asked to wait, never one
@@ -125,13 +125,14 @@ pub const CANDIDATES: [WorkerId; 3] = [10, 20, 30];
 /// The voters.
 pub const VOTERS: [WorkerId; 3] = [1, 2, 3];
 
-/// The messages that the members may send in a run, of every kind. Each
-/// candidate asks each voter it reaches for its pre-vote, withdraws it and
-/// asks once more when a heartbeat or membership's word lets it, and asks
-/// for the grant once; each voter answers every request and names at most
-/// one waiter per candidate; and candidates tell each other they are
-/// back. Counted generously: 3 candidates × 3 voters × 8.
-pub const BOUND: u32 = 150;
+/// The messages that the members may send for each event of a run
+/// ([`WaitsModel::allowance`]): after an event, each of the 3 candidates
+/// may make one attempt more. An attempt sends at most 27 messages: a
+/// pre-vote round of 3 requests, 3 answers, 3 second answers of voters it
+/// waited at and 3 withdrawals; a grant round of 3 requests and 3 answers;
+/// a release round of 3 and 3; a `back` to each of the 2 other candidates;
+/// and one take-over. 3 × 27 = 81.
+pub const PER_EVENT: u32 = 81;
 
 /// A state of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -185,6 +186,9 @@ pub struct World {
     /// Links that opened again for a grant that came late, by candidate
     /// and voter, which the candidate has not heard of yet.
     opened: BTreeSet<(WorkerId, WorkerId)>,
+    /// Holds taken so far: each time a candidate came to hold that did not
+    /// hold before.
+    pub holds: u8,
     /// Whether a grant held back came.
     pub came_delayed: bool,
     /// A candidate sent a voter a pre-vote of a round that it had withdrawn
@@ -302,7 +306,8 @@ pub enum Action {
 /// bound, and the most of each count.
 #[derive(Debug, Default)]
 pub struct Seen {
-    /// States in which the members had sent more than [`BOUND`] messages:
+    /// States in which the members had sent more than their allowance
+    /// ([`WaitsModel::allowance`]):
     /// the search goes no further from them, so a check that has any is
     /// incomplete.
     pub over: AtomicUsize,
@@ -338,7 +343,7 @@ pub struct Longest {
 }
 
 impl Seen {
-    fn take(&self, w: &World) {
+    fn take(&self, w: &World, over: bool) {
         let max = |a: &AtomicU8, v: u8| a.fetch_max(v, Ordering::Relaxed);
         if self.sent.fetch_max(w.sent, Ordering::Relaxed) < w.sent {
             let mut longest = self.longest.lock().expect("not poisoned");
@@ -351,7 +356,7 @@ impl Seen {
                 });
             }
         }
-        if w.sent > BOUND {
+        if over {
             self.over.fetch_add(1, Ordering::Relaxed);
         }
         for (c, by) in w.by.iter().enumerate() {
@@ -398,8 +403,9 @@ pub struct WaitsModel {
     /// only in those counts end in the same state: the check then shows
     /// the most messages a run sent, and not their kinds.
     pub counts: bool,
-    /// A run stops once the members sent more than this many messages:
-    /// [`BOUND`], unless a check measures how far runs go.
+    /// A run stops once the members sent more than their allowance
+    /// ([`WaitsModel::allowance`]), or, if not 0, more than this many
+    /// messages, to measure how far runs go.
     pub cut: u32,
 }
 
@@ -408,6 +414,36 @@ impl WaitsModel {
         HoldConfig::new(VOTERS)
             .expect("three voters")
             .with_scheme(MODEL)
+    }
+
+    /// The events of the run so far: holds taken, voters that learnt the
+    /// holder dead, faults used of each budget, and heartbeats. Each is
+    /// bounded per run: the budgets and heartbeats by the model, the
+    /// deaths by the voters, and the holds as a holder hands over only to a
+    /// better-ranked claim, of 3 ranks that turn at most
+    /// [`WaitsModel::reranks`] times. A heartbeat counts only because the
+    /// model gives a bounded number of them; unbounded, a run that sent at
+    /// most [`PER_EVENT`] messages per heartbeat would pass for ever.
+    pub fn events(&self, w: &World) -> u32 {
+        let used = |budget: u8, left: u8| u32::from(budget - left);
+        let beats: u32 = w.beats.iter().map(|&b| used(self.beats, b)).sum();
+        u32::from(w.holds)
+            + w.knows.len() as u32
+            + used(self.reranks, w.reranks)
+            + used(self.misses, w.misses)
+            + used(self.probes, w.probes)
+            + used(self.lates, w.lates)
+            + used(self.reopens, w.reopens)
+            + used(self.delays, w.delays)
+            + beats
+    }
+
+    /// The messages that the members may have sent by `w`: [`PER_EVENT`]
+    /// for the start and for each event ([`events`](Self::events)). A run
+    /// that sends more without an event, as one that goes round for ever,
+    /// fails.
+    pub fn allowance(&self, w: &World) -> u32 {
+        PER_EVENT * (1 + self.events(w))
     }
 
     /// The candidates that hold the hold in their own eyes.
@@ -598,7 +634,8 @@ impl World {
     /// and held back, the older pre-votes that may still come, the voters
     /// that may still learn the holder dead, and every budget. Each step
     /// sends a message or makes this smaller, and the messages sent are
-    /// bounded ([`BOUND`]): no run goes on for ever.
+    /// bounded by their allowance ([`WaitsModel::allowance`]): no run goes
+    /// on for ever.
     fn left(&self) -> usize {
         let queued: usize = self.links.values().map(VecDeque::len).sum();
         let beats: usize = self.beats.iter().map(|&b| usize::from(b)).sum();
@@ -650,6 +687,7 @@ impl Model for WaitsModel {
             reopened: false,
             delayed: BTreeMap::new(),
             opened: BTreeSet::new(),
+            holds: 0,
             delays: self.delays,
             came_delayed: false,
             late_pre_vote: false,
@@ -664,7 +702,7 @@ impl Model for WaitsModel {
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
-        self.seen.take(w);
+        self.seen.take(w, w.sent > self.allowance(w));
         self.enabled(w, actions);
     }
 
@@ -682,7 +720,11 @@ impl WaitsModel {
     /// goes no further: the property says so, and the check counts it as
     /// incomplete.
     fn enabled(&self, w: &World, actions: &mut Vec<Action>) {
-        if w.sent > self.cut {
+        let cut = match self.cut {
+            0 => self.allowance(w),
+            cut => cut,
+        };
+        if w.sent > cut {
             return;
         }
         actions.extend(w.links.keys().map(|&(from, to)| Action::Deliver(from, to)));
@@ -838,6 +880,10 @@ impl WaitsModel {
                 Self::outputs(&mut w, c, out);
             }
         }
+        let held = Self::holders(before);
+        if Self::holders(&w).iter().any(|h| !held.contains(h)) {
+            w.holds = w.holds.saturating_add(1);
+        }
         assert!(
             w.sent > before.sent || (w.sent == before.sent && w.left() < before.left()),
             "{action:?} neither sent a message nor used one up"
@@ -902,15 +948,16 @@ impl WaitsModel {
             Property::always(
                 "once the holder is dead, a candidate that reaches a quorum leads to a holder",
                 |m: &Self, w: &World| {
-                    w.sent > BOUND
+                    w.sent > m.allowance(w)
                         || !m.some_reaches()
                         || !Self::holders(w).is_empty()
                         || !m.is_end(w)
                 },
             ),
-            Property::always("the messages stay within the bound", |_, w: &World| {
-                w.sent <= BOUND
-            }),
+            Property::always(
+                "the messages stay within the bound",
+                |m: &Self, w: &World| w.sent <= m.allowance(w),
+            ),
             Property::always(
                 "no pre-vote goes out of a round withdrawn at its voter",
                 |_, w: &World| !w.late_pre_vote,

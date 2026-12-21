@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use noxerve_check::waits_model::{BOUND, Seen, WaitsModel, World};
+use noxerve_check::waits_model::{Seen, WaitsModel, World};
 use stateright::report::{ReportData, ReportDiscovery, Reporter};
 use stateright::{Checker, HasDiscoveries, Model, Path, UniformChooser};
 
@@ -128,7 +128,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
     // A walk that measures keeps the path of its longest run.
     let longest = Arc::new(Mutex::new(None::<Path<World, _>>));
     let mut checker = m.clone().checker().threads(threads());
-    if m.cut > BOUND {
+    if m.cut > 0 {
         let keep = longest.clone();
         checker = checker.visitor(move |p: Path<World, _>| {
             let mut keep = keep.lock().unwrap();
@@ -143,7 +143,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
     let c = checker
         .target_state_count(states)
         .target_max_depth(10 * m.cut as usize)
-        .finish_when(match m.cut > BOUND {
+        .finish_when(match m.cut > 0 {
             // Past the bound fails at once: what else fails ends the walk.
             true => HasDiscoveries::AnyOf([HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN].into()),
             false => HasDiscoveries::AnyFailures,
@@ -160,7 +160,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
         c.state_count(),
         start.elapsed(),
     );
-    if m.cut > BOUND {
+    if m.cut > 0 {
         eprintln!("measured only: runs went up to {most} messages");
         if let Some(p) = longest.lock().unwrap().take()
             && std::env::var("WAITS_TRACE").is_ok_and(|v| !v.is_empty())
@@ -178,7 +178,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
         return;
     }
     failures(&m, &c);
-    assert_eq!(over, 0, "{over} states past the bound of {BOUND} messages");
+    assert_eq!(over, 0, "{over} states past their allowance of messages");
 }
 
 /// Fails on the counterexample of any property that must always hold.
@@ -272,7 +272,7 @@ fn search(m: &WaitsModel, sometimes: &[&'static str], limit: Option<Duration>) -
     failures(&m, &c);
     assert_eq!(
         over, 0,
-        "{over} states past the bound of {BOUND} messages: the search stopped there, and the check is incomplete"
+        "{over} states past their allowance of messages: the search stopped there, and the check is incomplete"
     );
     if limit.is_some_and(|limit| start.elapsed() >= limit) {
         eprintln!(
@@ -688,6 +688,10 @@ fn missed_without_a_path() -> WaitsModel {
 ///   a voter out of reach for good, and nobody gets the hold;
 /// - `withdrawn-pre-vote-waits`: a late pre-vote of a round that the
 ///   candidate withdrew waits at the voter all the same;
+/// - `counts-an-older-back-as-kept`: a candidate that a `back` named an
+///   older epoch to releases the epoch it asked for, though it claimed a
+///   hold whose handover brings it: with no path to a voter, its releases
+///   go round for ever, and the run passes its allowance of messages;
 /// - `answers-no-later-claim`: a candidate that told a member of an epoch
 ///   kept for it does not answer that member's own claim, and the member
 ///   keeps a newer epoch that a grant held back gave it.
@@ -703,6 +707,8 @@ fn a_planted_bug_is_found() {
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
         "answers-no-later-claim" => (delayed_through_relays(), HOLDER),
+        // Its run-away fails the allowance of messages, not only a holder.
+        "counts-an-older-back-as-kept" => (missed_without_a_path(), BOUNDED),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
     };
