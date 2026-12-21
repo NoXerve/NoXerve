@@ -56,6 +56,10 @@ pub struct Seen {
     /// The most messages a run sent per event and the start
     /// ([`WaitsModel::events`](super::WaitsModel::events)), in hundredths.
     pub per_event: AtomicU32,
+    /// The most attempts (pre-vote rounds) of all candidates a run made
+    /// per event and the start, in hundredths: the bound allows each
+    /// candidate one attempt per event.
+    pub attempts: AtomicU32,
     /// Per candidate, the most rounds of each kind: pre-vote, grant,
     /// confirm, release.
     pub rounds: [AtomicU8; 4],
@@ -92,6 +96,8 @@ impl Seen {
             self.to_holder.fetch_max(w.sent, Ordering::Relaxed);
         }
         (self.per_event).fetch_max(w.sent * 100 / (1 + events), Ordering::Relaxed);
+        let attempts: u32 = w.by.iter().map(|b| u32::from(b.rounds[0])).sum();
+        (self.attempts).fetch_max(attempts * 100 / (1 + events), Ordering::Relaxed);
         if self.sent.fetch_max(w.sent, Ordering::Relaxed) < w.sent {
             let mut longest = self.longest.lock().expect("not poisoned");
             if longest.as_ref().is_none_or(|l| l.sent < w.sent) {
