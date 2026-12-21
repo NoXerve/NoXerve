@@ -85,8 +85,9 @@ pub(super) enum Plant {
     /// A pinned voter stands on the set its worker held on or was shown a
     /// certificate of, also one that grew since, and refuses its own pin.
     PinnedStandsOnShown,
-    /// A voter pinned to a first set of another lineage answers a move's
-    /// `look` with `ready`, and the move goes into a set of its name.
+    /// A voter pinned to a set of another lineage, first or moved to,
+    /// answers a move's `look` with `ready`, and the move goes into a set
+    /// of its members.
     MovesIntoAHeldName,
 }
 

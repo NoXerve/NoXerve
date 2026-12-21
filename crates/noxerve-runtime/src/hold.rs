@@ -192,6 +192,7 @@ use tokio::sync::{Notify, broadcast};
 use self::calls::{Calls, Waiting};
 pub(crate) use self::desk::NamedSet;
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
+use self::split::Elsewhere;
 use crate::machines::pins::{PinnedSet, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::storage::StoragePath;
@@ -2453,13 +2454,24 @@ impl HoldRt {
                     .as_ref()
                     .is_some_and(|m| m.from() == asked && m.to().contains(&from));
                 match looked {
-                    true => self.look_refused(mesh, &mut st, from, set),
+                    true => self.look_refused(mesh, &mut st, from, Elsewhere::First(set)),
                     false => self.adopt(mesh, &mut st, from, set, &asked),
                 }
             }
             HoldMessage::Moved(chain) => {
                 if let Some(chain) = chain_from_wire(chain) {
-                    self.named_moves(mesh, &mut self.lock(), from, chain);
+                    let mut st = self.lock();
+                    // Moves of another lineage, from a voter of the set a
+                    // move of this worker's goes to.
+                    let looked = st.mover.as_ref().is_some_and(|m| {
+                        let through =
+                            |s: &[WorkerId]| chain.iter().any(|c| c.from == s || c.to == s);
+                        m.to().contains(&from) && !through(m.from())
+                    });
+                    match looked {
+                        true => self.look_refused(mesh, &mut st, from, Elsewhere::Moved(chain)),
+                        false => self.named_moves(mesh, &mut st, from, chain),
+                    }
                 }
             }
             HoldMessage::Move(request) => {
@@ -2778,22 +2790,18 @@ impl HoldRt {
             // Pinned to a first set of another lineage, it takes no part,
             // and names its set: the mover knows one more set in use.
             if let MoveRequest::Look { from: set } = &request
-                && let Some(pin) = rt.desk.looks_elsewhere(set)
+                && let Some(elsewhere) = rt.desk.looks_elsewhere(set)
             {
-                let asked = set.clone();
-                match from == rt.me {
-                    true => rt.look_refused(&mesh, &mut rt.lock(), rt.me, pin),
-                    false => {
-                        let placed = Vec::new();
-                        let message = HoldMessage::Voters {
-                            set: pin,
-                            asked,
-                            placed,
-                        };
-                        rt.send(&mesh, from, message);
-                    }
-                }
-                return;
+                let message = match (from == rt.me, elsewhere) {
+                    (true, e) => return rt.look_refused(&mesh, &mut rt.lock(), rt.me, e),
+                    (false, Elsewhere::First(pin)) => HoldMessage::Voters {
+                        set: pin,
+                        asked: set.clone(),
+                        placed: Vec::new(),
+                    },
+                    (false, Elsewhere::Moved(chain)) => HoldMessage::Moved(chain_to_wire(&chain)),
+                };
+                return rt.send(&mesh, from, message);
             }
             if let MoveRequest::Look { from: set } = &request {
                 rt.waits(from, |w| w.look = Some(request.clone()));

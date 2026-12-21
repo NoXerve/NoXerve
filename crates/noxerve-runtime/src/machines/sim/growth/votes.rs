@@ -19,6 +19,8 @@ type Refusal = (BTreeSet<WorkerId>, Option<Vec<WorkerId>>);
 
 mod end;
 mod in_use;
+#[cfg(test)]
+mod lineages;
 
 /// What a voter keeps across restarts, what its worker's candidate knows in
 /// one start, and what the run saw of it.
@@ -60,6 +62,9 @@ pub(in crate::machines::sim) struct Vote {
     since: BTreeSet<Vec<WorkerId>>,
     /// The sets voters answered it moves grew from, in this start.
     grew: BTreeSet<Vec<WorkerId>>,
+    /// The sets that moves of another lineage than its own grew from, which
+    /// voters answered a move of its with, in this start.
+    lineages: BTreeSet<Vec<WorkerId>>,
     /// The sets it held on, each with the first sets it knew in use then.
     knowing: Vec<(Vec<WorkerId>, Vec<Vec<WorkerId>>)>,
     /// The set it held on, or that a holder showed it a certificate of.
@@ -756,20 +761,24 @@ impl Bus {
             }
         }
         grown.sort_unstable();
-        // A voter pinned to a first set of another lineage answers `look`
-        // with its set, which the mover knows in use from then on.
+        // A voter pinned to a set of another lineage answers `look` with
+        // its first set, which the mover counts as a pin of it, or with its
+        // moves, which show the mover that lineage in use beside its own.
         let other = |m: &WorkerId| {
             let x = &self.workers[m];
-            let first = x.chosen.as_ref().filter(|_| x.vote.from.is_none() && x.up);
-            let other = first.filter(|own| !Pins::on_lineage(own, &set));
-            other
-                .filter(|_| self.plant != Plant::MovesIntoAHeldName)
-                .cloned()
+            let own = x.chosen.as_ref().filter(|_| x.up)?;
+            let passed = x.vote.from.iter().chain([own]).map(Vec::as_slice);
+            let other = !Pins::on_lineage(own, passed, &set);
+            let planted = self.plant == Plant::MovesIntoAHeldName;
+            (other && !planted).then(|| (own.clone(), x.vote.from.clone()))
         };
         let named: Vec<_> = grown.iter().filter_map(|m| Some((other(m)?, *m))).collect();
         let w = self.workers.get_mut(&id).expect("a worker");
-        for (own, m) in &named {
-            w.vote.named_by.entry(own.clone()).or_default().insert(*m);
+        for ((own, grew), m) in &named {
+            match grew {
+                None => w.vote.named_by.entry(own.clone()).or_default().insert(*m),
+                Some(grew) => w.vote.lineages.insert(grew.clone()),
+            };
         }
         let on = |m: &&WorkerId| {
             let x = &self.workers[*m];
