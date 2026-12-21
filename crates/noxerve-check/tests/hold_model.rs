@@ -40,11 +40,45 @@ fn trace(m: &HoldModel, path: Path<World, noxerve_check::hold_model::Action>) ->
 fn the_hold_is_safe_and_live() {
     let m = HoldModel::new(CALM_BY, faults());
     let start = Instant::now();
-    // Depth first: it keeps the path it is on, not a whole level of states,
-    // and stays within a runner's memory with waiting voters.
-    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
+    // With voters that keep waiting pre-votes, a search of four faults
+    // outgrows a runner's memory (over 15 GB). `HOLD_SEARCH_LIMIT=<minutes>`
+    // (the nightly run) searches depth first within that limit, and a
+    // search that stops there says "incomplete"; every run samples it by
+    // seeded random walks, which find bugs and pass nothing.
+    let limit = std::env::var("HOLD_SEARCH_LIMIT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse::<f64>().expect("HOLD_SEARCH_LIMIT is minutes"));
+    let checker = m.clone().checker().threads(threads());
+    match limit {
+        Some(minutes) => {
+            let limit = std::time::Duration::from_secs_f64(minutes * 60.0);
+            let c = checker.timeout(limit).spawn_dfs().join();
+            let what = match start.elapsed() >= limit {
+                true => "incomplete: a sample, not a search",
+                false => "a search",
+            };
+            safe_and_live(&m, &c, what, start);
+        }
+        None => {
+            let c = checker
+                .target_state_count(20_000_000)
+                .spawn_simulation(11, stateright::UniformChooser)
+                .join();
+            safe_and_live(
+                &m,
+                &c,
+                "a sample, not a search: random walks from seed 11",
+                start,
+            );
+        }
+    }
+}
+
+/// The verdict of [`the_hold_is_safe_and_live`] on what `c` explored.
+fn safe_and_live(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: Instant) {
     eprintln!(
-        "hold model, {} faults: {} states ({} unique), depth {}, {:.1?}",
+        "hold model, {} faults, {what}: {} states ({} unique), depth {}, {:.1?}",
         m.faults,
         c.state_count(),
         c.unique_state_count(),
@@ -66,7 +100,7 @@ fn the_hold_is_safe_and_live() {
     .filter_map(|name| Some((name, c.discovery(name)?)))
     .collect();
     for (name, path) in &failed {
-        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+        eprintln!("{name}: counterexample\n{}", trace(m, path.clone()));
     }
     let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
     assert!(names.is_empty(), "counterexamples: {names:?}");

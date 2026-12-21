@@ -100,6 +100,9 @@ jobs:
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "4"
+          # Each night the largest check is searched depth first for 15
+          # minutes; every run samples it by random walks.
+          HOLD_SEARCH_LIMIT: ${{ github.event_name == 'schedule' && '15' || '' }}
         # One check at a time, each under a memory and a time limit, as
         # the waits model's below.
         run: |
