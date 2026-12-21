@@ -29,7 +29,7 @@ on:
         default: ""
       waits_limit:
         description: How long each check of the waits model may take
-        default: 15m
+        default: 30m
       waits_checks:
         description: The checks of the waits model to run, if not all
         default: ""
@@ -42,6 +42,12 @@ on:
       waits_plants:
         description: Run the waits checks once with each of these plants, to see which rule makes their searches large
         default: ""
+      waits_search:
+        description: Minutes for each full search of the waits checks too large to end on every run, as the nightly run takes; empty for random walks alone
+        default: ""
+      waits_walks:
+        description: States that the random walks of each such check visit
+        default: "20000000"
       waits_commits:
         description: Run the waits checks on the crates of each of these commits instead, to see which change made their searches large
         default: ""
@@ -64,7 +70,8 @@ jobs:
     if: ${{ !inputs.repeat }}
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The waits model's nightly searches take up to 15 minutes each.
+    timeout-minutes: ${{ matrix.check == 'waits model' && 240 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -107,7 +114,13 @@ jobs:
         if: ${{ matrix.check == 'waits model' }}
         env:
           NOXERVE_WAITS: all
-          WAITS_LIMIT: ${{ inputs.waits_limit }}
+          # Each night, the checks too large to end on every run are
+          # searched in full for 15 minutes each, and say "incomplete" with
+          # their count of states when they stop there; every run samples
+          # them by random walks.
+          WAITS_SEARCH_LIMIT: ${{ github.event_name == 'schedule' && '15' || inputs.waits_search }}
+          WAITS_WALK_STATES: ${{ inputs.waits_walks || '20000000' }}
+          WAITS_LIMIT: ${{ github.event_name == 'schedule' && '40m' || inputs.waits_limit }}
           WAITS_CHECKS: ${{ inputs.waits_checks }}
           WAITS_MOST: ${{ inputs.waits_most }}
           WAITS_COUNTS: ${{ inputs.waits_counts }}
@@ -131,7 +144,7 @@ jobs:
             for check in $WAITS_CHECKS; do
               echo "::group::$check ($commit)"
               start=$(date +%s)
-              (ulimit -v 12000000
+              (ulimit -v 15000000
                timeout "${WAITS_LIMIT:-15m}" cargo test -q --release --locked -p noxerve-check --test waits_model -- \
                  --exact "$check" --nocapture --test-threads=1) || echo "$check failed: $?"
               echo "$check ($commit): $(( $(date +%s) - start )) s"
@@ -149,7 +162,7 @@ jobs:
               [[ -z ${WAITS_CHECKS:-} || " $WAITS_CHECKS " == *" $check "* ]] || continue
               echo "::group::$check ($plant)"
               start=$(date +%s)
-              (ulimit -v 12000000
+              (ulimit -v 15000000
                timeout "${WAITS_LIMIT:-15m}" cargo test --release --locked -p noxerve-check --test waits_model -- \
                  --exact "$check" --nocapture --test-threads=1) || { echo "$check failed: $?"; failed=1; }
               echo "$check: $(( $(date +%s) - start )) s"

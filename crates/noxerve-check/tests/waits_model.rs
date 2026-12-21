@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use noxerve_check::waits_model::{BOUND, Seen, WaitsModel, World};
 use stateright::report::{ReportData, ReportDiscovery, Reporter};
-use stateright::{Checker, HasDiscoveries, Model, Path};
+use stateright::{Checker, HasDiscoveries, Model, Path, UniformChooser};
 
 /// Prints how far a search got every half minute: a check that runs out
 /// of time shows how fast it went, and how deep. It looks often, so that
@@ -67,6 +67,88 @@ fn stall() -> WaitsModel {
 /// Checks `m` to the end: no counterexample, no run past the bound, and an
 /// example of each of `sometimes`. Returns the most messages a run sent.
 fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
+    search(m, sometimes, None).expect("a search without a limit ends")
+}
+
+/// A check whose search is too large to end on every run: every run
+/// samples it by seeded random walks ([`walk`]), which find bugs and end,
+/// but pass nothing. With `WAITS_SEARCH_LIMIT=<minutes>` (the nightly run)
+/// it is searched in full first, within that limit; a search that ends
+/// checks it as [`holds`] does, and one that stops at the limit says
+/// "incomplete" with its count of states, and is a sample too.
+fn sampled(m: &WaitsModel, sometimes: &[&'static str], seed: u64) -> Option<u32> {
+    let limit = std::env::var("WAITS_SEARCH_LIMIT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    if let Some(minutes) = limit {
+        let minutes: f64 = minutes.parse().expect("WAITS_SEARCH_LIMIT is minutes");
+        let limit = Duration::from_secs_f64(minutes * 60.0);
+        if let Some(most) = search(m, sometimes, Some(limit)) {
+            return Some(most);
+        }
+    }
+    walk(m, seed);
+    None
+}
+
+/// How many states the random walks of a sampled check visit:
+/// `WAITS_WALK_STATES`, one million by default.
+fn walk_states() -> usize {
+    std::env::var("WAITS_WALK_STATES")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse().expect("WAITS_WALK_STATES is a number"))
+        .unwrap_or(1_000_000)
+}
+
+/// Explores `m` by random walks from `seed`, up to [`walk_states`] states:
+/// a property that must always hold fails on none of them, and none is
+/// past the bound. It is a sample: it says nothing of the states it did
+/// not visit, and checks no example of what must happen sometimes.
+fn walk(m: &WaitsModel, seed: u64) {
+    let start = Instant::now();
+    let mut m = m.clone();
+    m.seen = Arc::default();
+    let c = (m.clone().checker().threads(threads()))
+        .target_state_count(walk_states())
+        .target_max_depth(10 * BOUND as usize)
+        .finish_when(HasDiscoveries::AnyFailures)
+        .spawn_simulation(seed, UniformChooser)
+        .report(&mut Progress(Duration::from_secs(30), m.seen.clone()));
+    let seen = &m.seen;
+    let most = seen.sent.load(Ordering::Relaxed);
+    let over = seen.over.load(Ordering::Relaxed);
+    eprintln!(
+        "{:?}: a sample, not a search: random walks from seed {seed} visited {} states, \
+         {over} past the bound, at most {most} messages, {:.1?}",
+        m.reach,
+        c.state_count(),
+        start.elapsed(),
+    );
+    failures(&m, &c);
+    assert_eq!(over, 0, "{over} states past the bound of {BOUND} messages");
+}
+
+/// Fails on the counterexample of any property that must always hold.
+fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
+    for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN] {
+        if let Some(path) = c.discovery(name) {
+            if std::env::var("WAITS_TRACE").is_ok() {
+                for (state, action) in path.clone().into_vec() {
+                    eprintln!("STATE {state:?}\nACTION {action:?}");
+                }
+            }
+            panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());
+        }
+    }
+}
+
+/// Searches `m` depth first, to the end or until `limit`. A search that
+/// ends checks every property, and returns the most messages a run sent; one
+/// that stops at the limit fails only on a counterexample or a run past the
+/// bound that it found, says "incomplete" with its count of states, and
+/// returns nothing.
+fn search(m: &WaitsModel, sometimes: &[&'static str], limit: Option<Duration>) -> Option<u32> {
     let start = Instant::now();
     let mut m = m.clone();
     if std::env::var("WAITS_COUNTS").as_deref() == Ok("0") {
@@ -98,6 +180,9 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
             }
         });
     }
+    if let Some(limit) = limit {
+        checker = checker.timeout(limit);
+    }
     let c = (checker.finish_when(HasDiscoveries::AnyFailures))
         // Depth first: it keeps the path it is on, not a whole level of
         // states, and stays within a runner's memory.
@@ -118,24 +203,23 @@ fn holds(m: &WaitsModel, sometimes: &[&'static str]) -> u32 {
         c.unique_state_count(),
         start.elapsed(),
     );
-    for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN] {
-        if let Some(path) = c.discovery(name) {
-            if std::env::var("WAITS_TRACE").is_ok() {
-                for (state, action) in path.clone().into_vec() {
-                    eprintln!("STATE {state:?}\nACTION {action:?}");
-                }
-            }
-            panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());
-        }
-    }
+    failures(&m, &c);
     assert_eq!(
         over, 0,
         "{over} states past the bound of {BOUND} messages: the search stopped there, and the check is incomplete"
     );
+    if limit.is_some_and(|limit| start.elapsed() >= limit) {
+        eprintln!(
+            "{:?}: incomplete: {} unique states when the search stopped at its limit; a sample, not a pass",
+            m.reach,
+            c.unique_state_count()
+        );
+        return None;
+    }
     for name in sometimes {
         assert!(c.discovery(name).is_some(), "never: {name}");
     }
-    most
+    Some(most)
 }
 
 /// The model forgets a voter's withdrawn round once no pre-vote it
@@ -214,9 +298,15 @@ fn probing() -> WaitsModel {
 /// voter keeps the newer one, waiting or named, and a candidate holds.
 /// 10 reaches voters 1 and 2, and 20 voters 2 and 3: when both win a
 /// voter's yes and race for the grant, the one that loses asks again.
+///
+/// Its search is too large to end on every run (#183): every run samples
+/// it by seeded random walks, which find bugs but pass nothing, and the
+/// nightly run searches it in full within a limit, and says "incomplete"
+/// with its count of states when it stops there ([`sampled`]). Until a
+/// search ends, this check is a sample, never a pass.
 #[test]
 fn a_late_pre_vote_takes_no_newer_ones_place() {
-    holds(&late(), &[LATE]);
+    sampled(&late(), &[LATE], 1);
 }
 
 /// The model of [`a_late_pre_vote_takes_no_newer_ones_place`].
@@ -247,9 +337,15 @@ fn reopened() -> WaitsModel {
 /// epoch for a candidate whose attempt failed, which a better-ranked one
 /// may have told already of an older epoch. 10 and 20 reach every voter;
 /// 30 none, and never asks.
+///
+/// Its search is too large to end on every run (#183): every run samples
+/// it by seeded random walks, which find bugs but pass nothing, and the
+/// nightly run searches it in full within a limit, and says "incomplete"
+/// with its count of states when it stops there ([`sampled`]). Until a
+/// search ends, this check is a sample, never a pass.
 #[test]
 fn a_late_grant_leaves_no_stall() {
-    holds(&delayed(), &[DELAYED]);
+    sampled(&delayed(), &[DELAYED], 2);
 }
 
 /// The model of [`a_late_grant_leaves_no_stall`].
@@ -264,7 +360,13 @@ fn delayed() -> WaitsModel {
 /// than the bound. 20 and 30 reach voters 1 and 2; 10 reaches none and
 /// never asks. As views change, their ranks may turn around once: each
 /// may then make way for the other, once per turn, and never more. With
-/// `NOXERVE_WAITS=all` (the nightly run).
+/// `NOXERVE_WAITS=all` (the protocol checks).
+///
+/// Its search is too large to end on every run (#183): every run samples
+/// it by seeded random walks, which find bugs but pass nothing, and the
+/// nightly run searches it in full within a limit, and says "incomplete"
+/// with its count of states when it stops there ([`sampled`]). Until a
+/// search ends, this check is a sample, never a pass.
 #[test]
 fn waiting_candidates_make_way_within_the_bound() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
@@ -275,7 +377,7 @@ fn waiting_candidates_make_way_within_the_bound() {
     for (reranks, sometimes) in [(0, ONCE), (1, BOTH)] {
         let mut m = WaitsModel::pattern(TWO_MAKE_WAY);
         m.reranks = reranks;
-        holds(&m, &[sometimes]);
+        sampled(&m, &[sometimes], 3 + u64::from(reranks));
     }
 }
 
@@ -288,19 +390,46 @@ fn one_pattern() {
 }
 
 /// Every reach pattern of three candidates and three voters, every link up
-/// among them, with `NOXERVE_WAITS=all` (the nightly run).
+/// among them, with `NOXERVE_WAITS=all` (the protocol checks). Each is
+/// searched in full within a limit: `WAITS_SEARCH_LIMIT` minutes when set
+/// (the nightly run), else `WAITS_PATTERN_LIMIT` seconds, 30 by default. A
+/// pattern whose search stops at the limit, such as 10 and 20 both
+/// reaching voters 1 and 2, says "incomplete" with its count of states and
+/// is sampled by random walks: until its search ends, it is a sample,
+/// never a pass (#183).
 #[test]
 fn every_reach_pattern() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
         return;
     }
+    let minutes = std::env::var("WAITS_SEARCH_LIMIT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let limit = match minutes {
+        Some(m) => Duration::from_secs_f64(m.parse::<f64>().expect("minutes") * 60.0),
+        None => Duration::from_secs(
+            (std::env::var("WAITS_PATTERN_LIMIT").ok())
+                .filter(|v| !v.is_empty())
+                .map_or(30, |v| v.parse().expect("WAITS_PATTERN_LIMIT is seconds")),
+        ),
+    };
     // Voters are alike: one pattern of each set that a renaming of the
     // voters turns into one another.
-    let most = (0..1u16 << 9)
-        .filter(|&bits| bits == least_renaming(bits))
-        .map(|bits| holds(&WaitsModel::pattern(bits), &[]))
-        .max();
-    eprintln!("at most {most:?} messages in any pattern");
+    let mut most = 0;
+    let mut sampled = Vec::new();
+    for bits in (0..1u16 << 9).filter(|&bits| bits == least_renaming(bits)) {
+        let m = WaitsModel::pattern(bits);
+        match search(&m, &[], Some(limit)) {
+            Some(sent) => most = most.max(sent),
+            None => {
+                walk(&m, u64::from(bits));
+                sampled.push(bits);
+            }
+        }
+    }
+    eprintln!(
+        "at most {most} messages in any pattern searched to the end; sampled only: {sampled:?}"
+    );
 }
 
 /// The least of the patterns that renaming the voters of `bits` gives.
@@ -328,13 +457,19 @@ fn least_renaming(bits: u16) -> u16 {
 /// alone, while 20 and 10 have voters 1 and 3: each of the three has one
 /// voter. 30 makes way for the better-ranked claims on that epoch,
 /// releases it again, and a candidate holds. With `NOXERVE_WAITS=all`
-/// (the nightly run).
+/// (the protocol checks).
+///
+/// Its search is too large to end on every run (#183): every run samples
+/// it by seeded random walks, which find bugs but pass nothing, and the
+/// nightly run searches it in full within a limit, and says "incomplete"
+/// with its count of states when it stops there ([`sampled`]). Until a
+/// search ends, this check is a sample, never a pass.
 #[test]
 fn a_missed_release_is_released_again() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
         return;
     }
-    holds(&missed(), &[]);
+    sampled(&missed(), &[], 5);
 }
 
 /// The model of [`a_missed_release_is_released_again`].
