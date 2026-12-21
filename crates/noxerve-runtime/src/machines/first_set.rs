@@ -43,6 +43,8 @@ const REPLICAS: usize = 3;
 struct Rules {
     /// A worker that is asked does not add the asker to its universe.
     forget_asker: bool,
+    /// A member that admits a worker does not add it to its universe.
+    forget_admitted: bool,
     /// An answer names no other worker, and waits for no newcomer.
     name_nobody: bool,
     /// A worker leaves out a set that it is not in, whoever is in its view.
@@ -76,6 +78,7 @@ struct Rules {
 /// Any order of joins and first uses, with no fault and no bug.
 const ANY: Rules = Rules {
     forget_asker: false,
+    forget_admitted: false,
     name_nobody: false,
     leave_out: false,
     learn: false,
@@ -424,6 +427,11 @@ impl World {
         let mut w = self.clone();
         match step {
             Step::Join { id, by } => {
+                // The member stores the worker it admits in its universe
+                // before it answers.
+                if !rules.forget_admitted {
+                    w.input(by, Input::Seen(vec![id]));
+                }
                 let listed = w.up[&by].pins.view();
                 w.start(id, by, listed);
             }

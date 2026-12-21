@@ -173,6 +173,11 @@ impl Bus {
             self.at(50, Event::Admit { id, start });
             return;
         }
+        // The member stores the worker it admits in its universe before it
+        // answers.
+        if let Some(by) = by {
+            self.input(by, Input::Pins(pins::Input::Seen(vec![id])));
+        }
         let members = by.map(|by| self.workers[&by].pins().view());
         let w = self.workers.get_mut(&id).expect("a worker");
         w.by = by;
