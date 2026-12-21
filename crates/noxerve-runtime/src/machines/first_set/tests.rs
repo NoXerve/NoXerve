@@ -24,8 +24,9 @@ const RANKS: [&[WorkerId]; 3] = [&[1, 2, 3], &[2, 1, 3], &[2, 3, 1]];
 /// 2 and 3 do the same steps, so either stands for both.
 const RANKS_OF_FOUR: [&[WorkerId]; 2] = [&[4, 2, 3, 1], &[4, 1, 2, 3]];
 
-/// None joins while one is down, or not yet back in the view of every
-/// other. Workers go down at any step, also while another catches up.
+/// None joins before every other worker is up, caught up, and in the view
+/// of every other one, as protocol item 26 asks of an operator. Workers go
+/// down at any step, also while another catches up.
 const IN_TURN: Rules = Rules {
     downs: 2,
     back: true,
@@ -167,15 +168,7 @@ fn a_start_that_forgets_whom_an_earlier_one_asked_is_found() {
         Back { id: 1, by: 3 },
         Back { id: 2, by: 3 },
     ];
-    let from = |rules: Rules| {
-        let mut w = World::new();
-        for step in way.clone() {
-            let same = |s: &Step| format!("{s:?}") == format!("{step:?}");
-            assert!(w.steps(rules).iter().any(same), "{step:?}: {w:#?}");
-            w = w.take(step, RANKS[0], rules).reduced(rules);
-        }
-        w
-    };
+    let from = |rules| scripted(&way, RANKS[0], rules);
     let planted = Rules {
         forget_asking: true,
         ..IN_TURN
@@ -184,6 +177,99 @@ fn a_start_that_forgets_whom_an_earlier_one_asked_is_found() {
     finds(from(planted), RANKS[0], planted);
     let found = walks(&from(IN_TURN), RANKS[0], IN_TURN, 7, FINDS);
     assert!(found.split.is_none(), "{:#?}", found.split);
+}
+
+/// The world after the steps of `way`, each of which the rules let a
+/// worker take, also a join while another catches up.
+fn scripted(way: &[Step], rank: &'static [WorkerId], rules: Rules) -> World {
+    let mut w = World::new();
+    let any_turn = Rules {
+        all_in_view: false,
+        ..rules
+    };
+    for step in way.iter().cloned() {
+        let same = |s: &Step| format!("{s:?}") == format!("{step:?}");
+        assert!(w.steps(any_turn).iter().any(same), "{step:?}: {w:#?}");
+        w = w.take(step, rank, rules).reduced(rules);
+    }
+    w
+}
+
+/// A planted bug: a member that is not pinned grants a first set by
+/// placement, also once it used another. The way the night's walk of seed
+/// 20808 went, with worker 1 last, as 2 joins while 3 still catches up,
+/// which protocol item 26 asks an operator not to do: 1 picks a set of 3
+/// alone; 3 goes down as 2 catches up from 1, which does not wait for it;
+/// 3 comes back, grants the set of itself over a universe without 2, and 1
+/// uses it. 2 places all three, 2 grants it, and 1 does too with the bug,
+/// as placement gives it; without, 1 names the set it used.
+#[test]
+fn a_member_that_grants_after_it_used_another_set_is_found() {
+    let way = [
+        "Join { id: 3, by: 1 }",
+        "Ask { from: 3, to: 1 }",
+        "Pick(1)",
+        "Join { id: 2, by: 1 }",
+        "Ask { from: 2, to: 1 }",
+        "Deliver(1, 3, Pins|complete: true",
+        "Enter { at: 1, who: 2 }",
+        "Enter { at: 2, who: 1 }",
+        "Enter { at: 1, who: 3 }",
+        "Down(3)",
+        "Back { id: 3, by: 1 }",
+        "Enter { at: 3, who: 1 }",
+        "Down(3)",
+        "Deliver(1, 2, Pins|complete: false",
+        "Leave { at: 1, who: 3 }",
+        "Complete(2)",
+        "Ask { from: 2, to: 1 }",
+        "Back { id: 3, by: 1 }",
+        "Deliver(1, 2, Pins|complete: true",
+        "AskWorkers { from: 2, to: 1 }",
+        "Deliver(1, 2, Workers",
+        "Enter { at: 1, who: 3 }",
+        "Grant { to: 1, member: 3 }",
+        "Enter { at: 3, who: 1 }",
+        "Enter { at: 3, who: 2 }",
+        "Enter { at: 2, who: 3 }",
+        "Pick(2)",
+        "Complete(3)",
+        "Pick(3)",
+        "Grant { to: 2, member: 2 }",
+        "Grant { to: 3, member: 3 }",
+        "Grant { to: 2, member: 1 }",
+    ];
+    let planted = Rules {
+        grant_after_use: true,
+        ..IN_TURN
+    };
+    assert!(played(&way, RANKS[2], planted).split(planted));
+    let w = played(&way, RANKS[2], IN_TURN);
+    assert!(!w.split(IN_TURN));
+    assert_eq!(w.up[&2].named, Some(vec![3]));
+}
+
+/// The world after the steps that `way` gives by the start of their text,
+/// and what else it holds after a `|`: each the first such that the rules
+/// let a worker take, also a join while another catches up.
+fn played(way: &[&str], rank: &'static [WorkerId], rules: Rules) -> World {
+    let mut w = World::new();
+    let any_turn = Rules {
+        all_in_view: false,
+        ..rules
+    };
+    for text in way {
+        let mut parts = text.split('|');
+        let start = parts.next().expect("a step");
+        let rest: Vec<&str> = parts.collect();
+        let step = (w.steps(any_turn).into_iter()).find(|s| {
+            let s = format!("{s:?}");
+            s.starts_with(start) && rest.iter().all(|r| s.contains(r))
+        });
+        let step = step.unwrap_or_else(|| panic!("{text}: {w:#?}"));
+        w = w.take(step, rank, rules).reduced(rules);
+    }
+    w
 }
 
 /// A planted bug: joiners that do not hear of each other.
@@ -301,15 +387,16 @@ fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
 /// of item 26, in each order: a sudden rise fails.
 const ITEM_26_PER_10M: usize = 10;
 
-/// The gap needs the join: if none joins while one is down, or not yet back
-/// in the view of every other, no two sets are used, whoever goes down, at
-/// any step, the newcomer included, for good or not, as often as
-/// `NOXERVE_FIRST_SET_DOWNS` says (twice by default), but in the gap that
-/// protocol item 26 leaves and the agreed stem set closes (#107; seed
-/// 20808 of the night's walks finds it in each order): a worker places a
-/// set of one over a universe without a worker admitted by then, and goes
-/// down, or is out of view, as another worker places a larger set. The
-/// walks count that gap, up to [`ITEM_26_PER_10M`]. A sample: walks of
+/// The gap needs the join: if none joins before every other worker is up,
+/// caught up, and in the view of every other one, no two sets are used,
+/// whoever goes down, at any step, the newcomer included, for good or not,
+/// as often as `NOXERVE_FIRST_SET_DOWNS` says (twice by default), but in
+/// the gap that protocol item 26 leaves and the agreed stem set closes
+/// (#107; the night of seed 20808 found it with worker 1 second, when a
+/// worker could still join while another caught up): a worker places a set
+/// of one over a universe without a worker admitted by then, and goes down,
+/// or is out of view, as another worker places a larger set. The walks
+/// count that gap, up to [`ITEM_26_PER_10M`]. A sample: walks of
 /// `NOXERVE_WALK_STATES` states from the night's seed, as the search of
 /// every order passes 80 million states per rank without ending.
 fn no_worker_down_splits_a_set_if_none_joins_meanwhile(rank: &'static [WorkerId]) {
@@ -397,35 +484,4 @@ fn a_cut_splits_no_set() {
         assert!(split.is_none(), "{rank:?}, seed {seed}: {split:#?}");
         assert!(found.all_used, "{rank:?}");
     }
-}
-
-/// The split each order's walks from seed 20808 ran into first, step by
-/// step: each is the gap of item 26, a set of one placed blind beside a
-/// larger set placed while its member was away.
-#[test]
-#[ignore = "millions of states"]
-fn no_worker_down_splits_a_set_but_in_item_26_in_seed_20808() {
-    let mut other = Vec::new();
-    for rank in RANKS {
-        let found = walks(&World::new(), rank, IN_TURN, 20_808, 8_000_000);
-        let way = found.split.expect("the split of that night");
-        let mut w = World::new();
-        for step in way.clone() {
-            w = w.take(step, rank, IN_TURN).reduced(IN_TURN);
-        }
-        let used: BTreeMap<_, _> = w.up.iter().map(|(id, n)| (id, n.used.clone())).collect();
-        let way: Vec<_> = way
-            .into_iter()
-            .filter(|s| !matches!(s, Step::Deliver(..)))
-            .collect();
-        eprintln!(
-            "{rank:?}: used {used:?}, picked {:?}, item 26 {}, steps {way:?}",
-            w.picks.0,
-            w.item_26()
-        );
-        if !w.item_26() {
-            other.push(rank);
-        }
-    }
-    assert!(other.is_empty(), "{other:?}");
 }

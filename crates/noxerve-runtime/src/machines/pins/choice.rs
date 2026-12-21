@@ -1,5 +1,5 @@
-//! Whom a worker asks as it catches up, and which of the sets named for an
-//! object it takes.
+//! Whom a worker asks as it catches up, which of the sets named for an
+//! object it takes, and which first set it grants.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +22,23 @@ impl Pins {
         asks.sort_unstable();
         asks.dedup();
         asks
+    }
+
+    /// The first set a member of an object that is not pinned grants: the
+    /// set an operation of its worker completed on, `used`, a quorum of
+    /// which holds the object, so that the member grants no other first set
+    /// and names that one instead; else the set placement gives. A register
+    /// key's replica and a hold's voter take it from here, and the models
+    /// alike. The worker keeps `used` in memory alone: a later start grants
+    /// by placement (protocol, section 13, item 26).
+    pub(crate) fn first_granted<W, S: AsRef<[W]>>(
+        used: Option<S>,
+        placed: impl FnOnce() -> S,
+    ) -> First<S> {
+        match used.filter(|u| !u.as_ref().is_empty()) {
+            Some(used) => First::Used(used),
+            None => First::Placed(placed()),
+        }
     }
 
     /// The set an object is pinned to, of those `named` for it as this
@@ -120,5 +137,28 @@ impl Pins {
         named
             .map(|(_, p)| (p.set.clone(), p.from.clone()))
             .collect()
+    }
+}
+
+/// The first set a member that is not pinned grants ([`Pins::first_granted`]).
+pub(crate) enum First<S> {
+    /// One an operation of its worker completed on.
+    Used(S),
+    /// The one placement gives.
+    Placed(S),
+}
+
+impl<S> First<S> {
+    pub(crate) fn set(self) -> S {
+        match self {
+            First::Used(set) | First::Placed(set) => set,
+        }
+    }
+
+    pub(crate) fn used(self) -> Option<S> {
+        match self {
+            First::Used(set) => Some(set),
+            First::Placed(_) => None,
+        }
     }
 }

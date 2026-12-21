@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::Rng;
+use crate::machines::pins::Pins;
 
 mod placement;
 
@@ -518,10 +519,20 @@ impl World {
         if !x.up || x.catching_up.is_some() || x.recovering.is_some() {
             return None;
         }
+        // Not pinned, it stands on a set its worker held on, or was shown
+        // a certificate of, as on a pin (rule 1).
+        let shown = x.shown.iter().find(|s| *s == set).or(x.shown.first());
+        let first = Pins::first_granted::<u8, _>(shown.cloned(), Set::new);
+        if let Some(own) = first.used().filter(|own| x.pin.is_none() && own != set) {
+            x.refused.insert(set.clone());
+            return Some(Answer::Voters(own));
+        }
         if x.pin.is_none() {
-            let placed = self.order.is_empty() || self.placed(to, set).as_ref() == Some(set);
+            let stands = x.shown.contains(set);
+            let placed = || self.order.is_empty() || self.placed(to, set).as_ref() == Some(set);
+            let placed = stands || placed();
             let x = &mut self.workers[usize::from(to)];
-            if x.unplaced.contains(set) || lies || !placed {
+            if x.unplaced.contains(set) && !stands || lies || !placed {
                 return Some(Answer::Unplaced);
             }
             let refuses = x.refused.contains(set) && !x.shown.contains(set);
