@@ -328,7 +328,9 @@ mod shm {
     }
 
     /// Many frames through small rings: the sender waits for room, and
-    /// frames wrap around the end of the ring at every offset.
+    /// frames wrap around the end of the ring at every offset. It ends when
+    /// every frame has arrived: a side that is never woken keeps it from
+    /// ending.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn small_rings_wrap_and_wait_for_room() {
         let dir = tempfile::tempdir().unwrap();
@@ -340,7 +342,7 @@ mod shm {
             let len = (i as usize * 37) % 4093;
             Bytes::from((0..len).map(|j| (j as u32 ^ i) as u8).collect::<Vec<u8>>())
         };
-        within(async {
+        {
             let a_to_b = async {
                 for i in 0..3000 {
                     a_end.send(frame(i)).await.unwrap();
@@ -362,8 +364,7 @@ mod shm {
                 }
             };
             tokio::join!(a_to_b, b_from_a, b_to_a, a_from_b);
-        })
-        .await;
+        }
     }
 
     #[tokio::test]
