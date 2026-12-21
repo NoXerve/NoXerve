@@ -40,7 +40,9 @@ fn trace(m: &HoldModel, path: Path<World, noxerve_check::hold_model::Action>) ->
 fn the_hold_is_safe_and_live() {
     let m = HoldModel::new(CALM_BY, faults());
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    // Depth first: it keeps the path it is on, not a whole level of states,
+    // and stays within a runner's memory with waiting voters.
+    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
     eprintln!(
         "hold model, {} faults: {} states ({} unique), depth {}, {:.1?}",
         m.faults,
