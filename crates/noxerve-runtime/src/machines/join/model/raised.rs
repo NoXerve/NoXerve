@@ -1,8 +1,8 @@
 //! Workers that a member refuses since it knows a later start of them: they
 //! go on as a start after that one, in the middle of their join. Whoever
 //! waits for them then goes by that start alone ([`World::agree`]). No
-//! worker joins as a start that a member whose answer is on its way knows
-//! to be passed ([`World::unpassed`]), and none fails or founds with an
+//! worker joins as a start that a member asked before a raise, whose answer
+//! is on its way, knows to be passed ([`World::unpassed`]), and none fails or founds with an
 //! admission in hand ([`World::in_hand`]).
 
 use super::*;
@@ -30,13 +30,16 @@ impl World {
         self.input(s, i, Input::Raised { at, incarnation })
     }
 
-    /// Worker `i` joins: no member whose answer to it is on its way knows
-    /// a start that passes the one it is, or the same.
+    /// Worker `i` joins: no member that a start before this one asked,
+    /// and whose answer is on its way, knows a start that passes the one it
+    /// is, or the same. (A member asked by this start may come to know a
+    /// later one at any time, also after the join.)
     pub(super) fn unpassed(&self, s: &Setting, i: usize) -> Result<(), String> {
         let now = self.incarnations[i];
         for (&(from, m), link) in &self.links {
             let known = self.known.get(&(m, i)).copied().unwrap_or_default();
             if from == i
+                && self.askers[&(i, m)] < now
                 && *link == Link::Asked
                 && self.workers[m] == Worker::Member
                 && s.can_reach(i, m)
