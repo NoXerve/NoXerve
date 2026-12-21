@@ -82,8 +82,10 @@ jobs:
     if: ${{ !inputs.repeat }}
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
-    # The waits model's nightly searches take up to 15 minutes each.
-    timeout-minutes: ${{ matrix.check == 'waits model' && 240 || 60 }}
+    # The waits model's nightly searches take up to 15 minutes each. The
+    # planted bugs' jobs get 1.5 times what they took (10 minutes for the
+    # unit tests and bus seeds, at most 25 for a fourth of the models).
+    timeout-minutes: ${{ matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 15 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
     strategy:
       fail-fast: false
       matrix:
