@@ -263,8 +263,8 @@ PLANTS = {
     "keeps-for-a-lost-claim": [
         (
             ATTEMPT,
-            "if self.wish != Wish::Hold || !self.lost_backs.insert(member) {",
-            f"if self.wish != Wish::Hold || {on('keeps-for-a-lost-claim')} || !self.lost_backs.insert(member) {{",
+            "if self.wish != Wish::Hold {\n            return Vec::new();\n        }\n        let fresh",
+            f"if self.wish != Wish::Hold || {on('keeps-for-a-lost-claim')} {{\n            return Vec::new();\n        }}\n        let fresh",
         )
     ],
     "attempt-deadline": [
