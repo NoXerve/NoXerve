@@ -306,3 +306,11 @@ What all the workers do together and none does alone. These four names describe 
 **Service primitive.** A building block that the SDK and the platform interfaces give services, built only from runtime primitives, which asks the service for the laws it relies on and refuses code that would break a service rule ([primitives.md](primitives.md)).
 
 **Base services** (planned). Ordinary services that other services build on, such as a database, logging, identity and monitoring, each in its own repository.
+
+## Guarantees and their measures
+
+**Kinds of guarantee.** Every guarantee is about correctness, what may and must happen, stated as invariants and temporal properties; about data, what combining values gives, stated as equations; or about adaptation, how fast and how steadily the whole follows a change, stated in membership rounds ([definition](foundations.md#correctness-data-and-adaptation)).
+
+**Depth.** The number of layers of code between a service's call and the system call or frame it causes ([definition](foundations.md#depth-and-span)).
+
+**Span.** The longest chain of steps that a call waits through, counted in messages, syncs and instructions ([definition](foundations.md#depth-and-span)).

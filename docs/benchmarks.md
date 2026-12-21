@@ -217,7 +217,7 @@ These are conditions, not scores: a benchmark result is valid only for code that
 
 ## What an operation costs
 
-Counted on whole workers in the simulated world, by its own links and disks: the frames and bytes that all workers together send for one operation, until it returns and after that; the longest chain of messages that wait for one another until it returns, as the mean of the runs; the rounds that this takes, where a frame travels for up to 10 ms and a round is one second; and the syncs of all workers together. A request with its reply is a chain of 2, which is one round trip. Values are at 3, 30 and 300 workers, or one number where they are equal.
+Counted on whole workers in the simulated world, by its own links and disks: the frames and bytes that all workers together send for one operation, until it returns and after that; the longest chain of messages that wait for one another until it returns, which is its [span](foundations.md#depth-and-span) in messages, as the mean of the runs; the rounds that this takes, where a frame travels for up to 10 ms and a round is one second; and the syncs of all workers together. A request with its reply is a chain of 2, which is one round trip. Values are at 3, 30 and 300 workers, or one number where they are equal.
 
 <!-- counted: operations -->
 
@@ -640,6 +640,7 @@ In the order in which they tell most about a running service:
 4. **Growth in keys, replicas and bytes**, and whole workers beyond 1,000: the simulated world needs more memory there than a CI machine has.
 5. **Latency and throughput under an open load**, cold start, speed-up from 1 to 30 workers, and COST, on a machine of their own with a clock. Which machine is not decided; nothing that can be counted waits for it.
 6. **`noxerve-sim` below 10 workers** for every scenario. Today only the scenarios `crashes` and `joins` run 3 and 5.
+7. **The depth of the hot paths**: the layers between a service's call and the frame or system call it causes ([foundations.md](foundations.md#depth-and-span)).
 
 ## References
 
