@@ -52,17 +52,19 @@ jobs:
       checks: ${{ steps.pick.outputs.checks }}
       sweep: ${{ steps.pick.outputs.sweep }}
       lost: ${{ steps.pick.outputs.lost }}
+      down: ${{ steps.pick.outputs.down }}
     steps:
       - id: pick
         env:
           ONLY: ${{ inputs.only }}
         run: |
           all='["model", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
-          jobs='["growth sweep", "lost set at once"]'
+          jobs='["growth sweep", "lost set at once", "lost set while down"]'
           if [ -z "$ONLY" ]; then
             echo "checks=$all" >> "$GITHUB_OUTPUT"
             echo "sweep=true" >> "$GITHUB_OUTPUT"
             echo "lost=true" >> "$GITHUB_OUTPUT"
+            echo "down=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           names=$(jq -cn --arg only "$ONLY" '$only | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))')
@@ -71,6 +73,7 @@ jobs:
           echo "checks=$(jq -cn --argjson n "$names" --argjson a "$all" '$a - ($a - $n)')" >> "$GITHUB_OUTPUT"
           echo "sweep=$(jq -cn --argjson n "$names" '$n | index("growth sweep") != null')" >> "$GITHUB_OUTPUT"
           echo "lost=$(jq -cn --argjson n "$names" '$n | index("lost set at once") != null')" >> "$GITHUB_OUTPUT"
+          echo "down=$(jq -cn --argjson n "$names" '$n | index("lost set while down") != null')" >> "$GITHUB_OUTPUT"
 
   protocol:
     needs: pick
@@ -150,10 +153,13 @@ jobs:
           NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 )) NOXERVE_WALK_STATES=10000000 \
             cargo test --release --locked -p noxerve-runtime --lib no_worker_down -- \
             --nocapture --ignored --test-threads 1
-      - name: One key with a loss of state after a worker joined, or while one is down, every order
+      - name: One key with a loss of state after a worker joined, or as its set grows, every order
         if: ${{ matrix.check == 'lost set' }}
+        # About 1.5 times the longest run, 9.5 minutes, build included.
+        timeout-minutes: 15
         run: |
-          cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 --skip no_loss_during_a_join
+          cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 \
+            --skip no_loss_during_a_join --skip no_loss_misses_a_write_while_another_worker_is_down
       - name: Groups that grow, 10,000 seeds of their cores, and 40 of whole workers that lose state
         if: ${{ matrix.check == 'growth' }}
         # Seeds of this night: day number × 10,000, and × 1,000. With the
@@ -293,6 +299,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: test "${{ needs.lost-set-shares.result }}" = success
+
+  # Every order of one key with a loss of state while another worker is
+  # down, in four shares: the losses of each worker.
+  lost-set-down-shares:
+    needs: pick
+    if: ${{ !inputs.repeat && needs.pick.outputs.down == 'true' }}
+    name: Protocol checks (lost set while down, share ${{ matrix.share }} of 4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: protocol
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - env:
+          NOXERVE_SHARE: ${{ matrix.share }}/4
+        run: |
+          cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
+            machines::lost_set::tests::no_loss_misses_a_write_while_another_worker_is_down_in_a_share
+
+  lost-set-down:
+    if: ${{ always() && !inputs.repeat && needs.pick.outputs.down == 'true' }}
+    name: Protocol checks (lost set while down, every share passed)
+    needs: [pick, lost-set-down-shares]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.lost-set-down-shares.result }}" = success
 
   # The growth model's sweep: per size and planted bug, the runs that split
   # and those where a worker waits, with a told reason, without one in a
