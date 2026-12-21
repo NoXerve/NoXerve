@@ -740,10 +740,20 @@ fn missed_without_a_path() -> WaitsModel {
 /// - `counts-an-older-back-as-kept`: a candidate that a `back` named an
 ///   older epoch to releases the epoch it asked for, though it claimed a
 ///   hold whose handover brings it: with no path to a voter, its releases
-///   go round for ever, and the run passes its allowance of messages;
-/// - `answers-no-later-claim`: a candidate that told a member of an epoch
-///   kept for it does not answer that member's own claim, and the member
-///   keeps a newer epoch that a grant held back gave it.
+///   go round for ever, and the run passes its allowance of messages.
+///
+/// The model cannot show `answers-no-later-claim` (rule 11: a candidate
+/// tells a later-ranked member once more when that member claims the
+/// hold), and its unit test alone finds it
+/// (`waits::a_later_claim_of_a_named_holder_is_answered_once`). The rule
+/// covers a member that took an epoch at the voters after it was first
+/// told. Such a grant changes the voter, and a voter answers each pre-vote
+/// that waits there again after anything that changed it (voter rule 7),
+/// naming the member with the newer epoch: the candidate tells the member
+/// again on that answer. In the model no answer is lost, as a link that
+/// takes a request always delivers its reply; the rule matters only where
+/// that answer is lost with a link that closes, before the request goes
+/// again.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
@@ -755,7 +765,6 @@ fn a_planted_bug_is_found() {
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
-        "answers-no-later-claim" => (delayed_through_relays(), HOLDER),
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         // Its run-away fails the allowance of messages, not only a holder.

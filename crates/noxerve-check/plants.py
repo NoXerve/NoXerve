@@ -411,7 +411,6 @@ MODELS = {
     "probe-kept-waiting": "waits_model",
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
-    "answers-no-later-claim": "waits_model",
     "withdrawn-pre-vote-waits": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
 }

@@ -30,9 +30,8 @@
 //! - **Missed releases.** A voter may miss a release, as one that is down
 //!   when it comes, up to [`WaitsModel::misses`] times: its link tells the
 //!   candidate so, and the voter keeps the epoch for that candidate. The
-//!   voter is back later, and the candidate hears so at any moment after
-//!   ([`HoldCandidate::voter_back`]): a release round still under way asks
-//!   it again, but one that ended with a quorum does not.
+//!   candidate does not hear that the voter is back: its rules alone must
+//!   bring the release to it again.
 //! - **Probes.** A candidate may ask the voters whose keys it does not
 //!   know for them, at any moment, up to [`WaitsModel::probes`] times
 //!   ([`HoldCandidate::probe`]).
@@ -191,9 +190,8 @@ pub struct World {
     /// each comes to the voter later. Grants that may still be held back.
     delayed: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
     delays: u8,
-    /// Links that opened again, for a grant that came late or to a voter
-    /// that missed a release, by candidate and voter, which the candidate
-    /// has not heard of yet.
+    /// Links that opened again for a grant that came late, by candidate and
+    /// voter, which the candidate has not heard of yet.
     opened: BTreeSet<(WorkerId, WorkerId)>,
     /// Holds taken so far: each time a candidate came to hold that did not
     /// hold before.
@@ -280,7 +278,7 @@ pub enum Action {
     /// comes.
     Arrive(WorkerId, WorkerId),
     /// The candidate hears that the voter is back, over the link that
-    /// opened again for a grant that came late or after a missed release.
+    /// opened again for a grant that came late.
     Reopened(WorkerId, WorkerId),
 }
 
@@ -739,8 +737,6 @@ impl WaitsModel {
                     w.links.remove(&(from, to));
                 }
                 w.misses -= 1;
-                // The voter is back later: the candidate hears so.
-                w.opened.insert((from, to));
                 let c = Self::index(from)?;
                 let out = w.candidates[c].unreachable(to, request.round());
                 Self::outputs(&mut w, c, out);
