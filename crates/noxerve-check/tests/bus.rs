@@ -116,6 +116,19 @@ fn seeds_pass() {
     assert!(handovers.1 > 0, "no successor ever held what it was handed");
 }
 
+/// Runs the seeds of `NOXERVE_SIM_SEEDS` alone, each with its result: with
+/// `NOXERVE_SIM_LOG`, the event log of a failing one, to replay it.
+#[test]
+#[ignore = "for one seed: NOXERVE_SIM_SEEDS=start..end"]
+fn the_seeds_asked_for_run() {
+    for seed in bus::seeds(0..0) {
+        match bus::run(Params::for_seed(seed), seed) {
+            Ok(r) => eprintln!("seed {seed}: passes, {} tenures", r.tenures),
+            Err(e) => eprintln!("seed {seed}: {e}"),
+        }
+    }
+}
+
 #[test]
 fn a_seed_gives_the_same_log_every_time() {
     let p = Params {
