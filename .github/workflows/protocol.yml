@@ -48,6 +48,9 @@ on:
       waits_walks:
         description: States that the random walks of each such check visit
         default: "20000000"
+      waits_trace:
+        description: "1: print the messages in flight along each counterexample of the waits model"
+        default: ""
       waits_commits:
         description: Run the waits checks on the crates of each of these commits instead, to see which change made their searches large
         default: ""
@@ -126,6 +129,7 @@ jobs:
           WAITS_COUNTS: ${{ inputs.waits_counts }}
           WAITS_PLANTS: ${{ inputs.waits_plants }}
           WAITS_COMMITS: ${{ inputs.waits_commits }}
+          WAITS_TRACE: ${{ inputs.waits_trace }}
         # One check at a time: each takes the runner's cores and much of its
         # memory. Each runs under a memory limit and a time limit, so that
         # one that grows too large ends alone and its log stays: a runner

@@ -133,9 +133,9 @@ fn walk(m: &WaitsModel, seed: u64) {
 fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
     for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN] {
         if let Some(path) = c.discovery(name) {
-            if std::env::var("WAITS_TRACE").is_ok() {
+            if std::env::var("WAITS_TRACE").is_ok_and(|v| !v.is_empty()) {
                 for (state, action) in path.clone().into_vec() {
-                    eprintln!("STATE {state:?}\nACTION {action:?}");
+                    eprintln!("{}ACTION {action:?}", state.in_flight());
                 }
             }
             panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());
