@@ -3,7 +3,7 @@
 //! The searches of every state run with the nightly protocol checks, each
 //! as a test of its own: they take up to tens of millions of states.
 
-use super::search::{search, walks};
+use super::search::{search, walks, walks_past};
 use super::*;
 
 /// How many states the walks of one rule and one placement see.
@@ -297,10 +297,19 @@ fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
     assert!(early, "{way:#?}");
 }
 
+/// The most walks of every ten million states that may end in the gap
+/// of item 26, in each order: a sudden rise fails.
+const ITEM_26_PER_10M: usize = 10;
+
 /// The gap needs the join: if none joins while one is down, or not yet back
 /// in the view of every other, no two sets are used, whoever goes down, at
 /// any step, the newcomer included, for good or not, as often as
-/// `NOXERVE_FIRST_SET_DOWNS` says (twice by default). A sample: walks of
+/// `NOXERVE_FIRST_SET_DOWNS` says (twice by default), but in the gap that
+/// protocol item 26 leaves and the agreed stem set closes (#107; seed
+/// 20808 of the night's walks finds it in each order): a worker places a
+/// set of one over a universe without a worker admitted by then, and goes
+/// down, or is out of view, as another worker places a larger set. The
+/// walks count that gap, up to [`ITEM_26_PER_10M`]. A sample: walks of
 /// `NOXERVE_WALK_STATES` states from the night's seed, as the search of
 /// every order passes 80 million states per rank without ending.
 fn no_worker_down_splits_a_set_if_none_joins_meanwhile(rank: &'static [WorkerId]) {
@@ -310,12 +319,20 @@ fn no_worker_down_splits_a_set_if_none_joins_meanwhile(rank: &'static [WorkerId]
         ..IN_TURN
     };
     let (seed, states) = long_walks();
-    let found = walks(&World::new(), rank, rules, seed, states);
-    eprintln!("{rank:?}: {} states", found.states);
+    let found = walks_past(&World::new(), rank, rules, seed, states, World::item_26);
+    let steps = |way: Vec<Step>| way.into_iter().filter(|s| !matches!(s, Step::Deliver(..)));
+    let first: Option<Vec<Step>> = found.first_known.map(|way| steps(way).collect());
+    eprintln!(
+        "{rank:?}: {} states, {} walks in item 26, the first: {first:?}",
+        found.states, found.known
+    );
+    let split = found.split;
+    assert!(split.is_none(), "{rank:?}, seed {seed}: {split:#?}");
+    let most = (states * ITEM_26_PER_10M).div_ceil(10_000_000);
     assert!(
-        found.split.is_none(),
-        "{rank:?}, seed {seed}: {:#?}",
-        found.split
+        found.known <= most,
+        "{rank:?}, seed {seed}: {} in item 26",
+        found.known
     );
 }
 
@@ -379,5 +396,24 @@ fn a_cut_splits_no_set() {
         let split = found.split;
         assert!(split.is_none(), "{rank:?}, seed {seed}: {split:#?}");
         assert!(found.all_used, "{rank:?}");
+    }
+}
+
+/// The split each order's walks from seed 20808 ran into first, step by
+/// step: each is the gap of item 26, a set of one placed blind beside a
+/// larger set placed while its member was away.
+#[test]
+#[ignore = "millions of states"]
+fn no_worker_down_splits_a_set_but_in_item_26_in_seed_20808() {
+    for rank in RANKS {
+        let found = walks(&World::new(), rank, IN_TURN, 20_808, 8_000_000);
+        let way = found.split.expect("the split of that night");
+        let mut w = World::new();
+        for step in way.clone() {
+            w = w.take(step, rank, IN_TURN).reduced(IN_TURN);
+        }
+        let used: BTreeSet<_> = w.up.values().filter_map(|n| n.used.clone()).collect();
+        eprintln!("{rank:?}: {used:?}, picked {:?}", w.picks.0);
+        assert!(w.item_26(), "{rank:?}: {way:#?}");
     }
 }

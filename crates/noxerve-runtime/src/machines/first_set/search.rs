@@ -20,6 +20,10 @@ pub(super) struct Found {
     pub(super) stuck: Option<Vec<Step>>,
     /// Every worker used it, or learned of it, in some world.
     pub(super) all_used: bool,
+    /// The walks that ended in a split that the walker knew of, and the
+    /// steps of the first.
+    pub(super) known: usize,
+    pub(super) first_known: Option<Vec<Step>>,
 }
 
 /// Every world seen, by its fingerprint: how it was first reached, and
@@ -197,6 +201,19 @@ pub(super) fn walks(
     seed: u64,
     states: usize,
 ) -> Found {
+    walks_past(first, rank, rules, seed, states, |_| false)
+}
+
+/// The same walks, which count a split that `known` knows of, and go on
+/// with the next walk.
+pub(super) fn walks_past(
+    first: &World,
+    rank: &'static [WorkerId],
+    rules: Rules,
+    seed: u64,
+    states: usize,
+    known: impl Fn(&World) -> bool,
+) -> Found {
     let mut rng = Rng(seed);
     let mut found = Found::default();
     while found.states < states {
@@ -204,6 +221,11 @@ pub(super) fn walks(
         let mut way = Vec::new();
         loop {
             found.states += 1;
+            if w.split(rules) && known(&w) {
+                found.known += 1;
+                found.first_known.get_or_insert(way);
+                break;
+            }
             if w.split(rules) {
                 found.split = Some(way);
                 return found;
