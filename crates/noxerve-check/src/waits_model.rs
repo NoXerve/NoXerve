@@ -224,8 +224,10 @@ pub struct World {
     /// A candidate sent a voter a pre-vote of a round that it had withdrawn
     /// there already, or an older one.
     pub late_pre_vote: bool,
-    /// A voter's naming moved from one member straight to another that
-    /// does not rank before it, while its newest epoch stayed the same.
+    /// A voter's naming moved from one member, whose pre-vote still waits
+    /// there, straight to another that does not rank before it, while its
+    /// newest epoch stayed the same. A member that withdrew, holds or whose
+    /// link closed gives the naming up, to any waiter.
     pub named_worse: bool,
     /// The id of the link from each candidate to each voter, by candidate
     /// and voter, once it opened again: 0 at first. Kept only when links
@@ -912,6 +914,7 @@ impl WaitsModel {
             if let (Some(a), Some(b)) = (old.named(), new.named())
                 && a != b
                 && old.durable().highest == new.durable().highest
+                && new.kept_round(a).is_some()
                 && !new.ranks_before(b, a)
             {
                 w.named_worse = true;

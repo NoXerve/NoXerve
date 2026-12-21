@@ -52,7 +52,7 @@ const REOPENED: &str = "a link opens again";
 const DELAYED: &str = "a grant comes late";
 const WITHDRAWN: &str = "no pre-vote goes out of a round withdrawn at its voter";
 const SEEN: &str = "no voter keeps an epoch for a candidate that does not reach it";
-const BETTER: &str = "a voter's naming moves only to a better-ranked member within an epoch";
+const BETTER: &str = "a voter's naming moves from a member that still waits there only to a better-ranked one, within an epoch";
 const WAITING: &str =
     "a candidate waits at a voter only while the voter keeps its pre-vote or told it otherwise";
 const UNRELEASED: &str =

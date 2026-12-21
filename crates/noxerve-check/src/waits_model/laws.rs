@@ -54,7 +54,7 @@ impl WaitsModel {
                 },
             ),
             Property::always(
-                "a voter's naming moves only to a better-ranked member within an epoch",
+                "a voter's naming moves from a member that still waits there only to a better-ranked one, within an epoch",
                 |_, w: &World| !w.named_worse,
             ),
             Property::always(
