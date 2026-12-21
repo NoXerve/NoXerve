@@ -43,13 +43,18 @@ fn the_hold_is_safe_and_live() {
     // With voters that keep waiting pre-votes, a search of four faults
     // outgrows a runner's memory (over 15 GB). `HOLD_SEARCH_LIMIT=<minutes>`
     // (the nightly run) searches depth first within that limit, and a
-    // search that stops there says "incomplete"; every run samples it by
-    // seeded random walks, which find bugs and pass nothing.
+    // search that stops there says "incomplete"; every other run samples
+    // it by seeded random walks, which find bugs and pass nothing. Fewer
+    // faults are searched in full.
     let limit = std::env::var("HOLD_SEARCH_LIMIT")
         .ok()
         .filter(|v| !v.is_empty())
         .map(|v| v.parse::<f64>().expect("HOLD_SEARCH_LIMIT is minutes"));
     let checker = m.clone().checker().threads(threads());
+    if m.faults < 4 {
+        let c = checker.spawn_dfs().join();
+        return safe_and_live(&m, &c, "a search", start);
+    }
     match limit {
         Some(minutes) => {
             let limit = std::time::Duration::from_secs_f64(minutes * 60.0);
