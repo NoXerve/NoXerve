@@ -104,6 +104,13 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         20_000,
     ),
     (
+        "answers-a-pre-vote-on-release",
+        "a voter counted the pre-vote that its holder sent before releasing as answered by the release, and kept no later copy of it",
+        "waiting",
+        &[20808003208],
+        20_000,
+    ),
+    (
         "makes-way-where-withdrawn",
         "a candidate made way at a voter that had answered its pre-vote again during the grant round, and waited for nothing",
         "liveness: no holder",

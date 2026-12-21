@@ -105,10 +105,12 @@ impl Waiting {
             return;
         };
         match self.named {
-            Some((n, round, _)) if n == holder => {
+            Some((n, round, _)) if n == holder && !durable.released => {
                 // The waiters rank after it: they need not hear of it. Its
                 // pre-vote counts as answered, so that an older one that
-                // comes late waits for nothing.
+                // comes late waits for nothing. A release of the member
+                // named ends nothing: it asked again since it held, and
+                // that pre-vote is its own.
                 self.named = None;
                 self.let_go(n, round);
                 self.told = Some((holder, durable.highest));

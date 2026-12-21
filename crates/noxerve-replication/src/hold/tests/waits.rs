@@ -1042,3 +1042,26 @@ fn a_candidate_makes_no_way_at_a_voter_that_spoke_again() {
         "asks again: {out:?}"
     );
 }
+
+/// 20 holds, asks again, and releases, its pre-vote taken first: the voter
+/// names it still. That pre-vote is its own, newer than its grant, and the
+/// release does not answer it; a copy of it that comes again waits here.
+#[test]
+fn a_holder_that_asks_again_before_its_release_stays_named() {
+    let mut v = HoldVoter::new();
+    ask(&mut v, &[20]);
+    v.handle(20, &grant(2, 1));
+    assert_eq!(v.holding().map(|h| h.worker), Some(20));
+    let again = pre_vote(3);
+    let reply = v.vote(20, &again).reply;
+    v.take_pre_vote(20, 0, &again, &reply);
+    assert_eq!(v.named(), Some(20));
+    let release = HoldRequest::Release {
+        round: r(4),
+        token: token(1),
+        successor: None,
+        version: 0,
+    };
+    v.handle(20, &release);
+    assert_eq!(v.named(), Some(20), "its pre-vote is not answered");
+}
