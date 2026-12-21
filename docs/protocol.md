@@ -283,7 +283,7 @@ The connecting side, after reading message 2:
 3. derives the accepting side's peer ID `BLAKE3(A_pub)`; if it named an expected peer ID, the two MUST be equal;
 4. asks its admission hook about that peer ID.
 
-If any step fails, it MUST close the socket without sending message 3. Otherwise it sends message 3 and reads message 4. A status of `0x00` establishes the connection; `0x01` means it was not admitted; any other value is a protocol error. In both error cases it MUST close the socket.
+If any step fails, it MUST close the socket without sending message 3. Otherwise it sends message 3 and reads message 4. A status of `0x00` establishes the connection; `0x01` means it was not admitted; any other value is a protocol error. In both error cases it MUST close the socket. Message 4 is not signed: it arrives on the socket whose other end proved `A_pub` in message 2, so only the accepting side could change it, and whatever status it sends is its answer.
 
 The accepting side, after reading message 1, MUST check the header and close the socket if it is not `"NXU1"`. After reading message 3, it MUST verify `sig_C` over `T_C` with `C_pub`, by the strict rules of section 2.1, and close the socket without sending message 4 if the signature is invalid. It then derives `BLAKE3(C_pub)`, asks its admission hook, and sends `0x00` (the connection is established) or `0x01` (followed by closing the socket).
 

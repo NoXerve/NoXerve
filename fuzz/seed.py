@@ -109,6 +109,9 @@ def unix_handshake():
     # An honest peer with the vectors' key, both sides admitting.
     for flags in (4, 5, 4 | 1 | 8 | 32, 1 | 4 | 32):
         write("unix_handshake", bytes([flags, 0xff, 0xff, 0]) + seed)
+    # The accepting side refuses, and the unsigned status byte is changed to
+    # admitted: that side's answer, so the handshake completes.
+    write("unix_handshake", bytes([1 | 4 | 8, 0, 132, 1]) + seed)
 
 
 def manifest():
