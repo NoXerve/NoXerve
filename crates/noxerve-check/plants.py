@@ -298,8 +298,8 @@ PLANTS = {
     "releases-a-claimed-epoch": [
         (
             HOLD,
-            "if !claimed.is_empty() && !yields && stray.is_none_or(|s| s == token) =>",
-            f"if !claimed.is_empty() && !yields && stray.is_none_or(|s| s == token) && !{on('releases-a-claimed-epoch')} =>",
+            "if !claimed.is_empty()\n                    && !yields",
+            f"if !claimed.is_empty()\n                    && !{on('releases-a-claimed-epoch')}\n                    && !yields",
         )
     ],
     "withdrawn-pre-vote-waits": [
