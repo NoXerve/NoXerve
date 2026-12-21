@@ -119,9 +119,11 @@ impl World {
     /// The waiting law: if a candidate believes that its pre-vote of round
     /// `r` waits at voter `v`, then `v` keeps that pre-vote, waiting or
     /// named, or the last that `v` said of it was no refusal that makes it
-    /// wait. What the voter said may still be on its way: the candidate is
-    /// told either way. (The model's candidates hear of a link that closes
-    /// at once.)
+    /// wait, or a copy of it is on its way to `v` over the next link. What
+    /// the voter said may still be on its way: the candidate is told either
+    /// way. (The model's candidates hear of a link that closes at once; an
+    /// answer the voter gave over the link that closed may come after, as
+    /// one relayed would, while the copy sent again is under way.)
     pub fn waits_kept(&self) -> bool {
         (CANDIDATES.iter().zip(&self.candidates)).all(|(&c, cand)| {
             let Some((round, waits)) = cand.waits_at() else {
@@ -131,7 +133,13 @@ impl World {
                 let Some(i) = VOTERS.iter().position(|&x| x == v) else {
                     return true;
                 };
+                let on_its_way = self.links.get(&(c, v)).is_some_and(|queue| {
+                    queue.iter().any(|m| {
+                        matches!(m, Msg::Request(HoldRequest::PreVote { round: r, .. }) if *r == round)
+                    })
+                });
                 self.voters[i].kept_round(c) == Some(round)
+                    || on_its_way
                     || !matches!(self.said.get(&(v, c)), Some(&(r, refusal)) if r == round && super::makes_wait(c, refusal))
             })
         })
