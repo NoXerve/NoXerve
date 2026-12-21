@@ -721,8 +721,9 @@ fn missed_without_a_path() -> WaitsModel {
 ///   candidates that cannot win, and nobody gets the hold;
 /// - `names-past-a-grant`: a voter keeps naming a member after another
 ///   came to hold there;
-/// - `makes-way-only-for-fresh`: a voter that missed a release keeps the
-///   epoch for good, and nobody gets the hold;
+/// - `waits-for-a-better-claim`: a waiting candidate that voters keep an
+///   epoch for goes on waiting when a better-ranked member claims the
+///   hold, and nobody gets it;
 /// - `probe-kept-waiting`: a voter keeps a probe waiting, and names the
 ///   candidate that only asked for its key;
 /// - `older-pre-vote-replaces`: an older pre-vote that comes late takes
@@ -736,11 +737,7 @@ fn missed_without_a_path() -> WaitsModel {
 ///   release cannot reach;
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
-///   voter answered it without naming that member;
-/// - `counts-an-older-back-as-kept`: a candidate that a `back` named an
-///   older epoch to releases the epoch it asked for, though it claimed a
-///   hold whose handover brings it: with no path to a voter, its releases
-///   go round for ever, and the run passes its allowance of messages.
+///   voter answered it without naming that member.
 ///
 /// The model does not find `answers-no-later-claim` (rule 11: a
 /// candidate tells a later-ranked member once more when that member
@@ -754,6 +751,20 @@ fn missed_without_a_path() -> WaitsModel {
 /// An answer that a closing link loses is asked for again once the voter
 /// is back. So rule 11 tells the member one answer earlier, and no run
 /// that the model makes needs it to reach a holder.
+///
+/// Nor does it find `counts-an-older-back-as-kept` (rule 12b: an older
+/// epoch that only a `back` named counts as nothing kept before), which
+/// its unit test alone finds
+/// (`a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one`).
+/// Planted, a candidate releases the epoch it asked for though its claim
+/// may bring a handover of it, and the handover fails at every voter that
+/// the release reached first. Such releases went round for ever only
+/// where the successor had no path to a voter. A voter now votes for a
+/// successor only if it sees a path from it (voter rule 5), so the
+/// handover is a plain release there and the next attempt ends it; the
+/// plant then costs messages, not a holder, and every graph of
+/// `every_reach_pattern` with one missed release stays within its
+/// allowance with it.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
@@ -761,14 +772,12 @@ fn a_planted_bug_is_found() {
     let (m, property) = match bug.as_str() {
         "keeps-waiting" => (stall(), HOLDER),
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
-        "makes-way-only-for-fresh" => (missed_through_a_relay(), HOLDER),
+        "waits-for-a-better-claim" => (missed_through_a_relay(), HOLDER),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
-        // Its run-away fails the allowance of messages, not only a holder.
-        "counts-an-older-back-as-kept" => (missed_without_a_path(), BOUNDED),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
     };
