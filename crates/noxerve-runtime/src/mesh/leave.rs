@@ -53,6 +53,8 @@ pub(crate) struct Leaving {
     /// Once the worker says goodbye: the announcements under way. Each
     /// ends once it is queued on its link, or will not be.
     farewells: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
+    /// Woken when membership declares a member dead or gone.
+    pub(super) gone: Notify,
 }
 
 impl Leaving {
@@ -123,9 +125,77 @@ impl Mesh {
             self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
             // The announcements are on the links that close below.
             self.leaving.farewells().await;
+            self.settle().await;
         }
         self.end().await;
         handover
+    }
+
+    /// Waits until each link has taken the frames queued on it, or closed,
+    /// or membership declared its peer dead or gone. Meanwhile membership,
+    /// which left, watches the members whose links still hold frames for
+    /// them, and only those: a peer that stopped, and takes no frame, ends
+    /// the wait with its verdict. The worker still reads its links, so its
+    /// probes are answered and a peer that leaves too is not held up.
+    async fn settle(self: &Arc<Self>) {
+        let links: Vec<_> = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .cloned()
+            .collect();
+        let (ended, mut endings) = mpsc::unbounded_channel();
+        let mut holding: BTreeMap<WorkerId, usize> = BTreeMap::new();
+        for link in links {
+            let member = link.is_member().then_some(link.worker);
+            if let Some(id) = member {
+                *holding.entry(id).or_default() += 1;
+            }
+            let (mesh, ended) = (self.clone(), ended.clone());
+            self.driver.spawn(async move {
+                tokio::select! {
+                    () = link.written() => {}
+                    () = mesh.verdict_on(member) => {}
+                }
+                let _ = ended.send(member);
+            });
+        }
+        drop(ended);
+        self.step_view(view::Input::Watch(holding.keys().copied().collect()));
+        while let Some(member) = endings.recv().await {
+            let Some(id) = member else { continue };
+            if let Some(count) = holding.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    holding.remove(&id);
+                    self.step_view(view::Input::Watch(holding.keys().copied().collect()));
+                }
+            }
+        }
+    }
+
+    /// Whether membership declared member `id` dead or gone.
+    fn has_verdict(&self, id: WorkerId) -> bool {
+        let status = self.with_membership(|m| m.status(id)).flatten();
+        status.is_some_and(|s| !s.in_view())
+    }
+
+    /// Ends once membership declares `member` dead or gone; never for a
+    /// peer that is no member.
+    async fn verdict_on(&self, member: Option<WorkerId>) {
+        let Some(id) = member else {
+            return std::future::pending().await;
+        };
+        loop {
+            let woken = self.leaving.gone.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.has_verdict(id) {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Stops every round, listener and hold, without a word to the group.
@@ -153,8 +223,11 @@ impl Mesh {
         // Each link closes once its connection took every frame queued on
         // it, or once it closed. A peer that has left too still reads
         // (see `Mesh::adopt`), so two that leave at once do not wait for
-        // each other.
-        let closing: Vec<_> = (links.iter().cloned())
+        // each other. A link to a member declared dead or gone is not
+        // waited for: its peer may take no frame again.
+        let closing: Vec<_> = (links.iter())
+            .filter(|link| !(link.is_member() && self.has_verdict(link.worker)))
+            .cloned()
             .map(|link| {
                 self.driver.run(async move {
                     link.written().await;

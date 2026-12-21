@@ -556,7 +556,7 @@ impl Membership {
 
     /// A suspect whose progress ran out unconfirmed, to be probed out of
     /// turn.
-    fn next_urgent(&mut self) -> Option<WorkerId> {
+    pub(super) fn next_urgent(&mut self) -> Option<WorkerId> {
         while let Some(id) = self.urgent.pop_front() {
             if self.suspects.get(&id).is_some_and(|s| s.checking) {
                 return Some(id);

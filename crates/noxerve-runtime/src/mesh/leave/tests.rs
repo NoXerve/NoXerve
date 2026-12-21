@@ -1,6 +1,7 @@
 //! The waits of a worker that leaves end on events, never on a time: its
 //! goodbye is queued on the link that opens for it, and each link closes
-//! once its frames are written or it closed.
+//! once its frames are written, or it closed, or membership declared its
+//! peer dead.
 //!
 //! The pacer runs on tokio's paused clock, so a test waits as many ticks as
 //! it says, at once and the same in every run.
@@ -108,7 +109,7 @@ async fn a_link_closes_once_its_frames_are_written() {
     }
     let leaving = leave(&mesh);
     ticks(&mesh, 2_000).await;
-    assert!(mesh.is_over());
+    assert!(mesh.driver.stopped());
     assert!(
         !leaving.is_finished(),
         "the worker closed a link whose frames were not written"
@@ -140,11 +141,11 @@ async fn a_link_that_takes_no_frame_ends_the_wait_once_it_closes() {
     assert!(link.is_closed());
 }
 
-/// Two workers that leave at once, each with frames for the other that its
+/// Two starts that end at once, each with frames for the other that its
 /// link cannot hold yet, write them all and close: a start that is over
 /// still reads, though it acts on nothing.
 #[tokio::test(start_paused = true)]
-async fn two_workers_that_leave_at_once_write_each_other_everything() {
+async fn two_starts_that_end_at_once_write_each_other_everything() {
     let (a, _a_jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
     let (b, _b_jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
     let (at_a, at_b) = pair(a.key.peer_id(), b.key.peer_id(), 1);
@@ -155,8 +156,7 @@ async fn two_workers_that_leave_at_once_write_each_other_everything() {
         to_a.post(&frame(id)).unwrap();
     }
     // Both are over before either link carries a frame.
-    let (one, two) = tokio::join!(a.leave(), b.leave());
-    assert_eq!((one, two), (Handover::Complete, Handover::Complete));
+    tokio::join!(a.end(), b.end());
     // Each took the other's hello and four frames.
     assert_eq!(a_took.load(Ordering::Relaxed), 5);
     assert_eq!(b_took.load(Ordering::Relaxed), 5);
@@ -253,4 +253,63 @@ async fn the_goodbye_waits_for_the_link_that_opens_for_it() {
     });
     assert!(goodbye, "no goodbye among {frames:?}");
     assert_eq!(leaving.await.unwrap(), Handover::Complete);
+}
+
+/// A member that stopped, but did not die, takes no frame: its link stays
+/// full. The worker that leaves keeps detecting that member's failure, and
+/// only its, and ends its leave on the verdict.
+#[tokio::test(start_paused = true)]
+async fn a_leave_ends_on_the_verdict_on_a_member_that_stopped() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    let at = "quic://127.0.0.1:1";
+    mesh.start(vec![], at.into(), vec![], None, Default::default());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let member = worker_id(&peer);
+    let there = "quic://127.0.0.1:2";
+    let (mine, theirs) = pair(mesh.key.peer_id(), peer, 1);
+    let link = mesh.adopt(Box::new(mine));
+    let hello = Mesh::hello_from("org.example.starts", "", there, 3, &[], &Detail::default());
+    theirs
+        .send(wire::encode(&Frame::Hello(hello)).unwrap())
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if link.is_member() {
+            break;
+        }
+        ticks(&mesh, 1).await;
+    }
+    assert!(link.is_member());
+    let news = Update {
+        id: member,
+        incarnation: 3,
+        status: Status::Alive,
+        addr: there.into(),
+        meta: Default::default(),
+        accuser: None,
+    };
+    mesh.step_view(view::Input::Receive {
+        from: member,
+        link: link.id,
+        message: Message::Gossip {
+            heartbeat: 1,
+            gossip: vec![news],
+        },
+    });
+    // From now on the member reads nothing, and its end stays open.
+    for id in 1..=3 {
+        link.post(&frame(id)).unwrap();
+    }
+    let leaving = leave(&mesh);
+    ticks(&mesh, 100).await;
+    assert!(!leaving.is_finished(), "the leave ended before the verdict");
+    let left = tokio::time::timeout(Duration::from_secs(3_600), leaving).await;
+    assert_eq!(left.expect("no verdict").unwrap(), Handover::Complete);
+    let status = mesh.with_membership(|m| m.status(member)).flatten();
+    assert_eq!(status, Some(Status::Dead));
+    assert!(
+        link.queues.main.load(Ordering::Relaxed) > 0,
+        "the frames went out"
+    );
+    drop(theirs);
 }
