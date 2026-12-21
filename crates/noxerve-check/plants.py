@@ -9,7 +9,8 @@ still find theirs.
 
     plants.py           plants every bug in the working tree, each behind
                         its name: NOXERVE_PLANTED=<name> turns it on
-    plants.py --tests   prints each bug with the test that finds it
+    plants.py --tests   prints each bug with the package and the test that
+                        finds it
     plants.py --seeded  prints the bugs that the bus has seeds for
 
 It fails, and changes nothing, when a place to plant in is gone. It never
@@ -24,10 +25,15 @@ REPLICATION = "crates/noxerve-replication/src/"
 EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
 REGISTER = REPLICATION + "register.rs"
+RUNTIME = "crates/noxerve-runtime/src/"
 
 
 def on(name):
     return f'crate::planted("{name}")'
+
+
+def on_runtime(name):
+    return f'noxerve_replication::planted("{name}")'
 
 
 # By name: the file, the text there, and the text that plants the bug.
@@ -167,6 +173,14 @@ PLANTS = {
             f".extend(gone.iter().filter(|v| !{on('waits-for-gone-voters')} && self.config.voters",
         )
     ],
+    "resolves-nothing": [
+        (
+            RUNTIME + "replicas/resolve.rs",
+            "    pub(crate) fn resolve_all(&self, mesh: &Arc<Mesh>) {\n",
+            "    pub(crate) fn resolve_all(&self, mesh: &Arc<Mesh>) {\n"
+            f"if {on_runtime('resolves-nothing')} {{ return; }}\n",
+        )
+    ],
 }
 
 # By name: the test that finds the bug.
@@ -188,6 +202,13 @@ TESTS = {
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
     "waits-for-gone-voters": "hold::tests::votes::an_attempt_ends_once_too_few_voters_are_left",
+    "resolves-nothing": "sim::growths::losses::losing_one_state_at_a_time_breaks_no_promise",
+}
+
+# The package of each test, if it is not noxerve-replication: a law of the
+# runtime's simulation, run on one seed of its own.
+PACKAGES = {
+    "resolves-nothing": "noxerve-runtime",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
@@ -214,7 +235,8 @@ def main():
     if PLANTS.keys() != TESTS.keys():
         sys.exit(f"without a test or a place: {PLANTS.keys() ^ TESTS.keys()}")
     if sys.argv[1:] == ["--tests"]:
-        print("\n".join(f"{name} {test}" for name, test in TESTS.items()))
+        package = lambda name: PACKAGES.get(name, "noxerve-replication")
+        print("\n".join(f"{name} {package(name)} {test}" for name, test in TESTS.items()))
         return
     if sys.argv[1:] == ["--seeded"]:
         print("\n".join(SEEDED))
