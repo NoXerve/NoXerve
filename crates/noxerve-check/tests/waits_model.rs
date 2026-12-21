@@ -624,6 +624,47 @@ fn a_missed_release_with_no_path() {
     sampled(&m, &[], 6);
 }
 
+/// 10 links to voters 1 and 2 and to 20, which reaches those voters only
+/// through it; a voter may miss one release. A voter that missed 20's
+/// release keeps its epoch while 10 waits: 20's answer to 10's later claim
+/// releases it again. Sampled, as [`a_missed_release_is_released_again`].
+/// With `NOXERVE_WAITS=all` (the protocol checks).
+#[test]
+fn a_missed_release_through_a_relay() {
+    if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
+        return;
+    }
+    sampled(&missed_through_a_relay(), &[], 8);
+}
+
+/// The model of [`a_missed_release_through_a_relay`].
+fn missed_through_a_relay() -> WaitsModel {
+    let mut m = WaitsModel::new(&[(10, &[1, 2])]);
+    m.links.insert((10, 20));
+    m.misses = 1;
+    m
+}
+
+/// 10 links to voters 2 and 3, 20 to voter 1, and voter 1 to voter 2: 10
+/// reaches voter 1 through voter 2, and 20 voters 2 and 3 through voters 1
+/// and 2. A grant may come late. Sampled, as
+/// [`a_late_grant_leaves_no_stall`]. With `NOXERVE_WAITS=all`.
+#[test]
+fn a_late_grant_through_relays() {
+    if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
+        return;
+    }
+    sampled(&delayed_through_relays(), &[], 9);
+}
+
+/// The model of [`a_late_grant_through_relays`].
+fn delayed_through_relays() -> WaitsModel {
+    let mut m = WaitsModel::new(&[(10, &[2, 3]), (20, &[1])]);
+    m.links.insert((1, 2));
+    m.delays = 1;
+    m
+}
+
 /// The model of [`a_missed_release_with_no_path`].
 fn missed_without_a_path() -> WaitsModel {
     let mut m = WaitsModel::new(&[(10, &[2, 3]), (20, &[1]), (30, &[2])]);
@@ -657,11 +698,11 @@ fn a_planted_bug_is_found() {
     let (m, property) = match bug.as_str() {
         "keeps-waiting" => (stall(), HOLDER),
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
-        "makes-way-only-for-fresh" => (missed(), HOLDER),
+        "makes-way-only-for-fresh" => (missed_through_a_relay(), HOLDER),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
-        "answers-no-later-claim" => (delayed(), HOLDER),
+        "answers-no-later-claim" => (delayed_through_relays(), HOLDER),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
     };

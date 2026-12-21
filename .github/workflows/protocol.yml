@@ -182,6 +182,7 @@ jobs:
                 candidates_that_cannot_win_make_way a_probe_waits_for_nothing \
                 a_late_pre_vote_takes_no_newer_ones_place a_late_no_way_report_keeps_the_voter_in_reach \
                 a_late_grant_leaves_no_stall a_missed_release_is_released_again a_missed_release_with_no_path \
+                a_missed_release_through_a_relay a_late_grant_through_relays \
                 waiting_candidates_make_way_within_the_bound \
                 every_reach_pattern; do
               [[ -z ${WAITS_CHECKS:-} || " $WAITS_CHECKS " == *" $check "* ]] || continue
