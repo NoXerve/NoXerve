@@ -132,6 +132,8 @@ jobs:
             --nocapture --test-threads 1 $tests
       - name: First sets, every order of three workers, and walks of four with cut links or a worker down
         if: ${{ matrix.check == 'first set' }}
+        # About 1.5 times the longest run, 14.5 minutes, build included.
+        timeout-minutes: 22
         # A seed of this night, and the states of each walk. One walk at a
         # time: several of ten million states at once take more memory than
         # the runner has.
@@ -141,6 +143,8 @@ jobs:
             --nocapture --include-ignored --skip no_worker_down --test-threads 1
       - name: First sets, every order with workers that go down
         if: ${{ matrix.check == 'first set downs' }}
+        # About 1.5 times the longest run, 6.2 minutes, build included.
+        timeout-minutes: 10
         # A seed of this night, and the states of each walk, one at a time.
         run: |
           NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 )) NOXERVE_WALK_STATES=10000000 \
