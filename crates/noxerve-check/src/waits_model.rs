@@ -659,12 +659,7 @@ impl World {
     fn left(&self) -> usize {
         let queued: usize = self.links.values().map(VecDeque::len).sum();
         let beats: usize = self.beats.iter().map(|&b| usize::from(b)).sum();
-        let budgets = [
-            self.reranks,
-            self.misses,
-            self.probes,
-            self.lates,
-        ];
+        let budgets = [self.reranks, self.misses, self.probes, self.lates];
         queued
             // A grant that may still be held back, and one held back,
             // count twice: once for itself, once for the news of the link

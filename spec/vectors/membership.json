@@ -272,9 +272,7 @@
           },
           "then": {
             "degraded": false,
-            "events": [
-              "reach"
-            ],
+            "events": [],
             "progress": 20
           }
         },
