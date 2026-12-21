@@ -702,10 +702,9 @@ impl World {
         let other = used.iter().find(|s| s != &one).expect("two sets");
         let picks = &self.picks.0;
         let blind = picks.iter().any(|p| &&p.set == one && p.blind);
-        blind
-            && picks
-                .iter()
-                .any(|p| &&p.set == other && p.away.contains(&one[0]))
+        // Another worker picked the other set while the member was away.
+        let away = |p: &Picked| p.by != one[0] && p.away.contains(&one[0]);
+        blind && picks.iter().any(|p| &&p.set == other && away(p))
     }
 
     fn split(&self, rules: Rules) -> bool {
