@@ -437,10 +437,12 @@ fn a_lone_candidate_holds_once_the_holder_is_dead() {
 /// voter that lives. 10 and 30 reach voters 1, 2 and 3. A voter that came
 /// free while only 30 waited there names 30, and 10's pre-vote comes after:
 /// the voter names 10 instead, which ranks first, or 10 and 30 each wait
-/// for a voter that names the other.
+/// for a voter that names the other. Its search does not end within half
+/// an hour (over 220 million states): every run samples it, and the
+/// nightly run searches it for its limit.
 #[test]
 fn a_better_waiter_is_named_where_the_quorum_is_every_live_voter() {
-    holds(&live_quorum(), &[]);
+    sampled(&live_quorum(), &[], 10);
 }
 
 fn live_quorum() -> WaitsModel {
