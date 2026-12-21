@@ -47,9 +47,9 @@
 //! - **Late grants.** The link that carries a candidate's grant to a voter
 //!   may close with it, up to [`WaitsModel::delays`] times: the candidate
 //!   hears that no way took it, and the grant still comes to the voter
-//!   later, over a link that opened again: the candidate then hears that
-//!   the voter is back ([`HoldCandidate::voter_back`]), as the runtime
-//!   tells it of every link that opens. The voter may then keep an epoch
+//!   later, over a link that opened again: the candidate hears that the
+//!   voter is back ([`HoldCandidate::voter_back`]), as the runtime tells it
+//!   of every link that opens, at any moment after. The voter may then keep an epoch
 //!   for a candidate whose attempt failed, newer than the one that a
 //!   better-ranked candidate told it of.
 //!
@@ -182,6 +182,9 @@ pub struct World {
     /// each comes to the voter later. Grants that may still be held back.
     delayed: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
     delays: u8,
+    /// Links that opened again for a grant that came late, by candidate
+    /// and voter, which the candidate has not heard of yet.
+    opened: BTreeSet<(WorkerId, WorkerId)>,
     /// Whether a grant held back came.
     pub came_delayed: bool,
     /// A candidate sent a voter a pre-vote of a round that it had withdrawn
@@ -290,6 +293,9 @@ pub enum Action {
     /// The grant that the link from the candidate to the voter held back
     /// comes.
     Arrive(WorkerId, WorkerId),
+    /// The candidate hears that the voter is back, over the link that
+    /// opened again for a grant that came late.
+    Reopened(WorkerId, WorkerId),
 }
 
 /// What a check saw over the states it explored: the states past the
@@ -606,6 +612,7 @@ impl World {
         ];
         queued
             + self.delayed.len()
+            + self.opened.len()
             + self.older.len()
             + (VOTERS.len() - self.knows.len())
             + beats
@@ -642,6 +649,7 @@ impl Model for WaitsModel {
             reopens: self.reopens,
             reopened: false,
             delayed: BTreeMap::new(),
+            opened: BTreeSet::new(),
             delays: self.delays,
             came_delayed: false,
             late_pre_vote: false,
@@ -716,6 +724,7 @@ impl WaitsModel {
             actions.extend(grants.map(|(&(from, to), _)| Action::Delay(from, to)));
         }
         actions.extend(w.delayed.keys().map(|&(c, v)| Action::Arrive(c, v)));
+        actions.extend(w.opened.iter().map(|&(c, v)| Action::Reopened(c, v)));
     }
 
     fn step(&self, before: &World, action: Action) -> Option<World> {
@@ -813,6 +822,10 @@ impl WaitsModel {
                         msg: Msg::Request(request),
                     },
                 );
+                w.opened.insert((from, to));
+            }
+            Action::Reopened(from, to) => {
+                w.opened.remove(&(from, to));
                 let c = Self::index(from)?;
                 let out = w.candidates[c].voter_back(to);
                 Self::outputs(&mut w, c, out);
