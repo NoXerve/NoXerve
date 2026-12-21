@@ -1542,7 +1542,7 @@ impl Mesh {
         let earlier = self.known_before(link);
         if earlier.is_none() {
             let start = link.incarnation().unwrap_or_default();
-            self.state.admitted_new(link.worker, start);
+            self.starts.admitted_new(link.worker, start);
         }
         // The newcomer is in this worker's universe from its admission on,
         // stored before the answer leaves: a later start of this worker

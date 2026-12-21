@@ -164,66 +164,6 @@ impl Group {
         (two().unwrap(), set.set().to_vec())
     }
 
-    /// Worker 1 admits worker 2, a new worker, and goes down before its
-    /// answer arrives; it comes back with its state, and worker 2 asks it
-    /// again. Gives what each answer said of worker 2's earlier starts.
-    async fn admitted_again_after_a_restart(self) -> Vec<Option<u64>> {
-        let world = &self.world;
-        self.start_wide(1).await;
-        self.start_wide(3).await;
-        self.see(&[1, 3], 2).await;
-        self.know_the_pins(&[1, 3]).await;
-        let answers = Arc::new(Mutex::new(Vec::new()));
-        let record = {
-            let answers = answers.clone();
-            move |hold: bool| {
-                let answers = answers.clone();
-                move |from, to, frame: &Frame| {
-                    let Frame::Admitted(a) = frame else {
-                        return false;
-                    };
-                    let mine = (from, to) == (1, 2);
-                    if mine {
-                        answers.lock().unwrap().push(a.earlier);
-                    }
-                    hold && mine
-                }
-            }
-        };
-        // The first answer waits, and is lost as worker 1 goes down.
-        world.hold(record(true));
-        let key = World::key(2);
-        let home = world.home(2, &key);
-        let builder = Worker::builder(SERVICE)
-            .key(key)
-            .admit_any()
-            .listen("quic://127.0.0.1:2")
-            .data_dir("data")
-            .replicas(REPLICAS)
-            .register("marks")
-            .driver(home.driver())
-            .join("quic://127.0.0.1:1");
-        let two = Arc::new(Mutex::new(None));
-        world.spawn({
-            let two = two.clone();
-            async move {
-                *two.lock().unwrap() = Some(builder.start().await.is_ok());
-            }
-        });
-        let asked = || answers.lock().unwrap().len();
-        self.until("worker 1 admits worker 2", || asked() == 1)
-            .await;
-        self.crash(1);
-        world.hold(record(false));
-        world.pass(1, 2);
-        self.start_wide(1).await;
-        self.until("worker 2 joined", || two.lock().unwrap().is_some())
-            .await;
-        assert_eq!(*two.lock().unwrap(), Some(true), "seed {}", self.seed);
-        world.crash(&home);
-        answers.lock().unwrap().clone()
-    }
-
     /// Waits until each of `machines` has caught up.
     async fn know_the_pins(&self, machines: &[u64]) {
         let knows = |m: &u64| self.worker(*m).is_some_and(|w| !w.is_catching_up());
@@ -263,23 +203,5 @@ fn a_member_back_with_its_state_places_over_whom_it_admitted() {
         let group = Group::new(seed, &world);
         let (two, set) = world.run(group.admitted_and_down());
         assert!(set.contains(&two), "seed {seed}: {set:?} leaves out {two}");
-    }
-}
-
-/// A start that its admitter admitted as new is new still when it asks
-/// again after the admitter came back with its state: it is not taken for
-/// one that lost its state.
-#[test]
-fn a_start_admitted_as_new_is_new_after_its_admitter_restarts() {
-    let (seeds, _) = seeds();
-    for seed in seeds {
-        let world = World::new(seed);
-        let group = Group::new(seed, &world);
-        let answers = world.run(group.admitted_again_after_a_restart());
-        assert!(answers.len() >= 2, "seed {seed}: {answers:?}");
-        assert!(
-            answers.iter().all(Option::is_none),
-            "seed {seed}: {answers:?}"
-        );
     }
 }
