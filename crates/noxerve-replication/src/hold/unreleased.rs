@@ -44,7 +44,8 @@ impl HoldCandidate {
     /// membership's heartbeat or when a voter is back ([`Self::is_stalled`]).
     /// The voter counts out of reach only until this candidate hears from
     /// it a frame that does not name `from` as holder, or a link to it
-    /// opens ([`Self::heard_from`], [`Self::voter_back`]).
+    /// opens ([`Self::heard_from`], [`Self::voter_back`]); an attempt that
+    /// stalled then asks anew.
     pub(super) fn take_unreleased(&mut self, from: WorkerId, voter: WorkerId) -> Vec<Output> {
         if from == self.id || self.config.voters.binary_search(&voter).is_err() {
             return Vec::new();

@@ -1266,11 +1266,17 @@ fn a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch() {
         sign(3, 10, pre_vote(r(1), Some(Refusal::Held { holder: 20 }), 3)),
     );
     assert_eq!(c.unreleased().get(&3), Some(&20));
-    c.handle(
+    let out = c.handle(
         3,
         sign(3, 10, pre_vote(r(1), Some(Refusal::Held { holder: 30 }), 4)),
     );
     assert!(c.unreleased().is_empty());
+    assert!(!c.is_stalled());
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(2, HoldRequest::PreVote { .. }))),
+        "{out:?}"
+    );
 }
 
 /// 10 waits for voters 1 and 2, as voter 3 is out of its reach; voter 1

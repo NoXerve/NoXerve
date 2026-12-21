@@ -1643,7 +1643,13 @@ impl HoldCandidate {
     /// signed by a key that is not the sender's, that do not verify, from
     /// an evicted key, to other rounds, or repeated, are ignored.
     pub fn handle(&mut self, from: WorkerId, signed: SignedReply) -> Vec<Output> {
+        let marked = self.unreleased.len();
         let mut out = self.take_reply(from, signed);
+        // A voter counts in reach again: an attempt that stalled for want
+        // of it asks anew.
+        if self.unreleased.len() < marked && self.stalled {
+            out.extend(self.unstall());
+        }
         out.extend(self.make_way_for_unreleased());
         out
     }
