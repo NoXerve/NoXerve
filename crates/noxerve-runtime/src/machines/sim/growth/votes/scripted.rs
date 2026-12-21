@@ -65,7 +65,10 @@ fn a_move_into_the_set_of_another_lineage_is_not_made() {
 /// members are pinned to [2, 3, 4] by a move from [3]: they answer its
 /// request with their moves, which never pin [1, 2, 4], and it drops the
 /// set (rule 7). Planted, it takes no such answer as a refusal, and asks
-/// for ever, untold.
+/// for ever, untold. The sweep reaches this seldom now: a candidate that
+/// hears of the set in use before it moves asks that one first (rule 3),
+/// as in seed 4341, which found it before, so only a first pin whose other
+/// members are pinned by moves of a set it never heard of in use is left.
 #[test]
 fn a_first_pin_whose_voters_moved_elsewhere_is_dropped() {
     for plant in [Plant::None, Plant::IgnoreMoved] {
@@ -90,7 +93,11 @@ fn a_first_pin_whose_voters_moved_elsewhere_is_dropped() {
 /// Worker 1 knows [3] in use, held by its member alone, and its voter is
 /// pinned to [1, 2, 3], a first set no other voter granted: it asks [3],
 /// and its voter refuses worker 2 the set it is pinned to (rule 3).
-/// Planted, it asks its own pin, and its voter grants it.
+/// Planted, it asks its own pin, and its voter grants it. The sweep cannot
+/// tell it now: in the runs where the planted worker splits, as seed
+/// 208081283 did, it learned the set in use and started again before its
+/// voter answered, the memory-only case of item 26, and a worker that
+/// learns of the second set by the grants holds neither (rule 3).
 #[test]
 fn a_worker_that_knows_one_first_set_in_use_asks_it_before_its_own_pin() {
     for plant in [Plant::None, Plant::AsksOwnPastOneInUse] {
@@ -109,5 +116,29 @@ fn a_worker_that_knows_one_first_set_in_use_asks_it_before_its_own_pin() {
         bus.propose(2, 1, own.clone(), promised + 1);
         let granted = bus.workers[&1].vote.promised > promised;
         assert_eq!(granted, plant != Plant::None, "{plant:?}");
+    }
+}
+
+/// Worker 1's voter is pinned to the first set [1, 2, 3], and worker 1
+/// held [4], which moved to [3, 4, 5] since: the voter grants its pin,
+/// standing on no set that grew. Planted, it stands on [4], refuses its
+/// own pin, and those that ask it wait untold. The sweep reached it only by
+/// a move into the voter's own pin, as in seed 208089357, which the voter
+/// now refuses at the move's look; a set it held growing into another set
+/// is left, which takes a worker that holds a set beside its voter's pin.
+#[test]
+fn a_pinned_voter_stands_on_no_set_that_grew() {
+    for plant in [Plant::None, Plant::PinnedStandsOnShown] {
+        let own = vec![1, 2, 3];
+        let mut bus = set_up(plant, &own, &[3, 4, 5], Some(&[4]));
+        for id in [2, 3] {
+            bus.workers.get_mut(&id).unwrap().chosen = Some(own.clone());
+            bus.workers.get_mut(&id).unwrap().vote.from = None;
+        }
+        bus.workers.get_mut(&1).unwrap().vote.certified = Some(vec![4]);
+        let promised = bus.workers[&1].vote.promised;
+        bus.propose(2, 1, own.clone(), promised + 1);
+        let granted = bus.workers[&1].vote.promised > promised;
+        assert_eq!(granted, plant == Plant::None, "{plant:?}");
     }
 }
