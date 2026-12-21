@@ -669,7 +669,7 @@ pub struct WorkerBuilder {
     key_file: Option<PathBuf>,
     digest: String,
     seed: Option<Vec<u8>>,
-    listen: Vec<String>,
+    listen: Vec<joining::Listen>,
     advertise: Option<String>,
     node: Option<String>,
     join: Vec<String>,
@@ -734,7 +734,18 @@ impl WorkerBuilder {
     /// free port) or `unix:///run/greeter.sock`. Repeat for several; the
     /// first is the member address. By default, `quic://127.0.0.1:0`.
     pub fn listen(mut self, addr: impl Into<String>) -> Self {
-        self.listen.push(addr.into());
+        self.listen.push(joining::Listen::Addr(addr.into()));
+        self
+    }
+
+    /// Listens with QUIC on `socket`, a UDP socket the program bound
+    /// itself, in turn with the addresses of [`listen`](Self::listen). A
+    /// program that binds port 0 and passes the address on before the
+    /// worker starts, so that other workers can join through it, keeps the
+    /// port from the bind on: another socket can take an address that was
+    /// free a moment ago. Only on the operating system's driver.
+    pub fn listen_socket(mut self, socket: std::net::UdpSocket) -> Self {
+        self.listen.push(joining::Listen::Socket(socket));
         self
     }
 
@@ -1137,9 +1148,10 @@ impl WorkerBuilder {
         let starts = Arc::new(KnownStarts::open(data_dir.as_ref())?);
 
         if self.listen.is_empty() {
-            self.listen.push("quic://127.0.0.1:0".into());
+            self.listen
+                .push(joining::Listen::Addr("quic://127.0.0.1:0".into()));
         }
-        let listeners = joining::listen(&driver, &self.listen).await?;
+        let listeners = joining::listen(&driver, std::mem::take(&mut self.listen)).await?;
         let addr = member_address(&listeners[0].local_addr(), self.advertise.as_deref());
         let member_addr = match addr {
             Ok(addr) => addr,
