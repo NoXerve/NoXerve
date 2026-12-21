@@ -197,10 +197,11 @@ PLANTS |= {
 }
 
 # A run where a plant of membership shows: 1,000 members, one in eight
-# starved; the check ends well if the metric named failed its limit.
+# starved; the check ends well if the metric named failed its limit. The
+# run itself fails then, so only its summary counts.
 SIM = (
-    "cargo run --release --locked -p noxerve-sim -- --members 1000 "
-    "--only joins-starved --summary planted.md && grep -q '{}.*❌' planted.md"
+    "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
+    "--only joins-starved --summary planted.md; grep -q '{}.*❌' planted.md"
 )
 
 # By name: a check that ends well only if it finds the bug.
