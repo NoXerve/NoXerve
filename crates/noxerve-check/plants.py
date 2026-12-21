@@ -356,6 +356,24 @@ PLANTS = {
             f"        if !{on('drops-any-pre-vote-on-a-close')} && self.waiting.links.get(&from) != Some(&link) {{",
         )
     ],
+    "tells-a-holder-to-the-best-alone": [
+        (
+            WAIT,
+            "        let best = match before.is_empty() {",
+            f"        let best = match before.is_empty() || {on('tells-a-holder-to-the-best-alone')} {{",
+        )
+    ],
+    "tells-waiters-no-holder": [
+        (
+            WAIT,
+            "        let holder = self.holding()?.worker;\n        let open: Vec<WorkerId>",
+            "        let holder = self.holding()?.worker;\n"
+            f"        if {on('tells-waiters-no-holder')} {{\n"
+            "            return None;\n"
+            "        }\n"
+            "        let open: Vec<WorkerId>",
+        )
+    ],
     "lets-a-replaced-naming-go": [
         (
             WAIT,
@@ -502,6 +520,8 @@ TESTS = {
     "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
     "drops-any-pre-vote-on-a-close": "hold::tests::waits::the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting",
     "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
+    "tells-a-holder-to-the-best-alone": "hold::tests::waits::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
+    "tells-waiters-no-holder": "hold::tests::waits::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
@@ -535,6 +555,8 @@ SEEDED = [
     "drops-a-newer-pre-vote-on-a-grant",
     "drops-any-pre-vote-on-a-close",
     "lets-a-replaced-naming-go",
+    "tells-a-holder-to-the-best-alone",
+    "tells-waiters-no-holder",
 ]
 
 SWITCH = '''

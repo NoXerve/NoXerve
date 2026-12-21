@@ -57,8 +57,8 @@ pub enum VoterInput {
 }
 
 /// What a hold voter gives: a reply to a candidate, with the state to
-/// store before it leaves. After any input, a pre-vote that waited may be
-/// answered: [`HoldVoter::due`].
+/// store before it leaves. After any input, pre-votes that waited may be
+/// answered: [`HoldVoter::due`], each of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoterOutput {
     /// The candidate to answer.
@@ -94,7 +94,7 @@ impl Machine for HoldVoter {
             VoterInput::Withdraw { from, round } => self.withdraw(from, round),
             VoterInput::LinkClosed(from, link) => self.link_closed(from, link),
         }
-        if let Some((to, reply)) = self.due() {
+        while let Some((to, reply)) = self.due() {
             out.push(VoterOutput {
                 to,
                 reply,

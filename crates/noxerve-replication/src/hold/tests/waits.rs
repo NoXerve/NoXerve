@@ -784,3 +784,39 @@ fn the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting() {
     v.link_closed(10, 2);
     assert_eq!(v.kept_round(10), None);
 }
+
+/// The run of the waits model, voters 4 and 5 dead, that stalled: voter 3
+/// names 10 while 20 waits, and grants 30, which counted the yes it lost.
+/// 10's claim finds no way to 30, which keeps the epoch for a handover
+/// from 10 and asks again at voters that name 20. Every waiter that ranks
+/// before 30 hears that 30 holds here, so 20 claims the hold from 30, and
+/// 30 makes way.
+#[test]
+fn each_waiter_that_ranks_before_a_new_holder_hears_of_it() {
+    let mut v = held(None);
+    ask(&mut v, &[10, 20]);
+    v.verdict(9, Verdict::Dead);
+    assert_eq!(v.due().map(|(w, _)| w), Some(10), "named");
+    let lost_yes = HoldRequest::Grant {
+        round: r(2),
+        token: token(2),
+        version: 0,
+    };
+    let reply = v.handle(30, &lost_yes);
+    assert!(matches!(reply, HoldReply::Granted { .. }), "{reply:?}");
+    let mut told = Vec::new();
+    while let Some((to, reply)) = v.due() {
+        assert!(
+            matches!(
+                reply,
+                HoldReply::PreVote {
+                    refusal: Some(Refusal::Held { holder: 30 }),
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        told.push(to);
+    }
+    assert_eq!(told, [10, 20], "each once, the best-ranked first");
+}

@@ -30,7 +30,7 @@
 //! version than the voter's, each hears `behind` once: one whose version
 //! has caught up since asks again under it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::{GroupSalt, View, WorkerId, place};
 
@@ -49,6 +49,9 @@ pub(super) struct Waiting {
     named: Option<(WorkerId, RoundId, u64)>,
     /// The holder that waiters were last told of.
     told: Option<WorkerId>,
+    /// The holder that the waiters which rank before it were told of, and
+    /// those told: each once.
+    heard: Option<(WorkerId, BTreeSet<WorkerId>)>,
     /// A waiter that a handover made the holder: it is told so.
     handed: Option<WorkerId>,
     /// The link that each candidate's kept pre-vote came on: it waits, or
@@ -119,6 +122,14 @@ impl Waiting {
         if !durable.released && self.open.contains_key(&holder) {
             self.handed = Some(holder);
         }
+    }
+
+    /// The waiters told that `holder` holds: none yet if it is new.
+    fn heard(&mut self, holder: WorkerId) -> &mut BTreeSet<WorkerId> {
+        if self.heard.as_ref().is_none_or(|&(h, _)| h != holder) {
+            self.heard = Some((holder, BTreeSet::new()));
+        }
+        &mut self.heard.as_mut().expect("set").1
     }
 
     /// The best-ranked of `among`, which is not empty.
@@ -257,6 +268,7 @@ impl HoldVoter {
                 self.waiting.open.insert(from, (round, version));
                 if self.holding().map(|h| h.worker) == Some(*holder) {
                     self.waiting.told = Some(*holder);
+                    self.waiting.heard(*holder).insert(from);
                 }
             }
             // A yes names it. A member named before it, which ranks after
@@ -463,16 +475,39 @@ impl HoldVoter {
         Some((best, reply))
     }
 
-    /// Tells the best-ranked waiter who holds now, if that changed since
-    /// waiters were last told.
+    /// Tells each waiter that ranks before the holder who holds now, once
+    /// per holder, best-ranked first, and the best-ranked waiter, if the
+    /// holder changed since waiters were last told. A waiter that ranks
+    /// before the holder claims the hold from it ([`PeerMessage::Back`]),
+    /// and the holder makes way: also one that only keeps an epoch here
+    /// for a handover, and waits at the voters that name the waiter. Were
+    /// only the best-ranked waiter told, and its claim found no way to
+    /// the holder, the next one would wait here for good (protocol
+    /// section 7.5).
+    ///
+    /// [`PeerMessage::Back`]: super::PeerMessage::Back
     fn retell(&mut self) -> Option<(WorkerId, HoldReply)> {
         let holder = self.holding()?.worker;
-        if self.waiting.told == Some(holder) {
-            return None;
-        }
-        self.waiting.told = Some(holder);
         let open: Vec<WorkerId> = self.waiting.open.keys().copied().collect();
-        let best = self.waiting.best(open);
+        let heard = self.waiting.heard(holder).clone();
+        let before: Vec<WorkerId> = (open.iter().copied())
+            .filter(|&w| !heard.contains(&w) && self.ranks_before(w, holder))
+            .collect();
+        let best = match before.is_empty() {
+            false => self.waiting.best(before),
+            true => {
+                if self.waiting.told == Some(holder) {
+                    return None;
+                }
+                self.waiting.told = Some(holder);
+                let best = self.waiting.best(open);
+                if heard.contains(&best) {
+                    return None;
+                }
+                best
+            }
+        };
+        self.waiting.heard(holder).insert(best);
         let (round, _) = self.waiting.open[&best];
         let reply = HoldReply::PreVote {
             round,
