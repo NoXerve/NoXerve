@@ -137,13 +137,15 @@ pub const VOTERS: [WorkerId; 3] = [1, 2, 3];
 /// quorum, 3 of 5, is every voter that lives.
 pub const DEAD_VOTERS: [WorkerId; 2] = [4, 5];
 
-/// The messages that the members may send for each event of a run
-/// ([`WaitsModel::allowance`]): after an event, each of the 3 candidates
-/// may make one attempt more. An attempt sends at most 27 messages: a
-/// pre-vote round of 3 requests, 3 answers, 3 second answers of voters it
-/// waited at and 3 withdrawals; a grant round of 3 requests and 3 answers;
-/// a release round of 3 and 3; a `back` to each of the 2 other candidates;
-/// and one take-over. 3 × 27 = 81.
+/// The messages that the members may send for each event of a run, with
+/// three voters ([`WaitsModel::allowance`]): after an event, each of the 3
+/// candidates may make one attempt more. An attempt sends at most 27
+/// messages: a pre-vote round of 3 requests, 3 answers, 3 second answers
+/// of voters it waited at and 3 withdrawals; a grant round of 3 requests
+/// and 3 answers; a release round of 3 and 3; a `back` to each of the 2
+/// other candidates; and one take-over. 3 × 27 = 81. With two voters more,
+/// dead, each round sends them its requests too, and a pre-vote round its
+/// withdrawals, which nobody answers: 35 an attempt, 105 an event.
 pub const PER_EVENT: u32 = 81;
 
 /// A state of the model.
@@ -367,7 +369,11 @@ impl WaitsModel {
     /// that sends more without an event, as one that goes round for ever,
     /// fails.
     pub fn allowance(&self, w: &World) -> u32 {
-        PER_EVENT * (1 + self.events(w))
+        let per_event = match self.dead_voters {
+            true => 105,
+            false => PER_EVENT,
+        };
+        per_event * (1 + self.events(w))
     }
 
     /// The candidates that hold the hold in their own eyes.
