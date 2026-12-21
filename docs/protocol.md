@@ -1644,7 +1644,7 @@ A tag is a map of five unsigned integers. `epoch` and `sequence` form its stamp 
 
 A value's **lineage** is the tag under which the value was first stored (its **origin**), then, for a value a round of Paxos made (below), the lineage of the value that round found, newest first, at most 8 tags. A write's lineage is its own tag; a register never written has an empty lineage and the zero tag as its origin; a value stored again keeps its lineage.
 
-**Register replica set.** Each worker keeps its **universe**: the set of every worker it has seen in a view or in a `set`, which only grows. A worker with a data directory MUST store its universe whenever it grows, before it uses it: while it cannot, its replicas and voters that are not pinned yet answer `recovering`, and it answers no question for its pins. A register key first used is placed on
+**Register replica set.** Each worker keeps its **universe**: the set of every worker it has seen in a view or in a `set`, and every worker it admitted, which only grows. A worker with a data directory MUST store its universe whenever it grows, before it uses it: while it cannot, its replicas and voters that are not pinned yet answer `recovering`, and it answers no question for its pins. It stores a worker it admits before its `admitted` answer leaves, and refuses the join with `not-announced` if it cannot: a member that admitted a worker that went down before it entered the member's view places no first set without it, also after a restart. A register key first used is placed on
 
 ```text
 replicas = sort(place(salt, universe, service_id || "/state/" || name, key, k))
@@ -1978,7 +1978,7 @@ and waits for the first answer for a count of its own ticks (section 9.2), 500 i
 
 | Answer | Fields | Meaning |
 |---|---|---|
-| `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the worker's view; `seed`: the group's placement seed, a byte string (section 6.2); `earlier`: if the worker knew the newcomer's worker id before this start, the last earlier incarnation it has taken in (section 2.5), 0 if it only saw the worker id in a view or a replica set; left out otherwise | the newcomer may join |
+| `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the worker's view; `seed`: the group's placement seed, a byte string (section 6.2); `earlier`: if the worker knew the newcomer's worker id before this start, the last earlier incarnation it has taken in (section 2.5), 0 if it only saw the worker id in a view or a replica set; left out otherwise, also when it admits again a start that it admitted as new | the newcomer may join |
 | `joining` | `id`; `reports`: an array of reports, below | the worker is joining itself: it will send `admitted` or close the link once its own join has ended, and another `joining` whenever the reports change |
 | `refused` | `id`; `reason`; `message`: text for people; `incarnation`: with the reason `superseded`, the newest incarnation of the newcomer that the sender knows, absent otherwise | the newcomer may not join through this worker; `denied` ends its join, `superseded` has it start over as a later start, below, and any other reason settles this address |
 
@@ -1987,7 +1987,7 @@ The reasons:
 | `reason` | When |
 |---|---|
 | `denied` | every member of the group would refuse the newcomer: the worker's admission decision refused it, it runs another service or package, its envelope version is another (section 9.1), or the group's list of members is too large for a frame (section 3.2), so that no member could give it to the newcomer |
-| `not-announced` | the worker cannot tell the group: it has left its group |
+| `not-announced` | the worker cannot tell the group: it has left its group, or cannot store that it admits the sender |
 | `superseded` | the worker has heard of a later start of the newcomer's worker id (section 2.5). A worker refuses the hello of a worker that runs for the same reason |
 | `unknown` | any other reason |
 

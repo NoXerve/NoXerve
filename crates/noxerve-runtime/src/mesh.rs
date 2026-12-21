@@ -1455,7 +1455,7 @@ impl Mesh {
 
     /// Whether the newcomer on `link` may join, and if so what it needs.
     async fn answer_join(
-        &self,
+        self: &Arc<Self>,
         link: &Arc<Link>,
         id: u64,
     ) -> Result<Admitted, (RefusedReason, String)> {
@@ -1539,6 +1539,20 @@ impl Mesh {
         // Every member's answer, so the newcomer's join ends: it starts no
         // group of its own beside this one.
         fits.map_err(|why| (RefusedReason::Denied, why))?;
+        let earlier = self.known_before(link);
+        if earlier.is_none() {
+            let start = link.incarnation().unwrap_or_default();
+            self.starts.admitted_new(link.worker, start);
+        }
+        // The newcomer is in this worker's universe from its admission on,
+        // stored before the answer leaves: a later start of this worker
+        // places no first set without it, if it went down before it was
+        // in the view.
+        self.step_pins(machines::pins::Input::Seen(vec![link.worker]));
+        if !self.state.keeps_lists(self) {
+            let why = "this worker cannot store whom it admits";
+            return Err((RefusedReason::NotAnnounced, why.into()));
+        }
         let view = self.view();
         Ok(Admitted {
             id: 0,
@@ -1546,7 +1560,7 @@ impl Mesh {
             epoch: view.epoch(),
             members: view.members().to_vec(),
             seed: self.seed.clone(),
-            earlier: self.known_before(link),
+            earlier,
         })
     }
 
