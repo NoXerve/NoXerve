@@ -148,6 +148,36 @@ struct World {
     /// How many workers take part.
     workers: WorkerId,
     links: Links,
+    /// Each set a worker picked, in order.
+    picks: Aside<Vec<Picked>>,
+}
+
+/// What a world notes of its past for a test to read, and no step: worlds
+/// that differ in it alone are one world.
+#[derive(Clone, Debug, Default)]
+struct Aside<T>(T);
+
+impl<T> PartialEq for Aside<T> {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl<T> Eq for Aside<T> {}
+
+impl<T> std::hash::Hash for Aside<T> {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+/// A set a worker picked to ask for.
+#[derive(Clone, Debug)]
+struct Picked {
+    set: Vec<WorkerId>,
+    /// It placed the set, over a universe without a worker that was
+    /// admitted by then.
+    blind: bool,
+    /// The workers that were down, or out of its view, then.
+    away: BTreeSet<WorkerId>,
 }
 
 #[derive(Clone, Debug)]
@@ -536,13 +566,18 @@ impl World {
             }
             Step::Complete(id) => w.input(id, Input::Complete),
             Step::Pick(id) => {
+                let universe = w.up[&id].pins.universe();
+                let admitted = w.up.keys().all(|k| universe.contains(k));
+                let away = (w.up.iter())
+                    .filter(|&(&k, o)| o.down || !w.views(id, k))
+                    .map(|(&k, _)| k)
+                    .collect();
                 let n = w.node(id);
-                let set = n
-                    .named
-                    .clone()
-                    .or_else(|| n.pinned.clone())
-                    .unwrap_or_else(|| placed(rank, &n.pins.base(&[])));
-                n.asking = Some((set, BTreeSet::new()));
+                let known = n.named.clone().or_else(|| n.pinned.clone());
+                let blind = known.is_none() && !admitted;
+                let set = known.unwrap_or_else(|| placed(rank, &n.pins.base(&[])));
+                n.asking = Some((set.clone(), BTreeSet::new()));
+                w.picks.0.push(Picked { set, blind, away });
             }
             Step::Grant { to, member } => {
                 let (set, _) = w.up[&to].asking.clone().expect("a set it asks for");
@@ -649,6 +684,24 @@ impl World {
 
     /// Two workers used the object on two sets, or one does not know of
     /// the only one.
+    /// Whether the split is the gap that protocol item 26 leaves, which the
+    /// agreed stem set closes (#107): a worker placed a set of one over a
+    /// universe without a worker admitted by then, and its member was down
+    /// or out of the view of the worker that picked the other set.
+    fn item_26(&self) -> bool {
+        let used: BTreeSet<_> = self.up.values().filter_map(|n| n.used.as_ref()).collect();
+        let (Some(one), 2) = (used.iter().find(|s| s.len() == 1), used.len()) else {
+            return false;
+        };
+        let other = used.iter().find(|s| s != &one).expect("two sets");
+        let picks = &self.picks.0;
+        let blind = picks.iter().any(|p| &&p.set == one && p.blind);
+        blind
+            && picks
+                .iter()
+                .any(|p| &&p.set == other && p.away.contains(&one[0]))
+    }
+
     fn split(&self, rules: Rules) -> bool {
         if rules.learn {
             let knows = |n: &Node| n.pins.is_catching_up() || n.pinned == Some(vec![1]);
