@@ -1412,12 +1412,12 @@ impl Mesh {
         let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
-        let conn = link.conn.clone();
-        let driver = self.driver.clone();
+        // The refusal goes out first: the link closes once the connection
+        // took it, or once the connection failed and will take nothing.
+        let link = link.clone();
         self.driver.spawn(async move {
-            // Let the refusal go out first.
-            driver.platform().sleep(Duration::from_millis(200)).await;
-            conn.close().await;
+            link.written().await;
+            link.conn.close().await;
         });
     }
 
