@@ -828,6 +828,17 @@ fn a_voter_that_names_a_member_grants_only_that_one() {
     assert_eq!(refusal(&reply), Some(Refusal::Named { holder: 10 }));
     assert_eq!(v.holding(), None);
     assert_eq!(v.kept_round(20), Some(r(1)), "20 waits");
+    // 20 releases the epoch it asked for: the voter keeps nothing for it,
+    // and stores nothing, so that 10's grant of the same epoch goes on.
+    let release = HoldRequest::Release {
+        round: r(4),
+        token: token(2),
+        successor: None,
+        version: 0,
+    };
+    let reply = v.handle(20, &release);
+    assert!(matches!(reply, HoldReply::Released { .. }), "{reply:?}");
+    assert_eq!(v.durable().highest, token(1), "nothing stored");
     // A better-ranked member's grant is no lost yes: 10 is granted.
     let reply = v.handle(10, &grant(3, 2));
     assert!(matches!(reply, HoldReply::Granted { .. }), "{reply:?}");

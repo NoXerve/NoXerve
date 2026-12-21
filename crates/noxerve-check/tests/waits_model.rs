@@ -456,6 +456,17 @@ fn a_late_no_way_report_keeps_the_voter_in_reach() {
     holds(&reopened(), &[REOPENED]);
 }
 
+/// The graph, two voters dead, where a candidate that made way released
+/// its epoch at voters that had refused it `named`, before their refusals
+/// came, and they stored it, voiding the grant of that epoch to the member
+/// they named, again and again: 10 reaches voter 2, 20 voter 1, and 30
+/// voters 1, 2 and 3.
+fn refused_release() -> WaitsModel {
+    let mut m = WaitsModel::new(&[(10, &[2]), (20, &[1]), (30, &[1, 2, 3])]);
+    m.dead_voters = true;
+    m
+}
+
 /// The graph where a candidate made way at a voter that had answered its
 /// pre-vote again during the grant round, so that nothing of it waited
 /// there, and it waited for nothing: 10 reaches voter 2, 20 voters 1 and
@@ -885,6 +896,7 @@ fn a_planted_bug_is_found() {
         "tells-a-holder-again-never" => (released_late(), HOLDER),
         "releases-where-refused-named" => (voided(), BOUNDED),
         "makes-way-where-withdrawn" => (spoke_again(), HOLDER),
+        "stores-a-refused-release" => (refused_release(), BOUNDED),
         "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),

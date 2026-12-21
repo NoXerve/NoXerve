@@ -940,6 +940,17 @@ impl HoldVoter {
                 store: None,
             };
         }
+        // A voter that names a member ranking before the sender refused it
+        // a grant of an epoch newer than it knows: it keeps nothing for the
+        // sender, and the release changes nothing there. Stored, it would
+        // void a grant of the same epoch to the member named, which chose
+        // its epoch from what the same voters said.
+        if successor.is_none() && token > d.highest && self.named_before(from).is_some() {
+            return Vote {
+                reply: HoldReply::Released { round },
+                store: None,
+            };
+        }
         let successor = successor.filter(|&s| !self.over(s));
         let released = VoterDurable {
             highest: token,
