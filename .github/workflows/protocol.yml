@@ -178,7 +178,7 @@ jobs:
           [[ -z ${WAITS_COMMITS:-} ]] || exit 0
           for plant in ${WAITS_PLANTS:-none}; do
             if [[ $plant == none ]]; then unset NOXERVE_PLANTED; else export NOXERVE_PLANTED=$plant; fi
-            for check in forgetting_withdrawn_rounds_changes_no_answer \
+            for check in a_lone_candidate_holds_once_the_holder_is_dead forgetting_withdrawn_rounds_changes_no_answer \
                 candidates_that_cannot_win_make_way a_probe_waits_for_nothing \
                 a_late_pre_vote_takes_no_newer_ones_place a_late_no_way_report_keeps_the_voter_in_reach \
                 a_late_grant_leaves_no_stall a_missed_release_is_released_again a_missed_release_with_no_path \

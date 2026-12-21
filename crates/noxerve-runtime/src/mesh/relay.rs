@@ -558,7 +558,7 @@ impl Mesh {
     }
 
     /// The members that worker `id` lists as holding a direct link to it.
-    fn member_via(&self, id: WorkerId) -> Vec<WorkerId> {
+    pub(super) fn member_via(&self, id: WorkerId) -> Vec<WorkerId> {
         self.with_membership(|m| m.member(id)?.meta.get(META_VIA).cloned())
             .flatten()
             .map(|via| via.split(' ').filter_map(|w| w.parse().ok()).collect())

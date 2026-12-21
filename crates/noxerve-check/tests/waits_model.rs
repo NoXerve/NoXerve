@@ -51,6 +51,7 @@ const LATE: &str = "an older pre-vote comes late";
 const REOPENED: &str = "a link opens again";
 const DELAYED: &str = "a grant comes late";
 const WITHDRAWN: &str = "no pre-vote goes out of a round withdrawn at its voter";
+const SEEN: &str = "no voter keeps an epoch for a candidate that does not reach it";
 const UNRELEASED: &str =
     "a voter counts out of reach on a report only until the candidate hears from it otherwise";
 
@@ -148,7 +149,10 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
         .finish_when(match m.cut > 0 {
             // Past the bound fails at once: what else fails ends the walk.
             true => HasDiscoveries::AnyOf(
-                [HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED].into(),
+                [
+                    HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+                ]
+                .into(),
             ),
             false => HasDiscoveries::AnyFailures,
         })
@@ -181,7 +185,9 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
         failures_of(
             &m,
             &c,
-            &[HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED],
+            &[
+                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+            ],
         );
         return;
     }
@@ -195,7 +201,7 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         m,
         c,
         &[
-            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED,
+            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
         ],
     );
 }
@@ -400,6 +406,16 @@ fn late() -> WaitsModel {
     let mut m = WaitsModel::pattern(0b0_0011_0011);
     m.lates = 1;
     m
+}
+
+/// The plainest case, searched in full on every run: the holder 9 dies,
+/// and 10 alone asks, linked to voters 1 and 2. The voters learn of the
+/// death one by one, at any moment, so 10's `back` to 9 finds no way, and
+/// 10 still holds: a break of the waits that every model shares fails
+/// here first.
+#[test]
+fn a_lone_candidate_holds_once_the_holder_is_dead() {
+    holds(&WaitsModel::pattern(0b0_0000_0011), &[]);
 }
 
 /// A link to a voter that a request reached closes and opens again, and
@@ -715,6 +731,9 @@ fn missed_without_a_path() -> WaitsModel {
 ///   a voter out of reach for good, and nobody gets the hold;
 /// - `withdrawn-pre-vote-waits`: a late pre-vote of a round that the
 ///   candidate withdrew waits at the voter all the same;
+/// - `votes-for-an-unseen-successor`: a voter votes for the successor of
+///   a handover that has no path to it, and keeps an epoch for it that its
+///   release cannot reach;
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
 ///   voter answered it without naming that member;
@@ -738,6 +757,7 @@ fn a_planted_bug_is_found() {
         "late-no-way-counts" => (reopened(), HOLDER),
         "answers-no-later-claim" => (delayed_through_relays(), HOLDER),
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
+        "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         // Its run-away fails the allowance of messages, not only a holder.
         "counts-an-older-back-as-kept" => (missed_without_a_path(), BOUNDED),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),

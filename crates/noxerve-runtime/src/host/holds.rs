@@ -162,6 +162,8 @@ impl hold::HostHolding for WorkerState {
                 Refusal::Recovering => hold::Refusal::Recovering,
                 Refusal::Stale => hold::Refusal::Stale,
                 Refusal::Superseded => hold::Refusal::Superseded,
+                // Only a handover is refused so, never an attempt.
+                Refusal::NoPath => hold::Refusal::NoMajority,
             })),
             // It had the hold, and a newer epoch may have come since.
             Err(HoldError::Ended(..)) => Ok(Err(hold::Refusal::Superseded)),

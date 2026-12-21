@@ -1192,6 +1192,9 @@ pub enum HoldRefusal {
     Stale,
     /// The token is no longer the voter's newest, or is another member's.
     Superseded,
+    /// The voter sees no path from the successor of a handover: it took
+    /// the release and votes for no successor.
+    NoPath,
 }
 
 /// A message between candidates.

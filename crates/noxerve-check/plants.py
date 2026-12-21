@@ -246,6 +246,13 @@ PLANTS = {
             f"        if changed && !{on('tells-no-new-rank')} {{\n            out.extend(self.tell_new_rank());",
         )
     ],
+    "votes-for-an-unseen-successor": [
+        (
+            HOLD,
+            "            Some(_) if !seen => Vote {",
+            f"            Some(_) if !seen && !{on('votes-for-an-unseen-successor')} => Vote {{",
+        )
+    ],
     "keeps-a-voter-unreleased": [
         (
             UNRELEASED,
@@ -395,6 +402,7 @@ PLANTS = {
 # By name: the model that finds the bug, as the test target of
 # noxerve-check whose ignored test `a_planted_bug_is_found` finds it.
 MODELS = {
+    "votes-for-an-unseen-successor": "waits_model",
     "keeps-a-voter-unreleased": "waits_model",
     "counts-an-older-back-as-kept": "waits_model",
     "keeps-waiting": "waits_model",
@@ -416,6 +424,7 @@ COSTS = {
 
 # By name: the test that finds the bug.
 TESTS = {
+    "votes-for-an-unseen-successor": "hold::tests::a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from",
     "keeps-a-voter-unreleased": "hold::tests::a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch",
     "counts-an-older-back-as-kept": "hold::tests::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",

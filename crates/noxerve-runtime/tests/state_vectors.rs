@@ -547,6 +547,27 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "hold reply refused: no path from the successor of a handover",
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Refused {
+                    round: ROUND,
+                    refusal: HoldRefusal::NoPath,
+                    highest: grant(6),
+                },
+                seal: signed(
+                    3,
+                    machine::HoldReply::Refused {
+                        round: machine_round(),
+                        refusal: machine::Refusal::NoPath,
+                        highest: Stamp {
+                            epoch: 6,
+                            sequence: 0,
+                        },
+                    },
+                ),
+            }),
+        ),
+        (
             "holder of the hold with its epoch and certificate",
             hold(HoldMessage::Holder {
                 token: grant(5),

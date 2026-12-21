@@ -199,6 +199,23 @@ fn a_late_pre_vote_of_a_member_named_before_a_better_one_waits_nowhere() {
     assert_eq!(v.kept_round(order[1]), None, "the late copy waits nowhere");
 }
 
+/// The voter names 10 for its pre-vote of round 2 and then grants it the
+/// hold: an older pre-vote of 10 that comes late waits nowhere.
+#[test]
+fn a_late_pre_vote_of_a_member_named_that_came_to_hold_waits_nowhere() {
+    let mut v = HoldVoter::new();
+    let newer = pre_vote(2);
+    let reply = v.vote(10, &newer).reply;
+    v.take_pre_vote(10, &newer, &reply);
+    assert_eq!(v.named(), Some(10));
+    v.handle(10, &grant(3, 2));
+    assert_eq!(v.named(), None);
+    let late = pre_vote(1);
+    let reply = v.vote(10, &late).reply;
+    v.take_pre_vote(10, &late, &reply);
+    assert_eq!(v.kept_round(10), None, "the late copy waits nowhere");
+}
+
 /// A member that ranks before the one named is named at once; one that
 /// ranks after waits.
 #[test]

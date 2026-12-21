@@ -284,6 +284,10 @@ pub enum Refusal {
     /// The token of a confirm or release is no longer the voter's newest,
     /// or belongs to another member.
     Superseded,
+    /// The voter sees no path from the successor of a handover to itself:
+    /// it took the release, and votes for no successor, so that it keeps
+    /// no epoch for a member whose release could not reach it.
+    NoPath,
 }
 
 /// A voter's reply. Provisional: the wire format is defined by the protocol
@@ -753,9 +757,24 @@ impl HoldVoter {
         }
     }
 
-    /// Decides on `request` from candidate `from`. Changes nothing: the
-    /// [`Vote`] says what to store before the reply leaves.
+    /// Decides on `request` from candidate `from`, as a voter that sees a
+    /// path from every member. Changes nothing: the [`Vote`] says what to
+    /// store before the reply leaves.
     pub fn vote(&self, from: WorkerId, request: &HoldRequest) -> Vote {
+        self.vote_seeing(from, request, |_| true)
+    }
+
+    /// Decides on `request` from candidate `from`, where `reaches` says
+    /// whether the voter sees a path from a member to itself, by the
+    /// `via` records it has now: it votes for the successor of a handover
+    /// only if it sees one. Changes nothing: the [`Vote`] says what to
+    /// store before the reply leaves.
+    pub fn vote_seeing(
+        &self,
+        from: WorkerId,
+        request: &HoldRequest,
+        reaches: impl Fn(WorkerId) -> bool,
+    ) -> Vote {
         let d = self.durable;
         match *request {
             HoldRequest::PreVote { round, version, .. } => {
@@ -825,7 +844,10 @@ impl HoldVoter {
                 token,
                 successor,
                 version,
-            } => self.release(from, round, token, successor, version),
+            } => {
+                let seen = successor.is_none_or(|s| reaches(s.worker));
+                self.release(from, round, token, successor, version, seen)
+            }
         }
     }
 
@@ -836,7 +858,11 @@ impl HoldVoter {
     /// its lifetime is over: then the voter only takes the release. A
     /// voter that knows a newer state version than the holder's refuses
     /// the handover, as it would refuse that version a grant, and keeps the
-    /// hold as it is: the holder then releases it instead. A token
+    /// hold as it is: the holder then releases it instead. A voter that
+    /// sees no path from the successor (`seen` false) takes the release
+    /// and refuses the handover with [`Refusal::NoPath`]: an epoch it kept
+    /// for that successor, the successor's release might never reach, and
+    /// with too few votes the holder releases plainly. A token
     /// this voter never granted, which a grant could still bring, it takes
     /// as granted and released, so that the grant, should it arrive, finds
     /// the token used.
@@ -847,6 +873,7 @@ impl HoldVoter {
         token: Stamp,
         successor: Option<Holder>,
         version: u64,
+        seen: bool,
     ) -> Vote {
         let d = self.durable;
         let next = next_token(token);
@@ -887,7 +914,25 @@ impl HoldVoter {
                 store: None,
             };
         }
-        match successor.filter(|&s| !self.over(s)) {
+        let successor = successor.filter(|&s| !self.over(s));
+        let released = VoterDurable {
+            highest: token,
+            holder: Some(Holder {
+                worker: from,
+                incarnation: round.incarnation,
+            }),
+            released: true,
+            version: d.version,
+        };
+        match successor {
+            Some(_) if !seen => Vote {
+                reply: HoldReply::Refused {
+                    round,
+                    refusal: Refusal::NoPath,
+                    highest: token,
+                },
+                store: (released != d).then_some(released),
+            },
             Some(s) => Vote {
                 reply: HoldReply::Granted {
                     round,
@@ -903,21 +948,10 @@ impl HoldVoter {
                     version: d.version.max(version),
                 }),
             },
-            None => {
-                let released = VoterDurable {
-                    highest: token,
-                    holder: Some(Holder {
-                        worker: from,
-                        incarnation: round.incarnation,
-                    }),
-                    released: true,
-                    version: d.version,
-                };
-                Vote {
-                    reply: HoldReply::Released { round },
-                    store: (released != d).then_some(released),
-                }
-            }
+            None => Vote {
+                reply: HoldReply::Released { round },
+                store: (released != d).then_some(released),
+            },
         }
     }
 
@@ -926,7 +960,18 @@ impl HoldVoter {
     /// as simulations. A late answer that the store made due is for
     /// [`due`](Self::due).
     pub fn handle(&mut self, from: WorkerId, request: &HoldRequest) -> HoldReply {
-        let vote = self.vote(from, request);
+        self.handle_seeing(from, request, |_| true)
+    }
+
+    /// [`handle`](Self::handle), for a voter that sees a path from a member
+    /// only where `reaches` says so ([`vote_seeing`](Self::vote_seeing)).
+    pub fn handle_seeing(
+        &mut self,
+        from: WorkerId,
+        request: &HoldRequest,
+        reaches: impl Fn(WorkerId) -> bool,
+    ) -> HoldReply {
+        let vote = self.vote_seeing(from, request, reaches);
         self.take_pre_vote(from, request, &vote.reply);
         if let Some(durable) = vote.store {
             self.stored(durable);
@@ -1757,7 +1802,11 @@ impl HoldCandidate {
                     ..
                 }
             ) && self.probed != Some(reply.round());
-            return match open {
+            // One that a stalled attempt left waiting at a voter it counts
+            // out stays, to wake it once the voter can grant.
+            let stays =
+                self.stalled && self.unreleased.contains_key(&from) && self.open.contains(&from);
+            return match open && !stays {
                 true => vec![Output::Withdraw(from, reply.round())],
                 false => Vec::new(),
             };

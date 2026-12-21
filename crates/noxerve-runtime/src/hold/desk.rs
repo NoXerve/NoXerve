@@ -239,18 +239,35 @@ impl Desk {
         self.lock().due()
     }
 
-    /// Decides on `request` from `from`, which names `voters`; stores the
-    /// change, if any, before it returns the answer. A candidate sends a
-    /// request again while it has no answer: a copy of one that still waits
-    /// here is dropped, as its answer is on the way. One that came on
-    /// another link is answered too: the first link may have closed, and the
-    /// first answer is lost with it.
+    /// Decides on `request` from `from`, as a voter that sees a path from
+    /// every member: for tests.
+    #[cfg(test)]
     pub(crate) async fn vote(
         &self,
         driver: &Driver,
         from: From,
         voters: &[WorkerId],
         request: &HoldRequest,
+    ) -> Decision {
+        self.vote_seeing(driver, from, voters, request, |_| true)
+            .await
+    }
+
+    /// Decides on `request` from `from`, which names `voters`; stores the
+    /// change, if any, before it returns the answer. A candidate sends a
+    /// request again while it has no answer: a copy of one that still waits
+    /// here is dropped, as its answer is on the way. One that came on
+    /// another link is answered too: the first link may have closed, and the
+    /// first answer is lost with it. `reaches` says whether this worker sees a path to it from a member:
+    /// it votes for the successor of a handover only if it sees one
+    /// ([`HoldVoter::vote_seeing`](noxerve_replication::hold::HoldVoter::vote_seeing)).
+    pub(crate) async fn vote_seeing(
+        &self,
+        driver: &Driver,
+        from: From,
+        voters: &[WorkerId],
+        request: &HoldRequest,
+        reaches: impl Fn(WorkerId) -> bool,
     ) -> Decision {
         let Some(store) = &self.store else {
             return Decision::Reply {
@@ -275,7 +292,7 @@ impl Desk {
             {
                 return Decision::Voters(p.clone());
             }
-            let vote = st.voter.vote(from.0, request);
+            let vote = st.voter.vote_seeing(from.0, request, reaches);
             let pin = (vote.store.is_some() && st.pinned.is_none()).then(|| voters.to_vec());
             (vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
         };

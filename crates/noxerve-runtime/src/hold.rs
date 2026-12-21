@@ -1618,7 +1618,9 @@ impl HoldRt {
         self.desk.rank_by(mesh.salt(), &self.name);
         let reply = match self
             .desk
-            .vote(&mesh.driver, (from, link), voters, request)
+            .vote_seeing(&mesh.driver, (from, link), voters, request, |s| {
+                mesh.sees_path_from(s)
+            })
             .await
         {
             Decision::Reply { reply, pinned, due } => {
@@ -1926,6 +1928,7 @@ fn most_telling(refusals: &[(Refusal, Token)]) -> Option<Refusal> {
         Refusal::Behind { .. } => 2,
         Refusal::Stale => 3,
         Refusal::Superseded => 4,
+        Refusal::NoPath => 5,
     };
     let best = refusals
         .iter()
@@ -2110,6 +2113,7 @@ pub(crate) fn refusal_to_wire(r: Refusal) -> HoldRefusal {
         Refusal::Held { holder } => HoldRefusal::Held { holder },
         Refusal::Stale => HoldRefusal::Stale,
         Refusal::Superseded => HoldRefusal::Superseded,
+        Refusal::NoPath => HoldRefusal::NoPath,
     }
 }
 
@@ -2120,6 +2124,7 @@ fn refusal_from_wire(r: HoldRefusal) -> Refusal {
         HoldRefusal::Held { holder } => Refusal::Held { holder },
         HoldRefusal::Stale => Refusal::Stale,
         HoldRefusal::Superseded => Refusal::Superseded,
+        HoldRefusal::NoPath => Refusal::NoPath,
     }
 }
 

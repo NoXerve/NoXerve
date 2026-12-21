@@ -199,6 +199,14 @@ fn statements() -> Json {
                 highest: token(5),
             },
         ),
+        (
+            "refused, no path from the successor of a handover",
+            HoldReply::Refused {
+                round,
+                refusal: Refusal::NoPath,
+                highest: token(5),
+            },
+        ),
     ]
     .into_iter()
     .map(|(name, reply)| {

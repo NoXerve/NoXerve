@@ -96,9 +96,12 @@ impl Waiting {
             return;
         };
         match self.named {
-            Some((n, ..)) if n == holder => {
-                // The waiters rank after it: they need not hear of it.
+            Some((n, round, _)) if n == holder => {
+                // The waiters rank after it: they need not hear of it. Its
+                // pre-vote counts as answered, so that an older one that
+                // comes late waits for nothing.
                 self.named = None;
+                self.let_go(n, round);
                 self.told = Some(holder);
             }
             Some((n, round, version))

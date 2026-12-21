@@ -43,6 +43,16 @@ impl WaitsModel {
                     })
                 },
             ),
+            Property::always(
+                "no voter keeps an epoch for a candidate that does not reach it",
+                |m: &Self, w: &World| {
+                    (VOTERS.iter().zip(&w.voters)).all(|(&v, voter)| {
+                        voter
+                            .holding()
+                            .is_none_or(|h| h.worker == DEAD || m.reaches(h.worker, v))
+                    })
+                },
+            ),
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1
             }),

@@ -2662,6 +2662,30 @@ fn a_voter_with_a_newer_version_refuses_a_handover() {
     ));
 }
 
+/// A voter that sees no path from the successor takes the release, votes
+/// for nobody, and keeps no epoch for the successor; a copy of the
+/// handover, once it sees one, is a handover again.
+#[test]
+fn a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from() {
+    let mut v = HoldVoter::new();
+    v.handle(10, &grant(1, 1));
+    let handover = HoldRequest::Release {
+        round: r(2),
+        token: token(1),
+        successor: Some(lifetime(30)),
+        version: 0,
+    };
+    let reply = v.handle_seeing(10, &handover, |m| m != 30);
+    assert_eq!(refusal(&reply), Some(Refusal::NoPath));
+    assert_eq!(v.holding(), None, "it keeps no epoch for 30");
+    assert!(v.durable().released);
+    let reply = v.handle_seeing(10, &handover, |_| true);
+    assert!(
+        matches!(reply, HoldReply::Granted { holder, .. } if holder == lifetime(30)),
+        "{reply:?}"
+    );
+}
+
 #[test]
 fn a_handover_under_an_older_version_becomes_a_release() {
     let mut w = World::new(&[(10, 0), (20, 1)]);

@@ -456,7 +456,9 @@ impl WaitsModel {
                 }
                 let voter = &mut w.voters[v];
                 voter.lifetime(from, 1);
-                let reply = voter.handle(from, &request);
+                // The voter sees a path from a member exactly where one
+                // reaches it: the model's links never change.
+                let reply = voter.handle_seeing(from, &request, |m| self.reaches(m, to));
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
                 send(w, to, from, Msg::Reply(signed));
                 self.due(w, v);
