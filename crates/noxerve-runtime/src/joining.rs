@@ -31,8 +31,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::credentials::Credentials;
 use crate::driver::{DialError, Driver, Running};
-use crate::incarnation::{self, passes};
+use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
+use crate::mesh::starts;
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
 use crate::worker::{Admit, Decision, Founding, JoinError, Presented, Role, WorkerError};
@@ -128,6 +129,9 @@ pub(crate) struct Config {
     pub(crate) addrs: Vec<String>,
     /// Draws the order they are asked in.
     pub(crate) draw: u64,
+    /// The starts of other workers it knows: it takes in those that the
+    /// members it asks name in their hellos.
+    pub(crate) starts: Arc<KnownStarts>,
 }
 
 impl Config {
@@ -261,6 +265,8 @@ enum Answer {
     Refused(wire::Refused),
     /// Nothing, or the link closed.
     None(String),
+    /// Nothing within [`ASK_TICKS`]; the request goes on.
+    Late,
 }
 
 /// What happened to the door.
@@ -309,13 +315,14 @@ struct Task {
     events: mpsc::UnboundedSender<Event>,
     happened: mpsc::UnboundedReceiver<Event>,
     /// The requests under way, by address, each with its number.
-    asks: BTreeMap<usize, (u64, Running<()>)>,
+    asks: BTreeMap<usize, (u64, Option<u64>, Running<()>)>,
     /// The pauses under way, by address.
     pauses: BTreeMap<usize, Running<()>>,
     links: BTreeMap<u64, Taken>,
     /// The number of the next request or link.
     next: u64,
-    admitted: Option<Admitted>,
+    /// The admissions this start has, by address, until one counts.
+    admitted: BTreeMap<usize, Admitted>,
     refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
     /// Dropped with the task, when the door closes: a refusal still
@@ -360,7 +367,7 @@ impl Task {
             pauses: BTreeMap::new(),
             links: BTreeMap::new(),
             next: 0,
-            admitted: None,
+            admitted: BTreeMap::new(),
             refusals: BTreeMap::new(),
             outcome: Some(outcome),
             open: tokio::sync::watch::Sender::new(()),
@@ -430,16 +437,22 @@ impl Task {
     fn take(&mut self, event: Event) {
         match event {
             Event::Answer(at, number, answer) => {
-                if self.asks.get(&at).is_none_or(|(n, _)| *n != number) {
+                let Some(&(asked, by, _)) = self.asks.get(&at) else {
+                    return;
+                };
+                if asked != number {
                     return;
                 }
-                if !matches!(answer, Answer::Joining(..)) {
+                if !matches!(answer, Answer::Joining(..) | Answer::Late) {
                     self.asks.remove(&at);
                 }
                 let input = match answer {
                     Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
                     Answer::Admitted(admitted) => {
-                        self.admitted = Some(admitted);
+                        // One of a start before this one counts for nothing.
+                        if by == self.config.hello.incarnation {
+                            self.admitted.insert(at, admitted);
+                        }
                         join::Input::Admitted(at)
                     }
                     Answer::Refused(refused) => match self.raise(&refused) {
@@ -455,6 +468,7 @@ impl Task {
                         }
                     },
                     Answer::None(why) => join::Input::Unanswered(at, why),
+                    Answer::Late => join::Input::Late(at),
                 };
                 self.step(input);
             }
@@ -481,6 +495,8 @@ impl Task {
         taken.raise(self.config.driver.platform(), known)?;
         let incarnation = taken.get();
         Arc::make_mut(&mut self.config).hello.incarnation = Some(incarnation);
+        // Those of the start before count for nothing.
+        self.admitted.clear();
         let asked = |l: &Taken| matches!(l.stage, Stage::Asked(_));
         let links = self.links.iter().filter(|(_, l)| asked(l));
         for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
@@ -505,7 +521,8 @@ impl Task {
                         })
                         .await;
                     });
-                    self.asks.insert(at, (number, ask));
+                    let by = self.config.hello.incarnation;
+                    self.asks.insert(at, (number, by, ask));
                 }
                 join::Output::Drop(at) => {
                     self.asks.remove(&at);
@@ -525,7 +542,7 @@ impl Task {
                     }
                 }
                 join::Output::Joined(at) => {
-                    let admitted = self.admitted.take().expect("the answer");
+                    let admitted = self.admitted.remove(&at).expect("the answer");
                     self.ended(Some((self.config.addrs[at].clone(), admitted)));
                 }
                 join::Output::Found => self.ended(None),
@@ -728,8 +745,9 @@ async fn accept(
 }
 
 /// Asks the worker at `addr` to admit this one, and gives each of its
-/// answers to `answered`, up to the last. The first must come within
-/// [`ASK_TICKS`]; a worker that is joining itself gives the next when it
+/// answers to `answered`, up to the last. Without a first one within
+/// [`ASK_TICKS`], it says so ([`Answer::Late`]) and goes on waiting, until
+/// the link closes; a worker that is joining itself gives the next when it
 /// has one, however long that takes.
 async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
     let driver = &config.driver;
@@ -746,7 +764,7 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
                 message: "this is its own address".into(),
                 incarnation: None,
             });
-            return Ok((conn, None, own));
+            return Ok((conn, None, Ok(own)));
         }
         for frame in [
             Frame::Hello(config.hello.clone()),
@@ -756,24 +774,58 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
             conn.send(bytes).await.map_err(|e| e.to_string())?;
         }
         let mut from = None;
-        let first = next_answer(config, &*conn, &mut from).await?;
+        let first = next_answer(config, &*conn, &mut from).await;
         Ok::<_, String>((conn, from, first))
     };
     let deadline = driver.after(ASK_TICKS);
-    let (conn, mut from, mut answer) = match driver.within(deadline, open).await {
-        Ok(Ok(first)) => first,
-        Ok(Err(why)) => return answered(Answer::None(why)),
-        Err(_) => return answered(Answer::None("no answer".into())),
+    let mut open = std::pin::pin!(open);
+    // Past the deadline the request goes on: whoever asked decides whether
+    // to wait for it.
+    let first = match driver.within(deadline, open.as_mut()).await {
+        Ok(first) => first,
+        Err(_) => {
+            answered(Answer::Late);
+            open.await
+        }
     };
-    while matches!(answer, Answer::Joining(..)) {
-        answered(answer);
-        answer = next_answer(config, &*conn, &mut from)
-            .await
-            .unwrap_or_else(Answer::None);
+    let (conn, mut from, mut answer) = match first {
+        Ok(first) => first,
+        Err(why) => return answered(Answer::None(why)),
+    };
+    while let Ok(joining @ Answer::Joining(..)) = answer {
+        answered(joining);
+        answer = next_answer(config, &*conn, &mut from).await;
     }
-    answered(answer);
-    // The peer read every frame sent here: it answered them.
-    conn.abort();
+    let told = answer.as_ref().is_err_and(|e| e.passed);
+    answered(answer.unwrap_or_else(|e| Answer::None(e.why)));
+    if told {
+        // So that the passed start has the refusal: the link closes once
+        // the peer acknowledges it, or is cut as the door closes, which
+        // drops this request. Whoever asked has the answer already.
+        conn.close().await;
+    } else {
+        // The peer read every frame sent here: it answered them.
+        conn.abort();
+    }
+}
+
+/// Why a link gave no answer that counts.
+struct Unanswered {
+    why: String,
+    /// Its peer is a start that a known one passes, and was told so.
+    passed: bool,
+}
+
+impl From<String> for Unanswered {
+    fn from(why: String) -> Self {
+        Unanswered { why, passed: false }
+    }
+}
+
+impl From<&str> for Unanswered {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
 }
 
 /// The next answer on a link this worker asked on. `from` is the start at
@@ -784,7 +836,7 @@ async fn next_answer(
     config: &Config,
     conn: &dyn Connection,
     from: &mut Option<Start>,
-) -> Result<Answer, String> {
+) -> Result<Answer, Unanswered> {
     loop {
         let Some(bytes) = conn.recv().await.map_err(|e| e.to_string())? else {
             return Err("the worker closed the link".into());
@@ -795,8 +847,31 @@ async fn next_answer(
                     .gate()
                     .decide(conn.peer_id(), conn.local_peer(), &hello);
                 if let ((true, Decision::Allow), Some(incarnation)) = (decided, hello.incarnation) {
+                    let worker = worker_id(&conn.peer_id());
+                    // So that it refuses an earlier start of that worker
+                    // from its first answer on (protocol.md, section 2.5).
+                    // A store that fails is tried again, and reported, once
+                    // the mesh runs.
+                    let heard = starts::hear(&config.driver, &config.starts, worker, incarnation);
+                    // What a start that a known one passes says counts for
+                    // nothing. It is told, as the mesh tells it, and ends.
+                    if let Err(newest) = heard {
+                        let refused = Frame::Refused(wire::Refused {
+                            id: 0,
+                            reason: RefusedReason::Superseded,
+                            message: format!("start {newest} of this worker is known"),
+                            incarnation: Some(newest),
+                        });
+                        if let Ok(bytes) = wire::encode(&refused) {
+                            let _ = conn.send(bytes).await;
+                        }
+                        let why = format!(
+                            "it is start {incarnation} of worker {worker}, and start {newest} is known"
+                        );
+                        return Err(Unanswered { why, passed: true });
+                    }
                     *from = Some(Start {
-                        worker: worker_id(&conn.peer_id()),
+                        worker,
                         incarnation,
                     });
                 }
@@ -866,3 +941,6 @@ impl Connection for Replayed {
         self.conn.local_peer()
     }
 }
+
+#[cfg(test)]
+mod tests;

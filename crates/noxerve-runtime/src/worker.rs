@@ -1181,6 +1181,7 @@ impl WorkerBuilder {
                 },
                 addrs: std::mem::take(&mut self.join),
                 draw,
+                starts: starts.clone(),
             },
             taken,
             listeners,
@@ -1321,9 +1322,7 @@ impl WorkerBuilder {
         }
         // A start whose recovery a replica here recorded is known, also if
         // the list of starts missed it.
-        for (worker, start) in mesh.state.recoveries() {
-            let _ = starts.hear(worker, start);
-        }
+        mesh.hear_all(mesh.state.recoveries());
         let (stop, stopped) = oneshot::channel();
         let claim = claim.take().expect("claimed by this start");
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());
