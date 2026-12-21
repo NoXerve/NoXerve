@@ -361,10 +361,11 @@ fn a_probe_waits_for_nothing() {
     holds(&probing(), &[]);
 }
 
-/// One probe: 30 reaches voters 2 and 3, and knows no voter's key until
-/// their answers come; 10 and 20 reach no voter and never ask.
+/// One probe: 10 links to voter 1 alone, and 30 to voters 2 and 3, with
+/// no path between them. 10, which reaches too few voters, never asks,
+/// and knows no voter's key; 30 knows none until its answers come.
 fn probing() -> WaitsModel {
-    let mut m = WaitsModel::new(&[(30, &[2, 3])]);
+    let mut m = WaitsModel::new(&[(10, &[1]), (30, &[2, 3])]);
     m.probes = 1;
     m
 }
@@ -473,7 +474,8 @@ fn one_pattern() {
 /// stops at the limit, such as 10 and 20 both reaching voters 1 and 2,
 /// says "incomplete" with its count of states and is sampled by random
 /// walks of `WAITS_PATTERN_WALK` states, 2,000,000 by default: until its
-/// search ends, it is a sample, never a pass (#183).
+/// search ends, it is a sample, never a pass (#183). `WAITS_PATTERN_BUDGETS`
+/// gives every graph budgets of faults, such as `misses=1,delays=1`.
 #[test]
 fn every_reach_pattern() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
@@ -487,6 +489,23 @@ fn every_reach_pattern() {
         ),
     };
     let states = env("WAITS_PATTERN_WALK").map_or(2_000_000, |v| v.parse().expect("states"));
+    let budgets = env("WAITS_PATTERN_BUDGETS").unwrap_or_default();
+    let with_budgets = |mut m: WaitsModel| {
+        for budget in budgets.split(',').filter(|b| !b.is_empty()) {
+            let (name, n) = budget.split_once('=').expect("name=count");
+            let n: u8 = n.parse().expect("a count");
+            match name {
+                "misses" => m.misses = n,
+                "delays" => m.delays = n,
+                "lates" => m.lates = n,
+                "probes" => m.probes = n,
+                "reranks" => m.reranks = n,
+                "reopens" => m.reopens = n,
+                other => panic!("no budget {other}"),
+            }
+        }
+        m
+    };
     let mut reaches = BTreeMap::new();
     for bits in 0..1u16 << 15 {
         let m = WaitsModel::graph(bits);
@@ -496,7 +515,7 @@ fn every_reach_pattern() {
     let mut most = 0;
     let mut sampled = Vec::new();
     for (&reach, &bits) in &reaches {
-        let m = WaitsModel::graph(bits);
+        let m = with_budgets(WaitsModel::graph(bits));
         match search(&m, &[], Some(limit)) {
             Some(sent) => most = most.max(sent),
             None => {
