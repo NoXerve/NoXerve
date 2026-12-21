@@ -431,6 +431,13 @@ impl Connection for ShmConnection {
             let _ = rustix::net::shutdown(&self.frame_bell, rustix::net::Shutdown::Write);
         }
     }
+
+    /// A send that waits for room sleeps on the space bell: shut down, it
+    /// reads the end and fails. The peer reads the end on the frame bell.
+    fn abort(&self) {
+        let _ = rustix::net::shutdown(&self.space_bell, rustix::net::Shutdown::Both);
+        let _ = rustix::net::shutdown(&self.frame_bell, rustix::net::Shutdown::Both);
+    }
 }
 
 /// Polls `ready` for up to [`SPIN`], yielding to the executor between

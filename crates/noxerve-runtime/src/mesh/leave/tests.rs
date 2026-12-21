@@ -20,18 +20,29 @@ use crate::serve::ServeError;
 
 /// One end of an in-memory link that holds `room` frames each way: a send
 /// waits while the other end has not taken them. It counts the frames it
-/// takes, and closing it ends the other end's frames.
+/// takes; closing it ends the other end's frames, and aborting it also
+/// fails a send that waits and ends its own.
 struct End {
     peer: PeerId,
     out: Mutex<Option<mpsc::Sender<Bytes>>>,
     into: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     took: Arc<AtomicUsize>,
+    cut: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl End {
     /// The frames this end took so far.
     fn took(&self) -> Arc<AtomicUsize> {
         self.took.clone()
+    }
+
+    /// Whether this end was aborted.
+    fn cut(&self) -> Arc<tokio::sync::watch::Sender<bool>> {
+        self.cut.clone()
+    }
+
+    async fn until_cut(&self) {
+        let _ = self.cut.subscribe().wait_for(|&cut| cut).await;
     }
 }
 
@@ -44,6 +55,7 @@ fn pair(a: PeerId, b: PeerId, room: usize) -> (End, End) {
         out: Mutex::new(Some(out)),
         into: tokio::sync::Mutex::new(into),
         took: Arc::default(),
+        cut: Arc::default(),
     };
     (end(b, to_b, from_b), end(a, to_a, from_a))
 }
@@ -56,10 +68,16 @@ impl Connection for End {
     async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
         let out = self.out.lock().unwrap().clone();
         let out = out.ok_or(LinkError::Closed)?;
-        out.send(frame).await.map_err(|_| LinkError::Closed)
+        tokio::select! {
+            sent = out.send(frame) => sent.map_err(|_| LinkError::Closed),
+            () = self.until_cut() => Err(LinkError::Closed),
+        }
     }
     async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
-        let frame = self.into.lock().await.recv().await;
+        let frame = tokio::select! {
+            frame = async { self.into.lock().await.recv().await } => frame,
+            () = self.until_cut() => None,
+        };
         if frame.is_some() {
             self.took.fetch_add(1, Ordering::Relaxed);
         }
@@ -67,6 +85,10 @@ impl Connection for End {
     }
     async fn close(&self) {
         self.out.lock().unwrap().take();
+    }
+    fn abort(&self) {
+        self.out.lock().unwrap().take();
+        self.cut.send_replace(true);
     }
 }
 
@@ -267,6 +289,7 @@ async fn a_leave_ends_on_the_verdict_on_a_member_that_stopped() {
     let member = worker_id(&peer);
     let there = "quic://127.0.0.1:2";
     let (mine, theirs) = pair(mesh.key.peer_id(), peer, 1);
+    let cut = mine.cut();
     let link = mesh.adopt(Box::new(mine));
     let hello = Mesh::hello_from("org.example.starts", "", there, 3, &[], &Detail::default());
     theirs
@@ -311,5 +334,86 @@ async fn a_leave_ends_on_the_verdict_on_a_member_that_stopped() {
         link.queues.main.load(Ordering::Relaxed) > 0,
         "the frames went out"
     );
-    drop(theirs);
+    // The link was cut: its send no longer waits, and the member's end
+    // ends once it reads what came.
+    assert!(*cut.borrow(), "the link was not cut");
+    take_all(&theirs).await;
+}
+
+/// Started alone, with a link from a client of `room` frames each way.
+fn started_with_a_client(
+    room: usize,
+) -> (
+    Arc<Mesh>,
+    Arc<Link>,
+    End,
+    Arc<tokio::sync::watch::Sender<bool>>,
+) {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    mesh.start(
+        vec![],
+        "quic://127.0.0.1:1".into(),
+        vec![],
+        None,
+        Default::default(),
+    );
+    let client = PeerKey::generate().unwrap().peer_id();
+    let (mine, theirs) = pair(mesh.key.peer_id(), client, room);
+    let cut = mine.cut();
+    let link = mesh.adopt(Box::new(mine));
+    (mesh, link, theirs, cut)
+}
+
+/// A peer that reads slowly, one frame in two rounds of membership, gets
+/// every frame while the leave waits for it: before the start is over,
+/// no count of rounds gives a peer up.
+#[tokio::test(start_paused = true)]
+async fn a_slow_peer_gets_every_frame_of_a_leave() {
+    let (mesh, link, theirs, cut) = started_with_a_client(1);
+    for id in 1..=6 {
+        link.post(&frame(id)).unwrap();
+    }
+    let mut rounds = mesh.leaving.rounds.subscribe();
+    let leaving = leave(&mesh);
+    let mut frames = Vec::new();
+    for read in 0..7 {
+        for _ in 0..2 {
+            rounds.changed().await.unwrap();
+        }
+        // Until the last frame is in the link's room.
+        if read < 6 {
+            assert!(!mesh.is_over(), "the leave did not wait for the peer");
+        }
+        let bytes = theirs.recv().await.unwrap().unwrap();
+        frames.push(wire::decode(&bytes).unwrap());
+    }
+    assert!(matches!(frames[0], Frame::Hello(_)), "{frames:?}");
+    assert_eq!(
+        frames[1..],
+        [frame(1), frame(2), frame(3), frame(4), frame(5), frame(6)]
+    );
+    assert_eq!(leaving.await.unwrap(), Handover::Complete);
+    assert!(!*cut.borrow(), "the link was cut, not closed");
+    assert!(theirs.recv().await.unwrap().is_none());
+}
+
+/// Once the start is over, a link that writes no frame for a whole round
+/// of membership is cut: its peer may have stopped, and no verdict comes
+/// any more. So the end of a start ends whatever the peer does, also for a
+/// start that a later one passed, which answers no probe.
+#[tokio::test(start_paused = true)]
+async fn the_end_cuts_a_link_that_writes_nothing_for_a_round() {
+    let (mesh, link, theirs, cut) = started_with_a_client(1);
+    for id in 1..=3 {
+        link.post(&frame(id)).unwrap();
+    }
+    mesh.halt();
+    let before = *mesh.leaving.rounds.borrow();
+    mesh.end().await;
+    let rounds = *mesh.leaving.rounds.borrow() - before;
+    assert!(rounds <= 2, "cut after {rounds} rounds");
+    assert!(*cut.borrow(), "the link was not cut");
+    // The peer took the hello at most: it read nothing.
+    assert!(link.queues.written.load(Ordering::Relaxed) <= 1);
+    take_all(&theirs).await;
 }
