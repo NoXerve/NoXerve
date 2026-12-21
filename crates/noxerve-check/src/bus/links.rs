@@ -1,11 +1,13 @@
 //! The links of the simulation bus: what they lose, duplicate and delay,
 //! and what they tell a candidate about a voter it can't reach. Which link
-//! carries a hold message is [`HoldLinks`](super::hold_links::HoldLinks)'s
-//! to say.
+//! carries a hold message, and when one opens and closes, is the links
+//! machine's to say ([`Links`](noxerve_replication::links::Links)).
 
 use noxerve_placement::WorkerId;
 
-use super::hold_links::Carry;
+use noxerve_machine::Machine;
+use noxerve_replication::links::{LinkInput, LinkOutput};
+
 use super::{Bus, Ev, Msg};
 
 impl Bus {
@@ -25,25 +27,45 @@ impl Bus {
         !cut && self.nodes.get(&b).is_some_and(|n| n.up)
     }
 
-    /// The client and the voter at the ends of a hold message from `from`
-    /// to `to`, if it is one.
-    fn ends(from: WorkerId, to: WorkerId, msg: &Msg) -> Option<(WorkerId, WorkerId)> {
-        match msg {
-            Msg::Hold(_) | Msg::Withdraw(_) => Some((from, to)),
-            Msg::HoldReply(_) => Some((to, from)),
-            _ => None,
-        }
+    /// Whether `msg` is a hold message, which goes on a link between a
+    /// client and a voter.
+    fn on_link(msg: &Msg) -> bool {
+        matches!(msg, Msg::Hold(_) | Msg::Withdraw(_) | Msg::HoldReply(_))
     }
 
-    /// The link between `client` and `voter` closes, if one is open, and
-    /// both ends hear of that some time later, the voter first.
+    /// Takes one input to the links machine, and has both ends of each
+    /// link that closed hear of it.
+    fn links(&mut self, input: LinkInput) -> Vec<LinkOutput> {
+        let mut out = Vec::new();
+        self.links.step(input, &mut out);
+        for &o in &out {
+            if let LinkOutput::Closed { id, a, b } = o {
+                // Voters are 1.., clients 101..: the lesser end is the voter.
+                self.closing(b, a, id);
+            }
+        }
+        out
+    }
+
+    /// The link between `client` and `voter` closes, if one is open.
     pub(super) fn close(&mut self, client: WorkerId, voter: WorkerId) {
-        if let Some(id) = self.links.close(client, voter) {
-            self.closing(client, voter, id);
-        }
+        self.links(LinkInput::Cut(client, voter));
     }
 
-    /// Both ends hear that link `id` closed, some time from now.
+    /// Each link of `member` closes.
+    pub(super) fn close_all(&mut self, member: WorkerId) {
+        self.links(LinkInput::Down(member));
+    }
+
+    /// Whether a hold message on link `id` arrives: not if the link closed
+    /// since it was sent.
+    pub(super) fn arrives(&mut self, id: u64) -> bool {
+        self.links(LinkInput::Arrive(id))
+            .contains(&LinkOutput::Delivered(id))
+    }
+
+    /// Both ends hear that link `id` closed, some time from now, the voter
+    /// first.
     fn closing(&mut self, client: WorkerId, voter: WorkerId, id: u64) {
         let (_, hi) = self.p.delay;
         let t = self.now + self.rng.range(hi, 4 * hi);
@@ -52,41 +74,50 @@ impl Bus {
     }
 
     /// Sends a message: a hold message on the open link between its client
-    /// and voter, one that opens for it, or none ([`HoldLinks`]). A request
-    /// that no way takes arrives nowhere, and the sender's links say so
-    /// some time later.
+    /// and voter, or on one that opens for it. One that no way
+    /// takes arrives nowhere; for a request, the sender's links say so some
+    /// time later.
     pub(super) fn send(&mut self, from: WorkerId, to: WorkerId, msg: Msg) {
-        let carry = match Self::ends(from, to, &msg) {
-            Some((client, voter)) => Some(self.links.send(client, voter, self.way(from, to))),
-            None => None,
-        };
-        self.carry(from, to, msg, carry);
+        if !Self::on_link(&msg) {
+            return self.carry(from, to, msg, None);
+        }
+        let request = matches!(msg, Msg::Hold(_));
+        let way = self.way(from, to);
+        let out = self.links(LinkInput::Send {
+            from,
+            to,
+            way,
+            request,
+        });
+        match out[..] {
+            [LinkOutput::Carried { id, .. }] => self.carry(from, to, msg, Some(id)),
+            _ => {
+                self.report.messages += 1;
+                if let Msg::Hold(r) = &msg {
+                    let (_, hi) = self.p.delay;
+                    let t = self.now + self.rng.range(hi, 4 * hi);
+                    self.at(t, Ev::NoWay(from, to, r.round()));
+                }
+            }
+        }
     }
 
     /// Sends a voter's answer on the link `link` that the pre-vote came on,
     /// if that link is still open: else it arrives nowhere.
     pub(super) fn answer_on(&mut self, from: WorkerId, to: WorkerId, msg: Msg, link: Option<u64>) {
         self.say(from, to, &msg);
-        let carry = link
-            .filter(|&id| self.links.is_open(id))
-            .map_or(Carry::NoWay, Carry::On);
-        self.carry(from, to, msg, Some(carry));
+        match link.filter(|&id| self.links.is_open(id)) {
+            Some(id) => self.carry(from, to, msg, Some(id)),
+            None => self.report.messages += 1,
+        }
     }
 
-    fn carry(&mut self, from: WorkerId, to: WorkerId, msg: Msg, carry: Option<Carry>) {
+    fn carry(&mut self, from: WorkerId, to: WorkerId, msg: Msg, link: Option<u64>) {
         self.report.messages += 1;
         // Once healed, the core's links lose and duplicate nothing; the
         // servers outside it are down.
         let healthy = self.healed.is_some();
         let p = self.p;
-        if carry == Some(Carry::NoWay) {
-            if let Msg::Hold(r) = &msg {
-                let (_, hi) = p.delay;
-                let t = self.now + self.rng.range(hi, 4 * hi);
-                self.at(t, Ev::NoWay(from, to, r.round()));
-            }
-            return;
-        }
         let cut = self.cut(from, to);
         let rng = match msg {
             Msg::Epoch(_) | Msg::EpochReply(_) => &mut self.erng,
@@ -95,10 +126,8 @@ impl Bus {
         };
         if !healthy && (cut || rng.chance(p.loss)) {
             // A hold message is lost with its link, which closes.
-            if let Some(Carry::On(id)) = carry
-                && let Some((client, voter, id)) = self.links.lose(id)
-            {
-                self.closing(client, voter, id);
+            if let Some(id) = link {
+                self.links(LinkInput::Lost(id));
             }
             return;
         }
@@ -124,7 +153,7 @@ impl Bus {
                     from,
                     to,
                     msg: Box::new(msg.clone()),
-                    carry,
+                    link,
                 },
             );
         }

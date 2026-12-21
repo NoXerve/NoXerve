@@ -110,7 +110,6 @@
 //! its event log, so that two runs of one seed can be compared byte for
 //! byte.
 
-mod hold_links;
 mod links;
 mod waiting;
 
@@ -135,7 +134,7 @@ use noxerve_replication::register::{
 
 use crate::linearizable::{self, CasResult, EpochCall, Op, RegisterOp};
 use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
-use hold_links::{Carry, HoldLinks};
+use noxerve_replication::links::Links;
 
 /// SplitMix64: small, fast and the same everywhere.
 #[derive(Clone, Debug)]
@@ -332,7 +331,7 @@ enum Ev {
         to: WorkerId,
         msg: Box<Msg>,
         /// The link of a hold message.
-        carry: Option<Carry>,
+        link: Option<u64>,
     },
     /// The links of a client found no way to a voter for a request of this
     /// round.
@@ -562,7 +561,7 @@ pub struct Bus {
     epoch_live: bool,
     errors: Vec<String>,
     /// The links between clients and voters.
-    links: HoldLinks,
+    links: Links,
     /// Whether a run broke the waiting law already.
     waiting_broken: bool,
     /// What each voter said last of a pre-vote to each candidate: its
@@ -626,7 +625,7 @@ impl Bus {
             epoch_started: Vec::new(),
             epoch_live: true,
             errors: Vec::new(),
-            links: HoldLinks::default(),
+            links: Links::default(),
             waiting_broken: false,
             said: BTreeMap::new(),
             report: Report {
@@ -1128,18 +1127,18 @@ impl Bus {
                 from,
                 to,
                 msg,
-                carry,
+                link,
             } => {
                 // A hold message on a link that closed since arrives
                 // nowhere, and closes nothing more.
-                if let Some(Carry::On(id)) = carry
-                    && !self.links.is_open(id)
+                if let Some(id) = link
+                    && !self.arrives(id)
                 {
                     return;
                 }
                 let Some(node) = self.nodes.get(&to) else {
                     // The sink: never down, never paused.
-                    self.deliver(from, to, *msg, carry);
+                    self.deliver(from, to, *msg, link);
                     return;
                 };
                 if !node.up {
@@ -1153,13 +1152,13 @@ impl Bus {
                             from,
                             to,
                             msg,
-                            carry,
+                            link,
                         },
                     );
                     return;
                 }
                 self.log(format_args!("{from}->{to} {msg:?}"));
-                self.deliver(from, to, *msg, carry);
+                self.deliver(from, to, *msg, link);
             }
             Ev::NoWay(id, voter, round) => {
                 let node = &self.nodes[&id];
@@ -1434,9 +1433,7 @@ impl Bus {
         self.report.crashes += 1;
         self.log(format_args!("crash {id}"));
         // Its links close.
-        for (client, server) in self.links.of(id) {
-            self.close(client, server);
-        }
+        self.close_all(id);
         if let Some(i) = self.open.remove(&id) {
             self.tenures[i].stopped = Some(self.now);
         }
@@ -1582,7 +1579,7 @@ impl Bus {
         }
     }
 
-    fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg, carry: Option<Carry>) {
+    fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg, link: Option<u64>) {
         if let Msg::Effect(certificate, id) = msg {
             self.sink(from, certificate, id);
             return;
@@ -1596,12 +1593,6 @@ impl Bus {
             .map(|n| n.boot);
         match msg {
             Msg::Hold(r) => {
-                let carry = carry.unwrap_or(Carry::NoWay);
-                self.links.delivered(carry);
-                let link = match carry {
-                    Carry::On(id) => Some(id),
-                    Carry::NoWay => None,
-                };
                 let node = self.nodes.get_mut(&to).unwrap();
                 let Some(voter) = node.voter.as_mut() else {
                     return;
@@ -2077,7 +2068,7 @@ impl Bus {
         if let Some(t) = self.tag_reused {
             return Err(format!("{t:?} was stored with two values"));
         }
-        if let Some(law) = &self.links.broken {
+        if let Some(law) = self.links.broken() {
             return Err(format!("links: {law}"));
         }
         let end = self.p.faults + self.p.settle;
