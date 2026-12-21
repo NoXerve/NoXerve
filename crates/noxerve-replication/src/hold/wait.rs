@@ -296,6 +296,12 @@ impl HoldVoter {
         self.waiting.links.insert(from, link);
         match reply {
             HoldReply::PreVote {
+                refusal: Some(Refusal::Named { .. }),
+                ..
+            } => {
+                self.waiting.open.insert(from, (round, version));
+            }
+            HoldReply::PreVote {
                 refusal: Some(Refusal::Held { holder }),
                 ..
             } => {

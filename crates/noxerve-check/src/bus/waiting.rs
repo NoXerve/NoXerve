@@ -16,6 +16,7 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{HoldReply, Refusal};
 
 use super::{Bus, Ev, Msg};
+use crate::waits_model::makes_wait;
 
 #[cfg(doc)]
 use noxerve_replication::hold::{HoldCandidate, HoldVoter};
@@ -39,7 +40,7 @@ impl Bus {
             let kept = voter.and_then(|voter| voter.kept_round(client));
             let told = !matches!(
                 self.said.get(&(v, client)),
-                Some(&(r, Some(h))) if r == round && h != client
+                Some(&(r, refusal)) if r == round && makes_wait(client, refusal)
             );
             if kept == Some(round) || told || self.closing_to(client, v) {
                 continue;
@@ -74,7 +75,9 @@ impl Bus {
                 let round = voter.kept_round(client);
                 let said = self.said.get(&(v, client)).copied();
                 if !voter.ranks_before(client, holder)
-                    || said.is_some_and(|s| Some(s.0) == round && s.1 == Some(holder))
+                    || said.is_some_and(|s| {
+                        Some(s.0) == round && s.1 == Some(Refusal::Held { holder })
+                    })
                     || self.closing_to(client, v)
                     || self.voter_closing(v, client)
                 {
@@ -112,11 +115,7 @@ impl Bus {
         if let Msg::HoldReply(r) = msg
             && let HoldReply::PreVote { round, refusal, .. } = r.reply
         {
-            let named = match refusal {
-                Some(Refusal::Held { holder }) => Some(holder),
-                _ => None,
-            };
-            self.said.insert((voter, client), (round, named));
+            self.said.insert((voter, client), (round, refusal));
         }
     }
 }

@@ -289,10 +289,13 @@ pub enum Refusal {
     /// it took the release, and votes for no successor, so that it keeps
     /// no epoch for a member whose release could not reach it.
     NoPath,
-    /// The voter named another member, which ranks before the one that
-    /// asks for the grant: it grants only that one while it names it. The
-    /// candidate makes way: its pre-vote waits at the voter, and it asks
-    /// again once the voter says more of it.
+    /// The voter names another member, which ranks before the one that
+    /// asks, and which does not hold: it grants only that one while it
+    /// names it. A pre-vote refused so waits, as one refused with `Held`,
+    /// but the member named is told nothing, as it holds nothing to give
+    /// up. A grant refused so makes the candidate make way: its pre-vote
+    /// waits at the voter, and it asks again once the voter says more of
+    /// it.
     Named {
         /// The member named.
         holder: WorkerId,
@@ -800,7 +803,7 @@ impl HoldVoter {
                 };
                 let kept = d.holder == Some(handed) && !d.released;
                 let refusal = match self.check(from, version) {
-                    Ok(()) => named.map(|holder| Refusal::Held { holder }),
+                    Ok(()) => named.map(|holder| Refusal::Named { holder }),
                     Err(Refusal::Behind { .. }) if kept => Some(Refusal::Held { holder: from }),
                     Err(r) => Some(r),
                 };
@@ -1825,14 +1828,15 @@ impl HoldCandidate {
                 },
             )
         );
-        // A pre-vote refused because another member holds waits at the
-        // voter, for a member that wants the hold until it has it.
+        // A pre-vote refused because another member holds, or because the
+        // voter names a better-ranked one, waits at the voter, for a member
+        // that wants the hold until it has it.
         let pre_vote = matches!(reply, HoldReply::PreVote { .. });
         let waits = self.wish == Wish::Hold
             && matches!(
                 reply,
                 HoldReply::PreVote {
-                    refusal: Some(Refusal::Held { .. }),
+                    refusal: Some(Refusal::Held { .. } | Refusal::Named { .. }),
                     ..
                 }
             );
@@ -1843,7 +1847,7 @@ impl HoldCandidate {
             let open = matches!(
                 reply,
                 HoldReply::PreVote {
-                    refusal: None | Some(Refusal::Held { .. }),
+                    refusal: None | Some(Refusal::Held { .. } | Refusal::Named { .. }),
                     ..
                 }
             ) && self.probed != Some(reply.round());

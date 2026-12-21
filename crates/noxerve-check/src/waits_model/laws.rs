@@ -132,7 +132,7 @@ impl World {
                     return true;
                 };
                 self.voters[i].kept_round(c) == Some(round)
-                    || !matches!(self.said.get(&(v, c)), Some(&(r, Some(h))) if r == round && h != c)
+                    || !matches!(self.said.get(&(v, c)), Some(&(r, refusal)) if r == round && super::makes_wait(c, refusal))
             })
         })
     }
@@ -151,7 +151,10 @@ impl World {
             voter.waiting().all(|c| {
                 !voter.ranks_before(c, holder)
                     || self.said.get(&(v, c))
-                        == Some(&(voter.kept_round(c).expect("kept"), Some(holder)))
+                        == Some(&(
+                            voter.kept_round(c).expect("kept"),
+                            Some(Refusal::Held { holder }),
+                        ))
                     || self.closes.iter().any(|&(a, b, _)| a == c && b == v)
             })
         })

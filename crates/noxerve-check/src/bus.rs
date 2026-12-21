@@ -565,8 +565,8 @@ pub struct Bus {
     /// Whether a run broke the waiting law already.
     waiting_broken: bool,
     /// What each voter said last of a pre-vote to each candidate: its
-    /// round, and the holder a refusal `held` named, if one did.
-    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<WorkerId>)>,
+    /// round and its refusal.
+    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<Refusal>)>,
     report: Report,
 }
 

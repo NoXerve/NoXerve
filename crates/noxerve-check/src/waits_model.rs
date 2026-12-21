@@ -237,9 +237,8 @@ pub struct World {
     /// has not taken in yet: it may come after what the next link carried.
     closes: BTreeSet<(WorkerId, WorkerId, u8)>,
     /// What each voter said last of a pre-vote to each candidate, by voter
-    /// and candidate: its round, and the holder a refusal `held` named, if
-    /// one did.
-    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<WorkerId>)>,
+    /// and candidate: its round and its refusal.
+    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<Refusal>)>,
 }
 
 impl World {
@@ -586,15 +585,18 @@ impl WaitsModel {
 }
 
 /// Takes in what voter `voter` says to `candidate`: of a pre-vote, its
-/// round, and the holder a refusal `held` names, if one does.
+/// round and its refusal.
 fn say(w: &mut World, voter: WorkerId, candidate: WorkerId, reply: &HoldReply) {
     if let &HoldReply::PreVote { round, refusal, .. } = reply {
-        let named = match refusal {
-            Some(Refusal::Held { holder }) => Some(holder),
-            _ => None,
-        };
-        w.said.insert((voter, candidate), (round, named));
+        w.said.insert((voter, candidate), (round, refusal));
     }
+}
+
+/// Whether `refusal`, of a pre-vote of `candidate`, makes it wait: `held`
+/// naming another member, or `named`.
+pub fn makes_wait(candidate: WorkerId, refusal: Option<Refusal>) -> bool {
+    matches!(refusal, Some(Refusal::Held { holder }) if holder != candidate)
+        || matches!(refusal, Some(Refusal::Named { .. }))
 }
 
 /// Sends `msg` from `from` to `to`, after what that link carries already.
