@@ -824,3 +824,36 @@ fn a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back() {
         "once"
     );
 }
+
+/// As [`a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back`],
+/// but 20 asks for the hold again before it hears that the release found
+/// no way: the release goes again all the same.
+#[test]
+fn a_release_lost_while_the_member_asks_again_goes_again() {
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    w.down.insert(3);
+    let out = w.cands.get_mut(&20).unwrap().release();
+    let round = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Request(3, HoldRequest::Release { round, .. }) => Some(*round),
+            _ => None,
+        })
+        .expect("a release to voter 3");
+    w.run(20, out);
+    w.down.clear();
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Hold);
+    assert!(!c.resume().is_empty(), "20 asks again");
+    assert!(c.unreachable(3, round).is_empty());
+    let out = c.voter_back(3);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
+        )),
+        "{out:?}"
+    );
+}

@@ -102,7 +102,8 @@ impl HoldCandidate {
     /// to it opened. An attempt or a handover ends once too few voters have
     /// voted or still can, and a hold is unconfirmed or ends. Another round
     /// is not concerned, and neither is a plain release, which goes on until
-    /// a quorum took it.
+    /// a quorum took it, except the last release, once a quorum took it:
+    /// it goes to the voter again once the voter is back.
     pub fn unreachable(&mut self, voter: WorkerId, round: RoundId) -> Vec<Output> {
         let current = match &mut self.state {
             State::PreVote { round }
@@ -122,7 +123,8 @@ impl HoldCandidate {
             _ => return self.ended_release_unreachable(voter, round),
         };
         if current.id != round || !self.config.voters.contains(&voter) {
-            return Vec::new();
+            // A release that ended, whatever the member does now.
+            return self.ended_release_unreachable(voter, round);
         }
         // An answer came, so a way did: the request that found none went
         // before it.
