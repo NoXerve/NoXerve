@@ -152,9 +152,10 @@ mod rng;
 mod rumors;
 pub mod sim;
 mod verdict;
+mod watch;
 mod wire;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_placement::draw::{NodeDraws, Purpose};
 use noxerve_placement::{Profile, View, WorkerId};
@@ -321,6 +322,11 @@ pub struct Membership {
     confirm: VecDeque<WorkerId>,
     /// Direct probes missed in a row, by target, when no helper exists.
     alone: BTreeMap<WorkerId, u32>,
+    /// Once this member left: the members it still has messages for, whose
+    /// failures it keeps detecting ([`watch`](Self::watch)).
+    watching: BTreeSet<WorkerId>,
+    /// The watched member probed last in turn.
+    watched_last: Option<WorkerId>,
     forwards: BTreeMap<u64, Forward>,
     rumors: Rumors,
     /// Dead and left members: the progress when they were buried.
@@ -412,6 +418,8 @@ impl Membership {
             urgent: VecDeque::new(),
             confirm: VecDeque::new(),
             alone: BTreeMap::new(),
+            watching: BTreeSet::new(),
+            watched_last: None,
             forwards: BTreeMap::new(),
             rumors: Rumors::default(),
             graves: VecDeque::new(),

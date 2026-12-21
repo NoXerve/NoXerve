@@ -229,7 +229,7 @@ pub(crate) struct Mesh {
     pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
     /// Set, under the `links` lock, once this worker has left: from then on
-    /// it takes no link and no frame.
+    /// it takes no link and acts on no frame.
     over: AtomicBool,
     dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// A later start of this worker is known, and this one ends.
@@ -635,7 +635,7 @@ impl Mesh {
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
                         Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
-                            m.driver.spawn(async move { conn.close().await });
+                            conn.abort();
                         }
                         Ok(conn) => {
                             m.adopt(conn);
@@ -775,11 +775,22 @@ impl Mesh {
     /// gives is taken while it is locked, so that the worker's view follows
     /// the core's steps in order.
     fn step_core_then(self: &Arc<Self>, input: machines::Input, then: impl FnOnce()) {
+        self.step_core_with(|core, out| core.step(input, out), then);
+    }
+
+    /// Steps the core with `step`, which reads it as it stands under the
+    /// lock, and carries out what it gives, as
+    /// [`step_core_then`](Self::step_core_then) does.
+    pub(crate) fn step_core_with(
+        self: &Arc<Self>,
+        step: impl FnOnce(&mut machines::Core, &mut Vec<machines::Output>),
+        then: impl FnOnce(),
+    ) {
         let mut out = Vec::new();
         let mut blobs = Vec::new();
         {
             let mut core = self.core.lock().expect("core lock");
-            core.step(input, &mut out);
+            step(&mut core, &mut out);
             // What the `blobs` machines give is queued in the order of the
             // core's steps, and carried out once the core is free.
             let mut batches: BTreeMap<String, Vec<machines::blobs::Output>> = BTreeMap::new();
@@ -909,7 +920,7 @@ impl Mesh {
             if self.is_over() {
                 drop(links);
                 link.shut();
-                self.driver.spawn(async move { conn.close().await });
+                conn.abort();
                 return link;
             }
             links.insert(id, link.clone());
@@ -946,9 +957,15 @@ impl Mesh {
         let reader = link.clone();
         self.driver.spawn(async move {
             while let Ok(Some(bytes)) = reader.conn.recv().await {
-                let Some(m) = mesh.upgrade().filter(|m| !m.is_over()) else {
+                let Some(m) = mesh.upgrade() else {
                     break;
                 };
+                // A start that is over acts on no frame, but takes each until
+                // the link closes: the peer closes it once its own frames
+                // are written, also when it leaves at the same time.
+                if m.is_over() {
+                    continue;
+                }
                 match wire::decode(&bytes) {
                     Ok(frame) => m.dispatch(&reader, frame),
                     Err(_) => break,
@@ -1020,7 +1037,7 @@ impl Mesh {
         let limit = self.driver.after(DIAL_TICKS);
         let conn = match self.driver.dial(&parsed).await {
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
-                conn.close().await;
+                conn.abort();
                 self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: no direct link")));
             }
@@ -1069,8 +1086,7 @@ impl Mesh {
             ),
             Err(_) => Failure::new(FailureKind::Timeout, "the peer did not say hello"),
         };
-        let conn = link.conn.clone();
-        self.driver.spawn(async move { conn.close().await });
+        link.conn.abort();
         Err(failure)
     }
 
@@ -1107,16 +1123,20 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                 }
                 view::Output::Gone(id) => {
+                    self.leaving.gone.notify_waiters();
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
-                        self.driver.spawn(async move { link.conn.close().await });
+                        link.conn.abort();
                     }
                 }
                 view::Output::Event(e) => self.events.emit(e),
                 view::Output::InGroup => self.in_group.notify_waiters(),
-                view::Output::Round => self.refresh_via(),
+                view::Output::Round => {
+                    self.leaving.rounds.send_modify(|n| *n += 1);
+                    self.refresh_via();
+                }
                 // Every few rounds, collect the effect records this worker
                 // wrote.
                 view::Output::Sweep => effects::sweep(self),
@@ -1189,8 +1209,7 @@ impl Mesh {
                     self.superseded(newest);
                 }
                 link.shut();
-                let conn = link.conn.clone();
-                self.driver.spawn(async move { conn.close().await });
+                link.conn.abort();
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => {
@@ -1391,13 +1410,13 @@ impl Mesh {
         let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
-        let conn = link.conn.clone();
-        let driver = self.driver.clone();
-        self.driver.spawn(async move {
-            // Let the refusal go out first.
-            driver.platform().sleep(Duration::from_millis(200)).await;
-            conn.close().await;
-        });
+        // The refusal goes out first: the link closes once the peer has
+        // it, or once the connection failed and will take nothing. A peer
+        // that takes nothing for a whole round of membership is cut.
+        let link = link.clone();
+        let rounds = self.leaving.rounds.subscribe();
+        self.driver
+            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
     /// Whether the newcomer on `link` may join, and if so what it needs.
@@ -1480,7 +1499,7 @@ impl Mesh {
             .cloned()
             .collect();
         for other in earlier {
-            self.driver.spawn(async move { other.conn.close().await });
+            other.conn.abort();
         }
         let fits = self.list_fits(link.worker);
         // Every member's answer, so the newcomer's join ends: it starts no
@@ -2158,6 +2177,8 @@ pub(crate) struct Queues {
     pub(crate) main: AtomicUsize,
     /// In the bulk queue.
     pub(crate) bulk: AtomicUsize,
+    /// Frames the connection has taken, of both queues.
+    pub(crate) written: AtomicU64,
 }
 
 /// One large item on a link's bulk queue, as frames.
@@ -2247,9 +2268,12 @@ async fn write_loop(
         // A mark behind other frames carries none of its own.
         // Closing the connection ends the link's reader, and with it the
         // link: one that takes no frame is not left open.
-        if !frame.bytes.is_empty() && conn.send(frame.bytes).await.is_err() {
-            conn.close().await;
-            break;
+        if !frame.bytes.is_empty() {
+            if conn.send(frame.bytes).await.is_err() {
+                conn.abort();
+                break;
+            }
+            queues.written.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(written) = frame.written {
             written();
@@ -2295,6 +2319,7 @@ mod tests {
             std::future::pending().await
         }
         async fn close(&self) {}
+        fn abort(&self) {}
     }
 
     #[tokio::test]
@@ -2419,6 +2444,9 @@ mod tests {
             }
         }
         async fn close(&self) {
+            self.abort();
+        }
+        fn abort(&self) {
             self.closed.store(true, Ordering::Relaxed);
             self.closing.notify_one();
         }
@@ -2453,7 +2481,17 @@ mod tests {
         key: Arc<PeerKey>,
         state: BTreeMap<String, noxerve_pkg::StateKind>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
-        alone_storing(key, state, Arc::default())
+        let driver = crate::driver::Driver::os(key.clone());
+        alone_on(key, state, driver)
+    }
+
+    /// The same, on `driver`.
+    pub(super) fn alone_on(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        driver: Arc<Driver>,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        alone_full(key, state, Arc::default(), driver)
     }
 
     /// The same, with these starts of other workers.
@@ -2461,6 +2499,16 @@ mod tests {
         key: Arc<PeerKey>,
         state: BTreeMap<String, noxerve_pkg::StateKind>,
         starts: Arc<KnownStarts>,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        let driver = crate::driver::Driver::os(key.clone());
+        alone_full(key, state, starts, driver)
+    }
+
+    fn alone_full(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        starts: Arc<KnownStarts>,
+        driver: Arc<Driver>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
             key: key.clone(),
@@ -2485,7 +2533,7 @@ mod tests {
             },
             incarnation: 1,
             starts,
-            driver: crate::driver::Driver::os(key.clone()),
+            driver,
         })
     }
 
@@ -2563,6 +2611,9 @@ mod tests {
             }
             async fn close(&self) {
                 self.0.close().await
+            }
+            fn abort(&self) {
+                self.0.abort();
             }
         }
         mesh.adopt(Box::new(Shared(fed.clone())));

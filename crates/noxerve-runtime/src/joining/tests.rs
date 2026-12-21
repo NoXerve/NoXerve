@@ -35,6 +35,9 @@ impl Connection for Fed {
     async fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
+    fn abort(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
 }
 
 fn hello(incarnation: u64) -> Hello {
@@ -43,7 +46,8 @@ fn hello(incarnation: u64) -> Hello {
 }
 
 /// A member whose hello names a start that a known one passes is told so,
-/// as the mesh tells it, and what it says counts for nothing.
+/// as the mesh tells it, and what it says counts for nothing. The answer
+/// comes at once: closing the link waits for no peer.
 #[tokio::test]
 async fn a_member_that_is_a_passed_start_is_told() {
     let key = Arc::new(PeerKey::generate().unwrap());
@@ -70,12 +74,14 @@ async fn a_member_that_is_a_passed_start_is_told() {
     };
 
     let answer = next_answer(&config, &conn, &mut None).await;
-    let why = answer.err().expect("no answer that counts");
-    assert!(why.contains("is known"), "{why}");
+    let unanswered = answer.err().expect("no answer that counts");
+    assert!(unanswered.passed);
+    assert!(unanswered.why.contains("is known"), "{}", unanswered.why);
     let told = conn.sent.lock().unwrap().iter().any(|f| {
         matches!(f, Frame::Refused(r)
             if r.reason == RefusedReason::Superseded && r.incarnation == Some(9 << 32))
     });
     assert!(told, "the passed start was not told");
-    assert!(conn.closed.load(Ordering::Relaxed));
+    // The link is closed by the request, once its answer is in.
+    assert!(!conn.closed.load(Ordering::Relaxed));
 }

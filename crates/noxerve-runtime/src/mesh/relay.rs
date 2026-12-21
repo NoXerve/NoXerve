@@ -772,7 +772,7 @@ impl Mesh {
             if let Some(old) = old.filter(|o| {
                 !Arc::ptr_eq(o, link) && !o.is_closed() && o.incarnation() != link.incarnation()
             }) {
-                self.driver.spawn(async move { old.conn.close().await });
+                old.conn.abort();
             }
         }
     }

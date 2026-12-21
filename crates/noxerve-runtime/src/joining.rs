@@ -325,6 +325,9 @@ struct Task {
     admitted: BTreeMap<usize, Admitted>,
     refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
+    /// Dropped with the task, when the door closes: a refusal still
+    /// under way is cut then.
+    open: tokio::sync::watch::Sender<()>,
 }
 
 impl Task {
@@ -367,6 +370,7 @@ impl Task {
             admitted: BTreeMap::new(),
             refusals: BTreeMap::new(),
             outcome: Some(outcome),
+            open: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -652,10 +656,19 @@ impl Task {
         if let Ok(bytes) = wire::encode(&refused) {
             let _ = l.out.try_send(bytes);
         }
+        // The link closes once the peer has the refusal, or is cut when
+        // the door closes: the peer then learns it from the link closing.
+        let mut shut = self.open.subscribe();
         self.config.driver.spawn(async move {
             drop(l.out);
-            l.writer.join().await;
-            l.conn.close().await;
+            let conn = l.conn.clone();
+            tokio::select! {
+                () = async {
+                    l.writer.join().await;
+                    conn.close().await;
+                } => {}
+                _ = shut.changed() => l.conn.abort(),
+            }
         });
     }
 
@@ -751,7 +764,7 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
                 message: "this is its own address".into(),
                 incarnation: None,
             });
-            return Ok((conn, None, own));
+            return Ok((conn, None, Ok(own)));
         }
         for frame in [
             Frame::Hello(config.hello.clone()),
@@ -761,7 +774,7 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
             conn.send(bytes).await.map_err(|e| e.to_string())?;
         }
         let mut from = None;
-        let first = next_answer(config, &*conn, &mut from).await?;
+        let first = next_answer(config, &*conn, &mut from).await;
         Ok::<_, String>((conn, from, first))
     };
     let deadline = driver.after(ASK_TICKS);
@@ -779,14 +792,40 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
         Ok(first) => first,
         Err(why) => return answered(Answer::None(why)),
     };
-    while matches!(answer, Answer::Joining(..)) {
-        answered(answer);
-        answer = next_answer(config, &*conn, &mut from)
-            .await
-            .unwrap_or_else(Answer::None);
+    while let Ok(joining @ Answer::Joining(..)) = answer {
+        answered(joining);
+        answer = next_answer(config, &*conn, &mut from).await;
     }
-    answered(answer);
-    conn.close().await;
+    let told = answer.as_ref().is_err_and(|e| e.passed);
+    answered(answer.unwrap_or_else(|e| Answer::None(e.why)));
+    if told {
+        // So that the passed start has the refusal: the link closes once
+        // the peer acknowledges it, or is cut as the door closes, which
+        // drops this request. Whoever asked has the answer already.
+        conn.close().await;
+    } else {
+        // The peer read every frame sent here: it answered them.
+        conn.abort();
+    }
+}
+
+/// Why a link gave no answer that counts.
+struct Unanswered {
+    why: String,
+    /// Its peer is a start that a known one passes, and was told so.
+    passed: bool,
+}
+
+impl From<String> for Unanswered {
+    fn from(why: String) -> Self {
+        Unanswered { why, passed: false }
+    }
+}
+
+impl From<&str> for Unanswered {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
 }
 
 /// The next answer on a link this worker asked on. `from` is the start at
@@ -797,7 +836,7 @@ async fn next_answer(
     config: &Config,
     conn: &dyn Connection,
     from: &mut Option<Start>,
-) -> Result<Answer, String> {
+) -> Result<Answer, Unanswered> {
     loop {
         let Some(bytes) = conn.recv().await.map_err(|e| e.to_string())? else {
             return Err("the worker closed the link".into());
@@ -826,10 +865,10 @@ async fn next_answer(
                         if let Ok(bytes) = wire::encode(&refused) {
                             let _ = conn.send(bytes).await;
                         }
-                        conn.close().await;
-                        return Err(format!(
+                        let why = format!(
                             "it is start {incarnation} of worker {worker}, and start {newest} is known"
-                        ));
+                        );
+                        return Err(Unanswered { why, passed: true });
                     }
                     *from = Some(Start {
                         worker,
@@ -892,6 +931,10 @@ impl Connection for Replayed {
 
     async fn close(&self) {
         self.conn.close().await;
+    }
+
+    fn abort(&self) {
+        self.conn.abort();
     }
 
     fn local_peer(&self) -> Option<LocalPeer> {

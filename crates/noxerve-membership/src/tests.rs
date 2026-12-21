@@ -9,6 +9,7 @@ mod corrections;
 mod joins;
 mod merge;
 mod questions;
+mod watch;
 
 fn test_draws(id: WorkerId, seed: u64) -> NodeDraws {
     NodeDraws::new(

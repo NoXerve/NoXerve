@@ -20,10 +20,11 @@ impl Mesh {
             }
             (None, Some(id), None) => {
                 let mesh = self.clone();
-                let written = self.leaving.farewell();
+                let farewell = self.leaving.farewell();
                 self.driver.spawn(async move {
+                    let _farewell = farewell;
                     if let Ok(link) = mesh.member_link(id).await {
-                        let _ = link.post_then(&frame, written);
+                        let _ = link.post(&frame);
                     }
                 });
             }
@@ -42,11 +43,12 @@ impl Mesh {
                     return;
                 }
                 let mesh = self.clone();
-                let written = self.leaving.farewell();
+                let farewell = self.leaving.farewell();
                 self.driver.spawn(async move {
+                    let _farewell = farewell;
                     match mesh.dial(&addr).await {
                         Ok(link) if to.is_none_or(|id| id == link.worker) => {
-                            let _ = link.post_then(&frame, written);
+                            let _ = link.post(&frame);
                         }
                         Ok(_) => {}
                         // A join request that could not go out: the join

@@ -3,8 +3,8 @@
 //! the maps it holds, or once there is none. [`machines::leave`] decides;
 //! this carries it out over the worker's links.
 //!
-//! From then on the start is over: it takes no link and no frame, and
-//! writes nothing to its data directory, so that a later start of the
+//! From then on the start is over: it takes no link and acts on no frame,
+//! and writes nothing to its data directory, so that a later start of the
 //! worker is the only one that acts.
 //!
 //! A start that a later one passed ([`starts`]) ends like one that crashes:
@@ -51,8 +51,12 @@ pub(crate) struct Leaving {
     /// Told whether a worker holds the maps.
     over: Mutex<Option<oneshot::Sender<bool>>>,
     /// Once the worker says goodbye: the announcements under way. Each
-    /// ends once its link has taken it, or will not.
+    /// ends once it is queued on its link, or will not be.
     farewells: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
+    /// Woken when membership declares a member dead or gone.
+    pub(super) gone: Notify,
+    /// The rounds of membership so far.
+    pub(super) rounds: tokio::sync::watch::Sender<u64>,
 }
 
 impl Leaving {
@@ -71,18 +75,17 @@ impl Leaving {
         *self.farewells.lock().expect("farewells lock") = Some(Vec::new());
     }
 
-    /// What to call once an announcement is on its link, if the worker
-    /// says goodbye.
-    pub(crate) fn farewell(&self) -> Option<Box<dyn FnOnce() + Send>> {
+    /// What an announcement keeps, if the worker says goodbye, until it is
+    /// queued on its link or will not be: dropping it ends the wait.
+    pub(crate) fn farewell(&self) -> Option<oneshot::Sender<()>> {
         let mut farewells = self.farewells.lock().expect("farewells lock");
         let (done, waits) = oneshot::channel();
         farewells.as_mut()?.push(waits);
-        Some(Box::new(move || {
-            let _ = done.send(());
-        }))
+        Some(done)
     }
 
-    /// Waits until every announcement is on its link, or will not be.
+    /// Waits until every announcement is queued on its link, or will not
+    /// be: its link opened, or failed to, or the member had left the view.
     pub(crate) async fn farewells(&self) {
         let waits = self.farewells.lock().expect("farewells lock").take();
         for wait in waits.into_iter().flatten() {
@@ -122,13 +125,83 @@ impl Mesh {
         if !self.is_passed() {
             self.leaving.say_goodbye();
             self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
-            // Every frame queued goes out before its link closes. No state
-            // depends on it any more: a link that takes none is given up.
-            let closed = self.driver.deadline(Duration::from_secs(3));
-            let _ = self.driver.within(closed, self.leaving.farewells()).await;
+            // The announcements are on the links that close below.
+            self.leaving.farewells().await;
+            self.settle().await;
         }
         self.end().await;
         handover
+    }
+
+    /// Waits until each link has taken the frames queued on it, or closed,
+    /// or membership declared its peer dead or gone: then it cuts the link,
+    /// whose send may wait for a peer that takes nothing. Meanwhile
+    /// membership, which left, watches the members whose links
+    /// still hold frames for them, and only those: a peer that stopped, and
+    /// takes no frame, ends the wait with its verdict. However slow a peer
+    /// that answers is, it gets every frame. The worker still reads its
+    /// links, so its probes are answered and a peer that leaves too is not
+    /// held up.
+    async fn settle(self: &Arc<Self>) {
+        let links: Vec<_> = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .cloned()
+            .collect();
+        let (ended, mut endings) = mpsc::unbounded_channel();
+        let mut holding: BTreeMap<WorkerId, usize> = BTreeMap::new();
+        for link in links {
+            let member = link.is_member().then_some(link.worker);
+            if let Some(id) = member {
+                *holding.entry(id).or_default() += 1;
+            }
+            let (mesh, ended) = (self.clone(), ended.clone());
+            self.driver.spawn(async move {
+                tokio::select! {
+                    () = link.written() => {}
+                    // Its send may wait for a peer that takes nothing.
+                    () = mesh.verdict_on(member) => link.conn.abort(),
+                }
+                let _ = ended.send(member);
+            });
+        }
+        drop(ended);
+        self.step_view(view::Input::Watch(holding.keys().copied().collect()));
+        while let Some(member) = endings.recv().await {
+            let Some(id) = member else { continue };
+            if let Some(count) = holding.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    holding.remove(&id);
+                    self.step_view(view::Input::Watch(holding.keys().copied().collect()));
+                }
+            }
+        }
+    }
+
+    /// Whether membership declared member `id` dead or gone.
+    fn has_verdict(&self, id: WorkerId) -> bool {
+        let status = self.with_membership(|m| m.status(id)).flatten();
+        status.is_some_and(|s| !s.in_view())
+    }
+
+    /// Ends once membership declares `member` dead or gone; never for a
+    /// peer that is no member.
+    async fn verdict_on(&self, member: Option<WorkerId>) {
+        let Some(id) = member else {
+            return std::future::pending().await;
+        };
+        loop {
+            let woken = self.leaving.gone.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.has_verdict(id) {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Stops every round, listener and hold, without a word to the group.
@@ -153,21 +226,28 @@ impl Mesh {
             self.oversized.close();
             links.values().cloned().collect()
         };
-        let closed = self.driver.deadline(Duration::from_secs(3));
+        // Each link closes once the peer has every frame queued on it, or
+        // once it closed. A peer that has left too still reads (see
+        // `Mesh::adopt`), so two that leave at once do not wait for each
+        // other. No verdict comes any more, and a start that a later one
+        // passed answers no probe: a link to a member declared dead or
+        // gone is cut at once, and one that makes no progress for a whole
+        // round of membership is cut then.
         let closing: Vec<_> = (links.iter().cloned())
             .map(|link| {
+                let mesh = self.clone();
                 self.driver.run(async move {
-                    link.written().await;
-                    link.conn.close().await;
+                    if link.is_member() && mesh.has_verdict(link.worker) {
+                        link.conn.abort();
+                        return;
+                    }
+                    link.close_or_cut(mesh.leaving.rounds.subscribe()).await;
                 })
             })
             .collect();
-        let all = async {
-            for link in closing {
-                link.join().await;
-            }
-        };
-        let _ = self.driver.within(closed, all).await;
+        for link in closing {
+            link.join().await;
+        }
         for link in links {
             link.shut();
         }
@@ -179,7 +259,8 @@ impl Mesh {
         let _ = self.driver.block(move || mesh.state.close()).await;
     }
 
-    /// Whether this worker has left, and takes no link or frame.
+    /// Whether this worker has left, and takes no link and acts on no
+    /// frame.
     pub(crate) fn is_over(&self) -> bool {
         self.over.load(Ordering::Relaxed)
     }
@@ -210,7 +291,7 @@ impl Mesh {
 impl Link {
     /// Waits until the connection has taken every frame queued so far, or
     /// will take none.
-    async fn written(&self) {
+    pub(super) async fn written(&self) {
         let (done, taken) = oneshot::channel();
         let mark = Outgoing {
             bytes: Bytes::new(),
@@ -220,6 +301,35 @@ impl Link {
         };
         if self.out.send(mark).is_ok() {
             let _ = taken.await;
+        }
+    }
+
+    /// Closes the link once the peer has every frame queued on it, or
+    /// cuts it once a whole round of membership passes, counted on
+    /// `rounds`, in which it wrote no frame. A live peer acknowledges what
+    /// it was sent well within a round, whether its program reads or not;
+    /// one that reads slowly still takes a frame in every round.
+    pub(super) async fn close_or_cut(&self, rounds: tokio::sync::watch::Receiver<u64>) {
+        tokio::select! {
+            () = async {
+                self.written().await;
+                self.conn.close().await;
+            } => {}
+            () = self.stalls(rounds) => self.conn.abort(),
+        }
+    }
+
+    /// Ends once a whole round passes in which this link wrote no frame.
+    async fn stalls(&self, mut rounds: tokio::sync::watch::Receiver<u64>) {
+        // The round that begins next is the first whole one.
+        let _ = rounds.changed().await;
+        let mut seen = self.queues.written.load(Ordering::Relaxed);
+        while rounds.changed().await.is_ok() {
+            let now = self.queues.written.load(Ordering::Relaxed);
+            if now == seen {
+                return;
+            }
+            seen = now;
         }
     }
 }
@@ -233,15 +343,14 @@ pub(crate) async fn hand_over(mesh: &Arc<Mesh>) -> Handover {
     }
     let (done, over) = oneshot::channel();
     *mesh.leaving.over.lock().expect("leave lock") = Some(done);
-    let others = mesh.view().members().to_vec();
-    let others = others.into_iter().filter(|&w| w != mesh.me());
-    // Each worker that leaves asks the others in an order of its own.
-    let workers = mesh.place_among(others, b"leave", &mesh.me().to_be_bytes(), usize::MAX);
-    mesh.step_leave(Input::Start {
-        maps,
-        workers,
-        width: mesh.declared_replicas(),
-    });
+    let width = mesh.declared_replicas();
+    let me = mesh.me().to_be_bytes();
+    // The members are those of the view as of the step that starts the
+    // leave: one that a join answer brings in before it is asked, and one
+    // that comes after it joins the running leave. Each worker that leaves
+    // asks the others in an order of its own.
+    let order = |others| mesh.place_among(others, b"leave", &me, usize::MAX);
+    mesh.step_core_with(|core, out| core.start_leave(maps, width, order, out), || {});
     match over.await {
         Ok(true) => Handover::Complete,
         _ => Handover::Incomplete,
@@ -389,3 +498,8 @@ pub(crate) fn lost(mesh: &Arc<Mesh>, link: u64) {
         mesh.step_leave(Input::Lost(attempt));
     }
 }
+
+#[cfg(test)]
+mod quic_tests;
+#[cfg(test)]
+mod tests;

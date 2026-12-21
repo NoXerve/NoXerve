@@ -502,10 +502,13 @@ impl Client {
         crate::nodes::members_of(returned.value).map_err(ClientError::Protocol)
     }
 
-    /// Closes the connection. The worker gives up the callables and
-    /// sessions it lent on it.
+    /// Closes the connection at once. The worker gives up the callables,
+    /// sessions and holds it lent on it, and stops the hold news it sends
+    /// on it. Every request the client waited for was read, since it was
+    /// answered; one it gave up waiting for may or may not have been,
+    /// as when it gave up.
     pub async fn close(self) {
-        self.conn.close().await;
+        self.conn.abort();
     }
 }
 
