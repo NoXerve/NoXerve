@@ -20,7 +20,7 @@ type Refusal = (BTreeSet<WorkerId>, Option<Vec<WorkerId>>);
 mod end;
 mod in_use;
 #[cfg(test)]
-mod lineages;
+mod scripted;
 
 /// What a voter keeps across restarts, what its worker's candidate knows in
 /// one start, and what the run saw of it.
