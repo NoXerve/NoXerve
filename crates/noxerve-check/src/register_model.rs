@@ -45,11 +45,10 @@
 //!   incarnation, or lose its state. It then learns a set of the key from
 //!   one of the others, whichever that names
 //!   ([`RegisterReplica::learned`]), and recovers ([`Recovery`]), placing
-//!   the key over the whole group, as a worker does once others joined. It
-//!   loses
-//!   its state only if every set in use can spare it: a set that holds it
-//!   has enough others that know their state for its recovery. A set is in
-//!   use until a write quorum of a wider one was installed.
+//!   the key over the whole group. It loses its state only if every set in
+//!   use can spare it: a set that holds it has enough others that know
+//!   their state for its recovery. A set is in use until a write quorum of
+//!   a wider one was installed.
 //! - **Faults.** Every loss, duplicate, failed store and restart counts
 //!   against one budget, [`RegisterModel::faults`]; losses of state count
 //!   against [`RegisterModel::amnesia`] too.
@@ -92,12 +91,9 @@
 //! - always: when a client is killed at any step of a growth it runs
 //!   ([`RegisterModel::kills`]), the others end what they run, with nothing
 //!   but the answers of the replicas and their own loops' ticks;
-//! - always: a recovery that every other replica answered, each knowing
-//!   its state, ends: also on a set of two that the key was first used on,
-//!   while placement gives the whole group. The model's key has one first
-//!   set; with two that a quorum may hold, both possible once all answered,
-//!   which only the cases of protocol section 13, item 26 make, the
-//!   replica does not choose, and stays unresolved;
+//! - always: a recovery of the key, which has one first set, ends once
+//!   every other replica answered, knowing its state; with two first sets,
+//!   both possible (protocol, section 13, item 26), it would not choose;
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
@@ -173,10 +169,9 @@ pub enum RegisterMutant {
     /// A replica answers each look of a growth that waits as if its promise
     /// had just moved, so the wait for a growth whose owner died never ends.
     RestlessLook,
-    /// A recovery counts a set with fewer than `q + 1` members, which the
-    /// key was first used on before the group grew, only by a quorum
-    /// without the replica or by placement, which gives the wider set now:
-    /// it waits for ever, though every other member answered.
+    /// A recovery takes a set of two the key was first used on, before the
+    /// group grew, only by a quorum without it or by placement: it waits
+    /// for ever, though the other member answered.
     SmallSetWaits,
 }
 
@@ -634,8 +629,6 @@ impl RegisterModel {
     fn recover(&self, w: &mut World, r: usize) {
         let id = r as WorkerId + 1;
         let node = &mut w.replicas[r];
-        // Placement over the group gives all of it, also once the key's set
-        // is an older, smaller one.
         let (mut rec, out) = Recovery::start(id, &node.replica, &self.group(), 1);
         if self.mutant == RegisterMutant::SmallSetWaits {
             rec.without_small_sets();
