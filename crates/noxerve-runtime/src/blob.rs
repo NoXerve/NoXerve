@@ -1479,16 +1479,28 @@ impl BlobRt {
 }
 
 /// Answers a member that sent `message` to a `blob` object this worker
-/// does not declare: a `get` or a `pin` gets `missing`, naming no source,
-/// so the sender does not wait for an answer that would never come.
+/// does not declare, so the sender does not wait for an answer that would
+/// never come: a `get` or a `pin` gets `missing`, naming no source, and an
+/// `unpin` gets `unpinned`, as no pin is here.
 pub(crate) fn undeclared(link: &Arc<Link>, name: String, message: wire::BlobMessage) {
-    let hash = match message {
-        wire::BlobMessage::Get { hash } => hash,
-        wire::BlobMessage::Pin { blob, .. } => blob,
+    let sources = Vec::new();
+    let message = match message {
+        wire::BlobMessage::Get { hash } => wire::BlobMessage::Missing { hash, sources },
+        wire::BlobMessage::Pin { blob, .. } => wire::BlobMessage::Missing {
+            hash: blob,
+            sources,
+        },
+        wire::BlobMessage::Unpin {
+            blob,
+            holder,
+            number,
+        } => wire::BlobMessage::Unpinned {
+            blob,
+            holder,
+            number,
+        },
         _ => return,
     };
-    let sources = Vec::new();
-    let message = wire::BlobMessage::Missing { hash, sources };
     let _ = link.post(&Frame::Blob(BlobFrame { name, message }));
 }
 
