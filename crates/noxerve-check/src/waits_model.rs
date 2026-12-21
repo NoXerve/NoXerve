@@ -664,13 +664,15 @@ impl World {
             self.misses,
             self.probes,
             self.lates,
-            self.reopens,
         ];
         queued
             // A grant that may still be held back, and one held back,
             // count twice: once for itself, once for the news of the link
             // that opens for it.
             + 2 * usize::from(self.delays)
+            // A link that may still close and open again counts twice too:
+            // once for itself, once for the voter's news of the close.
+            + 2 * usize::from(self.reopens)
             + 2 * self.delayed.len()
             + self.opened.len()
             + self.closes.len()
