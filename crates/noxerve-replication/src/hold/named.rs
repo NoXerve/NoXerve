@@ -48,8 +48,15 @@ impl HoldCandidate {
     /// release would void a grant of the same epoch to the member it names,
     /// which chose its epoch from what the same voters said, and the two
     /// would go on voiding each other's.
+    ///
+    /// A voter that refused it so, and answered its pre-vote again during
+    /// the grant round, said more already, and that pre-vote is withdrawn:
+    /// the candidate makes way nowhere, and asks again.
     pub(super) fn fail_grant(&mut self) -> Vec<Output> {
-        if self.made_way_at.is_empty() {
+        let spoke = matches!(&self.state, State::Grant { round, .. }
+            if round.spoke.iter().any(|v| self.made_way_at.contains(v)));
+        if self.made_way_at.is_empty() || spoke {
+            self.made_way_at.clear();
             return self.fail_attempt(false);
         }
         let at = self.made_way_at.clone();

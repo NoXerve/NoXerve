@@ -1044,6 +1044,9 @@ struct Round {
     /// Voters on whose word a member was told again that this candidate is
     /// back, as they keep an epoch that it let go elsewhere.
     retold: BTreeSet<WorkerId>,
+    /// Voters that answered a pre-vote of an earlier round again during
+    /// this one: their word changed since, and the pre-vote was withdrawn.
+    spoke: BTreeSet<WorkerId>,
     /// The votes among the yes answers, for a certificate.
     votes: Vec<SignedVote>,
 }
@@ -1063,6 +1066,7 @@ impl Round {
             mine: BTreeSet::new(),
             let_go: BTreeMap::new(),
             retold: BTreeSet::new(),
+            spoke: BTreeSet::new(),
             votes: Vec::new(),
         }
     }
@@ -1864,6 +1868,9 @@ impl HoldCandidate {
             // out stays, to wake it once the voter can grant.
             let stays =
                 self.stalled && self.unreleased.contains_key(&from) && self.open.contains(&from);
+            if let (true, State::Grant { round, .. }) = (open && !stays, &mut self.state) {
+                round.spoke.insert(from);
+            }
             return match open && !stays {
                 true => vec![Output::Withdraw(from, reply.round())],
                 false => Vec::new(),

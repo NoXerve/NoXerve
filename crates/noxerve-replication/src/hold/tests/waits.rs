@@ -977,3 +977,57 @@ fn a_candidate_granted_despite_a_naming_does_not_make_way() {
     assert_eq!(c.holding(), Some(t));
     assert!(c.made_way_at().is_empty());
 }
+
+/// Voter 1 refuses 20's grant naming 10, then answers 20's pre-vote again
+/// before the grant round ends: its word changed, and 20 withdraws that
+/// pre-vote. When voter 2's refusal ends the round, 20 makes way nowhere,
+/// as nothing of it waits at 1, and asks again.
+#[test]
+fn a_candidate_makes_no_way_at_a_voter_that_spoke_again() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let pre_votes = c.resume();
+    let Some(Output::Request(_, HoldRequest::PreVote { round: asked, .. })) =
+        pre_votes.first().cloned()
+    else {
+        panic!("{pre_votes:?}");
+    };
+    let yes = HoldReply::PreVote {
+        round: asked,
+        refusal: None,
+        highest: token(0),
+    };
+    let mut out = c.handle(1, sign(1, 20, yes));
+    out.extend(c.handle(2, sign(2, 20, yes)));
+    let Some(Output::Request(_, HoldRequest::Grant { round, .. })) = out.last().cloned() else {
+        panic!("{out:?}");
+    };
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    c.handle(1, sign(1, 20, named));
+    let out = c.handle(1, sign(1, 20, yes));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Withdraw(1, r) if *r == asked)),
+        "{out:?}"
+    );
+    let mut out = c.handle(2, sign(2, 20, named));
+    let release = (out.iter()).find_map(|o| match o {
+        Output::Request(_, HoldRequest::Release { round, .. }) => Some(*round),
+        _ => None,
+    });
+    if let Some(release) = release {
+        for v in [1, 2, 3] {
+            let released = HoldReply::Released { round: release };
+            out.extend(c.handle(v, sign(v, 20, released)));
+        }
+    }
+    assert!(c.made_way_at().is_empty());
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. }))),
+        "asks again: {out:?}"
+    );
+}

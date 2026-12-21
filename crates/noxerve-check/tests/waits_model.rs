@@ -456,6 +456,14 @@ fn a_late_no_way_report_keeps_the_voter_in_reach() {
     holds(&reopened(), &[REOPENED]);
 }
 
+/// The graph where a candidate made way at a voter that had answered its
+/// pre-vote again during the grant round, so that nothing of it waited
+/// there, and it waited for nothing: 10 reaches voter 2, 20 voters 1 and
+/// 3, and 30 voters 1 and 2.
+fn spoke_again() -> WaitsModel {
+    WaitsModel::new(&[(10, &[2]), (20, &[1, 3]), (30, &[1, 2])])
+}
+
 /// The graph where two candidates chose the same epoch, and the one that
 /// made way released it at the voters that refused it `named`, voiding
 /// the other's grant there, again and again: 10 reaches voters 2 and 3,
@@ -876,6 +884,7 @@ fn a_planted_bug_is_found() {
         "tells-a-holder-once" => (told_again(), TOLD),
         "tells-a-holder-again-never" => (released_late(), HOLDER),
         "releases-where-refused-named" => (voided(), BOUNDED),
+        "makes-way-where-withdrawn" => (spoke_again(), HOLDER),
         "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),
