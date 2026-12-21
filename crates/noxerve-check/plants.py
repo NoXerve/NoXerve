@@ -294,8 +294,8 @@ PLANTS = {
     "makes-way-only-for-fresh": [
         (
             HOLD,
-            "if claims && rank < self.rank && mine > Stamp::default() =>",
-            "if claims && rank < self.rank && mine > Stamp::default()\n"
+            "                            && !self.moved_past(mine) =>",
+            "                            && !self.moved_past(mine)\n"
             f"                            && (!{on('makes-way-only-for-fresh')}\n"
             "                                || (!self.has_held(mine) && self.let_go.is_none_or(|g| mine > g))) =>",
         )
