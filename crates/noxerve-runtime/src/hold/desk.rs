@@ -889,14 +889,13 @@ impl Desk {
         // Not pinned, the voter stands on the set its worker knows in use,
         // held the hold on, or was shown a certificate of, as on a pin
         // (rule 1); pinned to a first set not in use, on the set in use.
-        let in_use = st.in_use.as_deref().or(st.shown.as_deref());
-        let first = st.voter.moving().moves.is_empty();
+        let (in_use, first) = (st.in_use.as_deref(), st.voter.moving().moves.is_empty());
         let own = match st.pinned.as_deref() {
             Some(p) if p == voters && first && Pins::pin_in_use(p, in_use) != p => {
                 return Decided::Now(Decision::Voters(Pins::pin_in_use(p, in_use).to_vec()));
             }
             Some(p) => Some(p),
-            None => Pins::first_granted(in_use, || agreed).used(),
+            None => Pins::first_granted(in_use.or(st.shown.as_deref()), || agreed).used(),
         };
         match own {
             // A set that a move made is never named without its moves:

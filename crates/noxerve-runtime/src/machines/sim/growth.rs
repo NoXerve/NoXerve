@@ -82,6 +82,9 @@ pub(super) enum Plant {
     /// A worker that knows one first set in use asks its own pin all the
     /// same, and its voter grants that pin.
     AsksOwnPastOneInUse,
+    /// A pinned voter stands on the set its worker held on or was shown a
+    /// certificate of, also one that grew since, and refuses its own pin.
+    PinnedStandsOnShown,
 }
 
 impl Bus {
@@ -690,6 +693,18 @@ fn a_worker_that_knows_two_first_sets_in_use_holds_neither() {
     assert!(matches!(end, End::Split(_)), "{end:?}");
 }
 
+/// A pinned voter stands on the set its worker knows in use alone, which
+/// leaves out a set known to have grown. In seed 208089357 of five,
+/// worker 1 holds [5] and moves it to [1, 2, 5], to which its voter was
+/// pinned before; standing on the certificate of [5] it held, the voter
+/// would refuse its own pin, and workers 3 and 4 would wait untold.
+#[test]
+fn a_pinned_voter_does_not_stand_on_a_set_that_grew() {
+    assert_eq!(ended(208_089_357, 5, true, Plant::None).end(), End::Whole);
+    let end = ended(208_089_357, 5, true, Plant::PinnedStandsOnShown).end();
+    assert!(matches!(end, End::Untold(_)), "{end:?}");
+}
+
 /// Counts of a sweep, per size and planted bug: the runs that split, those
 /// where a worker waits for a told reason, those where one waits without
 /// in a known shape (item 26, #172, #171), and those where one waits
@@ -720,6 +735,7 @@ fn growth_counts() {
         Plant::SilentNonVoter,
         Plant::HoldsKnowingTwoSets,
         Plant::AsksOwnPastOneInUse,
+        Plant::PinnedStandsOnShown,
     ];
     let mut wrong = Vec::new();
     // Groups of seven and nine, where first sets can outlive a drop,
@@ -940,4 +956,3 @@ fn plants_only_counted_are_found() {
     let end = ended(4_341, 4, true, Plant::KeepDeadPin).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
-
