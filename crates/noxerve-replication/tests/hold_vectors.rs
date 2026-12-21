@@ -207,6 +207,14 @@ fn statements() -> Json {
                 highest: token(5),
             },
         ),
+        (
+            "refused, a better-ranked member named",
+            HoldReply::Refused {
+                round,
+                refusal: Refusal::Named { holder: 20 },
+                highest: token(5),
+            },
+        ),
     ]
     .into_iter()
     .map(|(name, reply)| {
