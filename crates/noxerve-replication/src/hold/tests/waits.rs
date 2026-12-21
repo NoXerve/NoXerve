@@ -931,3 +931,49 @@ fn a_waiter_hears_of_a_holder_again_under_each_epoch() {
         "told again under epoch 2"
     );
 }
+
+/// Voter 3 refuses 20's grant naming 10, which ranks before it, but 1 and
+/// 2 grant it: 20 holds, and once it lets go it asks again as any member
+/// does. The refusal binds it no more.
+#[test]
+fn a_candidate_granted_despite_a_naming_does_not_make_way() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let pre_votes = c.resume();
+    let Some(Output::Request(_, HoldRequest::PreVote { round: asked, .. })) =
+        pre_votes.first().cloned()
+    else {
+        panic!("{pre_votes:?}");
+    };
+    let yes = HoldReply::PreVote {
+        round: asked,
+        refusal: None,
+        highest: token(0),
+    };
+    let mut out = c.handle(1, sign(1, 20, yes));
+    out.extend(c.handle(2, sign(2, 20, yes)));
+    let Some(Output::Request(
+        _,
+        HoldRequest::Grant {
+            round, token: t, ..
+        },
+    )) = out.last().cloned()
+    else {
+        panic!("{out:?}");
+    };
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    c.handle(3, sign(3, 20, named));
+    for v in [1, 2] {
+        let granted = HoldReply::Granted {
+            round,
+            token: t,
+            holder: lifetime(20),
+        };
+        c.handle(v, sign(v, 20, granted));
+    }
+    assert_eq!(c.holding(), Some(t));
+    assert!(c.made_way_at().is_empty());
+}

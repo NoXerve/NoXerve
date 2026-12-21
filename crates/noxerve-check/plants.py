@@ -375,6 +375,13 @@ PLANTS = {
             "                    && self.check(from, version).is_ok()",
         )
     ],
+    "keeps-a-way-made-when-granted": [
+        (
+            HOLD,
+            "        self.made_way_at.clear();\n        self.state = State::Holding {",
+            f"        if !{on('keeps-a-way-made-when-granted')} {{\n            self.made_way_at.clear();\n        }}\n        self.state = State::Holding {{",
+        )
+    ],
     "releases-where-refused-named": [
         (
             NAMED,
@@ -532,6 +539,7 @@ MODELS = {
     "tells-a-holder-once": "waits_model",
     "tells-a-holder-again-never": "waits_model",
     "releases-where-refused-named": "waits_model",
+    "keeps-a-way-made-when-granted": "hold_model",
     "tells-a-holder-to-the-best-alone": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
@@ -573,6 +581,7 @@ TESTS = {
     "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
     "retries-at-once": "hold::tests::waits::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "grants-past-a-naming": "hold::tests::waits::a_voter_that_names_a_member_grants_only_that_one",
+    "keeps-a-way-made-when-granted": "hold::tests::waits::a_candidate_granted_despite_a_naming_does_not_make_way",
     "releases-where-refused-named": "hold::tests::waits::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "tells-a-holder-again-never": "hold::tests::a_candidate_tells_a_holder_again_when_a_voter_keeps_an_epoch_it_let_go",
     "tells-a-holder-once": "hold::tests::waits::a_waiter_hears_of_a_holder_again_under_each_epoch",
@@ -616,6 +625,7 @@ SEEDED = [
     "tells-a-holder-once",
     "tells-a-holder-again-never",
     "releases-where-refused-named",
+    "keeps-a-way-made-when-granted",
 ]
 
 SWITCH = '''

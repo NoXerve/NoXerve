@@ -2140,6 +2140,8 @@ impl HoldCandidate {
                 .retain(|v| granted.as_ref().is_none_or(|g| !g.contains(v)));
             out = self.withdraw_at(id);
         }
+        // A voter that refused it `named` binds nothing once it holds.
+        self.made_way_at.clear();
         self.state = State::Holding {
             token,
             certificate: certificate.clone(),

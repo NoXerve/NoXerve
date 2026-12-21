@@ -348,13 +348,15 @@ fn a_blind_handover_is_found() {
 /// A bug that `plants.py` plants in the candidate, named by
 /// `NOXERVE_PLANTED`, is found: with `asks-past-a-kept-epoch`, a successor
 /// whose take-over was lost does not ask for the epoch the voters keep for
-/// it, and nobody holds.
+/// it, and nobody holds; with `keeps-a-way-made-when-granted`, a member
+/// that a voter refused `named`, and that a quorum granted all the same,
+/// counts that refusal still once it let go, and never asks again.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
     let bug = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
     let m = match bug.as_str() {
-        "asks-past-a-kept-epoch" => HoldModel {
+        "asks-past-a-kept-epoch" | "keeps-a-way-made-when-granted" => HoldModel {
             handovers: true,
             ..HoldModel::new(CALM_BY, 2)
         },
