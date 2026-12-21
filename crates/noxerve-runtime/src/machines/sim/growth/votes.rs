@@ -7,10 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
+use noxerve_replication::sets::on_lineage;
 
 use super::super::{Bus, Event};
 use super::{HOLD, Plant, placed, ranked};
-use crate::machines::pins::Pins;
 use crate::machines::{Input, pins};
 
 /// The voters that refused a first set, and the last set one of them named
@@ -768,7 +768,7 @@ impl Bus {
             let x = &self.workers[m];
             let own = x.chosen.as_ref().filter(|_| x.up)?;
             let passed = x.vote.from.iter().chain([own]).map(Vec::as_slice);
-            let other = !Pins::on_lineage(own, passed, &set);
+            let other = !on_lineage(own, passed, &set);
             let planted = self.plant == Plant::MovesIntoAHeldName;
             (other && !planted).then(|| (own.clone(), x.vote.from.clone()))
         };
@@ -805,7 +805,7 @@ impl Bus {
             let on = x
                 .chosen
                 .as_ref()
-                .is_none_or(|own| Pins::on_lineage(own, passed, &set));
+                .is_none_or(|own| on_lineage(own, passed, &set));
             if x.up && on {
                 x.vote.heard.extend([set.clone(), grown.clone()]);
                 x.chosen = Some(grown.clone());

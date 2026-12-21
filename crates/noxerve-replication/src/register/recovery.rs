@@ -134,6 +134,13 @@ impl<V: Clone> Recovery<V> {
         self.follow()
     }
 
+    /// Counts no set with fewer than `q + 1` members by its other members
+    /// alone ([`Search::without_small_sets`]), for a check that plants it.
+    #[doc(hidden)]
+    pub fn without_small_sets(&mut self) {
+        self.search.without_small_sets();
+    }
+
     /// Whether everyone it asks has answered, and it still cannot tell which
     /// set the replica belongs to: only a new recovery, after one of them
     /// has taken a set, can.

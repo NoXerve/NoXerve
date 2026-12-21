@@ -356,6 +356,17 @@ impl Model for RegisterModel {
             Property::always("no growth waits for a dead one for ever", |_, w: &World| {
                 !w.stuck
             }),
+            Property::always(
+                "a recovery of a key with one first set ends once every other replica answered",
+                |_, w: &World| {
+                    let knows = |n: &ReplicaNode| !n.replica.is_recovering();
+                    w.replicas.iter().enumerate().all(|(r, n)| {
+                        let stuck = n.recovery.as_ref().is_some_and(Recovery::is_stuck);
+                        let others = w.replicas.iter().enumerate().filter(|(o, _)| *o != r);
+                        !stuck || !others.map(|(_, o)| o).all(knows)
+                    })
+                },
+            ),
             Property::sometimes("every operation completes", |m: &Self, w: &World| {
                 w.history.len() == m.scripts.iter().map(Vec::len).sum::<usize>()
                     && w.history.iter().all(|c| c.op.ret.is_some())

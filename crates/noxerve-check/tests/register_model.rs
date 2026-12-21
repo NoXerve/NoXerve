@@ -64,7 +64,7 @@ fn trace(m: &RegisterModel, path: Path<World, Action>) -> String {
     out
 }
 
-const SAFETY: [&str; 8] = [
+const SAFETY: [&str; 9] = [
     "the history is linearizable",
     "no replica's promise or tag goes down",
     "a replica without its state answers nothing",
@@ -73,6 +73,7 @@ const SAFETY: [&str; 8] = [
     "a set moves once, with one value",
     "only a decided growth moves a replica",
     "a replica keeps nothing of a set it left",
+    "a recovery of a key with one first set ends once every other replica answered",
 ];
 
 fn failures(m: &RegisterModel, c: &impl Checker<RegisterModel>) {
@@ -490,6 +491,23 @@ fn a_recovery_needs_each_of_its_steps() {
             seed,
         );
     }
+}
+
+/// A key first used on a set of two, before the third replica joined,
+/// and never written: a member that lost its state, the other answering,
+/// counts the set by the other member alone. Counted only by a quorum
+/// without it, or by placement, which gives all three now, its recovery
+/// waits for ever.
+#[test]
+fn a_recovery_on_a_set_of_two_ends() {
+    walks_find(
+        "a recovery of a key with one first set ends once every other replica answered",
+        RegisterModel {
+            mutant: RegisterMutant::SmallSetWaits,
+            ..two_to_three(3, 2)
+        },
+        35,
+    );
 }
 
 /// Of five replicas two lose their state, also both at once.

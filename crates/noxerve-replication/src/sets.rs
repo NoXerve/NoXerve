@@ -82,7 +82,15 @@
 //!    a request.
 //! 4. If one alone is possible, and it is the one that placement gives over
 //!    everyone `c` knows ([`Search::places`]), `c` belongs to it: it would
-//!    accept that set from any first request.
+//!    accept that set from any first request. So it does if that one has
+//!    fewer than `q + 1` members, other than a set of one, and every other
+//!    member belongs to it, whatever placement gives now: every quorum of
+//!    it holds a member other than `c`, and all of those answered, so what
+//!    a quorum of it completed one of them shows; and no other set is
+//!    possible, so `c`'s vote completes none beside it. A set of two that
+//!    the key was first used on, before the group grew, is one. A set of
+//!    one is not: its member alone knows it (protocol, section 13, item
+//!    26).
 //! 5. Else `c` waits, and answers nothing, until it finds one of the above.
 //!
 //! Rule 5 is for a **stray** set: too few workers belonged to it, and those
@@ -136,6 +144,33 @@ fn short(h: &blake3::Hasher) -> [u8; 16] {
 /// so it is inclusion.
 pub fn precedes(a: &[WorkerId], b: &[WorkerId]) -> bool {
     a.len() < b.len() && a.iter().all(|w| b.binary_search(w).is_ok())
+}
+
+/// Whether a copy whose moves passed through the sets `passed` (its first
+/// set and each set they went to) passed through `set`: the one check of
+/// an object's lineage. Sets of one lineage are the same lists of members,
+/// so equal lists are the same set only along the moves that made them.
+pub fn passed_through<'a>(
+    mut passed: impl Iterator<Item = &'a [WorkerId]>,
+    set: &[WorkerId],
+) -> bool {
+    passed.any(|s| s == set)
+}
+
+/// Whether a member pinned to `pinned`, through the sets `passed` of its
+/// moves, may take part in a move of the object from the set `from`: its
+/// moves passed through `from`, or its pin is inside `from`, as a set
+/// `from` grew from is. Sets only grow along a lineage, so a set of
+/// another lineage, also one of the members of the set the move goes to,
+/// is neither; its members keep their own epochs or values, which no
+/// floor of the move reaches, and a move into it would grant an epoch
+/// twice (protocol, voter set, moves).
+pub fn on_lineage<'a>(
+    pinned: &[WorkerId],
+    passed: impl Iterator<Item = &'a [WorkerId]>,
+    from: &[WorkerId],
+) -> bool {
+    pinned.iter().all(|w| from.contains(w)) || passed_through(passed, from)
 }
 
 /// What one copy says of the object's sets.
@@ -241,6 +276,10 @@ pub struct Search<P> {
     read: BTreeMap<Vec<WorkerId>, BTreeMap<WorkerId, P>>,
     /// The workers that answered that they lost their state.
     lost: BTreeSet<WorkerId>,
+    /// Whether a set with fewer than `q + 1` members counts once every
+    /// other member belongs to it (rule 1); off only where a check plants
+    /// the rule's absence.
+    small: bool,
 }
 
 impl<P: Placed> Search<P> {
@@ -255,6 +294,7 @@ impl<P: Placed> Search<P> {
             claimed: false,
             read: BTreeMap::new(),
             lost: BTreeSet::new(),
+            small: true,
         };
         this.name(&set, &from);
         this
@@ -279,6 +319,13 @@ impl<P: Placed> Search<P> {
         } else if (self.grown.as_ref()).is_none_or(|(known, _)| precedes(known, set)) {
             self.grown = Some((set.to_vec(), from.to_vec()));
         }
+    }
+
+    /// Counts no set with fewer than `q + 1` members by its other members
+    /// alone, as the search once did, for a check that plants that.
+    #[doc(hidden)]
+    pub fn without_small_sets(&mut self) {
+        self.small = false;
     }
 
     /// Says which first set placement gives the object over everyone this
@@ -377,11 +424,27 @@ impl<P: Placed> Search<P> {
             let others = set.iter().copied().filter(|w| *w != self.me);
             others.collect::<Vec<_>>()
         };
+        // It belongs to a first set its lineage passed through: the one it
+        // is pinned to, or the one its pin grew from.
         let belongs = |w: &WorkerId, set: &Vec<WorkerId>| {
-            self.heard(*w)
-                .any(|p| p.set() == set && p.from().is_empty())
+            self.heard(*w).any(|p| {
+                let first = if p.from().is_empty() {
+                    p.set()
+                } else {
+                    p.from()
+                };
+                passed_through(std::iter::once(first), set)
+            })
         };
         let votes = |set: &Vec<WorkerId>| others(set).iter().filter(|w| belongs(w, set)).count();
+        // A set with fewer than `q + 1` members, but for a set of one,
+        // that every other member belongs to: every quorum of it holds a
+        // member other than this copy, and all of those answered (rule 4).
+        let all_others = |set: &Vec<WorkerId>| {
+            let others = others(set);
+            let small = self.small && set.len() > 1 && set.len() <= quorum(set.len());
+            small && others.len() + 1 == set.len() && votes(set) == others.len()
+        };
         let open = |set: &Vec<WorkerId>| {
             let mut open = others(set);
             open.retain(|w| self.heard(*w).next().is_none());
@@ -430,7 +493,9 @@ impl<P: Placed> Search<P> {
         let completes = |s: &Vec<WorkerId>| votes(s) + mine(s) >= quorum(s.len());
         match (decided.as_slice(), possible.as_slice()) {
             ([set], _) if possible.contains(set) => return Ok(set),
-            ([], [set]) if **set == self.placed && completes(set) => return Ok(set),
+            ([], [set]) if (**set == self.placed || all_others(set)) && completes(set) => {
+                return Ok(set);
+            }
             _ => {}
         }
         // Those that lost their state too wait for the first of them.
