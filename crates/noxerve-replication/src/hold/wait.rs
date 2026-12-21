@@ -128,6 +128,30 @@ impl Waiting {
         }
     }
 
+    /// `holder`, which the voter took for dead, holds here again, as
+    /// membership says it is alive: it comes to hold as by a grant. The
+    /// naming ends, and the pre-vote of the member named waits again, as
+    /// one refused while another holds, or is answered if the holder is
+    /// the member named; each waiter is told of the holder again, as what
+    /// it heard while the voter took the holder for dead may be a naming.
+    pub(super) fn held_again(&mut self, holder: WorkerId, highest: Stamp) {
+        match self.named.take() {
+            Some((n, round, _)) if n == holder => {
+                self.let_go(n, round);
+                self.told = Some((holder, highest));
+            }
+            Some((n, round, version)) => {
+                self.open.insert(n, (round, version));
+                self.told = None;
+            }
+            None => self.told = None,
+        }
+        self.heard = None;
+        if self.open.contains_key(&holder) {
+            self.handed = Some(holder);
+        }
+    }
+
     /// The waiters told that `holder` holds: none yet if it is new.
     fn heard(&mut self, holder: (WorkerId, Stamp)) -> &mut BTreeSet<WorkerId> {
         if self.heard.as_ref().is_none_or(|&(h, _)| h != holder) {

@@ -679,25 +679,31 @@ fn a_voter_remembers_one_withdrawn_round_per_candidate() {
     assert_eq!(v.withdrawn(11), Some(r(100)));
 }
 
-/// The voter names 30 while it thinks the holder 9 dead; 9 is alive after
-/// all, and 10's pre-vote waits, asked under state version 0. The voter
-/// then stores version 1 and learns 9 dead again: it is free, and 10 ranks
-/// before 30, but 10 asked under an older version, so the voter may not
-/// name it. It tells 10 `behind`, as it would if it named nobody, and
+/// 10's pre-vote waits while 9 holds, asked under state version 0. The
+/// voter then stores version 1, 30 asks under it, and the voter learns 9
+/// dead: it is free, and names 30. 10 ranks before 30, but 10 asked under
+/// an older version, so the voter may not name it. It tells 10 `behind`, as it would if it named nobody, and
 /// names 10 when 10 asks again under version 1. Otherwise 10 would wait
 /// there for ever, believing its pre-vote waits for the voter to be free.
 #[test]
 fn a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another() {
     let mut v = held(None);
-    v.verdict(9, Verdict::Dead);
     let yes = |r: &HoldReply| matches!(r, HoldReply::PreVote { refusal: None, .. });
-    assert!(yes(&ask(&mut v, &[30])[0]));
-    v.verdict(9, Verdict::Alive);
     ask(&mut v, &[10]);
     assert_eq!(v.kept_round(10), Some(r(1)));
     let newer = v.observe_version(1).expect("a newer version");
     v.stored(newer);
+    let current = HoldRequest::PreVote {
+        round: r(1),
+        version: 1,
+        probe: false,
+    };
+    let reply = v.vote(30, &current).reply;
+    v.take_pre_vote(30, 0, &current, &reply);
     v.verdict(9, Verdict::Dead);
+    let (to, reply) = v.due().expect("30 is named");
+    assert_eq!(to, 30);
+    assert!(yes(&reply));
     let (to, reply) = v.due().expect("10 hears that it is behind");
     assert_eq!(to, 10);
     assert!(matches!(
@@ -1064,4 +1070,50 @@ fn a_holder_that_asks_again_before_its_release_stays_named() {
     };
     v.handle(20, &release);
     assert_eq!(v.named(), Some(20), "its pre-vote is not answered");
+}
+
+/// The voter names 5 while it takes the holder 9 for dead by mistake, and
+/// 7 hears `named` 5; both rank before 9. 9 is alive after all, and holds
+/// there again: the naming ends, as when another member comes to hold, and
+/// each waiter that ranks before 9 hears that 9 holds. Left with a naming,
+/// 7 would wait on 5, which no voter grants while 9 holds.
+#[test]
+fn a_holder_taken_for_dead_by_mistake_holds_again_for_the_waiters() {
+    let mut v = held(None);
+    v.verdict(9, Verdict::Dead);
+    let yes = |r: &HoldReply| matches!(r, HoldReply::PreVote { refusal: None, .. });
+    assert!(yes(&ask(&mut v, &[5])[0]));
+    assert_eq!(v.named(), Some(5));
+    v.verdict(9, Verdict::Alive);
+    assert_eq!(v.named(), None, "9 holds again");
+    assert!(v.waiting().any(|w| w == 5), "5 waits again");
+    v.verdict(9, Verdict::Dead);
+    assert!(yes(&v.due().expect("5 is named again").1));
+    let reply = ask(&mut v, &[7])[0].clone();
+    assert!(matches!(
+        reply,
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Named { holder: 5 }),
+            ..
+        }
+    ));
+    v.verdict(9, Verdict::Alive);
+    let mut told = Vec::new();
+    while let Some((to, reply)) = v.due() {
+        told.push((to, reply));
+    }
+    let held = |w: WorkerId| {
+        told.iter().any(|(to, r)| {
+            *to == w
+                && matches!(
+                    r,
+                    HoldReply::PreVote {
+                        refusal: Some(Refusal::Held { holder: 9 }),
+                        ..
+                    }
+                )
+        })
+    };
+    assert!(held(5) && held(7), "{told:?}");
+    assert_eq!(v.named(), None);
 }

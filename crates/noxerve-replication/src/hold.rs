@@ -641,7 +641,15 @@ impl HoldVoter {
                 self.dead.insert(member);
             }
             Verdict::Alive | Verdict::Suspect => {
-                self.dead.remove(&member);
+                // A holder taken for dead by mistake holds again here: it
+                // comes to hold as by a grant, for the naming and the
+                // waiters.
+                if self.dead.remove(&member)
+                    && let Some(h) = self.holding()
+                    && h.worker == member
+                {
+                    self.waiting.held_again(member, self.durable.highest);
+                }
             }
         }
     }
