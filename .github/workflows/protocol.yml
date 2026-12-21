@@ -89,7 +89,7 @@ jobs:
       matrix:
         check: >-
           ${{ fromJSON(inputs.only
-          || '["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "waits graphs 4", "waits graphs 5", "waits graphs 6", "waits graphs 7", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
+          || '["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "waits graphs 4", "waits graphs 5", "waits graphs 6", "waits graphs 7", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "planted models 0", "planted models 1", "planted models 2", "planted models 3", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -270,9 +270,8 @@ jobs:
         run: cargo test --no-fail-fast --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
-        # The seeds and the models run under a memory limit and a time
-        # limit, so that one that grows too large ends alone and the log of
-        # the job stays.
+        # The seeds run under a memory limit and a time limit, so that one
+        # that grows too large ends alone and the log of the job stays.
         run: |
           python3 crates/noxerve-check/plants.py --plant all
           cargo test --release --locked -p noxerve-replication --lib --no-run
@@ -284,16 +283,33 @@ jobs:
             NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-replication --lib \
               "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
           done < tests.txt
-          python3 crates/noxerve-check/plants.py --models > models.txt
+          ulimit -v 12000000
+          for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
+            echo "== $bug"
+            start=$(date +%s)
+            NOXERVE_PLANTED=$bug timeout 10m cargo test --release --locked -p noxerve-check --test bus \
+              a_planted_bug_is_found -- --ignored --exact || blind="$blind seeds($bug)"
+            echo "$bug: $(( $(date +%s) - start )) s"
+          done
+          [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
+      - name: Every bug planted again is found by its model, a quarter of them in each job
+        if: ${{ startsWith(matrix.check, 'planted models') }}
+        # "planted models i" checks every fourth bug of the list from the
+        # ith. Each model runs under a memory limit and a time limit, so
+        # that one that grows too large ends alone and the log of the job
+        # stays.
+        env:
+          MATRIX_CHECK: ${{ matrix.check }}
+        run: |
+          python3 crates/noxerve-check/plants.py --plant all
+          n=${MATRIX_CHECK##* }
+          python3 crates/noxerve-check/plants.py --models | awk -v n="$n" '(NR - 1) % 4 == n' > models.txt
+          cat models.txt
           for model in $(cut -d' ' -f2 models.txt | sort -u); do
             cargo test --release --locked -p noxerve-check --test "$model" --no-run
           done
           ulimit -v 12000000
-          for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
-            echo "== $bug"
-            NOXERVE_PLANTED=$bug timeout 10m cargo test --release --locked -p noxerve-check --test bus \
-              a_planted_bug_is_found -- --ignored --exact || blind="$blind seeds($bug)"
-          done
+          blind=
           while read -r bug model; do
             echo "== $bug: $model"
             start=$(date +%s)

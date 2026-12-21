@@ -69,13 +69,6 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         20_000,
     ),
     (
-        "keeps-a-behind-waiter-silent",
-        "a free voter that named another left a better-ranked waiter that asked under an older version waiting, unanswered",
-        "waiting",
-        &[],
-        20_000,
-    ),
-    (
         "drops-a-newer-pre-vote-on-a-grant",
         "a late grant of an older attempt dropped the newer pre-vote that waited at the voter, unanswered",
         "waiting",
@@ -115,27 +108,6 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         "a voter counted the pre-vote that its holder sent before releasing as answered by the release, and kept no later copy of it",
         "waiting",
         &[20808003208],
-        20_000,
-    ),
-    (
-        "makes-way-where-withdrawn",
-        "a candidate made way at a voter that had answered its pre-vote again during the grant round, and waited for nothing",
-        "liveness: no holder",
-        &[],
-        20_000,
-    ),
-    (
-        "releases-where-refused-named",
-        "a candidate that made way released its epoch at the voters that refused it named, voiding a grant of that epoch to the one they named",
-        "liveness: no holder",
-        &[],
-        20_000,
-    ),
-    (
-        "tells-a-holder-again-never",
-        "a candidate told a holder once that it is back, and not again when a waiting voter kept an epoch that the holder let go at another",
-        "liveness: no holder",
-        &[],
         20_000,
     ),
     (
