@@ -1120,6 +1120,72 @@ fn a_contender_that_gives_up_releases_the_epoch_it_kept() {
     assert!(w.cands.get_mut(&30).unwrap().abandon().is_empty());
 }
 
+/// 10 asks while voter 1 is out of its reach. 20, which ranks after it,
+/// tells it that voter 2 named it, with the epoch that voter kept then, the
+/// dead holder's: 10 does not hold it, and may have to release it. 10's
+/// grant then fails at voter 2, which 30 holds now, and 10 claims 30's
+/// hold: it keeps the epoch it asked for, for 30's handover, as if no
+/// `back` had come, and does not release it.
+#[test]
+fn a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |round, refusal, e| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(e),
+    };
+    c.voters_out_of_reach([1].into());
+    c.resume();
+    c.unreachable(1, r(1));
+    c.handle(
+        3,
+        sign(3, 10, pre_vote(r(1), Some(Refusal::Held { holder: 9 }), 1)),
+    );
+    c.handle(2, sign(2, 10, pre_vote(r(1), None, 1)));
+    // 30 takes epoch 2 at voter 2, which tells 10 so again.
+    c.handle(
+        2,
+        sign(2, 10, pre_vote(r(1), Some(Refusal::Held { holder: 30 }), 2)),
+    );
+    let back = PeerMessage::Back {
+        rank: 2,
+        version: 0,
+        incarnation: 1,
+        token: token(1),
+        claims: true,
+    };
+    c.handle_peer(20, back);
+    let out = c.handle(3, sign(3, 10, pre_vote(r(1), None, 1)));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(_, HoldRequest::Grant { token: t, .. }) if *t == token(3))),
+        "{out:?}"
+    );
+    c.unreachable(1, r(2));
+    let granted = HoldReply::Granted {
+        round: r(2),
+        token: token(3),
+        holder: lifetime(10),
+    };
+    c.handle(3, sign(3, 10, granted));
+    let refused = HoldReply::Refused {
+        round: r(2),
+        refusal: Refusal::Held { holder: 30 },
+        highest: token(2),
+    };
+    let out = c.handle(2, sign(2, 10, refused));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Peer(30, PeerMessage::Back { claims: true, .. }))),
+        "{out:?}"
+    );
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. }))),
+        "10 keeps epoch 3 for 30's handover: {out:?}"
+    );
+}
+
 /// 30 keeps the epoch its failed attempt asked for, for the handover that
 /// its claim on 10's hold may bring. When no way took that claim, the
 /// claim counts as not made: 30 releases the epoch at once, as when an

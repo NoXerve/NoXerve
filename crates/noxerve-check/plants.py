@@ -245,6 +245,13 @@ PLANTS = {
             f"        if changed && !{on('tells-no-new-rank')} {{\n            out.extend(self.tell_new_rank());",
         )
     ],
+    "counts-an-older-back-as-kept": [
+        (
+            HOLD,
+            "|| (s < token && self.kept_for.is_empty())",
+            f"|| (s < token && self.kept_for.is_empty() && !{on('counts-an-older-back-as-kept')})",
+        )
+    ],
     "keeps-for-a-lost-claim": [
         (
             ATTEMPT,
@@ -399,6 +406,7 @@ COSTS = {
 
 # By name: the test that finds the bug.
 TESTS = {
+    "counts-an-older-back-as-kept": "hold::tests::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",

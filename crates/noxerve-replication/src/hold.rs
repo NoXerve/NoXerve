@@ -1482,10 +1482,16 @@ impl HoldCandidate {
             // newer epoch, makes it this member's own. One kept before is
             // released now, with this one.
             // A `back` that named this very epoch counts as nothing kept
-            // before. A better-ranked member that claimed the hold has it
-            // next: the epoch is released for it, as a holder hands over.
+            // before, and so does an older epoch that a `back` named alone,
+            // which a voter may keep for this member or for another one it
+            // names: the release of the epoch kept now covers it. A
+            // better-ranked member that claimed the hold has it next: the
+            // epoch is released for it, as a holder hands over.
             (Some(token), stray)
-                if !claimed.is_empty() && !yields && stray.is_none_or(|s| s == token) =>
+                if !claimed.is_empty()
+                    && !yields
+                    && stray
+                        .is_none_or(|s| s == token || (s < token && self.kept_for.is_empty())) =>
             {
                 self.stray = Some(self.release_token(token));
                 self.kept_for = claimed;

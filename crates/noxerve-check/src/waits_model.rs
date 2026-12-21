@@ -47,8 +47,11 @@
 //! - **Late grants.** The link that carries a candidate's grant to a voter
 //!   may close with it, up to [`WaitsModel::delays`] times: the candidate
 //!   hears that no way took it, and the grant still comes to the voter
-//!   later. The voter may then keep an epoch for a candidate whose attempt
-//!   failed, newer than the one that a better-ranked candidate told it of.
+//!   later, over a link that opened again: the candidate then hears that
+//!   the voter is back ([`HoldCandidate::voter_back`]), as the runtime
+//!   tells it of every link that opens. The voter may then keep an epoch
+//!   for a candidate whose attempt failed, newer than the one that a
+//!   better-ranked candidate told it of.
 //!
 //! # Properties
 //!
@@ -810,6 +813,9 @@ impl WaitsModel {
                         msg: Msg::Request(request),
                     },
                 );
+                let c = Self::index(from)?;
+                let out = w.candidates[c].voter_back(to);
+                Self::outputs(&mut w, c, out);
             }
             Action::Heartbeat(id) => {
                 let c = Self::index(id)?;
