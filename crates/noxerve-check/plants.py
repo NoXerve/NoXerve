@@ -483,6 +483,8 @@ MODELS = {
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
     "withdrawn-pre-vote-waits": "waits_model",
+    "tells-a-holder-to-the-best-alone": "waits_model",
+    "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
 }
 

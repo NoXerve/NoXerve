@@ -55,6 +55,7 @@ const SEEN: &str = "no voter keeps an epoch for a candidate that does not reach 
 const BETTER: &str = "a voter's naming moves from a member that still waits there only to a better-ranked one, within an epoch";
 const WAITING: &str =
     "a candidate waits at a voter only while the voter keeps its pre-vote or told it otherwise";
+const TOLD: &str = "a waiter that ranks before a voter's holder heard last that it holds there";
 const UNRELEASED: &str =
     "a voter counts out of reach on a report only until the candidate hears from it otherwise";
 
@@ -154,7 +155,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             true => HasDiscoveries::AnyOf(
                 [
                     HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-                    WAITING,
+                    WAITING, TOLD,
                 ]
                 .into(),
             ),
@@ -196,6 +197,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             &c,
             &[
                 HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER, WAITING,
+                TOLD,
             ],
         );
         return;
@@ -211,7 +213,7 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         c,
         &[
             HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-            WAITING,
+            WAITING, TOLD,
         ],
     );
 }
@@ -828,6 +830,8 @@ fn a_planted_bug_is_found() {
         "names-a-worse-waiter" => (live_quorum(), BETTER),
         "drops-a-newer-pre-vote-on-a-grant" => (delayed(), WAITING),
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
+        "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
+        "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),

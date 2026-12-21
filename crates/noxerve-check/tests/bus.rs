@@ -96,6 +96,20 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         &[],
         20_000,
     ),
+    (
+        "tells-a-holder-to-the-best-alone",
+        "a voter told only its best-ranked waiter that a member holds there, not the others that rank before that member",
+        "told",
+        &[],
+        20_000,
+    ),
+    (
+        "tells-waiters-no-holder",
+        "a voter told no waiter that a member holds there",
+        "told",
+        &[],
+        20_000,
+    ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a

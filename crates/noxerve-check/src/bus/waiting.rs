@@ -37,7 +37,10 @@ impl Bus {
         for (client, v, round) in beliefs {
             let voter = self.nodes.get(&v).and_then(|n| n.voter.as_ref());
             let kept = voter.and_then(|voter| voter.kept_round(client));
-            let told = self.said.get(&(v, client)) != Some(&(round, true));
+            let told = !matches!(
+                self.said.get(&(v, client)),
+                Some(&(r, Some(h))) if r == round && h != client
+            );
             if kept == Some(round) || told || self.closing_to(client, v) {
                 continue;
             }
@@ -49,6 +52,52 @@ impl Bus {
             ));
             return;
         }
+        self.check_told();
+    }
+
+    /// The told law: each client whose pre-vote waits at a voter where a
+    /// member that it ranks before holds heard last from that voter, of
+    /// that pre-vote, that this member holds, or a close of its link is on
+    /// its way. It then claims the hold, and the holder makes way, also
+    /// one that only keeps an epoch there; told nothing, it may wait there
+    /// for good.
+    fn check_told(&mut self) {
+        let mut broken = None;
+        'voters: for (&v, node) in &self.nodes {
+            let Some(voter) = node.voter.as_ref() else {
+                continue;
+            };
+            let Some(holder) = voter.holding().map(|h| h.worker) else {
+                continue;
+            };
+            for client in voter.waiting() {
+                let round = voter.kept_round(client);
+                let said = self.said.get(&(v, client)).copied();
+                if !voter.ranks_before(client, holder)
+                    || said.is_some_and(|s| Some(s.0) == round && s.1 == Some(holder))
+                    || self.closing_to(client, v)
+                    || self.voter_closing(v, client)
+                {
+                    continue;
+                }
+                broken = Some(format!(
+                    "told, at {} µs: {client} waits at {v} with {round:?}, where {holder} holds \
+                     and {client} ranks before it, and {v} said last {said:?}",
+                    self.now
+                ));
+                break 'voters;
+            }
+        }
+        if let Some(e) = broken {
+            self.waiting_broken = true;
+            self.errors.push(e);
+        }
+    }
+
+    /// Whether `voter` is yet to take in that its link to `client` closed.
+    fn voter_closing(&self, voter: WorkerId, client: WorkerId) -> bool {
+        (self.queue.values())
+            .any(|ev| matches!(ev, Ev::VoterLinkClosed(v, c, _) if *v == voter && *c == client))
     }
 
     /// Whether `client` is yet to hear that its link to `voter` closed.
@@ -63,8 +112,11 @@ impl Bus {
         if let Msg::HoldReply(r) = msg
             && let HoldReply::PreVote { round, refusal, .. } = r.reply
         {
-            let waits = matches!(refusal, Some(Refusal::Held { holder }) if holder != client);
-            self.said.insert((voter, client), (round, waits));
+            let named = match refusal {
+                Some(Refusal::Held { holder }) => Some(holder),
+                _ => None,
+            };
+            self.said.insert((voter, client), (round, named));
         }
     }
 }

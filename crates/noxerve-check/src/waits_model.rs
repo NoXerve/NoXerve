@@ -237,9 +237,9 @@ pub struct World {
     /// has not taken in yet: it may come after what the next link carried.
     closes: BTreeSet<(WorkerId, WorkerId, u8)>,
     /// What each voter said last of a pre-vote to each candidate, by voter
-    /// and candidate: its round, and whether the answer makes the
-    /// candidate wait there.
-    said: BTreeMap<(WorkerId, WorkerId), (RoundId, bool)>,
+    /// and candidate: its round, and the holder a refusal `held` named, if
+    /// one did.
+    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<WorkerId>)>,
 }
 
 impl World {
@@ -586,11 +586,14 @@ impl WaitsModel {
 }
 
 /// Takes in what voter `voter` says to `candidate`: of a pre-vote, its
-/// round, and whether the answer makes the candidate wait there.
+/// round, and the holder a refusal `held` names, if one does.
 fn say(w: &mut World, voter: WorkerId, candidate: WorkerId, reply: &HoldReply) {
     if let &HoldReply::PreVote { round, refusal, .. } = reply {
-        let waits = matches!(refusal, Some(Refusal::Held { holder }) if holder != candidate);
-        w.said.insert((voter, candidate), (round, waits));
+        let named = match refusal {
+            Some(Refusal::Held { holder }) => Some(holder),
+            _ => None,
+        };
+        w.said.insert((voter, candidate), (round, named));
     }
 }
 

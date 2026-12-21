@@ -61,6 +61,10 @@ impl WaitsModel {
                 "a candidate waits at a voter only while the voter keeps its pre-vote or told it otherwise",
                 |_, w: &World| w.waits_kept(),
             ),
+            Property::always(
+                "a waiter that ranks before a voter's holder heard last that it holds there",
+                |_, w: &World| w.waiters_told(),
+            ),
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1
             }),
@@ -128,7 +132,27 @@ impl World {
                     return true;
                 };
                 self.voters[i].kept_round(c) == Some(round)
-                    || self.said.get(&(v, c)) != Some(&(round, true))
+                    || !matches!(self.said.get(&(v, c)), Some(&(r, Some(h))) if r == round && h != c)
+            })
+        })
+    }
+
+    /// The told law: each candidate whose pre-vote waits at a voter where
+    /// a member that it ranks before holds heard last from that voter, of
+    /// that pre-vote, that this member holds, or the voter is yet to take
+    /// in the close of its link. It then claims the hold, and the holder
+    /// makes way, also one that only keeps an epoch there; told nothing,
+    /// it may wait there for good.
+    pub fn waiters_told(&self) -> bool {
+        (VOTERS.iter().zip(&self.voters)).all(|(&v, voter)| {
+            let Some(holder) = voter.holding().map(|h| h.worker) else {
+                return true;
+            };
+            voter.waiting().all(|c| {
+                !voter.ranks_before(c, holder)
+                    || self.said.get(&(v, c))
+                        == Some(&(voter.kept_round(c).expect("kept"), Some(holder)))
+                    || self.closes.iter().any(|&(a, b, _)| a == c && b == v)
             })
         })
     }
