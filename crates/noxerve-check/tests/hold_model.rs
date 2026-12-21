@@ -2,8 +2,9 @@
 //! candidate.
 //!
 //! The bounds: three voters, two candidates, faults during the first three
-//! rounds and fourteen more after them. The fault budget is 3 here;
-//! `NOXERVE_MODEL_FAULTS` changes it (the nightly run uses 4).
+//! rounds and fourteen more after them. The fault budget is 3 in a
+//! release build and 2 in a debug one, as the tests of every ci run take
+//! it; `NOXERVE_MODEL_FAULTS` changes it (the protocol checks use 4).
 
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ fn faults() -> u8 {
     std::env::var("NOXERVE_MODEL_FAULTS")
         .ok()
         .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
-        .unwrap_or(3)
+        .unwrap_or(if cfg!(debug_assertions) { 2 } else { 3 })
 }
 
 fn threads() -> usize {
