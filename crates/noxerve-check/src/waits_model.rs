@@ -130,8 +130,12 @@ const DEAD: WorkerId = 9;
 /// The candidates, best rank first.
 pub const CANDIDATES: [WorkerId; 3] = [10, 20, 30];
 
-/// The voters.
+/// The voters that live.
 pub const VOTERS: [WorkerId; 3] = [1, 2, 3];
+
+/// Voters dead from the start, with [`WaitsModel::dead_voters`]: then the
+/// quorum, 3 of 5, is every voter that lives.
+pub const DEAD_VOTERS: [WorkerId; 2] = [4, 5];
 
 /// The messages that the members may send for each event of a run
 /// ([`WaitsModel::allowance`]): after an event, each of the 3 candidates
@@ -320,12 +324,16 @@ pub struct WaitsModel {
     /// ([`WaitsModel::allowance`]), or, if not 0, more than this many
     /// messages, to measure how far runs go.
     pub cut: u32,
+    /// The group has two voters more, dead from the start and known so
+    /// ([`DEAD_VOTERS`]): no member links to them.
+    pub dead_voters: bool,
 }
 
 impl WaitsModel {
-    fn config() -> HoldConfig {
-        HoldConfig::new(VOTERS)
-            .expect("three voters")
+    fn config(&self) -> HoldConfig {
+        let dead = DEAD_VOTERS.iter().filter(|_| self.dead_voters);
+        HoldConfig::new(VOTERS.iter().chain(dead).copied())
+            .expect("voters")
             .with_scheme(MODEL)
     }
 
@@ -425,15 +433,13 @@ impl WaitsModel {
         let Envelope { from, to, msg } = e;
         match msg {
             Msg::Request(request) => {
-                let (Some(c), Some(v)) = (Self::index(from), VOTERS.iter().position(|&v| v == to))
-                else {
-                    return;
-                };
-                if !self.reaches(from, to) {
+                let Some(c) = Self::index(from) else { return };
+                let v = VOTERS.iter().position(|&v| v == to);
+                let Some(v) = v.filter(|_| self.reaches(from, to)) else {
                     let out = w.candidates[c].unreachable(to, request.round());
                     Self::outputs(w, c, out);
                     return;
-                }
+                };
                 // Kept only when older pre-votes may come late, as each
                 // record makes states apart that are alike otherwise.
                 if self.lates > 0
@@ -538,13 +544,15 @@ fn send(w: &mut World, from: WorkerId, to: WorkerId, msg: Msg) {
 }
 
 /// Grants the hold to the dead holder at every voter, as it once was.
-fn granted() -> Vec<HoldVoter> {
+fn granted(config: HoldConfig) -> Vec<HoldVoter> {
     let mut voters: Vec<HoldVoter> = VOTERS.iter().map(|_| HoldVoter::new()).collect();
-    let mut holder = HoldCandidate::new(DEAD, 1, WaitsModel::config(), 0);
+    let mut holder = HoldCandidate::new(DEAD, 1, config, 0);
     let mut queue: VecDeque<Output> = holder.resume().into();
     while let Some(o) = queue.pop_front() {
         let v = |to| VOTERS.iter().position(|&v| v == to).expect("a voter");
         match o {
+            // A dead voter answers nothing.
+            Output::Request(to, _) if DEAD_VOTERS.contains(&to) => {}
             Output::Request(to, request) => {
                 let voter = &mut voters[v(to)];
                 voter.lifetime(DEAD, 1);
@@ -552,6 +560,7 @@ fn granted() -> Vec<HoldVoter> {
                 let signed = SignedReply::sign(reply, DEAD, &Instance::default(), 0, &ModelKey(to));
                 queue.extend(holder.handle(to, signed));
             }
+            Output::Withdraw(to, _) if DEAD_VOTERS.contains(&to) => {}
             Output::Withdraw(to, round) => voters[v(to)].withdraw(DEAD, round),
             Output::Peer(..) | Output::Event(_) => {}
         }
@@ -606,9 +615,9 @@ impl Model for WaitsModel {
 
     fn init_states(&self) -> Vec<World> {
         let mut w = World {
-            voters: granted(),
+            voters: granted(self.config()),
             candidates: (CANDIDATES.iter().enumerate())
-                .map(|(i, &c)| HoldCandidate::new(c, 1, Self::config(), i as u32 + 1))
+                .map(|(i, &c)| HoldCandidate::new(c, 1, self.config(), i as u32 + 1))
                 .collect(),
             knows: BTreeSet::new(),
             beats: vec![self.beats; CANDIDATES.len()],

@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 
 use noxerve_placement::WorkerId;
 
-use super::{CANDIDATES, VOTERS, WaitsModel};
+use super::{CANDIDATES, DEAD_VOTERS, VOTERS, WaitsModel};
 
 /// The most members that one lists in its `via` record.
 pub const VIA_COUNT: usize = 3;
@@ -64,6 +64,7 @@ impl WaitsModel {
             prune: true,
             counts: true,
             cut: 0,
+            dead_voters: false,
         }
     }
 
@@ -153,15 +154,18 @@ impl WaitsModel {
 
     /// The voters out of `candidate`'s reach.
     pub(super) fn gone(&self, candidate: WorkerId) -> BTreeSet<WorkerId> {
-        VOTERS
-            .into_iter()
+        let dead = DEAD_VOTERS.into_iter().filter(|_| self.dead_voters);
+        (VOTERS.into_iter())
             .filter(|&v| !self.reaches(candidate, v))
+            .chain(dead)
             .collect()
     }
 
     /// Whether some candidate reaches a quorum of voters.
     pub fn some_reaches(&self) -> bool {
-        CANDIDATES.iter().any(|&c| self.gone(c).len() <= 1)
+        let config = self.config();
+        let spare = config.voters().len() - config.quorum();
+        CANDIDATES.iter().any(|&c| self.gone(c).len() <= spare)
     }
 
     /// Who reaches whom: bit `3c + v` set when candidate `c` reaches voter

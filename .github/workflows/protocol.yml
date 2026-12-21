@@ -89,7 +89,7 @@ jobs:
       matrix:
         check: >-
           ${{ fromJSON(inputs.only
-          || '["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
+          || '["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "waits graphs 4", "waits graphs 5", "waits graphs 6", "waits graphs 7", "epoch model", "register model", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -153,7 +153,13 @@ jobs:
         run: |
           failed=0
           shard=
-          [[ $MATRIX_CHECK != "waits graphs "* ]] || shard="${MATRIX_CHECK##* }/4"
+          # Shards 4 to 7 check the graphs of 0 to 3 again, with two voters
+          # more dead from the start: the quorum is every voter that lives.
+          if [[ $MATRIX_CHECK == "waits graphs "* ]]; then
+            n=${MATRIX_CHECK##* }
+            shard="$(( n % 4 ))/4"
+            (( n < 4 )) || export WAITS_DEAD_VOTERS=1
+          fi
           # Each plant is on only under its name in NOXERVE_PLANTED.
           planted=$(tr ' ' '\n' <<< "${WAITS_PLANTS:-}" | grep -vx 'none' | tr '\n' ' ' || true)
           [[ -z ${planted// } ]] || python3 crates/noxerve-check/plants.py --plant $planted
@@ -178,7 +184,8 @@ jobs:
           [[ -z ${WAITS_COMMITS:-} ]] || exit 0
           for plant in ${WAITS_PLANTS:-none}; do
             if [[ $plant == none ]]; then unset NOXERVE_PLANTED; else export NOXERVE_PLANTED=$plant; fi
-            for check in a_lone_candidate_holds_once_the_holder_is_dead forgetting_withdrawn_rounds_changes_no_answer \
+            for check in a_lone_candidate_holds_once_the_holder_is_dead \
+                a_better_waiter_is_named_where_the_quorum_is_every_live_voter forgetting_withdrawn_rounds_changes_no_answer \
                 candidates_that_cannot_win_make_way a_probe_waits_for_nothing \
                 a_late_pre_vote_takes_no_newer_ones_place a_late_no_way_report_keeps_the_voter_in_reach \
                 a_late_grant_leaves_no_stall a_missed_release_is_released_again a_missed_release_with_no_path \

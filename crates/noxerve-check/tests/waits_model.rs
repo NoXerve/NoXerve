@@ -423,6 +423,20 @@ fn a_lone_candidate_holds_once_the_holder_is_dead() {
     holds(&WaitsModel::pattern(0b0_0000_0011), &[]);
 }
 
+/// Voters 4 and 5 are dead from the start, so the quorum, 3 of 5, is every
+/// voter that lives. 10 and 30 reach voters 1, 2 and 3. A voter that came
+/// free while only 30 waited there names 30, and 10's pre-vote comes after:
+/// the voter names 10 instead, which ranks first, or 10 and 30 each wait
+/// for a voter that names the other.
+#[test]
+fn a_better_waiter_is_named_where_the_quorum_is_every_live_voter() {
+    let m = WaitsModel {
+        dead_voters: true,
+        ..WaitsModel::pattern(0b111_000_111)
+    };
+    holds(&m, &[]);
+}
+
 /// A link to a voter that a request reached closes and opens again, and
 /// the report that no way took that request comes after the voter is back:
 /// the candidate keeps the voter in reach, and holds. 10 alone asks, and
@@ -524,7 +538,11 @@ fn every_reach_pattern() {
     };
     let states = env("WAITS_PATTERN_WALK").map_or(2_000_000, |v| v.parse().expect("states"));
     let budgets = env("WAITS_PATTERN_BUDGETS").unwrap_or_default();
+    // Two voters more, dead from the start: the quorum is every voter
+    // that lives.
+    let dead_voters = env("WAITS_DEAD_VOTERS").is_some();
     let with_budgets = |mut m: WaitsModel| {
+        m.dead_voters = dead_voters;
         for budget in budgets.split(',').filter(|b| !b.is_empty()) {
             let (name, n) = budget.split_once('=').expect("name=count");
             let n: u8 = n.parse().expect("a count");
@@ -558,8 +576,12 @@ fn every_reach_pattern() {
         )
     });
     eprintln!(
-        "{} graphs that differ in who reaches whom; shard {shard} of {shards}",
-        reaches.len()
+        "{} graphs that differ in who reaches whom; shard {shard} of {shards}{}",
+        reaches.len(),
+        match dead_voters {
+            true => "; voters 4 and 5 dead from the start",
+            false => "",
+        }
     );
     let mut most = 0;
     let mut sampled = Vec::new();
