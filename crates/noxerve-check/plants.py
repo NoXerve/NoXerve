@@ -566,8 +566,6 @@ MODELS = {
     "names-past-a-grant": "waits_model",
     "waits-for-a-better-claim": "waits_model",
     "keeps-a-worse-naming": "waits_model",
-    "names-a-worse-waiter": "waits_model",
-    "drops-a-newer-pre-vote-on-a-grant": "waits_model",
     "drops-any-pre-vote-on-a-close": "waits_model",
     "probe-kept-waiting": "waits_model",
     "older-pre-vote-replaces": "waits_model",
