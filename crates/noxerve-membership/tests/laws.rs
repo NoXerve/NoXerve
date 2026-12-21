@@ -335,6 +335,33 @@ proptest! {
         prop_assert!(!ack.iter().any(|u| u.id == X && u.incarnation == 2));
     }
 
+    /// A death held is refuted only by the start that was declared dead:
+    /// after a real crash, a new start, with another address or another
+    /// `start` entry, is a rejoin and goes with the rest, behind the
+    /// failure news of those still down. The same start goes first.
+    #[test]
+    fn a_death_is_refuted_only_by_its_own_start(
+        start in prop_oneof![Just(None), Just(Some(true)), Just(Some(false))],
+    ) {
+        let mut m = knows_x();
+        gossip(&mut m, vec![record(X, 1, Status::Dead)]);
+        while !acked(&mut m, vec![]).is_empty() {}
+        gossip(&mut m, deaths());
+        let mut raise = record(X, 2, Status::Alive);
+        match start {
+            Some(true) => raise.addr = "quic://10.0.1.2:43100".into(),
+            Some(false) => {
+                raise.meta.insert(START_KEY.into(), "2".into());
+            }
+            None => {}
+        }
+        gossip(&mut m, vec![raise]);
+        let ack = acked(&mut m, vec![]);
+        let first = ack.first().map(|u| (u.id, u.incarnation)) == Some((X, 2));
+        prop_assert_eq!(first, start.is_none());
+        prop_assert_eq!(ack.iter().any(|u| u.id == X), start.is_none());
+    }
+
     /// A worker that holds `X` alive at a higher incarnation than a
     /// suspicion or a death of `X` it hears, of the same start whatever its
     /// other metadata, sends its record of `X` ahead of failure news, even if it

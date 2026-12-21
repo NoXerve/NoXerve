@@ -142,6 +142,11 @@ jobs:
             NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-replication --lib \
               "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
           done < tests.txt
+          python3 crates/noxerve-check/plants.py --checks > checks.txt
+          while read -r bug check; do
+            echo "== $bug: $check"
+            NOXERVE_PLANTED=$bug bash -c "$check" < /dev/null || blind="$blind $bug"
+          done < checks.txt
           for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
             echo "== $bug"
             NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test bus \

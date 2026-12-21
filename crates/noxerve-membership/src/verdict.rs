@@ -502,22 +502,26 @@ impl Membership {
             }
             return;
         }
-        // A raise over a suspicion or a death held refutes it, whatever its
-        // metadata: the worker refutes with what it holds now, and a change
-        // of its metadata may not have reached this member yet. Where this
-        // member heard a suspicion or a death lately, a raise of the same
-        // start refutes it too. Elsewhere it is news, so that a member that
-        // raises its incarnation at will gains no room in others' messages.
-        // Lately is one suspicion period, as long as this member's view was
-        // when it heard it: a suspicion that waits longer for confirmations
-        // is still passed on by the members that hold it, and those correct
-        // their peers' stale copies (`answer_stale`).
-        let refutes = matches!(old_status, Status::Suspect | Status::Dead)
+        // A raise over a suspicion held refutes it, whatever its metadata or
+        // start: the worker refutes with what it holds now, and a change of
+        // its metadata may not have reached this member yet; a new start
+        // ends the suspicion as well. A death held is refuted only by the
+        // same start: a new one after a real crash is a rejoin, and goes
+        // with the rest. Where this member heard a suspicion or a death
+        // lately, a raise of the same start refutes it too. Elsewhere it is
+        // news, so that a member that raises its incarnation at will gains
+        // no room in others' messages. Lately is one suspicion period, as
+        // long as this member's view was when it heard it: a suspicion that
+        // waits longer for confirmations is still passed on by the members
+        // that hold it, and those correct their peers' stale copies
+        // (`answer_stale`).
+        let refutes = old_status == Status::Suspect
             || (raise
-                && self
-                    .accused
-                    .get(&u.id)
-                    .is_some_and(|&end| end >= self.round));
+                && (old_status == Status::Dead
+                    || self
+                        .accused
+                        .get(&u.id)
+                        .is_some_and(|&end| end >= self.round)));
         let was_in = old_status.in_view();
         match u.status {
             Status::Alive => {

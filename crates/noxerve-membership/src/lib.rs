@@ -55,10 +55,10 @@
 //!   class, so the gossip per message stays bounded however large the
 //!   cluster, a burst of joins cannot delay a suspicion, and a burst of
 //!   failures cannot delay a refutation. A raise of incarnation is a
-//!   refutation where the member is held suspected or dead, whatever its
-//!   metadata; where a suspicion or death of it was heard within one
-//!   suspicion period, a raise of the same start ([`START_KEY`]) is one too,
-//!   and plain news elsewhere. A stale suspicion or death of the same start
+//!   refutation where the member is held suspected, whatever its metadata
+//!   or start; a raise of the same start ([`START_KEY`]) is one where it is
+//!   held dead, or a suspicion or death of it was heard within one
+//!   suspicion period; it is plain news elsewhere. A stale suspicion or death of the same start
 //!   sends the newer record first again, once for each incarnation.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
