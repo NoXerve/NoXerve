@@ -133,6 +133,17 @@ impl Pins {
         in_use.filter(|u| !u.is_empty()).unwrap_or(pinned)
     }
 
+    /// Whether a member pinned to the first set `pinned` may take part in a
+    /// move of an object from the set `from`: it is that set, or inside it,
+    /// as a set `from` grew from is. Sets only grow along a lineage, so a
+    /// first set of another lineage, the set a move goes to among them, is
+    /// neither; its members keep their own epochs, which no floor of the
+    /// move reaches, and a move into it would grant an epoch twice
+    /// (protocol, voter set, moves).
+    pub(crate) fn on_lineage<W: PartialEq>(pinned: &[W], from: &[W]) -> bool {
+        pinned.iter().all(|w| from.contains(w))
+    }
+
     /// The first sets of hold `name` that workers in `scope` named as they
     /// answered this worker's catch-up, each with a worker that named it
     /// as pinned to it ([`Pins::firsts_in_use`]).

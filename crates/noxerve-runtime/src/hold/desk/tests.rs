@@ -262,6 +262,24 @@ async fn a_pinned_voter_names_its_set() {
     assert_eq!(kept.0.lock().unwrap().len(), 1);
 }
 
+/// A voter pinned to a first set names it to a move's `look` from a set
+/// that does not contain it, as one of another lineage, and is ready for
+/// one from its own set or a set grown from it.
+#[test]
+fn a_voter_pinned_to_a_first_set_names_it_to_a_move_of_another_lineage() {
+    let pinned = Some(vec![5, 7, 9]);
+    let loaded = Loaded {
+        pinned: pinned.clone(),
+        ..Loaded::default()
+    };
+    let desk = Desk::new(7, None, Some(loaded));
+    assert_eq!(desk.looks_elsewhere(&[7]), pinned);
+    assert_eq!(desk.looks_elsewhere(&[3, 7]), pinned);
+    assert_eq!(desk.looks_elsewhere(&[5, 7, 9]), None);
+    assert_eq!(desk.looks_elsewhere(&[3, 5, 7, 9]), None);
+    assert_eq!(Desk::new(7, None, None).looks_elsewhere(&[7]), None);
+}
+
 /// A store that writes at once.
 #[derive(Default)]
 struct Kept(Mutex<Vec<Vec<u8>>>);

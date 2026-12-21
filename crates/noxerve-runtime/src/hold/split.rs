@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
+use super::desk::Desk;
 use super::{HoldRt, RtState};
 use crate::machines::pins::Pins;
 use crate::mesh::Mesh;
@@ -39,7 +40,33 @@ impl Firsts {
     }
 }
 
+impl Desk {
+    /// The first set of another lineage this voter is pinned to, which it
+    /// names to a move's `look` from `from` instead of `ready`: inside no
+    /// set of the move's lineage, its members keep epochs that no floor of
+    /// the move reaches (protocol, voter set, moves).
+    pub(super) fn looks_elsewhere(&self, from: &[WorkerId]) -> Option<Vec<WorkerId>> {
+        let (pin, moves) = self.pinned_moves()?;
+        (moves.is_empty() && !Pins::on_lineage(&pin, from)).then_some(pin)
+    }
+}
+
 impl HoldRt {
+    /// Voter `from` of the set a move of this worker's goes to answered its
+    /// `look` with `set`, a first set of another lineage it is pinned to:
+    /// it takes no part in the move, and this worker knows one more set in
+    /// use, and holds neither of two (rule 3).
+    pub(super) fn look_refused(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        set: Vec<WorkerId>,
+    ) {
+        st.firsts.named(from, &set);
+        self.look_in_use(mesh, st);
+    }
+
     /// Looks at the first sets in use that this worker knows: its voter's
     /// pin, the sets voters answered with, those its catch-up learned, and
     /// those certified, which a member advertises or this worker held on.

@@ -85,6 +85,9 @@ pub(super) enum Plant {
     /// A pinned voter stands on the set its worker held on or was shown a
     /// certificate of, also one that grew since, and refuses its own pin.
     PinnedStandsOnShown,
+    /// A voter pinned to a first set of another lineage answers a move's
+    /// `look` with `ready`, and the move goes into a set of its name.
+    MovesIntoAHeldName,
 }
 
 impl Bus {
@@ -705,6 +708,19 @@ fn a_pinned_voter_does_not_stand_on_a_set_that_grew() {
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
 
+/// A move into a set that another lineage's first set has the members of
+/// would grant its epochs twice: the move's floor never reaches the voters
+/// pinned to that first set. In seed 208087272 of three, worker 3 holds
+/// [2], the set in use it knows, and moves it to [1, 2, 3], to which
+/// voters 1 and 3 are pinned as a first set; they answer its `look` with
+/// that set, and it holds neither.
+#[test]
+fn a_move_into_the_members_of_another_first_set_is_not_made() {
+    assert_eq!(ended(208_087_272, 3, true, Plant::None).end(), End::Whole);
+    let end = ended(208_087_272, 3, true, Plant::MovesIntoAHeldName).end();
+    assert!(matches!(end, End::Split(_)), "{end:?}");
+}
+
 /// Counts of a sweep, per size and planted bug: the runs that split, those
 /// where a worker waits for a told reason, those where one waits without
 /// in a known shape (item 26, #172, #171), and those where one waits
@@ -736,6 +752,7 @@ fn growth_counts() {
         Plant::HoldsKnowingTwoSets,
         Plant::AsksOwnPastOneInUse,
         Plant::PinnedStandsOnShown,
+        Plant::MovesIntoAHeldName,
     ];
     let mut wrong = Vec::new();
     // Groups of seven and nine, where first sets can outlive a drop,
