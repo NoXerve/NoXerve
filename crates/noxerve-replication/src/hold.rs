@@ -1032,11 +1032,18 @@ struct Round {
     /// Members that voters named as holders in refusals, each with the
     /// newest epoch a voter that named it keeps for it.
     held_by: BTreeMap<WorkerId, Stamp>,
-    /// The holder each voter named last in a refusal of this round.
+    /// The holder each voter names as its last word in this round.
     naming: BTreeMap<WorkerId, WorkerId>,
     /// Voters that named this candidate itself as holder: a handover to it
     /// whose take-over has not come.
     mine: BTreeSet<WorkerId>,
+    /// Members that a voter waiting in this round named as holder, and then
+    /// no more: each with the newest epoch told to it, which it let go at
+    /// that voter.
+    let_go: BTreeMap<WorkerId, Stamp>,
+    /// Voters on whose word a member was told again that this candidate is
+    /// back, as they keep an epoch that it let go elsewhere.
+    retold: BTreeSet<WorkerId>,
     /// The votes among the yes answers, for a certificate.
     votes: Vec<SignedVote>,
 }
@@ -1054,6 +1061,8 @@ impl Round {
             held_by: BTreeMap::new(),
             naming: BTreeMap::new(),
             mine: BTreeSet::new(),
+            let_go: BTreeMap::new(),
+            retold: BTreeSet::new(),
             votes: Vec::new(),
         }
     }
@@ -1868,6 +1877,9 @@ impl HoldCandidate {
             return Vec::new();
         }
         let mut named = BTreeMap::new();
+        let was = (pre_vote && round.waits.contains(&from))
+            .then(|| round.naming.get(&from).copied())
+            .flatten();
         if let HoldReply::PreVote {
             refusal: Some(Refusal::Held { holder }),
             highest,
@@ -1891,6 +1903,8 @@ impl HoldCandidate {
             let kept = round.held_by.entry(holder).or_default();
             *kept = (*kept).max(highest);
             round.naming.insert(from, holder);
+        } else if pre_vote {
+            round.naming.remove(&from);
         }
         if ok {
             round.waits.remove(&from);
@@ -1902,6 +1916,31 @@ impl HoldCandidate {
             round.waits.insert(from);
         } else {
             round.no.insert(from);
+        }
+        // A waiting voter that named a holder and now does not saw it let
+        // go of the epoch told to it. A voter that names it at that epoch
+        // still missed the release, or took a handover of that epoch after
+        // the release came: it gives nobody the hold until it hears the
+        // release again, so the holder is told again, once for each such
+        // voter in this round.
+        if let Some(gone) = was.filter(|&h| round.naming.get(&from) != Some(&h))
+            && let Some(&kept) = round.held_by.get(&gone)
+        {
+            let seen = round.let_go.entry(gone).or_default();
+            *seen = (*seen).max(kept);
+        }
+        let stale: Vec<WorkerId> = (round.naming.iter())
+            .filter(|&(v, h)| {
+                round.waits.contains(v)
+                    && !round.retold.contains(v)
+                    && round.let_go.get(h) >= round.held_by.get(h)
+            })
+            .map(|(&v, _)| v)
+            .collect();
+        for v in stale {
+            let h = round.naming[&v];
+            round.retold.insert(v);
+            named.entry(h).or_insert(round.held_by[&h]);
         }
         if pre_vote && (ok || waits) {
             self.open.insert(from);
