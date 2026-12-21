@@ -137,16 +137,20 @@ pub const VOTERS: [WorkerId; 3] = [1, 2, 3];
 /// quorum, 3 of 5, is every voter that lives.
 pub const DEAD_VOTERS: [WorkerId; 2] = [4, 5];
 
-/// The messages that the members may send for each event of a run, with
-/// three voters ([`WaitsModel::allowance`]): after an event, each of the 3
-/// candidates may make one attempt more. An attempt sends at most 27
-/// messages: a pre-vote round of 3 requests, 3 answers, 3 second answers
-/// of voters it waited at and 3 withdrawals; a grant round of 3 requests
-/// and 3 answers; a release round of 3 and 3; a `back` to each of the 2
-/// other candidates; and one take-over. 3 × 27 = 81. With two voters more,
-/// dead, each round sends them its requests too, and a pre-vote round its
-/// withdrawals, which nobody answers: 35 an attempt, 105 an event.
-pub const PER_EVENT: u32 = 81;
+/// The messages that one attempt of a candidate may send, with `voters`
+/// voters, `live` of which answer, among `candidates` candidates: a
+/// pre-vote round of a request to each voter, an answer and a second answer
+/// of each live one, and a withdrawal to each voter; a grant round and a
+/// release round, each of a request to each voter and an answer of each
+/// live one; a `back` to each other candidate; and one take-over. With 3
+/// voters, all live, and 3 candidates: 12 + 6 + 6 + 2 + 1 = 27. With 5
+/// voters, 3 of them live: 16 + 8 + 8 + 2 + 1 = 35.
+pub const fn per_attempt(voters: u32, live: u32, candidates: u32) -> u32 {
+    let pre_vote = 2 * voters + 2 * live;
+    let grant = voters + live;
+    let release = voters + live;
+    pre_vote + grant + release + (candidates - 1) + 1
+}
 
 /// A state of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -349,7 +353,8 @@ impl WaitsModel {
     /// better-ranked claim, of 3 ranks that turn at most
     /// [`WaitsModel::reranks`] times. A heartbeat counts only because the
     /// model gives a bounded number of them; unbounded, a run that sent at
-    /// most [`PER_EVENT`] messages per heartbeat would pass for ever.
+    /// most [`per_event`](Self::per_event) messages per heartbeat would
+    /// pass for ever.
     pub fn events(&self, w: &World) -> u32 {
         let used = |budget: u8, left: u8| u32::from(budget - left);
         let beats: u32 = w.beats.iter().map(|&b| used(self.beats, b)).sum();
@@ -364,16 +369,24 @@ impl WaitsModel {
             + beats
     }
 
-    /// The messages that the members may have sent by `w`: [`PER_EVENT`]
-    /// for the start and for each event ([`events`](Self::events)). A run
-    /// that sends more without an event, as one that goes round for ever,
-    /// fails.
+    /// The messages that the members may send for each event: after an
+    /// event, each candidate may make one attempt more
+    /// ([`per_attempt`]). 3 × 27 = 81 with 3 voters, all live; 3 × 35 = 105
+    /// with 2 more, dead.
+    pub fn per_event(&self) -> u32 {
+        let n = self.config().voters().len() as u32;
+        let dead = DEAD_VOTERS.iter().filter(|_| self.dead_voters).count() as u32;
+        let live = n - dead;
+        let candidates = CANDIDATES.len() as u32;
+        candidates * per_attempt(n, live, candidates)
+    }
+
+    /// The messages that the members may have sent by `w`:
+    /// [`per_event`](Self::per_event) for the start and for each event
+    /// ([`events`](Self::events)). A run that sends more without an event,
+    /// as one that goes round for ever, fails.
     pub fn allowance(&self, w: &World) -> u32 {
-        let per_event = match self.dead_voters {
-            true => 105,
-            false => PER_EVENT,
-        };
-        per_event * (1 + self.events(w))
+        self.per_event() * (1 + self.events(w))
     }
 
     /// The candidates that hold the hold in their own eyes.

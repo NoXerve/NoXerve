@@ -66,6 +66,7 @@ impl Bus {
     /// Sends a voter's answer on the link `link` that the pre-vote came on,
     /// if that link is still open: else it arrives nowhere.
     pub(super) fn answer_on(&mut self, from: WorkerId, to: WorkerId, msg: Msg, link: Option<u64>) {
+        self.say(from, to, &msg);
         let carry = link
             .filter(|&id| self.links.is_open(id))
             .map_or(Carry::NoWay, Carry::On);

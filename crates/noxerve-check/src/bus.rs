@@ -565,6 +565,9 @@ pub struct Bus {
     links: HoldLinks,
     /// Whether a run broke the waiting law already.
     waiting_broken: bool,
+    /// What each voter said last of a pre-vote to each candidate: its
+    /// round, and whether the answer makes the candidate wait there.
+    said: BTreeMap<(WorkerId, WorkerId), (RoundId, bool)>,
     report: Report,
 }
 
@@ -625,6 +628,7 @@ impl Bus {
             errors: Vec::new(),
             links: HoldLinks::default(),
             waiting_broken: false,
+            said: BTreeMap::new(),
             report: Report {
                 log: log.then(String::new),
                 ..Report::default()

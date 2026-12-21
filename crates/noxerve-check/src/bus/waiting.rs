@@ -3,13 +3,17 @@
 //!
 //! If a candidate believes that its pre-vote of round `r` waits at voter
 //! `v` ([`HoldCandidate::waits_at`]), then `v` keeps that pre-vote, waiting
-//! or named ([`HoldVoter::kept_round`]), or an answer of `v` to it is on its
-//! way, or the candidate is yet to hear that its link to `v` closed. A
+//! or named ([`HoldVoter::kept_round`]), or the last that `v` said of it
+//! was no refusal that makes it wait, or the candidate is yet to hear that
+//! its link to `v` closed. What the voter said last may still be on its
+//! way: the candidate is told either way. A
 //! voter that drops or ignores a waiting pre-vote any other way leaves the
 //! candidate waiting for good, where the hold may need that voter: the law
 //! fails at that step, not later as a run that never gets a holder.
 
 use noxerve_placement::WorkerId;
+
+use noxerve_replication::hold::{HoldReply, Refusal};
 
 use super::{Bus, Ev, Msg};
 
@@ -33,34 +37,34 @@ impl Bus {
         for (client, v, round) in beliefs {
             let voter = self.nodes.get(&v).and_then(|n| n.voter.as_ref());
             let kept = voter.and_then(|voter| voter.kept_round(client));
-            if kept == Some(round) || self.telling(client, v, round) {
+            let told = self.said.get(&(v, client)) != Some(&(round, true));
+            if kept == Some(round) || told || self.closing_to(client, v) {
                 continue;
             }
             self.waiting_broken = true;
+            let now = self.now;
             self.errors.push(format!(
-                "waiting: {client} believes its pre-vote of {round:?} waits at {v}, \
+                "waiting, at {now} µs: {client} believes its pre-vote of {round:?} waits at {v}, \
                  which keeps {kept:?}, and nothing under way tells {client} otherwise"
             ));
             return;
         }
     }
 
-    /// Whether an answer of `voter` to `client`'s pre-vote of `round`, or
-    /// the news that their link closed, is on its way to `client`.
-    fn telling(
-        &self,
-        client: WorkerId,
-        voter: WorkerId,
-        round: noxerve_replication::hold::RoundId,
-    ) -> bool {
-        self.queue.values().any(|ev| match ev {
-            Ev::Deliver { from, to, msg, .. } => {
-                *from == voter
-                    && *to == client
-                    && matches!(&**msg, Msg::HoldReply(r) if r.reply.round() == round)
-            }
-            Ev::LinkClosed(c, v) => *c == client && *v == voter,
-            _ => false,
-        })
+    /// Whether `client` is yet to hear that its link to `voter` closed.
+    fn closing_to(&self, client: WorkerId, voter: WorkerId) -> bool {
+        (self.queue.values())
+            .any(|ev| matches!(ev, Ev::LinkClosed(c, v) if *c == client && *v == voter))
+    }
+
+    /// Takes in what a voter says to a candidate: of a pre-vote, its round,
+    /// and whether the answer makes the candidate wait there.
+    pub(super) fn say(&mut self, voter: WorkerId, client: WorkerId, msg: &Msg) {
+        if let Msg::HoldReply(r) = msg
+            && let HoldReply::PreVote { round, refusal, .. } = r.reply
+        {
+            let waits = matches!(refusal, Some(Refusal::Held { holder }) if holder != client);
+            self.said.insert((voter, client), (round, waits));
+        }
     }
 }
