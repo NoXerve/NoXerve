@@ -169,7 +169,7 @@ impl HoldRt {
         let end = end.clone();
         self.refusal(mesh, st, from, &end, &pinned);
         if let Some(pinned) = self.refused_by_most(st, from, pinned.clone(), &pinned) {
-            self.drop_pin(mesh, pinned, from, Dropped::Moves(chain));
+            self.drop_pin(mesh, st, pinned, from, Dropped::Moves(chain));
         }
     }
 }
