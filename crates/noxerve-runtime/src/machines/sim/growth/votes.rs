@@ -798,9 +798,15 @@ impl Bus {
             .fold(epoch, u64::max);
         for m in &grown {
             let x = self.workers.get_mut(m).expect("a worker");
-            let inside =
-                |own: &Vec<WorkerId>| *own != grown && own.iter().all(|o| grown.contains(o));
-            if x.up && x.chosen.as_ref().is_none_or(inside) {
+            // As the runtime's install checks the moves from its own set
+            // on: a voter pinned to a set of the mover's lineage, or to
+            // none.
+            let passed = x.vote.from.iter().chain(x.chosen.iter()).map(Vec::as_slice);
+            let on = x
+                .chosen
+                .as_ref()
+                .is_none_or(|own| Pins::on_lineage(own, passed, &set));
+            if x.up && on {
                 x.vote.heard.extend([set.clone(), grown.clone()]);
                 x.chosen = Some(grown.clone());
                 x.vote.from = Some(set.clone());
