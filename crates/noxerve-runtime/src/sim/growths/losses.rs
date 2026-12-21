@@ -27,6 +27,24 @@ struct Losses {
     /// What a program was told that only a person ends: a start that was
     /// superseded, or a hold whose first set is dead.
     told: Arc<watch::Sender<Option<String>>>,
+    /// When the group was last disturbed: a worker started or crashed, or
+    /// a way between two stopped carrying frames for a while.
+    calm: Arc<watch::Sender<Duration>>,
+}
+
+/// The ticks within which a worker that lost its state is restored once
+/// the group is calm, with `replicas` replicas a key: the bound of the
+/// protocol (docs/protocol.md, section 7, "A bound in rounds"), with a
+/// frame carried within one tick, as the simulated links do.
+fn restore_bound(replicas: u64) -> u64 {
+    use crate::machines::{links::BACKOFF_TICKS, view::ROUND_TICKS};
+    use crate::replicas::{RESEND_TICKS, resolve::AT_ONCE};
+    let (round, link, resend, frame) = (ROUND_TICKS, BACKOFF_TICKS, RESEND_TICKS, 1);
+    let read = resend + 2 * frame;
+    let join = u64::from(noxerve_membership::Config::default().join_rounds) * round;
+    let keys = KEYS.div_ceil(AT_ONCE as u64) * (replicas + 1) * read;
+    let hold = (ALL + 1) * read;
+    (join + link + 2 * frame) + 3 * round + (resend + link + 2 * frame) + keys + hold
 }
 
 /// What a run met.
@@ -62,6 +80,7 @@ impl Losses {
             dir.clone()
         };
         self.group.start_from(machine, &dir).await;
+        self.disturbed(Duration::ZERO);
         self.group.programs(machine, time);
         let (home, worker) = self.group.up.lock().unwrap()[&machine].clone();
         let hold = worker.hold("lead").unwrap();
@@ -135,18 +154,40 @@ impl Losses {
             .send_if_modified(|told| told.replace(what).is_none());
     }
 
+    /// Notes that the group is disturbed until `lasting` from now.
+    fn disturbed(&self, lasting: Duration) {
+        let until = self.group.world.now() + lasting;
+        self.calm.send_if_modified(|calm| {
+            let later = until > *calm;
+            *calm = (*calm).max(until);
+            later
+        });
+    }
+
     /// Waits until every worker is up, in every view, and restored; fails
-    /// once a program is told what only a person ends. Workers crash only
-    /// between these waits.
+    /// once a program is told what only a person ends, or once a worker is
+    /// not restored within the protocol's bound after the group was last
+    /// disturbed. Workers crash only between these waits.
     async fn restored(&self, size: u64) {
         self.group.whole(size).await;
-        let mut told = self.told.subscribe();
+        let ticks = restore_bound(self.group.replicas as u64);
+        let bound = crate::machines::pacer::PACE * u32::try_from(ticks).expect("a bound");
+        let (mut told, mut calm) = (self.told.subscribe(), self.calm.subscribe());
         for (machine, worker) in self.group.workers() {
-            tokio::select! {
-                () = worker.restored() => {}
-                Ok(why) = told.wait_for(Option::is_some) => {
-                    let why = why.clone().unwrap_or_default();
-                    self.fail(&format!("machine {machine} is not restored: {why}"));
+            loop {
+                let due = *calm.borrow_and_update() + bound;
+                let wait = due.saturating_sub(self.group.world.now());
+                tokio::select! {
+                    () = worker.restored() => break,
+                    Ok(why) = told.wait_for(Option::is_some) => {
+                        let why = why.clone().unwrap_or_default();
+                        self.fail(&format!("machine {machine} is not restored: {why}"));
+                    }
+                    Ok(()) = calm.changed() => {}
+                    () = self.group.world.sleep(wait) => self.fail(&format!(
+                        "machine {machine} is not restored {ticks} ticks after the group was \
+                         last disturbed, the protocol's bound"
+                    )),
                 }
             }
         }
@@ -167,6 +208,7 @@ impl Losses {
     /// A worker crashes, and comes back with its state.
     async fn bounce(&self, machine: u64, time: (Duration, Duration)) {
         self.group.crash(machine);
+        self.disturbed(Duration::ZERO);
         let world = &self.group.world;
         world.sleep(millis(world.draw(2_000))).await;
         self.start(machine, false, time).await;
@@ -186,7 +228,7 @@ impl Losses {
 
     /// Links that break and messages that wait, until `end`.
     fn trouble(&self, end: Duration) {
-        let (group, world) = (self.group.clone(), self.group.world.clone());
+        let (group, world, all) = (self.group.clone(), self.group.world.clone(), self.clone());
         world.clone().spawn(async move {
             while world.now() < end {
                 let a = 1 + world.draw(ALL);
@@ -194,10 +236,12 @@ impl Losses {
                 if world.draw(3) == 0 {
                     group.befell(&format!("the links of {a} and {b} break"));
                     world.snap(a, b);
+                    all.disturbed(Duration::ZERO);
                 } else {
                     let wait = millis(50 + world.draw(1_000));
                     group.befell(&format!("from {a} to {b} all waits for {wait:?}"));
                     world.stall_way(a, b, wait);
+                    all.disturbed(wait);
                 }
                 world.sleep(millis(world.draw(800))).await;
             }
@@ -231,6 +275,7 @@ impl Losses {
             }
             group.befell(&format!("machine {loses} loses its state"));
             group.crash(loses);
+            self.disturbed(Duration::ZERO);
             met.lost += 1;
             world.sleep(millis(world.draw(2_500))).await;
             self.start(loses, true, time).await;
@@ -289,6 +334,7 @@ fn lose_one_at_a_time(first: u64, usual: u64) {
                 held: Arc::default(),
                 starts: Arc::default(),
                 told: Arc::new(watch::channel(None).0),
+                calm: Arc::new(watch::channel(Duration::ZERO).0),
             };
             let met = world.run(losses.run(first));
             eprintln!("seed {seed}, {replicas} replicas: {met:?}");

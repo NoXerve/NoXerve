@@ -67,7 +67,7 @@ mod fence_tests;
 mod growth;
 mod listing;
 mod nearby;
-mod resolve;
+pub(crate) mod resolve;
 #[cfg(test)]
 mod two_sets_tests;
 

@@ -19,7 +19,7 @@ use super::*;
 use crate::hold::NamedSet;
 
 /// How many keys this worker resolves at a time.
-const AT_ONCE: usize = 16;
+pub(crate) const AT_ONCE: usize = 16;
 
 /// What a person can do for a worker that is gone for good.
 const REPLACE: &str = "replace a worker that is gone for good by a worker with its peer key \
