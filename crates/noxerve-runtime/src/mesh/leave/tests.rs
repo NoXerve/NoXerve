@@ -1,7 +1,8 @@
 //! The waits of a worker that leaves end on events, never on a time: its
 //! goodbye is queued on the link that opens for it, and each link closes
 //! once its frames are written, or it closed, or membership declared its
-//! peer dead.
+//! peer dead. A link that refuses its peer closes the same way, once the
+//! refusal is written.
 //!
 //! The pacer runs on tokio's paused clock, so a test waits as many ticks as
 //! it says, at once and the same in every run.
@@ -141,6 +142,35 @@ async fn a_link_closes_once_its_frames_are_written() {
     assert!(matches!(frames[0], Frame::Hello(_)), "{frames:?}");
     assert_eq!(frames[1..], [frame(1), frame(2), frame(3)]);
     assert_eq!(leaving.await.unwrap(), Handover::Complete);
+}
+
+/// A refused peer reads the refusal, behind every frame queued before
+/// it, however long it takes to read: the link closes once they are
+/// written, never after a time.
+#[tokio::test(start_paused = true)]
+async fn a_refused_peer_reads_the_refusal() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let (mine, theirs) = pair(mesh.key.peer_id(), peer, 1);
+    let link = mesh.adopt(Box::new(mine));
+    for id in 1..=2 {
+        link.post(&frame(id)).unwrap();
+    }
+    let mut hello = Mesh::hello_from("org.example.refused", "", "", 7, &[], &Detail::default());
+    hello.version = wire::VERSION + 1;
+    let hello = wire::encode(&Frame::Hello(hello)).unwrap();
+    theirs.send(hello).await.unwrap();
+    ticks(&mesh, 1_000).await;
+    // The peer reads: the hello, the two frames and the refusal, then the
+    // end.
+    let frames = take_all(&theirs).await;
+    assert_eq!(frames.len(), 4, "{frames:?}");
+    assert!(matches!(frames[0], Frame::Hello(_)), "{frames:?}");
+    assert_eq!(frames[1..3], [frame(1), frame(2)]);
+    assert!(
+        matches!(&frames[3..], [Frame::Refused(r)] if r.reason == RefusedReason::Denied),
+        "{frames:?}"
+    );
 }
 
 /// A link that takes no frame ends the wait once it closes: the worker
