@@ -170,7 +170,7 @@ type Late = (Vec<WorkerId>, BTreeSet<WorkerId>, BTreeSet<Vec<WorkerId>>);
 #[derive(Clone, Debug)]
 struct Pinned {
     set: Vec<WorkerId>,
-    /// The workers down or catching up then.
+    /// The workers down or catching up then, or out of the voter's view.
     absent: BTreeSet<WorkerId>,
     /// The sets the voter knew of then.
     heard: BTreeSet<Vec<WorkerId>>,
@@ -431,7 +431,11 @@ impl Bus {
         if !set.contains(&to) {
             return;
         }
-        let absent = self.absent();
+        // A worker out of the voter's view, as one started again and not
+        // yet back in it, is as absent as one down (item 26, case 1).
+        let view = self.workers[&to].pins().view();
+        let unseen = self.workers.keys().filter(|m| !view.contains(m));
+        let absent: BTreeSet<WorkerId> = self.absent().into_iter().chain(unseen.copied()).collect();
         let known = self.workers[&from].vote.knew.clone();
         self.learn_in_use(to);
         let in_use = self.one_in_use(to);
