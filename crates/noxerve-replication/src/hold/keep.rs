@@ -110,9 +110,11 @@ impl HoldCandidate {
         let marked = self.unreleased.len();
         self.unreleased.retain(|&v, m| v != voter && *m != voter);
         if self.config.voters.binary_search(&voter).is_err() {
-            return match self.stalled && self.unreleased.len() < marked {
-                true => self.unstall(),
-                false => Vec::new(),
+            let cleared = self.unreleased.len() < marked;
+            return if self.stalled && cleared {
+                self.unstall()
+            } else {
+                Vec::new()
             };
         }
         // The next attempt counts it in reach, even one that starts after
