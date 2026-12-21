@@ -9,6 +9,7 @@ use std::sync::Arc;
 use noxerve_placement::WorkerId;
 
 use noxerve_replication::hold::{MoveCertificate, follow};
+use noxerve_replication::sets::on_lineage;
 
 use super::desk::Desk;
 use super::{HoldRt, RtState};
@@ -59,7 +60,7 @@ impl Desk {
         let (pin, moves) = self.pinned_moves()?;
         let first = moves.first().map_or(pin.as_slice(), |m| m.from.as_slice());
         let passed = std::iter::once(first).chain(moves.iter().map(|m| m.to.as_slice()));
-        if Pins::on_lineage(&pin, passed, from) {
+        if on_lineage(&pin, passed, from) {
             return None;
         }
         Some(match moves.is_empty() {

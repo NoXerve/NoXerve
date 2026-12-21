@@ -44,7 +44,9 @@
 //! - **Restarts.** A replica can restart with its stored state, at a new
 //!   incarnation, or lose its state. It then learns a set of the key from
 //!   one of the others, whichever that names
-//!   ([`RegisterReplica::learned`]), and recovers ([`Recovery`]). It loses
+//!   ([`RegisterReplica::learned`]), and recovers ([`Recovery`]), placing
+//!   the key over the whole group, as a worker does once others joined. It
+//!   loses
 //!   its state only if every set in use can spare it: a set that holds it
 //!   has enough others that know their state for its recovery. A set is in
 //!   use until a write quorum of a wider one was installed.
@@ -90,6 +92,12 @@
 //! - always: when a client is killed at any step of a growth it runs
 //!   ([`RegisterModel::kills`]), the others end what they run, with nothing
 //!   but the answers of the replicas and their own loops' ticks;
+//! - always: a recovery that every other replica answered, each knowing
+//!   its state, ends: also on a set of two that the key was first used on,
+//!   while placement gives the whole group. The model's key has one first
+//!   set; with two that a quorum may hold, both possible once all answered,
+//!   which only the cases of protocol section 13, item 26 make, the
+//!   replica does not choose, and stays unresolved;
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
@@ -165,6 +173,11 @@ pub enum RegisterMutant {
     /// A replica answers each look of a growth that waits as if its promise
     /// had just moved, so the wait for a growth whose owner died never ends.
     RestlessLook,
+    /// A recovery counts a set with fewer than `q + 1` members, which the
+    /// key was first used on before the group grew, only by a quorum
+    /// without the replica or by placement, which gives the wider set now:
+    /// it waits for ever, though every other member answered.
+    SmallSetWaits,
 }
 
 /// Feeds the `Debug` form of `value` to `state`: a hash for the protocol's
@@ -621,8 +634,12 @@ impl RegisterModel {
     fn recover(&self, w: &mut World, r: usize) {
         let id = r as WorkerId + 1;
         let node = &mut w.replicas[r];
-        let first = node.replica.set().to_vec();
-        let (rec, out) = Recovery::start(id, &node.replica, &first, 1);
+        // Placement over the group gives all of it, also once the key's set
+        // is an older, smaller one.
+        let (mut rec, out) = Recovery::start(id, &node.replica, &self.group(), 1);
+        if self.mutant == RegisterMutant::SmallSetWaits {
+            rec.without_small_sets();
+        }
         let set = rec.set().to_vec();
         node.recovery = Some(rec);
         w.net.retain(|(_, e)| e.from != id);
@@ -639,7 +656,7 @@ impl RegisterModel {
         let Some(rec) = &mut node.recovery else {
             return;
         };
-        let out = rec.name(&set, &from, &[]);
+        let out = rec.name(&set, &from, &self.group());
         let set = rec.set().to_vec();
         Self::send(w, r as WorkerId + 1, &set, out);
         self.recovered(w, r);

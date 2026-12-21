@@ -316,6 +316,58 @@ fn of_two_possible_first_sets_the_one_in_use_is_taken() {
     assert_eq!(of(used(&F), g(), used(&G)), None);
 }
 
+/// The key was first used on [1, 2], and has not been written; worker 3
+/// joined since, and placement over all three gives [1, 2, 3]. Worker 1
+/// lost its state: worker 2 belongs to [1, 2], every quorum of which holds
+/// 2, so [1, 2] is the key's, whatever placement gives. Counted as before,
+/// by a quorum without 1 or by placement, it waits for ever, though 2 and
+/// 3 answered. A set of one is not taken so.
+#[test]
+fn a_set_of_two_whose_other_member_belongs_to_it_is_taken() {
+    let of = |small: bool, held: &[(WorkerId, Copy)], set: &[WorkerId]| {
+        let mut s: Search<Copy> = Search::new(1, set.to_vec(), Vec::new());
+        s.places(&[1, 2, 3]);
+        if !small {
+            s.without_small_sets();
+        }
+        for (w, copy) in held {
+            let (resolved, copy) = (true, copy.clone());
+            s.take(*w, set, Answer { resolved, copy });
+        }
+        match s.next(majority) {
+            Next::Found(found) => Some(found.set),
+            Next::Read { of, .. } => {
+                assert!(of.is_empty(), "everyone answered");
+                None
+            }
+        }
+    };
+    let held = [(2, on(&[1, 2], &[])), (3, on(&[1, 2], &[]))];
+    assert_eq!(of(true, &held, &[1, 2]), Some(vec![1, 2]));
+    assert_eq!(of(false, &held, &[1, 2]), None);
+    // Another possible first set, [1, 3], which 3 belongs to: either may
+    // have had 1's vote.
+    let held = [(2, on(&[1, 2], &[])), (3, on(&[1, 3], &[]))];
+    let mut s: Search<Copy> = Search::new(1, vec![1, 2], Vec::new());
+    s.name(&[1, 3], &[]);
+    s.places(&[1, 2, 3]);
+    for set in [&[1, 2][..], &[1, 3][..]] {
+        for (w, copy) in &held {
+            s.take(
+                *w,
+                set,
+                Answer {
+                    resolved: true,
+                    copy: copy.clone(),
+                },
+            );
+        }
+    }
+    assert!(matches!(s.next(majority), Next::Read { .. }));
+    // A set of one: its member alone knows it.
+    assert_eq!(of(true, &[(3, on(&[1], &[]))], &[1]), None);
+}
+
 /// Workers 3 and 4 both lost their state, and worker 1 alone is known to
 /// belong to the one set, which placement gives. Worker 4 waits for what 3
 /// takes, and 3 does not wait for 4. A write that 1 holds ends both searches.
