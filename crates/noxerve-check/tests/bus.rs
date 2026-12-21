@@ -33,7 +33,7 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "tells-no-heard-member",
         "a waiting candidate's back to the member voters named was lost before healing, and nobody sent it again",
-        &[20807053763, 20807078907],
+        &[20807053763, 119551],
     ),
     (
         "keeps-an-asked-epoch",
@@ -48,7 +48,7 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "releases-a-claimed-epoch",
         "a member that claimed the hold voided the handover it awaited",
-        &[],
+        &[114085],
     ),
 ];
 
