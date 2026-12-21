@@ -187,11 +187,16 @@ impl HoldVoter {
             probe,
         } = request
         else {
-            // A member granted the hold waits here no more.
+            // A member granted the hold waits here no more with the
+            // pre-vote of that attempt, or an older one. A grant that came
+            // late, after a newer pre-vote of the member came to wait here,
+            // ends nothing: the member waits for an answer to that one.
             if let HoldReply::Granted { holder, .. } = reply
                 && holder.worker == from
-                && let Some((round, _)) = self.waiting.open.remove(&from)
+                && let Some(&(round, _)) = self.waiting.open.get(&from)
+                && round < request.round()
             {
+                self.waiting.open.remove(&from);
                 self.waiting.let_go(from, round);
             }
             return;
@@ -381,7 +386,10 @@ impl HoldVoter {
 
     /// The voter names `named`, and a waiter that ranks before it may be
     /// named now: the voter names that one in its place, and `named` waits
-    /// again. A yes binds nobody: the voter grants whoever asks first while
+    /// again. A better-ranked waiter that the voter, free to grant, may not
+    /// name only because it asked under an older state version hears
+    /// `behind`, as when the voter names nobody: it asks again under its
+    /// own version, which may have caught up since, and is named then. A yes binds nobody: the voter grants whoever asks first while
     /// it is free, and naming the best waiter it may name is what lets the
     /// best candidate gather a quorum where it needs every voter that lives
     /// (protocol section 7.5). A waiter is one whose pre-vote came over a
@@ -391,12 +399,30 @@ impl HoldVoter {
         (named, round, version): (WorkerId, RoundId, u64),
     ) -> Option<(WorkerId, HoldReply)> {
         let open = &self.waiting.open;
-        let can: Vec<WorkerId> = (open.iter())
-            .filter(|&(&w, &(_, v))| self.check(w, v).is_ok())
-            .map(|(&w, _)| w)
-            .filter(|&w| self.ranks_before(w, named))
+        let better: Vec<(WorkerId, RoundId, u64)> = (open.iter())
+            .map(|(&w, &(r, v))| (w, r, v))
+            .filter(|&(w, ..)| self.ranks_before(w, named))
+            .collect();
+        let can: Vec<WorkerId> = (better.iter())
+            .filter(|&&(w, _, v)| self.check(w, v).is_ok())
+            .map(|&(w, ..)| w)
             .collect();
         if can.is_empty() {
+            let behind = (better.iter())
+                .find(|&&(w, _, v)| matches!(self.check(w, v), Err(Refusal::Behind { .. })));
+            if self.holding().is_none()
+                && let Some(&(w, round, _)) = behind
+            {
+                self.waiting.open.remove(&w);
+                let reply = HoldReply::PreVote {
+                    round,
+                    refusal: Some(Refusal::Behind {
+                        version: self.durable.version,
+                    }),
+                    highest: self.durable.highest,
+                };
+                return Some((w, reply));
+            }
             return None;
         }
         let best = self.waiting.best(can);

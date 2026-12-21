@@ -335,6 +335,20 @@ PLANTS = {
             f"            .filter(|&w| {on('names-a-worse-waiter')} || self.ranks_before(w, named))",
         )
     ],
+    "keeps-a-behind-waiter-silent": [
+        (
+            WAIT,
+            "            if self.holding().is_none()\n                && let Some(&(w, round, _)) = behind",
+            f"            if !{on('keeps-a-behind-waiter-silent')}\n                && self.holding().is_none()\n                && let Some(&(w, round, _)) = behind",
+        )
+    ],
+    "drops-a-newer-pre-vote-on-a-grant": [
+        (
+            WAIT,
+            "                && round < request.round()",
+            f"                && ({on('drops-a-newer-pre-vote-on-a-grant')} || round < request.round())",
+        )
+    ],
     "withdrawn-pre-vote-waits": [
         (
             WAIT,
@@ -463,6 +477,8 @@ TESTS = {
     "waits-for-a-better-claim": "hold::tests::waits::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
     "keeps-a-worse-naming": "hold::tests::waits::a_free_voter_names_a_better_waiter_in_place_of_the_one_it_named",
     "names-a-worse-waiter": "hold::tests::waits::a_voter_names_the_best_ranked_waiter_once_it_can_grant",
+    "keeps-a-behind-waiter-silent": "hold::tests::waits::a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another",
+    "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",

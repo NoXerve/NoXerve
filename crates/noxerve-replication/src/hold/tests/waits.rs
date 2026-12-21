@@ -682,3 +682,80 @@ fn a_voter_remembers_one_withdrawn_round_per_candidate() {
     assert_eq!(v.withdrawn(10), None);
     assert_eq!(v.withdrawn(11), Some(r(100)));
 }
+
+/// The voter names 30 while it thinks the holder 9 dead; 9 is alive after
+/// all, and 10's pre-vote waits, asked under state version 0. The voter
+/// then stores version 1 and learns 9 dead again: it is free, and 10 ranks
+/// before 30, but 10 asked under an older version, so the voter may not
+/// name it. It tells 10 `behind`, as it would if it named nobody, and
+/// names 10 when 10 asks again under version 1. Otherwise 10 would wait
+/// there for ever, believing its pre-vote waits for the voter to be free.
+#[test]
+fn a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another() {
+    let mut v = held(None);
+    v.verdict(9, Verdict::Dead);
+    let yes = |r: &HoldReply| matches!(r, HoldReply::PreVote { refusal: None, .. });
+    assert!(yes(&ask(&mut v, &[30])[0]));
+    v.verdict(9, Verdict::Alive);
+    ask(&mut v, &[10]);
+    assert_eq!(v.kept_round(10), Some(r(1)));
+    let newer = v.observe_version(1).expect("a newer version");
+    v.stored(newer);
+    v.verdict(9, Verdict::Dead);
+    let (to, reply) = v.due().expect("10 hears that it is behind");
+    assert_eq!(to, 10);
+    assert!(matches!(
+        reply,
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Behind { version: 1 }),
+            ..
+        }
+    ));
+    assert_eq!(v.kept_round(10), None, "answered");
+    assert_eq!(v.named(), Some(30));
+    let again = HoldRequest::PreVote {
+        round: r(2),
+        version: 1,
+        probe: false,
+    };
+    let reply = v.vote(10, &again).reply;
+    v.take_pre_vote(10, &again, &reply);
+    assert!(
+        yes(&reply),
+        "a better-ranked member that asks is named at once"
+    );
+    assert_eq!(v.named(), Some(10));
+}
+
+/// 10's pre-vote of round 10 waits while 9 holds. A grant that 10 sent in
+/// an older attempt, of round 2, comes late, once the voter learned 9
+/// dead: the voter grants it. The pre-vote of round 10 is newer than that
+/// attempt, so it still waits, and the voter tells 10 that it holds there
+/// now. Were it dropped unanswered, 10 would wait at the voter for good.
+#[test]
+fn a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting() {
+    let mut v = held(None);
+    let request = pre_vote(10);
+    let reply = v.vote(10, &request).reply;
+    v.take_pre_vote(10, &request, &reply);
+    assert_eq!(v.kept_round(10), Some(r(10)));
+    v.verdict(9, Verdict::Dead);
+    let late = HoldRequest::Grant {
+        round: r(2),
+        token: token(2),
+        version: 0,
+    };
+    let reply = v.handle(10, &late);
+    assert!(matches!(reply, HoldReply::Granted { .. }), "{reply:?}");
+    assert_eq!(v.kept_round(10), Some(r(10)), "the newer pre-vote waits");
+    let (to, reply) = v.due().expect("10 hears that it holds here");
+    assert_eq!(to, 10);
+    assert!(matches!(
+        reply,
+        HoldReply::PreVote {
+            round,
+            refusal: Some(Refusal::Held { holder: 10 }),
+            ..
+        } if round == r(10)
+    ));
+}
