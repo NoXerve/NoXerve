@@ -69,6 +69,9 @@ pub(crate) enum Input {
     /// Members a request could not be sent to, or that membership
     /// suspects: their requests go elsewhere at once.
     Unreachable(Vec<WorkerId>),
+    /// Links to these members closed: what was asked over them is asked
+    /// again.
+    Closed(Vec<WorkerId>),
     /// A round of the object.
     Tick,
     /// Go on with the scans, as [`Output::Continue`] asked.

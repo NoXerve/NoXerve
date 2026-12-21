@@ -519,7 +519,8 @@ fn replicas_that_name_each_other_end_a_read_at_once() {
     net.run(reader, Input::Read(id, None));
     net.run(reader, Input::Wait(id.0));
     // The replicas gave the chunk list from their pins. Every chunk waits
-    // for the writer alone, until it cannot be reached: its link closed.
+    // for the writer alone, until it cannot be reached: a request to it
+    // cannot be sent.
     assert_eq!(net.unavailable, []);
     net.run(reader, Input::Unreachable(vec![writer]));
     let first = content().0.chunks()[0];

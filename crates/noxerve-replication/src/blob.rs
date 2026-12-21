@@ -29,9 +29,10 @@
 //!   equal sources.
 //! - **Retries.** A request is **overdue** when its source answered
 //!   `overtaken` requests sent after it, or when the caller reports the
-//!   source [unreachable](BlobStore::unreachable): its link closed or
-//!   failed to open, or membership suspects it or declared it dead or
-//!   gone. No time makes a request overdue: a source that is reachable
+//!   source [unreachable](BlobStore::unreachable): a request could not
+//!   be sent to it, or membership suspects it or declared it dead or
+//!   gone. A request whose link closed is [asked again](BlobStore::resend).
+//!   No time makes a request overdue: a source that is reachable
 //!   answers. An overdue request counts as a failure of its source and
 //!   goes to another. A source that failed `f`
 //!   times in a row is skipped for `backoff_ticks × 2^(f-1)` ticks. A

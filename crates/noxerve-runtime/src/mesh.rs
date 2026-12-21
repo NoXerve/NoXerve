@@ -997,9 +997,9 @@ impl Mesh {
         // attempts that wait read their record again, and ask again.
         if link.is_member() {
             self.effects.done.notify_waiters();
-            // Requests for items and pins sent over it may be lost.
+            // Requests for items sent over it may be lost.
             for blob in self.blobs.values() {
-                blob.lost(link.worker);
+                blob.closed(link.worker);
             }
         }
         for lending in self.lending.values() {

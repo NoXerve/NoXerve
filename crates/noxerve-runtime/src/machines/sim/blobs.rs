@@ -5,8 +5,8 @@
 //! machine last gave them. While faults last, a write of either may fail,
 //! a worker may crash between two outputs of one step, a stored item may be
 //! damaged, an item may be damaged on its way, and a link may break, which
-//! loses what is in flight on it and tells both ends, as a closed link
-//! does; so does a crash, to every other worker. A link keeps the order of
+//! loses what is in flight on it and tells both ends that it closed; so
+//! does a crash, to every other worker. A link keeps the order of
 //! its messages,
 //! but two workers may have a second link, over which a message about a pin
 //! comes late or early.
@@ -292,7 +292,7 @@ impl Bus {
             self.blobs.break_link(from, to);
             for (at, other) in [(from, to), (to, from)] {
                 if self.workers[&at].up {
-                    self.blobs_input(at, Input::Unreachable(vec![other]));
+                    self.blobs_input(at, Input::Closed(vec![other]));
                 }
             }
             return None;
@@ -831,7 +831,7 @@ impl Bus {
             .map(|(w, _)| *w)
             .collect();
         for w in up {
-            self.blobs_input(w, Input::Unreachable(vec![id]));
+            self.blobs_input(w, Input::Closed(vec![id]));
         }
     }
 

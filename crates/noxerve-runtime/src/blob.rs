@@ -247,8 +247,8 @@ impl Blob {
     /// Stores what `reader` gives, up to its end, as a blob, and pins it
     /// for this worker. Holds one chunk in memory at a time. Returns once
     /// the blob is stored here and each other worker of its replica set
-    /// has confirmed the pin or been lost: its link closed or failed, or
-    /// membership suspects it or declared it dead or gone. The members of
+    /// has confirmed the pin or been lost: the pin could not be sent to
+    /// it, or membership suspects it or declared it dead or gone. The members of
     /// the replica set pull the blob in the background; a read on any
     /// worker after this returns finds it while this worker or one of
     /// them holds it. [`Written`] says whether another worker confirmed.
@@ -705,10 +705,11 @@ pub(crate) struct BlobRt {
     /// storage as the state machine gave them: no message about them goes
     /// out.
     carrying: Mutex<BTreeSet<BlobId>>,
-    /// Members a request or a pin could not be sent to, whose link
-    /// closed, or that membership suspects or declared dead or gone, for
-    /// the next round.
+    /// Members a request or a pin could not be sent to, for the next
+    /// round.
     unreachable: Arc<Mutex<BTreeSet<WorkerId>>>,
+    /// Members a link to which closed, for the next round.
+    closed: Mutex<BTreeSet<WorkerId>>,
     /// Bumped whenever an item is stored, an item is reported unavailable,
     /// a write is placed or the worker leaves, for reads and writes.
     changed: watch::Sender<u64>,
@@ -866,6 +867,7 @@ impl BlobRt {
             ended: Mutex::default(),
             carrying: Mutex::default(),
             unreachable: Arc::default(),
+            closed: Mutex::default(),
             changed: watch::channel(0).0,
             waits: Mutex::default(),
             stopped: AtomicBool::new(false),
@@ -1147,11 +1149,10 @@ impl BlobRt {
         self.step(mesh, Input::Lost(hash));
     }
 
-    /// Member `worker` cannot be reached: its link closed, or membership
-    /// suspects it or declared it dead or gone. Given to the state machine
-    /// at the next round.
-    pub(crate) fn lost(&self, worker: WorkerId) {
-        self.unreachable.lock().expect("blob lock").insert(worker);
+    /// A link to member `worker` closed: what was asked over it is asked
+    /// again at the next round.
+    pub(crate) fn closed(&self, worker: WorkerId) {
+        self.closed.lock().expect("blob lock").insert(worker);
     }
 
     /// The worker left: every read and write that waits ends.
@@ -1183,6 +1184,10 @@ impl BlobRt {
         let workers = std::mem::take(&mut *self.unreachable.lock().expect("blob lock"));
         if !workers.is_empty() {
             self.step(mesh, Input::Unreachable(workers.into_iter().collect()));
+        }
+        let closed = std::mem::take(&mut *self.closed.lock().expect("blob lock"));
+        if !closed.is_empty() {
+            self.step(mesh, Input::Closed(closed.into_iter().collect()));
         }
     }
 

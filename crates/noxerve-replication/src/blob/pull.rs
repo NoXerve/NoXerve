@@ -96,8 +96,8 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// The caller could not reach `source`: its link closed or failed to
-    /// open, or membership suspects it or declared it dead or gone. Every
+    /// The caller could not reach `source`: a request could not be sent
+    /// to it, or membership suspects it or declared it dead or gone. Every
     /// request out to it is overdue and goes to another source, and it is
     /// spent for every item until a message from it arrives.
     pub fn unreachable(&mut self, source: WorkerId) -> Vec<BlobOutput> {
@@ -113,6 +113,24 @@ impl<S: Storage> BlobStore<S> {
                 self.unask(h, Some(source));
             }
             self.fail(source);
+        }
+        let mut out = Vec::new();
+        self.schedule(&mut out);
+        out
+    }
+
+    /// A link to `source` closed: the requests sent over it, and their
+    /// answers, may be lost. Each request out to it is asked again, of
+    /// whichever source is best now, `source` included: it may still be
+    /// reached over another link. If it cannot, sending fails and the
+    /// caller reports it [unreachable](Self::unreachable).
+    pub fn resend(&mut self, source: WorkerId) -> Vec<BlobOutput> {
+        let out_to: Vec<Hash> = (self.requests())
+            .filter(|(_, a)| a.from == source)
+            .map(|(h, _)| h)
+            .collect();
+        for h in &out_to {
+            self.unask(h, Some(source));
         }
         let mut out = Vec::new();
         self.schedule(&mut out);

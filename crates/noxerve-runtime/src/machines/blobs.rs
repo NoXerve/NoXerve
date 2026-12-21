@@ -657,6 +657,12 @@ impl Blobs {
         match input {
             Input::View(members) => self.view_changed(members, acts),
             Input::Unreachable(workers) => self.unreachable(workers, acts),
+            Input::Closed(workers) => {
+                for w in workers {
+                    let out = self.store.resend(w);
+                    self.store_outputs(out, acts);
+                }
+            }
             Input::Tick => self.tick(acts),
             Input::Continue => {
                 let out = self.store.poll();

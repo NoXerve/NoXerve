@@ -644,7 +644,7 @@ proptest::proptest! {
 
 /// Delivers every message at once until none is left, as [`pump`]; a
 /// message to a worker without a store is lost, and its sender is told
-/// that the worker cannot be reached, as a closed link tells it.
+/// that the worker cannot be reached, as a failed send tells it.
 fn pump_lost(
     stores: &mut BTreeMap<WorkerId, BlobStore<MemoryStorage>>,
     from: WorkerId,
@@ -758,4 +758,23 @@ fn a_missing_answer_names_at_most_the_bound() {
         panic!("{out:?}");
     };
     assert_eq!(sources.len(), MISSING_SOURCES);
+}
+
+#[test]
+fn a_request_whose_link_closed_is_asked_again_without_a_failure() {
+    let d = data(SMALL as usize, 12);
+    let mut a = store(1);
+    let m = a.put(&d, SMALL, b"w", &[]).unwrap();
+    let h = m.chunks()[0];
+    let mut b = store(2);
+    b.pin(m.id(), Some(m.clone()), b"r", &[1]).unwrap();
+    assert_eq!(sends(&b.tick()), vec![(1, BlobMessage::Get(h))]);
+    // Its only source may still be reached over another link.
+    let out = b.resend(1);
+    assert_eq!(sends(&out), vec![(1, BlobMessage::Get(h))]);
+    assert!(events(&out).is_empty(), "{out:?}");
+    assert_eq!(b.sources[&1].failures, 0);
+    let mut stores = BTreeMap::from([(1, a), (2, b)]);
+    pump(&mut stores, 2, out);
+    assert_eq!(stores[&2].read(m.id()), Some(d));
 }
