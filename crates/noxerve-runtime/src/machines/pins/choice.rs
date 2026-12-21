@@ -1,4 +1,5 @@
-//! Which of the sets named for an object a worker takes as it catches up.
+//! Whom a worker asks as it catches up, and which of the sets named for an
+//! object it takes.
 
 use std::collections::BTreeSet;
 
@@ -7,6 +8,22 @@ use noxerve_placement::WorkerId;
 use super::{NamedSet, PinnedSet, Pins};
 
 impl Pins {
+    /// Whom a start that has not caught up asks: those its admission
+    /// `listed`, and those that earlier starts which did not catch up
+    /// either were listed or `asked`, as stored, other than `me`; sorted.
+    /// The runtime and the models take the list from here alike.
+    pub(crate) fn catch_up_asks(
+        me: WorkerId,
+        listed: &[WorkerId],
+        asked: impl IntoIterator<Item = WorkerId>,
+    ) -> Vec<WorkerId> {
+        let mut asks = listed.to_vec();
+        asks.extend(asked.into_iter().filter(|w| *w != me));
+        asks.sort_unstable();
+        asks.dedup();
+        asks
+    }
+
     /// The set an object is pinned to, of those `named` for it as this
     /// worker caught up, each by a worker pinned to it or that used it.
     ///

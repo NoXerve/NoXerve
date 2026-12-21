@@ -43,6 +43,9 @@ const REPLICAS: usize = 3;
 struct Rules {
     /// A worker that is asked does not add the asker to its universe.
     forget_asker: bool,
+    /// A start that has not caught up asks only whom its own admission
+    /// lists, not whom an earlier start that did not catch up asked.
+    forget_asking: bool,
     /// An answer names no other worker, and waits for no newcomer.
     name_nobody: bool,
     /// A worker leaves out a set that it is not in, whoever is in its view.
@@ -76,6 +79,7 @@ struct Rules {
 /// Any order of joins and first uses, with no fault and no bug.
 const ANY: Rules = Rules {
     forget_asker: false,
+    forget_asking: false,
     name_nobody: false,
     leave_out: false,
     learn: false,
@@ -128,6 +132,11 @@ struct Node {
     /// The set a member named instead.
     named: Option<Vec<WorkerId>>,
     used: Option<Vec<WorkerId>>,
+    /// Whom its catch-up asks, as the runtime stores it while the worker
+    /// has not caught up: those its admissions listed, and those it asked.
+    /// A later start that has not caught up either asks them too, also if
+    /// its own admission lists them no more.
+    asked: Vec<WorkerId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -261,6 +270,7 @@ impl World {
                 asking: None,
                 named: None,
                 used: None,
+                asked: listed.clone(),
             },
         );
         if id == 1 {
@@ -428,6 +438,12 @@ impl World {
                 w.start(id, by, listed);
             }
             Step::Ask { from, to } => {
+                // Stored before the question.
+                let n = w.node(from);
+                if n.pins.is_catching_up() && !n.asked.contains(&to) {
+                    n.asked.push(to);
+                    n.asked.sort_unstable();
+                }
                 if !rules.forget_asker {
                     w.input(to, Input::Asked(from));
                 }
@@ -572,7 +588,10 @@ impl World {
                 n.asking = None;
                 n.named = None;
                 if catching_up {
-                    let members = n.listed.clone();
+                    let asked = std::mem::take(&mut n.asked);
+                    let asked = asked.into_iter().filter(|_| !rules.forget_asking);
+                    let members = Pins::catch_up_asks(id, &n.listed, asked);
+                    n.asked.clone_from(&members);
                     w.input(
                         id,
                         Input::CatchUp {
@@ -606,6 +625,10 @@ impl World {
             self.links = Links::Mended;
         }
         for n in self.up.values_mut() {
+            // Only a start that has not caught up reads whom it asked.
+            if !n.pins.is_catching_up() {
+                n.asked.clear();
+            }
             n.pins.forget_catch_up();
             // Views count only while a worker catches up.
             if done && !n.down {

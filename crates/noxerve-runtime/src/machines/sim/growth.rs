@@ -191,8 +191,10 @@ impl Bus {
             if self.plant == Plant::ForgetAsking {
                 w.catch_up_list.clear();
             }
-            w.catch_up_list.extend(members.iter().flatten());
-            let members = w.catch_up_list.iter().copied().collect();
+            let listed = members.clone().unwrap_or_default();
+            let asked = w.catch_up_list.iter().copied();
+            let members = pins::Pins::catch_up_asks(id, &listed, asked);
+            w.catch_up_list = members.iter().copied().collect();
             self.input(
                 id,
                 Input::Pins(pins::Input::CatchUp {

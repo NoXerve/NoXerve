@@ -1343,13 +1343,12 @@ impl WorkerBuilder {
             // start asked too: one of them may be the only one that knows a
             // key's set, also if it is down now and its admission lists it
             // no more. That list is stored before the first question.
-            let mut others = match &admitted {
+            let others = match &admitted {
                 Some(_) => listed,
                 None => starts.workers(),
             };
-            others.extend(asking.iter().filter(|w| **w != me));
-            others.sort_unstable();
-            others.dedup();
+            let asks = crate::machines::pins::Pins::catch_up_asks;
+            let others = asks(me, &others, asking.iter().copied());
             mesh.state.store_asking(&others)?;
             crate::replicas::Replicas::catch_up(&mesh, &others);
         } else {

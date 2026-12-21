@@ -11,7 +11,7 @@ const STATES: usize = 20_000;
 
 /// The most that they may take to find a planted bug or a gap: several
 /// times what they need.
-const FINDS: usize = 200_000;
+const FINDS: usize = 600_000;
 
 /// Whom placement ranks first, second and third. Workers 2 and 3 do the
 /// same steps, so their places are not exchanged.
@@ -145,6 +145,45 @@ fn a_worker_that_forgets_its_asker_is_found() {
         ..ANY
     };
     finds(World::new(), &[2, 1, 3], rules);
+}
+
+/// A planted bug: a start that has not caught up asks only whom its own
+/// admission lists. As the night's walk of seed 20807 went: worker 1 admits
+/// 2 and 3, 2 goes down before it is in 1's view and before it asked 1, 1
+/// goes down, and both come back through 3. Walks on from there find two
+/// sets with the bug, and none without it: 2 asks 1 again, as its first
+/// admission listed 1, and waits for it.
+#[test]
+fn a_start_that_forgets_whom_an_earlier_one_asked_is_found() {
+    use Step::*;
+    let way = [
+        Join { id: 2, by: 1 },
+        Join { id: 3, by: 1 },
+        Down(2),
+        Enter { at: 1, who: 3 },
+        Down(1),
+        Leave { at: 3, who: 1 },
+        Complete(3),
+        Back { id: 1, by: 3 },
+        Back { id: 2, by: 3 },
+    ];
+    let from = |rules: Rules| {
+        let mut w = World::new();
+        for step in way.clone() {
+            let same = |s: &Step| format!("{s:?}") == format!("{step:?}");
+            assert!(w.steps(rules).iter().any(same), "{step:?}: {w:#?}");
+            w = w.take(step, RANKS[0], rules).reduced(rules);
+        }
+        w
+    };
+    let planted = Rules {
+        forget_asking: true,
+        ..IN_TURN
+    };
+    assert!(from(IN_TURN).up[&2].pins.asks(1));
+    finds(from(planted), RANKS[0], planted);
+    let found = walks(&from(IN_TURN), RANKS[0], IN_TURN, 7, FINDS);
+    assert!(found.split.is_none(), "{:#?}", found.split);
 }
 
 /// A planted bug: joiners that do not hear of each other.
