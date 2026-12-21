@@ -8,7 +8,10 @@ use noxerve_placement::draw::Purpose;
 
 use super::record::{Record, cluster};
 use super::{Membership, mix, sample};
-use crate::wire::{CLUSTER_KEY, Message, Status};
+use crate::wire::{CLUSTER_KEY, Message, Status, Update};
+
+/// How many running suspicions a probe puts to its target.
+pub(super) const QUESTIONS: usize = 2;
 
 /// How many of its own probes in a row an unconfirmed suspect must miss
 /// before a member declares it dead. One lost-message streak is not enough.
@@ -350,6 +353,36 @@ impl Membership {
         }
     }
 
+    /// The running suspicions that a probe of `target` puts to it, up to
+    /// [`QUESTIONS`], those put longest ago first. A suspicion that this
+    /// member passed on as often as any rumor, or that rumors crowd out of
+    /// its messages, still reaches one member a round this way, and one
+    /// that holds the suspect's newer record answers with it (`corrections`):
+    /// a refutation reaches those that accused, not only those it meets by
+    /// chance. Each carries an accuser of the suspicion, as its rumor does.
+    fn questions(&mut self, target: WorkerId) -> Vec<Update> {
+        let round = self.round;
+        let mut running: Vec<(u64, WorkerId)> = (self.suspects.iter())
+            .filter(|&(&id, _)| id != target)
+            .map(|(&id, s)| (s.put, id))
+            .collect();
+        running.sort_unstable();
+        running.truncate(QUESTIONS);
+        let mut questions = Vec::with_capacity(running.len());
+        for (_, id) in running {
+            let s = self.suspects.get_mut(&id).expect("running");
+            s.put = round;
+            let accuser = s.accusers.first().copied();
+            if let Some(r) = self.members.get(&id) {
+                questions.push(Update {
+                    accuser,
+                    ..self.update_of(id, r)
+                });
+            }
+        }
+        questions
+    }
+
     /// Probes `target`, unless a probe of it runs; `waited` when this
     /// member waits for an answer of it.
     pub(super) fn probe(&mut self, target: WorkerId, waited: bool) {
@@ -358,7 +391,8 @@ impl Membership {
             return;
         }
         let seq = self.next_seq();
-        let gossip = self.gossip(Some(target));
+        let questions = self.questions(target);
+        let gossip = self.gossip_after(questions, Some(target));
         let digest = self.digest;
         self.send(
             target,

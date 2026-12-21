@@ -416,3 +416,84 @@ proptest! {
         prop_assert!(!ack.iter().any(|u| u.id == X));
     }
 }
+
+/// A member that suspects `X` keeps putting the suspicion to the members it
+/// probes, also once it passed the rumor on as often as any, until it is
+/// refuted. A member that holds `X`'s newer record answers with that record
+/// first, and never takes the suspicion in; the answer ends the suspicion.
+/// So a refutation reaches those that accused, not only those it meets by
+/// chance.
+#[test]
+fn an_accuser_asks_until_it_is_refuted() {
+    let mut m = knows_x();
+    gossip(&mut m, vec![record(X, 1, Status::Suspect)]);
+    // The rumor is spent.
+    while !acked(&mut m, vec![]).is_empty() {}
+    assert!(m.suspects().any(|id| id == X));
+    let mut put = None;
+    for _ in 0..5 {
+        for o in m.tick().messages {
+            if let Message::Ping { target, .. } = &o.message
+                && *target != X
+                && put.is_none()
+            {
+                put = Some((*target, o.message.clone()));
+            }
+        }
+        if put.is_some() {
+            break;
+        }
+    }
+    let (target, ping) = put.expect("a probe of a member other than X");
+    let Message::Ping { gossip: asked, .. } = &ping else {
+        unreachable!()
+    };
+    assert!(
+        asked
+            .iter()
+            .any(|u| (u.id, u.incarnation, u.status) == (X, 1, Status::Suspect)),
+        "the probe puts the suspicion: {asked:?}"
+    );
+
+    // The target holds X alive at incarnation 2.
+    let mut n = Membership::new(
+        target,
+        &format!("quic://10.0.0.{target}:43100"),
+        Meta::new(),
+        Config::default(),
+        NodeDraws::new(DrawKey::derive(b"laws"), target, 1),
+    );
+    let mut known: Vec<Update> = OTHERS.map(|id| record(id, 0, Status::Alive)).collect();
+    known.push(record(ME, 0, Status::Alive));
+    known.push(record(X, 2, Status::Alive));
+    n.receive(
+        9,
+        Message::Gossip {
+            heartbeat: 0,
+            gossip: known,
+        },
+    );
+    let out = n.receive(ME, ping);
+    let ack = out
+        .messages
+        .into_iter()
+        .find(|o| matches!(o.message, Message::Ack { .. }));
+    let ack = ack.expect("an ack").message;
+    let Message::Ack { gossip: answer, .. } = &ack else {
+        unreachable!()
+    };
+    assert_eq!(
+        answer.first().map(|u| (u.id, u.incarnation, u.status)),
+        Some((X, 2, Status::Alive))
+    );
+    assert_eq!(n.status(X), Some(Status::Alive));
+    assert!(
+        !n.suspects().any(|id| id == X),
+        "the target takes the suspicion in"
+    );
+
+    // The answer refutes the suspicion at the member that asked.
+    m.receive(target, ack);
+    assert_eq!(m.status(X), Some(Status::Alive));
+    assert!(!m.suspects().any(|id| id == X));
+}
