@@ -243,8 +243,8 @@ PLANTS = {
     "tells-no-new-rank": [
         (
             ATTEMPT,
-            "            State::PreVote { round } | State::Grant { round, .. } => match round.held_by.get(&holder) {",
-            f"            State::PreVote {{ round }} | State::Grant {{ round, .. }} => match round.held_by.get(&holder).filter(|_| !{on('tells-no-new-rank')}) {{",
+            "                match round.held_by.get(&holder) {\n                    Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),",
+            f"                match round.held_by.get(&holder).filter(|_| !{on('tells-no-new-rank')}) {{\n                    Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),",
         )
     ],
     "votes-for-an-unseen-successor": [
