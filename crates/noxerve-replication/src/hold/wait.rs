@@ -193,11 +193,9 @@ impl HoldVoter {
             return;
         };
         let w = &self.waiting;
-        if self.kept_round(from).is_some()
-            || (w.withdrawn.get(&from).into_iter())
-                .chain(w.answered.get(&from))
-                .any(|&w| w >= round)
-        {
+        let over =
+            |seen: &BTreeMap<WorkerId, RoundId>| seen.get(&from).is_some_and(|&s| s >= round);
+        if self.kept_round(from).is_some() || over(&w.withdrawn) || over(&w.answered) {
             return;
         }
         self.waiting.open.insert(from, (round, version));

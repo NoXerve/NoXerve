@@ -456,6 +456,19 @@ fn a_late_no_way_report_keeps_the_voter_in_reach() {
     holds(&reopened(), &[REOPENED]);
 }
 
+/// Two voters dead from the start, so that the quorum is every voter that
+/// lives: 30 reaches every voter, 20 voter 1 alone, and 10 voter 2 alone,
+/// and each of 10 and 20 reaches the others through 30. The graph whose
+/// walks went past the bound while a voter granted whoever asked first:
+/// a member that a better-ranked one displaced at one voter took that
+/// voter's grant on the yes it lost there, each failed the other, and both
+/// asked again at once.
+fn duel() -> WaitsModel {
+    let mut m = WaitsModel::new(&[(10, &[2]), (20, &[1]), (30, &[1, 2, 3])]);
+    m.dead_voters = true;
+    m
+}
+
 /// The model of [`a_late_no_way_report_keeps_the_voter_in_reach`].
 fn reopened() -> WaitsModel {
     let mut m = WaitsModel::pattern(0b0_0000_0011);
@@ -830,6 +843,8 @@ fn a_planted_bug_is_found() {
         "names-a-worse-waiter" => (live_quorum(), BETTER),
         "drops-a-newer-pre-vote-on-a-grant" => (delayed(), WAITING),
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
+        "retries-at-once" => (duel(), BOUNDED),
+        "grants-past-a-naming" => (duel(), BOUNDED),
         "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),

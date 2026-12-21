@@ -356,6 +356,24 @@ PLANTS = {
             f"        if !{on('drops-any-pre-vote-on-a-close')} && self.waiting.links.get(&from) != Some(&link) {{",
         )
     ],
+    "retries-at-once": [
+        (
+            ATTEMPT,
+            "        let wants = self.wish == Wish::Hold && !self.stalled && self.made_way_at.is_empty();",
+            "        let wants = self.wish == Wish::Hold\n"
+            "            && !self.stalled\n"
+            f"            && (self.made_way_at.is_empty() || {on('retries-at-once')});",
+        )
+    ],
+    "grants-past-a-naming": [
+        (
+            HOLD,
+            "                } else if let Some(holder) = self.named_before(from)\n                    && self.check(from, version).is_ok()",
+            "                } else if let Some(holder) = self.named_before(from)\n"
+            f"                    && !{on('grants-past-a-naming')}\n"
+            "                    && self.check(from, version).is_ok()",
+        )
+    ],
     "tells-a-holder-to-the-best-alone": [
         (
             WAIT,
@@ -483,6 +501,8 @@ MODELS = {
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
     "withdrawn-pre-vote-waits": "waits_model",
+    "retries-at-once": "waits_model",
+    "grants-past-a-naming": "waits_model",
     "tells-a-holder-to-the-best-alone": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
@@ -522,6 +542,8 @@ TESTS = {
     "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
     "drops-any-pre-vote-on-a-close": "hold::tests::waits::the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting",
     "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
+    "retries-at-once": "hold::tests::waits::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
+    "grants-past-a-naming": "hold::tests::waits::a_voter_that_names_a_member_grants_only_that_one",
     "tells-a-holder-to-the-best-alone": "hold::tests::waits::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
     "tells-waiters-no-holder": "hold::tests::waits::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
