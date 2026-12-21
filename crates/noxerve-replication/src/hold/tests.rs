@@ -1186,6 +1186,93 @@ fn a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one() {
     );
 }
 
+/// 20 holds nothing, and 10, which ranks first, tells it that a voter
+/// keeps epoch 3 for it. 20 releases it; the release finds no way to voter
+/// 3, and 20 tells 10 so.
+#[test]
+fn a_release_that_finds_no_way_is_told_to_the_claimer() {
+    let mut c = HoldCandidate::new(20, 1, config(), 2);
+    let back = PeerMessage::Back {
+        rank: 1,
+        version: 0,
+        incarnation: 1,
+        token: token(3),
+        claims: true,
+    };
+    let out = c.handle_peer(10, back);
+    let round = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Request(
+                3,
+                HoldRequest::Release {
+                    round, token: t, ..
+                },
+            ) if *t == token(3) => Some(*round),
+            _ => None,
+        })
+        .expect("20 releases epoch 3");
+    let out = c.unreachable(3, round);
+    assert_eq!(
+        out,
+        vec![Output::Peer(
+            10,
+            PeerMessage::Unreleased {
+                token: token(3),
+                voter: 3
+            }
+        )]
+    );
+}
+
+/// 10 waits for voters 2 and 3, as voter 1 is out of its reach; voter 3
+/// names 20 as holder. 20 says its release found no way to voter 3: 10
+/// counts voter 3 out, has too few voters left, and makes way, as an
+/// attempt that stalled. An answer of voter 3 that names another member
+/// counts it in reach again.
+#[test]
+fn a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |round, refusal, e| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(e),
+    };
+    c.voters_out_of_reach([1].into());
+    c.resume();
+    c.unreachable(1, r(1));
+    c.handle(2, sign(2, 10, pre_vote(r(1), None, 3)));
+    c.handle(
+        3,
+        sign(3, 10, pre_vote(r(1), Some(Refusal::Held { holder: 20 }), 3)),
+    );
+    assert!(c.is_attempting());
+    let out = c.handle_peer(
+        20,
+        PeerMessage::Unreleased {
+            token: token(3),
+            voter: 3,
+        },
+    );
+    assert!(
+        out.iter().any(|o| matches!(o, Output::Withdraw(2, _))),
+        "{out:?}"
+    );
+    assert!(c.is_stalled());
+    assert_eq!(c.unreleased().get(&3), Some(&20));
+    // An answer that names 20 still keeps it out; one that does not, in.
+    c.handle(
+        3,
+        sign(3, 10, pre_vote(r(1), Some(Refusal::Held { holder: 20 }), 3)),
+    );
+    assert_eq!(c.unreleased().get(&3), Some(&20));
+    c.handle(
+        3,
+        sign(3, 10, pre_vote(r(1), Some(Refusal::Held { holder: 30 }), 4)),
+    );
+    assert!(c.unreleased().is_empty());
+}
+
 /// 30 keeps the epoch its failed attempt asked for, for the handover that
 /// its claim on 10's hold may bring. When no way took that claim, the
 /// claim counts as not made: 30 releases the epoch at once, as when an

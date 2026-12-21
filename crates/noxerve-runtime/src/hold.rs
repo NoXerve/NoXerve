@@ -2305,6 +2305,10 @@ pub(crate) fn peer_to_wire(m: PeerMessage) -> HoldPeer {
             version,
             back,
         },
+        PeerMessage::Unreleased { token, voter } => HoldPeer::Unreleased {
+            token: token_to_wire(token),
+            voter,
+        },
     }
 }
 
@@ -2338,6 +2342,10 @@ fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
             },
             version,
             back,
+        },
+        HoldPeer::Unreleased { token, voter } => PeerMessage::Unreleased {
+            token: token_from_wire(token),
+            voter,
         },
     })
 }

@@ -669,7 +669,7 @@ impl HoldModel {
                 };
                 let sent = match &m {
                     PeerMessage::TakeOver { version, .. } => Some(*version),
-                    PeerMessage::Back { .. } => None,
+                    PeerMessage::Back { .. } | PeerMessage::Unreleased { .. } => None,
                 };
                 let before = w.candidates[c].candidate.holding();
                 let m = match (self.mutant, m) {

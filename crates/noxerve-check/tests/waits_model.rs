@@ -51,6 +51,8 @@ const LATE: &str = "an older pre-vote comes late";
 const REOPENED: &str = "a link opens again";
 const DELAYED: &str = "a grant comes late";
 const WITHDRAWN: &str = "no pre-vote goes out of a round withdrawn at its voter";
+const UNRELEASED: &str =
+    "a voter counts out of reach on a report only until the candidate hears from it otherwise";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -145,7 +147,9 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
         .target_max_depth(10 * m.cut as usize)
         .finish_when(match m.cut > 0 {
             // Past the bound fails at once: what else fails ends the walk.
-            true => HasDiscoveries::AnyOf([HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN].into()),
+            true => HasDiscoveries::AnyOf(
+                [HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED].into(),
+            ),
             false => HasDiscoveries::AnyFailures,
         })
         .spawn_simulation(seed, UniformChooser)
@@ -174,7 +178,11 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
                 );
             }
         }
-        failures_of(&m, &c, &[HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN]);
+        failures_of(
+            &m,
+            &c,
+            &[HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED],
+        );
         return;
     }
     failures(&m, &c);
@@ -186,7 +194,9 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
     failures_of(
         m,
         c,
-        &[HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN],
+        &[
+            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED,
+        ],
     );
 }
 
@@ -688,6 +698,9 @@ fn missed_without_a_path() -> WaitsModel {
 ///   a voter out of reach for good, and nobody gets the hold;
 /// - `withdrawn-pre-vote-waits`: a late pre-vote of a round that the
 ///   candidate withdrew waits at the voter all the same;
+/// - `keeps-a-voter-unreleased`: a candidate that heard a release found
+///   no way to a voter keeps counting that voter out of reach after the
+///   voter answered it without naming that member;
 /// - `counts-an-older-back-as-kept`: a candidate that a `back` named an
 ///   older epoch to releases the epoch it asked for, though it claimed a
 ///   hold whose handover brings it: with no path to a voter, its releases
@@ -707,6 +720,7 @@ fn a_planted_bug_is_found() {
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
         "answers-no-later-claim" => (delayed_through_relays(), HOLDER),
+        "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
         // Its run-away fails the allowance of messages, not only a holder.
         "counts-an-older-back-as-kept" => (missed_without_a_path(), BOUNDED),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),

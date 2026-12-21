@@ -605,6 +605,16 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "hold peer unreleased: no way took the release of epoch 5 to voter 20",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                message: HoldPeer::Unreleased {
+                    token: grant(5),
+                    voter: 20,
+                },
+            }),
+        ),
+        (
             "hold proof: voter 2 voted for two holders in epoch 5",
             hold(HoldMessage::Proof(HoldProof {
                 first: vote(2, 5, holder()),

@@ -1231,6 +1231,14 @@ pub enum HoldPeer {
         #[serde(default, skip_serializing_if = "is_false")]
         back: bool,
     },
+    /// "My release of `token` found no way to `voter`, which keeps it for
+    /// me": to a member that claimed the sender's hold.
+    Unreleased {
+        /// The epoch released.
+        token: HoldToken,
+        /// The voter that no way took the release to.
+        voter: u64,
+    },
 }
 
 /// A message of the declared `blob` object `name`, between workers of one

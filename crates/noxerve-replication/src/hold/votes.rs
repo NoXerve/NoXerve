@@ -137,7 +137,11 @@ impl HoldCandidate {
     /// The request of a release round found no way to `voter`: it is asked
     /// again once the voter is back. A release has no deadline.
     fn release_unreachable(&mut self, voter: WorkerId, round: RoundId) -> Vec<Output> {
-        if let State::Releasing { round: current, .. } = &mut self.state
+        if let State::Releasing {
+            round: current,
+            token,
+            successor,
+        } = &mut self.state
             && current.id == round
             && self.config.voters.contains(&voter)
         {
@@ -145,6 +149,12 @@ impl HoldCandidate {
                 return self.ask([voter]);
             }
             current.lost.insert(voter);
+            // A release, not a handover: the voter keeps the epoch for this
+            // member, and those that claim its hold hear so.
+            if successor.is_none() {
+                let token = *token;
+                return self.tell_unreleased(token, voter);
+            }
         }
         Vec::new()
     }

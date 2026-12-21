@@ -64,6 +64,9 @@
 //!   which the search checks as it goes, without keeping the graph that a
 //!   search for cycles needs;
 //! - always: the members send at most the allowance ([`WaitsModel::allowance`]) messages in a run;
+//! - always: a candidate counts a voter out of reach on another member's
+//!   word that its release found no way there (`unreleased`) only until
+//!   the voter answers it without naming that member as holder;
 //! - always: no two candidates hold at once;
 //! - always: a voter names nobody while another member holds there;
 //! - always: a voter names only a candidate that asked to wait, never one
@@ -106,8 +109,8 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldRequest, HoldVoter, Instance, Output, PeerMessage, RoundId,
-    SignedReply, Verdict,
+    HoldCandidate, HoldConfig, HoldReply, HoldRequest, HoldVoter, Instance, Output, PeerMessage,
+    Refusal, RoundId, SignedReply, Verdict,
 };
 use stateright::{Model, Property};
 
@@ -189,6 +192,10 @@ pub struct World {
     /// Holds taken so far: each time a candidate came to hold that did not
     /// hold before.
     pub holds: u8,
+    /// Per candidate and voter, once the candidate heard that a release
+    /// found no way to that voter: `None` until the voter answers it after
+    /// that, then the holder that the last answer named, if any.
+    heard: BTreeMap<(WorkerId, WorkerId), Option<Option<WorkerId>>>,
     /// Whether a grant held back came.
     pub came_delayed: bool,
     /// A candidate sent a voter a pre-vote of a round that it had withdrawn
@@ -559,6 +566,19 @@ impl WaitsModel {
             }
             Msg::Reply(reply) => {
                 let Some(c) = Self::index(to) else { return };
+                if let Some(heard) = w.heard.get_mut(&(to, from)) {
+                    *heard = Some(match reply.reply {
+                        HoldReply::PreVote {
+                            refusal: Some(Refusal::Held { holder }),
+                            ..
+                        }
+                        | HoldReply::Refused {
+                            refusal: Refusal::Held { holder },
+                            ..
+                        } => Some(holder),
+                        _ => None,
+                    });
+                }
                 let out = w.candidates[c].handle(from, reply);
                 Self::outputs(w, c, out);
             }
@@ -576,6 +596,9 @@ impl WaitsModel {
                     }
                     return;
                 };
+                if let PeerMessage::Unreleased { voter, .. } = &m {
+                    w.heard.insert((to, *voter), None);
+                }
                 let waited = w.candidates[c].is_attempting();
                 let out = w.candidates[c].handle_peer(from, m);
                 let releases = (out.iter())
@@ -688,6 +711,7 @@ impl Model for WaitsModel {
             delayed: BTreeMap::new(),
             opened: BTreeSet::new(),
             holds: 0,
+            heard: BTreeMap::new(),
             delays: self.delays,
             came_delayed: false,
             late_pre_vote: false,
@@ -961,6 +985,18 @@ impl WaitsModel {
             Property::always(
                 "no pre-vote goes out of a round withdrawn at its voter",
                 |_, w: &World| !w.late_pre_vote,
+            ),
+            Property::always(
+                "a voter counts out of reach on a report only until the candidate hears from it otherwise",
+                |_, w: &World| {
+                    (CANDIDATES.iter().zip(&w.candidates)).all(|(&c, cand)| {
+                        (cand.unreleased().iter()).all(|(&v, &m)| match w.heard.get(&(c, v)) {
+                            Some(None) => true,
+                            Some(Some(named)) => *named == Some(m),
+                            None => false,
+                        })
+                    })
+                },
             ),
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1

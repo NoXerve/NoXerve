@@ -107,6 +107,7 @@ use crate::{Error, Incarnation, Stamp};
 mod attempt;
 mod keep;
 mod signed;
+mod unreleased;
 mod votes;
 mod wait;
 
@@ -393,6 +394,17 @@ pub enum PeerMessage {
         /// It answers the receiver's [`Back`](Self::Back): a receiver that
         /// no longer wants the hold lets it go.
         back: bool,
+    },
+    /// To a member that claimed the sender's hold, from a member that does
+    /// not hold: "my release of `token` found no way to `voter`, which
+    /// keeps it for me". The receiver counts that voter out of reach while
+    /// it waits on voters that named the sender, until it hears from the
+    /// voter again.
+    Unreleased {
+        /// The epoch released.
+        token: Stamp,
+        /// The voter that no way took the release to.
+        voter: WorkerId,
     },
 }
 
@@ -1022,6 +1034,10 @@ pub struct HoldCandidate {
     /// Members that no way took a `back` with `claims` to: a claim of
     /// their hold counts as not made, until they are heard of again.
     lost_backs: BTreeSet<WorkerId>,
+    /// Voters that keep an epoch for a member whose release found no way
+    /// to them, by that member: out of reach of the attempts that wait on
+    /// them, until this candidate hears from them again.
+    unreleased: BTreeMap<WorkerId, WorkerId>,
     /// How much the member wants the hold.
     wish: Wish,
     /// A handover that reached it while its pre-vote was reading the
@@ -1080,6 +1096,7 @@ impl HoldCandidate {
             stray: None,
             kept_for: BTreeSet::new(),
             lost_backs: BTreeSet::new(),
+            unreleased: BTreeMap::new(),
             wish: Wish::Hold,
             pending: None,
             held: None,
@@ -1619,6 +1636,12 @@ impl HoldCandidate {
     /// signed by a key that is not the sender's, that do not verify, from
     /// an evicted key, to other rounds, or repeated, are ignored.
     pub fn handle(&mut self, from: WorkerId, signed: SignedReply) -> Vec<Output> {
+        let mut out = self.take_reply(from, signed);
+        out.extend(self.make_way_for_unreleased());
+        out
+    }
+
+    fn take_reply(&mut self, from: WorkerId, signed: SignedReply) -> Vec<Output> {
         let c = &self.config;
         if c.voters.binary_search(&from).is_err()
             || self.evicted.contains(&signed.key)
@@ -1629,6 +1652,7 @@ impl HoldCandidate {
         }
         self.keys.insert(from, signed.key);
         let reply = signed.reply;
+        self.heard_from(from, &reply);
         if let HoldReply::PreVote { highest, .. } | HoldReply::Refused { highest, .. } = reply {
             self.highest = self.highest.max(highest);
         }
@@ -2131,6 +2155,7 @@ impl HoldCandidate {
                     }
                 }
             }
+            PeerMessage::Unreleased { voter, .. } => self.take_unreleased(from, voter),
             PeerMessage::TakeOver {
                 token,
                 certificate,

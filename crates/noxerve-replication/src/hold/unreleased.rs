@@ -1,0 +1,98 @@
+//! A voter that keeps an epoch for a member whose release finds no way to
+//! it: that member says so to those that claim its hold, and a candidate
+//! that waits for that voter makes way, until it hears from the voter
+//! again.
+
+use super::*;
+
+impl HoldCandidate {
+    /// The voters this candidate counts out of reach as keeping an epoch
+    /// for a member whose release found no way to them, by that member.
+    pub fn unreleased(&self) -> &BTreeMap<WorkerId, WorkerId> {
+        &self.unreleased
+    }
+
+    /// The round of the attempt under way.
+    fn attempt_round(&self) -> Option<&Round> {
+        match &self.state {
+            State::PreVote { round } | State::Grant { round, .. } => Some(round),
+            _ => None,
+        }
+    }
+
+    /// The release round of `token` found no way to `voter`: each member
+    /// that told this one it claims the hold, and so waits on the voters
+    /// that name this one, hears that `voter` keeps `token` for this one
+    /// still ([`PeerMessage::Unreleased`]).
+    pub(super) fn tell_unreleased(&self, token: Stamp, voter: WorkerId) -> Vec<Output> {
+        (self.claims.keys())
+            .filter(|&&m| m != self.id)
+            .map(|&m| Output::Peer(m, PeerMessage::Unreleased { token, voter }))
+            .collect()
+    }
+
+    /// Member `from` says that its release of `token` found no way to
+    /// `voter`, which keeps that epoch for it. If the attempt under way met
+    /// voters that named `from` as holder, and `voter` has not said yes, it
+    /// counts `voter` out of reach, as the voter gives the hold to nobody
+    /// else until `from` finds a way to it: with too few voters left to
+    /// win, the attempt ends and withdraws its pre-votes, so that the
+    /// voters it waited at can name another member, and it asks again at
+    /// membership's heartbeat or when a voter is back ([`Self::is_stalled`]).
+    /// The voter counts out of reach only until this candidate hears from
+    /// it a frame that does not name `from` as holder, or a link to it
+    /// opens ([`Self::heard_from`], [`Self::voter_back`]).
+    pub(super) fn take_unreleased(&mut self, from: WorkerId, voter: WorkerId) -> Vec<Output> {
+        if from == self.id || self.config.voters.binary_search(&voter).is_err() {
+            return Vec::new();
+        }
+        let Some(round) = self.attempt_round() else {
+            return Vec::new();
+        };
+        if !round.held_by.contains_key(&from) || round.yes.contains(&voter) {
+            return Vec::new();
+        }
+        self.unreleased.insert(voter, from);
+        self.make_way_for_unreleased()
+    }
+
+    /// Ends the attempt under way, as stalled, if the voters that may grant
+    /// it are fewer than a quorum once those that keep an epoch for a
+    /// member that cannot release it count out.
+    pub(super) fn make_way_for_unreleased(&mut self) -> Vec<Output> {
+        let Some(round) = self.attempt_round() else {
+            return Vec::new();
+        };
+        let out = (self.unreleased.keys())
+            .filter(|v| {
+                !round.yes.contains(*v) && !round.lost.contains(*v) && !self.gone.contains(*v)
+            })
+            .count();
+        if out == 0 || self.reach().saturating_sub(out) >= self.config.quorum() {
+            return Vec::new();
+        }
+        self.fail_attempt(true)
+    }
+
+    /// A frame came from `voter`: unless it names the member whose release
+    /// found no way to it as holder, the voter counts in reach again.
+    pub(super) fn heard_from(&mut self, voter: WorkerId, reply: &HoldReply) {
+        let Some(&member) = self.unreleased.get(&voter) else {
+            return;
+        };
+        let names = match reply {
+            HoldReply::PreVote {
+                refusal: Some(Refusal::Held { holder }),
+                ..
+            }
+            | HoldReply::Refused {
+                refusal: Refusal::Held { holder },
+                ..
+            } => *holder == member,
+            _ => false,
+        };
+        if !names {
+            self.unreleased.remove(&voter);
+        }
+    }
+}

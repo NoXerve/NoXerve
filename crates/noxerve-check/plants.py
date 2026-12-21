@@ -36,6 +36,7 @@ EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
 KEEP = REPLICATION + "hold/keep.rs"
 ATTEMPT = REPLICATION + "hold/attempt.rs"
+UNRELEASED = REPLICATION + "hold/unreleased.rs"
 WAIT = REPLICATION + "hold/wait.rs"
 VOTES = REPLICATION + "hold/votes.rs"
 REGISTER = REPLICATION + "register.rs"
@@ -245,6 +246,13 @@ PLANTS = {
             f"        if changed && !{on('tells-no-new-rank')} {{\n            out.extend(self.tell_new_rank());",
         )
     ],
+    "keeps-a-voter-unreleased": [
+        (
+            UNRELEASED,
+            "        if !names {\n            self.unreleased.remove(&voter);",
+            f"        if !names && !{on('keeps-a-voter-unreleased')} {{\n            self.unreleased.remove(&voter);",
+        )
+    ],
     "counts-an-older-back-as-kept": [
         (
             HOLD,
@@ -387,6 +395,7 @@ PLANTS = {
 # By name: the model that finds the bug, as the test target of
 # noxerve-check whose ignored test `a_planted_bug_is_found` finds it.
 MODELS = {
+    "keeps-a-voter-unreleased": "waits_model",
     "counts-an-older-back-as-kept": "waits_model",
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
@@ -407,6 +416,7 @@ COSTS = {
 
 # By name: the test that finds the bug.
 TESTS = {
+    "keeps-a-voter-unreleased": "hold::tests::a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch",
     "counts-an-older-back-as-kept": "hold::tests::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",

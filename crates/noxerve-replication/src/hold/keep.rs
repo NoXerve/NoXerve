@@ -105,6 +105,8 @@ impl HoldCandidate {
         // A `back` to that member may find a way again: a claim of its hold
         // counts once more.
         self.lost_backs.remove(&voter);
+        // A link to it opened: it counts in reach again.
+        self.unreleased.remove(&voter);
         if self.config.voters.binary_search(&voter).is_err() {
             return Vec::new();
         }

@@ -309,6 +309,7 @@ fn hold(message: &HoldMessage) -> &'static str {
         HoldMessage::Peer { message, .. } => match message {
             HoldPeer::Back { .. } => "back",
             HoldPeer::TakeOver { .. } => "take over",
+            HoldPeer::Unreleased { .. } => "unreleased",
         },
         HoldMessage::Holder { .. } => "holder",
         HoldMessage::Proof(_) => "proof",
