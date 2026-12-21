@@ -536,9 +536,15 @@ impl Bus {
             self.input(to, Input::Pins(pins::Input::Seen(placed.clone())));
         }
         let plant = self.plant;
+        let moves = self.workers.values().flat_map(|x| &x.vote.moves);
+        let first = !moves.into_iter().any(|(_, to)| *to == set);
         let w = self.workers.get_mut(&to).expect("a worker");
         if !w.up || w.asking.0 != set || w.used.is_some() {
             return;
+        }
+        // A voter that grants a first set is pinned to it (rule 3).
+        if matches!(answer, VoterAnswer::Granted) && epoch == w.vote.epoch && first {
+            w.vote.named_by.entry(set.clone()).or_default().insert(from);
         }
         // Its voter's own first pin is the set it asks.
         let own_first = w.chosen.as_ref() == Some(&set) && w.vote.from.is_none();

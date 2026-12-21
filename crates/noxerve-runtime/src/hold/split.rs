@@ -12,6 +12,8 @@ use super::{HoldRt, RtState};
 use crate::machines::pins::Pins;
 use crate::mesh::Mesh;
 
+type Looked = (u64, usize, usize, usize, Option<Vec<WorkerId>>);
+
 /// What this worker's candidate knows of the first sets in use, in one
 /// start.
 #[derive(Default)]
@@ -19,9 +21,9 @@ pub(super) struct Firsts {
     /// The first sets voters answered they are pinned to, each with them.
     named: BTreeMap<Vec<WorkerId>, BTreeSet<WorkerId>>,
     /// What it last looked at: the changes to what it knows of the group,
-    /// how many sets its catch-up and the voters named, and how many moves
-    /// it knows.
-    looked: Option<(u64, usize, usize, usize)>,
+    /// how many sets its catch-up and the voters named, how many moves it
+    /// knows, and the set it held on.
+    looked: Option<Looked>,
     /// The one first set in use it knows of, if it knows one alone.
     one: Option<Vec<WorkerId>>,
     /// Two first sets in use, once it knows them.
@@ -70,10 +72,18 @@ impl HoldRt {
         let near = self.in_scope(mesh);
         let learned = mesh.pins(|p| p.hold_pins(&self.name, near));
         let voters: usize = st.firsts.named.values().map(BTreeSet::len).sum();
-        let now = (mesh.changes(), learned.len(), voters, st.moves.len());
-        if st.firsts.looked.replace(now) == Some(now) {
+        let certified = self.certified.lock().expect("certified lock").clone();
+        let now = (
+            mesh.changes(),
+            learned.len(),
+            voters,
+            st.moves.len(),
+            certified.clone(),
+        );
+        if st.firsts.looked.as_ref() == Some(&now) {
             return;
         }
+        st.firsts.looked = Some(now);
         // The first sets it knows grew: its pin's, its own, and those its
         // catch-up or an advertisement named a move from.
         let pin = self.desk.pinned_moves();
@@ -94,7 +104,6 @@ impl HoldRt {
         let advertised = advertised.into_iter();
         let advertised = advertised.filter(|(_, (_, from))| from.is_empty());
         let first = st.moves.is_empty().then(|| st.voters.clone()).flatten();
-        let certified = self.certified.lock().expect("certified lock").clone();
         let held = certified.filter(|c| first.as_ref() == Some(c));
         let certified = advertised.map(|(_, (set, _))| set).chain(held);
         match &Pins::firsts_in_use(pinned, certified, grown)[..] {

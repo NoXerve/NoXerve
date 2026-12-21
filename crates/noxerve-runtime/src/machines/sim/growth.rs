@@ -940,3 +940,4 @@ fn plants_only_counted_are_found() {
     let end = ended(4_341, 4, true, Plant::KeepDeadPin).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
+
