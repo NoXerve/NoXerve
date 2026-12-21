@@ -149,12 +149,13 @@ impl HoldVoter {
     }
 
     /// Whether `a` ranks before `b` in the order of the waiters.
-    pub(super) fn ranks_before(&self, a: WorkerId, b: WorkerId) -> bool {
+    pub fn ranks_before(&self, a: WorkerId, b: WorkerId) -> bool {
         self.waiting.best(vec![a, b]) == a
     }
 
     /// The member the voter named last: it said yes to it, and says yes to
-    /// nobody else until that member holds, goes or asks again.
+    /// nobody else until that member holds, goes or asks again, or a
+    /// better-ranked waiter may be named in its place.
     pub fn named(&self) -> Option<WorkerId> {
         self.waiting.named.map(|(n, ..)| n)
     }
@@ -337,8 +338,11 @@ impl HoldVoter {
             };
             return Some((holder, reply));
         }
-        if self.waiting.named.is_some() || self.waiting.open.is_empty() {
+        if self.waiting.open.is_empty() {
             return None;
+        }
+        if let Some(named) = self.waiting.named {
+            return self.name_better(named);
         }
         let open = &self.waiting.open;
         let can: Vec<WorkerId> = (open.iter())
@@ -369,6 +373,38 @@ impl HoldVoter {
         self.waiting.named = Some((best, round, version));
         let reply = HoldReply::PreVote {
             round,
+            refusal: None,
+            highest: self.durable.highest,
+        };
+        Some((best, reply))
+    }
+
+    /// The voter names `named`, and a waiter that ranks before it may be
+    /// named now: the voter names that one in its place, and `named` waits
+    /// again. A yes binds nobody: the voter grants whoever asks first while
+    /// it is free, and naming the best waiter it may name is what lets the
+    /// best candidate gather a quorum where it needs every voter that lives
+    /// (protocol section 7.5). A waiter is one whose pre-vote came over a
+    /// link that is still open, so it reaches the voter.
+    fn name_better(
+        &mut self,
+        (named, round, version): (WorkerId, RoundId, u64),
+    ) -> Option<(WorkerId, HoldReply)> {
+        let open = &self.waiting.open;
+        let can: Vec<WorkerId> = (open.iter())
+            .filter(|&(&w, &(_, v))| self.check(w, v).is_ok())
+            .map(|(&w, _)| w)
+            .filter(|&w| self.ranks_before(w, named))
+            .collect();
+        if can.is_empty() {
+            return None;
+        }
+        let best = self.waiting.best(can);
+        let (r, v) = self.waiting.open.remove(&best).expect("open");
+        self.waiting.open.insert(named, (round, version));
+        self.waiting.named = Some((best, r, v));
+        let reply = HoldReply::PreVote {
+            round: r,
             refusal: None,
             highest: self.durable.highest,
         };

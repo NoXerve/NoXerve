@@ -95,6 +95,42 @@ fn the_member_named_holds_and_the_others_wait_on() {
     assert_eq!(v.due(), None);
 }
 
+/// The voter names 30 while it thinks the holder 9 dead; 9 is alive after
+/// all, and 10's pre-vote, which comes then, is refused and waits. Once 9
+/// releases, the voter is free, and names 10, which ranks before 30, in
+/// 30's place: 30 waits again. Otherwise 10 would wait on a voter that
+/// names 30, and 30 on voters that name 10, where the quorum needs them all.
+#[test]
+fn a_free_voter_names_a_better_waiter_in_place_of_the_one_it_named() {
+    let mut v = held(None);
+    v.verdict(9, Verdict::Dead);
+    let yes = |r: &HoldReply| matches!(r, HoldReply::PreVote { refusal: None, .. });
+    assert!(yes(&ask(&mut v, &[30])[0]));
+    assert_eq!(v.named(), Some(30));
+    v.verdict(9, Verdict::Alive);
+    assert!(matches!(
+        ask(&mut v, &[10])[0],
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Held { holder: 9 }),
+            ..
+        }
+    ));
+    assert_eq!(v.due(), None, "9 holds");
+    let release = HoldRequest::Release {
+        round: r(2),
+        token: token(1),
+        successor: None,
+        version: 0,
+    };
+    v.handle(9, &release);
+    let (named, reply) = v.due().expect("10 is named");
+    assert_eq!(named, 10);
+    assert!(yes(&reply));
+    assert_eq!(v.named(), Some(10));
+    assert!(v.waiting().any(|w| w == 30), "30 waits again");
+    assert_eq!(v.due(), None, "10 ranks first");
+}
+
 /// A member that held here and released, and whose grant of a newer epoch
 /// comes after the voter named a better-ranked one, holds there again:
 /// the naming ends, and the pre-vote of the member named waits again.
