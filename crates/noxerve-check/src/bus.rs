@@ -566,7 +566,7 @@ pub struct Bus {
     waiting_broken: bool,
     /// What each voter said last of a pre-vote to each candidate: its
     /// round and its refusal.
-    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<Refusal>)>,
+    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<noxerve_replication::hold::Refusal>)>,
     report: Report,
 }
 

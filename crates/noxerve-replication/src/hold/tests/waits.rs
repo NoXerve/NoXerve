@@ -219,7 +219,7 @@ fn a_late_pre_vote_of_a_member_named_before_a_better_one_takes_no_place() {
     assert!(matches!(
         reply,
         HoldReply::PreVote {
-            refusal: Some(Refusal::Held { .. }),
+            refusal: Some(Refusal::Named { .. }),
             ..
         }
     ));
@@ -257,7 +257,7 @@ fn a_better_ranked_member_is_named_at_once() {
     assert!(matches!(
         worse[0],
         HoldReply::PreVote {
-            refusal: Some(Refusal::Held { holder }),
+            refusal: Some(Refusal::Named { holder }),
             ..
         } if holder == order[1]
     ));
