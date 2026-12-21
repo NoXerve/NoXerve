@@ -506,8 +506,10 @@ fn voided() -> WaitsModel {
 }
 
 /// The graph where a voter took a handover after the release of its epoch
-/// came, and the waiter there told the new holder of that epoch only once:
-/// 30 reaches voters 1 and 3, 20 voter 2, 10 only 20, and voter 1 voter 2.
+/// came, and the waiter there told the new holder of that epoch only once;
+/// and where a waiter that does not make way for a better claim leaves the
+/// hold without a holder: 30 reaches voters 1 and 3, 20 voter 2, 10 only
+/// 20, and voter 1 voter 2.
 fn released_late() -> WaitsModel {
     let mut m = WaitsModel::new(&[(10, &[]), (20, &[2]), (30, &[1, 3])]);
     m.links.extend([(1, 2), (10, 20)]);
@@ -905,7 +907,7 @@ fn a_planted_bug_is_found() {
     let (m, property) = match bug.as_str() {
         "keeps-waiting" => (stall(), HOLDER),
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
-        "waits-for-a-better-claim" => (missed_through_a_relay(), HOLDER),
+        "waits-for-a-better-claim" => (released_late(), HOLDER),
         "keeps-a-worse-naming" => (live_quorum(), HOLDER),
         "names-a-worse-waiter" => (two_waiters(), BETTER),
         "drops-a-newer-pre-vote-on-a-grant" => (two_waiters_delayed(), WAITING),
