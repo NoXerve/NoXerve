@@ -231,6 +231,10 @@ struct Known {
 pub(crate) struct KnownStarts {
     heard: Mutex<Heard>,
     dir: Option<StoragePath>,
+    /// The starts this worker admitted as new to it, by worker: their
+    /// admission put them in its universe, and a join that one of them asks
+    /// again is new still. Kept in memory alone.
+    new: Mutex<BTreeMap<WorkerId, Incarnation>>,
 }
 
 /// What was heard, and how much of it is in the file. All of it changes
@@ -273,7 +277,21 @@ impl KnownStarts {
                 ..Heard::default()
             }),
             dir: Some(dir.clone()),
+            new: Mutex::default(),
         })
+    }
+
+    /// Notes that this worker admitted `worker`'s start `incarnation` as
+    /// new to it.
+    pub(crate) fn admitted_new(&self, worker: WorkerId, incarnation: Incarnation) {
+        let mut new = self.new.lock().expect("new starts lock");
+        new.insert(worker, incarnation);
+    }
+
+    /// Whether this worker admitted `worker`'s start `incarnation` as new.
+    pub(crate) fn is_new(&self, worker: WorkerId, incarnation: Incarnation) -> bool {
+        let new = self.new.lock().expect("new starts lock");
+        new.get(&worker) == Some(&incarnation)
     }
 
     /// Takes in that `worker` started as `incarnation`, and returns whether

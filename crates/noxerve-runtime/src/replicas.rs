@@ -119,11 +119,6 @@ pub const RESEND_TICKS: u64 = 30;
 /// The file, among the registers' state, that keeps the universe.
 const UNIVERSE: &str = "universe";
 
-/// The file, among the registers' state, of the starts this worker
-/// admitted as new to it, by worker: stored before the universe takes them
-/// in, so that a start that asks again is new still, also after a restart.
-const ADMITTED: &str = "admitted";
-
 /// The file, among the registers' state, that records that this worker
 /// lost its state once: replicas it makes recover first.
 const LOST: &str = "lost";
@@ -182,8 +177,6 @@ struct Kept {
     seen: usize,
     /// Those not heard since a loss of state changed since they were stored.
     unheard: bool,
-    /// The starts admitted as new changed since they were stored.
-    admitted: bool,
     /// The workers this worker's catch-up asks, as stored.
     asking: BTreeSet<WorkerId>,
     /// The last try failed.
@@ -246,8 +239,6 @@ pub(crate) struct Replicas {
     /// What of this worker's lists of others is stored. Held while they are
     /// written.
     storing: Mutex<Kept>,
-    /// The starts this worker admitted as new to it, by worker.
-    admitted: Mutex<BTreeMap<WorkerId, Incarnation>>,
     /// The workers seen on this worker's node ([`nearby`]).
     nearby: Mutex<nearby::Nearby>,
     /// The sets replicas named for register keys, for this worker's
@@ -400,7 +391,6 @@ impl Replicas {
             dir: OnceLock::new(),
             restored: Mutex::new(Restored::default()),
             storing: Mutex::default(),
-            admitted: Mutex::default(),
             nearby: Mutex::default(),
             pins: Mutex::new(BTreeMap::new()),
             turns: Mutex::new(BTreeMap::new()),
@@ -443,10 +433,6 @@ impl Replicas {
             known = wire::from_cbor(&bytes)
                 .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
             fresh = false;
-        }
-        if let Some(bytes) = root.join(ADMITTED).read()? {
-            let new: Vec<(WorkerId, Incarnation)> = wire::from_cbor(&bytes).map_err(invalid)?;
-            self.admitted.lock().expect("admitted lock").extend(new);
         }
         if let Some(bytes) = root.join(LOSSES).read()? {
             let losses = wire::from_cbor::<Vec<Recovered>>(&bytes).map_err(invalid)?;
@@ -764,17 +750,10 @@ impl Replicas {
         };
         let mut kept = self.storing.lock().expect("storing lock");
         let grown = kept.seen != mesh.pins(Pins::seen);
-        if !grown && !kept.unheard && !kept.admitted {
+        if !grown && !kept.unheard {
             return true;
         }
         let mut store = || {
-            // Before the universe that holds them.
-            if kept.admitted {
-                let admitted = self.admitted.lock().expect("admitted lock").clone();
-                let admitted: Vec<(WorkerId, Incarnation)> = admitted.into_iter().collect();
-                root.join(ADMITTED).write(&wire::to_cbor(&admitted))?;
-                kept.admitted = false;
-            }
             if grown {
                 let known = mesh.pins(Pins::universe);
                 root.join(UNIVERSE).write(&wire::to_cbor(&known))?;
@@ -795,22 +774,6 @@ impl Replicas {
             mesh.fault(format!("cannot store the workers known: {e}"));
         }
         !kept.failed
-    }
-
-    /// Takes in that this worker admits `worker`'s start `incarnation` as
-    /// new to it; [`Self::keeps_lists`] stores it.
-    pub(crate) fn admitted_new(&self, worker: WorkerId, incarnation: Incarnation) {
-        let mut kept = self.storing.lock().expect("storing lock");
-        let mut admitted = self.admitted.lock().expect("admitted lock");
-        if admitted.insert(worker, incarnation) != Some(incarnation) {
-            kept.admitted = true;
-        }
-    }
-
-    /// Whether this worker admitted `worker`'s start `incarnation` as new.
-    pub(crate) fn is_new(&self, worker: WorkerId, incarnation: Incarnation) -> bool {
-        let admitted = self.admitted.lock().expect("admitted lock");
-        admitted.get(&worker) == Some(&incarnation)
     }
 
     /// Stores what worker `from`, not heard since the loss until now, named.
