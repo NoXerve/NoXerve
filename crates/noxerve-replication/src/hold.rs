@@ -1692,8 +1692,8 @@ impl HoldCandidate {
         let mut out = self.take_reply(from, signed);
         // A voter counts in reach again: an attempt that stalled for want
         // of it asks anew.
-        if self.unreleased.len() < marked && self.stalled {
-            out.extend(self.unstall());
+        if self.unreleased.len() < marked {
+            out.extend(self.counted_in_again());
         }
         out.extend(self.make_way_for_unreleased());
         out

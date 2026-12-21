@@ -60,6 +60,20 @@ impl HoldCandidate {
         self.make_way_for_unreleased()
     }
 
+    /// A voter counted out counts in reach again: a candidate whose last
+    /// attempt stalled asks anew, now if it is idle, and once its release
+    /// under way ends otherwise.
+    pub(super) fn counted_in_again(&mut self) -> Vec<Output> {
+        if !self.stalled {
+            return Vec::new();
+        }
+        if !self.is_idle() {
+            self.stalled = false;
+            return Vec::new();
+        }
+        self.unstall()
+    }
+
     /// No way took a claim to `member`: the attempt under way counts each
     /// voter that named `member` as holder, and has not said yes, out of
     /// reach, as on `member`'s word that its release found no way there.
