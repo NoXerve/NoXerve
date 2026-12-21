@@ -84,15 +84,24 @@ impl HoldCandidate {
         let Some(round) = self.attempt_round() else {
             return Vec::new();
         };
-        let out = (self.unreleased.keys())
+        let out: BTreeSet<WorkerId> = (self.unreleased.keys())
             .filter(|v| {
                 !round.yes.contains(*v) && !round.lost.contains(*v) && !self.gone.contains(*v)
             })
-            .count();
-        if out == 0 || self.reach().saturating_sub(out) >= self.config.quorum() {
+            .copied()
+            .collect();
+        if out.is_empty() || self.reach().saturating_sub(out.len()) >= self.config.quorum() {
             return Vec::new();
         }
-        self.fail_attempt(true)
+        // The pre-votes stay where they wait at a voter counted out: once
+        // that voter can grant, as when membership tells it the member it
+        // keeps the epoch for is dead, it answers, and this candidate,
+        // hearing it, asks anew.
+        let stay: BTreeSet<WorkerId> = out.intersection(&round.waits).copied().collect();
+        let mut made_way = self.fail_attempt(true);
+        made_way.retain(|o| !matches!(o, Output::Withdraw(v, _) if stay.contains(v)));
+        self.open.extend(stay);
+        made_way
     }
 
     /// A frame came from `voter`: unless it names the member whose release

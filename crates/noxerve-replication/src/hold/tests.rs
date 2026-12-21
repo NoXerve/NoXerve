@@ -1309,10 +1309,46 @@ fn a_candidate_whose_claim_finds_no_way_makes_way() {
         out.iter().any(|o| matches!(o, Output::Withdraw(2, _))),
         "{out:?}"
     );
+    // The pre-vote waiting at voter 1 stays there.
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::Withdraw(1, _))),
+        "{out:?}"
+    );
     assert!(c.is_stalled());
     assert_eq!(c.unreleased().get(&1), Some(&20));
     let out = c.voter_back(20);
     assert!(c.unreleased().is_empty());
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(1, HoldRequest::PreVote { .. }))),
+        "{out:?}"
+    );
+}
+
+/// 10's claim finds no way to 20, which voter 1 names as holder; 20 is
+/// dead, and once membership tells voter 1 so, the voter answers the
+/// pre-vote that still waits there, and 10 asks anew.
+#[test]
+fn a_candidate_that_made_way_for_a_dead_holder_asks_anew_when_its_voter_answers() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |round, refusal, e| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(e),
+    };
+    c.voters_out_of_reach([3].into());
+    c.resume();
+    c.unreachable(3, r(1));
+    c.handle(2, sign(2, 10, pre_vote(r(1), None, 2)));
+    c.handle(
+        1,
+        sign(1, 10, pre_vote(r(1), Some(Refusal::Held { holder: 20 }), 2)),
+    );
+    c.back_lost(20);
+    assert!(c.is_stalled());
+    let out = c.handle(1, sign(1, 10, pre_vote(r(1), None, 2)));
+    assert!(c.unreleased().is_empty());
+    assert!(!c.is_stalled());
     assert!(
         out.iter()
             .any(|o| matches!(o, Output::Request(1, HoldRequest::PreVote { .. }))),
