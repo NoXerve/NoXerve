@@ -33,6 +33,7 @@ use crate::credentials::Credentials;
 use crate::driver::{DialError, Driver, Running};
 use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
+use crate::mesh::starts;
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
 use crate::worker::{Admit, Decision, Founding, JoinError, Presented, Role, WorkerError};
@@ -314,7 +315,7 @@ struct Task {
     events: mpsc::UnboundedSender<Event>,
     happened: mpsc::UnboundedReceiver<Event>,
     /// The requests under way, by address, each with its number.
-    asks: BTreeMap<usize, (u64, Running<()>)>,
+    asks: BTreeMap<usize, (u64, Option<u64>, Running<()>)>,
     /// The pauses under way, by address.
     pauses: BTreeMap<usize, Running<()>>,
     links: BTreeMap<u64, Taken>,
@@ -432,7 +433,10 @@ impl Task {
     fn take(&mut self, event: Event) {
         match event {
             Event::Answer(at, number, answer) => {
-                if self.asks.get(&at).is_none_or(|(n, _)| *n != number) {
+                let Some(&(asked, by, _)) = self.asks.get(&at) else {
+                    return;
+                };
+                if asked != number {
                     return;
                 }
                 if !matches!(answer, Answer::Joining(..) | Answer::Late) {
@@ -441,7 +445,10 @@ impl Task {
                 let input = match answer {
                     Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
                     Answer::Admitted(admitted) => {
-                        self.admitted.insert(at, admitted);
+                        // One of a start before this one counts for nothing.
+                        if by == self.config.hello.incarnation {
+                            self.admitted.insert(at, admitted);
+                        }
                         join::Input::Admitted(at)
                     }
                     Answer::Refused(refused) => match self.raise(&refused) {
@@ -484,6 +491,8 @@ impl Task {
         taken.raise(self.config.driver.platform(), known)?;
         let incarnation = taken.get();
         Arc::make_mut(&mut self.config).hello.incarnation = Some(incarnation);
+        // Those of the start before count for nothing.
+        self.admitted.clear();
         let asked = |l: &Taken| matches!(l.stage, Stage::Asked(_));
         let links = self.links.iter().filter(|(_, l)| asked(l));
         for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
@@ -508,7 +517,8 @@ impl Task {
                         })
                         .await;
                     });
-                    self.asks.insert(at, (number, ask));
+                    let by = self.config.hello.incarnation;
+                    self.asks.insert(at, (number, by, ask));
                 }
                 join::Output::Drop(at) => {
                     self.asks.remove(&at);
@@ -722,8 +732,9 @@ async fn accept(
 }
 
 /// Asks the worker at `addr` to admit this one, and gives each of its
-/// answers to `answered`, up to the last. The first must come within
-/// [`ASK_TICKS`]; a worker that is joining itself gives the next when it
+/// answers to `answered`, up to the last. Without a first one within
+/// [`ASK_TICKS`], it says so ([`Answer::Late`]) and goes on waiting, until
+/// the link closes; a worker that is joining itself gives the next when it
 /// has one, however long that takes.
 async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
     let driver = &config.driver;
@@ -798,19 +809,22 @@ async fn next_answer(
                     .decide(conn.peer_id(), conn.local_peer(), &hello);
                 if let ((true, Decision::Allow), Some(incarnation)) = (decided, hello.incarnation) {
                     let worker = worker_id(&conn.peer_id());
+                    // So that it refuses an earlier start of that worker
+                    // from its first answer on (protocol.md, section 2.5).
+                    // A store that fails is tried again by the mesh.
+                    let heard =
+                        starts::hear(&config.driver, &config.starts, worker, incarnation, |_| {});
+                    // What a start that a known one passes says counts
+                    // for nothing, as the mesh refuses it.
+                    if let Err(newest) = heard {
+                        return Err(format!(
+                            "it is start {incarnation} of worker {worker}, and start {newest} is known"
+                        ));
+                    }
                     *from = Some(Start {
                         worker,
                         incarnation,
                     });
-                    // So that it refuses an earlier start of that worker
-                    // from its first answer on (protocol.md, section 2.5).
-                    if config.starts.hear(worker, incarnation) == Ok(true) {
-                        let starts = config.starts.clone();
-                        let stored = config.driver.block(move || starts.store()).await;
-                        if let Err(e) = stored.and_then(|s| s) {
-                            return Err(format!("cannot store the starts of other workers: {e}"));
-                        }
-                    }
                 }
             }
             Frame::Joining(joining) => {

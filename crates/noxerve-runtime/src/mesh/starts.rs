@@ -24,21 +24,30 @@ impl Mesh {
 
     /// Takes in that `worker` started as `incarnation`; fails with the
     /// newest start known if that is a later one.
-    pub(super) fn hear(
+    pub(crate) fn hear(
         self: &Arc<Self>,
         worker: WorkerId,
         incarnation: Incarnation,
     ) -> Result<(), Incarnation> {
-        if self.starts.hear(worker, incarnation)? && !self.driver.stopped() {
-            let (mesh, starts) = (self.clone(), self.starts.clone());
-            self.driver.spawn(async move {
-                let stored = mesh.driver.block(move || starts.store()).await;
-                if let Err(e) = stored.flatten() {
-                    mesh.fault(format!("cannot store the starts of other workers: {e}"));
-                }
-            });
+        let mesh = self.clone();
+        let fault = move |e| mesh.fault(e);
+        hear(&self.driver, &self.starts, worker, incarnation, fault)
+    }
+
+    /// Takes in these starts as [`hear`](Self::hear) does, those a start
+    /// known passes left out, and stores what the joining worker heard and
+    /// could not store.
+    pub(crate) fn hear_all(
+        self: &Arc<Self>,
+        starts: impl IntoIterator<Item = (WorkerId, Incarnation)>,
+    ) {
+        for (worker, incarnation) in starts {
+            let _ = self.hear(worker, incarnation);
         }
-        Ok(())
+        if self.starts.unstored() {
+            let mesh = self.clone();
+            store(&self.driver, &self.starts, move |e| mesh.fault(e));
+        }
     }
 
     /// The newest start known of the newcomer at the other end of `link`
@@ -113,12 +122,66 @@ impl Mesh {
     }
 }
 
+/// Takes in that `worker` started as `incarnation`, and stores what is
+/// known in the background if that is news: the mesh does so, and a
+/// joining worker of the members it asks. `fault` hears of a store that
+/// failed; the next news tries it again. Fails with the newest start known
+/// if that passes this one.
+pub(crate) fn hear(
+    driver: &Arc<Driver>,
+    starts: &Arc<KnownStarts>,
+    worker: WorkerId,
+    incarnation: Incarnation,
+    fault: impl FnOnce(String) + Send + 'static,
+) -> Result<(), Incarnation> {
+    if starts.hear(worker, incarnation)? {
+        store(driver, starts, fault);
+    }
+    Ok(())
+}
+
+/// Stores the starts known in the background, as [`hear`] asked.
+fn store(
+    driver: &Arc<Driver>,
+    starts: &Arc<KnownStarts>,
+    fault: impl FnOnce(String) + Send + 'static,
+) {
+    if driver.stopped() {
+        return;
+    }
+    let (blocking, starts) = (driver.clone(), starts.clone());
+    driver.spawn(async move {
+        let stored = blocking.block(move || starts.store()).await;
+        if let Err(e) = stored.flatten() {
+            fault(format!("cannot store the starts of other workers: {e}"));
+        }
+    });
+}
+
 #[cfg(test)]
 // The tests wait on the clock.
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use super::super::tests::{alone, alone_with, link_from, link_of_client, until};
+    use super::super::tests::{alone, alone_storing, alone_with, link_from, link_of_client, until};
     use super::*;
+
+    /// The starts that replicas here recorded the recoveries of are stored
+    /// as any heard, and so is news after them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_starts_of_recoveries_are_stored_and_so_is_later_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = || crate::storage::StoragePath::files(dir.path());
+        let starts = Arc::new(KnownStarts::open(Some(&files())).unwrap());
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let (mesh, _jobs) = alone_storing(key, BTreeMap::new(), starts);
+        mesh.hear_all([(5, 7 << 32)]);
+        assert_eq!(mesh.hear(6, 3 << 32), Ok(()));
+        until("both are stored", || {
+            KnownStarts::open(Some(&files())).unwrap().workers() == [5, 6]
+        })
+        .await;
+        mesh.leave().await;
+    }
 
     /// A start older than one this worker knows is refused at its hello,
     /// and told which one is known. One as new as that is a member.

@@ -41,7 +41,7 @@ pub(crate) mod post;
 mod ranking;
 pub(crate) mod relay;
 mod routing;
-mod starts;
+pub(crate) mod starts;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2453,6 +2453,15 @@ mod tests {
         key: Arc<PeerKey>,
         state: BTreeMap<String, noxerve_pkg::StateKind>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        alone_storing(key, state, Arc::default())
+    }
+
+    /// The same, with these starts of other workers.
+    pub(super) fn alone_storing(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        starts: Arc<KnownStarts>,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
             key: key.clone(),
             service: "org.example.starts".into(),
@@ -2475,7 +2484,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
-            starts: Arc::default(),
+            starts,
             driver: crate::driver::Driver::os(key.clone()),
         })
     }

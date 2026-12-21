@@ -303,6 +303,15 @@ impl KnownStarts {
         Ok(begins)
     }
 
+    /// Whether news is left that no write took, as after a write that
+    /// failed: the caller is then to call [`store`](Self::store).
+    pub(crate) fn unstored(&self) -> bool {
+        let mut heard = self.heard.lock().expect("starts lock");
+        let begins = self.dir.is_some() && heard.unwritten && !heard.writing;
+        heard.writing |= begins;
+        begins
+    }
+
     /// The newest start known of `worker` before its start `incarnation`.
     pub(crate) fn before(&self, worker: WorkerId, incarnation: Incarnation) -> Option<Incarnation> {
         let heard = self.heard.lock().expect("starts lock");
