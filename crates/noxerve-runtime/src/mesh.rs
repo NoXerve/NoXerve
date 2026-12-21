@@ -1410,13 +1410,13 @@ impl Mesh {
         let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
-        // The refusal goes out first: the link closes once the connection
-        // took it, or once the connection failed and will take nothing.
+        // The refusal goes out first: the link closes once the peer has
+        // it, or once the connection failed and will take nothing. A peer
+        // that takes nothing for a whole round of membership is cut.
         let link = link.clone();
-        self.driver.spawn(async move {
-            link.written().await;
-            link.conn.close().await;
-        });
+        let rounds = self.leaving.rounds.subscribe();
+        self.driver
+            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
     /// Whether the newcomer on `link` may join, and if so what it needs.

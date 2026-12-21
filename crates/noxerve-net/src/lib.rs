@@ -200,9 +200,12 @@ pub trait Connection: Send + Sync {
     /// connection. Cancel-safe: a frame is never half read.
     async fn recv(&self) -> Result<Option<Bytes>, LinkError>;
 
-    /// Closes the connection. Frames already sent are still delivered (on
-    /// QUIC, within a grace period of two seconds), then the peer's `recv`
-    /// returns `Ok(None)`. Sending after `close` fails.
+    /// Closes the connection once the peer has every frame already sent
+    /// (on QUIC, once it acknowledged them), then the peer's `recv` returns
+    /// `Ok(None)`. Sending after `close` fails. It waits as long as that
+    /// takes, also for a peer that stopped: a caller that cannot wait
+    /// races it with an event of its own, and calls
+    /// [`abort`](Self::abort) on that event.
     async fn close(&self);
 
     /// Ends the connection at once, without waiting for the peer: a send

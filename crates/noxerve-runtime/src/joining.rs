@@ -318,6 +318,9 @@ struct Task {
     admitted: Option<Admitted>,
     refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
+    /// Dropped with the task, when the door closes: a refusal still
+    /// under way is cut then.
+    open: tokio::sync::watch::Sender<()>,
 }
 
 impl Task {
@@ -360,6 +363,7 @@ impl Task {
             admitted: None,
             refusals: BTreeMap::new(),
             outcome: Some(outcome),
+            open: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -635,10 +639,19 @@ impl Task {
         if let Ok(bytes) = wire::encode(&refused) {
             let _ = l.out.try_send(bytes);
         }
+        // The link closes once the peer has the refusal, or is cut when
+        // the door closes: the peer then learns it from the link closing.
+        let mut shut = self.open.subscribe();
         self.config.driver.spawn(async move {
             drop(l.out);
-            l.writer.join().await;
-            l.conn.close().await;
+            let conn = l.conn.clone();
+            tokio::select! {
+                () = async {
+                    l.writer.join().await;
+                    conn.close().await;
+                } => {}
+                _ = shut.changed() => l.conn.abort(),
+            }
         });
     }
 

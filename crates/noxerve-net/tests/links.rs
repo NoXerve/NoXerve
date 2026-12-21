@@ -170,6 +170,27 @@ mod quic {
         super::abort_cuts_a_waiting_send(&a, &b, &loopback()).await;
     }
 
+    /// A peer whose program reads nothing still acknowledges what fit in
+    /// the credit it gave: `close` returns, and the peer then reads every
+    /// frame and the end.
+    #[tokio::test]
+    async fn close_returns_while_the_peer_reads_nothing() {
+        let a = QuicLink::new(&key()).unwrap();
+        let b = QuicLink::new(&key()).unwrap();
+        let (_listener, a_end, b_end) = pair(&a, &b, &loopback(), None).await;
+        for i in 0..32u8 {
+            within(b_end.send(Bytes::from(vec![i; 1024])))
+                .await
+                .unwrap();
+        }
+        within(b_end.close()).await;
+        for i in 0..32u8 {
+            let frame = within(a_end.recv()).await.unwrap().unwrap();
+            assert_eq!(frame, vec![i; 1024]);
+        }
+        assert!(within(a_end.recv()).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn frames_both_ways_over_ipv6() {
         let (ka, kb) = (key(), key());

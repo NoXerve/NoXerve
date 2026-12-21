@@ -181,22 +181,6 @@ impl Mesh {
         }
     }
 
-    /// Ends once a whole round of membership passes in which `link` wrote
-    /// no frame.
-    async fn stalls(&self, link: &Link) {
-        let mut rounds = self.leaving.rounds.subscribe();
-        // The round that begins next is the first whole one.
-        let _ = rounds.changed().await;
-        let mut seen = link.queues.written.load(Ordering::Relaxed);
-        while rounds.changed().await.is_ok() {
-            let now = link.queues.written.load(Ordering::Relaxed);
-            if now == seen {
-                return;
-            }
-            seen = now;
-        }
-    }
-
     /// Whether membership declared member `id` dead or gone.
     fn has_verdict(&self, id: WorkerId) -> bool {
         let status = self.with_membership(|m| m.status(id)).flatten();
@@ -242,12 +226,12 @@ impl Mesh {
             self.oversized.close();
             links.values().cloned().collect()
         };
-        // Each link closes once its connection took every frame queued on
-        // it, or once it closed. A peer that has left too still reads
-        // (see `Mesh::adopt`), so two that leave at once do not wait for
-        // each other. No verdict comes any more, and a start that a later
-        // one passed answers no probe: a link to a member declared dead or
-        // gone is cut at once, and one that writes no frame for a whole
+        // Each link closes once the peer has every frame queued on it, or
+        // once it closed. A peer that has left too still reads (see
+        // `Mesh::adopt`), so two that leave at once do not wait for each
+        // other. No verdict comes any more, and a start that a later one
+        // passed answers no probe: a link to a member declared dead or
+        // gone is cut at once, and one that makes no progress for a whole
         // round of membership is cut then.
         let closing: Vec<_> = (links.iter().cloned())
             .map(|link| {
@@ -257,10 +241,7 @@ impl Mesh {
                         link.conn.abort();
                         return;
                     }
-                    tokio::select! {
-                        () = link.written() => link.conn.close().await,
-                        () = mesh.stalls(&link) => link.conn.abort(),
-                    }
+                    link.close_or_cut(mesh.leaving.rounds.subscribe()).await;
                 })
             })
             .collect();
@@ -320,6 +301,35 @@ impl Link {
         };
         if self.out.send(mark).is_ok() {
             let _ = taken.await;
+        }
+    }
+
+    /// Closes the link once the peer has every frame queued on it, or
+    /// cuts it once a whole round of membership passes, counted on
+    /// `rounds`, in which it wrote no frame. A live peer acknowledges what
+    /// it was sent well within a round, whether its program reads or not;
+    /// one that reads slowly still takes a frame in every round.
+    pub(super) async fn close_or_cut(&self, rounds: tokio::sync::watch::Receiver<u64>) {
+        tokio::select! {
+            () = async {
+                self.written().await;
+                self.conn.close().await;
+            } => {}
+            () = self.stalls(rounds) => self.conn.abort(),
+        }
+    }
+
+    /// Ends once a whole round passes in which this link wrote no frame.
+    async fn stalls(&self, mut rounds: tokio::sync::watch::Receiver<u64>) {
+        // The round that begins next is the first whole one.
+        let _ = rounds.changed().await;
+        let mut seen = self.queues.written.load(Ordering::Relaxed);
+        while rounds.changed().await.is_ok() {
+            let now = self.queues.written.load(Ordering::Relaxed);
+            if now == seen {
+                return;
+            }
+            seen = now;
         }
     }
 }
@@ -489,5 +499,7 @@ pub(crate) fn lost(mesh: &Arc<Mesh>, link: u64) {
     }
 }
 
+#[cfg(test)]
+mod quic_tests;
 #[cfg(test)]
 mod tests;
