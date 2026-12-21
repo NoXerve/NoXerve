@@ -153,8 +153,9 @@ fn no_join_and_loss_miss_a_write_if_worker_3_ranks_last() {
 }
 
 /// One share of the search of a loss while another worker is down, as
-/// `NOXERVE_SHARE` says: the share and how many there are, as `0/4`. Every
-/// share passing is the search passing.
+/// `NOXERVE_SHARE` says: the share and how many there are, as `0/4`
+/// ([`Share`]). Shares that together take every loss passing is the search
+/// passing.
 #[test]
 #[ignore = "millions of states"]
 fn no_loss_misses_a_write_while_another_worker_is_down_in_a_share() {
