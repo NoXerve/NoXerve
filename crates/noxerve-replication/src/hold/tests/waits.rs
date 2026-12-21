@@ -896,21 +896,15 @@ fn a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_mo
     assert!(c.made_way_at().is_empty());
 }
 
-/// 20 waits at a voter where 30 comes to hold, and is told; 30 releases,
-/// 10 holds and hands the hold to 30 again under a newer epoch. 20, which
-/// ranks before 30, is told again: 30 may keep that epoch there for a
-/// handover while it waits elsewhere, and only 20's claim makes it let go.
+/// 10 waits at a voter where 9 holds, and is told so; 9 releases, the
+/// voter names 10, and 9, which ranks before it, comes to hold there again
+/// under a newer epoch. 10 hears of it again: a member that holds again
+/// may keep that epoch there for a handover while it waits elsewhere, and
+/// only a claim makes it let go. Each holding is told once, not each
+/// holder.
 #[test]
 fn a_waiter_hears_of_a_holder_again_under_each_epoch() {
     let mut v = held(None);
-    ask(&mut v, &[20]);
-    let handover = |round, epoch, successor| HoldRequest::Release {
-        round: r(round),
-        token: token(epoch),
-        successor: Some(lifetime(successor)),
-        version: 0,
-    };
-    v.handle(9, &handover(2, 1, 30));
     let told = |v: &mut HoldVoter| {
         let mut told = Vec::new();
         while let Some((to, reply)) = v.due() {
@@ -918,26 +912,21 @@ fn a_waiter_hears_of_a_holder_again_under_each_epoch() {
         }
         told
     };
-    assert_eq!(told(&mut v), [(20, Some(Refusal::Held { holder: 30 }))]);
+    ask(&mut v, &[10]);
+    assert_eq!(told(&mut v), [], "its own answer named 9");
     let release = HoldRequest::Release {
-        round: r(3),
-        token: token(2),
+        round: r(2),
+        token: token(1),
         successor: None,
         version: 0,
     };
-    v.handle(30, &release);
-    assert_eq!(told(&mut v), [(20, None)], "20 is named");
-    v.withdraw(20, r(1));
-    let again = pre_vote(6);
-    let reply = v.vote(20, &again).reply;
-    v.take_pre_vote(20, 0, &again, &reply);
-    v.handle(10, &grant(4, 3));
-    assert_eq!(v.holding().map(|h| h.worker), Some(10));
-    told(&mut v);
-    v.handle(10, &handover(5, 3, 30));
-    assert_eq!(v.holding().map(|h| h.worker), Some(30));
-    assert!(
-        told(&mut v).contains(&(20, Some(Refusal::Held { holder: 30 }))),
-        "told again under epoch 4"
+    v.handle(9, &release);
+    assert_eq!(told(&mut v), [(10, None)], "10 is named");
+    v.handle(9, &grant(3, 2));
+    assert_eq!(v.holding().map(|h| h.worker), Some(9));
+    assert_eq!(
+        told(&mut v),
+        [(10, Some(Refusal::Held { holder: 9 }))],
+        "told again under epoch 2"
     );
 }
