@@ -3339,3 +3339,37 @@ mod composite {
         }
     }
 }
+
+/// 10 waits at voters 1 and 2, as voter 3 is out of its reach. Voter 2
+/// names 20 as holder of epoch 2, and 20 hears that 10 is back; 20 lets go
+/// and voter 2 says yes. Voter 1 then names 20 at epoch 2 too: it took a
+/// handover of that epoch after 20's release came, and keeps it until it
+/// hears the release again. 20 hears once more that 10 is back.
+#[test]
+fn a_candidate_tells_a_holder_again_when_a_voter_keeps_an_epoch_it_let_go() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |refusal, e| HoldReply::PreVote {
+        round: r(1),
+        refusal,
+        highest: token(e),
+    };
+    let held = Some(Refusal::Held { holder: 20 });
+    let backs = |out: &[Output]| {
+        (out.iter())
+            .filter(|o| matches!(o, Output::Peer(20, PeerMessage::Back { claims: true, .. })))
+            .count()
+    };
+    c.voters_out_of_reach([3].into());
+    c.resume();
+    c.unreachable(3, r(1));
+    let out = c.handle(2, sign(2, 10, pre_vote(held, 2)));
+    assert_eq!(backs(&out), 1, "{out:?}");
+    assert_eq!(backs(&c.handle(2, sign(2, 10, pre_vote(None, 2)))), 0);
+    let out = c.handle(1, sign(1, 10, pre_vote(held, 2)));
+    assert_eq!(backs(&out), 1, "told again: {out:?}");
+    assert_eq!(
+        backs(&c.handle(1, sign(1, 10, pre_vote(held, 2)))),
+        0,
+        "once"
+    );
+}
