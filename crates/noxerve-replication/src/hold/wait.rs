@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::{GroupSalt, View, WorkerId, place};
 
-use super::{HoldReply, HoldRequest, HoldVoter, Refusal, RoundId, VoterDurable};
+use super::{HoldReply, HoldRequest, HoldVoter, Refusal, RoundId, Stamp, VoterDurable};
 
 /// The waiting pre-votes of one voter, and the member it named.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,11 +47,13 @@ pub(super) struct Waiting {
     /// version of that pre-vote, until that one or another holds, it goes,
     /// or it asks again.
     named: Option<(WorkerId, RoundId, u64)>,
-    /// The holder that waiters were last told of.
-    told: Option<WorkerId>,
-    /// The holder that the waiters which rank before it were told of, and
-    /// those told: each once.
-    heard: Option<(WorkerId, BTreeSet<WorkerId>)>,
+    /// The holding that waiters were last told of: the holder, and the
+    /// epoch it holds.
+    told: Option<(WorkerId, Stamp)>,
+    /// The holding that the waiters which rank before its holder were told
+    /// of, and those told: each once per holding, as a holder that comes
+    /// to hold again under a newer epoch may keep an epoch there anew.
+    heard: Option<((WorkerId, Stamp), BTreeSet<WorkerId>)>,
     /// A waiter that a handover made the holder: it is told so.
     handed: Option<WorkerId>,
     /// The link that each candidate's kept pre-vote came on: it waits, or
@@ -109,7 +111,7 @@ impl Waiting {
                 // comes late waits for nothing.
                 self.named = None;
                 self.let_go(n, round);
-                self.told = Some(holder);
+                self.told = Some((holder, durable.highest));
             }
             Some((n, round, version))
                 if !durable.released && (durable.holder != before.holder || before.released) =>
@@ -125,7 +127,7 @@ impl Waiting {
     }
 
     /// The waiters told that `holder` holds: none yet if it is new.
-    fn heard(&mut self, holder: WorkerId) -> &mut BTreeSet<WorkerId> {
+    fn heard(&mut self, holder: (WorkerId, Stamp)) -> &mut BTreeSet<WorkerId> {
         if self.heard.as_ref().is_none_or(|&(h, _)| h != holder) {
             self.heard = Some((holder, BTreeSet::new()));
         }
@@ -307,8 +309,9 @@ impl HoldVoter {
             } => {
                 self.waiting.open.insert(from, (round, version));
                 if self.holding().map(|h| h.worker) == Some(*holder) {
-                    self.waiting.told = Some(*holder);
-                    self.waiting.heard(*holder).insert(from);
+                    let holding = (*holder, self.durable.highest);
+                    self.waiting.told = Some(holding);
+                    self.waiting.heard(holding).insert(from);
                 }
             }
             // A yes names it. A member named before it, which ranks after
@@ -529,17 +532,18 @@ impl HoldVoter {
     fn retell(&mut self) -> Option<(WorkerId, HoldReply)> {
         let holder = self.holding()?.worker;
         let open: Vec<WorkerId> = self.waiting.open.keys().copied().collect();
-        let heard = self.waiting.heard(holder).clone();
+        let holding = (holder, self.durable.highest);
+        let heard = self.waiting.heard(holding).clone();
         let before: Vec<WorkerId> = (open.iter().copied())
             .filter(|&w| !heard.contains(&w) && self.ranks_before(w, holder))
             .collect();
         let best = match before.is_empty() {
             false => self.waiting.best(before),
             true => {
-                if self.waiting.told == Some(holder) {
+                if self.waiting.told == Some(holding) {
                     return None;
                 }
-                self.waiting.told = Some(holder);
+                self.waiting.told = Some(holding);
                 let best = self.waiting.best(open);
                 if heard.contains(&best) {
                     return None;
@@ -547,7 +551,7 @@ impl HoldVoter {
                 best
             }
         };
-        self.waiting.heard(holder).insert(best);
+        self.waiting.heard(holding).insert(best);
         let (round, _) = self.waiting.open[&best];
         let reply = HoldReply::PreVote {
             round,

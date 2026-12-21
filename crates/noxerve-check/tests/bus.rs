@@ -104,6 +104,13 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         20_000,
     ),
     (
+        "tells-a-holder-once",
+        "a voter told a waiter of a holder once, and not again when that member came to hold there under a newer epoch",
+        "told",
+        &[],
+        20_000,
+    ),
+    (
         "tells-waiters-no-holder",
         "a voter told no waiter that a member holds there",
         "told",

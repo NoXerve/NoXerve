@@ -374,6 +374,15 @@ PLANTS = {
             "                    && self.check(from, version).is_ok()",
         )
     ],
+    "tells-a-holder-once": [
+        (
+            WAIT,
+            "        if self.heard.as_ref().is_none_or(|&(h, _)| h != holder) {",
+            "        if self.heard.as_ref().is_none_or(|&(h, _)| {\n"
+            f"            h != holder && !({on('tells-a-holder-once')} && h.0 == holder.0)\n"
+            "        }) {",
+        )
+    ],
     "tells-a-holder-to-the-best-alone": [
         (
             WAIT,
@@ -503,6 +512,7 @@ MODELS = {
     "withdrawn-pre-vote-waits": "waits_model",
     "retries-at-once": "waits_model",
     "grants-past-a-naming": "waits_model",
+    "tells-a-holder-once": "waits_model",
     "tells-a-holder-to-the-best-alone": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
@@ -544,6 +554,7 @@ TESTS = {
     "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
     "retries-at-once": "hold::tests::waits::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "grants-past-a-naming": "hold::tests::waits::a_voter_that_names_a_member_grants_only_that_one",
+    "tells-a-holder-once": "hold::tests::waits::a_waiter_hears_of_a_holder_again_under_each_epoch",
     "tells-a-holder-to-the-best-alone": "hold::tests::waits::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
     "tells-waiters-no-holder": "hold::tests::waits::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
@@ -581,6 +592,7 @@ SEEDED = [
     "lets-a-replaced-naming-go",
     "tells-a-holder-to-the-best-alone",
     "tells-waiters-no-holder",
+    "tells-a-holder-once",
 ]
 
 SWITCH = '''

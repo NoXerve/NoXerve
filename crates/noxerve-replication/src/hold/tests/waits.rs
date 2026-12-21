@@ -895,3 +895,49 @@ fn a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_mo
     assert!(asks(&out), "voter 1 said more: {out:?}");
     assert!(c.made_way_at().is_empty());
 }
+
+/// 20 waits at a voter where 30 comes to hold, and is told; 30 releases,
+/// 10 holds and hands the hold to 30 again under a newer epoch. 20, which
+/// ranks before 30, is told again: 30 may keep that epoch there for a
+/// handover while it waits elsewhere, and only 20's claim makes it let go.
+#[test]
+fn a_waiter_hears_of_a_holder_again_under_each_epoch() {
+    let mut v = held(None);
+    ask(&mut v, &[20]);
+    let handover = |round, epoch, successor| HoldRequest::Release {
+        round: r(round),
+        token: token(epoch),
+        successor: Some(lifetime(successor)),
+        version: 0,
+    };
+    v.handle(9, &handover(2, 1, 30));
+    let told = |v: &mut HoldVoter| {
+        let mut told = Vec::new();
+        while let Some((to, reply)) = v.due() {
+            told.push((to, refusal(&reply)));
+        }
+        told
+    };
+    assert_eq!(told(&mut v), [(20, Some(Refusal::Held { holder: 30 }))]);
+    let release = HoldRequest::Release {
+        round: r(3),
+        token: token(2),
+        successor: None,
+        version: 0,
+    };
+    v.handle(30, &release);
+    assert_eq!(told(&mut v), [(20, None)], "20 is named");
+    v.withdraw(20, r(1));
+    let again = pre_vote(6);
+    let reply = v.vote(20, &again).reply;
+    v.take_pre_vote(20, 0, &again, &reply);
+    v.handle(10, &grant(4, 3));
+    assert_eq!(v.holding().map(|h| h.worker), Some(10));
+    told(&mut v);
+    v.handle(10, &handover(5, 3, 30));
+    assert_eq!(v.holding().map(|h| h.worker), Some(30));
+    assert!(
+        told(&mut v).contains(&(20, Some(Refusal::Held { holder: 30 }))),
+        "told again under epoch 4"
+    );
+}

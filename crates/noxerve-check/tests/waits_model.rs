@@ -456,6 +456,15 @@ fn a_late_no_way_report_keeps_the_voter_in_reach() {
     holds(&reopened(), &[REOPENED]);
 }
 
+/// The graph where a voter told a waiter of a holder once, and not again
+/// when that member came to hold there under a newer epoch: 20 and 30
+/// reach voter 2, 10 voter 3, and voter 1 each through the others.
+fn told_again() -> WaitsModel {
+    let mut m = WaitsModel::new(&[(10, &[3]), (20, &[2]), (30, &[2])]);
+    m.links.extend([(1, 2), (1, 3)]);
+    m
+}
+
 /// Two voters dead from the start, so that the quorum is every voter that
 /// lives: 30 reaches every voter, 20 voter 1 alone, and 10 voter 2 alone,
 /// and each of 10 and 20 reaches the others through 30. The graph whose
@@ -845,6 +854,7 @@ fn a_planted_bug_is_found() {
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
         "retries-at-once" => (duel(), BOUNDED),
         "grants-past-a-naming" => (duel(), BOUNDED),
+        "tells-a-holder-once" => (told_again(), TOLD),
         "tells-a-holder-to-the-best-alone" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),
