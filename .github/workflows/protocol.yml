@@ -57,6 +57,9 @@ on:
       waits_commits:
         description: Run the waits checks on the crates of each of these commits instead, to see which change made their searches large
         default: ""
+      waits_old:
+        description: With waits_commits, add seeded walks cut at 2,000 messages to each commit's model first (.github/waits-old.py); run them as waits_checks=old_walks
+        default: ""
 
 concurrency:
   group: protocol-${{ github.ref }}-${{ inputs.only }}
@@ -132,6 +135,7 @@ jobs:
           WAITS_COUNTS: ${{ inputs.waits_counts }}
           WAITS_PLANTS: ${{ inputs.waits_plants }}
           WAITS_COMMITS: ${{ inputs.waits_commits }}
+          WAITS_OLD: ${{ inputs.waits_old }}
           WAITS_TRACE: ${{ inputs.waits_trace }}
           WAITS_CUT: ${{ inputs.waits_cut }}
         # One check at a time: each takes the runner's cores and much of its
@@ -144,9 +148,11 @@ jobs:
           planted=$(tr ' ' '\n' <<< "${WAITS_PLANTS:-}" | grep -vx 'none' | tr '\n' ' ' || true)
           [[ -z ${planted// } ]] || python3 crates/noxerve-check/plants.py --plant $planted
           cargo test --release --locked -p noxerve-check --test waits_model --no-run
+          cp .github/waits-old.py "$RUNNER_TEMP/waits-old.py"
           for commit in ${WAITS_COMMITS:-}; do
             git fetch -q --depth=1 origin "$commit"
             git checkout FETCH_HEAD -- crates Cargo.lock Cargo.toml
+            [[ -z ${WAITS_OLD:-} ]] || python3 "$RUNNER_TEMP/waits-old.py"
             echo "crates of: $commit"
             cargo test -q --release --locked -p noxerve-check --test waits_model --no-run 2>&1 | tail -3
             for check in $WAITS_CHECKS; do
