@@ -122,15 +122,8 @@ fn finds(rules: Rules) {
 fn no_loss_during_a_join_misses_a_write_in_a_share() {
     let said = std::env::var("NOXERVE_SHARE").expect("a share");
     let (last, share) = said.split_once(' ').expect("a rank and a share");
-    let (index, of) = share.split_once('/').expect("a share of so many");
-    let number = |s: &str| s.parse::<u8>().expect("a number");
     let rank = RANKS[usize::from(last != "1")];
-    let share = Share {
-        index: number(index),
-        of: number(of),
-    };
-    // A share past the last searches nothing, and passes.
-    assert!(share.index < share.of, "{said}: no such share");
+    let share = self::share(share);
     assert!(
         matches!(last, "1" | "3"),
         "{said}: the worker ranked last is 1 or 3"
@@ -159,10 +152,31 @@ fn no_join_and_loss_miss_a_write_if_worker_3_ranks_last() {
     every_state(JOIN, RANKS[1]);
 }
 
+/// One share of the search of a loss while another worker is down, as
+/// `NOXERVE_SHARE` says: the share and how many there are, as `0/4`. Every
+/// share passing is the search passing.
 #[test]
 #[ignore = "millions of states"]
-fn no_loss_misses_a_write_while_another_worker_is_down() {
-    every_state(SILENT, RANKS[0]);
+fn no_loss_misses_a_write_while_another_worker_is_down_in_a_share() {
+    let said = std::env::var("NOXERVE_SHARE").expect("a share");
+    let share = share(&said);
+    let found = search_share(RANKS[0], SILENT, 100_000_000, share);
+    eprintln!("{share:?}: {} states, {} ended", found.states, found.ended);
+    assert!(!found.cut, "{} states", found.states);
+    assert!(found.wrong.is_none(), "{:?}", found.wrong);
+}
+
+/// A share as `NOXERVE_SHARE` gives it, `index/of`.
+fn share(said: &str) -> Share {
+    let (index, of) = said.split_once('/').expect("a share of so many");
+    let number = |s: &str| s.parse::<u8>().expect("a number");
+    let share = Share {
+        index: number(index),
+        of: number(of),
+    };
+    // A share past the last searches nothing, and passes.
+    assert!(share.index < share.of, "{said}: no such share");
+    share
 }
 
 #[test]
