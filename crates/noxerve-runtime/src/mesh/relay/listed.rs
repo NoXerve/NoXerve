@@ -1,0 +1,57 @@
+//! Listed paths: a worker that can link to none of the members its
+//! destination lists still reaches it through one it links to.
+
+use super::tests::{Member, all_see, keys, pooled, start, until, whoami};
+use super::*;
+
+/// S links only to X; T links only to V1, V2 and V3, which it lists, and
+/// which S cannot link to; X links to S and to all three. Three tries of the
+/// members T lists miss; the path S, X, V, T is listed, and the first
+/// stream takes it. T opens no relayed link itself, so the link is the
+/// one S opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_listed() {
+    let [ks, kx, k1, k2, k3, kt] = keys();
+    let (s, t) = (ks.peer_id(), kt.peer_id());
+    for other in [t, k1.peer_id(), k2.peer_id(), k3.peer_id()] {
+        forbid_direct(s, other);
+    }
+    forbid_direct(kx.peer_id(), t);
+    set_hop_limit(t, 0);
+    let x = start(kx, None).await;
+    let v1 = start(k1, Some(&x.worker)).await;
+    let v2 = start(k2, Some(&x.worker)).await;
+    let v3 = start(k3, Some(&x.worker)).await;
+    let t = start(kt, Some(&v1.worker)).await;
+    let mut listed = [v1.worker.id(), v2.worker.id(), v3.worker.id()];
+    listed.sort_unstable();
+    let knows = |m: &Member| {
+        let mut via = m.worker.mesh().member_via(t.worker.id());
+        via.sort_unstable();
+        via == listed
+    };
+    // S joins once X knows what T lists, and learns it with the list X
+    // sends it.
+    until("x knows the three members t lists", async || knows(&x)).await;
+    let s = start(ks, Some(&x.worker)).await;
+    all_see(&[&s, &x, &v1, &v2, &v3, &t]).await;
+    assert!(knows(&s), "s does not know the three members t lists");
+    let mesh = s.worker.mesh();
+    // A link S opened while T listed fewer counts for nothing.
+    if let Some(early) = pooled(&s, &t) {
+        early.conn.close().await;
+        until("the early link is gone", async || {
+            pooled(&s, &t).is_none_or(|l| l.is_closed())
+        })
+        .await;
+    }
+
+    let got = whoami(&s, &t).await;
+    assert_eq!(got.ok(), Some(Value::Int(t.worker.id() as i64)));
+    let link = pooled(&s, &t).expect("a pooled link to t");
+    assert!(link.relayed && link.opened);
+    assert_eq!(link.via, Some(x.worker.id()));
+    for m in [t, v3, v2, v1, x, s] {
+        m.worker.shutdown().await;
+    }
+}

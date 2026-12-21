@@ -1516,6 +1516,9 @@ impl Drop for StreamEnd {
 }
 
 #[cfg(test)]
+mod listed;
+
+#[cfg(test)]
 // The tests act as programs do: they start tasks and wait on the clock.
 #[allow(clippy::disallowed_methods)]
 mod tests {
@@ -1578,12 +1581,12 @@ mod tests {
             })
     }
 
-    struct Member {
-        worker: Worker,
+    pub(super) struct Member {
+        pub(super) worker: Worker,
         counts: Arc<Counts>,
     }
 
-    async fn start(key: PeerKey, join: Option<&Worker>) -> Member {
+    pub(super) async fn start(key: PeerKey, join: Option<&Worker>) -> Member {
         start_with(key, join, RelayLimits::default()).await
     }
 
@@ -1620,11 +1623,11 @@ mod tests {
         }
     }
 
-    fn keys<const N: usize>() -> [PeerKey; N] {
+    pub(super) fn keys<const N: usize>() -> [PeerKey; N] {
         std::array::from_fn(|_| PeerKey::generate().unwrap())
     }
 
-    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    pub(super) async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
         for _ in 0..300 {
             if done().await {
                 return;
@@ -1634,21 +1637,21 @@ mod tests {
         panic!("timed out waiting until {what}");
     }
 
-    async fn all_see(members: &[&Member]) {
+    pub(super) async fn all_see(members: &[&Member]) {
         let n = members.len();
         for m in members {
             sees(&m.worker, |seen| seen == n).await;
         }
     }
 
-    async fn whoami(from: &Member, to: &Member) -> Result<Value, Failure> {
+    pub(super) async fn whoami(from: &Member, to: &Member) -> Result<Value, Failure> {
         from.worker
             .call(to.worker.id(), "t.whoami", vec![], vec![])
             .await
             .map(|r| r.value)
     }
 
-    fn pooled(from: &Member, to: &Member) -> Option<Arc<Link>> {
+    pub(super) fn pooled(from: &Member, to: &Member) -> Option<Arc<Link>> {
         from.worker
             .mesh()
             .pool
