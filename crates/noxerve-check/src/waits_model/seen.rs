@@ -44,7 +44,7 @@ impl Count {
 #[derive(Debug, Default)]
 pub struct Seen {
     /// States in which the members had sent more than their allowance
-    /// ([`WaitsModel::allowance`]):
+    /// ([`super::WaitsModel::allowance`]):
     /// the search goes no further from them, so a check that has any is
     /// incomplete.
     pub over: AtomicUsize,

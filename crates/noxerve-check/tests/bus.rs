@@ -11,53 +11,89 @@ use noxerve_check::Mutant;
 use noxerve_check::bus::{self, Bus, Params};
 
 /// Bugs that the bus once found and still finds: the name of each in
-/// `plants.py`, what it was, seeds that found it, and how many seeds from
-/// [`PLANTED_FROM`] on must find it. CI plants each bug and requires one
+/// `plants.py`, what it was, the start of the failure it must cause (empty
+/// for any), seeds that found it, and how many seeds from [`PLANTED_FROM`]
+/// on must find it. CI plants each bug and requires one
 /// of that range to find it ([`a_planted_bug_is_found`]): a change that
 /// moves the runs cannot make a bug blind unseen, and one rarer than its
 /// range fails the job. The stored seeds are evidence only, and run on
 /// every change unplanted, where they have to pass.
-const ONCE: &[(&str, &str, &[u64], u64)] = &[
+const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
     (
         "ignores-claims",
         "an epoch counter operation starved while others kept starting new ones",
+        "",
         &[100016, 100025, 100043, 100052],
         1_000,
     ),
     (
         "ballot-without-operation",
         "two operations of one worker stored two epochs under one ballot",
+        "",
         &[100000, 100012, 100024, 100029],
         1_000,
     ),
     (
         "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
+        "",
         &[100370, 100797, 101190, 101323],
         5_000,
     ),
     (
         "tells-no-heard-member",
         "a waiting candidate's back to the member voters named was lost before healing, and nobody sent it again",
+        "",
         &[20807053763, 103796],
         20_000,
     ),
     (
         "keeps-an-asked-epoch",
         "an attempt that failed never released the epoch it asked for, and voters kept it for a member that no longer asked",
+        "",
         &[101044, 114002],
         20_000,
     ),
     (
         "asks-past-a-kept-epoch",
         "a successor behind the version of its lost handover never asked for the epoch the voters kept for it",
+        "",
         &[100299, 101303, 102358, 103658],
         10_000,
     ),
     (
         "releases-a-claimed-epoch",
         "a member that claimed the hold voided the handover it awaited",
+        "",
         &[114085],
+        20_000,
+    ),
+    (
+        "keeps-a-behind-waiter-silent",
+        "a free voter that named another left a better-ranked waiter that asked under an older version waiting, unanswered",
+        "waiting",
+        &[],
+        20_000,
+    ),
+    (
+        "drops-a-newer-pre-vote-on-a-grant",
+        "a late grant of an older attempt dropped the newer pre-vote that waited at the voter, unanswered",
+        "waiting",
+        &[],
+        20_000,
+    ),
+    (
+        "drops-any-pre-vote-on-a-close",
+        "the close of an older link dropped a pre-vote that came on the next one, unanswered",
+        "waiting",
+        &[],
+        20_000,
+    ),
+    (
+        "lets-a-replaced-naming-go",
+        "a member named that a better one took the place of asked again, and its pre-vote was dropped as answered while the voter told it to wait",
+        "waiting",
+        &[],
         20_000,
     ),
 ];
@@ -70,7 +106,7 @@ const MISSED_GRANT: &[u64] = &[15, 17, 35, 58];
 #[test]
 fn seeds_pass() {
     let seeds: Vec<u64> = (ONCE.iter())
-        .flat_map(|&(_, _, seeds, _)| seeds.iter().copied())
+        .flat_map(|&(_, _, _, seeds, _)| seeds.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
@@ -158,9 +194,13 @@ const PLANTED_FROM: u64 = 100_000;
 #[ignore = "needs the bugs of plants.py in the code"]
 fn a_planted_bug_is_found() {
     let name = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
-    let finds = |seed| bus::run(Params::for_seed(seed), seed).err();
     let bug = ONCE.iter().find(|(n, ..)| *n == name);
-    let &(_, what, stored, within) = bug.expect("a bug with seeds in ONCE");
+    let &(_, what, law, stored, within) = bug.expect("a bug with seeds in ONCE");
+    let finds = |seed| {
+        bus::run(Params::for_seed(seed), seed)
+            .err()
+            .filter(|e| e.starts_with(law))
+    };
     let range = PLANTED_FROM..PLANTED_FROM + within;
     let next = AtomicU64::new(range.start);
     let found = Mutex::new(None);

@@ -41,10 +41,13 @@
 //!   [`WaitsModel::lates`] times.
 //! - **Links that open again.** The link from a candidate to a voter its
 //!   request reached may close and open again, up to
-//!   [`WaitsModel::reopens`] times: the candidate hears that the voter is
-//!   back ([`HoldCandidate::voter_back`]), and only then that no way took
-//!   that request ([`HoldCandidate::unreachable`]), a report that comes
-//!   late.
+//!   [`WaitsModel::reopens`] times: the candidate hears that the link
+//!   closed ([`HoldCandidate::link_closed`]), then that the voter is back
+//!   ([`HoldCandidate::voter_back`]), and only then that no way took that
+//!   request ([`HoldCandidate::unreachable`]), a report that comes late.
+//!   The voter takes in the close of that link, by its id, at any moment
+//!   after, also after what the next link carried
+//!   ([`HoldVoter::link_closed`]).
 //! - **Late grants.** The link that carries a candidate's grant to a voter
 //!   may close with it, up to [`WaitsModel::delays`] times: the candidate
 //!   hears that no way took it, and the grant still comes to the voter
@@ -69,6 +72,9 @@
 //!   word that its release found no way there (`unreleased`), or as its
 //!   own claim found no way to the holder that voter named, only until the
 //!   voter answers it without naming that member as holder;
+//! - always: a candidate believes its pre-vote waits at a voter only while
+//!   the voter keeps it, waiting or named, or what the voter said of it
+//!   last made it wait no more ([`World::waits_kept`]);
 //! - always: no two candidates hold at once;
 //! - always: a voter names nobody while another member holds there;
 //! - always: a voter names only a candidate that asked to wait, never one
@@ -221,6 +227,17 @@ pub struct World {
     /// A voter's naming moved from one member straight to another that
     /// does not rank before it, while its newest epoch stayed the same.
     pub named_worse: bool,
+    /// The id of the link from each candidate to each voter, by candidate
+    /// and voter, once it opened again: 0 at first. Kept only when links
+    /// may open again.
+    link: BTreeMap<(WorkerId, WorkerId), u8>,
+    /// Links that closed, by candidate, voter and id, whose close the voter
+    /// has not taken in yet: it may come after what the next link carried.
+    closes: BTreeSet<(WorkerId, WorkerId, u8)>,
+    /// What each voter said last of a pre-vote to each candidate, by voter
+    /// and candidate: its round, and whether the answer makes the
+    /// candidate wait there.
+    said: BTreeMap<(WorkerId, WorkerId), (RoundId, bool)>,
 }
 
 impl World {
@@ -295,6 +312,10 @@ pub enum Action {
     /// The candidate hears that the voter is back, over the link that
     /// opened again for a grant that came late or after a missed release.
     Reopened(WorkerId, WorkerId),
+    /// The voter takes in that the link from the candidate with this id
+    /// closed, at any moment after it did, also after what the next link
+    /// carried.
+    Closed(WorkerId, WorkerId, u8),
 }
 
 /// The model: which links are up, and how many heartbeats come.
@@ -446,6 +467,7 @@ impl WaitsModel {
             if let Some(c) = Self::index(to) {
                 w.second[c] = w.second[c].saturating_add(1);
             }
+            say(w, id, to, &reply);
             let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
             send(w, id, to, Msg::Reply(signed));
         }
@@ -482,11 +504,13 @@ impl WaitsModel {
                 if self.reopens > 0 {
                     w.reached.insert((from, to), request.round());
                 }
+                let link = u64::from(w.link.get(&(from, to)).copied().unwrap_or_default());
                 let voter = &mut w.voters[v];
                 voter.lifetime(from, 1);
                 // The voter sees a path from a member exactly where one
                 // reaches it: the model's links never change.
-                let reply = voter.handle_on(from, 0, &request, |m| self.reaches(m, to));
+                let reply = voter.handle_on(from, link, &request, |m| self.reaches(m, to));
+                say(w, to, from, &reply);
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
                 send(w, to, from, Msg::Reply(signed));
                 self.due(w, v);
@@ -559,6 +583,15 @@ impl WaitsModel {
     }
 }
 
+/// Takes in what voter `voter` says to `candidate`: of a pre-vote, its
+/// round, and whether the answer makes the candidate wait there.
+fn say(w: &mut World, voter: WorkerId, candidate: WorkerId, reply: &HoldReply) {
+    if let &HoldReply::PreVote { round, refusal, .. } = reply {
+        let waits = matches!(refusal, Some(Refusal::Held { holder }) if holder != candidate);
+        w.said.insert((voter, candidate), (round, waits));
+    }
+}
+
 /// Sends `msg` from `from` to `to`, after what that link carries already.
 fn send(w: &mut World, from: WorkerId, to: WorkerId, msg: Msg) {
     w.sent += 1;
@@ -624,6 +657,7 @@ impl World {
             + 2 * usize::from(self.delays)
             + 2 * self.delayed.len()
             + self.opened.len()
+            + self.closes.len()
             + self.older.len()
             + (VOTERS.len() - self.knows.len())
             + beats
@@ -667,6 +701,9 @@ impl Model for WaitsModel {
             came_delayed: false,
             late_pre_vote: false,
             named_worse: false,
+            link: BTreeMap::new(),
+            closes: BTreeSet::new(),
+            said: BTreeMap::new(),
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -744,6 +781,7 @@ impl WaitsModel {
         }
         actions.extend(w.delayed.keys().map(|&(c, v)| Action::Arrive(c, v)));
         actions.extend(w.opened.iter().map(|&(c, v)| Action::Reopened(c, v)));
+        actions.extend(w.closes.iter().map(|&(c, v, id)| Action::Closed(c, v, id)));
     }
 
     fn step(&self, before: &World, action: Action) -> Option<World> {
@@ -812,10 +850,21 @@ impl WaitsModel {
                 let round = *w.reached.get(&(from, to))?;
                 w.reopens -= 1;
                 w.reopened = true;
+                // The voter takes in the close later, at any moment.
+                let id = w.link.entry((from, to)).or_default();
+                w.closes.insert((from, to, *id));
+                *id += 1;
                 let c = Self::index(from)?;
-                let mut out = w.candidates[c].voter_back(to);
+                let mut out = w.candidates[c].link_closed(to);
+                out.extend(w.candidates[c].voter_back(to));
                 out.extend(w.candidates[c].unreachable(to, round));
                 Self::outputs(&mut w, c, out);
+            }
+            Action::Closed(from, to, id) => {
+                w.closes.remove(&(from, to, id)).then_some(())?;
+                let v = VOTERS.iter().position(|&v| v == to)?;
+                w.voters[v].link_closed(from, u64::from(id));
+                self.due(&mut w, v);
             }
             Action::Delay(from, to) => {
                 let queue = w.links.get_mut(&(from, to))?;

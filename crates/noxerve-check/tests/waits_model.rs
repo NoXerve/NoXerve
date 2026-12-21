@@ -53,6 +53,8 @@ const DELAYED: &str = "a grant comes late";
 const WITHDRAWN: &str = "no pre-vote goes out of a round withdrawn at its voter";
 const SEEN: &str = "no voter keeps an epoch for a candidate that does not reach it";
 const BETTER: &str = "a voter's naming moves only to a better-ranked member within an epoch";
+const WAITING: &str =
+    "a candidate waits at a voter only while the voter keeps its pre-vote or told it otherwise";
 const UNRELEASED: &str =
     "a voter counts out of reach on a report only until the candidate hears from it otherwise";
 
@@ -152,6 +154,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             true => HasDiscoveries::AnyOf(
                 [
                     HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
+                    WAITING,
                 ]
                 .into(),
             ),
@@ -192,7 +195,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             &m,
             &c,
             &[
-                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
+                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER, WAITING,
             ],
         );
         return;
@@ -208,6 +211,7 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         c,
         &[
             HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
+            WAITING,
         ],
     );
 }
@@ -362,7 +366,7 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
 /// the stall of the planted bug resolves. With `NOXERVE_WAITS=all` (the
 /// protocol checks).
 ///
-/// Its search is too large to end on every run (#183): every run samples
+/// Its search is too large to end on every run: every run samples
 /// it by seeded random walks, which find bugs but pass nothing, and the
 /// nightly run searches it in full within a limit, and says "incomplete"
 /// with its count of states when it stops there ([`sampled`]). Until a
@@ -397,7 +401,7 @@ fn probing() -> WaitsModel {
 /// 10 reaches voters 1 and 2, and 20 voters 2 and 3: when both win a
 /// voter's yes and race for the grant, the one that loses asks again.
 ///
-/// Its search is too large to end on every run (#183): every run samples
+/// Its search is too large to end on every run: every run samples
 /// it by seeded random walks, which find bugs but pass nothing, and the
 /// nightly run searches it in full within a limit, and says "incomplete"
 /// with its count of states when it stops there ([`sampled`]). Until a
@@ -463,7 +467,7 @@ fn reopened() -> WaitsModel {
 /// may have told already of an older epoch. 10 and 20 reach every voter;
 /// 30 none, and never asks.
 ///
-/// Its search is too large to end on every run (#183): every run samples
+/// Its search is too large to end on every run: every run samples
 /// it by seeded random walks, which find bugs but pass nothing, and the
 /// nightly run searches it in full within a limit, and says "incomplete"
 /// with its count of states when it stops there ([`sampled`]). Until a
@@ -487,7 +491,7 @@ fn delayed() -> WaitsModel {
 /// may then make way for the other, once per turn, and never more. With
 /// `NOXERVE_WAITS=all` (the protocol checks).
 ///
-/// Its search is too large to end on every run (#183): every run samples
+/// Its search is too large to end on every run: every run samples
 /// it by seeded random walks, which find bugs but pass nothing, and the
 /// nightly run searches it in full within a limit, and says "incomplete"
 /// with its count of states when it stops there ([`sampled`]). Until a
@@ -523,7 +527,7 @@ fn one_pattern() {
 /// stops at the limit, such as 10 and 20 both reaching voters 1 and 2,
 /// says "incomplete" with its count of states and is sampled by random
 /// walks of `WAITS_PATTERN_WALK` states, 2,000,000 by default: until its
-/// search ends, it is a sample, never a pass (#183). `WAITS_PATTERN_BUDGETS`
+/// search ends, it is a sample, never a pass. `WAITS_PATTERN_BUDGETS`
 /// gives every graph budgets of faults, such as `misses=1,delays=1`.
 /// `WAITS_PATTERN_SHARD=i/n` checks only every `n`th graph from the `i`th,
 /// counted from 0, so that CI checks them in `n` jobs at once. Each graph
@@ -662,7 +666,7 @@ fn least_renaming(bits: u16) -> u16 {
 /// releases it again, and a candidate holds. With `NOXERVE_WAITS=all`
 /// (the protocol checks).
 ///
-/// Its search is too large to end on every run (#183): every run samples
+/// Its search is too large to end on every run: every run samples
 /// it by seeded random walks, which find bugs but pass nothing, and the
 /// nightly run searches it in full within a limit, and says "incomplete"
 /// with its count of states when it stops there ([`sampled`]). Until a
@@ -773,7 +777,18 @@ fn missed_without_a_path() -> WaitsModel {
 ///   better-ranked one waits there, and where the quorum is every voter
 ///   that lives, each waits on a voter that names the other;
 /// - `names-a-worse-waiter`: a voter names a worse-ranked waiter in place
-///   of the member it names.
+///   of the member it names;
+/// - `drops-a-newer-pre-vote-on-a-grant`: a grant of an older attempt that
+///   comes late drops the newer pre-vote that waits at the voter, and the
+///   candidate waits there for nothing;
+/// - `drops-any-pre-vote-on-a-close`: the voter takes in the close of a
+///   link after a pre-vote that came on the next one, drops that one, and
+///   the candidate waits there for nothing.
+///
+/// Two plants of the same kind are for the bus and their unit tests alone:
+/// `keeps-a-behind-waiter-silent` needs a voter whose state version moves,
+/// and `lets-a-replaced-naming-go` a yes that a closing link loses, and the
+/// model has neither.
 ///
 /// The model does not find `answers-no-later-claim` (rule 11: a
 /// candidate tells a later-ranked member once more when that member
@@ -811,6 +826,8 @@ fn a_planted_bug_is_found() {
         "waits-for-a-better-claim" => (missed_through_a_relay(), HOLDER),
         "keeps-a-worse-naming" => (live_quorum(), HOLDER),
         "names-a-worse-waiter" => (live_quorum(), BETTER),
+        "drops-a-newer-pre-vote-on-a-grant" => (delayed(), WAITING),
+        "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),

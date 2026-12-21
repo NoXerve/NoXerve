@@ -57,6 +57,10 @@ impl WaitsModel {
                 "a voter's naming moves only to a better-ranked member within an epoch",
                 |_, w: &World| !w.named_worse,
             ),
+            Property::always(
+                "a candidate waits at a voter only while the voter keeps its pre-vote or told it otherwise",
+                |_, w: &World| w.waits_kept(),
+            ),
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1
             }),
@@ -104,5 +108,28 @@ impl WaitsModel {
                 w.made_way & (1 << 5) != 0 && w.made_way & (1 << 7) != 0
             }),
         ]
+    }
+}
+
+impl World {
+    /// The waiting law: if a candidate believes that its pre-vote of round
+    /// `r` waits at voter `v`, then `v` keeps that pre-vote, waiting or
+    /// named, or the last that `v` said of it was no refusal that makes it
+    /// wait. What the voter said may still be on its way: the candidate is
+    /// told either way. (The model's candidates hear of a link that closes
+    /// at once.)
+    pub fn waits_kept(&self) -> bool {
+        (CANDIDATES.iter().zip(&self.candidates)).all(|(&c, cand)| {
+            let Some((round, waits)) = cand.waits_at() else {
+                return true;
+            };
+            waits.iter().all(|&v| {
+                let Some(i) = VOTERS.iter().position(|&x| x == v) else {
+                    return true;
+                };
+                self.voters[i].kept_round(c) == Some(round)
+                    || self.said.get(&(v, c)) != Some(&(round, true))
+            })
+        })
     }
 }

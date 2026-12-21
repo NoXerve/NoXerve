@@ -459,6 +459,8 @@ MODELS = {
     "waits-for-a-better-claim": "waits_model",
     "keeps-a-worse-naming": "waits_model",
     "names-a-worse-waiter": "waits_model",
+    "drops-a-newer-pre-vote-on-a-grant": "waits_model",
+    "drops-any-pre-vote-on-a-close": "waits_model",
     "probe-kept-waiting": "waits_model",
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
@@ -529,6 +531,10 @@ SEEDED = [
     "keeps-an-asked-epoch",
     "asks-past-a-kept-epoch",
     "releases-a-claimed-epoch",
+    "keeps-a-behind-waiter-silent",
+    "drops-a-newer-pre-vote-on-a-grant",
+    "drops-any-pre-vote-on-a-close",
+    "lets-a-replaced-naming-go",
 ]
 
 SWITCH = '''
