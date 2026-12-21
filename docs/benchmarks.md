@@ -313,6 +313,18 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 <!-- end -->
 
+How many frames the hold costs once the loss is known depends on the draws of the seed, after a crash and after a power loss alike: in some runs the hold passes through several holders before it settles, while the waiting workers ask the voters again and again. After a power loss, each run asks:
+
+| Frames of the hold after the loss is known, after a power loss | single runs | median | mean |
+|---|---|---|---|
+| 30 workers, seeds 1 to 5 | 12, 40, 28, 47, 13 | 28 | 28 |
+| 300 workers, seeds 1 to 3 | 108, 39, 66 | 66 | 71 |
+| 300 workers, seeds 1 to 3, before a joining start waited for its earlier requests | 21, 54, 21 | 21 | 32 |
+| 30 workers, seeds 1 to 25, before a joining start waited for its earlier requests | 9 of 25 pass through several holders | 23 | 29.4 |
+| 30 workers, seeds 1 to 25, since | 6 of 25 | 21 | 22.0 |
+
+So that count is held as a known excess, as after a crash: a change to holds shows as a shift of this spread, not as one draw.
+
 The loss is known once a majority of the hold's voters has dropped the holder from its view, since only then may they grant the hold to another worker. The frames of the hold are those of its voters and of the workers that wait for it. The announcement tells every worker who holds now, so it grows with the group and stands apart. Membership's own messages are not in the table but in what an idle worker sends.
 
 ### Instructions
