@@ -207,11 +207,10 @@ pub trait Connection: Send + Sync {
 
     /// Ends the connection at once, without waiting for the peer: a send
     /// that waits for room fails, frames the peer has not taken yet may be
-    /// lost, and both ends' `recv` end. For a peer that takes no frame,
-    /// where [`close`](Self::close) would wait. By default it does
-    /// nothing: a connection whose sends never wait for the peer needs no
-    /// more.
-    fn abort(&self) {}
+    /// lost, and both ends' `recv` end. For a link with nothing left to
+    /// deliver, and for a peer that takes no frame, where
+    /// [`close`](Self::close) would wait.
+    fn abort(&self);
 
     /// The operating-system identity of the process at the other end, as
     /// the kernel reported it when the connection was set up: only on links

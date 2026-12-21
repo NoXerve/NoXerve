@@ -635,7 +635,7 @@ impl Mesh {
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
                         Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
-                            m.driver.spawn(async move { conn.close().await });
+                            conn.abort();
                         }
                         Ok(conn) => {
                             m.adopt(conn);
@@ -920,7 +920,7 @@ impl Mesh {
             if self.is_over() {
                 drop(links);
                 link.shut();
-                self.driver.spawn(async move { conn.close().await });
+                conn.abort();
                 return link;
             }
             links.insert(id, link.clone());
@@ -1037,7 +1037,7 @@ impl Mesh {
         let limit = self.driver.after(DIAL_TICKS);
         let conn = match self.driver.dial(&parsed).await {
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
-                conn.close().await;
+                conn.abort();
                 self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: no direct link")));
             }
@@ -1086,8 +1086,7 @@ impl Mesh {
             ),
             Err(_) => Failure::new(FailureKind::Timeout, "the peer did not say hello"),
         };
-        let conn = link.conn.clone();
-        self.driver.spawn(async move { conn.close().await });
+        link.conn.abort();
         Err(failure)
     }
 
@@ -1129,7 +1128,7 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
-                        self.driver.spawn(async move { link.conn.close().await });
+                        link.conn.abort();
                     }
                 }
                 view::Output::Event(e) => self.events.emit(e),
@@ -1210,8 +1209,7 @@ impl Mesh {
                     self.superseded(newest);
                 }
                 link.shut();
-                let conn = link.conn.clone();
-                self.driver.spawn(async move { conn.close().await });
+                link.conn.abort();
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => {
@@ -1501,7 +1499,7 @@ impl Mesh {
             .cloned()
             .collect();
         for other in earlier {
-            self.driver.spawn(async move { other.conn.close().await });
+            other.conn.abort();
         }
         let fits = self.list_fits(link.worker);
         // Every member's answer, so the newcomer's join ends: it starts no
@@ -2272,7 +2270,7 @@ async fn write_loop(
         // link: one that takes no frame is not left open.
         if !frame.bytes.is_empty() {
             if conn.send(frame.bytes).await.is_err() {
-                conn.close().await;
+                conn.abort();
                 break;
             }
             queues.written.fetch_add(1, Ordering::Relaxed);
@@ -2321,6 +2319,7 @@ mod tests {
             std::future::pending().await
         }
         async fn close(&self) {}
+        fn abort(&self) {}
     }
 
     #[tokio::test]
@@ -2445,6 +2444,9 @@ mod tests {
             }
         }
         async fn close(&self) {
+            self.abort();
+        }
+        fn abort(&self) {
             self.closed.store(true, Ordering::Relaxed);
             self.closing.notify_one();
         }
@@ -2590,6 +2592,9 @@ mod tests {
             }
             async fn close(&self) {
                 self.0.close().await
+            }
+            fn abort(&self) {
+                self.0.abort();
             }
         }
         mesh.adopt(Box::new(Shared(fed.clone())));

@@ -759,7 +759,8 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
             .unwrap_or_else(Answer::None);
     }
     answered(answer);
-    conn.close().await;
+    // The peer read every frame sent here: it answered them.
+    conn.abort();
 }
 
 /// The next answer on a link this worker asked on. `from` is the start at
@@ -842,6 +843,10 @@ impl Connection for Replayed {
 
     async fn close(&self) {
         self.conn.close().await;
+    }
+
+    fn abort(&self) {
+        self.conn.abort();
     }
 
     fn local_peer(&self) -> Option<LocalPeer> {
