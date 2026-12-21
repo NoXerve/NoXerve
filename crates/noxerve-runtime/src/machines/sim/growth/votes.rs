@@ -10,6 +10,7 @@ use noxerve_placement::WorkerId;
 
 use super::super::{Bus, Event};
 use super::{HOLD, Plant, placed, ranked};
+use crate::machines::pins::Pins;
 use crate::machines::{Input, pins};
 
 /// The voters that refused a first set, and the last set one of them named
@@ -755,6 +756,21 @@ impl Bus {
             }
         }
         grown.sort_unstable();
+        // A voter pinned to a first set of another lineage answers `look`
+        // with its set, which the mover knows in use from then on.
+        let other = |m: &WorkerId| {
+            let x = &self.workers[m];
+            let first = x.chosen.as_ref().filter(|_| x.vote.from.is_none() && x.up);
+            let other = first.filter(|own| !Pins::on_lineage(own, &set));
+            other
+                .filter(|_| self.plant != Plant::MovesIntoAHeldName)
+                .cloned()
+        };
+        let named: Vec<_> = grown.iter().filter_map(|m| Some((other(m)?, *m))).collect();
+        let w = self.workers.get_mut(&id).expect("a worker");
+        for (own, m) in &named {
+            w.vote.named_by.entry(own.clone()).or_default().insert(*m);
+        }
         let on = |m: &&WorkerId| {
             let x = &self.workers[*m];
             x.up && x.chosen.as_ref() == Some(&set)
@@ -763,6 +779,7 @@ impl Bus {
             let x = &self.workers[*m];
             x.up && !x.pins().is_catching_up()
         };
+        let ready = |m: &&WorkerId| ready(m) && named.iter().all(|(_, n)| n != *m);
         let frozen = set.iter().filter(on).count() > set.len() / 2;
         if !frozen || grown.iter().filter(ready).count() <= grown.len() / 2 {
             return;

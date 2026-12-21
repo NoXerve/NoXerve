@@ -2447,7 +2447,15 @@ impl HoldRt {
             HoldMessage::Voters { set, asked, placed } => {
                 // What the voter placed over, this worker places over too.
                 mesh.state.learn(mesh, &placed);
-                self.adopt(mesh, &mut self.lock(), from, set, &asked);
+                let mut st = self.lock();
+                let looked = st
+                    .mover
+                    .as_ref()
+                    .is_some_and(|m| m.from() == asked && m.to().contains(&from));
+                match looked {
+                    true => self.look_refused(mesh, &mut st, from, set),
+                    false => self.adopt(mesh, &mut st, from, set, &asked),
+                }
             }
             HoldMessage::Moved(chain) => {
                 if let Some(chain) = chain_from_wire(chain) {
@@ -2767,6 +2775,26 @@ impl HoldRt {
                 return;
             }
             let looks = matches!(request, MoveRequest::Look { .. });
+            // Pinned to a first set of another lineage, it takes no part,
+            // and names its set: the mover knows one more set in use.
+            if let MoveRequest::Look { from: set } = &request
+                && let Some(pin) = rt.desk.looks_elsewhere(set)
+            {
+                let asked = set.clone();
+                match from == rt.me {
+                    true => rt.look_refused(&mesh, &mut rt.lock(), rt.me, pin),
+                    false => {
+                        let placed = Vec::new();
+                        let message = HoldMessage::Voters {
+                            set: pin,
+                            asked,
+                            placed,
+                        };
+                        rt.send(&mesh, from, message);
+                    }
+                }
+                return;
+            }
             if let MoveRequest::Look { from: set } = &request {
                 rt.waits(from, |w| w.look = Some(request.clone()));
                 if rt.lost_pin() {
