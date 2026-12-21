@@ -115,13 +115,12 @@ jobs:
         # out of memory loses the log of the whole job.
         run: |
           failed=0
+          # Each plant is on only under its name in NOXERVE_PLANTED.
+          planted=$(tr ' ' '\n' <<< "${WAITS_PLANTS:-}" | grep -vx 'none' | tr '\n' ' ' || true)
+          [[ -z ${planted// } ]] || python3 crates/noxerve-check/plants.py --plant $planted
+          cargo test --release --locked -p noxerve-check --test waits_model --no-run
           for plant in ${WAITS_PLANTS:-none}; do
-            if [[ $plant != none ]]; then
-              git checkout -- crates
-              python3 crates/noxerve-check/plants.py --plant "$plant"
-              echo "planted: $plant"
-            fi
-            cargo test --release --locked -p noxerve-check --test waits_model --no-run
+            if [[ $plant == none ]]; then unset NOXERVE_PLANTED; else export NOXERVE_PLANTED=$plant; fi
             for check in forgetting_withdrawn_rounds_changes_no_answer \
                 candidates_that_cannot_win_make_way a_probe_waits_for_nothing \
                 a_late_pre_vote_takes_no_newer_ones_place a_late_no_way_report_keeps_the_voter_in_reach \
