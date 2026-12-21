@@ -25,10 +25,11 @@ impl HoldCandidate {
 
     /// The release round of `token` found no way to `voter`: each member
     /// that told this one, by a `back` with `claims`, that voters name it
-    /// as holder, and so may wait on them, hears that `voter` keeps `token`
-    /// for this one still ([`PeerMessage::Unreleased`]).
+    /// as holder at that epoch or an older one, and so may wait on them,
+    /// hears that `voter` keeps `token` for this one still
+    /// ([`PeerMessage::Unreleased`]).
     pub(super) fn tell_unreleased(&self, token: Stamp, voter: WorkerId) -> Vec<Output> {
-        (self.told.iter())
+        (self.claimers.iter())
             .filter(|&&m| m != self.id)
             .map(|&m| Output::Peer(m, PeerMessage::Unreleased { token, voter }))
             .collect()
@@ -38,12 +39,8 @@ impl HoldCandidate {
     /// way to `voter`: the voter keeps that epoch for this member, and
     /// gives nobody else the hold until the release reaches it. The
     /// members that claimed its hold hear so once, as while the release
-    /// goes on, unless membership says the voter is out of this member's
-    /// reach: dead or cut off from the group, it is out of theirs too, and
-    /// a group of hundreds is not told of a crashed voter by each member
-    /// whose release it missed. The request goes again once the voter is
-    /// back ([`Self::voter_back`]), as every request lost with its link
-    /// does.
+    /// goes on, and the request goes again once the voter is back
+    /// ([`Self::voter_back`]), as every request lost with its link does.
     pub(super) fn ended_release_unreachable(
         &mut self,
         voter: WorkerId,
@@ -51,7 +48,7 @@ impl HoldCandidate {
     ) -> Vec<Output> {
         match self.last_release {
             Some((r, token)) if r == round && self.config.voters.binary_search(&voter).is_ok() => {
-                match self.lost_releases.insert(voter) && !self.gone.contains(&voter) {
+                match self.lost_releases.insert(voter) {
                     true => self.tell_unreleased(token, voter),
                     false => Vec::new(),
                 }

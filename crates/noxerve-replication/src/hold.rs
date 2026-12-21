@@ -1147,8 +1147,16 @@ pub struct HoldCandidate {
     /// them, until this candidate hears from them again.
     unreleased: BTreeMap<WorkerId, WorkerId>,
     /// Members that told this one, by a `back` with `claims`, that voters
-    /// name it as holder: they hear if its release finds no way to one.
-    told: BTreeSet<WorkerId>,
+    /// name it as holder, each with the newest epoch it said a voter keeps
+    /// for this one: the first release of that epoch takes them as its
+    /// claimers.
+    told: BTreeMap<WorkerId, Stamp>,
+    /// The members that claimed the epoch of the last release without a
+    /// successor, or a voter keeps no newer one for this member by their
+    /// word: they hear if that release finds no way to a voter. Each
+    /// `back` with `claims` so makes at most one release's claimers, and
+    /// what they hear grows with the voters, not with every release.
+    claimers: BTreeSet<WorkerId>,
     /// The round and the epoch of its last release without a successor.
     last_release: Option<(RoundId, Stamp)>,
     /// Voters that the request of that release found no way to after a
@@ -1217,7 +1225,8 @@ impl HoldCandidate {
             kept_for: BTreeSet::new(),
             lost_backs: BTreeSet::new(),
             unreleased: BTreeMap::new(),
-            told: BTreeSet::new(),
+            told: BTreeMap::new(),
+            claimers: BTreeSet::new(),
             last_release: None,
             lost_releases: BTreeSet::new(),
             wish: Wish::Hold,
@@ -1531,6 +1540,11 @@ impl HoldCandidate {
         if successor.is_none() {
             self.last_release = Some((round.id, token));
             self.lost_releases.clear();
+            let (covered, newer): (BTreeMap<_, _>, _) = std::mem::take(&mut self.told)
+                .into_iter()
+                .partition(|&(_, claimed)| claimed <= token);
+            self.told = newer;
+            self.claimers = covered.into_keys().collect();
         }
         self.state = State::Releasing {
             round,
@@ -2241,7 +2255,15 @@ impl HoldCandidate {
                     return Vec::new();
                 }
                 if claims {
-                    self.told.insert(from);
+                    match self.last_release {
+                        Some((_, released)) if token <= released => {
+                            self.claimers.insert(from);
+                        }
+                        _ => {
+                            let claimed = self.told.entry(from).or_insert(token);
+                            *claimed = (*claimed).max(token);
+                        }
+                    }
                 }
                 self.highest = self.highest.max(token);
                 let mine = self.release_token(token);
