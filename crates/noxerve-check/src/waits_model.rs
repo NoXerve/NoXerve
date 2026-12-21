@@ -15,8 +15,12 @@
 //!   carry it ([`WaitsModel::reaches`]). A request that no way takes
 //!   arrives nowhere, and the candidate's links say so
 //!   ([`HoldCandidate::unreachable`]); a `back` that no way takes is
-//!   lost. Membership has told each candidate which voters are out of its
-//!   reach ([`HoldCandidate::voters_out_of_reach`]).
+//!   lost, and its sender hears so ([`HoldCandidate::back_lost`]).
+//!   Membership has told each candidate which voters are out of its
+//!   reach ([`HoldCandidate::voters_out_of_reach`]). The model is
+//!   optimistic about relays: it counts every path within two relays,
+//!   while the runtime tries a few relays at each step, in an order that
+//!   may miss one that links to the destination.
 //! - **Time.** There is none. Each link carries its messages in order, and
 //!   the next message of any link may arrive next. A voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
 //!   that changed it. Membership's heartbeat comes to each candidate
@@ -73,7 +77,7 @@
 //! takes the withdrawal rule away: a candidate asks and waits whatever its
 //! reach, and never withdraws. One that reaches too few voters to win then
 //! keeps the voters it reaches naming it, and with 10 reaching only voter
-//! 1, 20 only voter 2, and 30 voters 2 and 3, nobody ever has a quorum.
+//! 1, and 20 and 30 voters 1 and 2, nobody ever has a quorum.
 //! The bug `names-past-a-grant` keeps a voter naming a member after
 //! another member came to hold there. The bug `makes-way-only-for-fresh`
 //! makes a waiting candidate ignore a better-ranked claim on an epoch it
