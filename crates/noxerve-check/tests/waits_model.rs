@@ -114,7 +114,22 @@ fn walk(m: &WaitsModel, seed: u64) {
     if let Some(cut) = std::env::var("WAITS_CUT").ok().filter(|v| !v.is_empty()) {
         m.cut = cut.parse().expect("WAITS_CUT is a number");
     }
-    let c = (m.clone().checker().threads(threads()))
+    // A walk that measures keeps the path of its longest run.
+    let longest = Arc::new(Mutex::new(None::<Path<World, _>>));
+    let mut checker = m.clone().checker().threads(threads());
+    if m.cut > BOUND {
+        let keep = longest.clone();
+        checker = checker.visitor(move |p: Path<World, _>| {
+            let mut keep = keep.lock().unwrap();
+            if keep
+                .as_ref()
+                .is_none_or(|k| k.last_state().sent < p.last_state().sent)
+            {
+                *keep = Some(p);
+            }
+        });
+    }
+    let c = checker
         .target_state_count(walk_states())
         .target_max_depth(10 * m.cut as usize)
         .finish_when(match m.cut > BOUND {
@@ -136,9 +151,19 @@ fn walk(m: &WaitsModel, seed: u64) {
     );
     if m.cut > BOUND {
         eprintln!("measured only: runs went up to {most} messages");
-        for name in [HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN] {
-            assert!(c.discovery(name).is_none(), "{name}");
+        if let Some(p) = longest.lock().unwrap().take()
+            && std::env::var("WAITS_TRACE").is_ok_and(|v| !v.is_empty())
+        {
+            eprintln!("LONGEST: {most} messages");
+            for (state, action) in p.into_vec() {
+                eprintln!(
+                    "{}STATE {}\nACTION {action:?}",
+                    state.in_flight(),
+                    state.summary()
+                );
+            }
         }
+        failures_of(&m, &c, &[HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN]);
         return;
     }
     failures(&m, &c);
@@ -147,11 +172,25 @@ fn walk(m: &WaitsModel, seed: u64) {
 
 /// Fails on the counterexample of any property that must always hold.
 fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
-    for name in [HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN] {
+    failures_of(
+        m,
+        c,
+        &[HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN],
+    );
+}
+
+/// Fails on the counterexample of any of `names`; with `WAITS_TRACE`, it
+/// shows each step of it first.
+fn failures_of(m: &WaitsModel, c: &impl Checker<WaitsModel>, names: &[&'static str]) {
+    for &name in names {
         if let Some(path) = c.discovery(name) {
             if std::env::var("WAITS_TRACE").is_ok_and(|v| !v.is_empty()) {
                 for (state, action) in path.clone().into_vec() {
-                    eprintln!("{}ACTION {action:?}", state.in_flight());
+                    eprintln!(
+                        "{}STATE {}\nACTION {action:?}",
+                        state.in_flight(),
+                        state.summary()
+                    );
                 }
             }
             panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());

@@ -211,6 +211,24 @@ impl Count {
 }
 
 impl World {
+    /// Who holds in its own eyes, with the epoch, and what each voter keeps
+    /// and names, on one line.
+    pub fn summary(&self) -> String {
+        let holds: Vec<_> = (CANDIDATES.iter().zip(&self.candidates))
+            .filter_map(|(&c, cand)| Some((c, cand.holding()?.epoch)))
+            .collect();
+        let voters: Vec<_> = (VOTERS.iter().zip(&self.voters))
+            .map(|(&v, voter)| {
+                let kept = voter.holding().map(|h| h.worker);
+                (v, kept, voter.named())
+            })
+            .collect();
+        format!(
+            "holds {holds:?}; voters (keeps, names) {voters:?}; sent {}",
+            self.sent
+        )
+    }
+
     /// What is in flight, one message a line.
     pub fn in_flight(&self) -> String {
         let mut out = String::new();
