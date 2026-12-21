@@ -48,10 +48,7 @@ impl Mesh {
         let start = link.incarnation().unwrap_or_default();
         let before = self.starts.before(link.worker, start);
         before.or_else(|| {
-            // A start admitted as new stays new, though its admission put
-            // its worker in the universe.
-            let new = self.starts.is_new(link.worker, start);
-            let seen = !new && self.pins(|p| p.has_seen(link.worker));
+            let seen = self.pins(|p| p.has_seen(link.worker));
             seen.then_some(0)
         })
     }

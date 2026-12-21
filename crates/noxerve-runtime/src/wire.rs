@@ -280,8 +280,8 @@ pub enum RefusedReason {
     /// Every member would refuse: for the credential or detail, another
     /// service, package or version, or a list of members no frame carries.
     Denied,
-    /// The receiver cannot tell the group: it is not in a group yet, it
-    /// has left, or it cannot store that it admits the sender.
+    /// The receiver cannot tell the group: it is not in a group yet, or it
+    /// has left.
     NotAnnounced,
     /// The receiver knows a later start of the sender's worker id.
     Superseded,
