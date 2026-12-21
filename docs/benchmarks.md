@@ -406,7 +406,7 @@ Workers start 50 ms apart, each through up to three that started before it. The 
 
 <!-- end -->
 
-The rounds until the group is quiet depend on the draws of the seed. Over 25 seeds at 30 workers they run from 20 to 31, median 28; over 10 seeds at 300 workers, from 247 to 280, median 265. A shift of a few rounds in the count of the seeds above is not a change in cost.
+The rounds from the moment every worker sees every other until the group is quiet (the last row above, and the measure "a group forms: rounds after whole" below) depend on the draws of the seed. Over 25 seeds at 30 workers they run from 20 to 31, median 28; over 10 seeds at 300 workers, from 247 to 280, median 265. A shift of a few rounds in the count of the seeds above is not a change in cost.
 
 ### Wake-ups
 

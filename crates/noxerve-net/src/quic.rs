@@ -73,6 +73,11 @@ pub(crate) const SERVER_NAME: &str = "noxerve.invalid";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `close` waits for the peer to acknowledge the last frames.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a connection lives without a packet from its peer: the end of
+/// every wait for a peer that stopped answering (protocol.md, section
+/// 4.2.1). Set here, not left to quinn's default.
+const IDLE_TIMEOUT_MS: u32 = 30_000;
 /// QUIC application error codes.
 const CLOSE_NORMAL: u32 = 0;
 const CLOSE_PROTOCOL: u32 = 1;
@@ -117,6 +122,7 @@ impl QuicLink {
             let mut transport = TransportConfig::default();
             transport
                 .keep_alive_interval(Some(Duration::from_secs(10)))
+                .max_idle_timeout(Some(VarInt::from_u32(IDLE_TIMEOUT_MS).into()))
                 .max_concurrent_bidi_streams(VarInt::from_u32(bidi))
                 .max_concurrent_uni_streams(VarInt::from_u32(0));
             Arc::new(transport)
