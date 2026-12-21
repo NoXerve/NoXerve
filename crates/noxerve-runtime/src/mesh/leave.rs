@@ -225,8 +225,9 @@ impl Mesh {
         // (see `Mesh::adopt`), so two that leave at once do not wait for
         // each other. A link to a member declared dead or gone is not
         // waited for: its peer may take no frame again.
-        let closing: Vec<_> = (links.iter().cloned())
+        let closing: Vec<_> = (links.iter())
             .filter(|link| !(link.is_member() && self.has_verdict(link.worker)))
+            .cloned()
             .map(|link| {
                 self.driver.run(async move {
                     link.written().await;
