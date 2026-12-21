@@ -405,6 +405,7 @@ fn a_cut_splits_no_set() {
 #[test]
 #[ignore = "millions of states"]
 fn no_worker_down_splits_a_set_but_in_item_26_in_seed_20808() {
+    let mut other = Vec::new();
     for rank in RANKS {
         let found = walks(&World::new(), rank, IN_TURN, 20_808, 8_000_000);
         let way = found.split.expect("the split of that night");
@@ -412,8 +413,19 @@ fn no_worker_down_splits_a_set_but_in_item_26_in_seed_20808() {
         for step in way.clone() {
             w = w.take(step, rank, IN_TURN).reduced(IN_TURN);
         }
-        let used: BTreeSet<_> = w.up.values().filter_map(|n| n.used.clone()).collect();
-        eprintln!("{rank:?}: {used:?}, picked {:?}", w.picks.0);
-        assert!(w.item_26(), "{rank:?}: {way:#?}");
+        let used: BTreeMap<_, _> = w.up.iter().map(|(id, n)| (id, n.used.clone())).collect();
+        let way: Vec<_> = way
+            .into_iter()
+            .filter(|s| !matches!(s, Step::Deliver(..)))
+            .collect();
+        eprintln!(
+            "{rank:?}: used {used:?}, picked {:?}, item 26 {}, steps {way:?}",
+            w.picks.0,
+            w.item_26()
+        );
+        if !w.item_26() {
+            other.push(rank);
+        }
     }
+    assert!(other.is_empty(), "{other:?}");
 }

@@ -172,6 +172,7 @@ impl<T> std::hash::Hash for Aside<T> {
 /// A set a worker picked to ask for.
 #[derive(Clone, Debug)]
 struct Picked {
+    by: WorkerId,
     set: Vec<WorkerId>,
     /// It placed the set, over a universe without a worker that was
     /// admitted by then.
@@ -577,7 +578,12 @@ impl World {
                 let blind = known.is_none() && !admitted;
                 let set = known.unwrap_or_else(|| placed(rank, &n.pins.base(&[])));
                 n.asking = Some((set.clone(), BTreeSet::new()));
-                w.picks.0.push(Picked { set, blind, away });
+                w.picks.0.push(Picked {
+                    by: id,
+                    set,
+                    blind,
+                    away,
+                });
             }
             Step::Grant { to, member } => {
                 let (set, _) = w.up[&to].asking.clone().expect("a set it asks for");
