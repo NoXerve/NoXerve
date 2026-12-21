@@ -42,6 +42,9 @@ on:
       waits_plants:
         description: Run the waits checks once with each of these plants, to see which rule makes their searches large
         default: ""
+      waits_commits:
+        description: Run the waits checks on the crates of each of these commits instead, to see which change made their searches large
+        default: ""
 
 concurrency:
   group: protocol-${{ github.ref }}-${{ inputs.only }}
@@ -109,6 +112,7 @@ jobs:
           WAITS_MOST: ${{ inputs.waits_most }}
           WAITS_COUNTS: ${{ inputs.waits_counts }}
           WAITS_PLANTS: ${{ inputs.waits_plants }}
+          WAITS_COMMITS: ${{ inputs.waits_commits }}
         # One check at a time: each takes the runner's cores and much of its
         # memory. Each runs under a memory limit and a time limit, so that
         # one that grows too large ends alone and its log stays: a runner
@@ -119,6 +123,22 @@ jobs:
           planted=$(tr ' ' '\n' <<< "${WAITS_PLANTS:-}" | grep -vx 'none' | tr '\n' ' ' || true)
           [[ -z ${planted// } ]] || python3 crates/noxerve-check/plants.py --plant $planted
           cargo test --release --locked -p noxerve-check --test waits_model --no-run
+          for commit in ${WAITS_COMMITS:-}; do
+            git fetch -q --depth=1 origin "$commit"
+            git checkout FETCH_HEAD -- crates Cargo.lock Cargo.toml
+            echo "crates of: $commit"
+            cargo test -q --release --locked -p noxerve-check --test waits_model --no-run 2>&1 | tail -3
+            for check in $WAITS_CHECKS; do
+              echo "::group::$check ($commit)"
+              start=$(date +%s)
+              (ulimit -v 12000000
+               timeout "${WAITS_LIMIT:-15m}" cargo test -q --release --locked -p noxerve-check --test waits_model -- \
+                 --exact "$check" --nocapture --test-threads=1) || echo "$check failed: $?"
+              echo "$check ($commit): $(( $(date +%s) - start )) s"
+              echo "::endgroup::"
+            done
+          done
+          [[ -z ${WAITS_COMMITS:-} ]] || exit 0
           for plant in ${WAITS_PLANTS:-none}; do
             if [[ $plant == none ]]; then unset NOXERVE_PLANTED; else export NOXERVE_PLANTED=$plant; fi
             for check in forgetting_withdrawn_rounds_changes_no_answer \
