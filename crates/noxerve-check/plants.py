@@ -586,7 +586,6 @@ MODELS = {
     "keeps-a-way-made-when-granted": "hold_model",
     "makes-way-where-withdrawn": "waits_model",
     "stores-a-refused-release": "waits_model",
-    "releases-once-past-its-quorum": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
 }
@@ -656,6 +655,7 @@ TESTS = {
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
     "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
+    "releases-once-past-its-quorum": "hold::tests::waits::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.

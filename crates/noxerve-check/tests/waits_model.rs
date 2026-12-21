@@ -889,12 +889,6 @@ fn missed_without_a_path() -> WaitsModel {
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
     let bug = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
-    // The seed of the random walks below: that of the check whose walks
-    // met the bug, where one did.
-    let seed = match bug.as_str() {
-        "releases-once-past-its-quorum" => 6,
-        _ => 0,
-    };
     let (m, property) = match bug.as_str() {
         "keeps-waiting" => (stall(), HOLDER),
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
@@ -908,7 +902,6 @@ fn a_planted_bug_is_found() {
         "releases-where-refused-named" => (voided(), BOUNDED),
         "makes-way-where-withdrawn" => (spoke_again(), HOLDER),
         "stores-a-refused-release" => (refused_release(), BOUNDED),
-        "releases-once-past-its-quorum" => (missed_without_a_path(), HOLDER),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
@@ -935,7 +928,7 @@ fn a_planted_bug_is_found() {
         let c = (m.checker().threads(threads()))
             .finish_when(finish())
             .target_state_count(50_000_000)
-            .spawn_simulation(seed, UniformChooser)
+            .spawn_simulation(0, UniformChooser)
             .join();
         c.discovery(property)
     });
