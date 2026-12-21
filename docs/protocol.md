@@ -1727,6 +1727,18 @@ A replica that answers `recover` with `recovering` or with `unresolved` true, or
 
 A recovery thus asks the members of the key's own sets and nobody else.
 
+**A bound in rounds.** A worker that lost its state is restored (it has caught up, its first view is complete, nothing is unresolved and nobody unheard) within `k` ticks of its pacer once the group is **calm**: every worker is up and past its admission, nobody starts, stops or leaves, each link opens on demand within `B` ticks and carries each frame within `d`. In the reference implementation a tick is 10 ms, `B` is 50 ticks, a membership round `P` is 100 ticks, a resend `R` is 30 ticks for the catch-up, a register recovery and a voter's recovery alike (3 rounds of the hold of 10 ticks), and 16 keys recover at once. With a group of up to `n` workers, `K` keys that lost their state and a key's or a hold's set grown by at most `n − 1` moves:
+
+```text
+k = (P + B + 2d)                      the membership join, sent again every round
+  + 3P                                the first view: its member set stays one full round
+  + (R + B + 2d)                      the catch-up, asked again every R
+  + ceil(K / 16) · (n + 1) · (R + 2d)  each key: one read per set of its lineage, and its epoch counter
+  + (n + 1) · (R + 2d)                each hold: one read per set of its lineage
+```
+
+Each read ends within one resend and an answer, since every member it asks is up and linked; and a search reads each set of the key's lineage once, its first set and each set a move made, so it reads at most `n + 1` sets with the counter. A key with one first set always ends its search (first sets, above); one with two possible first sets is the case of section 13, item 26, and has no bound. The admission itself has none either: a link that carried `joining` counts no attempt, however long it stays open (section 9.7), and that no cycle of such waits forms is what the join machine's checks show, not a count of rounds.
+
 **Register epochs.** Each key also has an epoch counter (section 7.8), kept by the key's replica set with majority quorums and carried by `epoch-request` and `epoch-reply` frames. The epoch a register operation carries is an epoch **number** of that counter:
 
 1. A client keeps, per key, the replica set its last operation on the key completed on, empty at first, and the largest epoch number it knows for the key, which starts at 0 and takes in every epoch it is fenced with and every epoch its operations carried.
