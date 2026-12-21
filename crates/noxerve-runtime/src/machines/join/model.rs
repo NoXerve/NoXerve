@@ -15,8 +15,7 @@
 //! [`rejoin`] has members crash and come back as starts that join, through
 //! workers that are admitted and not in the group yet. Where no event is
 //! left, no worker waits to enter the group unless the worker that admitted
-//! it is down for good: once the workers that gave the answers are up,
-//! every start ends joined or failed.
+//! it is down for good, or waits for ever as its setting says.
 //!
 //! A crash is checked with one founder alone: when a worker between two of
 //! them stops, one may found by what it settled meanwhile, and the other by
@@ -661,7 +660,7 @@ impl World {
     /// Where no event is left, nobody that can reach a group, or a worker
     /// that may found one, waits outside it, and nobody set to fail waits.
     fn settled(&self, s: &Setting) -> Result<(), String> {
-        if let Some(i) = (0..self.workers.len()).find(|&i| self.waits_to_enter(i)) {
+        if let Some(i) = (0..self.workers.len()).find(|&i| self.waits_to_enter(s, i)) {
             return Err(format!("a cycle of joining waits: {}", self.waits(i)));
         }
         for (i, w) in self.workers.iter().enumerate() {

@@ -148,9 +148,8 @@ fn a_joining_worker_answers_joins_and_opens_no_other_link() {
 /// Worker 1 admits worker 2 and crashes before 2 has its group's list, then
 /// starts again through worker 2 alone, with its directory or with an empty
 /// one. Worker 2, admitted and not in the group yet, admits that later
-/// start of the member its admission named, as a member would: neither
-/// waits for the other for ever, and the start without its state passes
-/// the one worker 2 knew.
+/// start as a member would: neither waits for the other for ever, and the
+/// start without its state passes the one worker 2 knew.
 #[test]
 fn a_worker_admitted_by_a_member_that_crashed_admits_its_later_start() {
     let (seeds, _) = seeds();

@@ -1213,25 +1213,7 @@ impl Mesh {
                 link.conn.abort();
             }
             _ if !link.is_admitted() => {}
-            Frame::Join(join) => {
-                let mesh = self.clone();
-                let link = link.clone();
-                self.driver.spawn(async move {
-                    let frame = match mesh.answer_join(&link, join.id).await {
-                        Ok(mut admitted) => {
-                            admitted.id = join.id;
-                            Frame::Admitted(admitted)
-                        }
-                        Err((reason, message)) => Frame::Refused(Refused {
-                            id: join.id,
-                            reason,
-                            message,
-                            incarnation: None,
-                        }),
-                    };
-                    let _ = link.post(&frame);
-                });
-            }
+            Frame::Join(join) => self.answer(link, join.id),
             Frame::Admitted(_) | Frame::Joining(_) => {}
             Frame::Membership(message) => {
                 if !link.is_member() {
@@ -2395,7 +2377,7 @@ mod tests {
         state: BTreeMap<String, noxerve_pkg::StateKind>,
         driver: Arc<Driver>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
-        alone_full(key, state, Arc::default(), driver)
+        alone_full(key, state, Arc::default(), (driver, allow()))
     }
 
     /// The same, with these starts of other workers.
@@ -2405,14 +2387,27 @@ mod tests {
         starts: Arc<KnownStarts>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         let driver = crate::driver::Driver::os(key.clone());
-        alone_full(key, state, starts, driver)
+        alone_full(key, state, starts, (driver, allow()))
+    }
+
+    fn allow() -> Admit {
+        Arc::new(|_| crate::Decision::Allow)
+    }
+
+    /// The same, with this admission decision.
+    pub(super) fn alone_admitting(
+        key: Arc<PeerKey>,
+        admit: Admit,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        let driver = crate::driver::Driver::os(key.clone());
+        alone_full(key, BTreeMap::new(), Arc::default(), (driver, admit))
     }
 
     fn alone_full(
         key: Arc<PeerKey>,
         state: BTreeMap<String, noxerve_pkg::StateKind>,
         starts: Arc<KnownStarts>,
-        driver: Arc<Driver>,
+        (driver, admit): (Arc<Driver>, Admit),
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
             key: key.clone(),
@@ -2428,7 +2423,7 @@ mod tests {
             credential: Vec::new(),
             detail: Default::default(),
             announced: Default::default(),
-            admit: Arc::new(|_| crate::Decision::Allow),
+            admit,
             credentials: None,
             relay_limits: Default::default(),
             events: Events {

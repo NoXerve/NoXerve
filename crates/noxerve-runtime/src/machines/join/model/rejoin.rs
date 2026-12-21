@@ -4,15 +4,30 @@
 //! start that joins does not, so the two could wait for each other, also
 //! through others. It admits whoever asks, as a member does. The law:
 //! where no event is left, no worker waits to enter the group unless the
-//! worker that admitted it is down for good ([`World::waits`]).
+//! worker that admitted it is down for good, or waits for ever itself as
+//! its setting says, since it reaches nobody that is in a group or may
+//! found one ([`World::waits`]).
 
 use super::*;
 
 impl World {
     /// Whether worker `i` was admitted, is not in the group yet, and waits
-    /// for a worker that is not down for good.
-    pub(super) fn waits_to_enter(&self, i: usize) -> bool {
-        matches!(self.workers[i], Worker::Admitted(_, through) if self.workers[through] != Worker::Failed)
+    /// for a worker that is neither down for good nor waiting for ever as
+    /// its setting says.
+    pub(super) fn waits_to_enter(&self, s: &Setting, i: usize) -> bool {
+        let Worker::Admitted(_, through) = self.workers[i] else {
+            return false;
+        };
+        match self.workers[through] {
+            Worker::Failed => false,
+            Worker::Joining(_) => {
+                let others = self.admitters(s, through, true);
+                self.in_a_group(&others)
+                    .or_else(|| self.founder(s, &others))
+                    .is_some()
+            }
+            _ => true,
+        }
     }
 
     /// What worker `i` waits for, followed until a worker comes again or
@@ -85,7 +100,7 @@ fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
 
 /// Two members and a joining worker, each with any of the others'
 /// addresses, and at least one; both members may crash and come back as
-/// starts that join.
+/// starts that join, set to wait, or set to fail and without their state.
 fn members_that_come_back(rule: Rule) -> Vec<Setting> {
     let n = 3;
     let subsets = |i: usize| -> Vec<BTreeSet<usize>> {

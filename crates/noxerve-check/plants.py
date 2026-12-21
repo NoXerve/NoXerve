@@ -202,15 +202,16 @@ PLANTS |= {
 }
 
 # The runtime: a worker admitted, and not in the group yet, that answers
-# a later start of the member that admitted it that it is joining, so that
-# each waits for the other (crates/noxerve-runtime/src/mesh/admission.rs).
-NAMED = "Some((false, false)) if self.named(link.worker) => break,"
+# whoever asks that it is joining, so that it and a later start of the
+# member that admitted it wait for each other
+# (crates/noxerve-runtime/src/mesh/admission.rs).
 PLANTS |= {
-    "admits-no-named-member": [
+    "admits-nobody-before-the-list": [
         (
             RUNTIME + "mesh/admission.rs",
-            NAMED,
-            NAMED.replace(" if ", f" if !{on_runtime('admits-no-named-member')} && "),
+            "Some((joined, false)) => break joined,",
+            f"Some((joined, false)) if joined || !{on_runtime('admits-nobody-before-the-list')}"
+            " => break joined,",
         )
     ],
 }
@@ -229,7 +230,7 @@ CHECKS = {
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
-    "admits-no-named-member": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "admits-nobody-before-the-list": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_admitted_by_a_member_that_crashed_admits_its_later_start",
 }
