@@ -212,6 +212,9 @@ pub struct World {
     /// A candidate sent a voter a pre-vote of a round that it had withdrawn
     /// there already, or an older one.
     pub late_pre_vote: bool,
+    /// A voter's naming moved from one member straight to another that
+    /// does not rank before it, while its newest epoch stayed the same.
+    pub named_worse: bool,
 }
 
 impl World {
@@ -644,6 +647,7 @@ impl Model for WaitsModel {
             delays: self.delays,
             came_delayed: false,
             late_pre_vote: false,
+            named_worse: false,
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
@@ -834,6 +838,15 @@ impl WaitsModel {
                 let mut out = w.candidates[c].heartbeat();
                 out.extend(w.candidates[c].resume());
                 Self::outputs(&mut w, c, out);
+            }
+        }
+        for (old, new) in before.voters.iter().zip(&w.voters) {
+            if let (Some(a), Some(b)) = (old.named(), new.named())
+                && a != b
+                && old.durable().highest == new.durable().highest
+                && !new.ranks_before(b, a)
+            {
+                w.named_worse = true;
             }
         }
         let held = Self::holders(before);

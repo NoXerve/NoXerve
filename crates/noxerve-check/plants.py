@@ -317,6 +317,24 @@ PLANTS = {
             f"if !claimed.is_empty()\n                    && !{on('releases-a-claimed-epoch')}\n                    && !yields",
         )
     ],
+    "keeps-a-worse-naming": [
+        (
+            WAIT,
+            "        if let Some(named) = self.waiting.named {\n            return self.name_better(named);",
+            "        if let Some(named) = self.waiting.named {\n"
+            f"            if {on('keeps-a-worse-naming')} {{\n"
+            "                return None;\n"
+            "            }\n"
+            "            return self.name_better(named);",
+        )
+    ],
+    "names-a-worse-waiter": [
+        (
+            WAIT,
+            "            .filter(|&w| self.ranks_before(w, named))",
+            f"            .filter(|&w| {on('names-a-worse-waiter')} || self.ranks_before(w, named))",
+        )
+    ],
     "withdrawn-pre-vote-waits": [
         (
             WAIT,
@@ -406,6 +424,8 @@ MODELS = {
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
     "waits-for-a-better-claim": "waits_model",
+    "keeps-a-worse-naming": "waits_model",
+    "names-a-worse-waiter": "waits_model",
     "probe-kept-waiting": "waits_model",
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
@@ -441,6 +461,8 @@ TESTS = {
     "tells-a-named-holder-once": "hold::tests::waits::a_holder_named_with_a_newer_epoch_is_told_again",
     "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
     "waits-for-a-better-claim": "hold::tests::waits::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
+    "keeps-a-worse-naming": "hold::tests::waits::a_free_voter_names_a_better_waiter_in_place_of_the_one_it_named",
+    "names-a-worse-waiter": "hold::tests::waits::a_voter_names_the_best_ranked_waiter_once_it_can_grant",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",

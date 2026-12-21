@@ -52,6 +52,7 @@ const REOPENED: &str = "a link opens again";
 const DELAYED: &str = "a grant comes late";
 const WITHDRAWN: &str = "no pre-vote goes out of a round withdrawn at its voter";
 const SEEN: &str = "no voter keeps an epoch for a candidate that does not reach it";
+const BETTER: &str = "a voter's naming moves only to a better-ranked member within an epoch";
 const UNRELEASED: &str =
     "a voter counts out of reach on a report only until the candidate hears from it otherwise";
 
@@ -150,7 +151,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             // Past the bound fails at once: what else fails ends the walk.
             true => HasDiscoveries::AnyOf(
                 [
-                    HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+                    HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
                 ]
                 .into(),
             ),
@@ -191,7 +192,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             &m,
             &c,
             &[
-                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
             ],
         );
         return;
@@ -206,7 +207,7 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         m,
         c,
         &[
-            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
         ],
     );
 }
@@ -430,11 +431,14 @@ fn a_lone_candidate_holds_once_the_holder_is_dead() {
 /// for a voter that names the other.
 #[test]
 fn a_better_waiter_is_named_where_the_quorum_is_every_live_voter() {
-    let m = WaitsModel {
+    holds(&live_quorum(), &[]);
+}
+
+fn live_quorum() -> WaitsModel {
+    WaitsModel {
         dead_voters: true,
         ..WaitsModel::pattern(0b111_000_111)
-    };
-    holds(&m, &[]);
+    }
 }
 
 /// A link to a voter that a request reached closes and opens again, and
@@ -764,7 +768,12 @@ fn missed_without_a_path() -> WaitsModel {
 ///   release cannot reach;
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
-///   voter answered it without naming that member.
+///   voter answered it without naming that member;
+/// - `keeps-a-worse-naming`: a free voter keeps naming a member while a
+///   better-ranked one waits there, and where the quorum is every voter
+///   that lives, each waits on a voter that names the other;
+/// - `names-a-worse-waiter`: a voter names a worse-ranked waiter in place
+///   of the member it names.
 ///
 /// The model does not find `answers-no-later-claim` (rule 11: a
 /// candidate tells a later-ranked member once more when that member
@@ -800,6 +809,8 @@ fn a_planted_bug_is_found() {
         "keeps-waiting" => (stall(), HOLDER),
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
         "waits-for-a-better-claim" => (missed_through_a_relay(), HOLDER),
+        "keeps-a-worse-naming" => (live_quorum(), HOLDER),
+        "names-a-worse-waiter" => (live_quorum(), BETTER),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),

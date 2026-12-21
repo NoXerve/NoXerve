@@ -53,6 +53,10 @@ impl WaitsModel {
                     })
                 },
             ),
+            Property::always(
+                "a voter's naming moves only to a better-ranked member within an epoch",
+                |_, w: &World| !w.named_worse,
+            ),
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1
             }),
