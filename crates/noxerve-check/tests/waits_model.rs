@@ -1,6 +1,7 @@
 //! Model checks of candidates that wait for a hold, with Stateright, over
 //! the real candidate and voter.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -106,6 +107,11 @@ fn walk_states() -> usize {
 /// past the bound. It is a sample: it says nothing of the states it did
 /// not visit, and checks no example of what must happen sometimes.
 fn walk(m: &WaitsModel, seed: u64) {
+    walk_for(m, seed, walk_states());
+}
+
+/// [`walk`], up to `states` states.
+fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
     let start = Instant::now();
     let mut m = m.clone();
     m.seen = Arc::default();
@@ -130,7 +136,7 @@ fn walk(m: &WaitsModel, seed: u64) {
         });
     }
     let c = checker
-        .target_state_count(walk_states())
+        .target_state_count(states)
         .target_max_depth(10 * m.cut as usize)
         .finish_when(match m.cut > BOUND {
             // Past the bound fails at once: what else fails ends the walk.
@@ -145,7 +151,7 @@ fn walk(m: &WaitsModel, seed: u64) {
     eprintln!(
         "{:?}: a sample, not a search: random walks from seed {seed} visited {} states, \
          {over} past the bound, at most {most} messages, {:.1?}",
-        m.reach,
+        m.links,
         c.state_count(),
         start.elapsed(),
     );
@@ -193,7 +199,7 @@ fn failures_of(m: &WaitsModel, c: &impl Checker<WaitsModel>, names: &[&'static s
                     );
                 }
             }
-            panic!("{name}: {:?} {:#?}", m.reach, path.into_actions());
+            panic!("{name}: {:?} {:#?}", m.links, path.into_actions());
         }
     }
 }
@@ -253,7 +259,7 @@ fn search(m: &WaitsModel, sometimes: &[&'static str], limit: Option<Duration>) -
     let over = seen.over.load(Ordering::Relaxed);
     eprintln!(
         "{:?}: {} states ({} unique), {over} past the bound, at most {most} messages, {:.1?}; per candidate {seen:?}",
-        m.reach,
+        m.links,
         c.state_count(),
         c.unique_state_count(),
         start.elapsed(),
@@ -266,7 +272,7 @@ fn search(m: &WaitsModel, sometimes: &[&'static str], limit: Option<Duration>) -
     if limit.is_some_and(|limit| start.elapsed() >= limit) {
         eprintln!(
             "{:?}: incomplete: {} unique states when the search stopped at its limit; a sample, not a pass",
-            m.reach,
+            m.links,
             c.unique_state_count()
         );
         return None;
@@ -303,7 +309,7 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
                 .report(&mut Progress(Duration::from_secs(30), m.seen.clone()));
             eprintln!(
                 "{:?}, forgetting {prune}: {} states ({} unique), {:.1?}",
-                m.reach,
+                m.links,
                 c.state_count(),
                 c.unique_state_count(),
                 start.elapsed()
@@ -436,58 +442,62 @@ fn waiting_candidates_make_way_within_the_bound() {
     }
 }
 
-/// One pattern, by `NOXERVE_WAITS_BITS`.
+/// One graph of links, by `NOXERVE_WAITS_GRAPH` ([`WaitsModel::graph`]).
 #[test]
 fn one_pattern() {
-    if let Ok(bits) = std::env::var("NOXERVE_WAITS_BITS") {
-        holds(&WaitsModel::pattern(bits.parse().expect("bits")), &[]);
+    if let Ok(bits) = std::env::var("NOXERVE_WAITS_GRAPH") {
+        holds(&WaitsModel::graph(bits.parse().expect("bits")), &[]);
     }
 }
 
-/// Every reach pattern of three candidates and three voters, every link up
-/// among them, with `NOXERVE_WAITS=all` (the protocol checks). Each is
-/// searched in full within a limit: `WAITS_SEARCH_LIMIT` minutes when set
-/// (the nightly run), else `WAITS_PATTERN_LIMIT` seconds, 30 by default. A
-/// pattern whose search stops at the limit, such as 10 and 20 both
-/// reaching voters 1 and 2, says "incomplete" with its count of states and
-/// is sampled by random walks: until its search ends, it is a sample,
-/// never a pass (#183).
+/// Every graph of links among three candidates and three voters, with
+/// `NOXERVE_WAITS=all` (the protocol checks): one of each set of graphs in
+/// which the same members reach the same members, through relays, up to
+/// a renaming of the voters. Each is searched in full within a limit:
+/// `WAITS_SEARCH_LIMIT` minutes when set (the nightly run), else
+/// `WAITS_PATTERN_LIMIT` seconds, 10 by default. A graph whose search
+/// stops at the limit, such as 10 and 20 both reaching voters 1 and 2,
+/// says "incomplete" with its count of states and is sampled by random
+/// walks of `WAITS_PATTERN_WALK` states, 2,000,000 by default: until its
+/// search ends, it is a sample, never a pass (#183).
 #[test]
 fn every_reach_pattern() {
     if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
         return;
     }
-    let minutes = std::env::var("WAITS_SEARCH_LIMIT")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let limit = match minutes {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let limit = match env("WAITS_SEARCH_LIMIT") {
         Some(m) => Duration::from_secs_f64(m.parse::<f64>().expect("minutes") * 60.0),
         None => Duration::from_secs(
-            (std::env::var("WAITS_PATTERN_LIMIT").ok())
-                .filter(|v| !v.is_empty())
-                .map_or(30, |v| v.parse().expect("WAITS_PATTERN_LIMIT is seconds")),
+            env("WAITS_PATTERN_LIMIT").map_or(10, |v| v.parse().expect("seconds")),
         ),
     };
-    // Voters are alike: one pattern of each set that a renaming of the
-    // voters turns into one another.
+    let states = env("WAITS_PATTERN_WALK").map_or(2_000_000, |v| v.parse().expect("states"));
+    let mut reaches = BTreeMap::new();
+    for bits in 0..1u16 << 15 {
+        let m = WaitsModel::graph(bits);
+        reaches.entry(least_renaming(m.reach())).or_insert(bits);
+    }
+    eprintln!("{} graphs that differ in who reaches whom", reaches.len());
     let mut most = 0;
     let mut sampled = Vec::new();
-    for bits in (0..1u16 << 9).filter(|&bits| bits == least_renaming(bits)) {
-        let m = WaitsModel::pattern(bits);
+    for (&reach, &bits) in &reaches {
+        let m = WaitsModel::graph(bits);
         match search(&m, &[], Some(limit)) {
             Some(sent) => most = most.max(sent),
             None => {
-                walk(&m, u64::from(bits));
+                walk_for(&m, u64::from(reach), states);
                 sampled.push(bits);
             }
         }
     }
     eprintln!(
-        "at most {most} messages in any pattern searched to the end; sampled only: {sampled:?}"
+        "at most {most} messages in any graph searched to the end; sampled only: {sampled:?}"
     );
 }
 
-/// The least of the patterns that renaming the voters of `bits` gives.
+/// The least of the patterns of [`WaitsModel::reach`] that renaming the
+/// voters of `bits` gives.
 fn least_renaming(bits: u16) -> u16 {
     const ORDERS: [[usize; 3]; 6] = [
         [0, 1, 2],
@@ -502,12 +512,14 @@ fn least_renaming(bits: u16) -> u16 {
             .filter(|i| bits & (1 << i) != 0)
             .map(|i| 1u16 << (i / 3 * 3 + order[i % 3]))
             .sum::<u16>()
+            | (bits & !0x1ff)
     };
     ORDERS.iter().map(rename).min().expect("orders")
 }
 
-/// 10 reaches voters 2 and 3, 20 voters 1 and 2, and 30 every voter; a
-/// voter may miss one release. If 30 got an epoch from voter 2 alone and
+/// 10 links to voters 2 and 3, 20 to voters 1 and 2, and 30 to every
+/// voter; through relays, each reaches every voter. A voter may miss one
+/// release. If 30 got an epoch from voter 2 alone and
 /// released it while voter 2 was down, voter 2 keeps it, and names 30
 /// alone, while 20 and 10 have voters 1 and 3: each of the three has one
 /// voter. 30 makes way for the better-ranked claims on that epoch,
@@ -530,6 +542,30 @@ fn a_missed_release_is_released_again() {
 /// The model of [`a_missed_release_is_released_again`].
 fn missed() -> WaitsModel {
     let mut m = WaitsModel::new(&[(10, &[2, 3]), (20, &[1, 2]), (30, &[1, 2, 3])]);
+    m.misses = 1;
+    m
+}
+
+/// As [`a_missed_release_is_released_again`], but with no path at all
+/// from 10 to voter 1 or from 20 to voter 3, relays included: 10 links to
+/// voters 2 and 3, 20 to voter 1 and to 30, and 30 to voter 2. 30 reaches
+/// voter 1 through 20, and voter 3 through voter 2 and 10.
+#[test]
+fn a_missed_release_with_no_path() {
+    if std::env::var("NOXERVE_WAITS").as_deref() != Ok("all") {
+        return;
+    }
+    let m = missed_without_a_path();
+    // 10 reaches voters 2 and 3, 20 voters 1 and 2, 30 every voter, and
+    // the candidates one another.
+    assert_eq!(m.reach(), 0b111_111_011_110);
+    sampled(&m, &[], 6);
+}
+
+/// The model of [`a_missed_release_with_no_path`].
+fn missed_without_a_path() -> WaitsModel {
+    let mut m = WaitsModel::new(&[(10, &[2, 3]), (20, &[1]), (30, &[2])]);
+    m.links.insert((20, 30));
     m.misses = 1;
     m
 }

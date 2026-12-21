@@ -8,13 +8,15 @@
 //!   10, 20 and 30, in that order of rank. Member 9 holds the hold at
 //!   first, granted by every voter, and is dead: each voter learns it on
 //!   its own, at any moment ([`HoldVoter::verdict`]).
-//! - **Links.** Each link between a candidate and a voter is up or cut, by
-//!   a reach pattern ([`WaitsModel::reach`]) that holds from the start: the
-//!   links stop changing at once. A request on a cut link arrives nowhere,
-//!   and the candidate's links say so ([`HoldCandidate::unreachable`]).
-//!   Membership has told each candidate which voters are out of its reach
-//!   ([`HoldCandidate::voters_out_of_reach`]). Candidates reach each
-//!   other.
+//! - **Links.** The links among all six members are up or cut, by a
+//!   graph that holds from the start ([`WaitsModel::links`]): the links
+//!   stop changing at once. A hold message goes over a direct link or
+//!   through one member that links to both ends, as the runtime's relays
+//!   carry it ([`WaitsModel::reaches`]). A request that no way takes
+//!   arrives nowhere, and the candidate's links say so
+//!   ([`HoldCandidate::unreachable`]); a `back` that no way takes is
+//!   lost. Membership has told each candidate which voters are out of its
+//!   reach ([`HoldCandidate::voters_out_of_reach`]).
 //! - **Time.** There is none. Each link carries its messages in order, and
 //!   the next message of any link may arrive next. A voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
 //!   that changed it. Membership's heartbeat comes to each candidate
@@ -101,6 +103,8 @@ use noxerve_replication::hold::{
     Verdict,
 };
 use stateright::{Model, Property};
+
+pub mod links;
 
 use crate::hold_model::{Envelope, Msg};
 use crate::{MODEL, ModelKey};
@@ -352,8 +356,9 @@ impl Seen {
 /// The model: which links are up, and how many heartbeats come.
 #[derive(Clone, Debug)]
 pub struct WaitsModel {
-    /// The links that are up, as (candidate, voter).
-    pub reach: BTreeSet<(WorkerId, WorkerId)>,
+    /// The links that are up, each as a pair of members, least first
+    /// ([`links`]).
+    pub links: BTreeSet<(WorkerId, WorkerId)>,
     /// Heartbeats per candidate.
     pub beats: u8,
     /// How often the ranks of 20 and 30 may turn around.
@@ -386,71 +391,10 @@ pub struct WaitsModel {
 }
 
 impl WaitsModel {
-    /// The links of `reach`, each candidate with the voters it reaches.
-    pub fn new(reach: &[(WorkerId, &[WorkerId])]) -> Self {
-        let reach = (reach.iter())
-            .flat_map(|&(c, vs)| vs.iter().map(move |&v| (c, v)))
-            .collect();
-        Self {
-            reach,
-            beats: 0,
-            reranks: 0,
-            misses: 0,
-            probes: 0,
-            lates: 0,
-            reopens: 0,
-            delays: 0,
-            seen: Arc::default(),
-            prune: true,
-            counts: true,
-            cut: BOUND,
-        }
-    }
-
-    /// Reach pattern `bits`: bit `3c + v` set when candidate `c` reaches
-    /// voter `v`, both counted from 0.
-    pub fn pattern(bits: u16) -> Self {
-        let reach = (0..9)
-            .filter(|i| bits & (1 << i) != 0)
-            .map(|i| (CANDIDATES[i / 3], VOTERS[i % 3]))
-            .collect();
-        Self {
-            reach,
-            beats: 0,
-            reranks: 0,
-            misses: 0,
-            probes: 0,
-            lates: 0,
-            reopens: 0,
-            delays: 0,
-            seen: Arc::default(),
-            prune: true,
-            counts: true,
-            cut: BOUND,
-        }
-    }
-
     fn config() -> HoldConfig {
         HoldConfig::new(VOTERS)
             .expect("three voters")
             .with_scheme(MODEL)
-    }
-
-    fn up(&self, candidate: WorkerId, voter: WorkerId) -> bool {
-        self.reach.contains(&(candidate, voter))
-    }
-
-    /// The voters out of `candidate`'s reach.
-    fn gone(&self, candidate: WorkerId) -> BTreeSet<WorkerId> {
-        VOTERS
-            .into_iter()
-            .filter(|&v| !self.up(candidate, v))
-            .collect()
-    }
-
-    /// Whether some candidate reaches a quorum of voters.
-    pub fn some_reaches(&self) -> bool {
-        CANDIDATES.iter().any(|&c| self.gone(c).len() <= 1)
     }
 
     /// The candidates that hold the hold in their own eyes.
@@ -523,7 +467,7 @@ impl WaitsModel {
                 else {
                     return;
                 };
-                if !self.up(from, to) {
+                if !self.reaches(from, to) {
                     let out = w.candidates[c].unreachable(to, request.round());
                     Self::outputs(w, c, out);
                     return;
@@ -559,7 +503,7 @@ impl WaitsModel {
                 let Some(v) = VOTERS.iter().position(|&v| v == to) else {
                     return;
                 };
-                if self.up(from, to) {
+                if self.reaches(from, to) {
                     w.voters[v].withdraw(from, round);
                     self.due(w, v);
                 }
@@ -570,8 +514,12 @@ impl WaitsModel {
                 Self::outputs(w, c, out);
             }
             Msg::Peer(m) => {
-                // The dead holder takes nothing.
+                // The dead holder takes nothing, and a member that no way
+                // reaches hears nothing.
                 let Some(c) = Self::index(to) else { return };
+                if !self.reaches(from, to) {
+                    return;
+                }
                 let waited = w.candidates[c].is_attempting();
                 let out = w.candidates[c].handle_peer(from, m);
                 let releases = (out.iter())
