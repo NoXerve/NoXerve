@@ -1984,6 +1984,7 @@
     {
       "cost": "hold, replaced after a power loss",
       "grows": "constant",
+      "known": "a worker that waits for a hold asks the voters again and again, also while nothing has changed",
       "metric": "asked after/frames",
       "why": "the same"
     },
