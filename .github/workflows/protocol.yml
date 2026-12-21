@@ -194,7 +194,8 @@ jobs:
                 [[ $check != every_reach_pattern ]] || continue
               fi
               limit=${WAITS_LIMIT:-15m}
-              [[ -z $shard ]] || limit=45m
+              # A shard took at most 336 s when green (ee8fa46): about 1.5×.
+              [[ -z $shard ]] || limit=9m
               echo "::group::$check ($plant)"
               start=$(date +%s)
               (ulimit -v 15000000
