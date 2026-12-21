@@ -140,11 +140,11 @@ async fn abort_cuts_a_waiting_send(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) 
     tokio::time::sleep(Duration::from_millis(50)).await;
     b_end.abort();
     let sent = within(sending).await.unwrap();
-    assert!(sent.is_err(), "every send went out to a peer that took none");
-    within(async {
-        while let Ok(Some(_)) = a_end.recv().await {}
-    })
-    .await;
+    assert!(
+        sent.is_err(),
+        "every send went out to a peer that took none"
+    );
+    within(async { while let Ok(Some(_)) = a_end.recv().await {} }).await;
 }
 
 mod quic {

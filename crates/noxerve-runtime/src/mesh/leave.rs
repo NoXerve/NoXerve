@@ -55,6 +55,8 @@ pub(crate) struct Leaving {
     farewells: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
     /// Woken when membership declares a member dead or gone.
     pub(super) gone: Notify,
+    /// The rounds of membership so far.
+    pub(super) rounds: tokio::sync::watch::Sender<u64>,
 }
 
 impl Leaving {
@@ -132,11 +134,14 @@ impl Mesh {
     }
 
     /// Waits until each link has taken the frames queued on it, or closed,
-    /// or membership declared its peer dead or gone. Meanwhile membership,
-    /// which left, watches the members whose links still hold frames for
-    /// them, and only those: a peer that stopped, and takes no frame, ends
-    /// the wait with its verdict. The worker still reads its links, so its
-    /// probes are answered and a peer that leaves too is not held up.
+    /// or membership declared its peer dead or gone: then it cuts the link,
+    /// whose send may wait for a peer that takes nothing. Meanwhile
+    /// membership, which left, watches the members whose links
+    /// still hold frames for them, and only those: a peer that stopped, and
+    /// takes no frame, ends the wait with its verdict. However slow a peer
+    /// that answers is, it gets every frame. The worker still reads its
+    /// links, so its probes are answered and a peer that leaves too is not
+    /// held up.
     async fn settle(self: &Arc<Self>) {
         let links: Vec<_> = self
             .links
@@ -156,7 +161,8 @@ impl Mesh {
             self.driver.spawn(async move {
                 tokio::select! {
                     () = link.written() => {}
-                    () = mesh.verdict_on(member) => {}
+                    // Its send may wait for a peer that takes nothing.
+                    () = mesh.verdict_on(member) => link.conn.abort(),
                 }
                 let _ = ended.send(member);
             });
@@ -172,6 +178,22 @@ impl Mesh {
                     self.step_view(view::Input::Watch(holding.keys().copied().collect()));
                 }
             }
+        }
+    }
+
+    /// Ends once a whole round of membership passes in which `link` wrote
+    /// no frame.
+    async fn stalls(&self, link: &Link) {
+        let mut rounds = self.leaving.rounds.subscribe();
+        // The round that begins next is the first whole one.
+        let _ = rounds.changed().await;
+        let mut seen = link.queues.written.load(Ordering::Relaxed);
+        while rounds.changed().await.is_ok() {
+            let now = link.queues.written.load(Ordering::Relaxed);
+            if now == seen {
+                return;
+            }
+            seen = now;
         }
     }
 
@@ -223,15 +245,22 @@ impl Mesh {
         // Each link closes once its connection took every frame queued on
         // it, or once it closed. A peer that has left too still reads
         // (see `Mesh::adopt`), so two that leave at once do not wait for
-        // each other. A link to a member declared dead or gone is not
-        // waited for: its peer may take no frame again.
-        let closing: Vec<_> = (links.iter())
-            .filter(|link| !(link.is_member() && self.has_verdict(link.worker)))
-            .cloned()
+        // each other. No verdict comes any more, and a start that a later
+        // one passed answers no probe: a link to a member declared dead or
+        // gone is cut at once, and one that writes no frame for a whole
+        // round of membership is cut then.
+        let closing: Vec<_> = (links.iter().cloned())
             .map(|link| {
+                let mesh = self.clone();
                 self.driver.run(async move {
-                    link.written().await;
-                    link.conn.close().await;
+                    if link.is_member() && mesh.has_verdict(link.worker) {
+                        link.conn.abort();
+                        return;
+                    }
+                    tokio::select! {
+                        () = link.written() => link.conn.close().await,
+                        () = mesh.stalls(&link) => link.conn.abort(),
+                    }
                 })
             })
             .collect();

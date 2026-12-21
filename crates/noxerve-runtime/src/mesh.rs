@@ -1134,7 +1134,10 @@ impl Mesh {
                 }
                 view::Output::Event(e) => self.events.emit(e),
                 view::Output::InGroup => self.in_group.notify_waiters(),
-                view::Output::Round => self.refresh_via(),
+                view::Output::Round => {
+                    self.leaving.rounds.send_modify(|n| *n += 1);
+                    self.refresh_via();
+                }
                 // Every few rounds, collect the effect records this worker
                 // wrote.
                 view::Output::Sweep => effects::sweep(self),
@@ -2176,6 +2179,8 @@ pub(crate) struct Queues {
     pub(crate) main: AtomicUsize,
     /// In the bulk queue.
     pub(crate) bulk: AtomicUsize,
+    /// Frames the connection has taken, of both queues.
+    pub(crate) written: AtomicU64,
 }
 
 /// One large item on a link's bulk queue, as frames.
@@ -2265,9 +2270,12 @@ async fn write_loop(
         // A mark behind other frames carries none of its own.
         // Closing the connection ends the link's reader, and with it the
         // link: one that takes no frame is not left open.
-        if !frame.bytes.is_empty() && conn.send(frame.bytes).await.is_err() {
-            conn.close().await;
-            break;
+        if !frame.bytes.is_empty() {
+            if conn.send(frame.bytes).await.is_err() {
+                conn.close().await;
+                break;
+            }
+            queues.written.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(written) = frame.written {
             written();
