@@ -197,6 +197,7 @@ jobs:
               # A shard took at most 336 s when green (ee8fa46): about 1.5×.
               [[ -z $shard ]] || limit=9m
               echo "::group::$check ($plant)"
+              ran=$(( ${ran:-0} + 1 ))
               start=$(date +%s)
               (ulimit -v 15000000
                [[ -z $shard ]] || export WAITS_PATTERN_SHARD=$shard WAITS_SEARCH_LIMIT=
@@ -206,6 +207,8 @@ jobs:
               echo "::endgroup::"
             done
           done
+          # A job that its choice of checks left with none passes nothing.
+          [[ ${ran:-0} -gt 0 ]] || { echo "::error::no check of the waits model ran"; exit 1; }
           exit $failed
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
