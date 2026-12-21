@@ -95,6 +95,42 @@ fn the_member_named_holds_and_the_others_wait_on() {
     assert_eq!(v.due(), None);
 }
 
+/// A member that held here and released, and whose grant of a newer epoch
+/// comes after the voter named a better-ranked one, holds there again:
+/// the naming ends, and the pre-vote of the member named waits again.
+#[test]
+fn a_voter_names_nobody_once_a_member_that_released_holds_again() {
+    let mut v = held(None);
+    v.verdict(9, Verdict::Dead);
+    let yes = |r: &HoldReply| matches!(r, HoldReply::PreVote { refusal: None, .. });
+    assert!(yes(&ask(&mut v, &[20])[0]));
+    v.handle(20, &grant(2, 2));
+    let release = HoldRequest::Release {
+        round: r(3),
+        token: token(2),
+        successor: None,
+        version: 0,
+    };
+    v.handle(20, &release);
+    assert_eq!(v.holding(), None, "20 released");
+    // 20 asks anew and is named; 10, which ranks before it, is named at
+    // once; 20's grant, sent on the yes it had, comes after.
+    let again = HoldRequest::PreVote {
+        round: r(4),
+        version: 0,
+        probe: false,
+    };
+    let reply = v.vote(20, &again).reply;
+    v.take_pre_vote(20, &again, &reply);
+    assert!(yes(&reply));
+    assert!(yes(&ask(&mut v, &[10])[0]));
+    assert_eq!(v.named(), Some(10));
+    v.handle(20, &grant(5, 3));
+    assert_eq!(v.holding().map(|h| h.worker), Some(20));
+    assert_eq!(v.named(), None, "20 holds here");
+    assert!(v.waiting().any(|w| w == 10), "10 waits again");
+}
+
 /// A member that ranks before the one named is named at once; one that
 /// ranks after waits.
 #[test]

@@ -71,7 +71,8 @@ impl Waiting {
 
     /// A stored state: a member that the voter named holds now, or held
     /// and released, and is named no more. If another member came to hold
-    /// with it, by a grant or a handover, the naming ends too: the pre-vote of the
+    /// with it, by a grant or a handover, the naming ends too, also when
+    /// that member held here before and released: the pre-vote of the
     /// member named waits again, as one refused while another holds, and
     /// the voter can name it, or a better one, once it is free to grant
     /// again. A waiter that a handover made the holder is told so once, in
@@ -86,7 +87,9 @@ impl Waiting {
                 self.named = None;
                 self.told = Some(holder);
             }
-            Some((n, round, version)) if !durable.released && durable.holder != before.holder => {
+            Some((n, round, version))
+                if !durable.released && (durable.holder != before.holder || before.released) =>
+            {
                 self.named = None;
                 self.open.insert(n, (round, version));
             }

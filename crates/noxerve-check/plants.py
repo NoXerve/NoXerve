@@ -145,8 +145,15 @@ PLANTS = {
     "names-past-a-grant": [
         (
             WAIT,
-            "if !durable.released && durable.holder != before.holder =>",
-            f"if !durable.released && durable.holder != before.holder && !{on('names-past-a-grant')} =>",
+            "if !durable.released && (durable.holder",
+            f"if !durable.released && !{on('names-past-a-grant')} && (durable.holder",
+        )
+    ],
+    "names-past-a-new-grant": [
+        (
+            WAIT,
+            "|| before.released) =>",
+            f"|| (before.released && !{on('names-past-a-new-grant')})) =>",
         )
     ],
     "probe-kept-waiting": [
@@ -373,6 +380,7 @@ COSTS = {
 
 # By name: the test that finds the bug.
 TESTS = {
+    "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
     "unread-handover": "hold::tests::an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists",
     "back-names-newest": "hold::tests::a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells",
