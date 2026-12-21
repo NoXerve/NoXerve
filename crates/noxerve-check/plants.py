@@ -331,13 +331,12 @@ PLANTS = {
             f"match claims && rank > self.rank && !{on('answers-no-later-claim')} {{",
         )
     ],
-    "makes-way-only-for-fresh": [
+    "waits-for-a-better-claim": [
         (
             HOLD,
             "if claims && rank < self.rank && mine > Stamp::default() =>",
             "if claims && rank < self.rank && mine > Stamp::default()\n"
-            f"                            && (!{on('makes-way-only-for-fresh')}\n"
-            "                                || (!self.has_held(mine) && self.let_go.is_none_or(|g| mine > g))) =>",
+            f"                            && !{on('waits-for-a-better-claim')} =>",
         )
     ],
     "stops-on-a-newer-token": [
@@ -404,10 +403,9 @@ PLANTS = {
 MODELS = {
     "votes-for-an-unseen-successor": "waits_model",
     "keeps-a-voter-unreleased": "waits_model",
-    "counts-an-older-back-as-kept": "waits_model",
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
-    "makes-way-only-for-fresh": "waits_model",
+    "waits-for-a-better-claim": "waits_model",
     "probe-kept-waiting": "waits_model",
     "older-pre-vote-replaces": "waits_model",
     "late-no-way-counts": "waits_model",
