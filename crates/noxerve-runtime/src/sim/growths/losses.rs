@@ -5,8 +5,11 @@
 //! and come back with their state. No addition told done is missing from a
 //! read, and no epoch of a hold is held twice.
 
+use tokio::sync::watch;
+
 use super::*;
-use crate::hold::HoldEvent;
+use crate::Event;
+use crate::hold::{HoldError, HoldEvent};
 
 /// How long the faults last.
 const TIME: u64 = 40_000;
@@ -21,6 +24,9 @@ struct Losses {
     held: Arc<Mutex<BTreeMap<u64, (u64, u64)>>>,
     /// How often each machine has started.
     starts: Arc<Mutex<BTreeMap<u64, u64>>>,
+    /// What a program was told that only a person ends: a start that was
+    /// superseded, or a hold whose first set is dead.
+    told: Arc<watch::Sender<Option<String>>>,
 }
 
 /// What a run met.
@@ -59,6 +65,14 @@ impl Losses {
         self.group.programs(machine, time);
         let (home, worker) = self.group.up.lock().unwrap()[&machine].clone();
         let hold = worker.hold("lead").unwrap();
+        let (mut events, all) = (worker.events(), self.clone());
+        home.driver().spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let Event::Superseded { .. } = event {
+                    all.told(format!("machine {machine} is superseded"));
+                }
+            }
+        });
         let (mut news, all) = (hold.watch(), self.clone());
         home.driver().spawn(async move {
             while let Ok(event) = news.recv().await {
@@ -73,13 +87,17 @@ impl Losses {
                 }
             }
         });
-        let world = self.group.world.clone();
+        let (world, all) = (self.group.world.clone(), self.clone());
         home.driver().spawn(async move {
             while world.now() < time.1 {
                 world.sleep(millis(world.draw(1_500))).await;
-                if hold.acquire().await.is_ok() {
-                    world.sleep(millis(world.draw(800))).await;
-                    let _ = hold.release().await;
+                match hold.acquire().await {
+                    Ok(_) => {
+                        world.sleep(millis(world.draw(800))).await;
+                        let _ = hold.release().await;
+                    }
+                    Err(e @ HoldError::FirstSets) => all.told(format!("machine {machine}: {e}")),
+                    Err(_) => {}
                 }
             }
             let _ = hold.release().await;
@@ -110,16 +128,28 @@ impl Losses {
         );
     }
 
-    /// Waits until every worker is up, in every view, and restored.
+    /// Keeps what a program was told that only a person ends.
+    fn told(&self, what: String) {
+        self.group.befell(&what);
+        self.told
+            .send_if_modified(|told| told.replace(what).is_none());
+    }
+
+    /// Waits until every worker is up, in every view, and restored; fails
+    /// once a program is told what only a person ends. Workers crash only
+    /// between these waits.
     async fn restored(&self, size: u64) {
         self.group.whole(size).await;
-        for _ in 0..1_200 {
-            if self.group.workers().iter().all(|(_, w)| w.is_restored()) {
-                return;
+        let mut told = self.told.subscribe();
+        for (machine, worker) in self.group.workers() {
+            tokio::select! {
+                () = worker.restored() => {}
+                Ok(why) = told.wait_for(Option::is_some) => {
+                    let why = why.clone().unwrap_or_default();
+                    self.fail(&format!("machine {machine} is not restored: {why}"));
+                }
             }
-            self.group.world.sleep(millis(100)).await;
         }
-        self.fail("not restored after two minutes");
     }
 
     /// Whether a key or the hold is on this machine's worker alone, which
@@ -258,6 +288,7 @@ fn lose_one_at_a_time(first: u64, usual: u64) {
                 dirs: Arc::default(),
                 held: Arc::default(),
                 starts: Arc::default(),
+                told: Arc::new(watch::channel(None).0),
             };
             let met = world.run(losses.run(first));
             eprintln!("seed {seed}, {replicas} replicas: {met:?}");
