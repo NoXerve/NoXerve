@@ -197,6 +197,42 @@ impl QuicLink {
         Ok(config)
     }
 
+    /// Listens on `socket`, a UDP socket the caller has bound: one bound
+    /// to port 0 whose address the caller passed on before listening, or
+    /// one it was handed. Must be called within a Tokio runtime.
+    pub fn listen_on(&self, socket: std::net::UdpSocket) -> Result<Box<dyn Listener>, LinkError> {
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| LinkError::Handshake("no async runtime found".into()))?;
+        socket.set_nonblocking(true)?;
+        let (held, freed) = oneshot::channel();
+        let socket = Socket {
+            inner: runtime.wrap_udp_socket(socket)?,
+            _held: held,
+        };
+
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(self.server_config()?),
+            Arc::new(socket),
+            runtime,
+        )?;
+        let local = endpoint.local_addr()?;
+        let (tx, rx) = mpsc::channel(16);
+        let task = tokio::spawn(accept_loop(
+            endpoint.clone(),
+            tx,
+            self.admission.clone(),
+            self.max_frame_size,
+        ));
+        Ok(Box::new(QuicListener {
+            endpoint,
+            local,
+            incoming: tokio::sync::Mutex::new(rx),
+            task,
+            freed: Some(freed),
+        }))
+    }
+
     fn client_endpoint(&self, ipv6: bool) -> Result<Endpoint, LinkError> {
         let mut clients = self.clients.lock().expect("client endpoints lock");
         let slot = &mut clients[usize::from(ipv6)];
@@ -259,34 +295,7 @@ impl Link for QuicLink {
 
     async fn listen(&self, addr: &LinkAddr) -> Result<Box<dyn Listener>, LinkError> {
         let bind = self.resolve(addr).await?;
-        let runtime = quinn::default_runtime()
-            .ok_or_else(|| LinkError::Handshake("no async runtime found".into()))?;
-        let (held, freed) = oneshot::channel();
-        let socket = Socket {
-            inner: runtime.wrap_udp_socket(std::net::UdpSocket::bind(bind)?)?,
-            _held: held,
-        };
-        let endpoint = Endpoint::new_with_abstract_socket(
-            EndpointConfig::default(),
-            Some(self.server_config()?),
-            Arc::new(socket),
-            runtime,
-        )?;
-        let local = endpoint.local_addr()?;
-        let (tx, rx) = mpsc::channel(16);
-        let task = tokio::spawn(accept_loop(
-            endpoint.clone(),
-            tx,
-            self.admission.clone(),
-            self.max_frame_size,
-        ));
-        Ok(Box::new(QuicListener {
-            endpoint,
-            local,
-            incoming: tokio::sync::Mutex::new(rx),
-            task,
-            freed: Some(freed),
-        }))
+        self.listen_on(std::net::UdpSocket::bind(bind)?)
     }
 
     async fn connect(

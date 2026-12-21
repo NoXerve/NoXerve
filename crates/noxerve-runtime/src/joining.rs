@@ -212,16 +212,27 @@ impl Door {
     }
 }
 
-/// Listens on `addrs`, all or none.
+/// Where a worker listens: an address, or a UDP socket the program bound.
+pub(crate) enum Listen {
+    /// An address such as `quic://127.0.0.1:0`.
+    Addr(String),
+    /// A UDP socket, for QUIC.
+    Socket(std::net::UdpSocket),
+}
+
+/// Listens on each of `on`, all or none.
 pub(crate) async fn listen(
     driver: &Arc<Driver>,
-    addrs: &[String],
+    on: Vec<Listen>,
 ) -> Result<Vec<Box<dyn Listener>>, WorkerError> {
     let mut listeners = Vec::new();
-    for addr in addrs {
-        let listener = match addr.parse::<LinkAddr>() {
-            Ok(parsed) => driver.listen(&parsed).await.map_err(WorkerError::from),
-            Err(e) => Err(WorkerError::Invalid(format!("{addr}: {e}"))),
+    for listen in on {
+        let listener = match listen {
+            Listen::Addr(addr) => match addr.parse::<LinkAddr>() {
+                Ok(parsed) => driver.listen(&parsed).await.map_err(WorkerError::from),
+                Err(e) => Err(WorkerError::Invalid(format!("{addr}: {e}"))),
+            },
+            Listen::Socket(socket) => driver.listen_on(socket).map_err(WorkerError::from),
         };
         match listener {
             Ok(l) => listeners.push(l),

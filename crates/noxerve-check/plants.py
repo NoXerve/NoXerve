@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Plants the bugs that the simulation bus once found, for CI.
 
-Each bug names the test in noxerve-replication that finds it for sure. CI
-plants the bugs again and checks that those tests fail, each on its bug. A
+Each bug names the test in noxerve-replication that finds it for sure, or
+a check of its own that ends well only if it finds the bug. CI plants the
+bugs again and checks that those tests fail, and those checks end well,
+each on its bug. A
 stored seed of the bus tests something only as long as the code draws the
 same numbers under it, so CI also checks that the seeds in `tests/bus.rs`
 still find theirs.
@@ -10,6 +12,7 @@ still find theirs.
     plants.py           plants every bug in the working tree, each behind
                         its name: NOXERVE_PLANTED=<name> turns it on
     plants.py --tests   prints each bug with the test that finds it
+    plants.py --checks  prints each bug with the check that finds it
     plants.py --seeded  prints the bugs that the bus has seeds for
 
 It fails, and changes nothing, when a place to plant in is gone. It never
@@ -24,6 +27,8 @@ REPLICATION = "crates/noxerve-replication/src/"
 EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
 REGISTER = REPLICATION + "register.rs"
+MEMBERSHIP = "crates/noxerve-membership/src/"
+VERDICT = MEMBERSHIP + "verdict.rs"
 
 
 def on(name):
@@ -162,6 +167,51 @@ PLANTS = {
     ],
 }
 
+# Membership: the bugs that the guards of a refutation's priority are
+# there for (crates/noxerve-sim/src/joins.rs and tests/laws.rs).
+PLANTS |= {
+    "refutation-as-news": [
+        (
+            MEMBERSHIP + "rumors.rs",
+            "    pub(super) fn push(&mut self, update: Update, class: Class) {\n",
+            "    pub(super) fn push(&mut self, update: Update, class: Class) {\n"
+            f"let class = if {on('refutation-as-news')} && class == Class::Refutation "
+            "{ Class::News } else { class };\n",
+        )
+    ],
+    "every-raise-ahead": [
+        (
+            VERDICT,
+            "let refutes = old_status == Status::Suspect\n",
+            f"let refutes = old_status == Status::Suspect || ({on('every-raise-ahead')} && raise)\n",
+        )
+    ],
+    "longer-window": [
+        (
+            VERDICT,
+            "let end = self.round + self.config.suspicion_rounds(self.len());",
+            "let end = self.round + self.config.suspicion_rounds(self.len())"
+            f" + u64::from({on('longer-window')});",
+        )
+    ],
+}
+
+# A run where a plant of membership shows: 1,000 members, one in eight
+# starved; the check ends well if the metric named failed its limit. The
+# run itself fails then, so only its summary counts.
+SIM = (
+    "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
+    "--only joins-starved --summary planted.md; grep -q '{}.*❌' planted.md"
+)
+
+# By name: a check that ends well only if it finds the bug.
+CHECKS = {
+    "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
+    "every-raise-ahead": SIM.format("dropped by all, slowest"),
+    "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
+    "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
+}
+
 # By name: the test that finds the bug.
 TESTS = {
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
@@ -203,10 +253,14 @@ pub fn planted(name: &str) -> bool {
 
 
 def main():
-    if PLANTS.keys() != TESTS.keys():
-        sys.exit(f"without a test or a place: {PLANTS.keys() ^ TESTS.keys()}")
+    found = TESTS.keys() | CHECKS.keys()
+    if PLANTS.keys() != found or TESTS.keys() & CHECKS.keys():
+        sys.exit(f"without a test or a place: {PLANTS.keys() ^ found}")
     if sys.argv[1:] == ["--tests"]:
         print("\n".join(f"{name} {test}" for name, test in TESTS.items()))
+        return
+    if sys.argv[1:] == ["--checks"]:
+        print("\n".join(f"{name} {check}" for name, check in CHECKS.items()))
         return
     if sys.argv[1:] == ["--seeded"]:
         print("\n".join(SEEDED))
@@ -218,8 +272,9 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    lib = REPLICATION + "lib.rs"
-    texts[lib] = (ROOT / lib).read_text() + SWITCH
+    for crate in (REPLICATION, MEMBERSHIP):
+        lib = crate + "lib.rs"
+        texts[lib] = (ROOT / lib).read_text() + SWITCH
     for file, text in texts.items():
         (ROOT / file).write_text(text)
 
