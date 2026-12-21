@@ -110,7 +110,9 @@
 //! its event log, so that two runs of one seed can be compared byte for
 //! byte.
 
+mod hold_links;
 mod links;
+mod waiting;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -133,6 +135,7 @@ use noxerve_replication::register::{
 
 use crate::linearizable::{self, CasResult, EpochCall, Op, RegisterOp};
 use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
+use hold_links::{Carry, HoldLinks};
 
 /// SplitMix64: small, fast and the same everywhere.
 #[derive(Clone, Debug)]
@@ -327,15 +330,17 @@ enum Ev {
     Deliver {
         from: WorkerId,
         to: WorkerId,
-        msg: Msg,
+        msg: Box<Msg>,
+        /// The link of a hold message.
+        carry: Option<Carry>,
     },
     /// The links of a client found no way to a voter for a request of this
     /// round.
     NoWay(WorkerId, WorkerId, RoundId),
     /// A client's link to a voter closed.
     LinkClosed(WorkerId, WorkerId),
-    /// The same link closed at the voter's end.
-    VoterLinkClosed(WorkerId, WorkerId),
+    /// The same link, with this id, closed at the voter's end.
+    VoterLinkClosed(WorkerId, WorkerId, u64),
     Wake(WorkerId),
     /// A client's next hold round.
     Round(WorkerId),
@@ -556,6 +561,10 @@ pub struct Bus {
     /// Whether every epoch operation must complete once healed.
     epoch_live: bool,
     errors: Vec<String>,
+    /// The links between clients and voters.
+    links: HoldLinks,
+    /// Whether a run broke the waiting law already.
+    waiting_broken: bool,
     report: Report,
 }
 
@@ -614,6 +623,8 @@ impl Bus {
             epoch_started: Vec::new(),
             epoch_live: true,
             errors: Vec::new(),
+            links: HoldLinks::default(),
+            waiting_broken: false,
             report: Report {
                 log: log.then(String::new),
                 ..Report::default()
@@ -1109,23 +1120,42 @@ impl Bus {
 
     fn handle(&mut self, ev: Ev) {
         match ev {
-            Ev::Deliver { from, to, msg } => {
+            Ev::Deliver {
+                from,
+                to,
+                msg,
+                carry,
+            } => {
+                // A hold message on a link that closed since arrives
+                // nowhere, and closes nothing more.
+                if let Some(Carry::On(id)) = carry
+                    && !self.links.is_open(id)
+                {
+                    return;
+                }
                 let Some(node) = self.nodes.get(&to) else {
                     // The sink: never down, never paused.
-                    self.deliver(from, to, msg);
+                    self.deliver(from, to, *msg, carry);
                     return;
                 };
                 if !node.up {
-                    self.lost(from, to, &msg);
                     return;
                 }
                 if node.paused_until > self.now {
                     let t = node.paused_until;
-                    self.at(t, Ev::Deliver { from, to, msg });
+                    self.at(
+                        t,
+                        Ev::Deliver {
+                            from,
+                            to,
+                            msg,
+                            carry,
+                        },
+                    );
                     return;
                 }
                 self.log(format_args!("{from}->{to} {msg:?}"));
-                self.deliver(from, to, msg);
+                self.deliver(from, to, *msg, carry);
             }
             Ev::NoWay(id, voter, round) => {
                 let node = &self.nodes[&id];
@@ -1152,15 +1182,15 @@ impl Bus {
                 let out = c.candidate.link_closed(voter);
                 self.outputs(id, out);
             }
-            Ev::VoterLinkClosed(server, client) => {
+            Ev::VoterLinkClosed(server, client, id) => {
                 let node = &self.nodes[&server];
                 if node.paused_until > self.now {
                     let t = node.paused_until;
-                    self.at(t, Ev::VoterLinkClosed(server, client));
+                    self.at(t, Ev::VoterLinkClosed(server, client, id));
                     return;
                 }
                 if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
-                    v.link_closed(client, 0);
+                    v.link_closed(client, id);
                     self.due(server);
                 }
             }
@@ -1400,20 +1430,7 @@ impl Bus {
         self.report.crashes += 1;
         self.log(format_args!("crash {id}"));
         // Its links close.
-        let up = |n: &WorkerId| self.nodes[n].up;
-        let pairs: Vec<(WorkerId, WorkerId)> = if Self::is_client(id) {
-            self.servers()
-                .into_iter()
-                .filter(up)
-                .map(|s| (id, s))
-                .collect()
-        } else {
-            (self.members().into_iter())
-                .filter(|&c| Self::is_client(c) && up(&c))
-                .map(|c| (c, id))
-                .collect()
-        };
-        for (client, server) in pairs {
+        for (client, server) in self.links.of(id) {
             self.close(client, server);
         }
         if let Some(i) = self.open.remove(&id) {
@@ -1555,12 +1572,13 @@ impl Bus {
             let Some((to, reply)) = node.voter.as_mut().and_then(|v| v.due()) else {
                 return;
             };
+            let link = node.voter.as_ref().and_then(|v| v.link(to));
             let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(server));
-            self.send(server, to, Msg::HoldReply(signed));
+            self.answer_on(server, to, Msg::HoldReply(signed), link);
         }
     }
 
-    fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg) {
+    fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg, carry: Option<Carry>) {
         if let Msg::Effect(certificate, id) = msg {
             self.sink(from, certificate, id);
             return;
@@ -1574,6 +1592,12 @@ impl Bus {
             .map(|n| n.boot);
         match msg {
             Msg::Hold(r) => {
+                let carry = carry.unwrap_or(Carry::NoWay);
+                self.links.delivered(carry);
+                let link = match carry {
+                    Carry::On(id) => Some(id),
+                    Carry::NoWay => None,
+                };
                 let node = self.nodes.get_mut(&to).unwrap();
                 let Some(voter) = node.voter.as_mut() else {
                     return;
@@ -1584,12 +1608,12 @@ impl Bus {
                 let reply = if self.liar == Some(to) {
                     lie(from, lifetime.unwrap_or_default(), &r)
                 } else {
-                    answer(mutant, voter, from, 0, &r)
+                    answer(mutant, voter, from, link.unwrap_or_default(), &r)
                 };
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
-                self.send(to, from, Msg::HoldReply(signed));
+                self.answer_on(to, from, Msg::HoldReply(signed), link);
                 self.due(to);
             }
             Msg::Withdraw(round) => {
@@ -2033,6 +2057,7 @@ impl Bus {
             }
             self.now = t;
             self.handle(ev);
+            self.check_waiting();
         }
         self.now = end;
         for &i in self.open.values() {
@@ -2047,6 +2072,9 @@ impl Bus {
         }
         if let Some(t) = self.tag_reused {
             return Err(format!("{t:?} was stored with two values"));
+        }
+        if let Some(law) = &self.links.broken {
+            return Err(format!("links: {law}"));
         }
         let end = self.p.faults + self.p.settle;
         let mut tenures: Vec<Tenure> = self

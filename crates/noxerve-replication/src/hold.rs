@@ -1304,6 +1304,16 @@ impl HoldCandidate {
         matches!(self.state, State::PreVote { .. } | State::Grant { .. })
     }
 
+    /// The pre-vote round under way and the voters at which the candidate
+    /// believes its pre-vote of that round waits: each refused it because
+    /// another member holds, and answers it again once it can grant.
+    pub fn waits_at(&self) -> Option<(RoundId, &BTreeSet<WorkerId>)> {
+        match &self.state {
+            State::PreVote { round } => Some((round.id, &round.waits)),
+            _ => None,
+        }
+    }
+
     /// Whether a release or handover is under way.
     pub fn is_releasing(&self) -> bool {
         matches!(self.state, State::Releasing { .. })
