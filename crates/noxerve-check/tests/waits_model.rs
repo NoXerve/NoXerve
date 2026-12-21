@@ -742,18 +742,19 @@ fn missed_without_a_path() -> WaitsModel {
 ///   hold whose handover brings it: with no path to a voter, its releases
 ///   go round for ever, and the run passes its allowance of messages.
 ///
-/// The model cannot show `answers-no-later-claim` (rule 11: a candidate
-/// tells a later-ranked member once more when that member claims the
-/// hold), and its unit test alone finds it
+/// The model does not find `answers-no-later-claim` (rule 11: a
+/// candidate tells a later-ranked member once more when that member
+/// claims the hold), and its unit test alone finds it
 /// (`waits::a_later_claim_of_a_named_holder_is_answered_once`). The rule
 /// covers a member that took an epoch at the voters after it was first
-/// told. Such a grant changes the voter, and a voter answers each pre-vote
-/// that waits there again after anything that changed it (voter rule 7),
-/// naming the member with the newer epoch: the candidate tells the member
-/// again on that answer. In the model no answer is lost, as a link that
-/// takes a request always delivers its reply; the rule matters only where
-/// that answer is lost with a link that closes, before the request goes
-/// again.
+/// told. That grant changes the voter, and the candidate hears the newer
+/// epoch from the voter anyway: a pre-vote that waits there is answered
+/// again (voter rule 7), and a grant asked there is refused naming the
+/// member with a newer `highest`, which sends it `back` again (rule 9).
+/// An answer that
+/// a closing link loses is asked for again once the voter is back. So rule
+/// 11 tells the member one answer earlier, and no run that the model
+/// makes needs it to reach a holder.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
