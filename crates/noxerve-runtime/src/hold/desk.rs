@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::driver::Driver;
 use crate::hold::Token;
+use crate::machines::pins::Pins;
 use crate::storage::StoragePath;
 use crate::wire;
 
@@ -877,22 +878,28 @@ impl Desk {
         let Some(agreed) = agreed.or(st.pinned.as_ref().map(|_| voters)) else {
             return Decided::Now(recovering());
         };
-        match &st.pinned {
+        // Not pinned, the voter stands on the set its worker held the hold
+        // on, or was shown a certificate of, as on a pin (rule 1).
+        let own = match st.pinned.as_deref() {
+            Some(p) => Some(p),
+            None => Pins::first_granted(st.shown.as_deref(), || agreed).used(),
+        };
+        match own {
             // A set that a move made is never named without its moves:
             // the candidate follows them, or has more of them and
             // installs the voter.
-            Some(p) if p.as_slice() != voters => {
+            Some(p) if p != voters => {
                 let moves = st.voter.moving().moves.clone();
                 if !moves.is_empty() {
                     return Decided::Now(Decision::Moved(moves));
                 }
-                let own = p.clone();
+                let own = p.to_vec();
                 if st.refused.iter().any(|r| r == voters) {
                     return Decided::Now(Decision::Voters(own));
                 }
                 st.refused.push(voters.to_vec());
                 let moving = st.voter.moving().clone();
-                let bytes = self.bytes(&st, st.voter.durable(), Some(own.clone()), &moving);
+                let bytes = self.bytes(&st, st.voter.durable(), st.pinned.clone(), &moving);
                 return Decided::Refuse(own, bytes);
             }
             // A set placement does not give, or one the voter refused
@@ -970,28 +977,8 @@ impl Desk {
     }
 }
 
-impl super::Hold {
-    /// Whether this worker's voter keeps the hold for nobody: it knows no
-    /// holder, or stored the release of the one it knows, and no tenure is
-    /// open.
-    #[cfg(test)]
-    pub(crate) fn voter_free(&self) -> bool {
-        let d = self.rt.desk.durable();
-        (d.holder.is_none() || d.released) && d.open.is_empty()
-    }
-
-    /// The set this worker's voter is pinned to.
-    #[cfg(test)]
-    pub(crate) fn voter_pin(&self) -> Option<Vec<WorkerId>> {
-        self.rt.desk.pinned()
-    }
-
-    /// Whether this worker's voter refuses `set` for good.
-    #[cfg(test)]
-    pub(crate) fn voter_refuses(&self, set: &[WorkerId]) -> bool {
-        self.rt.desk.refuses(set)
-    }
-}
+#[cfg(test)]
+mod looks;
 
 #[cfg(test)]
 // The tests act as programs do: they start tasks and wait on the clock.

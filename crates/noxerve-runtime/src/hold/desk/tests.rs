@@ -558,6 +558,31 @@ async fn an_unpinned_voter_votes_only_for_the_set_placement_gives() {
     assert_eq!(desk.pinned(), Some(agreed.to_vec()));
 }
 
+/// A voter that is not pinned, whose worker held the hold on a set or was
+/// shown a certificate of it, stands on that set as on a pin, whatever
+/// placement gives: it names it to a request for another first set, and
+/// stores, once, that it refused that one; it grants the set itself.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unpinned_voter_stands_on_the_set_its_worker_held_on() {
+    let kept = Arc::new(Kept::default());
+    let desk = Desk::new(7, Some(kept.clone()), None);
+    let (held, placed) = ([3, 7, 9], [5, 7, 9]);
+    desk.shown(&held);
+    for _ in 0..2 {
+        let d = vote(&desk, 10, &placed, &grant(1, 1), Some(&placed)).await;
+        assert!(matches!(&d, Decision::Voters(set) if *set == held), "{d:?}");
+    }
+    assert_eq!(kept.0.lock().unwrap().len(), 1);
+    assert!(desk.refuses(&placed));
+    assert_eq!(desk.pinned(), None);
+    let d = vote(&desk, 10, &held, &grant(1, 1), Some(&placed)).await;
+    assert!(
+        matches!(&d, Decision::Reply { pinned: Some(p), .. } if *p == held),
+        "{d:?}"
+    );
+    assert_eq!(desk.pinned(), Some(held.to_vec()));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_voter_pinned_as_its_worker_caught_up_names_that_set() {
     let store = Arc::new(Kept::default());

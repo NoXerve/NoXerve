@@ -48,6 +48,9 @@ struct Rules {
     forget_asking: bool,
     /// An answer names no other worker, and waits for no newcomer.
     name_nobody: bool,
+    /// A member that is not pinned grants a first set by placement alone,
+    /// also once it used another.
+    grant_after_use: bool,
     /// A worker leaves out a set that it is not in, whoever is in its view.
     leave_out: bool,
     /// The object is pinned to worker 1 alone, and each worker that has
@@ -64,8 +67,8 @@ struct Rules {
     /// None joins while another is down. One that is up may go down at any
     /// step, also while another catches up.
     one_at_a_time: bool,
-    /// None joins before every worker that caught up is in the view of
-    /// every other one that did.
+    /// None joins before every other worker caught up, and is in the view
+    /// of every other one, as protocol item 26 asks of an operator.
     all_in_view: bool,
     /// The only member that worker 4 joins through, if one is named: a
     /// search of every state is as many of these as there are members.
@@ -81,6 +84,7 @@ const ANY: Rules = Rules {
     forget_asker: false,
     forget_asking: false,
     name_nobody: false,
+    grant_after_use: false,
     leave_out: false,
     learn: false,
     downs: 0,
@@ -351,11 +355,11 @@ impl World {
     /// Whether the rules let worker `id`, which has not caught up, join.
     fn may_join(&self, id: WorkerId, rules: Rules) -> bool {
         let others = || self.up.iter().filter(move |(w, _)| **w != id);
-        let caught_up = || others().filter(|(_, n)| !n.pins.is_catching_up());
         let in_turn = !rules.learn || id != 4 || self.up.contains_key(&3);
         let all_up = !rules.one_at_a_time || others().all(|(_, n)| !n.down);
+        let caught_up = || others().all(|(_, n)| !n.pins.is_catching_up());
         let in_view = !rules.all_in_view
-            || caught_up().all(|(&a, _)| caught_up().all(|(&b, _)| self.views(a, b)));
+            || caught_up() && others().all(|(&a, _)| others().all(|(&b, _)| self.views(a, b)));
         in_turn && all_up && in_view
     }
 
@@ -588,10 +592,16 @@ impl World {
             Step::Grant { to, member } => {
                 let (set, _) = w.up[&to].asking.clone().expect("a set it asks for");
                 let m = w.node(member);
-                if m.pinned.is_none() && placed(rank, &m.pins.base(&set)) == set {
-                    m.pinned = Some(set.clone());
+                // Not pinned, a member stands on the set it used as on a pin.
+                let used = m.used.clone().filter(|_| !rules.grant_after_use);
+                if m.pinned.is_none() {
+                    let base = m.pins.base(&set);
+                    let first = Pins::first_granted(used.clone(), || placed(rank, &base));
+                    if first.set() == set {
+                        m.pinned = Some(set.clone());
+                    }
                 }
-                let pinned = m.pinned.clone();
+                let pinned = m.pinned.clone().or(used);
                 let n = w.node(to);
                 if pinned.as_ref() == Some(&set) {
                     let (_, granted) = n.asking.as_mut().expect("a set it asks for");

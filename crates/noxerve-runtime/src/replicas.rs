@@ -1740,17 +1740,11 @@ impl Replicas {
         if !self.keeps_lists(mesh) {
             return Some(self.stateless(request, Answer::Recovering));
         }
-        // An operation of this worker completed on a set: it has a quorum,
-        // and no other first set is granted here.
-        let used = self
-            .fences
-            .lock()
-            .expect("fences lock")
-            .get(k)
-            .map(|f| f.0.clone());
-        let agreed = used
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| self.agreed_set(mesh, &k.0, &k.1, set));
+        let used = (self.fences.lock().expect("fences lock").get(k)).map(|f| f.0.clone());
+        let agreed = crate::machines::pins::Pins::first_granted(used, || {
+            self.agreed_set(mesh, &k.0, &k.1, set)
+        });
+        let agreed = agreed.set();
         if agreed == set {
             return None;
         }
