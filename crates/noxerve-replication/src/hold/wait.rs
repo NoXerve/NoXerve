@@ -260,12 +260,14 @@ impl HoldVoter {
                 }
             }
             // A yes names it. A member named before it, which ranks after
-            // it, was answered yes and is let go of.
+            // it, waits again, as one that a better waiter takes the
+            // naming from ([`due`](Self::due)): its yes binds nobody, and
+            // its attempt may need this voter once the better one is done.
             HoldReply::PreVote { refusal: None, .. } => {
                 self.waiting.open.remove(&from);
                 let before = self.waiting.named.replace((from, round, version));
-                if let Some((n, r, _)) = before.filter(|&(n, ..)| n != from) {
-                    self.waiting.let_go(n, r);
+                if let Some((n, r, v)) = before.filter(|&(n, ..)| n != from) {
+                    self.waiting.open.insert(n, (r, v));
                 }
             }
             _ => {

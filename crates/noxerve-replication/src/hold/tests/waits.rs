@@ -208,11 +208,11 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
     assert_eq!(v.named(), None);
 }
 
-/// A member named, which a better-ranked one then takes the place of, was
-/// answered yes: a copy of its older pre-vote that comes late waits
-/// nowhere, and the voter keeps no pre-vote of it older than the newest.
+/// A member named, which a better-ranked one then takes the place of,
+/// waits again with its newest pre-vote: a copy of an older one that comes
+/// late takes its place nowhere.
 #[test]
-fn a_late_pre_vote_of_a_member_named_before_a_better_one_waits_nowhere() {
+fn a_late_pre_vote_of_a_member_named_before_a_better_one_takes_no_place() {
     let salt = GroupSalt::derive(b"test");
     let order = succession(&salt, &View::new(0, [10, 20, 30]), b"lead");
     let mut v = HoldVoter::new().with_ranking(salt, b"lead");
@@ -232,7 +232,7 @@ fn a_late_pre_vote_of_a_member_named_before_a_better_one_waits_nowhere() {
         }
     ));
     v.take_pre_vote(order[1], 0, &late, &reply);
-    assert_eq!(v.kept_round(order[1]), None, "the late copy waits nowhere");
+    assert_eq!(v.kept_round(order[1]), Some(r(3)), "the newest waits again");
 }
 
 /// The voter names 10 for its pre-vote of round 2 and then grants it the
@@ -275,7 +275,11 @@ fn a_better_ranked_member_is_named_at_once() {
         HoldReply::PreVote { refusal: None, .. }
     ));
     assert_eq!(v.named(), Some(order[0]));
-    assert_eq!(v.waiting().collect::<Vec<_>>(), vec![order[2]]);
+    let mut waiting: Vec<WorkerId> = v.waiting().collect();
+    waiting.sort();
+    let mut expected = vec![order[1], order[2]];
+    expected.sort();
+    assert_eq!(waiting, expected, "the member named before waits again");
 }
 
 /// A candidate whose pre-vote waits at a voter probes no voter for its

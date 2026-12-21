@@ -356,6 +356,18 @@ PLANTS = {
             f"        if !{on('drops-any-pre-vote-on-a-close')} && self.waiting.links.get(&from) != Some(&link) {{",
         )
     ],
+    "lets-a-replaced-naming-go": [
+        (
+            WAIT,
+            "                    self.waiting.open.insert(n, (r, v));\n                }\n            }",
+            "                    self.waiting.open.insert(n, (r, v));\n"
+            f"                    if {on('lets-a-replaced-naming-go')} {{\n"
+            "                        self.waiting.open.remove(&n);\n"
+            "                        self.waiting.let_go(n, r);\n"
+            "                    }\n"
+            "                }\n            }",
+        )
+    ],
     "withdrawn-pre-vote-waits": [
         (
             WAIT,
@@ -487,6 +499,7 @@ TESTS = {
     "keeps-a-behind-waiter-silent": "hold::tests::waits::a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another",
     "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
     "drops-any-pre-vote-on-a-close": "hold::tests::waits::the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting",
+    "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
