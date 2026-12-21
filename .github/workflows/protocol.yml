@@ -156,12 +156,30 @@ jobs:
           cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 --skip no_loss_during_a_join
       - name: Groups that grow, 10,000 seeds of their cores, and 40 of whole workers that lose state
         if: ${{ matrix.check == 'growth' }}
-        # Seeds of this night: day number × 10,000, and × 1,000.
+        # Seeds of this night: day number × 10,000, and × 1,000. With the
+        # peak memory and time of each run, and the memory in use every 30
+        # seconds: a run that outgrows the runner ends it without a message.
+        # The two cores of groups run together, as one; the tests of whole
+        # workers one at a time.
         run: |
+          bin=$(cargo test --release --locked -p noxerve-runtime --lib --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "noxerve_runtime") | .executable')
+          while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
+          trap "kill $!" EXIT
+          peak() {
+            /usr/bin/time -f "peak memory of $1: %M KB, %e s" "$bin" "${@:2}" --nocapture
+          }
+          each() {
+            tests=$("$bin" --list "$1" 2>/dev/null | sed -n 's/: test$//p' | grep "^$1")
+            test -n "$tests"
+            for test in $tests; do
+              peak "$test" --exact "$test"
+            done
+          }
           NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 10000 )) NOXERVE_SIM_SEEDS=10000 \
-            cargo test --release --locked -p noxerve-runtime --lib machines::sim::growth::a_group_that_grows -- --nocapture
+            peak "the cores of groups" machines::sim::growth::a_group_that_grows
           NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 1000 )) NOXERVE_SIM_SEEDS=40 \
-            cargo test --release --locked -p noxerve-runtime --lib sim::growths -- --nocapture
+            each sim::growths
       - name: Bursts of up to 1,000 joining workers, and what reconciliation sends
         if: ${{ matrix.check == 'reconcile model' }}
         env:
