@@ -1428,7 +1428,9 @@
           "rounds": 6,
           "then": {
             "degraded": true,
-            "events": [],
+            "events": [
+              "reach"
+            ],
             "progress": 0
           }
         },
@@ -1436,9 +1438,7 @@
           "rounds": 1,
           "then": {
             "degraded": true,
-            "events": [
-              "reach"
-            ],
+            "events": [],
             "progress": 0
           }
         },

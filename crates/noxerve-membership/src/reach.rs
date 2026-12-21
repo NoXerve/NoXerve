@@ -50,19 +50,27 @@ impl Membership {
     }
 
     /// The members this one still hears, if they are too few to decide
-    /// anything; `None` while it decides.
+    /// anything; `None` while it decides. Once too few, they stay too few
+    /// until enough members were heard since: a member that was degraded,
+    /// and hears one other again, decides nothing all the same, although
+    /// by the clock it is not yet on the small side.
     fn hears_only(&self) -> Option<Vec<WorkerId>> {
         let n = self.len();
+        let need = self.config.witnesses_in(n);
         // In a group of two the verdict follows by itself.
-        if self.config.witnesses_in(n) > 0 && self.is_degraded() {
+        if need > 0 && self.is_degraded() {
             return Some(Vec::new());
         }
-        self.is_on_small_side().then(|| {
-            let wait = self.config.suspicion_rounds_after(n, 0);
-            let heard = (self.latest.iter()).filter(|(round, _)| self.round - round <= wait);
+        let heard_since = |since: u64| {
+            let heard = (self.latest.iter()).filter(|&&(round, _)| round >= since);
             let mut heard: Vec<WorkerId> = heard.map(|&(_, m)| m).collect();
             heard.sort_unstable();
             heard
+        };
+        let still = self.cut_off.is_some() && heard_since(self.cut_at).len() < need;
+        (still || self.is_on_small_side()).then(|| {
+            let wait = self.config.suspicion_rounds_after(n, 0);
+            heard_since(self.round.saturating_sub(wait))
         })
     }
 
@@ -70,6 +78,9 @@ impl Membership {
     pub(super) fn tell_reach(&mut self) {
         let now = self.hears_only();
         if now != self.cut_off {
+            if self.cut_off.is_none() {
+                self.cut_at = self.round;
+            }
             self.cut_off = now;
             self.out.events.push(Event::Reach);
         }

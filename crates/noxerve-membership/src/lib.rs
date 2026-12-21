@@ -278,6 +278,8 @@ pub struct Membership {
     /// What [`Event::Reach`] last told: `None` while this member decides,
     /// and otherwise the members it still hears.
     cut_off: Option<Vec<WorkerId>>,
+    /// The round in which this member came to hear too few, while it does.
+    cut_at: u64,
     /// How many of this member's own probes in a row ended without an
     /// answer from anybody: no ack, no nack, and no fresh heartbeat.
     unanswered: u32,
@@ -384,6 +386,7 @@ impl Membership {
             latest: VecDeque::new(),
             grown: 0,
             cut_off: None,
+            cut_at: 0,
             unanswered: 0,
             missed: 0,
             hears_nobody: false,
