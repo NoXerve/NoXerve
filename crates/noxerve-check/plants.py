@@ -156,6 +156,13 @@ PLANTS = {
             f"|| (before.released && !{on('names-past-a-new-grant')})) =>",
         )
     ],
+    "forgets-a-pre-vote-let-go": [
+        (
+            WAIT,
+            ".chain(w.answered.get(&from))",
+            f".chain(w.answered.get(&from).filter(|_| !{on('forgets-a-pre-vote-let-go')}))",
+        )
+    ],
     "probe-kept-waiting": [
         (
             WAIT,
@@ -387,6 +394,7 @@ COSTS = {
 
 # By name: the test that finds the bug.
 TESTS = {
+    "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
     "unread-handover": "hold::tests::an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists",

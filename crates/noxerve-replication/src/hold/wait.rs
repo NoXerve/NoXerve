@@ -54,6 +54,10 @@ pub(super) struct Waiting {
     /// The newest round that each candidate withdrew: a pre-vote of that
     /// round or an older one that comes after came late.
     withdrawn: BTreeMap<WorkerId, RoundId>,
+    /// The newest round of each candidate whose pre-vote the voter let go
+    /// of, answered, without a newer one: a pre-vote of that round or an
+    /// older one that comes after came late, as after a withdrawal.
+    answered: BTreeMap<WorkerId, RoundId>,
 }
 
 impl Waiting {
@@ -67,6 +71,16 @@ impl Waiting {
         {
             self.withdrawn.remove(&member);
         }
+        if (self.answered.get(&member)).is_some_and(|w| w.incarnation < incarnation) {
+            self.answered.remove(&member);
+        }
+    }
+
+    /// The pre-vote of `from` of `round` was answered and waits no more:
+    /// a copy of it, or of an older one, that comes later came late.
+    fn let_go(&mut self, from: WorkerId, round: RoundId) {
+        let answered = self.answered.entry(from).or_insert(round);
+        *answered = (*answered).max(round);
     }
 
     /// A stored state: a member that the voter named holds now, or held
@@ -172,8 +186,9 @@ impl HoldVoter {
             // A member granted the hold waits here no more.
             if let HoldReply::Granted { holder, .. } = reply
                 && holder.worker == from
+                && let Some((round, _)) = self.waiting.open.remove(&from)
             {
-                self.waiting.open.remove(&from);
+                self.waiting.let_go(from, round);
             }
             return;
         };
@@ -194,13 +209,13 @@ impl HoldVoter {
         {
             return;
         }
-        // So did one of a round that the candidate withdrew already, or of
-        // an older one: it would wait here for an attempt that is over.
-        if self
-            .waiting
-            .withdrawn
-            .get(&from)
-            .is_some_and(|&w| w >= round)
+        // So did one of a round that the candidate withdrew already, or
+        // that the voter let go of answered, or of an older one: it would
+        // wait here for an attempt that is over.
+        let w = &self.waiting;
+        if (w.withdrawn.get(&from).into_iter())
+            .chain(w.answered.get(&from))
+            .any(|&w| w >= round)
         {
             return;
         }
@@ -248,8 +263,8 @@ impl HoldVoter {
         self.waiting.withdrawn.get(&from).copied()
     }
 
-    /// Forgets each withdrawn round for which `under_way(candidate, round)`
-    /// is false. Only a pre-vote of that round or an older one that comes
+    /// Forgets each round withdrawn, or let go of answered, for which
+    /// `under_way(candidate, round)` is false. Only a pre-vote of that round or an older one that comes
     /// after reads it, so one that knows every message under way, as a
     /// model does, forgets it once none is: no answer changes, and states
     /// that differ only in it are one.
@@ -259,6 +274,9 @@ impl HoldVoter {
     ) {
         self.waiting
             .withdrawn
+            .retain(|&from, &mut round| under_way(from, round));
+        self.waiting
+            .answered
             .retain(|&from, &mut round| under_way(from, round));
     }
 
@@ -304,6 +322,7 @@ impl HoldVoter {
         if let Some(holder) = self.waiting.handed.take()
             && let Some((round, _)) = self.waiting.open.remove(&holder)
         {
+            self.waiting.let_go(holder, round);
             let reply = HoldReply::PreVote {
                 round,
                 refusal: Some(Refusal::Held { holder }),

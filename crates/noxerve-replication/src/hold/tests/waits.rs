@@ -131,6 +131,47 @@ fn a_voter_names_nobody_once_a_member_that_released_holds_again() {
     assert!(v.waiting().any(|w| w == 10), "10 waits again");
 }
 
+/// A handover makes 10 the holder while its pre-vote of round 3 waits:
+/// the voter tells it so and lets that pre-vote go. A copy of its older
+/// pre-vote of round 1 that comes late, before the withdrawal of that
+/// round, waits nowhere and names nobody: the voter keeps no pre-vote of
+/// 10 older than the newest it had.
+#[test]
+fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
+    let mut v = held(None);
+    let newer = HoldRequest::PreVote {
+        round: r(3),
+        version: 0,
+        probe: false,
+    };
+    let reply = v.vote(10, &newer).reply;
+    v.take_pre_vote(10, &newer, &reply);
+    assert_eq!(v.kept_round(10), Some(r(3)));
+    let handover = HoldRequest::Release {
+        round: r(2),
+        token: token(1),
+        successor: Some(Holder {
+            worker: 10,
+            incarnation: 1,
+        }),
+        version: 0,
+    };
+    v.handle(9, &handover);
+    let (told, reply) = v.due().expect("10 is told");
+    assert_eq!(told, 10);
+    assert!(matches!(
+        reply,
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Held { holder: 10 }),
+            ..
+        }
+    ));
+    let late = ask(&mut v, &[10]);
+    assert_eq!(late.len(), 1);
+    assert_eq!(v.kept_round(10), None, "the late copy waits nowhere");
+    assert_eq!(v.named(), None);
+}
+
 /// A member that ranks before the one named is named at once; one that
 /// ranks after waits.
 #[test]
