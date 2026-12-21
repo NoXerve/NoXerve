@@ -45,11 +45,8 @@ pub(crate) enum Rule {
     /// Planted: a worker that goes on as a later start takes an admission
     /// before every request made as the start before has been answered.
     Unwaited,
-    /// Planted: a worker counts an address that admitted it as settled, as
-    /// it counts any other.
-    Unheld,
-    /// Planted: so does it one that the start before asked, whose answer
-    /// it waits for.
+    /// Planted: a worker counts an address that the start before asked,
+    /// whose answer it waits for, as settled, as it counts any other.
     Unawaited,
 }
 
@@ -57,9 +54,7 @@ impl Rule {
     pub(crate) fn closed(self, closed: bool, me: Start, known: &Reports) -> bool {
         let on = |s: Start| known.get(&s).and_then(|r| r.on.clone());
         match self {
-            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unheld | Rule::Unawaited => {
-                closed
-            }
+            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unawaited => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }

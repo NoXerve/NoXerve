@@ -167,23 +167,15 @@ fn a_worker_whose_members_crash_ends_with_what_it_holds() {
     }
 }
 
-/// The planted rule: a worker that counts an address that admitted it as
-/// settled fails with the admission in hand.
-#[test]
-fn a_worker_that_counts_a_held_admission_as_settled_is_found() {
-    let swept = run(&members_that_crash(FAIL, Rule::Unheld), "Unheld");
-    let (_, broken) = swept.broken.first().expect("a broken law");
-    assert!(broken.contains("fails with an admission"), "{broken}");
-}
-
 /// The planted rule: a worker that counts an address that the start before
 /// asked as settled, while it waits for its answer, fails with that request
-/// open.
+/// open, or with an admission in hand that waits for it.
 #[test]
 fn a_worker_that_counts_an_open_earlier_request_as_settled_is_found() {
     let swept = run(&members_that_crash(FAIL, Rule::Unawaited), "Unawaited");
     let (_, broken) = swept.broken.first().expect("a broken law");
-    assert!(broken.contains("fails as 2 while the request"), "{broken}");
+    let found = ["while the request of its start", "fails with an admission"];
+    assert!(found.iter().any(|f| broken.contains(f)), "{broken}");
 }
 
 /// The planted rule: a worker that goes on as a later start without asking

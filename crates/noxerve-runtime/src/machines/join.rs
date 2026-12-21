@@ -281,16 +281,21 @@ impl Join {
     /// The starts that can still admit this worker, if all of them are
     /// joining themselves; `None` while anyone else can.
     fn on(&self) -> Option<Vec<Start>> {
-        // An admission in hand, and a request made before a raise, whose
-        // answer it waits for to take one, can still admit it, however
-        // settled their addresses were.
-        let pending = |a: &Address| a.at == At::Held || a.earlier;
+        // A request made before a raise, whose answer it waits for to take
+        // one, can still admit it, however settled its address was. So
+        // can an admission in hand, which waits only for such a request:
+        // it is taken the moment none is open.
         #[cfg(test)]
-        let pending = |a: &Address| match self.config.rule {
-            model::Rule::Unheld => a.earlier,
-            model::Rule::Unawaited => a.at == At::Held,
-            _ => pending(a),
-        };
+        assert!(
+            self.end.is_some()
+                || self.earlier()
+                || self.config.rule == model::Rule::Unwaited
+                || self.addresses.iter().all(|a| a.at != At::Held),
+            "an admission waits in hand with no earlier request open"
+        );
+        let pending = |a: &Address| a.earlier;
+        #[cfg(test)]
+        let pending = |a: &Address| self.config.rule != model::Rule::Unawaited && pending(a);
         if self.end.is_some() || self.addresses.iter().any(pending) {
             return None;
         }
