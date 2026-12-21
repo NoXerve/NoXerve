@@ -987,6 +987,8 @@ struct RtState {
     /// and its voter refused too, and another set that others hold on or a
     /// voter is pinned to.
     first_sets: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
+    /// The first pin this worker's voter drops now, on its answers.
+    dropping: Option<Vec<WorkerId>>,
     /// Handovers a majority took, and those it did not.
     handed: u64,
     not_handed: u64,
@@ -1239,6 +1241,7 @@ impl HoldRt {
                 elsewhere: Default::default(),
                 refusing: Default::default(),
                 first_sets: None,
+                dropping: None,
                 handed: 0,
                 not_handed: 0,
                 lifetimes: BTreeMap::new(),

@@ -56,8 +56,10 @@ impl HoldRt {
             return;
         }
         // This worker's voter pinned to it drops it on the same answers,
-        // and then refuses it (rule 7).
-        if self.desk.pinned().as_deref() == Some(asked) {
+        // and then refuses it (rule 7): the candidate takes a set by rule 3,
+        // also on answers that come while the drop is stored.
+        let dropping = st.dropping.as_deref() == Some(asked);
+        if dropping || self.desk.pinned().as_deref() == Some(asked) {
             return;
         }
         // A set a voter named is dead, and this worker's voter is free:
@@ -117,6 +119,7 @@ impl HoldRt {
     pub(super) fn drop_pin(
         &self,
         mesh: &Arc<Mesh>,
+        st: &mut RtState,
         pinned: Vec<WorkerId>,
         from: WorkerId,
         then: Dropped,
@@ -124,18 +127,28 @@ impl HoldRt {
         let Some(rt) = self.this.upgrade() else {
             return;
         };
+        st.dropping = Some(pinned.clone());
         let mesh = mesh.clone();
         mesh.driver.clone().spawn(async move {
-            match rt.desk.drop_pin(&mesh.driver, &pinned).await {
+            let dropped = rt.desk.drop_pin(&mesh.driver, &pinned).await;
+            let ended = || rt.lock().dropping = None;
+            match dropped {
                 Ok(true) => {}
-                Ok(false) => return,
+                Ok(false) => return ended(),
                 Err(e) => {
+                    ended();
                     let what = format!("hold {}: cannot store the voter's state: {e}", rt.name);
                     return fault(&mesh, what);
                 }
             }
             mesh.publish_meta();
             let mut st = rt.lock();
+            st.dropping = None;
+            // The candidate lets the dropped set go, whatever it takes next
+            // (rule 3): asked again, it would be told the set is dead.
+            if st.voters.as_ref() == Some(&pinned) {
+                st.place_again();
+            }
             // The refusals counted in this call stay: each is for good.
             st.elsewhere = Default::default();
             st.first_sets = None;
@@ -172,7 +185,7 @@ impl HoldRt {
             && let Some(pinned) = self.desk.pinned()
             && let Some(pinned) = self.refused_by_most(st, from, pinned, asked)
         {
-            return self.drop_pin(mesh, pinned, from, Dropped::Nothing);
+            return self.drop_pin(mesh, st, pinned, from, Dropped::Nothing);
         }
         // A voter of this worker's set that missed the moves into it, still
         // pinned to a set they moved on from, or not pinned: it is
@@ -196,7 +209,7 @@ impl HoldRt {
         }
         if let Some(pinned) = self.desk.pinned().filter(|pinned| *pinned != set) {
             match self.refused_by_most(st, from, pinned.clone(), asked) {
-                Some(pinned) => self.drop_pin(mesh, pinned, from, Dropped::Set(set)),
+                Some(pinned) => self.drop_pin(mesh, st, pinned, from, Dropped::Set(set)),
                 None => self.conflict(mesh, st, &set),
             }
             return;
