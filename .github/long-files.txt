@@ -9,7 +9,6 @@ crates/noxerve-replication/src/hold/tests.rs
 crates/noxerve-replication/src/register.rs
 crates/noxerve-runtime/src/blob.rs
 crates/noxerve-runtime/src/hold.rs
-crates/noxerve-runtime/src/machines/sim.rs
 crates/noxerve-runtime/src/machines/sim/blobs.rs
 crates/noxerve-runtime/src/mesh.rs
 crates/noxerve-runtime/src/mesh/relay.rs

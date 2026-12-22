@@ -39,6 +39,8 @@ pub(crate) struct Core {
     pub(crate) calls: calls::Calls,
     /// Whether this worker heard nobody after the last step of the view.
     quiet: bool,
+    /// The count of the pacer's ticks, as the last tick gave it.
+    now: u64,
     pub(crate) effects: effects::Effects,
     pub(crate) leave: leave::Leave,
     /// The declared `blob` objects, by name.
@@ -50,8 +52,8 @@ pub(crate) struct Core {
 /// One input to the core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
-    /// A tick of the pacer, for every machine.
-    Tick,
+    /// A tick of the pacer, for every machine: the count of its ticks.
+    Tick(u64),
     /// An input for `links`.
     Links(links::Input),
     /// An input for `view`.
@@ -91,6 +93,7 @@ impl Core {
             view: None,
             calls,
             quiet: false,
+            now: 0,
             effects: effects::Effects::default(),
             leave: leave::Leave::default(),
             blobs,
@@ -184,7 +187,11 @@ impl Core {
         }
         if round {
             let mut overdue = Vec::new();
-            let round = calls::Input::Round { round: now, heard };
+            let round = calls::Input::Round {
+                round: now,
+                heard,
+                now: self.now,
+            };
             self.calls.step(round, &mut overdue);
             for o in overdue {
                 match o {
@@ -286,7 +293,8 @@ impl Machine for Core {
 
     fn step(&mut self, input: Input, out: &mut Vec<Output>) {
         match input {
-            Input::Tick => {
+            Input::Tick(now) => {
+                self.now = now;
                 self.links(links::Input::Tick, out);
                 self.view(view::Input::Tick, out);
                 self.leave(leave::Input::Tick, out);

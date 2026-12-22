@@ -46,6 +46,7 @@ fn round(n: u64, heard: &[WorkerId]) -> Input {
     Input::Round {
         round: n,
         heard: heard.iter().map(|&w| (w, n - 1)).collect(),
+        now: 0,
     }
 }
 
@@ -396,6 +397,64 @@ fn a_change_of_the_view_or_the_doubts_looks_only_at_the_calls_it_bears_on() {
         );
         assert_eq!(c.visits, (2, 0), "{n} workers");
     }
+}
+
+#[test]
+fn an_attempt_that_never_went_out_leaves_the_last_one_not_due() {
+    let mut c = calls();
+    step(&mut c, view(&[1, 2, 3, 4, 5, 6, 7], &[]));
+    step(&mut c, round(1, &[]));
+    let route = Input::Route {
+        how: by_key(&[4, 2, 3]),
+        own: own(),
+        repeat: true,
+        deadline: 100,
+        now: 0,
+    };
+    assert_eq!(step(&mut c, route), send(4));
+    // It moves on from 4: the attempt at 2 is the last but one, and the
+    // last becomes due.
+    assert_eq!(step(&mut c, Input::Doubted(vec![4])), send(2));
+    // No link to 2 opens: the attempt never went out, and the next is not
+    // the last.
+    let unsent = Input::Attempted {
+        id: 1,
+        target: 2,
+        failure: Some(unavailable()),
+        sent: false,
+        now: 1,
+        own: own(),
+    };
+    assert_eq!(step(&mut c, unsent), send(3));
+    step(&mut c, round(3, &[5]));
+    // It moves on from 3: the last attempt is due from now, and 5 was heard
+    // before.
+    assert_eq!(step(&mut c, Input::Doubted(vec![3, 4])), []);
+    assert_eq!(step(&mut c, round(5, &[6])), send(6));
+}
+
+#[test]
+fn a_call_that_waits_ends_at_its_deadline() {
+    let mut c = calls();
+    step(&mut c, view(&[1, 2, 3, 4], &[]));
+    let route = Input::Route {
+        how: by_key(&[2, 3]),
+        own: own(),
+        repeat: true,
+        deadline: 50,
+        now: 0,
+    };
+    assert_eq!(step(&mut c, route), send(2));
+    assert_eq!(step(&mut c, ended(2, Some(unavailable()))), send(3));
+    // Its last attempt waits for news of 4.
+    assert_eq!(step(&mut c, ended(3, Some(unavailable()))), []);
+    let at = |now| Input::Round {
+        round: 2,
+        heard: Vec::new(),
+        now,
+    };
+    assert_eq!(step(&mut c, at(49)), []);
+    assert_eq!(step(&mut c, at(50)), [Output::Return(1)]);
 }
 
 #[test]

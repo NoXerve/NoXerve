@@ -240,6 +240,20 @@ PLANTS |= {
             "!Self::is_last(route) } else { Self::is_last(route) && route.due.is_none() })\n",
         ),
     ],
+    "due-after-unsent": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "if !Self::is_last(route) {",
+            f"if !Self::is_last(route) && !{on('due-after-unsent')} {{",
+        ),
+    ],
+    "waits-past-deadline": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "route.open.is_empty() && now >= route.deadline",
+            f"route.open.is_empty() && now >= route.deadline && !{on('waits-past-deadline')}",
+        ),
+    ],
 }
 
 # A run where a plant of membership shows: 1,000 members, one in eight
@@ -264,6 +278,10 @@ CHECKS = {
     "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
     "since-moved-on": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
     "tests::the_last_attempt_takes_news_from_when_it_became_due -- --exact",
+    "due-after-unsent": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "tests::an_attempt_that_never_went_out_leaves_the_last_one_not_due -- --exact",
+    "waits-past-deadline": "! cargo test --release --locked -p noxerve-runtime --lib machines::sim::"
+    "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
 }
 
 # By name: the test that finds the bug.

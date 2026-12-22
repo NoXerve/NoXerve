@@ -106,6 +106,8 @@ pub(crate) enum Input {
         round: u64,
         /// The members heard lately, and when.
         heard: Vec<(WorkerId, u64)>,
+        /// The pacer's tick it came at.
+        now: u64,
     },
     /// A call to `worker` began.
     Began(WorkerId),
@@ -606,7 +608,7 @@ impl Machine for Calls {
                 }
                 self.news(out);
             }
-            Input::Round { round, heard } => {
+            Input::Round { round, heard, now } => {
                 self.round = round;
                 self.heard = heard.into_iter().collect();
                 let mut overdue = BTreeSet::new();
@@ -626,6 +628,17 @@ impl Machine for Calls {
                 let well = overdue.into_iter().filter(|&w| !self.is_doubted(w));
                 out.extend(well.map(Output::CheckOn));
                 self.news(out);
+                // A call that waits with no attempt under way ends at its
+                // deadline, as its driver ends it.
+                let over = (self.waiting.iter()).filter(|id| {
+                    let route = &self.routes[id];
+                    route.open.is_empty() && now >= route.deadline
+                });
+                let over: Vec<u64> = over.copied().collect();
+                for id in over {
+                    self.forget(id);
+                    out.push(Output::Return(id));
+                }
             }
             Input::Began(worker) => self.loads.begin(worker),
             Input::Ended {
@@ -710,6 +723,10 @@ impl Machine for Calls {
                 let route = self.routes.get_mut(&id).expect("the route");
                 route.own = own;
                 route.sent -= usize::from(!sent);
+                // An attempt that never went out leaves the last one not due.
+                if !Self::is_last(route) {
+                    route.due = None;
+                }
                 // Whatever kept it here, it says nothing of other workers.
                 let passes = failure.as_ref().is_some_and(|f| !sent || f.is_retryable());
                 if passes {
