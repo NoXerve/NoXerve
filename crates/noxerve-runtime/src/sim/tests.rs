@@ -395,6 +395,8 @@ struct Ended {
     sum: i64,
     /// What workers did after they were shut down.
     noise: Vec<String>,
+    /// The shutdowns the plan drew.
+    stops: u64,
 }
 
 /// One run: the group starts, its programs run while links are cut and
@@ -405,7 +407,8 @@ fn run(seed: u64, plan: Plan) -> Ended {
     let world = World::new(seed);
     let group = Group::new(seed, &world);
     let mut faults = Rng(!seed);
-    let sum = world.run({
+    let mut stops = 0;
+    let (sum, stops) = world.run({
         let group = group.clone();
         async move {
             let world = group.world.clone();
@@ -427,6 +430,7 @@ fn run(seed: u64, plan: Plan) -> Ended {
                 let b = 1 + (a + faults.below(MACHINES - 1)) % MACHINES;
                 if faults.below(3) == 0 {
                     if plan.stops && faults.below(2) == 0 {
+                        stops += 1;
                         group.stop(a).await;
                     } else {
                         group.crash(a);
@@ -442,7 +446,7 @@ fn run(seed: u64, plan: Plan) -> Ended {
                     group.befell(&format!("machines {a} and {b} reach each other"));
                 }
             }
-            group.settled().await
+            (group.settled().await, stops)
         }
     });
     assert_eq!(world.rootless(), [""; 0], "seed {seed}");
@@ -452,6 +456,7 @@ fn run(seed: u64, plan: Plan) -> Ended {
         noise: world.noise(),
         ledger,
         sum,
+        stops,
     }
 }
 
