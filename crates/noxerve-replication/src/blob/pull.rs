@@ -18,9 +18,10 @@ pub(super) struct Want {
     pub(super) asked: Option<Asked>,
     /// Sources asked for it before.
     pub(super) tried: BTreeSet<WorkerId>,
-    /// Sources that cannot give it for now: they answered `missing`, sent
-    /// it corrupt, or failed while asked. None of them is asked for it
-    /// again until it is reported unavailable.
+    /// Sources that cannot give it for now: since the last wait for it
+    /// began, they answered the request for it `missing`, sent it corrupt,
+    /// or could not be sent it. None of them is asked for it again until
+    /// it is reported unavailable or a new wait begins.
     spent: BTreeSet<WorkerId>,
     /// It was reported unavailable, and no source was asked since.
     reported: bool,
@@ -85,7 +86,6 @@ impl<S: Storage> BlobStore<S> {
     /// the request starts over its counts, so that a large item on a slow
     /// link is not taken for a lost one.
     pub fn touch(&mut self, from: WorkerId, hash: &Hash) {
-        self.down.remove(&from);
         let now = self.ticks;
         if let Some(w) = self.wants.get_mut(hash)
             && let Some(a) = &mut w.asked
@@ -96,12 +96,11 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// The caller could not reach `source`: a request could not be sent
-    /// to it, or membership declared it dead or gone. Every
-    /// request out to it is overdue and goes to another source, and it is
-    /// spent for every item until a message from it arrives.
+    /// A request could not be sent to `source`. Every request out to it
+    /// failed: it is spent for those items, which go to other sources, and
+    /// it backs off. It is spent for no other item: each is asked of it in
+    /// turn, once the back-off allows, and spends it only if that fails.
     pub fn unreachable(&mut self, source: WorkerId) -> Vec<BlobOutput> {
-        self.down.insert(source);
         let late: Vec<Hash> = self
             .requests()
             .filter(|(_, a)| a.from == source)
@@ -173,19 +172,27 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// A read begins to wait for `hash`: if it was reported unavailable,
-    /// each of its sources is asked once more, at once, and the item is
-    /// reported again if none has it. A wait that began before the report
-    /// saw it already.
+    /// Membership declared `source` dead or gone: it is no source of any
+    /// blob any more, and every request out to it goes to another. A
+    /// repair adds it again if it comes back in a replica set.
+    pub fn gone(&mut self, source: WorkerId) -> Vec<BlobOutput> {
+        for b in self.blobs.values_mut() {
+            b.sources.remove(&source);
+        }
+        self.unreachable(source)
+    }
+
+    /// A read begins to wait for `hash`: only what its sources answer from
+    /// now on spends them, so the item is reported unavailable to this
+    /// wait only once each of them failed it since. Each is asked once
+    /// more, at once, the ones that lacked it before included.
     pub fn renew(&mut self, hash: &Hash) {
         let Some(w) = self.wants.get_mut(hash) else {
             return;
         };
-        if w.reported {
-            w.reported = false;
-            w.spent.clear();
-            self.lacks.retain(|(_, l), _| l != hash);
-        }
+        w.reported = false;
+        w.spent.clear();
+        self.lacks.retain(|(_, l), _| l != hash);
     }
 
     /// `source` cannot give `hash` for now: it answered the request out to
@@ -210,15 +217,16 @@ impl<S: Storage> BlobStore<S> {
             .collect()
     }
 
-    /// Whether every source of `hash` is spent for it, or down, and it was
-    /// not reported so since a source was last asked.
+    /// Whether every source of `hash` is spent for it, and it was not
+    /// reported so since a source was last asked. A source that backs off
+    /// is not spent: the item waits for it.
     fn exhausted(&self, hash: &Hash) -> bool {
         let want = self.wants.get(hash);
         if want.is_some_and(|w| w.reported) {
             return false;
         }
         let spent = |s: &WorkerId| want.is_some_and(|w| w.spent.contains(s));
-        (self.sources_of(hash).iter()).all(|s| spent(s) || self.down.contains(s))
+        self.sources_of(hash).iter().all(spent)
     }
 
     /// What a pinned blob needs under `hash`, if it is not stored.

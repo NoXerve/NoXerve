@@ -597,10 +597,15 @@ impl Blobs {
         }
     }
 
-    fn unreachable(&mut self, workers: impl IntoIterator<Item = WorkerId>, acts: &mut Acts) {
+    /// Members lost: a request or a pin could not be sent to them, or, if
+    /// `gone`, membership declared them dead or gone.
+    fn unreachable(&mut self, workers: Vec<WorkerId>, gone: bool, acts: &mut Acts) {
         for w in workers {
             self.placing(w, None, acts);
-            let out = self.store.unreachable(w);
+            let out = match gone {
+                true => self.store.gone(w),
+                false => self.store.unreachable(w),
+            };
             self.store_outputs(out, acts);
         }
     }
@@ -626,7 +631,7 @@ impl Blobs {
         self.regroup(acts);
         let out = self.store.view_changed();
         self.store_outputs(out, acts);
-        self.unreachable(left, acts);
+        self.unreachable(left, true, acts);
     }
 
     fn tick(&mut self, acts: &mut Acts) {
@@ -708,7 +713,7 @@ impl Blobs {
     fn act(&mut self, input: Input, acts: &mut Acts) {
         match input {
             Input::View(members) => self.view_changed(members, acts),
-            Input::Unreachable(workers) => self.unreachable(workers, acts),
+            Input::Unreachable(workers) => self.unreachable(workers, false, acts),
             Input::Closed(workers) => {
                 for w in workers {
                     let out = self.store.resend(w);

@@ -66,8 +66,9 @@ pub(crate) struct Restored {
 pub(crate) enum Input {
     /// The members of the view, as they are now.
     View(Vec<WorkerId>),
-    /// Members lost: a request or a pin could not be sent to them, or
-    /// membership declared them dead or gone. Their requests go elsewhere.
+    /// Members a request or a pin could not be sent to: those requests go
+    /// elsewhere, and a write does not wait for them. Members that leave
+    /// the view are lost the same way, and are no source any more.
     Unreachable(Vec<WorkerId>),
     /// Members whose answers may not come: a link to them closed, or
     /// membership began to suspect them. The items asked of them are asked

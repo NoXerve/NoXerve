@@ -669,8 +669,9 @@ fn pump_lost(
 fn replicas_that_name_each_other_end_once_every_source_answered() {
     // The writer pins a blob on two replicas and is gone before either
     // holds a chunk. Each replica's `missing` names the other and the
-    // writer: every source is asked once, and the store reports each
-    // item unavailable without a tick passing.
+    // writer: every source is asked once for each item, and the store
+    // reports each item unavailable once each source failed it. The
+    // writer fails as soon as its back-off lets it be asked.
     let d = data(3 * SMALL as usize, 9);
     let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
     let pin = BlobMessage::Pin {
@@ -684,7 +685,7 @@ fn replicas_that_name_each_other_end_once_every_source_answered() {
     let outs: Vec<_> = (stores.iter_mut())
         .map(|(&at, s)| (at, s.handle(1, pin.clone())))
         .collect();
-    let seen: Vec<_> = (outs.into_iter())
+    let mut seen: Vec<_> = (outs.into_iter())
         .flat_map(|(at, out)| pump_lost(&mut stores, at, out))
         .collect();
     let unavailable = |at: WorkerId, seen: &[(WorkerId, BlobEvent)]| -> BTreeSet<Hash> {
@@ -695,10 +696,16 @@ fn replicas_that_name_each_other_end_once_every_source_answered() {
             })
             .collect()
     };
-    // Each replica reports the first chunk at once, and each next one as
-    // its schedule reaches it, with no source asked twice.
+    let all: BTreeSet<Hash> = m.chunks().iter().copied().collect();
     for at in [2, 3] {
-        assert!(unavailable(at, &seen).contains(&m.chunks()[0]), "{seen:?}");
+        for _ in 0..config().max_backoff_ticks {
+            if unavailable(at, &seen) == all {
+                break;
+            }
+            let out = stores.get_mut(&at).unwrap().tick();
+            seen.extend(pump_lost(&mut stores, at, out));
+        }
+        assert_eq!(unavailable(at, &seen), all, "{seen:?}");
         let s = &stores[&at];
         let others = BTreeSet::from([1, 5 - at]);
         for h in m.chunks() {
@@ -706,14 +713,21 @@ fn replicas_that_name_each_other_end_once_every_source_answered() {
         }
     }
     let s = stores.get_mut(&2).unwrap();
-    // Nothing is asked again until the rechecks: the sources lack it.
+    // Replica 3 is not asked again until the rechecks: it lacks them.
     let out = s.tick();
-    assert!(sends(&out).is_empty(), "{:?}", sends(&out));
+    assert!(sends(&out).iter().all(|(to, _)| *to != 3), "{out:?}");
     // A new read asks each source once more, and ends the same way.
-    s.renew(&m.chunks()[0]);
-    let out = s.tick();
-    let again = pump_lost(&mut stores, 2, out);
-    assert!(unavailable(2, &again).contains(&m.chunks()[0]), "{again:?}");
+    let h = m.chunks()[0];
+    s.renew(&h);
+    let mut again = Vec::new();
+    for _ in 0..config().max_backoff_ticks {
+        let out = stores.get_mut(&2).unwrap().tick();
+        again.extend(pump_lost(&mut stores, 2, out));
+        if unavailable(2, &again).contains(&h) {
+            break;
+        }
+    }
+    assert!(unavailable(2, &again).contains(&h), "{again:?}");
 }
 
 #[test]
@@ -868,4 +882,96 @@ fn a_copy_of_an_answer_spends_no_source() {
         sends(&out).contains(&(1, BlobMessage::Get(h)))
     });
     assert!(asked, "the item was never asked for again");
+}
+
+fn missing(hash: Hash) -> BlobMessage {
+    BlobMessage::Missing {
+        hash,
+        sources: Vec::new(),
+    }
+}
+
+/// A source that lacked an item before a read began to wait for it is
+/// asked again for that read: the read ends unavailable only once each
+/// source failed the item since it began to wait.
+#[test]
+fn a_wait_counts_only_the_answers_given_since_it_began() {
+    let d = data(SMALL as usize, 14);
+    let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
+    let h = m.chunks()[0];
+    let mut b = store(2);
+    b.pin(m.id(), Some(m.clone()), b"r", &[1, 3]).unwrap();
+    let first = sends(&b.tick());
+    let [(one, BlobMessage::Get(asked))] = first[..] else {
+        panic!("{first:?}");
+    };
+    assert_eq!(asked, h);
+    let other = 4 - one;
+    let out = b.handle(one, missing(h));
+    assert_eq!(sends(&out), vec![(other, BlobMessage::Get(h))]);
+    b.renew(&h);
+    let out = b.handle(other, missing(h));
+    assert!(events(&out).is_empty(), "{out:?}");
+    assert_eq!(sends(&out), vec![(one, BlobMessage::Get(h))]);
+    let out = b.handle(one, missing(h));
+    assert_eq!(events(&out), vec![BlobEvent::Unavailable(h)]);
+}
+
+/// A source a request could not be sent to is spent for that item only:
+/// an item it was not asked for waits for it until its back-off ends,
+/// and is reported unavailable only once it failed that item too.
+#[test]
+fn a_source_that_backs_off_is_waited_for() {
+    let d = data(2 * SMALL as usize, 15);
+    let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
+    let mut b = store(2);
+    b.pin(m.id(), Some(m.clone()), b"r", &[1, 3]).unwrap();
+    let first = sends(&b.tick());
+    let of = |w: WorkerId| {
+        (first.iter()).find_map(|(to, msg)| match msg {
+            BlobMessage::Get(h) if *to == w => Some(*h),
+            _ => None,
+        })
+    };
+    let (h1, h3) = (of(1).expect("one asked of 1"), of(3).expect("one of 3"));
+    // 1 cannot be reached: its item goes to 3, and 1 backs off.
+    let out = b.unreachable(1);
+    assert_eq!(sends(&out), vec![(3, BlobMessage::Get(h1))]);
+    // 3 lacks the item it had: 1 was never asked for it.
+    let out = b.handle(3, missing(h3));
+    assert!(events(&out).is_empty(), "{out:?}");
+    let out = b.handle(3, missing(h1));
+    assert_eq!(events(&out), vec![BlobEvent::Unavailable(h1)]);
+    let mut asked = false;
+    for _ in 0..config().max_backoff_ticks {
+        let out = b.tick();
+        assert!(events(&out).is_empty(), "{out:?}");
+        if sends(&out).contains(&(1, BlobMessage::Get(h3))) {
+            asked = true;
+            break;
+        }
+    }
+    assert!(asked, "1 was not asked once its back-off ended");
+    let out = b.unreachable(1);
+    assert_eq!(events(&out), vec![BlobEvent::Unavailable(h3)]);
+}
+
+/// A source that membership declared gone is no source any more: an item
+/// it was not asked for does not wait for it.
+#[test]
+fn a_source_declared_gone_is_not_waited_for() {
+    let d = data(SMALL as usize, 16);
+    let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
+    let h = m.chunks()[0];
+    let mut b = store(2);
+    b.pin(m.id(), Some(m.clone()), b"r", &[1, 3]).unwrap();
+    let first = sends(&b.tick());
+    let [(asked, _)] = first[..] else {
+        panic!("{first:?}");
+    };
+    let other = 4 - asked;
+    assert!(sends(&b.gone(other)).is_empty());
+    assert_eq!(b.sources(m.id()).collect::<Vec<_>>(), [asked]);
+    let out = b.handle(asked, missing(h));
+    assert_eq!(events(&out), vec![BlobEvent::Unavailable(h)]);
 }
