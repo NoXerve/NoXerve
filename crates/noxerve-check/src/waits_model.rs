@@ -408,10 +408,9 @@ impl WaitsModel {
     }
 
     /// The messages that the members may send for each event: one attempt
-    /// more of each candidate ([`per_attempt`]), as many as the
-    /// candidates together start at most per event, a measure that the
-    /// law of attempts checks and no rule proves. 3 × 27 = 81 with 3 voters, all live; 3 × 35 = 105
-    /// with 2 more, dead.
+    /// more of each candidate ([`per_attempt`]), an allowance that no rule
+    /// proves (protocol section 7.5, attempts per event). 3 × 27 = 81 with
+    /// 3 voters, all live; 3 × 35 = 105 with 2 more, dead.
     pub fn per_event(&self) -> u32 {
         let n = self.config().voters().len() as u32;
         let dead = DEAD_VOTERS.iter().filter(|_| self.dead_voters).count() as u32;

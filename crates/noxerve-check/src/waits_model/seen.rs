@@ -57,8 +57,8 @@ pub struct Seen {
     /// ([`WaitsModel::events`](super::WaitsModel::events)), in hundredths.
     pub per_event: AtomicU32,
     /// The most attempts (pre-vote rounds) of all candidates a run made
-    /// per event and the start, in hundredths: the law of attempts allows
-    /// one per candidate.
+    /// per event and the start, in hundredths: measured, as no rule bounds
+    /// it.
     pub attempts: AtomicU32,
     /// Per candidate, the most rounds of each kind: pre-vote, grant,
     /// confirm, release.

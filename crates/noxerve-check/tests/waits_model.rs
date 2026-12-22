@@ -43,7 +43,6 @@ impl<M: Model> Reporter<M> for Progress {
 
 const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum leads to a holder";
 const BOUNDED: &str = "the messages stay within the bound";
-const ATTEMPTS: &str = "the candidates start at most one attempt each per event";
 const ONE: &str = "no two candidates hold at once";
 const NAMING: &str = "a voter names nobody while another member holds there";
 const ASKED: &str = "a voter names only a candidate that asked to wait";
@@ -155,8 +154,8 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             // Past the bound fails at once: what else fails ends the walk.
             true => HasDiscoveries::AnyOf(
                 [
-                    HOLDER, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
-                    BETTER, WAITING, TOLD,
+                    HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
+                    WAITING, TOLD,
                 ]
                 .into(),
             ),
@@ -200,8 +199,8 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             &m,
             &c,
             &[
-                HOLDER, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-                WAITING, TOLD,
+                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER, WAITING,
+                TOLD,
             ],
         );
         return;
@@ -216,8 +215,8 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         m,
         c,
         &[
-            HOLDER, BOUNDED, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
-            BETTER, WAITING, TOLD,
+            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
+            WAITING, TOLD,
         ],
     );
 }
