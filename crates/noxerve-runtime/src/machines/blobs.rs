@@ -126,7 +126,8 @@ struct Assembly {
 struct Placing {
     blob: BlobId,
     holder: Vec<u8>,
-    /// The members of the set that neither confirmed nor were lost.
+    /// The members of the set the write began with that are still in the
+    /// set, and neither confirmed nor were lost.
     waiting: BTreeSet<WorkerId>,
     /// Whether one of them confirmed.
     confirmed: bool,
@@ -433,14 +434,16 @@ impl Blobs {
             self.sets.insert(id, set);
         }
         for id in mine {
-            self.repair_blob(id, acts);
+            self.repair_blob(id, None, acts);
         }
         for id in kept {
             self.store.add_sources(id, &self.sets[&id]);
         }
     }
 
-    fn repair_blob(&mut self, id: BlobId, acts: &mut Acts) {
+    /// Sends the pins of `id` that a member of its set has not confirmed,
+    /// and its unpins that are not confirmed: to `only`, if given.
+    fn repair_blob(&mut self, id: BlobId, only: Option<WorkerId>, acts: &mut Acts) {
         let me = self.settings.me;
         let set = self.replica_set(id);
         let pins = || {
@@ -468,7 +471,8 @@ impl Blobs {
             .take_while(|((b, _), _)| *b == id);
         for ((_, holder), m) in pins {
             if m.unpinning() {
-                let targets = m.sent.iter().filter(|(w, _)| self.view.contains(**w));
+                let targets = (m.sent.iter())
+                    .filter(|(w, _)| self.view.contains(**w) && only.is_none_or(|o| o == **w));
                 for (&to, &number) in targets {
                     acts.rest.push(Output::Send(
                         to,
@@ -481,7 +485,7 @@ impl Blobs {
                 }
             } else {
                 for &to in &set {
-                    if to == me || m.confirmed.contains(&to) {
+                    if to == me || m.confirmed.contains(&to) || only.is_some_and(|o| o != to) {
                         continue;
                     }
                     if m.sent.insert(to, m.number) != Some(m.number) {
@@ -530,7 +534,7 @@ impl Blobs {
         acts.persist.insert(blob);
         let out = self.store.poll();
         self.store_outputs(out, acts);
-        self.repair_blob(blob, acts);
+        self.repair_blob(blob, None, acts);
     }
 
     /// Takes back a reason to pin `blob` for `holder`, as `drop` notes, and
@@ -555,7 +559,42 @@ impl Blobs {
         }
         self.store.unpin(blob, &key.1);
         acts.persist.insert(blob);
-        self.repair_blob(blob, acts);
+        self.repair_blob(blob, None, acts);
+    }
+
+    /// The pins and unpins sent to `to` that it has not confirmed may not
+    /// have reached it: a link to it closed, or membership began to
+    /// suspect it. They are sent again, as requests for items are.
+    fn resend_pins(&mut self, to: WorkerId, acts: &mut Acts) {
+        let unconfirmed = |m: &Mine| m.sent.contains_key(&to) && !m.confirmed.contains(&to);
+        let blobs: BTreeSet<BlobId> = (self.mine.iter())
+            .filter(|(_, m)| unconfirmed(m))
+            .map(|((id, _), _)| *id)
+            .collect();
+        for id in blobs {
+            self.repair_blob(id, Some(to), acts);
+        }
+    }
+
+    /// The replica sets changed: a write no longer waits for a member that
+    /// left the set of its blob. A member that joined the set is pinned by
+    /// the repair, but the write does not wait for it.
+    fn regroup(&mut self, acts: &mut Acts) {
+        let sets: Vec<(u64, Vec<WorkerId>)> = (self.placing.iter())
+            .map(|(&write, p)| (write, self.replica_set(p.blob)))
+            .collect();
+        let mut placed = false;
+        for (write, set) in sets {
+            let Some(p) = self.placing.get_mut(&write) else {
+                continue;
+            };
+            let waited = !p.waiting.is_empty();
+            p.waiting.retain(|w| set.contains(w));
+            placed |= waited && p.waiting.is_empty();
+        }
+        if placed {
+            acts.rest.push(Output::Changed);
+        }
     }
 
     fn unreachable(&mut self, workers: impl IntoIterator<Item = WorkerId>, acts: &mut Acts) {
@@ -584,6 +623,7 @@ impl Blobs {
             m.confirmed.clear();
         }
         self.repair(acts);
+        self.regroup(acts);
         let out = self.store.view_changed();
         self.store_outputs(out, acts);
         self.unreachable(left, acts);
@@ -673,6 +713,7 @@ impl Blobs {
                 for w in workers {
                     let out = self.store.resend(w);
                     self.store_outputs(out, acts);
+                    self.resend_pins(w, acts);
                 }
             }
             Input::Tick => self.tick(acts),

@@ -229,6 +229,12 @@ impl std::fmt::Debug for Blob {
 }
 
 impl Blob {
+    /// Whether a collection may run now: no write holds it off.
+    #[cfg(test)]
+    pub(crate) fn may_collect(&self) -> bool {
+        self.rt.collecting.try_write().is_ok()
+    }
+
     pub(crate) fn new(mesh: Arc<Mesh>, rt: Arc<BlobRt>) -> Self {
         Self { mesh, rt }
     }
@@ -259,7 +265,8 @@ impl Blob {
         mut reader: R,
     ) -> Result<Written, Failure> {
         self.mesh.takes_writes()?;
-        let _writing = self.rt.collecting.read().await;
+        // No collection runs while items are stored that no pin keeps yet.
+        let writing = self.rt.collecting.read().await;
         let chunk_size = self.rt.options.chunk_size;
         let mut hashes = Vec::new();
         let mut size = 0u64;
@@ -313,6 +320,9 @@ impl Blob {
             self.rt.step(&self.mesh, Input::Continue);
             tokio::task::yield_now().await;
         }
+        // The pin keeps every item now: collections go on while the
+        // replicas answer.
+        drop(writing);
         let replicated = self.rt.placed(&self.mesh, write.write).await?;
         if !write.over(true) {
             // A read found a chunk damaged since it was stored, and dropped

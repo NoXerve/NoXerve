@@ -18,6 +18,7 @@ mod gone;
 mod holds;
 mod moves;
 mod passed;
+mod placing;
 mod sizes;
 mod starts;
 mod twice;

@@ -70,8 +70,9 @@ pub(crate) enum Input {
     /// membership declared them dead or gone. Their requests go elsewhere.
     Unreachable(Vec<WorkerId>),
     /// Members whose answers may not come: a link to them closed, or
-    /// membership began to suspect them. What was asked of them is asked
-    /// again, of another source if there is one.
+    /// membership began to suspect them. The items asked of them are asked
+    /// again, of the best source now, and the pins and unpins they have
+    /// not confirmed are sent to them again.
     Closed(Vec<WorkerId>),
     /// A round of the object.
     Tick,

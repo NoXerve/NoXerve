@@ -583,3 +583,78 @@ fn a_write_is_placed_once_each_replica_confirmed_or_was_lost() {
     assert!(out.contains(&Output::Changed));
     assert_eq!(m.placed(1), Some(false));
 }
+
+/// The pins a step sent, by receiver.
+fn pinned_to(out: &[Output]) -> Vec<WorkerId> {
+    let to = |o: &Output| match o {
+        Output::Send(to, BlobMessage::Pin { .. }) => Some(*to),
+        _ => None,
+    };
+    out.iter().filter_map(to).collect()
+}
+
+#[test]
+fn a_write_waits_only_for_the_members_still_in_its_set() {
+    // The set of the first view is `b` and `c`; `d` joins and ranks above
+    // `c`. The pin to `c` never came, and nothing would send it again:
+    // the write waits for `b` alone.
+    let members: Vec<WorkerId> = (1..=7).collect();
+    let ranks = ranked(&members);
+    let (d, b, c) = (ranks[0], ranks[1], ranks[2]);
+    let writer = *members.iter().find(|w| !ranks.contains(w)).unwrap();
+    let before: Vec<WorkerId> = members.iter().copied().filter(|&w| w != d).collect();
+    let id = content().0.id();
+    let mut m = Blobs::new(settings(writer), Restored::default()).0;
+    step(&mut m, Input::View(before));
+    write(&mut m);
+    step(&mut m, Input::Stored(id.0));
+    let out = step(&mut m, written(1));
+    let mut to = pinned_to(&out);
+    to.sort();
+    assert_eq!(to, [b.min(c), b.max(c)]);
+    let number = out.iter().find_map(|o| match o {
+        Output::Send(_, BlobMessage::Pin { number, .. }) => Some(*number),
+        _ => None,
+    });
+    let number = number.expect("a pin went out");
+    let pinned = BlobMessage::Pinned {
+        blob: id,
+        holder: b"a".to_vec(),
+        number,
+    };
+    step(&mut m, Input::Receive(b, pinned));
+    assert_eq!(m.placed(1), None, "it waits for c");
+    let out = step(&mut m, Input::View(members));
+    assert!(!pinned_to(&out).contains(&c), "c left the set");
+    assert!(out.contains(&Output::Changed));
+    assert_eq!(m.placed(1), Some(true));
+}
+
+#[test]
+fn a_closed_link_sends_again_the_pins_not_confirmed_over_it() {
+    let members: Vec<WorkerId> = (1..=7).collect();
+    let ranks = ranked(&members);
+    let writer = *members.iter().find(|w| !ranks.contains(w)).unwrap();
+    let id = content().0.id();
+    let mut m = Blobs::new(settings(writer), Restored::default()).0;
+    step(&mut m, Input::View(members));
+    write(&mut m);
+    step(&mut m, Input::Stored(id.0));
+    let out = step(&mut m, written(1));
+    let set = pinned_to(&out);
+    let (b, c) = (set[0], set[1]);
+    let out = step(&mut m, Input::Closed(vec![b]));
+    assert_eq!(pinned_to(&out), [b], "only the pin to b may be lost");
+    let number = out.iter().find_map(|o| match o {
+        Output::Send(_, BlobMessage::Pin { number, .. }) => Some(*number),
+        _ => None,
+    });
+    let pinned = BlobMessage::Pinned {
+        blob: id,
+        holder: b"a".to_vec(),
+        number: number.expect("the pin went again"),
+    };
+    step(&mut m, Input::Receive(b, pinned));
+    assert!(pinned_to(&step(&mut m, Input::Closed(vec![b]))).is_empty());
+    assert_eq!(pinned_to(&step(&mut m, Input::Closed(vec![c]))), [c]);
+}
