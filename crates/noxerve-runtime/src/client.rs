@@ -322,14 +322,31 @@ impl Client {
         frame: &Frame,
         deadline: Duration,
     ) -> Result<Returned, ClientError> {
-        self.conn
-            .send(wire::encode(frame).map_err(ClientError::Failed)?)
-            .await?;
+        self.send(frame).await?;
         // The worker may take the whole deadline; allow for the trip.
         let wait = deadline + Duration::from_secs(2);
         match tokio::time::timeout(wait, self.answer(id)).await {
             Ok(answer) => answer,
             Err(_) => Err(ClientError::Timeout(wait)),
+        }
+    }
+
+    /// Sends `frame`. A worker that refuses this client closes the
+    /// connection only once this end has the refusal, so a send that finds
+    /// it closed reads what is left: a refusal there is the answer
+    /// (docs/protocol.md, section 9.7).
+    async fn send(&mut self, frame: &Frame) -> Result<(), ClientError> {
+        let bytes = wire::encode(frame).map_err(ClientError::Failed)?;
+        match self.conn.send(bytes).await {
+            Ok(()) => Ok(()),
+            Err(e @ LinkError::FrameTooLarge { .. }) => Err(e.into()),
+            Err(e) => loop {
+                match self.next_frame().await {
+                    Err(refused @ ClientError::Refused { .. }) => return Err(refused),
+                    Err(_) => return Err(e.into()),
+                    Ok(_) => {}
+                }
+            },
         }
     }
 
@@ -424,9 +441,7 @@ impl Client {
             name: name.to_string(),
             op,
         });
-        self.conn
-            .send(wire::encode(&frame).map_err(ClientError::Failed)?)
-            .await?;
+        self.send(&frame).await?;
         let answer = async {
             loop {
                 if let Frame::LocalHoldReply(reply) = self.next_frame().await?
