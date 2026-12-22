@@ -255,6 +255,13 @@ PLANTS = {
             f"                match round.held_by.get(&holder).filter(|_| !{on('tells-no-new-rank')}) {{\n                    Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),",
         )
     ],
+    "tells-every-new-rank": [
+        (
+            RUNTIME + "hold.rs",
+            "                    .is_some_and(|o| (rank as usize) < o && !told(h, o))",
+            f"                    .is_some_and(|o| (rank as usize) < o && (!told(h, o) || {on('tells-every-new-rank')}))",
+        )
+    ],
     "reads-its-own-via-from-membership": [
         (
             REACH,

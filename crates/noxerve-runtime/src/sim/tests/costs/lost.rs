@@ -381,3 +381,29 @@ fn the_next_in_order_replaces_a_lost_holder() {
         assert_eq!(known.is_none(), name == Loss::Plan.cost());
     }
 }
+
+/// A holder that crashes in a group of 30 costs little until the voters
+/// know: a candidate whose rank changes as the loss reaches its view tells
+/// a member it named its new rank only if the rank it told before did not
+/// rank before that member, so the member does not make way and ask again
+/// at each view that changes.
+#[test]
+fn a_crashed_holder_costs_little_until_the_voters_know() {
+    let world = World::new(1);
+    world.lean();
+    let group = Counted {
+        world: world.clone(),
+        up: Arc::default(),
+        costs: Arc::default(),
+    };
+    let (cost, _) = world.run(async move {
+        group.forms(30).await;
+        group.holds().await;
+        group.contend().await;
+        group.settled().await;
+        group.replaced(Loss::Crash).await
+    });
+    let until = cost["asked until known"]["frames"].as_u64();
+    println!("UNTIL KNOWN {cost}");
+    assert!(until.is_some_and(|f| f <= 40), "{cost}");
+}

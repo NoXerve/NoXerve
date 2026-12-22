@@ -816,6 +816,9 @@ struct RtState {
     candidate: Option<HoldCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
+    /// The rank that the last `back` to each member carried: a member that
+    /// it ranks before made way on it, and needs no new rank.
+    told: BTreeMap<WorkerId, u32>,
     /// The program's calls that wait for the hold.
     calls: Calls,
     /// The worker leaves: it wants no hold any more.
@@ -969,6 +972,7 @@ impl HoldRt {
                 voters: pinned.clone(),
                 candidate: None,
                 cand_voters: Vec::new(),
+                told: BTreeMap::new(),
                 calls,
                 leaving: false,
                 lent: false,
@@ -1262,6 +1266,7 @@ impl HoldRt {
             .candidate
             .as_ref()
             .is_some_and(|c| c.is_idle() && (c.rank() != rank || st.cand_voters != voters));
+        let wish = st.wish();
         if st.candidate.is_none() || stale {
             let Ok(config) = self.options.config(voters.clone(), self.instance(mesh)) else {
                 return;
@@ -1276,12 +1281,21 @@ impl HoldRt {
             st.cand_voters = voters;
             st.candidate = Some(candidate);
             self.tell_reach(mesh, st);
-        } else if let Some(c) = st.candidate_mut() {
+        } else if let Some(c) = st.candidate.as_mut() {
+            c.set_wish(wish);
             let changed = c.rank() != rank;
             let mut out = c.set_rank(rank);
             // Each member named in the attempt that this one now ranks
-            // before hears its new rank; one that left the view, nothing.
-            let after = |h: &WorkerId| ranked.rank(*h).is_some_and(|o| (rank as usize) < o);
+            // before hears its new rank, unless the rank of the last `back`
+            // it heard ranks before it too: it made way on that one, and
+            // each view that changes would tell it again for nothing. One
+            // that left the view hears nothing.
+            let told = |h: &WorkerId, o: usize| st.told.get(h).is_some_and(|&r| (r as usize) < o);
+            let after = |h: &WorkerId| {
+                ranked
+                    .rank(*h)
+                    .is_some_and(|o| (rank as usize) < o && !told(h, o))
+            };
             if changed {
                 for holder in c.named_holders().iter().filter(|h| after(h)) {
                     out.extend(c.tell_rank(*holder));
@@ -1343,7 +1357,8 @@ impl HoldRt {
                     // it the hold: the epoch its attempt asked for is
                     // released at once, not kept for a handover. The back
                     // still goes, for a worker that no longer holds.
-                    if matches!(message, PeerMessage::Back { .. }) {
+                    if let PeerMessage::Back { rank, .. } = message {
+                        st.told.insert(to, rank);
                         let ranked = self.ranked(mesh);
                         let place = |w| ranked.rank(w);
                         if place(to).is_some_and(|h| place(self.me).is_none_or(|me| h < me))
