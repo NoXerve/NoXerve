@@ -29,6 +29,7 @@ HOLD = REPLICATION + "hold.rs"
 REGISTER = REPLICATION + "register.rs"
 MEMBERSHIP = "crates/noxerve-membership/src/"
 VERDICT = MEMBERSHIP + "verdict.rs"
+RUNTIME = "crates/noxerve-runtime/src/"
 
 
 def on(name):
@@ -196,6 +197,26 @@ PLANTS |= {
     ],
 }
 
+# Links: a peer whose send finds the link closed reads what is left, and a
+# refusal there is its answer (docs/protocol.md, section 9.7).
+PLANTS |= {
+    "client-unread-refusal": [
+        (
+            RUNTIME + "client.rs",
+            "Err(refused @ ClientError::Refused { .. }) => return Err(refused),",
+            "Err(refused @ ClientError::Refused { .. }) "
+            f"if !{on('client-unread-refusal')} => return Err(refused),",
+        )
+    ],
+    "ask-unread-refusal": [
+        (
+            RUNTIME + "joining.rs",
+            "&& !matches!(first, Ok(Answer::Refused(_)))",
+            f"&& ({on('ask-unread-refusal')} || !matches!(first, Ok(Answer::Refused(_))))",
+        )
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -210,6 +231,10 @@ CHECKS = {
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
+    "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
+    "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
 }
 
 # By name: the test that finds the bug.
@@ -272,7 +297,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    for crate in (REPLICATION, MEMBERSHIP):
+    for crate in (REPLICATION, MEMBERSHIP, RUNTIME):
         lib = crate + "lib.rs"
         texts[lib] = (ROOT / lib).read_text() + SWITCH
     for file, text in texts.items():
