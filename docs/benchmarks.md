@@ -189,6 +189,7 @@ What a loss and a wait cost, at 30 workers:
 |---|---|
 | A loss by power, for each call that waited for the lost worker | up to two new attempts: the next at once, the last once a worker is heard since it became due; the first answer counts |
 | News of a worker that lives, an answer or a round | nothing while no last attempt waits; for each that waits, a look at the workers heard since it became due, at 1,000 as at 3,000 workers (the unit test of the `calls` machine) |
+| A change of the view or of the doubts | a look at each call with an attempt at a worker that left or came into doubt, and at each in doubt with attempts left; none at the others, of 100 calls under way at 1,000 as at 3,000 workers (the unit test of the `calls` machine) |
 | 290 calls from 29 workers, one worker lost | 317 to 318 runs; the busiest of the others ran 18, 1.7 times the mean (limit: twice) |
 | 290 calls of two rounds from one worker, as a front makes them, five others lost | 45 to 47 calls waited for the lost ones; each ran once more on the front, the surest worker, so it ran as many; the busiest other got 9 |
 | 30 workers that each wait 30 rounds for a worker that is well | 626 frames and 533 KB at that worker, of which the group takes 168 and 227 KB without the calls, and the calls and their answers 60; with a probe in every round it was 1,912 frames and 974 KB |

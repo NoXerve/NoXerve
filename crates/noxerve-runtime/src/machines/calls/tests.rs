@@ -366,6 +366,39 @@ fn news_looks_only_at_the_calls_that_wait() {
 }
 
 #[test]
+fn a_change_of_the_view_or_the_doubts_looks_only_at_the_calls_it_bears_on() {
+    for n in [1_000, 3_000] {
+        let members: Vec<WorkerId> = (1..=n).collect();
+        let mut c = calls();
+        step(&mut c, view(&members, &[]));
+        // A hundred calls, each under way at a worker of its own.
+        for w in 2..=101 {
+            let route = Input::Route {
+                how: by_key(&[w]),
+                own: own(),
+                repeat: true,
+                deadline: 100,
+                now: 0,
+            };
+            assert_eq!(step(&mut c, route).len(), 1, "{n} workers");
+        }
+        // A worker that runs none of them leaves, and another comes.
+        let others: Vec<WorkerId> = (1..n).chain([n + 1]).collect();
+        assert_eq!(step(&mut c, view(&others, &[])), [], "{n} workers");
+        assert_eq!(step(&mut c, Input::Doubted(vec![n - 1])), [], "{n} workers");
+        assert_eq!(c.visits, (0, 0), "{n} workers");
+        // The worker of one comes into doubt: that one goes on, and is
+        // looked at once more, for its last attempt now waits for news.
+        let moved = step(&mut c, Input::Doubted(vec![5, n - 1]));
+        assert!(
+            matches!(moved[..], [Output::Send { id: 4, .. }]),
+            "{n} workers"
+        );
+        assert_eq!(c.visits, (2, 0), "{n} workers");
+    }
+}
+
+#[test]
 fn an_attempt_that_never_went_out_does_not_count() {
     let unsent = |target| match ended(target, Some(unavailable())) {
         Input::Attempted {

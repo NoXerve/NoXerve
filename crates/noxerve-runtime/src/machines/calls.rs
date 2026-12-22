@@ -17,7 +17,9 @@
 //! a second worker to come into doubt, and the first answer is the call's.
 //! The attempt on the worker in doubt goes on and may be that answer. A
 //! doubt says nothing about a worker's load, and once it is over calls go
-//! there as before. Workers in doubt are tried last.
+//! there as before. Workers in doubt are tried last. A change of the
+//! doubts or of the view looks only at the calls with an attempt at a
+//! worker it bears on, and at those in doubt that have attempts left.
 //!
 //! The workers next in order may be lost as well, with the first or after
 //! it, and so may any worker heard before. So the last attempt goes to a
@@ -244,13 +246,19 @@ pub(crate) struct Calls {
     last_answer: BTreeMap<WorkerId, u64>,
     /// The calls whose last attempt waits for news of a worker that lives.
     waiting: BTreeSet<u64>,
+    /// The calls with an attempt under way, by the worker it is at.
+    at: BTreeMap<WorkerId, BTreeSet<u64>>,
+    /// The calls that wait in doubt with attempts left that went nowhere:
+    /// a change of the view or of the doubts may let them go on.
+    held: BTreeSet<u64>,
     routes: BTreeMap<u64, Route>,
     next: u64,
     /// For each last attempt, the rounds of membership from when it became
     /// due until it went out.
     #[cfg(test)]
     pub(crate) last_tries: Vec<u64>,
-    /// The calls looked at for news, and the workers looked at for them.
+    /// The calls looked at for news or for a change of the view or of the
+    /// doubts, and the workers looked at for news.
     #[cfg(test)]
     pub(crate) visits: (u64, u64),
 }
@@ -275,6 +283,8 @@ impl Calls {
             answer_log: BTreeMap::new(),
             last_answer: BTreeMap::new(),
             waiting: BTreeSet::new(),
+            at: BTreeMap::new(),
+            held: BTreeSet::new(),
             routes: BTreeMap::new(),
             next: 0,
             #[cfg(test)]
@@ -453,9 +463,47 @@ impl Calls {
         route.sent += 1;
         route.tried.push(target);
         route.open.push(target);
+        self.at.entry(target).or_default().insert(id);
         self.waiting.remove(&id);
         out.push(Output::Send { id, target });
         true
+    }
+
+    /// Forgets call `id`.
+    fn forget(&mut self, id: u64) -> Option<Route> {
+        let route = self.routes.remove(&id)?;
+        for &w in &route.open {
+            self.unindex(w, id);
+        }
+        self.waiting.remove(&id);
+        self.held.remove(&id);
+        Some(route)
+    }
+
+    /// Call `id` no longer has an attempt under way at `w`.
+    fn unindex(&mut self, w: WorkerId, id: u64) {
+        if let Some(ids) = self.at.get_mut(&w) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.at.remove(&w);
+            }
+        }
+    }
+
+    /// Holds call `id` if it waits in doubt with attempts left and does not
+    /// wait for news.
+    fn hold(&mut self, id: u64) {
+        let held = self.routes.get(&id).is_some_and(|route| {
+            route.sent < route.tries
+                && route.tried.len() < PICKS
+                && !self.waiting.contains(&id)
+                && self.waits_in_doubt(route)
+        });
+        if held {
+            self.held.insert(id);
+        } else {
+            self.held.remove(&id);
+        }
     }
 
     /// Whether call `route` waits for nobody but workers in doubt or out of
@@ -468,12 +516,23 @@ impl Calls {
     /// Moves every call on that [waits in doubt](Self::waits_in_doubt). It
     /// has lost time to one worker already, and must not lose as much to
     /// the next: it makes the attempts it has left at once, but for those
-    /// at workers in doubt.
-    fn move_on(&mut self, out: &mut Vec<Output>) {
-        let waiting = self.routes.iter().filter(|(_, r)| self.waits_in_doubt(r));
-        let waiting: Vec<u64> = waiting.map(|(&id, _)| id).collect();
-        for id in waiting {
-            self.go_on(id, out);
+    /// at workers in doubt. Only the calls with an attempt at one of the
+    /// workers `affected` are looked at, and those held.
+    fn move_on(&mut self, affected: Vec<WorkerId>, out: &mut Vec<Output>) {
+        let mut ids = self.held.clone();
+        for w in affected {
+            ids.extend(self.at.get(&w).into_iter().flatten());
+        }
+        for id in ids {
+            #[cfg(test)]
+            {
+                self.visits.0 += 1;
+            }
+            if self.routes.get(&id).is_some_and(|r| self.waits_in_doubt(r)) {
+                self.go_on(id, out);
+            } else {
+                self.held.remove(&id);
+            }
         }
     }
 
@@ -514,9 +573,11 @@ impl Calls {
         if self.waits_for_news(route) {
             self.waiting.insert(id);
         } else if self.waiting.remove(&id) && route.open.is_empty() {
-            self.routes.remove(&id);
+            self.forget(id);
             out.push(Output::Return(id));
+            return;
         }
+        self.hold(id);
     }
 }
 
@@ -530,14 +591,18 @@ impl Machine for Calls {
                 self.loads.retain(|w| view.contains(w));
                 self.last_answer.retain(|&w, _| view.contains(w));
                 self.answer_log.retain(|_, w| view.contains(*w));
+                let gone = self.at.keys().filter(|&&w| !view.contains(w));
+                let gone: Vec<WorkerId> = gone.copied().collect();
                 (self.view, self.unwell) = (view, unwell);
-                self.move_on(out);
+                self.move_on(gone, out);
                 self.news(out);
             }
             Input::Doubted(doubted) => {
+                let new = doubted.iter().filter(|&&w| !self.is_doubted(w));
+                let new: Vec<WorkerId> = new.copied().collect();
                 self.doubted = doubted;
                 if !self.doubted.is_empty() {
-                    self.move_on(out);
+                    self.move_on(new, out);
                 }
                 self.news(out);
             }
@@ -623,9 +688,11 @@ impl Machine for Calls {
                     },
                 );
                 if !self.next_attempt(id, out) {
-                    let route = self.routes.remove(&id).expect("the route");
+                    let route = self.forget(id).expect("the route");
                     out.push(Output::Fail(id, route.last));
+                    return;
                 }
+                self.hold(id);
             }
             Input::Attempted {
                 id,
@@ -639,6 +706,8 @@ impl Machine for Calls {
                     return;
                 };
                 route.open.retain(|&w| w != target);
+                self.unindex(target, id);
+                let route = self.routes.get_mut(&id).expect("the route");
                 route.own = own;
                 route.sent -= usize::from(!sent);
                 // Whatever kept it here, it says nothing of other workers.
@@ -662,13 +731,14 @@ impl Machine for Calls {
                     self.waiting.remove(&id);
                 }
                 if !again && !waits && !news {
-                    self.routes.remove(&id);
+                    self.forget(id);
                     out.push(Output::Return(id));
+                    return;
                 }
+                self.hold(id);
             }
             Input::Dropped(id) => {
-                self.routes.remove(&id);
-                self.waiting.remove(&id);
+                self.forget(id);
             }
         }
     }
