@@ -1297,6 +1297,7 @@ impl WorkerBuilder {
             Some(dir) => mesh.state.open_dir(dir)?,
             None => true,
         };
+        let limbo = limbo.map(|l| crate::mesh::limbo::Limbo { fresh, ..l });
         let known = |a: &Admitted| a.earlier.is_some() || a.members.contains(&me);
         if taken.is_passed() || (fresh && admitted.as_ref().is_some_and(known)) {
             mesh.state.lost_state()?;
@@ -1561,8 +1562,10 @@ impl Worker {
         self.mesh().addrs()
     }
 
-    /// The answer of the member that admitted it, if it joined through
-    /// one.
+    /// The first answer of a member that admitted it, if it joined through
+    /// one. A worker admitted while its admitter's start ended, before it
+    /// had the group's list, is admitted again: the members that answer
+    /// lists are those its holds and its catch-up go by, not these.
     pub fn admitted(&self) -> Option<&Admitted> {
         self.inner.admitted.as_ref()
     }

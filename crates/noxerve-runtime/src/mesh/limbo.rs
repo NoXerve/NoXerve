@@ -21,6 +21,8 @@ pub(crate) struct Limbo {
     /// The address that admitted it, and the start there, if its hello
     /// named one.
     pub(crate) admitter: (String, Option<wire::Start>),
+    /// Whether its data directory held no state of an earlier start.
+    pub(crate) fresh: bool,
 }
 
 /// What a worker in limbo hears of.
@@ -49,6 +51,7 @@ impl Mesh {
                 join: limbo.join,
                 config: limbo.config,
                 admitter: limbo.admitter,
+                fresh: limbo.fresh,
                 heard: tx,
                 askers: BTreeMap::new(),
                 asks: BTreeMap::new(),
@@ -76,6 +79,7 @@ struct Task {
     join: Join,
     config: Arc<joining::Config>,
     admitter: (String, Option<wire::Start>),
+    fresh: bool,
     heard: mpsc::UnboundedSender<Heard>,
     /// The links of the workers that asked, and their request ids.
     askers: BTreeMap<u64, (Arc<Link>, u64)>,
@@ -164,6 +168,18 @@ impl Task {
         }
         Some(match answer {
             Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
+            // A group with another seed is not the one this worker was
+            // admitted to: it is never joined.
+            Answer::Admitted(admitted, _) if admitted.seed != mesh.seed => {
+                let refused = Refused {
+                    id: 0,
+                    reason: RefusedReason::Denied,
+                    message: "its group's seed is not the one this worker was admitted with".into(),
+                    incarnation: None,
+                };
+                self.refusals.insert(at, refused);
+                join::Input::Refused { at, denied: true }
+            }
             Answer::Admitted(admitted, by) => {
                 self.admitted.insert(at, (admitted, by));
                 join::Input::Admitted(at)
@@ -237,28 +253,28 @@ impl Task {
                 }
                 join::Output::Refused(at) => {
                     let refused = self.refusals.remove(&at).expect("the refusal");
-                    self.fail(
-                        mesh,
-                        JoinError::Refused {
-                            addr: self.config.addrs[at].clone(),
-                            reason: refused.reason,
-                            message: refused.message,
-                        },
-                    );
+                    let why = JoinError::Refused {
+                        addr: self.config.addrs[at].clone(),
+                        reason: refused.reason,
+                        message: refused.message,
+                    };
+                    self.fail(mesh, why.to_string());
                 }
                 join::Output::Unreachable(tried) => {
                     let tried = tried
                         .into_iter()
                         .map(|(at, why)| (self.config.addrs[at].clone(), why))
                         .collect();
-                    self.fail(mesh, JoinError::Unreachable { tried });
+                    self.fail(mesh, JoinError::Unreachable { tried }.to_string());
                 }
             }
         }
     }
 
-    /// A worker of the group admitted this one again: it waits for that
-    /// one's list.
+    /// A worker of the group admitted this one again: it takes that
+    /// answer as the one it joined with, and waits for that one's list. If
+    /// the group knew it from before and it holds no state of an earlier
+    /// start, it lost its state, and catches up.
     fn entered(
         &mut self,
         mesh: &Arc<Mesh>,
@@ -269,6 +285,17 @@ impl Task {
         self.stop();
         let addr = self.config.addrs[at].clone();
         self.admitter = (addr.clone(), by);
+        let known = admitted.earlier.is_some() || admitted.members.contains(&mesh.me);
+        if self.fresh && known && !mesh.state.is_amnesic() {
+            if let Err(e) = mesh.state.lost_state() {
+                self.fail(mesh, format!("its lost state could not be recorded: {e}"));
+                return;
+            }
+            crate::replicas::Replicas::catch_up(mesh, &admitted.members);
+        }
+        for hold in mesh.holds.values() {
+            hold.relist(admitted.members.clone());
+        }
         mesh.relist(Some(admitted.members));
         mesh.step_view(view::Input::Join(vec![addr]));
     }
@@ -282,10 +309,10 @@ impl Task {
 
     /// Nobody admits this worker any more: its start ends, as one that
     /// could not join does.
-    fn fail(&mut self, mesh: &Arc<Mesh>, why: JoinError) {
+    fn fail(&mut self, mesh: &Arc<Mesh>, why: String) {
         self.stop();
         self.over = true;
-        let (mesh, why) = (mesh.clone(), why.to_string());
+        let mesh = mesh.clone();
         mesh.clone().driver.spawn(async move {
             mesh.halt();
             mesh.end().await;

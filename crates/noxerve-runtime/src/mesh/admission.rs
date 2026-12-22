@@ -181,6 +181,7 @@ mod tests {
             join,
             config: Arc::new(config),
             admitter: (addr, None),
+            fresh: false,
         });
     }
 

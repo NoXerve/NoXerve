@@ -578,6 +578,8 @@ impl Task {
             join: self.join.clone().handed(),
             config: self.config.clone(),
             admitter: (addr.clone(), admitter),
+            // Known once the data directory is open.
+            fresh: false,
         });
         self.end(Ok(Joined {
             taken,
