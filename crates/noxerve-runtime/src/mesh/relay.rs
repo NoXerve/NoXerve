@@ -69,8 +69,8 @@ use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES};
 
 use super::*;
 use crate::wire::{
-    META_PEER, META_VIA, META_VIA_ALL, RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened,
-    RelayRefusal, RelayRefused,
+    META_PEER, META_VIA, META_VIA_DIALLED, RelayClose, RelayCredit, RelayData, RelayOpen,
+    RelayOpened, RelayRefusal, RelayRefused,
 };
 
 /// How many relays a stream may pass through, by default.
@@ -697,8 +697,8 @@ impl Mesh {
     }
 
     /// Whether member `id` says its `via` names all its direct links.
-    fn member_whole(&self, id: WorkerId) -> bool {
-        self.with_membership(|m| m.member(id)?.meta.get(META_VIA_ALL).cloned())
+    fn member_dialled(&self, id: WorkerId) -> bool {
+        self.with_membership(|m| m.member(id)?.meta.get(META_VIA_DIALLED).cloned())
             .flatten()
             .is_some_and(|all| all == "1")
     }
@@ -1491,9 +1491,9 @@ impl Mesh {
             )
         };
         let n = relays::via_count(direct.len(), accepted);
-        // It names all its links only if it accepted none and lists them
-        // all; the flag goes in the same announce as the list.
-        let all = !accepted && direct.len() <= relays::VIA_ALONE;
+        // Whether it dialled every link it holds; the flag goes in the
+        // same announce as the list.
+        let all = !accepted;
         let domain = [self.service.as_bytes(), b"/via"].concat();
         let mut chosen = noxerve_placement::place(
             &self.salt,
@@ -1566,8 +1566,8 @@ impl relays::Links for Known<'_> {
     fn held(&self) -> Vec<WorkerId> {
         self.linked.iter().copied().collect()
     }
-    fn whole(&self, worker: WorkerId) -> bool {
-        self.mesh.member_whole(worker)
+    fn dialled(&self, worker: WorkerId) -> bool {
+        self.mesh.member_dialled(worker)
     }
     fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
         self.mesh.relays.listing(worker)

@@ -1,7 +1,8 @@
 {
-  "about": "The order of relays (docs/protocol.md, section 9.8, \"Path choice\"). The worker `me` orders the candidate relays to `to` for a path of `relays` relays, its own place included, leaving out `exclude`. `seed` gives the group salt; `domain` is `service_id || \"/relay\"`; byte strings are hex. `via` is what each member lists, `whole` the members that set `via-all`, `held` the members `me` holds a direct link to, `unlinked` those it does not dial, and `marked` the relays that answered it that they have no path to `to`. `order` lists the candidates best first, each with whether trying it needs a dial.",
+  "about": "The order of relays (docs/protocol.md, section 9.8, \"Path choice\"). The worker `me` orders the candidate relays to `to` for a path of `relays` relays, its own place included, leaving out `exclude`. `seed` gives the group salt; `domain` is `service_id || \"/relay\"`; byte strings are hex. `via` is what each member lists, `dialled` the members that set `via-dialled`, `held` the members `me` holds a direct link to, `unlinked` those it does not dial, and `marked` the relays that answered it that they have no path to `to`. `order` lists the candidates best first, each with whether trying it needs a dial.",
   "orders": [
     {
+      "dialled": [],
       "domain": "6f72672e6578616d706c652f72656c6179",
       "exclude": [],
       "held": [
@@ -101,10 +102,10 @@
         "8": [
           12
         ]
-      },
-      "whole": []
+      }
     },
     {
+      "dialled": [],
       "domain": "6f72672e6578616d706c652f72656c6179",
       "exclude": [],
       "held": [
@@ -192,10 +193,12 @@
         "8": [
           12
         ]
-      },
-      "whole": []
+      }
     },
     {
+      "dialled": [
+        11
+      ],
       "domain": "6f72672e6578616d706c652f72656c6179",
       "exclude": [],
       "held": [
@@ -222,7 +225,7 @@
         11,
         12
       ],
-      "name": "the last relay, with via-all: the list right after its links on it",
+      "name": "the last relay, with via-dialled: the list right after its links on it, held or dialled",
       "order": [
         {
           "dial": false,
@@ -283,12 +286,10 @@
         "8": [
           12
         ]
-      },
-      "whole": [
-        11
-      ]
+      }
     },
     {
+      "dialled": [],
       "domain": "6f72672e6578616d706c652f72656c6179",
       "exclude": [],
       "held": [
@@ -390,10 +391,10 @@
         "8": [
           12
         ]
-      },
-      "whole": []
+      }
     },
     {
+      "dialled": [],
       "domain": "6f72672e6578616d706c652f72656c6179",
       "exclude": [
         4
@@ -492,8 +493,7 @@
         "8": [
           12
         ]
-      },
-      "whole": []
+      }
     }
   ]
 }

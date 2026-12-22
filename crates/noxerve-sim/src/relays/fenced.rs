@@ -11,9 +11,10 @@
 //! unless it is unlinked.
 //!
 //! The lists are current, or stale: a fiftieth of the members failed and
-//! no member lists another yet. The promise holds for current lists only;
-//! with stale ones the misses are reported, and how many three attempts
-//! still miss once the marks steer them.
+//! no member lists another yet. Where members dial eight, as many as they
+//! may list, no first stream misses a listed path and three attempts
+//! reach every pair, with current lists and with stale ones; where they
+//! dial more, the measure says so if it holds there too.
 
 use super::*;
 
@@ -56,8 +57,8 @@ impl Links for Known<'_> {
     fn held(&self) -> Vec<WorkerId> {
         self.group.near(self.me)
     }
-    fn whole(&self, worker: WorkerId) -> bool {
-        self.via.whole.contains(&worker)
+    fn dialled(&self, worker: WorkerId) -> bool {
+        self.via.dialled.contains(&worker)
     }
     fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
         self.via.listing.get(&worker).cloned().unwrap_or_default()
@@ -262,8 +263,23 @@ fn tally(group: &Group, via: &Lists) -> Tally {
     t
 }
 
-/// Measures the attempts in `group`, its metrics named after `prefix`.
-pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report, prefix: &str) {
+/// Measures the attempts in `group`, its metrics named after `prefix`;
+/// `strict` holds every pair a path of two relays over held links joins,
+/// with current lists or stale ones, to be reached within the attempts.
+pub(super) fn measure(
+    group: &mut Group,
+    rng: &mut Rng,
+    r: &mut Report,
+    prefix: &str,
+    strict: bool,
+) {
+    let zero = || {
+        if strict {
+            Limit::AtMost(0.0)
+        } else {
+            Limit::Report
+        }
+    };
     const S: &str = "relays";
     let n = group.view.members().len();
     let current = tally(group, &group.via);
@@ -331,7 +347,7 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report, prefix: 
             current.held
         ),
         current.held_missed as f64,
-        Limit::AtMost(0.0),
+        zero(),
     );
     add(
         r,
@@ -367,7 +383,7 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report, prefix: 
             stale.listed
         ),
         stale.listed_missed as f64,
-        Limit::Report,
+        zero(),
     );
     add(
         r,
@@ -375,7 +391,7 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report, prefix: 
             "{failed} of {n} workers failed, lists not yet changed: fenced pairs that {ATTEMPTS} attempts miss"
         ),
         stale.missed as f64,
-        Limit::Report,
+        zero(),
     );
     let attempts = (current.attempts + stale.attempts).max(1) as f64;
     add(

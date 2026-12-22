@@ -49,7 +49,7 @@ struct Case {
     exclude: Vec<u64>,
     relays: u8,
     via: BTreeMap<u64, Vec<u64>>,
-    whole: BTreeSet<u64>,
+    dialled: BTreeSet<u64>,
     held: BTreeSet<u64>,
     unlinked: BTreeSet<u64>,
     marked: BTreeSet<u64>,
@@ -71,8 +71,8 @@ impl Links for Case {
     fn held(&self) -> Vec<WorkerId> {
         self.held.iter().copied().collect()
     }
-    fn whole(&self, worker: WorkerId) -> bool {
-        self.whole.contains(&worker)
+    fn dialled(&self, worker: WorkerId) -> bool {
+        self.dialled.contains(&worker)
     }
     fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
         (self.via.iter())
@@ -127,7 +127,7 @@ fn reference_order(c: &Case) -> Vec<(u64, bool)> {
             .collect();
         let (lists, rest): (Vec<u64>, Vec<u64>) =
             mine.into_iter().partition(|&w| via(w).contains(&c.to));
-        if c.whole.contains(&c.to) {
+        if c.dialled.contains(&c.to) {
             vec![first, to_dial, lists, rest]
         } else {
             vec![first, lists, rest, to_dial]
@@ -190,7 +190,7 @@ fn case_from(json: &Json) -> Case {
         exclude: ids(&json["exclude"]),
         relays: json["relays"].as_u64().unwrap() as u8,
         via,
-        whole: set("whole"),
+        dialled: set("dialled"),
         held: set("held"),
         unlinked: set("unlinked"),
         marked: set("marked"),
@@ -211,7 +211,7 @@ fn case_json(c: &Case, got: &[(u64, bool)]) -> Json {
         "exclude": c.exclude,
         "relays": c.relays,
         "via": via,
-        "whole": c.whole,
+        "dialled": c.dialled,
         "held": c.held,
         "unlinked": c.unlinked,
         "marked": c.marked,
@@ -255,16 +255,16 @@ fn cases() -> Vec<Case> {
         exclude: Vec::new(),
         relays,
         via: via.clone(),
-        whole: BTreeSet::new(),
+        dialled: BTreeSet::new(),
         held: BTreeSet::from([1, 4, 5, 6, 8]),
         unlinked: BTreeSet::from([7]),
         marked: BTreeSet::new(),
     };
-    let mut whole = base(
-        "the last relay, with via-all: the list right after its links on it",
+    let mut dialled = base(
+        "the last relay, with via-dialled: the list right after its links on it, held or dialled",
         1,
     );
-    whole.whole.insert(11);
+    dialled.dialled.insert(11);
     let mut marked = base("a relay that answered it has no path comes last", 2);
     marked.marked.insert(1);
     let mut stale = base(
@@ -279,7 +279,7 @@ fn cases() -> Vec<Case> {
             "the last relay: links that list the end first, then its other links, then the list",
             1,
         ),
-        whole,
+        dialled,
         marked,
         stale,
     ]
@@ -298,7 +298,7 @@ fn generate_vectors() {
         })
         .collect();
     let vectors = json!({
-        "about": "The order of relays (docs/protocol.md, section 9.8, \"Path choice\"). The worker `me` orders the candidate relays to `to` for a path of `relays` relays, its own place included, leaving out `exclude`. `seed` gives the group salt; `domain` is `service_id || \"/relay\"`; byte strings are hex. `via` is what each member lists, `whole` the members that set `via-all`, `held` the members `me` holds a direct link to, `unlinked` those it does not dial, and `marked` the relays that answered it that they have no path to `to`. `order` lists the candidates best first, each with whether trying it needs a dial.",
+        "about": "The order of relays (docs/protocol.md, section 9.8, \"Path choice\"). The worker `me` orders the candidate relays to `to` for a path of `relays` relays, its own place included, leaving out `exclude`. `seed` gives the group salt; `domain` is `service_id || \"/relay\"`; byte strings are hex. `via` is what each member lists, `dialled` the members that set `via-dialled`, `held` the members `me` holds a direct link to, `unlinked` those it does not dial, and `marked` the relays that answered it that they have no path to `to`. `order` lists the candidates best first, each with whether trying it needs a dial.",
         "orders": orders,
     });
     let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";

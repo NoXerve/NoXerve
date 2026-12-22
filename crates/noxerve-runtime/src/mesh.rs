@@ -495,7 +495,7 @@ impl Mesh {
             meta.insert(wire::META_VIA.into(), via);
         }
         if all {
-            meta.insert(wire::META_VIA_ALL.into(), "1".into());
+            meta.insert(wire::META_VIA_DIALLED.into(), "1".into());
         }
         meta.extend(self.announced.lock().expect("announced lock").clone());
         meta

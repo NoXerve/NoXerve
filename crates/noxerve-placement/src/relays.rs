@@ -30,11 +30,13 @@
 //! The last relay ranks only its own links and the members `t` lists,
 //! never the whole view: after class 1, the members it holds a link to
 //! that list `t` themselves, then its other links, then class 4. If `t`
-//! says its list names all its links (`via-all`: it accepted none, and
-//! holds at most [`VIA_ALONE`]), class 4 comes right after class 1
-//! instead. What `t` lists is a hint, never a bound: a list is cut at
-//! [`VIA_ALONE`] members and may be stale, as may the flag, so no member
-//! the relay holds a link to is left out for not being on it. A relay that answered lately that it has no path to
+//! says that it dialled every link it holds (`via-dialled`: it accepted
+//! none, so only members it dialled can reach it), class 4 comes right
+//! after class 1 instead. What `t` lists is a hint, never a bound: a list
+//! is cut at [`VIA_ALONE`] members and may be stale, as may the flag, so
+//! no member the relay holds a link to is left out for not being on it.
+//!
+//! A relay that answered lately that it has no path to
 //! `t` is **marked**: it keeps its class, but comes after every member
 //! that is not, so a path it loses and regains is still found. The order
 //! is a function of the records and of the worker's own links: whom class
@@ -93,10 +95,10 @@ pub trait Links {
     fn no_path(&self, relay: WorkerId, to: WorkerId) -> bool;
     /// The members this worker holds an open direct link to.
     fn held(&self) -> Vec<WorkerId>;
-    /// Whether `worker` says that its list names every direct link it
-    /// holds (`via-all`): it accepted none, and holds at most
-    /// [`VIA_ALONE`].
-    fn whole(&self, worker: WorkerId) -> bool;
+    /// Whether `worker` says that it dialled every direct link it holds
+    /// (`via-dialled`): it accepted none, so only the members it dialled,
+    /// which it lists as many as fit, can reach it.
+    fn dialled(&self, worker: WorkerId) -> bool;
     /// The members that list `worker` as holding a direct link to them.
     fn listing(&self, worker: WorkerId) -> Vec<WorkerId>;
 }
@@ -166,9 +168,9 @@ pub fn order(
         let (lists, rest): (Vec<WorkerId>, Vec<WorkerId>) = (links.held().into_iter())
             .filter(|&w| !left_out(w) && !listed.contains(&w))
             .partition(|w| listing.contains(w));
-        if links.whole(to) {
-            // `to` says that the members it lists are all its links: they
-            // come first, held or dialled, and the rest after them.
+        if links.dialled(to) {
+            // `to` says it dialled every link it holds: the members it
+            // lists come first, held or dialled, and the rest after them.
             classes.extend([to_dial, lists, rest]);
         } else {
             classes.extend([lists, rest, to_dial]);

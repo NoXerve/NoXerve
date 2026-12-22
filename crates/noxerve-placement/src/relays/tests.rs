@@ -24,7 +24,7 @@ struct Graph {
     edges: BTreeSet<(WorkerId, WorkerId)>,
     via: BTreeMap<WorkerId, Vec<WorkerId>>,
     /// The members that say their list names all their links.
-    whole: BTreeSet<WorkerId>,
+    dialled: BTreeSet<WorkerId>,
 }
 
 impl Graph {
@@ -47,7 +47,7 @@ impl Graph {
             view,
             edges,
             via,
-            whole: BTreeSet::new(),
+            dialled: BTreeSet::new(),
         }
     }
 
@@ -97,8 +97,8 @@ impl Links for Seen<'_> {
             .filter(|&w| self.graph.linked(self.me, w))
             .collect()
     }
-    fn whole(&self, worker: WorkerId) -> bool {
-        self.graph.whole.contains(&worker)
+    fn dialled(&self, worker: WorkerId) -> bool {
+        self.graph.dialled.contains(&worker)
     }
     fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
         (self.graph.via.iter())
@@ -333,9 +333,10 @@ fn the_order_that_dials_first_is_found() {
 }
 
 /// What a member lists is a hint: a list is cut at [`VIA_ALONE`] and may
-/// be stale. A member that dialled ten lists eight; when only the ninth
-/// and the tenth still link to it, the last relay, which holds links to
-/// them, tries them before it dials any member on the list.
+/// be stale. A member that dialled ten lists eight, and says it dialled
+/// every link it holds; when only the ninth and the tenth still link to
+/// it, the last relay, which holds links to them, tries the eight on the
+/// list first, and then them. Without the flag it tries them first.
 #[test]
 fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
     // `t` (13) dialled 1 to 10 and lists 1 to 8, which no longer link to
@@ -344,6 +345,15 @@ fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
     edges.extend([(0, 9), (0, 10), (0, 11)]);
     let mut g = Graph::new(14, edges);
     g.via.insert(13, (1..=8).collect());
+    g.dialled.insert(13);
+    let ranked = by_order(&g, 0, 13, &[], 1);
+    let listed: BTreeSet<WorkerId> = ranked[..8].iter().map(|c| c.worker).collect();
+    assert_eq!(listed, (1..=8).collect(), "{ranked:?}");
+    assert!(ranked[..8].iter().all(|c| c.dial), "{ranked:?}");
+    let held: BTreeSet<WorkerId> = ranked[8..].iter().map(|c| c.worker).collect();
+    assert_eq!(held, BTreeSet::from([9, 10, 11]), "{ranked:?}");
+
+    g.dialled.clear();
     let ranked = by_order(&g, 0, 13, &[], 1);
     let held: BTreeSet<WorkerId> = (ranked.iter())
         .take_while(|c| !c.dial)
@@ -354,19 +364,19 @@ fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
     assert!((1..=8).all(|d| listed.contains(&d)), "{ranked:?}");
 }
 
-/// A member that says its list names all its links puts the members on it
-/// first for the last relay, dialled or not; a flag that went stale, as
-/// when the member accepted a link a moment ago, leaves no link of the
-/// relay out: the one it accepted is still tried, after them.
+/// A member that says it dialled every link it holds puts the members it
+/// lists first for the last relay, dialled or not; a flag that went
+/// stale, as when the member accepted a link a moment ago, leaves no link
+/// of the relay out: the one it accepted is still tried, after them.
 #[test]
-fn a_stale_whole_list_still_reaches_the_member_through_a_link_it_leaves_out() {
-    // `t` (9) lists 1 to 4 and says that is all; none links to it any
-    // more, but 5, which it accepted a link from since, does. The relay
+fn a_stale_dialled_flag_still_reaches_the_member_through_a_link_it_leaves_out() {
+    // `t` (9) lists 1 to 4 and says it dialled them all; none links to it
+    // any more, but 5, which it accepted a link from since, does. The relay
     // `x` (0) links to 5 and 6, and to 1.
     let edges = [(5, 9), (0, 5), (0, 6), (0, 1)];
     let mut g = Graph::new(10, edges);
     g.via.insert(9, vec![1, 2, 3, 4]);
-    g.whole.insert(9);
+    g.dialled.insert(9);
     let ranked: Vec<WorkerId> = by_order(&g, 0, 9, &[], 1)
         .iter()
         .map(|c| c.worker)
@@ -379,7 +389,7 @@ fn a_stale_whole_list_still_reaches_the_member_through_a_link_it_leaves_out() {
     rest.sort_unstable();
     assert_eq!(rest, [5, 6], "{ranked:?}");
     // Without the flag, the links the relay holds come before the dials.
-    g.whole.clear();
+    g.dialled.clear();
     let ranked: Vec<WorkerId> = by_order(&g, 0, 9, &[], 1)
         .iter()
         .map(|c| c.worker)
@@ -410,8 +420,8 @@ impl Links for Marked<'_> {
     fn held(&self) -> Vec<WorkerId> {
         self.seen.held()
     }
-    fn whole(&self, worker: WorkerId) -> bool {
-        self.seen.whole(worker)
+    fn dialled(&self, worker: WorkerId) -> bool {
+        self.seen.dialled(worker)
     }
     fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
         self.seen.listing(worker)

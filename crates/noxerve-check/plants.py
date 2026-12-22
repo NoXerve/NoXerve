@@ -237,11 +237,11 @@ PLANTS |= {
             f"(fresh.into_iter().chain(marked.into_iter().filter(|_| !{on('marks-leave-out')})))",
         )
     ],
-    "via-all-cuts": [
+    "via-alone-cuts": [
         (
             PLACEMENT + "relays.rs",
             "classes.extend([to_dial, lists, rest]);",
-            f"if {on('via-all-cuts')} {{ classes.push(to_dial); }} else {{ classes.extend([to_dial, lists, rest]); }}",
+            f"if {on('via-alone-cuts')} {{ classes.push(to_dial); }} else {{ classes.extend([to_dial, lists, rest]); }}",
         )
     ],
     "list-bounds-the-last-relay": [
@@ -297,8 +297,8 @@ CHECKS = {
     "relays::tests::a_relay_that_answered_it_has_no_path_comes_last -- --exact",
     "marks-leave-out": "! cargo test --release --locked -p noxerve-runtime --lib "
     "mesh::relay::listed::a_relay_whose_path_came_back_is_tried_again -- --exact",
-    "via-all-cuts": "! cargo test --release --locked -p noxerve-placement --lib "
-    "relays::tests::a_stale_whole_list_still_reaches_the_member_through_a_link_it_leaves_out -- --exact",
+    "via-alone-cuts": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::a_stale_dialled_flag_still_reaches_the_member_through_a_link_it_leaves_out -- --exact",
     "list-bounds-the-last-relay": "! cargo test --release --locked -p noxerve-placement --lib "
     "relays::tests::the_last_relay_tries_the_members_a_full_list_leaves_out -- --exact",
     "lists-a-subset": RELAYS.format("over links they hold .* that 3 attempts miss"),

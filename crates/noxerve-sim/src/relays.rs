@@ -45,23 +45,24 @@ const ANY: WorkerId = WorkerId::MAX;
 
 /// What the members list, as one member's records have them: the links
 /// each names, by the member; the members that say they named all their
-/// links (`via-all`); and the members that name each member.
+/// links themselves (`via-dialled`); and the members that name each
+/// member.
 #[derive(Clone, Default)]
 struct Lists {
     via: BTreeMap<WorkerId, Vec<WorkerId>>,
-    whole: BTreeSet<WorkerId>,
+    dialled: BTreeSet<WorkerId>,
     listing: BTreeMap<WorkerId, Vec<WorkerId>>,
 }
 
 impl Lists {
     fn new(lists: impl IntoIterator<Item = (WorkerId, Vec<WorkerId>, bool)>) -> Self {
         let mut l = Lists::default();
-        for (w, via, whole) in lists {
+        for (w, via, dialled) in lists {
             for &v in &via {
                 l.listing.entry(v).or_default().push(w);
             }
-            if whole {
-                l.whole.insert(w);
+            if dialled {
+                l.dialled.insert(w);
             }
             l.via.insert(w, via);
         }
@@ -128,16 +129,16 @@ impl Group {
 
     /// The top [`VIA_COUNT`] of a member's direct links, by a score keyed
     /// by its own id; all of them, up to [`VIA_ALONE`], if it accepted
-    /// none of them; and whether that is all of them (`via-all`).
+    /// none of them; and whether it accepted none (`via-dialled`).
     fn listed(&self, w: WorkerId) -> (WorkerId, Vec<WorkerId>, bool) {
         let direct = self.near(w);
         let domain = [SERVICE, b"/via"].concat();
         let own = self.own.get(&w);
         let accepted = direct.iter().any(|o| own.is_none_or(|d| !d.contains(o)));
         let n = relays::via_count(direct.len(), accepted);
-        let whole = !accepted && direct.len() <= VIA_ALONE;
+        let dialled = !accepted;
         let via = place(&salt(), &View::new(0, direct), &domain, &w.to_be_bytes(), n);
-        (w, via, whole)
+        (w, via, dialled)
     }
 
     /// What every member lists now.
@@ -208,8 +209,8 @@ impl Links for Seen<'_> {
             .filter(|&w| self.group.links(self.me, w))
             .collect()
     }
-    fn whole(&self, worker: WorkerId) -> bool {
-        self.via.whole.contains(&worker)
+    fn dialled(&self, worker: WorkerId) -> bool {
+        self.via.dialled.contains(&worker)
     }
     fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
         self.via.listing.get(&worker).cloned().unwrap_or_default()
@@ -364,11 +365,11 @@ pub fn run(args: &Args, r: &mut Report) {
         "",
         Limit::AtMost(0.0),
     );
-    fenced::measure(&mut group, &mut rng, r, "");
+    fenced::measure(&mut group, &mut rng, r, "", true);
     // Members that dialled more than they list: a list cut at its most
     // leaves members out that may be the only ones left with a link.
     let (mut wide, _) = build(n, &mut rng, WIDE);
-    fenced::measure(&mut wide, &mut rng, r, &format!("dialling {WIDE}: "));
+    fenced::measure(&mut wide, &mut rng, r, &format!("dialling {WIDE}: "), true);
 }
 
 /// The order before [`relays::order`]: the members `d` lists, then the
