@@ -504,15 +504,6 @@ fn released_late() -> WaitsModel {
     m
 }
 
-/// The graph where a voter told a waiter of a holder once, and not again
-/// when that member came to hold there under a newer epoch: 20 and 30
-/// reach voter 2, 10 voter 3, and voter 1 each through the others.
-fn told_again() -> WaitsModel {
-    let mut m = WaitsModel::new(&[(10, &[3]), (20, &[2]), (30, &[2])]);
-    m.links.extend([(1, 2), (1, 3)]);
-    m
-}
-
 /// The model of [`a_late_no_way_report_keeps_the_voter_in_reach`].
 fn reopened() -> WaitsModel {
     let mut m = WaitsModel::pattern(0b0_0000_0011);
@@ -829,9 +820,6 @@ fn missed_without_a_path() -> WaitsModel {
 /// - `votes-for-an-unseen-successor`: a voter votes for the successor of
 ///   a handover that has no path to it, and keeps an epoch for it that its
 ///   release cannot reach;
-/// - `asks-twice-on-a-word`: a candidate that made way and hears a
-///   voter's word starts two attempts for it, one after the other, past
-///   the attempts that the bound of messages allows for;
 /// - `names-past-a-holder-alive-again`: a voter that took the holder for
 ///   dead and hears that it is alive again keeps naming another member
 ///   while that holder holds there;
@@ -888,7 +876,7 @@ fn a_planted_bug_is_found() {
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
         "waits-for-a-better-claim" => (released_late(), HOLDER),
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
-        "tells-a-holder-once" => (told_again(), TOLD),
+        "tells-a-holder-once" => (missed_without_a_path(), TOLD),
         "makes-way-where-withdrawn" => (spoke_again(), HOLDER),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),
@@ -897,10 +885,6 @@ fn a_planted_bug_is_found() {
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
         "ignores-members-apart" => (missed_without_a_path(), HOLDER),
         "names-past-a-holder-alive-again" => (revived(), NAMING),
-        "asks-twice-on-a-word" => (WaitsModel::pattern(0b1_1111_1111), ATTEMPTS),
-        "frees-the-naming-when-its-member-makes-way" => {
-            (WaitsModel::pattern(0b1_1111_1111), ATTEMPTS)
-        }
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),

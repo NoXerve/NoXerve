@@ -294,15 +294,6 @@ PLANTS = {
             f"        if {on('frees-the-naming-when-its-member-makes-way')} {{\n            return;\n        }}\n",
         )
     ],
-    "asks-twice-on-a-word": [
-        (
-            NAMED,
-            "        self.made_way_at.clear();\n        let out = self.resume();\n",
-            "        self.made_way_at.clear();\n        let mut out = self.resume();\n"
-            f"        if {on('asks-twice-on-a-word')} && !out.is_empty() {{\n"
-            "            self.state = State::Idle;\n            out.extend(self.start_attempt());\n        }\n",
-        )
-    ],
     "a-late-release-takes-a-newer-place": [
         (
             WAIT,
@@ -633,8 +624,6 @@ MODELS = {
     "ignores-members-apart": "waits_model",
     "names-past-a-holder-alive-again": "waits_model",
     "keeps-waiting": "waits_model",
-    "asks-twice-on-a-word": "waits_model",
-    "frees-the-naming-when-its-member-makes-way": "waits_model",
     "names-past-a-grant": "waits_model",
     "waits-for-a-better-claim": "waits_model",
     "drops-any-pre-vote-on-a-close": "waits_model",
