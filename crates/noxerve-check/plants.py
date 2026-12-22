@@ -801,11 +801,12 @@ TESTS = {
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
     "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
     "releases-once-past-its-quorum": "hold::tests::waits::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
+    "tells-every-new-rank": "sim::tests::costs::lost::a_crashed_holder_costs_little_until_the_voters_know",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
 # The bugs whose test is a library test of noxerve-runtime.
-IN_RUNTIME = {"reads-its-own-via-from-membership"}
+IN_RUNTIME = {"reads-its-own-via-from-membership", "tells-every-new-rank"}
 
 SEEDED = [
     "ignores-claims",
