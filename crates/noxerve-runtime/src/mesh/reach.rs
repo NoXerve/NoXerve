@@ -20,7 +20,9 @@ impl Mesh {
         }
         let direct = (self.pool.lock().expect("pool lock").values())
             .any(|l| l.worker == from && !l.relayed && !l.is_closed());
-        let last = self.member_via(self.me);
+        // Membership keeps no record of this worker itself: the last link
+        // is one that its own `via` list names, as it announces it.
+        let last = self.own_via();
         if direct || last.contains(&from) {
             return true;
         }
@@ -34,5 +36,11 @@ impl Mesh {
                     a != from && a != b && a != self.me && listed(a, b) && listed(from, a)
                 })
         })
+    }
+
+    /// The members this worker's own `via` list names.
+    fn own_via(&self) -> Vec<WorkerId> {
+        let via = self.relays.via();
+        via.split(' ').filter_map(|w| w.parse().ok()).collect()
     }
 }
