@@ -5,7 +5,7 @@
 //! machine its door ran. Once that start is gone, it joins again with that
 //! machine, as the same start, through the same addresses, and goes on
 //! telling them what it depends on. Meanwhile it watches that start
-//! through its other addresses, in turns on the membership rounds.
+//! through its addresses, in turns on the membership rounds.
 
 use super::*;
 use crate::driver::Running;
@@ -13,6 +13,8 @@ use crate::joining::Answer;
 use crate::machines::join::{self, Join, PAUSE_TICKS};
 use crate::worker::JoinError;
 
+#[cfg(test)]
+mod tests;
 mod turns;
 
 use turns::Turns;
@@ -154,7 +156,7 @@ impl Task {
             // does not answer for a while, says nothing of the kind: the
             // gossip join goes on asking it.
             Heard::Started(worker, incarnation) if self.is_passed(worker, incarnation) => {
-                self.watches.clear();
+                self.unwatch();
                 join::Input::Again(None)
             }
             Heard::Started(..) => return,
@@ -171,10 +173,16 @@ impl Task {
                     self.turns.ended(at);
                     return;
                 };
-                self.watches.clear();
-                // A later start is known: as on hearing of it.
-                if let Some(later) = later {
-                    let _ = mesh.hear(start.worker, later);
+                // A later start is known: as on hearing of it. If an even
+                // later one is known already, this worker heard of it, and
+                // watches anew meanwhile.
+                if let Some(later) = later
+                    && mesh.hear(start.worker, later).is_err()
+                {
+                    return self.watch_anew(mesh);
+                }
+                self.unwatch();
+                if later.is_some() {
                     return;
                 }
                 let kept = self.config.addrs.iter().position(|a| *a == self.admitter.0);
@@ -191,6 +199,12 @@ impl Task {
         self.turns = Turns::new(0..self.config.addrs.len());
         self.watches.clear();
         self.watch(mesh);
+    }
+
+    /// Nothing is watched, and no address waits for its turn.
+    fn unwatch(&mut self) {
+        self.turns = Turns::new([]);
+        self.watches.clear();
     }
 
     /// A membership round: the watches whose turn is over give way, and
@@ -389,7 +403,7 @@ impl Task {
         self.asks.clear();
         self.pauses.clear();
         self.admitted.clear();
-        self.watches.clear();
+        self.unwatch();
     }
 
     /// Nobody admits this worker any more: its start ends, as one that

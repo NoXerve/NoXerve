@@ -201,7 +201,7 @@ async fn an_event_about_a_worker_nobody_watches_visits_no_watch() {
 }
 
 /// A worker asked to watch its own start, which runs, refuses the watch,
-/// and the link it came on does not take the place of the asker's own;
+/// and the links watches come on do not take the place of the asker's own;
 /// asked to watch a start of its own that it ties with, it says nothing
 /// either: neither is shown to come after the other.
 #[tokio::test(flavor = "multi_thread")]
@@ -211,7 +211,8 @@ async fn a_start_says_nothing_of_itself_or_of_one_it_ties_with() {
     let peer = PeerKey::generate().unwrap().peer_id();
     let (asker, tx) = link_from(&mesh, peer, 1);
     tx.send(watch(1, mesh.me, mesh.incarnation)).unwrap();
-    let (other, more) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    let other_peer = PeerKey::generate().unwrap().peer_id();
+    let (other, more) = link_from(&mesh, other_peer, 1);
     more.send(watch(2, mesh.me, mesh.incarnation ^ 2)).unwrap();
     until("the watch on itself is refused", || {
         let sent = asker.sent.lock().unwrap();
@@ -224,7 +225,39 @@ async fn a_start_says_nothing_of_itself_or_of_one_it_ties_with() {
     })
     .await;
     assert_eq!(gone(&other.sent), []);
-    let pooled = mesh.pool.lock().unwrap().values().any(|l| l.peer == peer);
-    assert!(!pooled);
+    let pooled = |p: PeerId| mesh.pool.lock().unwrap().values().any(|l| l.peer == p);
+    assert!(!pooled(peer) && !pooled(other_peer));
+    mesh.leave().await;
+}
+
+/// A worker's watches, each on a link of its own, of this worker's start
+/// or of another's, leave the link that serves that worker as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn watches_leave_the_link_that_serves_their_worker() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let worker = worker_id(&peer);
+    let (_own, _tx) = link_from(&mesh, peer, 1);
+    let serving = || mesh.pool.lock().unwrap().get(&worker).map(|l| l.id);
+    until("the worker's own link serves it", || serving().is_some()).await;
+    let first = serving();
+    let mut links = Vec::new();
+    for id in 1..=4 {
+        let (asker, tx) = link_from(&mesh, peer, 1);
+        let start = match id % 2 {
+            0 => (mesh.me, mesh.incarnation),
+            _ => (7, 1),
+        };
+        tx.send(watch(id, start.0, start.1)).unwrap();
+        until("the watch is answered", || {
+            let sent = asker.sent.lock().unwrap();
+            sent.iter()
+                .any(|f| matches!(f, Frame::Refused(_) | Frame::StartGone(_)))
+        })
+        .await;
+        assert_eq!(serving(), first, "after watch {id}");
+        links.push((asker, tx));
+    }
     mesh.leave().await;
 }
