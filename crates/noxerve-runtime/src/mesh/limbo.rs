@@ -169,16 +169,16 @@ impl Task {
         Some(match answer {
             Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
             // A group with another seed is not the one this worker was
-            // admitted to: it is never joined.
+            // admitted to: that address refuses, and the others go on.
             Answer::Admitted(admitted, _) if admitted.seed != mesh.seed => {
                 let refused = Refused {
                     id: 0,
-                    reason: RefusedReason::Denied,
+                    reason: RefusedReason::Unknown,
                     message: "its group's seed is not the one this worker was admitted with".into(),
                     incarnation: None,
                 };
                 self.refusals.insert(at, refused);
-                join::Input::Refused { at, denied: true }
+                join::Input::Refused { at, denied: false }
             }
             Answer::Admitted(admitted, by) => {
                 self.admitted.insert(at, (admitted, by));
