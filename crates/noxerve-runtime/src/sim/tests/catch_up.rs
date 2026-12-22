@@ -39,8 +39,13 @@ impl Group {
         .await;
 
         // Worker 3 waits for worker 2, however long it is away: it is the
-        // only one that can list the key.
-        world.sleep(millis(30_000)).await;
+        // only one that can list the key. Counted in its rounds of
+        // membership: twice those of a dead verdict, and ten more.
+        let round = || (three.mesh()).with_membership(|m| m.round()).unwrap_or(0);
+        let wait = 2 * noxerve_membership::Config::default().suspicion_rounds(3) + 10;
+        let from = round();
+        self.until("worker 3 has had its rounds", || round() >= from + wait)
+            .await;
         assert!(three.is_catching_up(), "seed {}", self.seed);
 
         // Worker 2 comes back with the write, and every read finds it.
