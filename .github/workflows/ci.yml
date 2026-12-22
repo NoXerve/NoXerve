@@ -445,12 +445,13 @@ jobs:
     needs: pick
     if: ${{ !cancelled() && needs.pick.result != 'failure' && (inputs.only && contains(fromJSON(needs.pick.outputs.jobs), 'scale-nightly') || !inputs.only && (github.event_name == 'schedule' || inputs.nightly)) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: ${{ matrix.minutes || 180 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { only: "placement,routing,balance,fanout,relays", members: "5,000" }
+          # 20 minutes measured; split the part before raising its limit.
+          - { only: "placement,routing,balance,fanout,relays", members: "5,000", minutes: 30 }
           - { only: membership, members: "5,000" }
           - { only: heterogeneous, members: "2,000" }
           - { only: partition, members: "2,000" }
