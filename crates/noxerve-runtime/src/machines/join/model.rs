@@ -253,9 +253,9 @@ enum Event {
     Watch(usize, usize),
     /// That watch ends without a word.
     Lost(usize, usize),
-    /// The second worker, a member, tells the first, which watches through
-    /// it, that the start that admitted it is gone: it joins again, and
-    /// keeps the address of that start.
+    /// The second worker, a member or a later start of the worker that
+    /// admitted the first, tells the first, which watches through it, that
+    /// the start that admitted it is gone: it joins again.
     Verdict(usize, usize),
     Crash(usize),
     Restart(usize),
@@ -641,7 +641,7 @@ impl World {
                 self.watches.insert((i, j), false);
                 Ok(())
             }
-            Event::Verdict(i, _) => self.verdict(s, i),
+            Event::Verdict(i, j) => self.verdict(s, i, j),
             Event::Crash(i) => {
                 self.restarted |= i == 0;
                 self.admitted_by.remove(&i);

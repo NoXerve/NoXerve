@@ -6,11 +6,12 @@
 //! later start of that worker on a link (one that asks it, or answers it,
 //! or its gossip once that start runs), it joins again, as the same
 //! start, through its own addresses, and answers those that ask it with
-//! that join's reports. It also watches that start through the other
-//! workers among its addresses, asking again on a later round a watch
+//! that join's reports. It also watches that start through its addresses,
+//! that start's own among them, asking again on a later round a watch
 //! that ended without a word ([`World::watch_events`]): once a member says
 //! that the start is gone, it joins again too, and keeps the address of
-//! that start, which no silence settles then.
+//! that start, which no silence settles then; once a later start at that
+//! address says so, it joins again as it does on hearing of that start.
 //! The laws: no worker takes a list from one in limbo for the group's (no
 //! island, [`World::enters`]); no worker that was in limbo founds or fails
 //! while the start that admitted it is in the group or away for a while
@@ -49,11 +50,14 @@ impl World {
         (s.addresses[i].iter().copied()).any(|j| s.can_reach(i, j) && self.is_up(j) && member(j))
     }
 
-    /// A member told worker `i`, in limbo, that the start that admitted it
-    /// is gone: it joins again, and keeps the address of that start.
-    pub(super) fn verdict(&mut self, s: &Setting, i: usize) -> Result<(), String> {
+    /// Worker `j` told worker `i`, in limbo, that the start that admitted
+    /// it is gone: `i` joins again. Told so by a member, it keeps the
+    /// address of that start; by a later start of that worker, at that
+    /// address, it does not.
+    pub(super) fn verdict(&mut self, s: &Setting, i: usize, j: usize) -> Result<(), String> {
         let &(through, _) = self.admitted_by.get(&i).expect("an admitter");
-        self.orphaned(s, i, Some(s.place(i, through)))
+        let kept = (j != through).then(|| s.place(i, through));
+        self.orphaned(s, i, kept)
     }
 
     /// Worker `i`, in limbo, takes the list of the worker that admitted it:
