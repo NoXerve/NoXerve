@@ -1020,7 +1020,21 @@ impl Mesh {
     /// hello too, so a peer that takes the connection and stays silent is
     /// one that did not answer.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
+        self.reach(addr).await.map_err(|u| u.failure)
+    }
+
+    /// As [`dial`](Self::dial), and says whether a failure means that the
+    /// address cannot be reached.
+    pub(crate) async fn reach(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Unreached> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
+        let not_now = |failure| Unreached {
+            failure,
+            unreachable: false,
+        };
+        let unreachable = |failure| Unreached {
+            failure,
+            unreachable: true,
+        };
         let gate = self
             .dials
             .lock()
@@ -1030,48 +1044,54 @@ impl Mesh {
             .clone();
         let _turn = gate.lock().await;
         // It may have left while it waited for its turn.
-        self.may_dial()?;
+        self.may_dial().map_err(not_now)?;
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
         if let [links::Output::Refuse { .. }] = self.step_links(links::Input::Dial(addr.into()))[..]
         {
-            return Err(unavailable(format!("{addr} did not answer just now")));
+            return Err(not_now(unavailable(format!(
+                "{addr} did not answer just now"
+            ))));
         }
         let parsed: LinkAddr = addr
             .parse()
-            .map_err(|e| unavailable(format!("{addr}: {e}")))?;
+            .map_err(|e| unreachable(unavailable(format!("{addr}: {e}"))))?;
         let limit = self.driver.after(DIAL_TICKS);
         let conn = match self.driver.dial(&parsed).await {
             Ok(conn) if self.hangs_direct(&conn.peer_id()) => {
                 // Hangs until the worker leaves, or whoever waits gives up.
                 conn.abort();
                 while self.ticks(1_000).await {}
-                return Err(unavailable(format!("{addr}: no answer")));
+                return Err(not_now(unavailable(format!("{addr}: no answer"))));
             }
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
                 conn.abort();
                 self.step_links(links::Input::Failed(addr.into()));
-                return Err(unavailable(format!("{addr}: no direct link")));
+                return Err(unreachable(unavailable(format!("{addr}: no direct link"))));
             }
             Ok(conn) => conn,
             Err(DialError::Link(e)) => {
                 self.step_links(links::Input::Failed(addr.into()));
-                return Err(unavailable(format!("{addr}: {e}")));
+                return Err(unreachable(unavailable(format!("{addr}: {e}"))));
             }
             Err(DialError::Timeout) => {
                 self.step_links(links::Input::Failed(addr.into()));
-                return Err(Failure::new(
+                return Err(unreachable(Failure::new(
                     FailureKind::Timeout,
                     format!("{addr} did not answer"),
-                ));
+                )));
             }
         };
         let link = self.adopt(conn);
         link.dialed.set(addr.to_string()).ok();
+        // The peer answered: it can be reached, whatever it says.
         if let Err(f) = self.greeted(&link, limit).await {
             self.step_links(links::Input::Failed(addr.into()));
-            return Err(Failure::new(f.kind, format!("{addr}: {}", f.message)));
+            return Err(not_now(Failure::new(
+                f.kind,
+                format!("{addr}: {}", f.message),
+            )));
         }
         self.step_links(links::Input::Opened(addr.into()));
         let mut pool = self.pool.lock().expect("pool lock");
@@ -1137,6 +1157,7 @@ impl Mesh {
                 }
                 view::Output::Gone(id) => {
                     self.leaving.gone.notify_waiters();
+                    self.relays.gates.lock().expect("gates lock").remove(&id);
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
@@ -2292,6 +2313,15 @@ async fn write_loop(
             written();
         }
     }
+}
+
+/// Why a dial opened no link.
+pub(crate) struct Unreached {
+    pub(crate) failure: Failure,
+    /// Whether it means that the address cannot be reached: no connection
+    /// opened, or none in time. A peer that answered and turned the link
+    /// down, or a dial not tried just now, is not.
+    pub(crate) unreachable: bool,
 }
 
 fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {

@@ -1,0 +1,331 @@
+//! Attempts from fenced members, as the runtime library makes them.
+//!
+//! A fenced member holds direct links only to the members it dialled, and
+//! can open no other. Each attempt goes by the links its member holds, not
+//! those it could open. A dial that cannot open hangs until the attempt
+//! gives up, which marks the member dialled unlinked for the attempts
+//! after it: no deadline of a dial or of an attempt counts here, only that
+//! one ended the attempt. A relay passes the stream on as the runtime
+//! library does: to the end over a link it holds, then through a relay it
+//! holds a link to that comes before any dial, then by a dial to the end
+//! unless it is unlinked, then through relays it dials.
+//!
+//! The lists are current, or stale: a fiftieth of the members failed and
+//! no member lists another yet. The promise holds for current lists only;
+//! with stale ones the misses are reported, and how many three attempts
+//! still miss once the marks steer them.
+
+use super::*;
+
+/// Attempts one pair gets.
+const ATTEMPTS: usize = 3;
+
+/// The failed dials each member marked, as the `links` state machine marks
+/// them: by the member that dialled, and the member dialled.
+type Marks = BTreeSet<(WorkerId, WorkerId)>;
+
+/// What member `me` knows as it orders relays: the links it holds, and its
+/// marks.
+struct Known<'a> {
+    group: &'a Group,
+    via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
+    marks: &'a Marks,
+    me: WorkerId,
+}
+
+impl Links for Known<'_> {
+    fn via(&self, worker: WorkerId) -> Vec<WorkerId> {
+        self.via.get(&worker).cloned().unwrap_or_default()
+    }
+    fn linked(&self, worker: WorkerId) -> bool {
+        self.group.holds(self.me, worker)
+    }
+    fn unlinked(&self, worker: WorkerId) -> bool {
+        self.marks.contains(&(self.me, worker))
+    }
+}
+
+struct Ctx<'a> {
+    group: &'a Group,
+    via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
+    marks: Marks,
+}
+
+impl Ctx<'_> {
+    fn order(&self, me: WorkerId, to: WorkerId, exclude: &[WorkerId], hops: u8) -> Vec<Candidate> {
+        let domain = [SERVICE, b"/relay"].concat();
+        let known = Known {
+            group: self.group,
+            via: self.via,
+            marks: &self.marks,
+            me,
+        };
+        let view = &self.group.view;
+        relays::order(&salt(), &domain, view, me, to, exclude, hops, &known)
+    }
+
+    /// A dial from `a` to `b`: whether it opened. One that cannot open
+    /// hangs, the attempt gives up, and `b` is marked.
+    fn dial(&mut self, a: WorkerId, b: WorkerId) -> bool {
+        let opens = self.group.links(a, b);
+        if !opens {
+            self.marks.insert((a, b));
+        }
+        opens
+    }
+
+    /// One attempt from `s` to `d`.
+    fn attempt(&mut self, s: WorkerId, d: WorkerId) -> Attempt {
+        let mut a = Attempt::default();
+        for c in self.order(s, d, &[], 2) {
+            if a.opened == RELAY_TRIES {
+                break;
+            }
+            if c.dial {
+                if a.dials == DIALS {
+                    continue;
+                }
+                a.dials += 1;
+                if !self.dial(s, c.worker) {
+                    break;
+                }
+            }
+            a.opened += 1;
+            if self.passes(c.worker, s, d) {
+                a.reached = true;
+                a.first = a.opened == 1;
+                break;
+            }
+        }
+        a
+    }
+
+    /// Whether relay `x` passes a stream from `s` on to `d`, with one
+    /// relay left after it.
+    fn passes(&mut self, x: WorkerId, s: WorkerId, d: WorkerId) -> bool {
+        if self.group.holds(x, d) {
+            return true;
+        }
+        let mut candidates = self.order(x, d, &[s], 1).into_iter().peekable();
+        let (mut end, mut opened, mut dials) = (true, 0, 0);
+        loop {
+            if end && candidates.peek().is_none_or(|c| c.dial) {
+                end = false;
+                if self.marks.contains(&(x, d)) {
+                    continue;
+                }
+                return self.dial(x, d);
+            }
+            let Some(c) = candidates.next() else {
+                return false;
+            };
+            if opened == RELAY_TRIES {
+                return false;
+            }
+            if c.dial {
+                if dials == DIALS {
+                    continue;
+                }
+                dials += 1;
+                if !self.dial(x, c.worker) {
+                    return false;
+                }
+            }
+            opened += 1;
+            // The last relay holds a link to `d` or opens one.
+            if self.group.links(c.worker, d) {
+                return true;
+            }
+        }
+    }
+}
+
+/// One attempt: the streams it opened, the members it dialled, and
+/// whether it reached the end, with its first stream or a later one.
+#[derive(Default)]
+struct Attempt {
+    opened: usize,
+    dials: usize,
+    reached: bool,
+    first: bool,
+}
+
+/// What the attempts of one set of lists came to.
+#[derive(Default)]
+struct Tally {
+    pairs: u64,
+    listed: u64,
+    listed_missed: u64,
+    first_missed: u64,
+    missed: u64,
+    opened: u64,
+    dials: u64,
+    most_opened: usize,
+    most_dials: usize,
+    attempts: u64,
+}
+
+/// Every pair from a fenced member to a member that accepts no links that
+/// a path of two relays joins, with the lists `via`.
+fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
+    let mut ctx = Ctx {
+        group,
+        via,
+        marks: Marks::new(),
+    };
+    let mut t = Tally::default();
+    let targets: Vec<WorkerId> = (group.dialled.keys().copied())
+        .filter(|d| !group.fenced.contains(d))
+        .collect();
+    for &s in &group.fenced {
+        for &d in &targets {
+            if s == d || group.links(s, d) || !group.any_path(s, d) {
+                continue;
+            }
+            t.pairs += 1;
+            let listed = group.listed_path_with(via, s, d);
+            let mut reached = false;
+            for i in 0..ATTEMPTS {
+                let a = ctx.attempt(s, d);
+                t.attempts += 1;
+                t.opened += a.opened as u64;
+                t.dials += a.dials as u64;
+                t.most_opened = t.most_opened.max(a.opened);
+                t.most_dials = t.most_dials.max(a.dials);
+                if i == 0 {
+                    t.first_missed += u64::from(!a.first);
+                    if listed {
+                        t.listed += 1;
+                        t.listed_missed += u64::from(!a.first);
+                    }
+                }
+                if a.reached {
+                    reached = true;
+                    break;
+                }
+            }
+            t.missed += u64::from(!reached);
+        }
+    }
+    t
+}
+
+pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
+    const S: &str = "relays";
+    let n = group.view.members().len();
+    let current = tally(group, &group.via);
+
+    // The order before: the members `d` lists, then the rest, three tries;
+    // the first one `s` holds a link to passes the stream on.
+    let mut before = 0u64;
+    let targets: Vec<WorkerId> = (group.dialled.keys().copied())
+        .filter(|d| !group.fenced.contains(d))
+        .collect();
+    for &s in &group.fenced {
+        for &d in &targets {
+            if s == d || group.links(s, d) || !group.any_path(s, d) {
+                continue;
+            }
+            let ranked = before_order(group, s, d);
+            before += u64::from(!ranked.iter().take(RELAY_TRIES).any(|&w| group.holds(s, w)));
+        }
+    }
+
+    // A fiftieth of the members that hold links for others fail, and every
+    // member still goes by the lists before.
+    let stale_via = group.via.clone();
+    let open: Vec<WorkerId> = (group.view.members().iter().copied())
+        .filter(|w| !group.dialled.contains_key(w))
+        .collect();
+    group.failed = (open.iter().copied())
+        .filter(|_| rng.chance(0.02))
+        .collect();
+    let failed = group.failed.len();
+    let stale = tally(group, &stale_via);
+    group.failed.clear();
+
+    let add = |r: &mut Report, metric: String, value: f64, limit: Limit| {
+        r.add(S, metric, value, "", limit);
+    };
+    add(
+        r,
+        format!(
+            "{} fenced workers: pairs to workers that accept no links, joined by a path of two relays",
+            group.fenced.len()
+        ),
+        current.pairs as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        format!(
+            "fenced pairs with a listed path ({}) whose first stream misses it, dials that cannot open hanging",
+            current.listed
+        ),
+        current.listed_missed as f64,
+        Limit::AtMost(0.0),
+    );
+    add(
+        r,
+        "fenced pairs whose first attempt misses".into(),
+        current.first_missed as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        format!(
+            "fenced pairs that {ATTEMPTS} attempts miss, with the marks of the dials that failed"
+        ),
+        current.missed as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        "fenced pairs that three tries of the listed members and the rest miss (the order before)"
+            .into(),
+        before as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        format!(
+            "{failed} of {n} workers failed, lists not yet changed: fenced pairs with a listed path ({}) whose first stream misses it",
+            stale.listed
+        ),
+        stale.listed_missed as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        format!(
+            "{failed} of {n} workers failed, lists not yet changed: fenced pairs that {ATTEMPTS} attempts miss"
+        ),
+        stale.missed as f64,
+        Limit::Report,
+    );
+    let attempts = (current.attempts + stale.attempts).max(1) as f64;
+    add(
+        r,
+        "streams opened per attempt: mean".into(),
+        (current.opened + stale.opened) as f64 / attempts,
+        Limit::Report,
+    );
+    add(
+        r,
+        "streams opened per attempt: most".into(),
+        current.most_opened.max(stale.most_opened) as f64,
+        Limit::AtMost(RELAY_TRIES as f64),
+    );
+    add(
+        r,
+        "members dialled per attempt: mean".into(),
+        (current.dials + stale.dials) as f64 / attempts,
+        Limit::Report,
+    );
+    add(
+        r,
+        "members dialled per attempt: most".into(),
+        current.most_dials.max(stale.most_dials) as f64,
+        Limit::AtMost(DIALS as f64),
+    );
+}

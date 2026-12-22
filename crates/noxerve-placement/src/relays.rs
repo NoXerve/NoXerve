@@ -13,18 +13,21 @@
 //! alike:
 //!
 //! 1. the members `t` lists that the worker holds a link to;
-//! 2. the other members `t` lists, unless a direct link to them failed
-//!    lately (they are **unlinked**);
-//! 3. the members the worker holds a link to that a listed link joins to a
+//! 2. the members the worker holds a link to that a listed link joins to a
 //!    member `t` lists;
+//! 3. the other members `t` lists, unless a direct link to them failed
+//!    lately (they are **unlinked**);
 //! 4. the other members the worker holds a link to;
 //! 5. the rest of the view, unless unlinked.
 //!
-//! Classes 3 and 4 need a second relay, and come only when the path may
-//! still pass through two; for the last relay, the members the worker
-//! holds a link to come as one class after the second. The order is a function of the records and of
-//! the worker's own links: whom class 4 puts first is fixed by them, and a
-//! relay that fails is unlinked, so the next attempt moves on.
+//! Classes 1 and 2 need no dial, and come before every class that does: a
+//! dial may take as long as the worker lets it, and must not hold up a
+//! path the worker holds already. Classes 2 and 4 need a second relay, and
+//! come only when the path may still pass through two; for the last relay,
+//! the members the worker holds a link to come as one class after the
+//! third. The order is a function of the records and of the worker's own
+//! links: whom class 4 puts first is fixed by them, and a relay that fails
+//! is unlinked, so the next attempt moves on.
 //!
 //! **What it promises.** With current records, when a listed path exists,
 //! the first stream the worker opens goes along one, each relay taking the
@@ -98,14 +101,10 @@ pub fn order(
     let linked = |w: &WorkerId| links.linked(*w);
     let unlinked = |w: &WorkerId| links.unlinked(*w);
 
-    let mut classes: Vec<Vec<WorkerId>> = vec![
-        listed.iter().copied().filter(linked).collect(),
-        listed
-            .iter()
-            .copied()
-            .filter(|w| !linked(w) && !unlinked(w))
-            .collect(),
-    ];
+    let to_dial: Vec<WorkerId> = (listed.iter().copied())
+        .filter(|w| !linked(w) && !unlinked(w))
+        .collect();
+    let mut classes: Vec<Vec<WorkerId>> = vec![listed.iter().copied().filter(linked).collect()];
     let others: Vec<WorkerId> = (view.members().iter().copied())
         .filter(|&w| !left_out(w) && !listed.contains(&w))
         .collect();
@@ -115,11 +114,11 @@ pub fn order(
         let near: BTreeSet<WorkerId> = listed.iter().flat_map(|&d| links.via(d)).collect();
         let joined =
             |x: &WorkerId| near.contains(x) || links.via(*x).iter().any(|d| listed.contains(d));
-        let (three, four) = held.into_iter().partition(joined);
-        classes.extend([three, four]);
+        let (two, four) = held.into_iter().partition(joined);
+        classes.extend([two, to_dial, four]);
     } else {
         // The last relay: any of them may link to `to`.
-        classes.push(held);
+        classes.extend([to_dial, held]);
     }
     classes.push(
         others

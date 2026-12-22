@@ -10,15 +10,20 @@
 //! [`noxerve_placement::relays::order`], the one rule the runtime library
 //! calls too.
 //!
+//! The other members each dial eight members too, so every member holds
+//! the links it dialled and those dialled to it, and lists only those.
+//!
 //! The model measures what that rule promises: from members that may link
 //! to anyone, one hop, the same relay for everyone, load spread over the
 //! members, and, when a relay fails, the same next relay for everyone,
 //! also before the targets that listed it list another. From fenced
-//! members, which can link to none of the members a target lists, a path of
-//! two relays found by the first stream, at a bounded cost per attempt. It
-//! also reports how many targets of *other* relays move when a relay
-//! fails: a target that listed the failed member among its three lists
-//! another in its place, and that one can outrank its first relay.
+//! members it runs attempts as the runtime library does
+//! ([`fenced`]): over the links each member holds, with the marks of the
+//! dials that failed, and with dials that cannot open hanging until the
+//! attempt gives up. It also reports how many targets of *other* relays
+//! move when a relay fails: a target that listed the failed member among
+//! its three lists another in its place, and that one can outrank its
+//! first relay.
 
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
@@ -26,6 +31,8 @@ use noxerve_membership::Rng;
 use noxerve_placement::relays::{self, Candidate, DIALS, Links, RELAY_TRIES, VIA_COUNT};
 use noxerve_placement::{View, WorkerId, place};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod fenced;
 
 const DIALLED: usize = 8;
 const SERVICE: &[u8] = b"org.example.sim";
@@ -41,19 +48,29 @@ struct Group {
     /// dialled, its only links.
     dialled: BTreeMap<WorkerId, Vec<WorkerId>>,
     fenced: BTreeSet<WorkerId>,
+    /// The links each member holds: those it dialled, and those dialled to
+    /// it.
+    held: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
     /// What each member lists.
     via: BTreeMap<WorkerId, Vec<WorkerId>>,
-    /// A member that failed: it links to nobody, and nobody to it.
-    failed: Option<WorkerId>,
+    /// Members that failed: they link to nobody, and nobody to them.
+    failed: BTreeSet<WorkerId>,
 }
 
 impl Group {
-    /// Whether `a` can have a link to `b`: one it opens, or one `b` holds.
+    /// Whether `a` holds a link to `b`.
+    fn holds(&self, a: WorkerId, b: WorkerId) -> bool {
+        !self.failed.contains(&a)
+            && !self.failed.contains(&b)
+            && self.held.get(&a).is_some_and(|h| h.contains(&b))
+    }
+
+    /// Whether `a` can have a link to `b`: one it holds, or one it opens.
     /// A member that accepts no links holds only those it dialled, and a
     /// fenced one can open no other; the rest can open a link to anyone
     /// that accepts it.
     fn links(&self, a: WorkerId, b: WorkerId) -> bool {
-        if a == b || Some(a) == self.failed || Some(b) == self.failed {
+        if a == b || self.failed.contains(&a) || self.failed.contains(&b) {
             return false;
         }
         let dialled =
@@ -65,14 +82,11 @@ impl Group {
         }
     }
 
-    /// The members `w` may hold a direct link with.
+    /// The members `w` holds a direct link with.
     fn near(&self, w: WorkerId) -> Vec<WorkerId> {
-        match self.dialled.get(&w) {
-            Some(d) => d.iter().copied().filter(|&o| self.links(w, o)).collect(),
-            None => (self.view.members().iter().copied())
-                .filter(|&o| self.links(w, o) && self.links(o, w))
-                .collect(),
-        }
+        (self.held.get(&w).into_iter().flatten().copied())
+            .filter(|&o| self.holds(w, o))
+            .collect()
     }
 
     /// The top [`VIA_COUNT`] of a member's direct links, by a score keyed
@@ -84,17 +98,22 @@ impl Group {
         place(&salt(), &View::new(0, direct), &domain, &w.to_be_bytes(), n)
     }
 
-    /// Whether a listed path leads from fenced `s` to `d`: `d` lists the
-    /// last relay, and the link before it is listed at either end.
-    fn listed_path(&self, s: WorkerId, d: WorkerId) -> bool {
-        let lists =
-            |a: WorkerId, b: WorkerId| self.via[&a].contains(&b) || self.via[&b].contains(&a);
+    /// Whether a listed path leads from fenced `s` to `d` by the lists
+    /// `via`: `s` holds a link to the first relay, `d` lists the last, and
+    /// the link before it is held and listed at either end.
+    fn listed_path_with(
+        &self,
+        via: &BTreeMap<WorkerId, Vec<WorkerId>>,
+        s: WorkerId,
+        d: WorkerId,
+    ) -> bool {
+        let lists = |a: WorkerId, b: WorkerId| via[&a].contains(&b) || via[&b].contains(&a);
         let first = self.near(s);
-        self.via[&d].iter().any(|&v| {
-            self.links(s, v)
+        via[&d].iter().any(|&v| {
+            self.holds(s, v)
                 || first
                     .iter()
-                    .any(|&x| x != d && self.links(x, v) && lists(x, v))
+                    .any(|&x| x != d && self.holds(x, v) && lists(x, v))
         })
     }
 
@@ -146,59 +165,6 @@ fn order(
     relays::order(&salt(), &domain, &g.view, me, to, exclude, hops, &seen)
 }
 
-/// One attempt from `s` to `d`, each relay taking candidates in its own
-/// order: the streams it opened, the members it dialled, and whether the
-/// first stream reached `d`.
-#[derive(Default)]
-struct Attempt {
-    opened: usize,
-    dials: usize,
-    reached: bool,
-    first: bool,
-}
-
-fn attempt(
-    g: &Group,
-    via: &BTreeMap<WorkerId, Vec<WorkerId>>,
-    s: WorkerId,
-    d: WorkerId,
-) -> Attempt {
-    let mut a = Attempt::default();
-    for c in order(g, via, s, d, &[], 2) {
-        if a.opened == RELAY_TRIES {
-            break;
-        }
-        if c.dial {
-            if a.dials == DIALS {
-                continue;
-            }
-            a.dials += 1;
-        }
-        if !g.links(s, c.worker) {
-            continue;
-        }
-        a.opened += 1;
-        let x = c.worker;
-        let passed = g.links(x, d) || {
-            // The relay takes the first of its own candidates it links to.
-            let mut dials = 0;
-            let next = order(g, via, x, d, &[s], 1).into_iter().find(|c| {
-                if c.dial {
-                    dials += 1;
-                }
-                dials <= DIALS && g.links(x, c.worker)
-            });
-            next.is_some_and(|v| g.links(v.worker, d))
-        };
-        if passed {
-            a.reached = true;
-            a.first = a.opened == 1;
-            break;
-        }
-    }
-    a
-}
-
 pub fn run(args: &Args, r: &mut Report) {
     const S: &str = "relays";
     let n = args.members();
@@ -224,8 +190,27 @@ pub fn run(args: &Args, r: &mut Report) {
         dialled,
         fenced,
         via: BTreeMap::new(),
-        failed: None,
+        held: BTreeMap::new(),
+        failed: BTreeSet::new(),
     };
+    // Every member holds the links it dialled and those dialled to it.
+    let mut dials = group.dialled.clone();
+    for &w in &open {
+        let mut mine = BTreeSet::new();
+        while mine.len() < DIALLED.min(open.len() - 1) {
+            let o = open[rng.index(open.len())];
+            if o != w {
+                mine.insert(o);
+            }
+        }
+        dials.insert(w, mine.into_iter().collect());
+    }
+    for (&a, to) in &dials {
+        for &b in to {
+            group.held.entry(a).or_default().insert(b);
+            group.held.entry(b).or_default().insert(a);
+        }
+    }
     group.via = (0..n).map(|w| (w, group.listed(w))).collect();
 
     // The first relay of every hidden member, as seen by every member that
@@ -248,7 +233,7 @@ pub fn run(args: &Args, r: &mut Report) {
     // The busiest relay fails. Before the targets that listed it list
     // another, the members that need a relay go by the lists before.
     let stale = group.via.clone();
-    group.failed = Some(busiest.0);
+    group.failed = BTreeSet::from([busiest.0]);
     let before = relay_choices(&group, &stale, &hidden);
     group.via = (0..n).map(|w| (w, group.listed(w))).collect();
     let after = relay_choices(&group, &group.via, &hidden);
@@ -259,37 +244,8 @@ pub fn run(args: &Args, r: &mut Report) {
     let stranded = after.values().filter(|c| c.one_hop < c.requesters).count();
     let stranded_before = before.values().filter(|c| c.one_hop < c.requesters).count();
     let after_disagreements: u64 = after.values().map(|c| c.disagreements).sum();
-    group.failed = None;
+    group.failed.clear();
     group.via = stale;
-
-    // From fenced members to the members others cannot reach.
-    let targets: Vec<WorkerId> = group.dialled.keys().copied().collect();
-    let (mut fenced_pairs, mut missed, mut listed, mut listed_missed) = (0u64, 0u64, 0u64, 0u64);
-    let (mut opened, mut dials, mut most_opened, mut most_dials) = (0u64, 0u64, 0usize, 0usize);
-    let mut before_rule = 0u64;
-    for &s in &group.fenced {
-        for &d in &targets {
-            if s == d || group.links(s, d) || !group.any_path(s, d) {
-                continue;
-            }
-            fenced_pairs += 1;
-            let a = attempt(&group, &group.via, s, d);
-            missed += u64::from(!a.reached);
-            if group.listed_path(s, d) {
-                listed += 1;
-                listed_missed += u64::from(!a.first);
-            }
-            opened += a.opened as u64;
-            dials += a.dials as u64;
-            most_opened = most_opened.max(a.opened);
-            most_dials = most_dials.max(a.dials);
-            // The order before: the members `d` lists, then the rest, three
-            // tries in all; the first one `s` links to passes the stream on.
-            let ranked = before_order(&group, s, d);
-            before_rule += u64::from(!ranked.iter().take(RELAY_TRIES).any(|&w| group.links(s, w)));
-        }
-    }
-    let pairs_f = fenced_pairs.max(1) as f64;
 
     r.add(
         S,
@@ -357,65 +313,7 @@ pub fn run(args: &Args, r: &mut Report) {
         "",
         Limit::AtMost(0.0),
     );
-    r.add(
-        S,
-        format!(
-            "{} fenced workers: pairs to workers reachable only through relays",
-            group.fenced.len()
-        ),
-        fenced_pairs as f64,
-        "",
-        Limit::Report,
-    );
-    r.add(
-        S,
-        "fenced pairs with a path of two relays that an attempt misses",
-        missed as f64,
-        "",
-        Limit::AtMost(0.0),
-    );
-    r.add(
-        S,
-        format!("fenced pairs with a listed path ({listed}) whose first stream misses it"),
-        listed_missed as f64,
-        "",
-        Limit::AtMost(0.0),
-    );
-    r.add(
-        S,
-        "fenced pairs that three tries of the listed members and the rest miss (the order before)",
-        before_rule as f64,
-        "",
-        Limit::Report,
-    );
-    r.add(
-        S,
-        "streams opened per attempt: mean",
-        opened as f64 / pairs_f,
-        "",
-        Limit::Report,
-    );
-    r.add(
-        S,
-        "streams opened per attempt: most",
-        most_opened as f64,
-        "",
-        Limit::AtMost(RELAY_TRIES as f64),
-    );
-    r.add(
-        S,
-        "members dialled per attempt: mean",
-        dials as f64 / pairs_f,
-        "",
-        Limit::Report,
-    );
-    r.add(
-        S,
-        "members dialled per attempt: most",
-        most_dials as f64,
-        "",
-        Limit::AtMost(DIALS as f64),
-    );
+    fenced::measure(&mut group, &mut rng, r);
 }
 
 /// The order before [`relays::order`]: the members `d` lists, then the
@@ -470,7 +368,7 @@ fn relay_choices(
         for &q in g.view.members() {
             // d itself and the members it holds a link to need no relay;
             // the failed one and fenced ones are counted apart.
-            if q == d || g.links(q, d) || g.fenced.contains(&q) || Some(q) == g.failed {
+            if q == d || g.links(q, d) || g.fenced.contains(&q) || g.failed.contains(&q) {
                 continue;
             }
             requesters += 1;
