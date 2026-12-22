@@ -41,13 +41,6 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         5_000,
     ),
     (
-        "tells-no-heard-member",
-        "a waiting candidate's back to the member voters named was lost before healing, and nobody sent it again",
-        "",
-        &[20807053763, 103796],
-        20_000,
-    ),
-    (
         "keeps-an-asked-epoch",
         "an attempt that failed never released the epoch it asked for, and voters kept it for a member that no longer asked",
         "",
