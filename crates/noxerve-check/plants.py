@@ -548,6 +548,13 @@ PLANTS = {
             f"if (w.withdrawn.get(&from).filter(|_| !{on('withdrawn-pre-vote-waits')}).into_iter())",
         )
     ],
+    "keeps-a-finished-round-open": [
+        (
+            HOLD,
+            "            return match open && !stays {",
+            f"            return match open && !stays && !{on('keeps-a-finished-round-open')} {{",
+        )
+    ],
     "answers-no-later-claim": [
         (
             HOLD,
@@ -769,6 +776,7 @@ TESTS = {
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
     "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
+    "keeps-a-finished-round-open": "hold::tests::a_candidate_ignores_foreign_and_repeated_replies",
     "tells-no-heard-member": "hold::tests::stall::a_claim_lost_before_a_way_is_back_is_sent_again",
     "tells-no-new-rank": "hold::tests::waits::a_waiting_candidate_tells_its_new_rank",
     "withdrawn-pre-vote-waits": "hold::tests::waits::a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere",
@@ -805,6 +813,7 @@ SEEDED = [
     "tells-a-holder-once",
     "answers-a-pre-vote-on-release",
     "names-past-a-holder-alive-again",
+    "tells-a-holder-again-never",
 ]
 
 SWITCH = '''
