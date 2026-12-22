@@ -46,6 +46,22 @@ use crate::{GroupSalt, View, WorkerId, place};
 /// How many members a member lists in its `via` metadata.
 pub const VIA_COUNT: usize = 3;
 
+/// How many members a member lists in its `via` metadata when it accepted
+/// none of its direct links, as a member that accepts no links: all of
+/// them, up to this many, so that every path to it through a link it holds
+/// is listed.
+pub const VIA_ALONE: usize = 8;
+
+/// How many of its `links` direct links a member lists: up to
+/// [`VIA_ALONE`] if it `accepted` none of them, else up to [`VIA_COUNT`].
+/// A member that accepted no link may accept none, and then every path to
+/// it runs through a link it holds: listing them all makes each such path
+/// a listed one.
+pub fn via_count(links: usize, accepted: bool) -> usize {
+    let most = if accepted { VIA_COUNT } else { VIA_ALONE };
+    links.min(most)
+}
+
 /// How many relayed streams one attempt opens at most.
 pub const RELAY_TRIES: usize = 3;
 

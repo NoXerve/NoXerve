@@ -219,8 +219,16 @@ PLANTS |= {
 }
 
 # Relays: a worker tries the paths through links it holds before any it
-# would dial (docs/placement.md, "Relays").
+# would dial, and one that accepted none of its links lists them all
+# (docs/placement.md, "Relays").
 PLANTS |= {
+    "lists-a-subset": [
+        (
+            PLACEMENT + "relays.rs",
+            "let most = if accepted {",
+            f"let most = if accepted || {on('lists-a-subset')} {{",
+        )
+    ],
     "dial-before-held": [
         (
             PLACEMENT + "relays.rs",
@@ -239,6 +247,13 @@ SIM = (
     "--only joins-starved --summary planted.md; grep -q '{}.*❌' planted.md"
 )
 
+# A run where a plant of relays shows: 1,000 members, of which some accept
+# no links and some are fenced.
+RELAYS = (
+    "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
+    "--nodes 1000 --keys 1000 --only relays --summary planted.md; grep -q '{}.*❌' planted.md"
+)
+
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
@@ -247,9 +262,8 @@ CHECKS = {
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
-    "dial-before-held": "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- "
-    "--members 1000 --nodes 1000 --keys 1000 --only relays --summary planted.md; "
-    "grep -q 'over held links.*❌' planted.md",
+    "dial-before-held": RELAYS.format("dials made while a link the worker holds was untried"),
+    "lists-a-subset": RELAYS.format("over links they hold .* whose first attempt misses"),
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
 }

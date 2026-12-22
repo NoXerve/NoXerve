@@ -49,9 +49,17 @@ struct Ctx<'a> {
     group: &'a Group,
     via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
     marks: Marks,
+    /// Dials made while a candidate that needs none was still untried.
+    early: u64,
 }
 
 impl Ctx<'_> {
+    /// Counts the dial of candidate `i` of `order` if a later one needs no
+    /// dial.
+    fn dials_early(&mut self, order: &[Candidate], i: usize) {
+        self.early += u64::from(order[i + 1..].iter().any(|c| !c.dial));
+    }
+
     fn order(&self, me: WorkerId, to: WorkerId, exclude: &[WorkerId], hops: u8) -> Vec<Candidate> {
         let domain = [SERVICE, b"/relay"].concat();
         let known = Known {
@@ -77,7 +85,8 @@ impl Ctx<'_> {
     /// One attempt from `s` to `d`.
     fn attempt(&mut self, s: WorkerId, d: WorkerId) -> Attempt {
         let mut a = Attempt::default();
-        for c in self.order(s, d, &[], 2) {
+        let order = self.order(s, d, &[], 2);
+        for (i, &c) in order.iter().enumerate() {
             if a.opened == RELAY_TRIES {
                 break;
             }
@@ -85,6 +94,7 @@ impl Ctx<'_> {
                 if a.dials == DIALS {
                     continue;
                 }
+                self.dials_early(&order, i);
                 a.dials += 1;
                 if !self.dial(s, c.worker) {
                     break;
@@ -107,11 +117,13 @@ impl Ctx<'_> {
             return true;
         }
         let (mut opened, mut dials) = (0, 0);
-        for c in self.order(x, d, &[s], 1) {
+        let order = self.order(x, d, &[s], 1);
+        for (i, &c) in order.iter().enumerate() {
             if opened == RELAY_TRIES || (c.dial && dials == DIALS) {
                 continue;
             }
             if c.dial {
+                self.dials_early(&order, i);
                 dials += 1;
                 if !self.dial(x, c.worker) {
                     return false;
@@ -155,8 +167,11 @@ struct Tally {
     /// and of those, the pairs no attempt reached.
     held: u64,
     held_missed: u64,
+    held_first_missed: u64,
     /// The most attempts a pair took until one reached its end.
     most_attempts: usize,
+    /// Dials made while a candidate that needs none was untried.
+    early: u64,
 }
 
 /// Every pair from a fenced member to a member that accepts no links that
@@ -166,6 +181,7 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
         group,
         via,
         marks: Marks::new(),
+        early: 0,
     };
     let mut t = Tally::default();
     let targets: Vec<WorkerId> = (group.dialled.keys().copied())
@@ -189,6 +205,7 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
                 t.most_dials = t.most_dials.max(a.dials);
                 if i == 0 {
                     t.first_missed += u64::from(!a.reached);
+                    t.held_first_missed += u64::from(held && !a.reached);
                     if listed {
                         t.listed += 1;
                         t.listed_missed += u64::from(!a.first);
@@ -205,6 +222,7 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
             t.held_missed += u64::from(held && !reached);
         }
     }
+    t.early = ctx.early;
     t
 }
 
@@ -272,11 +290,17 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
     add(
         r,
         format!(
-            "fenced pairs joined by a path of two relays over held links ({}) that {ATTEMPTS} attempts miss",
+            "fenced pairs joined by a path of two relays over links they hold ({}) whose first attempt misses",
             current.held
         ),
-        current.held_missed as f64,
+        current.held_first_missed as f64,
         Limit::AtMost(0.0),
+    );
+    add(
+        r,
+        format!("the same pairs that {ATTEMPTS} attempts miss"),
+        current.held_missed as f64,
+        Limit::Report,
     );
     add(
         r,
@@ -317,6 +341,34 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
         Limit::Report,
     );
     let attempts = (current.attempts + stale.attempts).max(1) as f64;
+    add(
+        r,
+        "dials made while a link the worker holds was untried".into(),
+        (current.early + stale.early) as f64,
+        Limit::AtMost(0.0),
+    );
+    let alone: Vec<usize> = (group.dialled.keys())
+        .map(|w| group.via.get(w).map_or(0, Vec::len))
+        .collect();
+    let all: usize = group.via.values().map(Vec::len).sum();
+    add(
+        r,
+        "members listed in via by a member that accepted no link: mean".into(),
+        alone.iter().sum::<usize>() as f64 / alone.len().max(1) as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        format!("members listed in via: most (at most {VIA_ALONE})"),
+        group.via.values().map(Vec::len).max().unwrap_or(0) as f64,
+        Limit::AtMost(VIA_ALONE as f64),
+    );
+    add(
+        r,
+        "members listed in via: mean over all members".into(),
+        all as f64 / group.via.len().max(1) as f64,
+        Limit::Report,
+    );
     add(
         r,
         "streams opened per attempt: mean".into(),

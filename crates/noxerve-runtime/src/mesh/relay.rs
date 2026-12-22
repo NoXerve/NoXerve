@@ -1384,18 +1384,24 @@ impl Mesh {
 
     /// Recomputes the `via` list, and announces it when it changed: up to
     /// [`VIA_COUNT`] members with a direct link to this worker, chosen by a
-    /// rendezvous score keyed by this worker.
+    /// rendezvous score keyed by this worker; up to [`relays::VIA_ALONE`]
+    /// if this worker dialled every one of those links.
     pub(super) fn refresh_via(self: &Arc<Self>) {
         let view = self.view();
-        let direct: Vec<WorkerId> = self
-            .pool
-            .lock()
-            .expect("pool lock")
-            .values()
-            .filter(|l| !l.relayed && !l.is_closed() && l.is_member() && view.contains(l.worker))
-            .map(|l| l.worker)
-            .collect();
-        let n = direct.len().min(VIA_COUNT);
+        let (direct, accepted) = {
+            let pool = self.pool.lock().expect("pool lock");
+            let direct: Vec<&Arc<Link>> = (pool.values())
+                .filter(|l| {
+                    !l.relayed && !l.is_closed() && l.is_member() && view.contains(l.worker)
+                })
+                .collect();
+            let accepted = direct.iter().any(|l| l.dialed.get().is_none());
+            (
+                direct.iter().map(|l| l.worker).collect::<Vec<_>>(),
+                accepted,
+            )
+        };
+        let n = relays::via_count(direct.len(), accepted);
         let domain = [self.service.as_bytes(), b"/via"].concat();
         let mut chosen = noxerve_placement::place(
             &self.salt,

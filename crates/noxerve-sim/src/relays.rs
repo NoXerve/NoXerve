@@ -28,7 +28,7 @@
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
 use noxerve_membership::Rng;
-use noxerve_placement::relays::{self, Candidate, DIALS, Links, RELAY_TRIES, VIA_COUNT};
+use noxerve_placement::relays::{self, Candidate, DIALS, Links, RELAY_TRIES, VIA_ALONE, VIA_COUNT};
 use noxerve_placement::{View, WorkerId, place};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,6 +51,8 @@ struct Group {
     /// The links each member holds: those it dialled, and those dialled to
     /// it.
     held: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
+    /// The links each member dialled itself.
+    own: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
     /// What each member lists.
     via: BTreeMap<WorkerId, Vec<WorkerId>>,
     /// Members that failed: they link to nobody, and nobody to them.
@@ -90,11 +92,14 @@ impl Group {
     }
 
     /// The top [`VIA_COUNT`] of a member's direct links, by a score keyed
-    /// by its own id.
+    /// by its own id; all of them, up to [`VIA_ALONE`], if it accepted
+    /// none of them.
     fn listed(&self, w: WorkerId) -> Vec<WorkerId> {
         let direct = self.near(w);
         let domain = [SERVICE, b"/via"].concat();
-        let n = VIA_COUNT.min(direct.len());
+        let own = self.own.get(&w);
+        let accepted = direct.iter().any(|o| own.is_none_or(|d| !d.contains(o)));
+        let n = relays::via_count(direct.len(), accepted);
         place(&salt(), &View::new(0, direct), &domain, &w.to_be_bytes(), n)
     }
 
@@ -199,6 +204,7 @@ pub fn run(args: &Args, r: &mut Report) {
         fenced,
         via: BTreeMap::new(),
         held: BTreeMap::new(),
+        own: BTreeMap::new(),
         failed: BTreeSet::new(),
     };
     // Every member holds the links it dialled and those dialled to it.
@@ -214,6 +220,7 @@ pub fn run(args: &Args, r: &mut Report) {
         dials.insert(w, mine.into_iter().collect());
     }
     for (&a, to) in &dials {
+        group.own.insert(a, to.iter().copied().collect());
         for &b in to {
             group.held.entry(a).or_default().insert(b);
             group.held.entry(b).or_default().insert(a);
