@@ -289,8 +289,10 @@ PLANTS |= {
     ],
 }
 
-# The list of the hot paths over the depth limit only gets shorter: a
-# change that lists one more is refused.
+# The list of the hot paths over the depth limit only gets shorter, and
+# no hot path stops being measured: a change that lists one more is
+# refused, and so is one that drops the register read from the test and
+# from the list.
 PLANTS |= {
     "deep-path-added": [
         (
@@ -298,6 +300,17 @@ PLANTS |= {
             'cp "$list" "$now"\n',
             'cp "$list" "$now"\n'
             'if [ "${NOXERVE_PLANTED:-}" = deep-path-added ]; then echo "call 5" >> "$now"; fi\n',
+        ),
+    ],
+    "path-dropped": [
+        (
+            ".github/deep-paths.sh",
+            'measured < "$test" > "$paths"\n',
+            'measured < "$test" > "$paths"\n'
+            'if [ "${NOXERVE_PLANTED:-}" = path-dropped ]; then\n'
+            '  kept=$(grep -vx register-read "$paths"); echo "$kept" > "$paths"\n'
+            '  kept=$(grep -v "^register-read " "$now"); echo "$kept" > "$now"\n'
+            'fi\n',
         ),
     ],
 }
@@ -328,6 +341,8 @@ CHECKS = {
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
     "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
     "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",
+    "path-dropped": "sh .github/deep-paths.sh HEAD 2>&1 "
+    "| grep 'register-read: measured at HEAD and no longer'",
 }
 
 # By name: the test that finds the bug.

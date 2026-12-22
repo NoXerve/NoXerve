@@ -217,7 +217,8 @@ pub(crate) enum Role {
     /// Where the path ends: the frame's encoding.
     End,
     /// Code that runs paths but is none of them, such as the driver, or
-    /// that belongs to no layer, such as the other crates of the workspace.
+    /// that belongs to no layer, such as the crates beneath the runtime
+    /// library.
     Aside,
 }
 
@@ -315,12 +316,26 @@ const LAYERS: &[(&str, &[&str])] = &[
 /// The runtime library's own files, relative to the workspace.
 const SRC: &str = "crates/noxerve-runtime/src/";
 
+/// The crates of the workspace that the runtime library builds on: their
+/// state machines and libraries belong to no layer, as they are part of
+/// the module that drives them. A crate not named here fails the check
+/// when a path crosses it, until it is named or made a layer.
+const BENEATH: &[&str] = &[
+    "noxerve-credential",
+    "noxerve-datatype",
+    "noxerve-machine",
+    "noxerve-membership",
+    "noxerve-net",
+    "noxerve-pkg",
+    "noxerve-placement",
+    "noxerve-replication",
+];
+
 /// What `file`, relative to the workspace, is on a hot path, if anything.
-/// The other crates of the workspace belong to no layer: a state machine
-/// that the runtime library drives is part of the module that drives it.
 pub(crate) fn role(file: &str) -> Option<Role> {
     let Some(local) = file.strip_prefix(SRC) else {
-        return file.starts_with("crates/").then_some(Role::Aside);
+        let krate = file.strip_prefix("crates/")?.split('/').next()?;
+        return BENEATH.contains(&krate).then_some(Role::Aside);
     };
     match local {
         "wire.rs" => Some(Role::End),

@@ -123,6 +123,20 @@ fn a_function_of_another_crate_is_in_no_layer() {
     assert_eq!(walk(&stack).functions, 9);
 }
 
+/// A crate that the check does not know of fails the path, until it is
+/// named beneath the runtime library or made a layer.
+#[test]
+fn a_function_of_an_unknown_crate_fails() {
+    let mut stack = call();
+    let new = Entry {
+        file: "crates/noxerve-cache/src/lib.rs".into(),
+        line: 12,
+        name: "get".into(),
+    };
+    stack.insert(3, Some(new.clone()));
+    assert_eq!(path(&stack, role), Err(vec![new]));
+}
+
 /// A place is read with or without its column, as backtraces give it on
 /// different systems; one that cannot be read fails the path.
 #[test]
