@@ -32,7 +32,7 @@
 //! that list `t` themselves, then its other links, then class 4. If `t`
 //! says that it dialled every link it holds (`via-dialled`: it accepted
 //! none, so only members it dialled can reach it), class 4 comes right
-//! after class 1 instead. What `t` lists is a hint, never a bound: a list
+//! after the links that list `t` instead, before the other links. What `t` lists is a hint, never a bound: a list
 //! is cut at [`VIA_ALONE`] members and may be stale, as may the flag, so
 //! no member the relay holds a link to is left out for not being on it.
 //!
@@ -170,8 +170,9 @@ pub fn order(
             .partition(|w| listing.contains(w));
         if links.dialled(to) {
             // `to` says it dialled every link it holds: the members it
-            // lists come first, held or dialled, and the rest after them.
-            classes.extend([to_dial, lists, rest]);
+            // lists come first, and the links that say they lead to it
+            // before any dial; its other links after them.
+            classes.extend([lists, to_dial, rest]);
         } else {
             classes.extend([lists, rest, to_dial]);
         }

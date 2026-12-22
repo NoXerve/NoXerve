@@ -365,7 +365,7 @@ pub fn run(args: &Args, r: &mut Report) {
         "",
         Limit::AtMost(0.0),
     );
-    fenced::measure(&mut group, &mut rng, r, "", true);
+    fenced::measure(&mut group, &mut rng, r, "", false);
     // Members that dialled more than they list: a list cut at its most
     // leaves members out that may be the only ones left with a link.
     let (mut wide, _) = build(n, &mut rng, WIDE);

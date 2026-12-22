@@ -336,7 +336,8 @@ fn the_order_that_dials_first_is_found() {
 /// be stale. A member that dialled ten lists eight, and says it dialled
 /// every link it holds; when only the ninth and the tenth still link to
 /// it, the last relay, which holds links to them, tries the eight on the
-/// list first, and then them. Without the flag it tries them first.
+/// list first, and then them; one of them that lists the member, before
+/// the eight. Without the flag it tries them first.
 #[test]
 fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
     // `t` (13) dialled 1 to 10 and lists 1 to 8, which no longer link to
@@ -345,6 +346,8 @@ fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
     edges.extend([(0, 9), (0, 10), (0, 11)]);
     let mut g = Graph::new(14, edges);
     g.via.insert(13, (1..=8).collect());
+    g.via.insert(9, vec![0]);
+    g.via.insert(10, vec![0]);
     g.dialled.insert(13);
     let ranked = by_order(&g, 0, 13, &[], 1);
     let listed: BTreeSet<WorkerId> = ranked[..8].iter().map(|c| c.worker).collect();
@@ -352,6 +355,10 @@ fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
     assert!(ranked[..8].iter().all(|c| c.dial), "{ranked:?}");
     let held: BTreeSet<WorkerId> = ranked[8..].iter().map(|c| c.worker).collect();
     assert_eq!(held, BTreeSet::from([9, 10, 11]), "{ranked:?}");
+    g.via.insert(9, vec![13]);
+    let ranked = by_order(&g, 0, 13, &[], 1);
+    assert_eq!(ranked[0].worker, 9, "{ranked:?}");
+    assert!(ranked[1..9].iter().all(|c| c.dial), "{ranked:?}");
 
     g.dialled.clear();
     let ranked = by_order(&g, 0, 13, &[], 1);
@@ -376,6 +383,8 @@ fn a_stale_dialled_flag_still_reaches_the_member_through_a_link_it_leaves_out() 
     let edges = [(5, 9), (0, 5), (0, 6), (0, 1)];
     let mut g = Graph::new(10, edges);
     g.via.insert(9, vec![1, 2, 3, 4]);
+    // 5 does not list 9 yet either.
+    g.via.insert(5, vec![0]);
     g.dialled.insert(9);
     let ranked: Vec<WorkerId> = by_order(&g, 0, 9, &[], 1)
         .iter()

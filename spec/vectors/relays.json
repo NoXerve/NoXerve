@@ -225,11 +225,15 @@
         11,
         12
       ],
-      "name": "the last relay, with via-dialled: the list right after its links on it, held or dialled",
+      "name": "the last relay, with via-dialled: the list before its links that do not list the end",
       "order": [
         {
           "dial": false,
           "worker": 1
+        },
+        {
+          "dial": false,
+          "worker": 5
         },
         {
           "dial": true,
@@ -238,10 +242,6 @@
         {
           "dial": true,
           "worker": 3
-        },
-        {
-          "dial": false,
-          "worker": 5
         },
         {
           "dial": false,

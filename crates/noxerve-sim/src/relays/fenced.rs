@@ -11,10 +11,10 @@
 //! unless it is unlinked.
 //!
 //! The lists are current, or stale: a fiftieth of the members failed and
-//! no member lists another yet. Where members dial eight, as many as they
-//! may list, no first stream misses a listed path and three attempts
-//! reach every pair, with current lists and with stale ones; where they
-//! dial more, the measure says so if it holds there too.
+//! no member lists another yet. Three attempts reach every pair, with
+//! current lists and with stale ones. Where members dial eight, as many as
+//! they may list, no first stream misses a listed path either, and no
+//! attempt dials while a link it holds that leads to the end is untried.
 
 use super::*;
 
@@ -263,21 +263,19 @@ fn tally(group: &Group, via: &Lists) -> Tally {
     t
 }
 
-/// Measures the attempts in `group`, its metrics named after `prefix`;
-/// `strict` holds every pair a path of two relays over held links joins,
-/// with current lists or stale ones, to be reached within the attempts.
-pub(super) fn measure(
-    group: &mut Group,
-    rng: &mut Rng,
-    r: &mut Report,
-    prefix: &str,
-    strict: bool,
-) {
-    let zero = || {
-        if strict {
-            Limit::AtMost(0.0)
-        } else {
+/// Measures the attempts in `group`, its metrics named after `prefix`.
+/// Three attempts reach every pair, with current lists and stale ones.
+/// Where members dial more than they may list (`wide`), a relay takes the
+/// word of a member that says it dialled every link it holds, and dials a
+/// member it lists before a link that leads to it unlisted; and a stale
+/// list may cost a first stream. Those are reported there, and held to
+/// nothing elsewhere.
+pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report, prefix: &str, wide: bool) {
+    let narrow = || {
+        if wide {
             Limit::Report
+        } else {
+            Limit::AtMost(0.0)
         }
     };
     const S: &str = "relays";
@@ -347,7 +345,7 @@ pub(super) fn measure(
             current.held
         ),
         current.held_missed as f64,
-        zero(),
+        Limit::AtMost(0.0),
     );
     add(
         r,
@@ -383,7 +381,7 @@ pub(super) fn measure(
             stale.listed
         ),
         stale.listed_missed as f64,
-        zero(),
+        narrow(),
     );
     add(
         r,
@@ -391,14 +389,14 @@ pub(super) fn measure(
             "{failed} of {n} workers failed, lists not yet changed: fenced pairs that {ATTEMPTS} attempts miss"
         ),
         stale.missed as f64,
-        zero(),
+        Limit::AtMost(0.0),
     );
     let attempts = (current.attempts + stale.attempts).max(1) as f64;
     add(
         r,
         "dials made while a held link that can still lead to the end was untried (not one that answered it has no path, and, for the last relay, one that links to the end)".into(),
         (current.early + stale.early) as f64,
-        Limit::AtMost(0.0),
+        narrow(),
     );
     let alone: Vec<usize> = (group.dialled.keys())
         .map(|w| group.via.get(w).map_or(0, Vec::len))

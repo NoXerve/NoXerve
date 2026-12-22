@@ -240,8 +240,8 @@ PLANTS |= {
     "via-alone-cuts": [
         (
             PLACEMENT + "relays.rs",
-            "classes.extend([to_dial, lists, rest]);",
-            f"if {on('via-alone-cuts')} {{ classes.push(to_dial); }} else {{ classes.extend([to_dial, lists, rest]); }}",
+            "classes.extend([lists, to_dial, rest]);",
+            f"if {on('via-alone-cuts')} {{ classes.extend([lists, to_dial]); }} else {{ classes.extend([lists, to_dial, rest]); }}",
         )
     ],
     "list-bounds-the-last-relay": [

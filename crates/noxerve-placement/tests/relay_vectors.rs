@@ -128,7 +128,7 @@ fn reference_order(c: &Case) -> Vec<(u64, bool)> {
         let (lists, rest): (Vec<u64>, Vec<u64>) =
             mine.into_iter().partition(|&w| via(w).contains(&c.to));
         if c.dialled.contains(&c.to) {
-            vec![first, to_dial, lists, rest]
+            vec![first, lists, to_dial, rest]
         } else {
             vec![first, lists, rest, to_dial]
         }
@@ -261,7 +261,7 @@ fn cases() -> Vec<Case> {
         marked: BTreeSet::new(),
     };
     let mut dialled = base(
-        "the last relay, with via-dialled: the list right after its links on it, held or dialled",
+        "the last relay, with via-dialled: the list before its links that do not list the end",
         1,
     );
     dialled.dialled.insert(11);
