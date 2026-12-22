@@ -57,17 +57,33 @@ pub enum BlobMessage {
     },
     /// "Send me the item stored under this hash": a manifest under its
     /// blob's id, or a chunk. Answered with [`Item`](Self::Item) or
-    /// [`Missing`](Self::Missing).
-    Get(Hash),
+    /// [`Missing`](Self::Missing), which carry `request` back.
+    Get {
+        /// The hash.
+        hash: Hash,
+        /// The asker's number for the request.
+        request: u64,
+    },
     /// An item.
     Item {
         /// The hash it is stored under.
         hash: Hash,
+        /// The number of the request it answers.
+        request: u64,
         /// Its bytes.
         bytes: Vec<u8>,
     },
-    /// "I do not have this item."
-    Missing(Hash),
+    /// "I do not have this item; these workers may": the sources and the
+    /// pinners of the blobs that use it on the answering replica, at most
+    /// [`MISSING_SOURCES`](super::MISSING_SOURCES) of them.
+    Missing {
+        /// The item's hash.
+        hash: Hash,
+        /// The number of the request it answers.
+        request: u64,
+        /// Where the item may still be found.
+        sources: Vec<WorkerId>,
+    },
 }
 
 /// Something the caller should know about.
@@ -82,6 +98,11 @@ pub enum BlobEvent {
         /// The item's hash.
         hash: Hash,
     },
+    /// No source can give the item for now: each source of the blobs that
+    /// use it answered `missing`, sent it corrupt, or could not be reached.
+    /// [`BlobStore::reported`](super::BlobStore::reported) says after
+    /// which failure: the waits that began before it end.
+    Unavailable(Hash),
     /// A replica confirmed a pin.
     Pinned {
         /// The replica.
@@ -162,6 +183,8 @@ pub enum ItemState {
         /// The store's tick at which it was asked, or at which the last
         /// piece of the answer arrived.
         since: u64,
+        /// The number of the request.
+        request: u64,
     },
     /// Neither stored nor needed.
     None,
