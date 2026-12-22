@@ -12,7 +12,8 @@ still find theirs.
                         its name: NOXERVE_PLANTED=<name> turns it on
     plants.py --plant <name>...
                         plants only the bugs named
-    plants.py --tests   prints each bug with the test that finds it
+    plants.py --tests   prints each bug with the package and the test
+                        that find it
     plants.py --seeded  prints the bugs that the bus has seeds for
     plants.py --models  prints each bug that a model finds, with the
                         model's test target
@@ -41,6 +42,7 @@ WAIT = REPLICATION + "hold/wait.rs"
 NAMED = REPLICATION + "hold/named.rs"
 VOTES = REPLICATION + "hold/votes.rs"
 REGISTER = REPLICATION + "register.rs"
+REACH = "crates/noxerve-runtime/src/mesh/reach.rs"
 
 
 def on(name):
@@ -245,6 +247,17 @@ PLANTS = {
             ATTEMPT,
             "                match round.held_by.get(&holder) {\n                    Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),",
             f"                match round.held_by.get(&holder).filter(|_| !{on('tells-no-new-rank')}) {{\n                    Some(&kept) => self.back_to(&BTreeMap::from([(holder, kept)])),",
+        )
+    ],
+    "reads-its-own-via-from-membership": [
+        (
+            REACH,
+            "        let last = self.own_via();",
+            "        let last = if noxerve_replication::planted(\"reads-its-own-via-from-membership\") {\n"
+            "            self.member_via(self.me)\n"
+            "        } else {\n"
+            "            self.own_via()\n"
+            "        };",
         )
     ],
     "votes-for-an-unseen-successor": [
@@ -572,8 +585,10 @@ COSTS = {
     "attempt-deadline": "hold, replaced after a crash: asked after/frames",
 }
 
-# By name: the test that finds the bug.
+# By name: the test that finds the bug, a library test of
+# noxerve-replication unless RUNTIME names it.
 TESTS = {
+    "reads-its-own-via-from-membership": "mesh::relay::tests::a_worker_sees_a_path_through_a_relay_its_own_via_names",
     "votes-for-an-unseen-successor": "hold::tests::a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from",
     "keeps-a-voter-unreleased": "hold::tests::a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch",
     "counts-an-older-back-as-kept": "hold::tests::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
@@ -633,6 +648,9 @@ TESTS = {
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
+# The bugs whose test is a library test of noxerve-runtime.
+RUNTIME = {"reads-its-own-via-from-membership"}
+
 SEEDED = [
     "ignores-claims",
     "ballot-without-operation",
@@ -668,13 +686,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     what = parser.add_mutually_exclusive_group(required=True)
     what.add_argument("--plant", nargs="+", metavar="NAME", help="the bugs to plant, or all")
-    what.add_argument("--tests", action="store_true", help="print each bug and its test")
+    what.add_argument("--tests", action="store_true", help="print each bug, its package and its test")
     what.add_argument("--seeded", action="store_true", help="print the bugs the bus has seeds for")
     what.add_argument("--models", action="store_true", help="print each bug and its model")
     what.add_argument("--costs", action="store_true", help="print each bug and the promise it breaks")
     args = parser.parse_args()
     if args.tests:
-        print("\n".join(f"{name} {test}" for name, test in TESTS.items()))
+        for name, test in TESTS.items():
+            package = "noxerve-runtime" if name in RUNTIME else "noxerve-replication"
+            print(f"{name} {package} {test}")
         return
     if args.seeded:
         print("\n".join(SEEDED))
