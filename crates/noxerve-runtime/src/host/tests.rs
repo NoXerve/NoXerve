@@ -296,6 +296,22 @@ async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
     assert_eq!(seen.credential_id.len(), 64);
 }
 
+/// A component that calls its own worker through `peer.call` is told to
+/// call its function directly: the host refuses it, and the SDK leaves
+/// that to the host.
+#[tokio::test]
+async fn a_component_cannot_call_its_own_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = hello(dir.path()).await;
+    let mut c = Component::on(w.mesh(), &[]);
+    let hi = vec![Value::Text("hi".into())];
+    let err = c.call(w.id(), "greet.echo", hi).await.unwrap_err();
+    assert!(
+        err.starts_with("Error::Invalid(") && err.contains("own function"),
+        "{err}"
+    );
+}
+
 #[test]
 fn short_names() {
     assert_eq!(short_name("example:hello/greet@0.1.0"), "greet");

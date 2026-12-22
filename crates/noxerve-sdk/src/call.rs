@@ -323,29 +323,22 @@ pub(crate) struct Outgoing {
 
 impl Outgoing {
     /// Sends the call through the host's `peer.call`, `peer.call-any` or
-    /// `peer.call-key`.
+    /// `peer.call-key`. The host refuses a call to this worker itself.
     pub(crate) fn send(self) -> Result<Payload, Error> {
         use crate::__private::platform::peer;
-        self.send_through(crate::my_id(), |to, function, args| match to {
+        self.send_through(|to, function, args| match to {
             Attempt::Worker(worker) => peer::call(worker, function, args),
             Attempt::Any => peer::call_any(function, args),
             Attempt::Key(key, n) => peer::call_key(key, n, function, args),
         })
     }
 
-    /// [`Outgoing::send`], with `me` as this worker and `host` as the
-    /// host's calls to other workers (the `peer` interface).
+    /// [`Outgoing::send`], with `host` as the host's calls to other
+    /// workers (the `peer` interface).
     pub(crate) fn send_through(
         self,
-        me: WorkerId,
         mut host: impl FnMut(Attempt<'_>, &str, Payload) -> Result<Payload, Error>,
     ) -> Result<Payload, Error> {
-        if self.to == To::Worker(me) {
-            return Err(Error::Invalid(format!(
-                "`{}` has no other worker to run on; this worker calls its own functions directly",
-                self.function
-            )));
-        }
         // Arguments that carry callables cannot be copied, so such a call
         // is sent once.
         let copies = self.args.callables.is_empty();
@@ -434,11 +427,10 @@ mod tests {
     impl<L: Law> Call<L, Deadline> {
         fn send_through(
             self,
-            me: WorkerId,
             host: impl FnMut(Attempt<'_>, &str, Payload) -> Result<Payload, Error>,
         ) -> Result<Payload, Error> {
             let deadline = self.deadline;
-            self.bounded(deadline).send_through(me, host)
+            self.bounded(deadline).send_through(host)
         }
     }
 
@@ -467,7 +459,7 @@ mod tests {
             sent.clear();
             let err = call
                 .within(Duration::from_secs(5))
-                .send_through(9, |to, f, _| {
+                .send_through(|to, f, _| {
                     sent.push((format!("{to:?}"), f.to_string()));
                     Err(Error::Unavailable("down".into()))
                 })
@@ -486,7 +478,7 @@ mod tests {
             .call_key("ada", args())
             .within(Duration::from_secs(5))
             .retry(2)
-            .send_through(7, |to, _, payload| {
+            .send_through(|to, _, payload| {
                 assert_eq!(payload.decode().unwrap(), args().decode().unwrap());
                 let Attempt::Key(key, n) = to else {
                     panic!("{to:?}");
@@ -509,7 +501,7 @@ mod tests {
         PUT.call_any(args())
             .within(Duration::from_secs(5))
             .retry(1)
-            .send_through(7, |to, _, _| {
+            .send_through(|to, _, _| {
                 assert_eq!(to, Attempt::Any);
                 any += 1;
                 if any < 2 {
@@ -531,7 +523,7 @@ mod tests {
             .within(Duration::from_secs(5))
             .retry(3)
             .hedge_after(Duration::from_millis(5))
-            .send_through(9, |_, _, _| {
+            .send_through(|_, _, _| {
                 sent += 1;
                 Err(Error::Invalid("bad arguments".into()))
             })
@@ -548,7 +540,7 @@ mod tests {
             .call(1, args())
             .by(Deadline::after(Duration::ZERO))
             .retry(3)
-            .send_through(9, |_, _, _| {
+            .send_through(|_, _, _| {
                 sent += 1;
                 ok()
             })
@@ -560,7 +552,7 @@ mod tests {
         let err = GET
             .call(1, args())
             .within(Duration::from_millis(20))
-            .send_through(9, |_, _, _| {
+            .send_through(|_, _, _| {
                 std::thread::sleep(Duration::from_millis(30));
                 ok()
             })
@@ -569,14 +561,8 @@ mod tests {
     }
 
     #[test]
-    fn a_call_needs_another_worker() {
+    fn a_function_names_itself_and_its_law() {
         const GET: Function<ReadOnly> = Function::new("notes.get");
-        let err = GET
-            .call(9, args())
-            .within(Duration::from_secs(1))
-            .send_through(9, |_, _, _| ok())
-            .unwrap_err();
-        assert!(matches!(err, Error::Invalid(_)));
         assert_eq!(format!("{GET:?}"), "notes.get (read-only)");
         assert_eq!((GET.name(), GET.law()), ("notes.get", "read-only"));
     }
