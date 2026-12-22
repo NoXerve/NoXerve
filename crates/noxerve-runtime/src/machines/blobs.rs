@@ -155,8 +155,8 @@ pub(crate) struct Blobs {
     count: u64,
     /// Reads in progress, by blob.
     reads: BTreeMap<BlobId, usize>,
-    /// Items arriving, by sender and hash.
-    arriving: BTreeMap<(WorkerId, Hash), Assembly>,
+    /// Items arriving, by sender, hash and request.
+    arriving: BTreeMap<(WorkerId, Hash, u64), Assembly>,
     /// Writes waiting for their replica sets, by number.
     placing: BTreeMap<u64, Placing>,
     /// The blobs whose pins stable storage holds.
@@ -642,8 +642,9 @@ impl Blobs {
         // An item arrives only while the request for it is out to its
         // sender: the rest of one moved on is dropped.
         let store = &self.store;
-        self.arriving.retain(|(from, hash), _| {
-            matches!(store.item(hash), ItemState::Fetching { from: f, .. } if f == *from)
+        self.arriving.retain(|(from, hash, request), _| {
+            matches!(store.item(hash), ItemState::Fetching { from: f, request: r, .. }
+                if (f, r) == (*from, *request))
         });
         if now >= self.repaired + REPAIR_TICKS {
             self.repair(acts);
@@ -653,21 +654,21 @@ impl Blobs {
         }
     }
 
-    /// Takes in a piece of an item this worker asked `from` for. Pieces
-    /// come in order on one link: an answer that does not, or is larger
-    /// than an item may be, fails its check.
+    /// Takes in a piece of the answer of `from` to request `request` for
+    /// `hash`. The pieces of each answer are kept apart, and only those of
+    /// the request out are kept. They come in order on one link: an answer
+    /// that does not, or is larger than an item may be, fails its check.
     fn piece(
         &mut self,
-        from: WorkerId,
-        hash: Hash,
+        (from, hash, request): (WorkerId, Hash, u64),
         (offset, size): (u64, u64),
         data: Vec<u8>,
         acts: &mut Acts,
     ) {
-        let key = (from, hash);
+        let key = (from, hash, request);
         let asked = matches!(
             self.store.item(&hash),
-            ItemState::Fetching { from: f, .. } if f == from
+            ItemState::Fetching { from: f, request: r, .. } if (f, r) == (from, request)
         );
         if offset == 0 {
             self.arriving.remove(&key);
@@ -675,7 +676,7 @@ impl Blobs {
                 return;
             }
             if size > MAX_ITEM as u64 {
-                let out = self.store.checked(from, hash, Checked::Corrupt);
+                let out = self.store.checked(from, hash, request, Checked::Corrupt);
                 self.store_outputs(out, acts);
                 return;
             }
@@ -695,18 +696,19 @@ impl Blobs {
         if a.got != offset || a.size != size || got > size {
             self.arriving.remove(&key);
             if asked {
-                let out = self.store.checked(from, hash, Checked::Corrupt);
+                let out = self.store.checked(from, hash, request, Checked::Corrupt);
                 self.store_outputs(out, acts);
             }
             return;
         }
         a.got = got;
         a.pieces.push(data);
-        self.store.touch(from, &hash);
+        self.store.touch(from, &hash, request);
         if got == size
             && let Some(a) = self.arriving.remove(&key)
         {
-            acts.rest.push(Output::Arrived(from, hash, a.pieces));
+            acts.rest
+                .push(Output::Arrived(from, hash, request, a.pieces));
         }
     }
 
@@ -823,8 +825,9 @@ impl Blobs {
                 if let BlobMessage::Pin { blob, .. } | BlobMessage::Unpin { blob, .. } = &message {
                     acts.persist.insert(*blob);
                 }
-                // Only members are sources, as many as a `missing` names.
-                if let BlobMessage::Missing { hash, sources } = &mut message {
+                // The names outside the view are dropped, then the first
+                // that a `missing` may name are kept.
+                if let BlobMessage::Missing { hash, sources, .. } = &mut message {
                     sources.retain(|&w| self.view.contains(w));
                     sources.truncate(MISSING_SOURCES);
                     // A worker without this blob object answers a pin so.
@@ -836,23 +839,24 @@ impl Blobs {
             Input::Piece {
                 from,
                 hash,
+                request,
                 offset,
                 size,
                 data,
-            } => self.piece(from, hash, (offset, size), data, acts),
-            Input::Checked(from, hash, item) => {
+            } => self.piece((from, hash, request), (offset, size), data, acts),
+            Input::Checked(from, hash, request, item) => {
                 if item != Checked::Corrupt {
                     self.store.storage_mut().present.insert(hash);
                     if self.store.is_unused(&hash) {
                         self.unwanted.insert(hash);
                     }
                 }
-                let out = self.store.checked(from, hash, item);
+                let out = self.store.checked(from, hash, request, item);
                 self.store_outputs(out, acts);
                 acts.rest.push(Output::Changed);
             }
-            Input::Unkept(from, hash) => {
-                let out = self.store.unkept(from, hash);
+            Input::Unkept(from, hash, request) => {
+                let out = self.store.unkept(from, hash, request);
                 self.store_outputs(out, acts);
             }
             Input::Lost(hash) => {

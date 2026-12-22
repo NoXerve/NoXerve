@@ -243,36 +243,87 @@ fn pieces_out_of_order_fail_the_answer() {
     let mut m = machine(1);
     step(&mut m, pin());
     let hash = content().0.chunks()[0];
-    let from = match m.store().item(&hash) {
-        ItemState::Fetching { from, .. } => from,
-        s => panic!("{s:?}"),
-    };
-    let piece = |offset, data: &[u8]| Input::Piece {
+    let (from, first) = asked(&m, &hash);
+    let piece = |request, offset, data: &[u8]| Input::Piece {
         from,
         hash,
+        request,
         offset,
         size: 4,
         data: data.to_vec(),
     };
-    assert_eq!(step(&mut m, piece(0, b"on")), []);
+    assert_eq!(step(&mut m, piece(first, 0, b"on")), []);
     // Its only source sent it out of order: it is spent for the item.
-    let out = step(&mut m, piece(3, b" "));
+    let out = step(&mut m, piece(first, 3, b" "));
     assert!(out.contains(&Output::Corrupt(from)), "{out:?}");
     assert!(out.contains(&Output::Unavailable(hash)), "{out:?}");
-    assert_eq!(step(&mut m, piece(2, b"e ")), []);
+    assert_eq!(step(&mut m, piece(first, 2, b"e ")), []);
     // A read that waits for it has it asked for again, once the source's
     // back-off is over.
     step(&mut m, Input::Wait(hash));
-    let asked = (0..10).any(|_| {
+    let again = (0..10).any(|_| {
         let out = step(&mut m, Input::Tick);
-        out.contains(&Output::Send(from, BlobMessage::Get(hash)))
+        (out.iter()).any(|o| {
+            matches!(o, Output::Send(to, BlobMessage::Get { hash: h, .. })
+            if (*to, *h) == (from, hash))
+        })
     });
-    assert!(asked);
-    step(&mut m, piece(0, b"on"));
+    assert!(again);
+    let (_, second) = asked(&m, &hash);
+    step(&mut m, piece(second, 0, b"on"));
     let whole = vec![b"on".to_vec(), b"e ".to_vec()];
     assert_eq!(
-        step(&mut m, piece(2, b"e ")),
-        [Output::Arrived(from, hash, whole)]
+        step(&mut m, piece(second, 2, b"e ")),
+        [Output::Arrived(from, hash, second, whole)]
+    );
+}
+
+/// The source and the number of the request out for `hash`.
+fn asked(m: &Blobs, hash: &Hash) -> (WorkerId, u64) {
+    match m.store().item(hash) {
+        ItemState::Fetching { from, request, .. } => (from, request),
+        s => panic!("{s:?}"),
+    }
+}
+
+/// A source asked twice for an item, as after its link closed, may answer
+/// both requests at once: the pieces of each answer are kept apart, and
+/// only those of the request out are taken.
+#[test]
+fn pieces_of_two_answers_from_one_source_are_kept_apart() {
+    let mut m = machine(1);
+    step(&mut m, pin());
+    let hash = content().0.chunks()[0];
+    let (from, first) = asked(&m, &hash);
+    // The link closed: asked again of the same source, its only one.
+    step(&mut m, Input::Closed(vec![from]));
+    let (again, second) = asked(&m, &hash);
+    assert_eq!(again, from);
+    assert_ne!(first, second);
+    let piece = |request, offset, data: &[u8]| Input::Piece {
+        from,
+        hash,
+        request,
+        offset,
+        size: 4,
+        data: data.to_vec(),
+    };
+    for input in [
+        piece(second, 0, b"on"),
+        piece(first, 0, b"on"),
+        piece(first, 2, b"e "),
+    ] {
+        let out = step(&mut m, input);
+        assert!(!out.contains(&Output::Corrupt(from)), "{out:?}");
+        assert!(
+            out.iter().all(|o| !matches!(o, Output::Arrived(..))),
+            "{out:?}"
+        );
+    }
+    let whole = vec![b"on".to_vec(), b"e ".to_vec()];
+    assert_eq!(
+        step(&mut m, piece(second, 2, b"e ")),
+        [Output::Arrived(from, hash, second, whole)]
     );
 }
 
@@ -316,11 +367,12 @@ fn the_blobs_machine_obeys_the_laws_of_state_machines() {
         inputs.push(Input::Piece {
             from,
             hash,
+            request: 1,
             offset: 0,
             size: 4,
             data: chunks[0].clone(),
         });
-        inputs.push(Input::Checked(from, hash, Checked::Chunk));
+        inputs.push(Input::Checked(from, hash, 1, Checked::Chunk));
         inputs.push(Input::Receive(
             from,
             BlobMessage::Pinned {
@@ -409,30 +461,36 @@ impl Net {
                         self.items.get_mut(&at).unwrap().insert(hash, bytes);
                     }
                     Output::Send(to, message) if (self.held)(at, to, &message) => {}
-                    Output::Send(to, BlobMessage::Get(hash)) => {
+                    Output::Send(to, BlobMessage::Get { hash, request }) => {
                         let answer = match self.items[&to].get(&hash) {
                             Some(bytes) => Input::Piece {
                                 from: to,
                                 hash,
+                                request,
                                 offset: 0,
                                 size: bytes.len() as u64,
                                 data: bytes.clone(),
                             },
                             None => {
                                 let sources = self.machines[&to].named(&hash);
-                                Input::Receive(to, BlobMessage::Missing { hash, sources })
+                                let missing = BlobMessage::Missing {
+                                    hash,
+                                    request,
+                                    sources,
+                                };
+                                Input::Receive(to, missing)
                             }
                         };
                         queue.push_back((at, answer));
                     }
                     Output::Send(to, message) => queue.push_back((to, Input::Receive(at, message))),
-                    Output::Arrived(from, hash, pieces) => {
+                    Output::Arrived(from, hash, request, pieces) => {
                         let bytes = pieces.concat();
                         let item = Checked::of(&hash, &bytes);
                         if item != Checked::Corrupt {
                             self.items.get_mut(&at).unwrap().insert(hash, bytes);
                         }
-                        queue.push_back((at, Input::Checked(from, hash, item)));
+                        queue.push_back((at, Input::Checked(from, hash, request, item)));
                     }
                     Output::Unavailable(hash) => self.unavailable.push((at, hash)),
                     _ => {}
@@ -482,7 +540,7 @@ fn a_read_right_after_a_put_finds_a_writer_it_did_not_rank() {
     let mut others = members.iter().copied().filter(|w| !first.contains(w));
     let (writer, reader) = (others.next().unwrap(), others.next().unwrap());
     let mut net = Net::new(&members, move |from, _, m| {
-        matches!(m, BlobMessage::Get(_)) && from != reader
+        matches!(m, BlobMessage::Get { .. }) && from != reader
     });
     let id = content().0.id();
     net.put(writer, 1);
@@ -510,12 +568,12 @@ fn replicas_that_name_each_other_end_a_read_at_once() {
     let first = ranked(&members);
     let mut others = members.iter().copied().filter(|w| !first.contains(w));
     let (writer, reader) = (others.next().unwrap(), others.next().unwrap());
-    let mut net = Net::new(&members, |_, _, m| matches!(m, BlobMessage::Get(_)));
+    let mut net = Net::new(&members, |_, _, m| matches!(m, BlobMessage::Get { .. }));
     let id = content().0.id();
     net.put(writer, 1);
     net.run(writer, over(1));
     net.machines.remove(&writer);
-    net.held = Box::new(move |_, to, m| to == writer && matches!(m, BlobMessage::Get(_)));
+    net.held = Box::new(move |_, to, m| to == writer && matches!(m, BlobMessage::Get { .. }));
     net.run(reader, Input::Read(id, None));
     net.run(reader, Input::Wait(id.0));
     // The replicas gave the chunk list from their pins. Every chunk waits
@@ -551,6 +609,7 @@ fn a_write_is_placed_once_each_replica_confirmed_or_was_lost() {
     let sources = Vec::new();
     let missing = BlobMessage::Missing {
         hash: id.0,
+        request: 0,
         sources,
     };
     let out = step(&mut m, Input::Receive(set[1], missing));

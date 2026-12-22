@@ -63,10 +63,11 @@ type Start = (WorkerId, u64);
 pub(super) enum Event {
     /// A message of a link's `.2`-th life reaches its worker.
     Deliver(WorkerId, WorkerId, u64, BlobMessage),
-    /// A piece of an item does: its offset, the item's size, the piece.
-    Piece(WorkerId, WorkerId, u64, Hash, (u64, u64), Vec<u8>),
-    /// An item that arrived is checked and stored.
-    Arrived(Start, WorkerId, Hash, Vec<u8>),
+    /// A piece of an item does, answering a request: its offset, the
+    /// item's size, the piece.
+    Piece(WorkerId, WorkerId, u64, (Hash, u64), (u64, u64), Vec<u8>),
+    /// An item that arrived, answering a request, is checked and stored.
+    Arrived(Start, WorkerId, (Hash, u64), Vec<u8>),
     /// A program's write of a blob stores its chunk with this number, or,
     /// after the last, pins the blob.
     Write(Start, u8, usize),
@@ -306,7 +307,7 @@ impl Bus {
     fn send_blob(&mut self, from: WorkerId, to: WorkerId, message: BlobMessage) {
         // A `get` or a `pin` that cannot go out makes its worker
         // unreachable.
-        let asks = matches!(message, BlobMessage::Get(_) | BlobMessage::Pin { .. });
+        let asks = matches!(message, BlobMessage::Get { .. } | BlobMessage::Pin { .. });
         if asks && !self.workers[&to].up {
             self.blobs.saw("a get or a pin could not go out");
             self.blobs_input(from, Input::Unreachable(vec![to]));
@@ -368,9 +369,10 @@ impl Bus {
                         self.send_blob(id, to, message);
                     }
                 }
-                Output::Arrived(from, hash, pieces) => {
+                Output::Arrived(from, hash, request, pieces) => {
                     let after = 1 + self.blobs.rng.below(20);
-                    let event = Event::Arrived(self.start(id), from, hash, pieces.concat());
+                    let item = (hash, request);
+                    let event = Event::Arrived(self.start(id), from, item, pieces.concat());
                     self.at(after, BusEvent::Blob(event));
                 }
                 Output::WriteOver(_, whole) => self.blobs.whole = whole,
@@ -681,7 +683,7 @@ impl Bus {
     }
 
     /// Answers a `get`: the item in pieces, or `missing`.
-    fn serve_blob(&mut self, id: WorkerId, to: WorkerId, hash: Hash) {
+    fn serve_blob(&mut self, id: WorkerId, to: WorkerId, (hash, request): (Hash, u64)) {
         self.check(id, &hash);
         let stored = self.blobs.disks[&id].items.get(&hash).cloned();
         if let Some(mut bytes) = stored.filter(|_| self.blobs.good(id, &hash)) {
@@ -694,7 +696,8 @@ impl Bus {
                     return;
                 };
                 let offset = (i * PIECE) as u64;
-                let event = Event::Piece(id, to, life, hash, (offset, size), piece.to_vec());
+                let item = (hash, request);
+                let event = Event::Piece(id, to, life, item, (offset, size), piece.to_vec());
                 self.at(after, BusEvent::Blob(event));
             }
             return;
@@ -703,7 +706,12 @@ impl Bus {
         if !sources.is_empty() {
             self.blobs.saw("a missing named sources");
         }
-        self.send_blob(id, to, BlobMessage::Missing { hash, sources });
+        let missing = BlobMessage::Missing {
+            hash,
+            request,
+            sources,
+        };
+        self.send_blob(id, to, missing);
     }
 
     /// Whether what was sent in life `life` of the link still arrives.
@@ -718,7 +726,9 @@ impl Bus {
                     return;
                 }
                 let message = match message {
-                    BlobMessage::Get(hash) => return self.serve_blob(to, from, hash),
+                    BlobMessage::Get { hash, request } => {
+                        return self.serve_blob(to, from, (hash, request));
+                    }
                     BlobMessage::Pin {
                         blob,
                         manifest,
@@ -736,11 +746,12 @@ impl Bus {
                 };
                 self.blobs_input(to, Input::Receive(from, message));
             }
-            Event::Piece(from, to, life, hash, (offset, size), data) => {
+            Event::Piece(from, to, life, (hash, request), (offset, size), data) => {
                 if self.arrives(from, to, life) {
                     let piece = Input::Piece {
                         from,
                         hash,
+                        request,
                         offset,
                         size,
                         data,
@@ -748,7 +759,7 @@ impl Bus {
                     self.blobs_input(to, piece);
                 }
             }
-            Event::Arrived(at, from, hash, bytes) => {
+            Event::Arrived(at, from, (hash, request), bytes) => {
                 if !self.live(at) {
                     return;
                 }
@@ -756,12 +767,12 @@ impl Bus {
                 if item != Checked::Corrupt {
                     if self.blob_chance(20) {
                         self.blobs.saw("an item could not be stored");
-                        return self.blobs_input(at.0, Input::Unkept(from, hash));
+                        return self.blobs_input(at.0, Input::Unkept(from, hash, request));
                     }
                     let disk = self.blobs.disks.get_mut(&at.0).expect("a disk");
                     disk.items.entry(hash).or_insert(bytes);
                 }
-                self.blobs_input(at.0, Input::Checked(from, hash, item));
+                self.blobs_input(at.0, Input::Checked(from, hash, request, item));
             }
             Event::Write(at, n, k) => {
                 if self.live(at) {
@@ -824,8 +835,10 @@ impl Bus {
         self.blobs_input(at.0, Input::ReadOver(blob(n)));
     }
 
-    /// Worker `id` crashed: the others' links to it close.
+    /// Worker `id` crashed: its links begin a new life, and the others'
+    /// links to it close.
     pub(super) fn blobs_crashed(&mut self, id: WorkerId) {
+        self.blobs.reset(id);
         let up: Vec<WorkerId> = (self.workers.iter())
             .filter(|(w, s)| **w != id && s.up)
             .map(|(w, _)| *w)
@@ -841,225 +854,5 @@ impl Bus {
     }
 }
 
+mod alone;
 mod laws;
-
-/// One worker, its storage and one source that has everything and answers
-/// at once, in order: the driver of a run in which only the size of a step
-/// differs.
-struct Alone {
-    field: Field,
-    machine: Blobs,
-    /// The inputs to give, in order.
-    inputs: VecDeque<Input>,
-    /// Whether a collection is under way.
-    collecting: bool,
-    /// The chunks asked for, in order.
-    asked: Vec<Hash>,
-    steps: usize,
-    /// The step after which the worker crashes.
-    crash: Option<usize>,
-}
-
-impl Alone {
-    const ME: WorkerId = 1;
-
-    fn new(step: usize, crash: Option<usize>) -> Self {
-        let mut field = Field::new(0, 1);
-        field.step = step;
-        let machine = field.open(Self::ME);
-        let mut alone = Alone {
-            field,
-            machine,
-            inputs: VecDeque::new(),
-            collecting: false,
-            asked: Vec::new(),
-            steps: 0,
-            crash,
-        };
-        alone.run(Input::View(vec![1, 2]));
-        alone
-    }
-
-    fn disk(&mut self) -> &mut Disk {
-        self.field.disks.get_mut(&Self::ME).expect("a disk")
-    }
-
-    /// Gives `input` and whatever follows from it. Returns whether the
-    /// worker crashed on the way, and started again.
-    fn run(&mut self, input: Input) -> bool {
-        self.inputs.push_back(input);
-        while let Some(input) = self.inputs.pop_front() {
-            let mut out = Vec::new();
-            self.machine.step(input, &mut out);
-            for o in out {
-                self.carry(o);
-            }
-            self.steps += 1;
-            if self.crash == Some(self.steps) {
-                self.machine = self.field.open(Self::ME);
-                self.inputs.clear();
-                self.collecting = false;
-                self.run(Input::View(vec![1, 2]));
-                return true;
-            }
-            if self.inputs.is_empty() && self.machine.is_busy() {
-                self.inputs.push_back(Input::Continue);
-            }
-            if self.inputs.is_empty() && self.collecting {
-                self.collecting = self.machine.is_collecting();
-                self.inputs
-                    .extend(self.collecting.then_some(Input::Collect));
-            }
-        }
-        false
-    }
-
-    fn carry(&mut self, o: Output) {
-        match o {
-            Output::Store(hash, bytes) => {
-                self.disk().items.insert(hash, bytes);
-            }
-            Output::Remove(hash) => {
-                self.disk().items.remove(&hash);
-            }
-            Output::Persist(id, Some(pins)) => {
-                self.disk().pins.insert(id, pins);
-            }
-            Output::Persist(id, None) => {
-                self.disk().pins.remove(&id);
-            }
-            Output::Send(2, BlobMessage::Get(hash)) => {
-                self.asked.push(hash);
-                let all = (0..BLOBS).flat_map(|n| {
-                    let (manifest, chunks) = content(n);
-                    let hashes = manifest.chunks().to_vec();
-                    let items = hashes.into_iter().zip(chunks);
-                    items.chain([(manifest.id().0, manifest.encode())])
-                });
-                let bytes = all
-                    .into_iter()
-                    .find(|(h, _)| *h == hash)
-                    .expect("an item")
-                    .1;
-                let item = Checked::of(&hash, &bytes);
-                self.disk().items.insert(hash, bytes);
-                self.inputs.push_back(Input::Checked(2, hash, item));
-            }
-            Output::Send(
-                2,
-                BlobMessage::Pin {
-                    blob,
-                    holder,
-                    number,
-                    ..
-                },
-            ) => {
-                let pinned = BlobMessage::Pinned {
-                    blob,
-                    holder,
-                    number,
-                };
-                self.inputs.push_back(Input::Receive(2, pinned));
-            }
-            Output::Send(
-                2,
-                BlobMessage::Unpin {
-                    blob,
-                    holder,
-                    number,
-                },
-            ) => {
-                let unpinned = BlobMessage::Unpinned {
-                    blob,
-                    holder,
-                    number,
-                };
-                self.inputs.push_back(Input::Receive(2, unpinned));
-            }
-            Output::Collect if !self.collecting => {
-                self.collecting = true;
-                self.inputs.push_back(Input::Collect);
-            }
-            _ => {}
-        }
-    }
-
-    /// Gives `input`, again if the worker crashed within it, as a program
-    /// does that was not told.
-    fn program(&mut self, input: &Input) {
-        if self.run(input.clone()) {
-            self.run(input.clone());
-        }
-    }
-
-    fn rounds(&mut self, n: u64) {
-        for _ in 0..n {
-            self.run(Input::Tick);
-        }
-    }
-
-    /// Pulls the large blob and one that shares chunks with it, then drops
-    /// the large one. Returns the storage after each.
-    fn life(&mut self) -> [Disk; 2] {
-        let pin = |n| Input::Pin {
-            blob: blob(n),
-            manifest: None,
-            holder: b"a".to_vec(),
-        };
-        self.program(&pin(BLOBS - 1));
-        self.program(&pin(BLOBS - 2));
-        self.rounds(GRACE);
-        let pulled = self.kept();
-        self.program(&Input::Unpin(blob(BLOBS - 1), b"a".to_vec()));
-        self.rounds(3 * GRACE);
-        [pulled, self.kept()]
-    }
-
-    /// The storage, without the numbers of the pins: a start after a crash
-    /// numbers its pins anew.
-    fn kept(&mut self) -> Disk {
-        let mut disk = self.disk().clone();
-        for pins in disk.pins.values_mut() {
-            for p in &mut pins.pinners {
-                p.number = PinNumber::default();
-            }
-            for m in &mut pins.mine {
-                m.number = PinNumber::default();
-                for (_, number) in &mut m.sent {
-                    *number = PinNumber::default();
-                }
-            }
-        }
-        disk
-    }
-}
-
-#[test]
-fn work_split_over_many_steps_gives_what_it_gives_at_once() {
-    let mut whole = Alone::new(usize::MAX, None);
-    let expected = whole.life();
-    let items = |n: u8| content(n).0.chunks().iter().collect::<BTreeSet<_>>().len() + 1;
-    let shared = content(BLOBS - 2).0;
-    let shared = (shared.chunks().iter().collect::<BTreeSet<_>>().into_iter())
-        .filter(|h| content(BLOBS - 1).0.chunks().contains(h))
-        .count();
-    assert!(shared > 0);
-    assert_eq!(
-        expected[0].items.len(),
-        items(BLOBS - 1) + items(BLOBS - 2) - shared
-    );
-    assert_eq!(expected[1].items.len(), items(BLOBS - 2));
-    for step in [1, 2, 3, 7, 16] {
-        let mut split = Alone::new(step, None);
-        assert_eq!(split.life(), expected, "{step} chunks a step");
-        assert_eq!(split.asked, whole.asked, "{step} chunks a step");
-        assert!(split.steps > whole.steps);
-        // A crash after any step, the start that follows, and the program
-        // that asks again end in the same storage.
-        for crash in 1..=split.steps {
-            let mut crashed = Alone::new(step, Some(crash));
-            let end = crashed.life();
-            assert_eq!(end, expected, "{step} chunks a step, a crash after {crash}");
-        }
-    }
-}

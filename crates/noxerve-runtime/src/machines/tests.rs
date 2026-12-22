@@ -73,7 +73,7 @@ fn reading() -> Core {
 /// The requests for items among `out`, all to worker 2.
 fn gets(out: &[Output]) -> usize {
     let asked = out.iter().filter_map(|o| match o {
-        Output::Blobs(_, blobs::Output::Send(to, BlobMessage::Get(_))) => Some(*to),
+        Output::Blobs(_, blobs::Output::Send(to, BlobMessage::Get { .. })) => Some(*to),
         _ => None,
     });
     asked.inspect(|&to| assert_eq!(to, 2)).count()

@@ -82,14 +82,14 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// A piece of the answer to the request for `hash` came from `from`:
-    /// the request starts over its counts, so that a large item on a slow
-    /// link is not taken for a lost one.
-    pub fn touch(&mut self, from: WorkerId, hash: &Hash) {
+    /// A piece of the answer of `from` to its request `request` for
+    /// `hash` came: the request starts over its counts, so that a large
+    /// item on a slow link is not taken for a lost one.
+    pub fn touch(&mut self, from: WorkerId, hash: &Hash, request: u64) {
         let now = self.ticks;
         if let Some(w) = self.wants.get_mut(hash)
             && let Some(a) = &mut w.asked
-            && a.from == from
+            && (a.from, a.order) == (from, request)
         {
             a.since = now;
             a.overtaken = 0;
@@ -101,15 +101,15 @@ impl<S: Storage> BlobStore<S> {
     /// it backs off. It is spent for no other item: each is asked of it in
     /// turn, once the back-off allows, and spends it only if that fails.
     pub fn unreachable(&mut self, source: WorkerId) -> Vec<BlobOutput> {
-        let late: Vec<Hash> = self
+        let late: Vec<(Hash, u64)> = self
             .requests()
             .filter(|(_, a)| a.from == source)
-            .map(|(h, _)| h)
+            .map(|(h, a)| (h, a.order))
             .collect();
         if !late.is_empty() {
-            for h in &late {
+            for (h, request) in &late {
                 self.spend(source, h);
-                self.unask(h, Some(source));
+                self.unask(h, Some(*request));
             }
             self.fail(source);
         }
@@ -124,12 +124,12 @@ impl<S: Storage> BlobStore<S> {
     /// reached over another link. If it cannot, sending fails and the
     /// caller reports it [unreachable](Self::unreachable).
     pub fn resend(&mut self, source: WorkerId) -> Vec<BlobOutput> {
-        let out_to: Vec<Hash> = (self.requests())
+        let out_to: Vec<(Hash, u64)> = (self.requests())
             .filter(|(_, a)| a.from == source)
-            .map(|(h, _)| h)
+            .map(|(h, a)| (h, a.order))
             .collect();
-        for h in &out_to {
-            self.unask(h, Some(source));
+        for (h, request) in &out_to {
+            self.unask(h, Some(*request));
         }
         let mut out = Vec::new();
         self.schedule(&mut out);
@@ -195,14 +195,19 @@ impl<S: Storage> BlobStore<S> {
         self.lacks.retain(|(_, l), _| l != hash);
     }
 
+    /// Whether `(from, request)` is the request out for `hash`. An answer to
+    /// any other, such as a copy of an earlier one, ends no request and
+    /// spends no source: the item is asked again only after it was
+    /// reported, and a source spent then would never be.
+    pub(super) fn answers(&self, hash: &Hash, (from, request): (WorkerId, u64)) -> bool {
+        (self.wants.get(hash).and_then(|w| w.asked))
+            .is_some_and(|a| (a.from, a.order) == (from, request))
+    }
+
     /// `source` cannot give `hash` for now: it answered the request out to
-    /// it so, or was lost meanwhile. An answer to no request out, such as
-    /// a copy of an earlier one, spends nothing: the item is asked again
-    /// only after it was reported, and a source spent then would never be.
+    /// it so, or the request could not be sent to it.
     pub(super) fn spend(&mut self, source: WorkerId, hash: &Hash) {
-        if let Some(w) = self.wants.get_mut(hash)
-            && w.asked.is_some_and(|a| a.from == source)
-        {
+        if let Some(w) = self.wants.get_mut(hash) {
             w.spent.insert(source);
         }
     }
@@ -218,8 +223,8 @@ impl<S: Storage> BlobStore<S> {
     }
 
     /// Whether every source of `hash` is spent for it, and it was not
-    /// reported so since a source was last asked. A source that backs off
-    /// is not spent: the item waits for it.
+    /// reported so since its sources were asked again. A source that
+    /// backs off is not spent: the item waits for it.
     fn exhausted(&self, hash: &Hash) -> bool {
         let want = self.wants.get(hash);
         if want.is_some_and(|w| w.reported) {
@@ -250,11 +255,11 @@ impl<S: Storage> BlobStore<S> {
             .or(self.asked.contains(hash).then_some(Need::Chunk))
     }
 
-    /// Takes in an item from `from`: stores it if it is wanted and matches
-    /// its hash, or drops it.
+    /// Takes in an item from `from`, answering its request `request`:
+    /// stores it if it is wanted and matches its hash, or drops it.
     pub(super) fn receive(
         &mut self,
-        from: WorkerId,
+        from: (WorkerId, u64),
         hash: Hash,
         bytes: Vec<u8>,
         out: &mut Vec<BlobOutput>,
@@ -269,16 +274,18 @@ impl<S: Storage> BlobStore<S> {
         self.take(from, hash, need, item, out);
     }
 
+    /// Takes in what `from` answered to its request: an item checked
+    /// against its hash.
     pub(super) fn take(
         &mut self,
-        from: WorkerId,
+        (from, request): (WorkerId, u64),
         hash: Hash,
         need: Need,
         item: Checked,
         out: &mut Vec<BlobOutput>,
     ) {
         if !item.is(need) {
-            self.corrupt(from, hash, out);
+            self.corrupt((from, request), hash, out);
             return;
         }
         self.forget(&hash);
@@ -302,11 +309,13 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    fn corrupt(&mut self, from: WorkerId, hash: Hash, out: &mut Vec<BlobOutput>) {
+    fn corrupt(&mut self, (from, request): (WorkerId, u64), hash: Hash, out: &mut Vec<BlobOutput>) {
         out.push(BlobOutput::Event(BlobEvent::Corrupt { from, hash }));
         self.lack(from, hash);
-        self.spend(from, &hash);
-        self.unask(&hash, Some(from));
+        if self.answers(&hash, (from, request)) {
+            self.spend(from, &hash);
+            self.unask(&hash, Some(request));
+        }
         self.fail(from);
     }
 
@@ -330,19 +339,14 @@ impl<S: Storage> BlobStore<S> {
             .filter_map(|h| Some((*h, self.wants.get(h)?.asked?)))
     }
 
-    /// `from` answered the request for `hash`: every request out to it
-    /// that was sent before is overtaken once more, and overdue once
-    /// overtaken `overtaken` times.
-    pub(super) fn overtake(&mut self, from: WorkerId, hash: &Hash) {
-        let Some(order) = self
-            .wants
-            .get(hash)
-            .and_then(|w| w.asked)
-            .filter(|a| a.from == from)
-            .map(|a| a.order)
-        else {
+    /// `from` answered its request `request` for `hash`: if that is the
+    /// request out, every request out to `from` that was sent before is
+    /// overtaken once more, and overdue once overtaken `overtaken` times.
+    pub(super) fn overtake(&mut self, from: WorkerId, hash: &Hash, request: u64) {
+        if !self.answers(hash, (from, request)) {
             return;
-        };
+        }
+        let order = request;
         let limit = self.config.overtaken.max(1);
         let mut late = Vec::new();
         for h in &self.asked {
@@ -360,7 +364,7 @@ impl<S: Storage> BlobStore<S> {
         // the source is not spent for the item, only asked last.
         if !late.is_empty() {
             for h in &late {
-                self.unask(h, Some(from));
+                self.unask(h, None);
             }
             self.fail(from);
         }
@@ -379,14 +383,14 @@ impl<S: Storage> BlobStore<S> {
         s.until = now.saturating_add(backoff);
     }
 
-    /// Forgets the request for `hash`, if it went to `only` (or to anyone,
+    /// Forgets the request for `hash`, if it is request `only` (or any,
     /// for `None`).
-    pub(super) fn unask(&mut self, hash: &Hash, only: Option<WorkerId>) {
+    pub(super) fn unask(&mut self, hash: &Hash, only: Option<u64>) {
         let Some(w) = self.wants.get_mut(hash) else {
             return;
         };
-        if let Some(Asked { from, .. }) = w.asked
-            && only.is_none_or(|o| o == from)
+        if let Some(Asked { from, order, .. }) = w.asked
+            && only.is_none_or(|o| o == order)
         {
             w.asked = None;
             self.asked.remove(hash);
@@ -466,7 +470,11 @@ impl<S: Storage> BlobStore<S> {
                 w.reported = false;
                 self.asked.insert(h);
                 self.sources.entry(source).or_default().in_flight += 1;
-                out.push(BlobOutput::Send(source, BlobMessage::Get(h)));
+                let request = self.requests;
+                out.push(BlobOutput::Send(
+                    source,
+                    BlobMessage::Get { hash: h, request },
+                ));
             } else if !self.asked.contains(&h) && self.exhausted(&h) {
                 // Every source failed it once: report it, and let the
                 // back-offs and rechecks pace the next round of asks.

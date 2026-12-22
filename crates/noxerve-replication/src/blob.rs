@@ -31,6 +31,8 @@
 //!   `overtaken` requests sent after it, or when the caller reports the
 //!   source [unreachable](BlobStore::unreachable): a request could not
 //!   be sent to it, or membership declared it dead or gone. A request whose link closed is [asked again](BlobStore::resend).
+//!   Each request has a number that its answers carry back: an answer to
+//!   any request but the one out ends nothing and spends no source.
 //!   No time makes a request overdue: a source that is reachable
 //!   answers. An overdue request counts as a failure of its source and
 //!   goes to another. A source that was only overtaken may still answer,
@@ -381,6 +383,7 @@ impl<S: Storage> BlobStore<S> {
             Some(a) => ItemState::Fetching {
                 from: a.from,
                 since: a.since,
+                request: a.order,
             },
             None if self.need(hash).is_some() => ItemState::Want,
             None => ItemState::None,
@@ -465,8 +468,10 @@ impl<S: Storage> BlobStore<S> {
     /// events to report.
     pub fn handle(&mut self, from: WorkerId, msg: BlobMessage) -> Vec<BlobOutput> {
         let mut out = Vec::new();
-        if let BlobMessage::Item { hash, .. } | BlobMessage::Missing { hash, .. } = &msg {
-            self.overtake(from, hash);
+        if let BlobMessage::Item { hash, request, .. }
+        | BlobMessage::Missing { hash, request, .. } = &msg
+        {
+            self.overtake(from, hash, *request);
         }
         match msg {
             BlobMessage::Pin {
@@ -525,21 +530,37 @@ impl<S: Storage> BlobStore<S> {
                     number,
                 }));
             }
-            BlobMessage::Get(hash) => {
+            BlobMessage::Get { hash, request } => {
                 let reply = match self.storage.get(&hash) {
-                    Some(bytes) => BlobMessage::Item { hash, bytes },
+                    Some(bytes) => BlobMessage::Item {
+                        hash,
+                        request,
+                        bytes,
+                    },
                     None => BlobMessage::Missing {
                         hash,
+                        request,
                         sources: self.named(&hash, |_| true),
                     },
                 };
                 out.push(BlobOutput::Send(from, reply));
             }
-            BlobMessage::Item { hash, bytes } => self.receive(from, hash, bytes, &mut out),
-            BlobMessage::Missing { hash, sources } => {
-                self.lack(from, hash);
-                self.spend(from, &hash);
-                self.unask(&hash, Some(from));
+            BlobMessage::Item {
+                hash,
+                request,
+                bytes,
+            } => self.receive((from, request), hash, bytes, &mut out),
+            BlobMessage::Missing {
+                hash,
+                request,
+                sources,
+            } => {
+                // An answer to an earlier request only names sources.
+                if self.answers(&hash, (from, request)) {
+                    self.lack(from, hash);
+                    self.spend(from, &hash);
+                    self.unask(&hash, Some(request));
+                }
                 self.learn(&hash, &sources);
             }
         }
@@ -548,28 +569,36 @@ impl<S: Storage> BlobStore<S> {
         out
     }
 
-    /// The item `from` sent for `hash` could not be stored here: the
-    /// request ends, and `from` is not asked for the item again for a
-    /// while, as after `missing`.
-    pub fn unkept(&mut self, from: WorkerId, hash: Hash) -> Vec<BlobOutput> {
+    /// The item `from` sent for `hash`, answering request `request`, could
+    /// not be stored here: the request ends, and `from` is not asked for
+    /// the item again for a while, as after `missing`.
+    pub fn unkept(&mut self, from: WorkerId, hash: Hash, request: u64) -> Vec<BlobOutput> {
         let mut out = Vec::new();
-        self.lack(from, hash);
-        self.spend(from, &hash);
-        self.unask(&hash, Some(from));
+        if self.answers(&hash, (from, request)) {
+            self.lack(from, hash);
+            self.spend(from, &hash);
+            self.unask(&hash, Some(request));
+        }
         self.schedule(&mut out);
         out
     }
 
-    /// Takes in an answer from `from` to the request for `hash`, whose
-    /// item the caller checked against its hash and, unless it is corrupt,
-    /// put in the [`storage`](Self::storage_mut). For a caller that checks
-    /// and stores items away from this state machine; [`handle`](Self::handle)
-    /// with [`BlobMessage::Item`] does both here.
-    pub fn checked(&mut self, from: WorkerId, hash: Hash, item: Checked) -> Vec<BlobOutput> {
+    /// Takes in the answer of `from` to its request `request` for `hash`,
+    /// whose item the caller checked against its hash and, unless it is
+    /// corrupt, put in the [`storage`](Self::storage_mut). For a caller
+    /// that checks and stores items away from this state machine;
+    /// [`handle`](Self::handle) with [`BlobMessage::Item`] does both here.
+    pub fn checked(
+        &mut self,
+        from: WorkerId,
+        hash: Hash,
+        request: u64,
+        item: Checked,
+    ) -> Vec<BlobOutput> {
         let mut out = Vec::new();
-        self.overtake(from, &hash);
+        self.overtake(from, &hash, request);
         match self.need_or_asked(&hash) {
-            Some(need) => self.take(from, hash, need, item, &mut out),
+            Some(need) => self.take((from, request), hash, need, item, &mut out),
             // It came too late for the one who wanted it.
             None => self.stored(&hash),
         }

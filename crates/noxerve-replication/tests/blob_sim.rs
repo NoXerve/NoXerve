@@ -180,7 +180,7 @@ impl Sim {
     /// replica that asked hears that its source could not be reached.
     fn lost(&mut self, from: WorkerId, to: WorkerId, msg: &BlobMessage) {
         match msg {
-            BlobMessage::Get(_) => self.unreachable.push((from, to)),
+            BlobMessage::Get { .. } => self.unreachable.push((from, to)),
             BlobMessage::Item { .. } | BlobMessage::Missing { .. } => {
                 self.unreachable.push((to, from));
             }

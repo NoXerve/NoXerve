@@ -264,7 +264,9 @@ impl Core {
 
     /// A tick for the `blobs` machines: their round, if one falls on it.
     /// Requests out to a member that membership began to suspect are
-    /// asked again, of another source if there is one. A suspicion does
+    /// asked again, of the source that is best then: one not yet asked
+    /// for the item if there is one, otherwise possibly the same; pins it
+    /// has not confirmed are sent to it again. A suspicion does
     /// not lose the member: it may refute it, and only a verdict, or a
     /// request that cannot be sent, does.
     fn tick_blobs(&mut self, out: &mut Vec<Output>) {

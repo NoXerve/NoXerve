@@ -57,12 +57,19 @@ pub enum BlobMessage {
     },
     /// "Send me the item stored under this hash": a manifest under its
     /// blob's id, or a chunk. Answered with [`Item`](Self::Item) or
-    /// [`Missing`](Self::Missing).
-    Get(Hash),
+    /// [`Missing`](Self::Missing), which carry `request` back.
+    Get {
+        /// The hash.
+        hash: Hash,
+        /// The asker's number for the request.
+        request: u64,
+    },
     /// An item.
     Item {
         /// The hash it is stored under.
         hash: Hash,
+        /// The number of the request it answers.
+        request: u64,
         /// Its bytes.
         bytes: Vec<u8>,
     },
@@ -72,6 +79,8 @@ pub enum BlobMessage {
     Missing {
         /// The item's hash.
         hash: Hash,
+        /// The number of the request it answers.
+        request: u64,
         /// Where the item may still be found.
         sources: Vec<WorkerId>,
     },
@@ -173,6 +182,8 @@ pub enum ItemState {
         /// The store's tick at which it was asked, or at which the last
         /// piece of the answer arrived.
         since: u64,
+        /// The number of the request.
+        request: u64,
     },
     /// Neither stored nor needed.
     None,
