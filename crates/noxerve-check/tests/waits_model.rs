@@ -842,8 +842,6 @@ fn missed_without_a_path() -> WaitsModel {
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
 ///   voter answered it without naming that member;
-/// - `names-a-worse-waiter`: a voter names a worse-ranked waiter in place
-///   of the member it names;
 /// - `drops-a-newer-pre-vote-on-a-grant`: a grant of an older attempt that
 ///   comes late drops the newer pre-vote that waits at the voter, and the
 ///   candidate waits there for nothing;

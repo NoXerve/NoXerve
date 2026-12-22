@@ -318,18 +318,11 @@ PLANTS = {
             f"if !claimed.is_empty()\n                    && !{on('releases-a-claimed-epoch')}\n                    && !yields",
         )
     ],
-    "names-a-worse-waiter": [
-        (
-            WAIT,
-            "            .filter(|&(w, ..)| self.ranks_before(w, named))",
-            f"            .filter(|&(w, ..)| {on('names-a-worse-waiter')} || self.ranks_before(w, named))",
-        )
-    ],
     "keeps-a-behind-waiter-silent": [
         (
             WAIT,
-            "            if self.holding().is_none()\n                && let Some(&(w, round, _)) = behind",
-            f"            if !{on('keeps-a-behind-waiter-silent')}\n                && self.holding().is_none()\n                && let Some(&(w, round, _)) = behind",
+            "        let (w, round, _) = behind?;",
+            f"        let (w, round, _) = behind.filter(|_| !{on('keeps-a-behind-waiter-silent')})?;",
         )
     ],
     "drops-a-newer-pre-vote-on-a-grant": [
@@ -606,7 +599,6 @@ TESTS = {
     "tells-a-named-holder-once": "hold::tests::waits::a_holder_named_with_a_newer_epoch_is_told_again",
     "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
     "waits-for-a-better-claim": "hold::tests::waits::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
-    "names-a-worse-waiter": "hold::tests::waits::a_voter_names_the_best_ranked_waiter_once_it_can_grant",
     "keeps-a-behind-waiter-silent": "hold::tests::waits::a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another",
     "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
     "drops-any-pre-vote-on-a-close": "hold::tests::waits::the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting",
