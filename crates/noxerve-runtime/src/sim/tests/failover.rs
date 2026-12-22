@@ -410,11 +410,12 @@ fn no_call_fails_when_workers_are_lost_that_others_can_stand_in_for() {
     }
 }
 
-/// A call moves on from a worker that refuses it, which is no loss. The
-/// workers of another site, among them the next for its key, answer other
-/// calls of its caller, and then lose their power together. The last
-/// attempt of the call goes to none of them: only news from after its
-/// worker came into doubt counts.
+/// A call of a component moves on from a worker that refuses it, which is
+/// no loss. The workers of another site, among them the next for its key,
+/// answer other calls of its caller, and then lose their power, the next
+/// one first. The last attempt of the call goes to none of them: only news
+/// from after its worker came into doubt counts, and the call is answered
+/// in time.
 #[test]
 fn no_call_fails_when_a_site_is_lost_after_a_call_moved_on_for_a_refusal() {
     for seed in seeds().0.take(3) {
@@ -440,30 +441,46 @@ fn no_call_fails_when_a_site_is_lost_after_a_call_moved_on_for_a_refusal() {
             let (refuses, next) = (order(&key)[0], order(&key)[1]);
             let refuses = Value::Text(refuses.to_string());
             let answers = Arc::new(Mutex::new(Vec::new()));
+            let began = group.world.now();
             for caller in callers.clone() {
                 let worker = group.worker(caller).unwrap();
                 let (key, refuses) = (key.clone(), refuses.clone());
                 let answers = answers.clone();
                 group.world.spawn(async move {
-                    let args = vec![Value::Int(3_000), refuses];
-                    let got = worker.call_key(&key, "w.where", args, vec![]).await;
-                    answers.lock().unwrap().push(got.map(|r| r.value));
+                    let args = vec![Value::Int(1_000), refuses];
+                    let got = call_as_component(worker.mesh(), Some(key), "w.where", args).await;
+                    answers.lock().unwrap().push(got);
                 });
             }
-            // A round later, every other worker of the site answers each
-            // caller: the next one has the calls, and comes first for no key.
-            group.world.sleep(millis(1_000)).await;
+            // Meanwhile every other worker of the site answers each caller:
+            // the next one has the calls, and comes first for no key.
+            let others_answered = Arc::new(Mutex::new(0));
             for caller in callers.clone() {
-                let worker = group.worker(caller).unwrap();
                 let order = first(caller, 1);
                 for m in site.clone().filter(|&m| id(m) != next) {
+                    let worker = group.worker(caller).unwrap();
                     let key = keys().find(|k| order(k)[0] == id(m)).unwrap();
-                    let got = worker.call_key(&key, "w.where", vec![Value::Int(0)], vec![]);
-                    assert!(got.await.is_ok(), "seed {seed}");
+                    let others_answered = others_answered.clone();
+                    group.world.spawn(async move {
+                        let got = worker.call_key(&key, "w.where", vec![Value::Int(0)], vec![]);
+                        assert!(got.await.is_ok(), "seed {seed}");
+                        *others_answered.lock().unwrap() += 1;
+                    });
                 }
             }
-            group.world.sleep(millis(500)).await;
-            for m in site.clone() {
+            while *others_answered.lock().unwrap() < 90 {
+                group.world.sleep(millis(10)).await;
+            }
+            // The next one loses its power while the calls are under way, and
+            // the rest of the site a round later: they are not in doubt yet
+            // when the call is.
+            let at = millis(600);
+            assert!(group.world.now() - began < at, "seed {seed}");
+            group.world.sleep(at - (group.world.now() - began)).await;
+            let (lost, rest): (Vec<u64>, Vec<u64>) = site.clone().partition(|&m| id(m) == next);
+            group.lose_power(lost[0]);
+            group.world.sleep(ROUND).await;
+            for m in rest {
                 group.lose_power(m);
             }
             while answers.lock().unwrap().len() < callers.clone().count() {
