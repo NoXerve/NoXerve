@@ -29,7 +29,7 @@ from .keys import PeerKey, worker_id
 from .link import UnixLink
 
 #: The envelope version this library speaks (section 9.1).
-VERSION = 8
+VERSION = 9
 #: How long a call waits for its result by default, in seconds.
 CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.
@@ -236,7 +236,16 @@ class Client:
     def _send(self, frame: dict) -> None:
         if self._error is not None:
             raise self._error
-        self._link.send(datatype.dumps(frame))
+        try:
+            self._link.send(datatype.dumps(frame))
+        except ConnectionClosed:
+            # A worker that refuses this client closes the connection only
+            # once this end has the refusal (protocol.md, section 9.7): the
+            # reader reads what is left, and a refusal there is the answer.
+            self._reader.join()
+            if isinstance(self._error, Refused):
+                raise self._error from None
+            raise
 
     def _new_id(self) -> int:
         with self._lock:

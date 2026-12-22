@@ -801,7 +801,7 @@ impl Bus {
                     // Up again when the faults end, at the latest.
                     let after = (50 + self.rng.below(500)).min(self.calm - self.now);
                     self.at(after, Event::Restart(id));
-                    self.blobs.reset(id);
+                    self.blobs_crashed(id);
                 }
             }
             Event::Restart(id) => {

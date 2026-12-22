@@ -786,15 +786,27 @@ pub(crate) async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) 
             });
             return Ok((conn, None, Ok(own)));
         }
+        let mut unsent = None;
         for frame in [
             Frame::Hello(config.hello.clone()),
             Frame::Join(wire::Join { id: 1 }),
         ] {
             let bytes = wire::encode(&frame).map_err(|f| f.message)?;
-            conn.send(bytes).await.map_err(|e| e.to_string())?;
+            if let Err(e) = conn.send(bytes).await {
+                unsent = Some(e.to_string());
+                break;
+            }
         }
         let mut from = None;
         let first = next_answer(config, &*conn, &mut from).await;
+        // A worker that refused the hello closes the link only once this
+        // end has the refusal (protocol.md, section 9.7): a send that found
+        // it closed leaves the refusal to read, and it is the answer.
+        if let Some(why) = unsent
+            && !matches!(first, Ok(Answer::Refused(_)))
+        {
+            return Err(why);
+        }
         Ok::<_, String>((conn, from, first))
     };
     let deadline = driver.after(ASK_TICKS);

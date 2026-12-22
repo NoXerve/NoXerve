@@ -19,6 +19,7 @@ mod gone;
 mod holds;
 mod moves;
 mod passed;
+mod placing;
 mod sizes;
 mod starts;
 mod twice;
@@ -379,8 +380,12 @@ impl Group {
         let mut bytes = vec![0; 1 + self.world.draw(3_000) as usize];
         bytes[0] = self.world.draw(250) as u8;
         let files = worker.blob("files").unwrap();
-        if let Ok(id) = files.put(&bytes).await {
-            self.ledger.lock().unwrap().blobs.insert(id, bytes);
+        if let Ok(written) = files.put(&bytes).await {
+            self.ledger
+                .lock()
+                .unwrap()
+                .blobs
+                .insert(written.id(), bytes);
         }
     }
 }
@@ -392,14 +397,20 @@ struct Ended {
     sum: i64,
     /// What workers did after they were shut down.
     noise: Vec<String>,
+    /// The shutdowns the plan drew.
+    stops: u64,
 }
 
 /// One run: the group starts, its programs run while links are cut and
 /// workers crash or stop, the faults end, and the group is whole again.
+/// The faults, and the times between them, are drawn from a source of
+/// their own: those of a seed stay the same whatever the workers draw.
 fn run(seed: u64, plan: Plan) -> Ended {
     let world = World::new(seed);
     let group = Group::new(seed, &world);
-    let sum = world.run({
+    let mut faults = Rng(!seed);
+    let mut stops = 0;
+    let (sum, stops) = world.run({
         let group = group.clone();
         async move {
             let world = group.world.clone();
@@ -416,27 +427,28 @@ fn run(seed: u64, plan: Plan) -> Ended {
                 group.program(machine, end);
             }
             while world.now() < end {
-                world.sleep(millis(500 + world.draw(4_000))).await;
-                let a = 1 + world.draw(MACHINES);
-                let b = 1 + (a + world.draw(MACHINES - 1)) % MACHINES;
-                if world.draw(3) == 0 {
-                    if plan.stops && world.draw(2) == 0 {
+                world.sleep(millis(500 + faults.below(4_000))).await;
+                let a = 1 + faults.below(MACHINES);
+                let b = 1 + (a + faults.below(MACHINES - 1)) % MACHINES;
+                if faults.below(3) == 0 {
+                    if plan.stops && faults.below(2) == 0 {
+                        stops += 1;
                         group.stop(a).await;
                     } else {
                         group.crash(a);
                     }
-                    world.sleep(millis(world.draw(6_000))).await;
+                    world.sleep(millis(faults.below(6_000))).await;
                     group.start(a).await;
                     group.program(a, end);
                 } else {
                     group.befell(&format!("machines {a} and {b} are cut off"));
                     world.cut(a, b);
-                    world.sleep(millis(world.draw(6_000))).await;
+                    world.sleep(millis(faults.below(6_000))).await;
                     world.heal(a, b);
                     group.befell(&format!("machines {a} and {b} reach each other"));
                 }
             }
-            group.settled().await
+            (group.settled().await, stops)
         }
     });
     assert_eq!(world.rootless(), [""; 0], "seed {seed}");
@@ -446,6 +458,7 @@ fn run(seed: u64, plan: Plan) -> Ended {
         noise: world.noise(),
         ledger,
         sum,
+        stops,
     }
 }
 
