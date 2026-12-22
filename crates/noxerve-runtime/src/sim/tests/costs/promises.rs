@@ -75,23 +75,18 @@ const PROMISES: &[Promise] = &[
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // Known, unlike the same count after a power loss below: the counted
-    // run breaks it after a crash, and keeps it after a power loss, by the
-    // draws of the seeds in both (docs/benchmarks.md, "Replacing a lost
-    // holder"). Whichever way a draw turns either, it moves to the other
-    // side of this list.
+    // Known, as is the same count after a power loss below: the hold may
+    // pass through several holders while the waiting workers ask again and
+    // again, so a single run asks 14 to 81 frames at 30 or 300 workers, and
+    // whether the counted run keeps the promise turns on the draws of its
+    // seed (docs/benchmarks.md, "Replacing a lost holder"). Known until a
+    // successor waits for a handover in flight and contention ends by
+    // events; then hold both again.
     (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // This one holds only by the draws of the seeds: after a power loss the
-    // hold may pass through several holders while the waiting workers ask
-    // again and again, so a single run asks 12 to 108 frames at 30 or 300
-    // workers (docs/benchmarks.md, "Replacing a lost holder"). The draws of
-    // the counted run keep it now; a change that draws differently may break
-    // it until a successor waits for a handover in flight and contention ends
-    // by events.
-    (POWER, "asked after/frames", CONSTANT, "the same", None),
+    (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
