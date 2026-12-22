@@ -220,9 +220,17 @@ PLANTS |= {
     ],
 }
 
-# The host: one service per process, and coarse clocks for its guests
-# (docs/security.md). The tool: nonces used once (the same).
+# The host: compiled code private to its account, one service per
+# process, and coarse clocks for its guests (docs/security.md). The tool: nonces used once (the same).
 PLANTS |= {
+    "shared-cache-dir": [
+        (
+            RUNTIME + "host.rs",
+            "noxerve_net::create_private_dir(dir)?;",
+            f"if {on('shared-cache-dir')} {{ std::fs::create_dir_all(dir)?; }} "
+            "else { noxerve_net::create_private_dir(dir)?; }",
+        )
+    ],
     "two-services-one-host": [
         (
             ISOLATION,
@@ -265,6 +273,8 @@ CHECKS = {
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    "shared-cache-dir": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "host::isolation::tests::the_compiled_code_is_this_accounts_alone -- --exact",
     "two-services-one-host": "! cargo test --release --locked -p noxerve-runtime --lib "
     "host::isolation::tests::a_host_runs_workers_of_one_service_only -- --exact",
     "fine-clock": "! cargo test --release --locked -p noxerve-runtime --lib "

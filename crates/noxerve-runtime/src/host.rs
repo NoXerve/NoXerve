@@ -208,11 +208,16 @@ pub struct Host {
 impl Host {
     /// Creates the engine. With `cache_dir`, compiled components are cached
     /// there, so a process that restarts, or another process of the same
-    /// account on the same machine, skips compilation.
+    /// account on the same machine, skips compilation. The directory is
+    /// made private to the account (see [`noxerve_net::create_private_dir`]),
+    /// and one that cannot be is refused: wasmtime trusts the compiled code
+    /// it finds there, and its names show which components run.
     pub fn new(cache_dir: Option<&Path>) -> Result<Self, HostError> {
         let mut config = isolation::config();
         if let Some(dir) = cache_dir {
-            std::fs::create_dir_all(dir)?;
+            // wasmtime runs the native code it finds there: the directory
+            // is this account's alone, and another account's is refused.
+            noxerve_net::create_private_dir(dir)?;
             let mut cache = wasmtime::CacheConfig::new();
             cache.with_directory(std::path::absolute(dir)?);
             config.cache(Some(wasmtime::Cache::new(cache)?));

@@ -74,3 +74,30 @@ fn a_guest_reads_time_in_steps() {
     std::thread::sleep(CLOCK_STEP * 2);
     assert!(monotonic_clock::Host::now(&mut clocks).unwrap() > last);
 }
+
+/// The cache of compiled code is the account's alone: one that others may
+/// open is made private, and a symbolic link, which could lead to a
+/// directory of another account, is refused. (One of another account
+/// needs a second account; see `noxerve_net::create_private_dir`.)
+#[cfg(unix)]
+#[test]
+fn the_compiled_code_is_this_accounts_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().unwrap();
+    let open = base.path().join("compiled");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Host::new(Some(&open)).unwrap();
+    let mode = std::fs::symlink_metadata(&open)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&open, &link).unwrap();
+    let Err(HostError::Io(e)) = Host::new(Some(&link)) else {
+        panic!("a link to the cache is taken");
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+}
