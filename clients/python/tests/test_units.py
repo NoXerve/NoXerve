@@ -144,3 +144,50 @@ def test_a_call_credential_crosses_the_connection_once():
         (None, 1),
         (None, None),
     ]
+
+
+class _RefusingLink:
+    """A link whose worker refuses the hello and closes the connection, so
+    that the next send fails before the reader has read the refusal."""
+
+    peer_id = bytes(32)
+
+    def __init__(self):
+        import threading
+
+        self.sends = 0
+        self.closed = threading.Event()
+        self.read = False
+
+    def send(self, payload: bytes) -> None:
+        from noxerve import ConnectionClosed
+
+        self.sends += 1
+        if self.sends > 1:
+            self.closed.set()
+            raise ConnectionClosed("[Errno 32] Broken pipe")
+
+    def recv(self):
+        from noxerve import datatype
+
+        # The refusal arrived before the close; it is read only once the
+        # send found the connection closed.
+        self.closed.wait()
+        if not self.read:
+            self.read = True
+            return datatype.dumps({"refused": {"id": 0, "reason": "denied", "message": "no"}})
+        return None
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def test_a_send_that_finds_the_connection_closed_raises_the_refusal_before_it():
+    from noxerve import Refused
+    from noxerve.client import Client
+
+    client = Client(_RefusingLink())
+    with pytest.raises(Refused) as refused:
+        client._call("jobs.whoami")
+    assert refused.value.reason == "denied"
+    client.close()
