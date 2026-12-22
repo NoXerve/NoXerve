@@ -5,19 +5,20 @@ use super::*;
 impl Replicas {
     /// Catches up after a loss of state: asks every other worker of the
     /// universe, for each register object, which keys it keeps with this
-    /// worker in their replica set, until each has answered with a complete
-    /// list. Each key listed gets a recovering replica, stored; then the
-    /// worker no longer counts as one that lost its state, and keys it
-    /// first sees from then on start empty. A key it answered for before
-    /// its loss is held by another replica of a quorum that counted it, so
-    /// it is listed.
+    /// worker in their replica set, until each has answered. Each key
+    /// listed gets a recovering replica, stored; then the worker no longer
+    /// counts as one that lost its state, and keys it first sees from then
+    /// on start empty. A key it answered for before its loss is held by
+    /// another replica of a quorum that counted it, so it is listed.
     ///
     /// It waits for every worker asked, also one that membership declared
     /// dead: a worker declared dead may come back with its state, and hold
-    /// a key that no other worker lists. Only a worker that answers that it
-    /// lost its state too, and has not caught up, is waited for no more:
-    /// what it held before is gone, so a key that it alone could list was
-    /// written on a quorum that lost its state.
+    /// a key that no other worker lists. A worker that answers that it lost
+    /// its state too, and has not caught up, is waited for no more, but the
+    /// keys it lists count: it may hold a replica it recovered since, which
+    /// a later quorum counted. A key that only a worker in that state could
+    /// have listed, and does not, was written on a quorum whose every other
+    /// replica lost its state after the write.
     /// `members` are the workers the join answer listed: the universe
     /// takes them in first.
     pub(crate) fn catch_up(mesh: &Arc<Mesh>, members: &[WorkerId]) {
@@ -74,12 +75,13 @@ impl Replicas {
                             return;
                         },
                         answer = rx.recv() => {
-                            let Some((from, name, keys, complete)) = answer else {
+                            // Complete or not, an answer ends the wait for
+                            // its worker, and every key it lists counts.
+                            let Some((from, name, keys, _complete)) = answer else {
                                 this.finish(false);
                                 return;
                             };
-                            // One that lost its state lists nothing.
-                            if pending.remove(&(name.clone(), from)) && complete {
+                            if pending.remove(&(name.clone(), from)) {
                                 listed.extend(keys.into_iter().map(|k| (name.clone(), k)));
                             }
                         }
@@ -160,14 +162,28 @@ impl Replicas {
 #[cfg(test)]
 impl Replicas {
     /// Gives every catch-up under way the answer of `from` for each
-    /// register object: no keys, and whether its list is complete.
-    pub(crate) fn answer_catch_ups(&self, from: WorkerId, complete: bool) {
+    /// register object: `keys`, and whether its list is complete.
+    pub(crate) fn answer_catch_ups(&self, from: WorkerId, keys: &[&[u8]], complete: bool) {
         let names = (self.kinds.iter()).filter(|(_, k)| **k == StateKind::Register);
         let catch_ups = self.catch_ups.lock().expect("catch-ups lock");
         for (name, _) in names {
+            let keys: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
             for tx in catch_ups.values() {
-                let _ = tx.send((from, name.clone(), Vec::new(), complete));
+                let _ = tx.send((from, name.clone(), keys.clone(), complete));
             }
         }
+    }
+
+    /// Whether there are register objects, and each keeps a recovering
+    /// replica of `key`.
+    pub(crate) fn recovers(&self, key: &[u8]) -> bool {
+        let names = (self.kinds.iter()).filter(|(_, k)| **k == StateKind::Register);
+        let names: Vec<&String> = names.map(|(n, _)| n).collect();
+        let registers = self.registers.lock().expect("registers lock");
+        let recovering = |n: &&String| {
+            let r = registers.get(&((*n).clone(), key.to_vec()));
+            r.is_some_and(|r| r.register.is_recovering())
+        };
+        !names.is_empty() && names.iter().all(recovering)
     }
 }

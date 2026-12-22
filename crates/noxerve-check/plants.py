@@ -239,6 +239,15 @@ PLANTS |= {
             "                }\n",
         )
     ],
+    "drops-lost-lists": [
+        (
+            RUNTIME + "replicas/catch_up.rs",
+            "                            if pending.remove(&(name.clone(), from)) {\n",
+            "                            if pending.remove(&(name.clone(), from))\n"
+            f"                                && (_complete || !{on_runtime('drops-lost-lists')})\n"
+            "                            {\n",
+        )
+    ],
     "lists-in-limbo": [
         (
             MEMBERSHIP + "exchange.rs",
@@ -285,6 +294,8 @@ CHECKS = {
     "drops-the-dead": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::catch_up::a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write",
+    "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::leave::tests::a_catch_up_takes_the_keys_of_a_worker_that_lost_its_state_too",
     "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
     "tests::a_member_not_in_the_group_yet_gives_no_list",
 }
