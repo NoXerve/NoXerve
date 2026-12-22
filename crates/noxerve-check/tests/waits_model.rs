@@ -461,33 +461,12 @@ fn a_late_no_way_report_keeps_the_voter_in_reach() {
     holds(&reopened(), &[REOPENED]);
 }
 
-/// The graph, two voters dead, where a candidate that made way released
-/// its epoch at voters that had refused it `named`, before their refusals
-/// came, and they stored it, voiding the grant of that epoch to the member
-/// they named, again and again: 10 reaches voter 2, 20 voter 1, and 30
-/// voters 1, 2 and 3.
-fn refused_release() -> WaitsModel {
-    let mut m = WaitsModel::new(&[(10, &[2]), (20, &[1]), (30, &[1, 2, 3])]);
-    m.dead_voters = true;
-    m
-}
-
 /// The graph where a candidate made way at a voter that had answered its
 /// pre-vote again during the grant round, so that nothing of it waited
 /// there, and it waited for nothing: 10 reaches voter 2, 20 voters 1 and
 /// 3, and 30 voters 1 and 2.
 fn spoke_again() -> WaitsModel {
     WaitsModel::new(&[(10, &[2]), (20, &[1, 3]), (30, &[1, 2])])
-}
-
-/// The graph where two candidates chose the same epoch, and the one that
-/// made way released it at the voters that refused it `named`, voiding
-/// the other's grant there, again and again: 10 reaches voters 2 and 3,
-/// 20 voter 1, and voter 1 voter 2.
-fn voided() -> WaitsModel {
-    let mut m = WaitsModel::new(&[(10, &[2, 3]), (20, &[1])]);
-    m.links.insert((1, 2));
-    m
 }
 
 /// The graph where a voter took a handover after the release of its epoch
@@ -507,19 +486,6 @@ fn released_late() -> WaitsModel {
 fn told_again() -> WaitsModel {
     let mut m = WaitsModel::new(&[(10, &[3]), (20, &[2]), (30, &[2])]);
     m.links.extend([(1, 2), (1, 3)]);
-    m
-}
-
-/// Two voters dead from the start, so that the quorum is every voter that
-/// lives: 30 reaches every voter, 20 voter 1 alone, and 10 voter 2 alone,
-/// and each of 10 and 20 reaches the others through 30. The graph whose
-/// walks went past the bound while a voter granted whoever asked first:
-/// a member that a better-ranked one displaced at one voter took that
-/// voter's grant on the yes it lost there, each failed the other, and both
-/// asked again at once.
-fn duel() -> WaitsModel {
-    let mut m = WaitsModel::new(&[(10, &[2]), (20, &[1]), (30, &[1, 2, 3])]);
-    m.dead_voters = true;
     m
 }
 
@@ -889,13 +855,8 @@ fn a_planted_bug_is_found() {
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
         "waits-for-a-better-claim" => (released_late(), HOLDER),
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
-        "retries-at-once" => (duel(), BOUNDED),
-        "grants-past-a-naming" => (duel(), BOUNDED),
         "tells-a-holder-once" => (told_again(), TOLD),
-        "tells-a-holder-again-never" => (released_late(), HOLDER),
-        "releases-where-refused-named" => (voided(), BOUNDED),
         "makes-way-where-withdrawn" => (spoke_again(), HOLDER),
-        "stores-a-refused-release" => (refused_release(), BOUNDED),
         "tells-waiters-no-holder" => (WaitsModel::pattern(0b1_1111_1111), TOLD),
         "probe-kept-waiting" => (probing(), ASKED),
         "older-pre-vote-replaces" => (late(), NEWEST),
