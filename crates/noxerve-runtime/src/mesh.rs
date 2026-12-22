@@ -654,7 +654,7 @@ impl Mesh {
             let Some(m) = mesh.upgrade() else {
                 return false;
             };
-            m.step_core_then(machines::Input::Tick, || {});
+            m.step_core_then(machines::Input::Tick(m.driver.now()), || {});
             if entropy.tick() {
                 m.anti_entropy();
             }
