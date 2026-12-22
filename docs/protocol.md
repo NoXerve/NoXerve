@@ -1950,11 +1950,11 @@ Credit is counted in bytes per stream, so a stream never waits for another strea
 
 1. the workers that `d` lists in `via` that it holds an open direct link to;
 2. the workers it holds an open direct link to that a listed link joins to a worker `d` lists: one lists the other in `via`;
-3. the other workers that `d` lists;
-4. the other workers it holds an open direct link to;
+3. the other workers it holds an open direct link to;
+4. the other workers that `d` lists;
 5. the rest of its view.
 
-Classes 1 and 2 need no dial and come before every class that does. Classes 2 and 4 come only while the stream may still pass through two relays; for the last relay, the workers it holds a link to come as one class after the third. Each class is ranked by
+Classes 1 to 3 need no dial and come before every class that does; among them the listed paths come first. Classes 2 and 3 come apart only while the stream may still pass through two relays; for the last relay, the workers it holds a link to come as one class after the first. Each class is ranked by
 
 ```text
 place(salt, class, service_id || "/relay", u64be(d), len(class))
@@ -1968,7 +1968,7 @@ so that every worker that knows the same ranks them alike, without messages. It 
 2. refuses with `unreachable` while it is leaving its group, and when `to` names no worker of its view;
 3. refuses with `hop-limit` if `hops` is 0;
 4. refuses with `busy` when it already passes on its maximum of streams (256 in the reference implementation), or of streams that came in on that connection (32), or when the two windows of a new stream would not fit in its total; otherwise it reserves them;
-5. otherwise opens a stream to the worker `to`, with `hops - 1` and the time left: over a direct link it holds to `to`; else, while `hops - 1` is at least 1, through its own candidate relays for `to` (as above, for a path of `hops - 1` relays, without the sender and `from`) that it holds links to and that come before any it would dial; else over a direct link it dials to `to`, unless `to` is unlinked for it; else through the rest of its candidates;
+5. otherwise opens a stream to the worker `to`, with `hops - 1` and the time left: over a direct link it holds to `to`; else, while `hops - 1` is at least 1, through its own candidate relays for `to` (as above, for a path of `hops - 1` relays, without the sender and `from`), those it holds links to before any it would dial; else over a direct link it dials to `to`, unless `to` is unlinked for it. The end comes last: the stream came because its sender could not link to `to`, which may accept no links;
 6. answers `relay-opened` with its first credit once the next hop did, grants the next hop its first credit, and then passes the bytes of every `relay-data` of either stream on to the other as the other's credit allows, and every `relay-close`; or answers `relay-refused` with the last reason it got.
 
 A stream therefore passes through at most as many relays as the opening end's hop limit. A relay reads only these routing fields and the credit: `data` is the TLS session of section 4.4, which a relay passes on unchanged, though not necessarily cut into the same frames.
