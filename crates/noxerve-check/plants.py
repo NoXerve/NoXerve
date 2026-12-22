@@ -220,7 +220,7 @@ PLANTS |= {
         (
             RUNTIME + "mesh/limbo.rs",
             "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
-            f"        if input == join::Input::Again && {on_runtime('waits-in-limbo')} {{\n"
+            f"        if matches!(input, join::Input::Again(_)) && {on_runtime('waits-in-limbo')} {{\n"
             "            return;\n        }\n"
             "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
         )

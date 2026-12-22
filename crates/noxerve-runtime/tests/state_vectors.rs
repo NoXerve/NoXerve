@@ -1,6 +1,7 @@
 //! Checks `hello` frames, `map` entries and digests, `register` and `epoch`
 //! frames, hold frames, between workers and lent to local clients, the
-//! frames of effect records' waits and `invoke` frames,
+//! frames of effect records' waits, `invoke` frames and the frames of a
+//! worker in limbo's watch,
 //! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
@@ -21,8 +22,8 @@ use noxerve_runtime::wire::{
     EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
     HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal, HoldToken,
     HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered,
-    RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, StateFrame,
-    StateMessage, Target,
+    RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, Start,
+    StartGone, StateFrame, StateMessage, Target, WatchStart,
 };
 use serde_json::{Value as Json, json};
 
@@ -643,6 +644,27 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     instance: instance().as_bytes().to_vec(),
                     keys: [1, 2, 3].map(|i| HoldKey(voter(i).key().to_vec())).to_vec(),
                 }),
+            }),
+        ),
+        (
+            "watch-start of a worker in limbo on the start that admitted it",
+            Frame::WatchStart(WatchStart {
+                id: 1,
+                start: Start {
+                    worker: 0xfedc_ba98_7654_3210,
+                    incarnation: 0x8000_0000_0000_0001,
+                },
+            }),
+        ),
+        (
+            "start-gone for that start, passed by a later one",
+            Frame::StartGone(StartGone {
+                id: 1,
+                start: Start {
+                    worker: 0xfedc_ba98_7654_3210,
+                    incarnation: 0x8000_0000_0000_0001,
+                },
+                later: Some(0x8000_0000_0000_0002),
             }),
         ),
         (
