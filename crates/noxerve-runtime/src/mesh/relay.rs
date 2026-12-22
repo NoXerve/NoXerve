@@ -17,12 +17,11 @@
 //! candidate relays for a destination from the `via` lists and this
 //! worker's own links: those the destination lists that this worker links
 //! to first, then those it links to that a listed link joins to one of
-//! them, and only then any it would dial. Whenever a listed path exists,
+//! them, then its other links, and only then any it would dial. Whenever a listed path exists,
 //! the first stream goes along it, however long a dial would take. One
 //! attempt opens at most [`RELAY_TRIES`] streams and dials at most
 //! [`DIALS`] members; a relay that passes the stream on orders its own
-//! candidates alike, and dials the destination only after the relays it
-//! holds links to.
+//! candidates alike, and dials the destination only after all of them.
 //!
 //! **The stream.** The worker sends [`Frame::RelayOpen`] to the relay,
 //! naming the destination and the source by peer ID, a hop limit and the
@@ -1279,10 +1278,11 @@ impl Mesh {
             format!("no path to worker {to_worker}"),
         );
         let mut opened = None;
-        // A link it holds to the end first; then the relays it holds links
-        // to that come before any dial in its order; then a dial to the
-        // end, unless a direct link to it failed lately; then the relays it
-        // would dial. No dial holds up a path this worker holds already.
+        // A link it holds to the end first; then its candidates, those it
+        // holds links to before any it would dial; then a dial to the end,
+        // unless a direct link to it failed lately. The end comes last: a
+        // stream comes here because its opener could not link to the end,
+        // which may accept no links, and a dial to it would then hang.
         let held = self.held_link(to_worker).filter(|next| next.peer == to);
         let mut candidates = match hops {
             0 => Vec::new(),
@@ -1294,7 +1294,7 @@ impl Mesh {
         let mut budget = Budget::default();
         loop {
             let next = if let Some(held) =
-                end.take_if(|held| held.is_some() || candidates.peek().is_none_or(|c| c.dial))
+                end.take_if(|held| held.is_some() || candidates.peek().is_none())
             {
                 match held {
                     Some(next) => next,

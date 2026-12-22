@@ -117,6 +117,14 @@ impl Group {
         })
     }
 
+    /// Whether a path of at most two relays over links its members hold
+    /// leads from `s` to `d`.
+    fn held_path(&self, s: WorkerId, d: WorkerId) -> bool {
+        self.near(s).into_iter().any(|x| {
+            self.holds(x, d) || self.near(x).into_iter().any(|v| v != s && self.holds(v, d))
+        })
+    }
+
     /// Whether any path of at most two relays leads from fenced `s` to
     /// `d`, which accepts no links.
     fn any_path(&self, s: WorkerId, d: WorkerId) -> bool {

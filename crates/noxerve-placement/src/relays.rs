@@ -15,25 +15,26 @@
 //! 1. the members `t` lists that the worker holds a link to;
 //! 2. the members the worker holds a link to that a listed link joins to a
 //!    member `t` lists;
-//! 3. the other members `t` lists, unless a direct link to them failed
+//! 3. the other members the worker holds a link to;
+//! 4. the other members `t` lists, unless a direct link to them failed
 //!    lately (they are **unlinked**);
-//! 4. the other members the worker holds a link to;
 //! 5. the rest of the view, unless unlinked.
 //!
-//! Classes 1 and 2 need no dial, and come before every class that does: a
-//! dial may take as long as the worker lets it, and must not hold up a
-//! path the worker holds already. Classes 2 and 4 need a second relay, and
-//! come only when the path may still pass through two; for the last relay,
-//! the members the worker holds a link to come as one class after the
-//! third. The order is a function of the records and of the worker's own
-//! links: whom class 4 puts first is fixed by them, and a relay that fails
-//! is unlinked, so the next attempt moves on.
+//! Classes 1 to 3 need no dial, and come before every class that does: a
+//! dial may take as long as the worker lets it, and a longer path through
+//! a link the worker holds costs less than a dial that hangs. Within them
+//! the listed paths come first. Classes 2 and 3 need a second relay, and
+//! come apart only when the path may still pass through two; for the last
+//! relay, the members the worker holds a link to come as one class after
+//! the first. The order is a function of the records and of the worker's
+//! own links: whom class 3 puts first is fixed by them, and a relay that
+//! fails is unlinked, so the next attempt moves on.
 //!
 //! **What it promises.** With current records, when a listed path exists,
 //! the first stream the worker opens goes along one, each relay taking the
 //! first of its own order. An attempt opens at most [`RELAY_TRIES`] streams
 //! and dials at most [`DIALS`] members. A path made only of links that
-//! neither end lists is found only by class 4 or 5, if at all: finding it
+//! neither end lists is found only by class 3, 4 or 5, if at all: finding it
 //! surely would take asking every member the worker links to.
 //!
 //! [placement.md, "Relays"]: ../../../docs/placement.md#relays
@@ -114,11 +115,11 @@ pub fn order(
         let near: BTreeSet<WorkerId> = listed.iter().flat_map(|&d| links.via(d)).collect();
         let joined =
             |x: &WorkerId| near.contains(x) || links.via(*x).iter().any(|d| listed.contains(d));
-        let (two, four) = held.into_iter().partition(joined);
-        classes.extend([two, to_dial, four]);
+        let (two, three) = held.into_iter().partition(joined);
+        classes.extend([two, three, to_dial]);
     } else {
         // The last relay: any of them may link to `to`.
-        classes.extend([to_dial, held]);
+        classes.extend([held, to_dial]);
     }
     classes.push(
         others

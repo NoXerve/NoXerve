@@ -30,6 +30,7 @@ REGISTER = REPLICATION + "register.rs"
 MEMBERSHIP = "crates/noxerve-membership/src/"
 VERDICT = MEMBERSHIP + "verdict.rs"
 RUNTIME = "crates/noxerve-runtime/src/"
+PLACEMENT = "crates/noxerve-placement/src/"
 
 
 def on(name):
@@ -217,6 +218,19 @@ PLANTS |= {
     ],
 }
 
+# Relays: a worker tries the paths through links it holds before any it
+# would dial (docs/placement.md, "Relays").
+PLANTS |= {
+    "dial-before-held": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([two, three, to_dial]);",
+            f"classes.extend(if {on('dial-before-held')} "
+            "{ [two, to_dial, three] } else { [two, three, to_dial] });",
+        )
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -233,6 +247,9 @@ CHECKS = {
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
+    "dial-before-held": "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- "
+    "--members 1000 --nodes 1000 --keys 1000 --only relays --summary planted.md; "
+    "grep -q 'over held links.*❌' planted.md",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
 }
@@ -297,7 +314,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    for crate in (REPLICATION, MEMBERSHIP, RUNTIME):
+    for crate in (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT):
         lib = crate + "lib.rs"
         texts[lib] = (ROOT / lib).read_text() + SWITCH
     for file, text in texts.items():

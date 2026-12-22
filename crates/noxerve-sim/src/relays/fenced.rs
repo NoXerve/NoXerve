@@ -6,9 +6,9 @@
 //! gives up, which marks the member dialled unlinked for the attempts
 //! after it: no deadline of a dial or of an attempt counts here, only that
 //! one ended the attempt. A relay passes the stream on as the runtime
-//! library does: to the end over a link it holds, then through a relay it
-//! holds a link to that comes before any dial, then by a dial to the end
-//! unless it is unlinked, then through relays it dials.
+//! library does: to the end over a link it holds, then through its
+//! candidates, those it holds links to first, then by a dial to the end
+//! unless it is unlinked.
 //!
 //! The lists are current, or stale: a fiftieth of the members failed and
 //! no member lists another yet. The promise holds for current lists only;
@@ -106,26 +106,12 @@ impl Ctx<'_> {
         if self.group.holds(x, d) {
             return true;
         }
-        let mut candidates = self.order(x, d, &[s], 1).into_iter().peekable();
-        let (mut end, mut opened, mut dials) = (true, 0, 0);
-        loop {
-            if end && candidates.peek().is_none_or(|c| c.dial) {
-                end = false;
-                if self.marks.contains(&(x, d)) {
-                    continue;
-                }
-                return self.dial(x, d);
-            }
-            let Some(c) = candidates.next() else {
-                return false;
-            };
-            if opened == RELAY_TRIES {
-                return false;
+        let (mut opened, mut dials) = (0, 0);
+        for c in self.order(x, d, &[s], 1) {
+            if opened == RELAY_TRIES || (c.dial && dials == DIALS) {
+                continue;
             }
             if c.dial {
-                if dials == DIALS {
-                    continue;
-                }
                 dials += 1;
                 if !self.dial(x, c.worker) {
                     return false;
@@ -137,6 +123,8 @@ impl Ctx<'_> {
                 return true;
             }
         }
+        // The end last, unless it is unlinked.
+        !self.marks.contains(&(x, d)) && self.dial(x, d)
     }
 }
 
@@ -163,6 +151,12 @@ struct Tally {
     most_opened: usize,
     most_dials: usize,
     attempts: u64,
+    /// Pairs joined by a path of two relays over links its members hold,
+    /// and of those, the pairs no attempt reached.
+    held: u64,
+    held_missed: u64,
+    /// The most attempts a pair took until one reached its end.
+    most_attempts: usize,
 }
 
 /// Every pair from a fenced member to a member that accepts no links that
@@ -184,6 +178,7 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
             }
             t.pairs += 1;
             let listed = group.listed_path_with(via, s, d);
+            let held = group.held_path(s, d);
             let mut reached = false;
             for i in 0..ATTEMPTS {
                 let a = ctx.attempt(s, d);
@@ -193,7 +188,7 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
                 t.most_opened = t.most_opened.max(a.opened);
                 t.most_dials = t.most_dials.max(a.dials);
                 if i == 0 {
-                    t.first_missed += u64::from(!a.first);
+                    t.first_missed += u64::from(!a.reached);
                     if listed {
                         t.listed += 1;
                         t.listed_missed += u64::from(!a.first);
@@ -201,10 +196,13 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
                 }
                 if a.reached {
                     reached = true;
+                    t.most_attempts = t.most_attempts.max(i + 1);
                     break;
                 }
             }
             t.missed += u64::from(!reached);
+            t.held += u64::from(held);
+            t.held_missed += u64::from(held && !reached);
         }
     }
     t
@@ -274,9 +272,24 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
     add(
         r,
         format!(
+            "fenced pairs joined by a path of two relays over held links ({}) that {ATTEMPTS} attempts miss",
+            current.held
+        ),
+        current.held_missed as f64,
+        Limit::AtMost(0.0),
+    );
+    add(
+        r,
+        format!(
             "fenced pairs that {ATTEMPTS} attempts miss, with the marks of the dials that failed"
         ),
         current.missed as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        "attempts a fenced pair took, most".into(),
+        current.most_attempts as f64,
         Limit::Report,
     );
     add(
