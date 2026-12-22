@@ -58,6 +58,9 @@ pub(crate) enum Rule {
     /// Planted: such a worker admits whoever asks, and the workers it
     /// admitted take its list for the group's.
     Island,
+    /// Planted: such a worker takes the start that admitted it for gone
+    /// while it is away, as when its link breaks for a while.
+    Hasty,
 }
 
 impl Rule {
@@ -69,7 +72,8 @@ impl Rule {
             | Rule::Unwaited
             | Rule::Unawaited
             | Rule::Limbo
-            | Rule::Island => closed,
+            | Rule::Island
+            | Rule::Hasty => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -133,10 +137,6 @@ struct Setting {
     falls: u32,
     /// The requests that are late: past [`ASK_TICKS`] without an answer.
     lates: u32,
-    /// The times a worker in limbo takes the start that admitted it, which
-    /// is still in the group, for gone, as when its link breaks for a
-    /// while: it joins again.
-    breaks: u32,
     /// Whether an admitted worker is in the group only after a while: once
     /// the worker that admitted it answers its gossip.
     limbo: bool,
@@ -194,7 +194,11 @@ struct World {
     raises: u32,
     falls: u32,
     lates: u32,
-    breaks: u32,
+    /// The starts each worker has had.
+    starts: Vec<u64>,
+    /// The worker that admitted each one that was in limbo, and its start
+    /// then, until the admitted one crashes.
+    admitted_by: BTreeMap<usize, (usize, u64)>,
     /// The newest start of each joining worker that each member knows, by
     /// the member, then the worker.
     known: BTreeMap<(usize, usize), u64>,
@@ -290,7 +294,8 @@ impl Setting {
             crashes: self.crashes,
             raises: self.raises,
             falls: self.falls,
-            breaks: self.breaks,
+            starts: vec![1; n],
+            admitted_by: BTreeMap::new(),
             lates: self.lates,
             known: BTreeMap::new(),
             held: BTreeSet::new(),
@@ -460,6 +465,7 @@ impl World {
                         if let Some(m) = self.in_a_group(&others) {
                             return Err(format!("{i} founds, and {m} can still admit it"));
                         }
+                        self.abandons(s, i, "founds")?;
                     }
                     let opened: Vec<usize> = self
                         .links
@@ -478,6 +484,7 @@ impl World {
                     let was = std::mem::replace(&mut self.workers[i], Worker::Member);
                     if let (Worker::Joining(join), Some(through)) = (was, through) {
                         self.workers[i] = Worker::Admitted(join, through);
+                        self.admitted_by.insert(i, (through, self.starts[through]));
                     }
                     if self.workers[i] == Worker::Member {
                         // Its answers to those that asked follow.
@@ -487,6 +494,7 @@ impl World {
                 Output::Refused(_) | Output::Unreachable(_) => {
                     self.in_hand(i, "fails")?;
                     self.unawaited(i, "fails")?;
+                    self.abandons(s, i, "fails")?;
                     let others = self.admitters(s, i, false);
                     if let Some(m) = self
                         .in_a_group(&others)
@@ -554,15 +562,15 @@ impl World {
             match w {
                 Worker::Joining(_) if self.crashes > 0 => events.push(Event::Crash(i)),
                 // Once the worker that admitted it answers its gossip with
-                // the group's list; once that start is gone, it joins again.
-                Worker::Admitted(_, through) if self.lists(s, *through) => {
-                    events.push(Event::Enters(i));
-                    if self.breaks > 0 && s.rule != Rule::Limbo {
+                // the group's list; once it knows that start is gone, it
+                // joins again.
+                Worker::Admitted(_, through) => {
+                    if self.lists(s, *through) {
+                        events.push(Event::Enters(i));
+                    }
+                    if self.orphaned_now(s, i) {
                         events.push(Event::Orphaned(i));
                     }
-                }
-                Worker::Admitted(..) if s.rule != Rule::Limbo => {
-                    events.push(Event::Orphaned(i));
                 }
                 Worker::Down => events.push(Event::Restart(i)),
                 Worker::Member if self.falls > 0 && s.founding[i].is_none() => {
@@ -582,16 +590,10 @@ impl World {
                 self.input(s, i, Input::Paused(s.place(i, j)))
             }
             Event::Enters(i) => self.enters(i),
-            Event::Orphaned(i) => {
-                if let Worker::Admitted(_, through) = self.workers[i]
-                    && self.lists(s, through)
-                {
-                    self.breaks -= 1;
-                }
-                self.orphaned(s, i)
-            }
+            Event::Orphaned(i) => self.orphaned(s, i),
             Event::Crash(i) => {
                 self.restarted |= i == 0;
+                self.admitted_by.remove(&i);
                 self.crashes -= 1;
                 self.held.retain(|&(w, _)| w != i);
                 self.workers[i] = Worker::Down;
@@ -600,6 +602,7 @@ impl World {
             }
             Event::Restart(i) => {
                 self.incarnations[i] += 1;
+                self.starts[i] += 1;
                 self.revived.remove(&i);
                 self.workers[i] = Worker::Joining(s.join(i, self.incarnations[i]));
                 self.input(s, i, Input::Start)
@@ -613,6 +616,7 @@ impl World {
             }
             Event::Fall(j) => {
                 self.falls -= 1;
+                self.admitted_by.remove(&j);
                 // Whoever is in the group knows the start that crashed.
                 for k in 0..self.workers.len() {
                     if s.amnesia && k != j && self.in_a_group(&BTreeSet::from([k])).is_some() {
@@ -626,6 +630,7 @@ impl World {
             }
             Event::Rise(j) if s.rising.is_some() => {
                 self.incarnations[j] += u64::from(!s.amnesia);
+                self.starts[j] += 1;
                 self.workers[j] = Worker::Joining(s.join(j, self.incarnations[j]));
                 self.input(s, j, Input::Start)
             }
@@ -804,7 +809,6 @@ fn sweep(
             raises,
             falls: 0,
             lates: 0,
-            breaks: 0,
             limbo: false,
             rising: None,
             amnesia: false,

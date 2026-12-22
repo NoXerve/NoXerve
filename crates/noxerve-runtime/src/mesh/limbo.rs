@@ -33,10 +33,6 @@ pub(crate) enum Heard {
     Answer(usize, u64, Answer),
     /// The pause before this address is asked again is over.
     Paused(usize),
-    /// A join request of membership to this address did not go out.
-    Unreachable(String),
-    /// A link to this start of a worker closed.
-    Closed(WorkerId, Option<Incarnation>),
     /// This start of a worker is known.
     Started(WorkerId, Incarnation),
 }
@@ -132,28 +128,16 @@ impl Task {
                 self.pauses.remove(&at);
                 join::Input::Paused(at)
             }
-            // The start that admitted this worker is gone, or may be: a
-            // link that breaks for a while costs a join again, which any
-            // worker may do.
-            Heard::Unreachable(addr) if addr == self.admitter.0 => join::Input::Again,
-            Heard::Closed(worker, incarnation)
-                if self.is_admitter(worker, incarnation) && !mesh.links_to(worker, incarnation) =>
-            {
-                join::Input::Again
-            }
+            // The start that admitted this worker is gone: a later start of
+            // that worker is known. A link that closes, or an address that
+            // does not answer for a while, says nothing of the kind: the
+            // gossip join goes on asking it.
             Heard::Started(worker, incarnation) if self.is_passed(worker, incarnation) => {
                 join::Input::Again
             }
-            Heard::Unreachable(_) | Heard::Closed(..) | Heard::Started(..) => return,
+            Heard::Started(..) => return,
         };
         self.step(mesh, input);
-    }
-
-    /// Whether the start that admitted this worker is this one.
-    fn is_admitter(&self, worker: WorkerId, incarnation: Option<Incarnation>) -> bool {
-        self.admitter
-            .1
-            .is_some_and(|s| s.worker == worker && Some(s.incarnation) == incarnation)
     }
 
     /// Whether this start of a worker passes the one that admitted this
@@ -311,13 +295,6 @@ impl Task {
 }
 
 impl Mesh {
-    /// Whether a link to this start of a worker is open.
-    fn links_to(&self, worker: WorkerId, incarnation: Option<Incarnation>) -> bool {
-        let links = self.links.lock().expect("links lock");
-        (links.values())
-            .any(|l| l.worker == worker && l.incarnation() == incarnation && !l.is_closed())
-    }
-
     /// The members the answer that admitted this worker named: its first
     /// view is complete once it holds those still alive.
     fn relist(&self, listed: Option<Vec<WorkerId>>) {

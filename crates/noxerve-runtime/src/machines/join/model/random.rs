@@ -46,7 +46,6 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
         raises,
         falls,
         lates,
-        breaks: 0,
         limbo: true,
         rising: None,
         amnesia: false,

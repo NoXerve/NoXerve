@@ -230,9 +230,9 @@ fn a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again() {
 }
 
 /// Worker 1 admits worker 2, and the link between them breaks before 2 has
-/// its group's list, for a while. Worker 2 takes its admitter for gone and
-/// joins again through 1's address, which admits it once the link is back:
-/// the two end in one group, each still the start it was.
+/// its group's list, for a while. Worker 2 knows of no later start of 1: it
+/// goes on asking 1 for the list, also set to found, and once the link is
+/// back the two end in one group, each still the start it was.
 #[test]
 fn a_worker_whose_link_to_its_admitter_breaks_for_a_while_joins_the_same_group() {
     let (seeds, _) = seeds();
@@ -244,7 +244,9 @@ fn a_worker_whose_link_to_its_admitter_breaks_for_a_while_joins_the_same_group()
             let up = move |machine: u64| move || g.worker(machine).is_some();
             start_in(g, 1, (None, Founding::Wait), |_, _| {});
             group.until("worker 1 is up", up(1)).await;
-            start_in(g, 2, (Some(1), Founding::Wait), |group, worker| {
+            // Set to found, it would start a group of its own if it took
+            // its admitter for gone.
+            start_in(g, 2, (Some(1), Founding::Found), |group, worker| {
                 group.world.cut(1, 2);
                 in_limbo(group, worker);
             });

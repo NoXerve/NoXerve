@@ -999,7 +999,6 @@ impl Mesh {
         }
         link.shut();
         link.held.close();
-        self.hear_in_limbo(limbo::Heard::Closed(link.worker, link.incarnation()));
         leave::lost(self, link.id);
         self.relay_closed(link.id);
         // A wait for an effect record sent over the link may be lost: the
