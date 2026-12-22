@@ -418,4 +418,10 @@ impl Connection for RelayedConnection {
     fn abort(&self) {
         self.carrier.close();
     }
+
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+        let tls = self.tls.lock().expect("tls lock");
+        tls.export_keying_material([0; 32], label, Some(b""))
+            .map_err(|e| LinkError::Handshake(format!("no keying material to export: {e}")))
+    }
 }

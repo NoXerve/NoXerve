@@ -38,6 +38,9 @@ impl Connection for Refusing {
     }
     async fn close(&self) {}
     fn abort(&self) {}
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
 }
 
 /// A call whose send finds the connection closed fails with the refusal

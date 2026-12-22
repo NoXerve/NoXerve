@@ -7,6 +7,8 @@ be called from several threads at once.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import queue
 import threading
@@ -29,11 +31,35 @@ from .keys import PeerKey, worker_id
 from .link import UnixLink
 
 #: The envelope version this library speaks (section 9.1).
-VERSION = 7
+VERSION = 8
+#: The label a link exports the proof of a shared secret under (section 9.7).
+PROOF_LABEL = b"EXPORTER-noxerve hello proof"
+#: The labels of the two sides of a link in a proof: the side that opened
+#: it, as a client does, and the side that accepted it.
+DIAL = b"dial"
+ACCEPT = b"accept"
+#: The fewest bytes a shared secret has.
+MIN_SECRET = 16
 #: How long a call waits for its result by default, in seconds.
 CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.
 _CREDENTIAL_NUMBER = 1
+
+
+def proof(secret: bytes, exporter: bytes, side: bytes, prover: bytes) -> bytes:
+    """The proof that the peer `prover`, on `side` (:data:`DIAL` or
+    :data:`ACCEPT`) of a link that exports `exporter` under
+    :data:`PROOF_LABEL`, holds `secret` (section 9.7)."""
+    return hmac.new(secret, exporter + side + prover, hashlib.sha256).digest()
+
+
+def _shared_secret(secret: bytes | None) -> bytes | None:
+    if secret is None:
+        return None
+    secret = bytes(secret)
+    if len(secret) < MIN_SECRET:
+        raise ValueError(f"a shared secret has at least {MIN_SECRET} bytes, drawn at random")
+    return secret
 
 
 @dataclass(frozen=True)
@@ -127,8 +153,11 @@ class Client:
         credential: bytes = b"",
         detail: dict | None = None,
         call_credential: bytes | None = None,
+        secret: bytes | None = None,
+        key: PeerKey | None = None,
     ):
         self._link = link
+        self._secret = _shared_secret(secret)
         self._lock = threading.Lock()
         # Held while a call frame is numbered and sent, so that the worker
         # reads a credential's bytes before any call that names its number.
@@ -147,6 +176,10 @@ class Client:
         hello: dict[str, Any] = {"version": VERSION}
         if credential:
             hello["credential"] = bytes(credential)
+        if self._secret is not None:
+            if key is None:
+                raise ValueError("proving a shared secret needs the client's peer key")
+            hello["proof"] = proof(self._secret, link.export(PROOF_LABEL), DIAL, key.peer_id)
         if detail:
             hello["detail"] = {str(k): str(v) for k, v in detail.items()}
         self._send({"hello": hello})
@@ -164,15 +197,20 @@ class Client:
         credential: bytes = b"",
         detail: dict | None = None,
         call_credential: bytes | None = None,
+        secret: bytes | None = None,
         timeout: float = 10.0,
     ) -> Client:
         """Connects to the worker listening on the Unix socket `path`.
 
         The client proves `key` (or the key in `key_file`, created there if
         missing; without either, a new key). With `peer`, the worker must
-        prove that peer ID. `credential` and `detail` go in the hello, for
-        the worker's admission decision; the worker also learns this
-        process's user, group and process id from the kernel.
+        prove that peer ID. `credential` (an admission credential, section
+        14.8) and `detail` go in the hello, for the worker's admission
+        decision; the worker also learns this process's user, group and
+        process id from the kernel. With `secret`, the secret the worker's
+        group shares, the hello carries a proof that this client holds it,
+        good on this connection only, and the worker must prove it in turn:
+        the secret itself is never sent.
         `call_credential` is the caller credential that calls present, as
         with :meth:`present`.
 
@@ -182,8 +220,14 @@ class Client:
         if key is None:
             key = PeerKey.load_or_create(key_file) if key_file is not None else PeerKey.generate()
         link = UnixLink.connect(path, key, peer, timeout)
-        client = cls(link, credential, detail, call_credential)
         try:
+            client = cls(link, credential, detail, call_credential, secret, key)
+        except BaseException:
+            link.close()
+            raise
+        try:
+            if client._secret is not None:
+                client._proven(timeout)
             # The worker answers only once it has admitted the hello.
             client.functions(deadline=timeout)
         except BaseException:
@@ -251,6 +295,17 @@ class Client:
         with self._lock:
             self._next += 1
             return self._next
+
+    def _proven(self, timeout: float) -> None:
+        """Waits for the worker's hello, which comes once it has admitted
+        this client, and checks that the worker proved the shared secret."""
+        if not self._hello_seen.wait(timeout):
+            raise ProtocolError("the worker did not say hello")
+        if self._hello is None:
+            raise self._error or ConnectionClosed("the worker closed the connection")
+        expected = proof(self._secret, self._link.export(PROOF_LABEL), ACCEPT, self._link.peer_id)
+        if not hmac.compare_digest(expected, bytes(self._hello.get("proof", b""))):
+            raise ProtocolError("the worker did not prove that it holds the shared secret")
 
     def _read(self) -> None:
         error: Exception = ConnectionClosed("the worker closed the connection")

@@ -191,3 +191,37 @@ def test_a_send_that_finds_the_connection_closed_raises_the_refusal_before_it():
         client._call("jobs.whoami")
     assert refused.value.reason == "denied"
     client.close()
+
+
+class _ProvingLink(_EchoLink):
+    """An echo link that exports fixed bytes, as a handshake would."""
+
+    def export(self, label: bytes) -> bytes:
+        return bytes([len(label)]) * 32
+
+
+def test_a_hello_carries_the_proof_of_the_secret_never_the_secret():
+    from noxerve import PeerKey
+    from noxerve.client import DIAL, PROOF_LABEL, Client, proof
+
+    secret = b"the secret this group shares"
+    key = PeerKey.generate()
+    link = _ProvingLink()
+    client = Client(link, secret=secret, key=key)
+    (hello,) = [f["hello"] for f in link.sent if "hello" in f]
+    assert hello["proof"] == proof(secret, link.export(PROOF_LABEL), DIAL, key.peer_id)
+    assert secret not in datatype_dumps({"hello": hello})
+    client.close()
+
+
+def test_a_short_secret_is_refused():
+    from noxerve.client import Client
+
+    with pytest.raises(ValueError):
+        Client(_ProvingLink(), secret=b"too short")
+
+
+def datatype_dumps(frame) -> bytes:
+    from noxerve import datatype
+
+    return datatype.dumps(frame)

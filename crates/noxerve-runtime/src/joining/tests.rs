@@ -38,6 +38,9 @@ impl Connection for Fed {
     fn abort(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
 }
 
 fn hello(incarnation: u64) -> Hello {
@@ -57,6 +60,7 @@ async fn a_member_that_is_a_passed_start_is_told() {
         hello: hello(1 << 32),
         peer: key.peer_id(),
         admit: Arc::new(|_| Decision::Allow),
+        secret: None,
         credentials: None,
         founding: Founding::Fail,
         addrs: Vec::new(),
@@ -116,6 +120,9 @@ impl Connection for Refusing {
     }
     async fn close(&self) {}
     fn abort(&self) {}
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
 }
 
 /// Opens [`Refusing`] links.
@@ -164,6 +171,7 @@ async fn a_refusal_that_closed_the_link_before_the_request_is_the_answer() {
         hello: hello(1 << 32),
         peer: key.peer_id(),
         admit: Arc::new(|_| Decision::Allow),
+        secret: None,
         credentials: None,
         founding: Founding::Fail,
         addrs: Vec::new(),

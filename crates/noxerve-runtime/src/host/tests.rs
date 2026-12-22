@@ -91,6 +91,7 @@ async fn spawn_component(
         blobs: Default::default(),
         lending: Default::default(),
         credential: Vec::new(),
+        secret: None,
         detail: Default::default(),
         announced: Default::default(),
         admit: Arc::new(|_| crate::Decision::Allow),

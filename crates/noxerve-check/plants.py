@@ -217,6 +217,35 @@ PLANTS |= {
     ],
 }
 
+# Admission: the side that accepts a link says hello only once it has
+# admitted the peer's, no hello carries a shared secret, and a proof of one
+# is good on its own connection only (docs/protocol.md, section 9.7).
+PLANTS |= {
+    "hello-before-admission": [
+        (
+            RUNTIME + "mesh.rs",
+            "if link.opened {\n            self.greet(&link);",
+            f"if link.opened || {on('hello-before-admission')} {{\n            self.greet(&link);",
+        )
+    ],
+    "raw-secret": [
+        (
+            RUNTIME + "secret.rs",
+            "let message = self.bound(conn, side, prover)?;",
+            f"if {on('raw-secret')} {{ return Ok(self.0.to_vec()); }}\n"
+            "let message = self.bound(conn, side, prover)?;",
+        )
+    ],
+    "replayable-proof": [
+        (
+            RUNTIME + "secret.rs",
+            "let exporter = conn.export(PROOF_LABEL)?;",
+            f"let exporter = if {on('replayable-proof')} {{ [0; 32] }} "
+            "else { conn.export(PROOF_LABEL)? };",
+        )
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -235,6 +264,12 @@ CHECKS = {
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_peer_that_is_not_admitted_learns_nothing_of_the_worker -- --exact",
+    "raw-secret": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "the_secret_never_crosses_the_link -- --exact",
+    "replayable-proof": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_proof_replayed_on_another_connection_is_refused -- --exact",
 }
 
 # By name: the test that finds the bug.

@@ -717,7 +717,7 @@ impl Mesh {
                         opened: true,
                     };
                     // Pooled at the peer's hello.
-                    let link = self.adopt_with(conn, Some(hop));
+                    let link = self.adopt_with(conn, hop.opened, Some(hop));
                     match self.greeted(&link, deadline).await {
                         Ok(()) => return Ok(link),
                         Err(f) => answered = Some(f),
@@ -1160,7 +1160,7 @@ impl Mesh {
                     via: link.worker,
                     opened: false,
                 };
-                let _ = self.adopt_with(conn, Some(hop));
+                let _ = self.adopt_with(conn, hop.opened, Some(hop));
             }
             return;
         }
@@ -2119,17 +2119,7 @@ mod tests {
             .await
             .unwrap();
         let send = |frame: Frame| conn.send(wire::encode(&frame).unwrap());
-        send(Frame::Hello(Hello {
-            version: wire::VERSION,
-            service: None,
-            digest: None,
-            listen: None,
-            incarnation: None,
-            credential: vec![],
-            detail: BTreeMap::new(),
-        }))
-        .await
-        .unwrap();
+        send(Frame::Hello(Hello::client())).await.unwrap();
         let to = a.worker.mesh().key.peer_id();
         send(Frame::RelayOpen(RelayOpen {
             stream: 1,

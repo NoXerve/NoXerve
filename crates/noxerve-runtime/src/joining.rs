@@ -34,6 +34,7 @@ use crate::driver::{DialError, Driver, Running};
 use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
 use crate::mesh::starts;
+use crate::secret::{SharedSecret, Side};
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
 use crate::worker::{Admit, Decision, Founding, JoinError, Presented, Role, WorkerError};
@@ -49,20 +50,19 @@ pub(crate) struct Gate<'a> {
     pub(crate) digest: &'a str,
     pub(crate) admit: &'a Admit,
     pub(crate) credentials: Option<&'a Credentials>,
+    pub(crate) secret: Option<&'a SharedSecret>,
+    /// The peer's side of the link, which its proof names.
+    pub(crate) peer_side: Side,
     /// Whether this worker's own hello on the link names its address: else
     /// it spoke as a client.
     pub(crate) named: bool,
 }
 
 impl Gate<'_> {
-    /// Whether the peer is a worker of this worker's group, and what the
-    /// program decides about it.
-    pub(crate) fn decide(
-        &self,
-        peer: PeerId,
-        local: Option<LocalPeer>,
-        hello: &Hello,
-    ) -> (bool, Decision) {
+    /// Whether the peer at the other end of `conn` is a worker of this
+    /// worker's group, and what the program decides about it.
+    pub(crate) fn decide(&self, conn: &dyn Connection, hello: &Hello) -> (bool, Decision) {
+        let (peer, local) = (conn.peer_id(), conn.local_peer());
         let worker = worker_id(&peer);
         let member = self.named
             && hello.service.as_deref() == Some(self.service)
@@ -96,6 +96,9 @@ impl Gate<'_> {
             role: &role,
             credential: &hello.credential,
             admission: admission.as_ref(),
+            shared_secret: self
+                .secret
+                .map(|s| s.verify(conn, self.peer_side, &hello.proof)),
             detail: &hello.detail,
             local,
         });
@@ -123,6 +126,7 @@ pub(crate) struct Config {
     pub(crate) hello: Hello,
     pub(crate) peer: PeerId,
     pub(crate) admit: Admit,
+    pub(crate) secret: Option<SharedSecret>,
     pub(crate) credentials: Option<Credentials>,
     pub(crate) founding: Founding,
     /// The addresses to join through.
@@ -135,15 +139,28 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    fn gate(&self) -> Gate<'_> {
+    /// What a link checks a hello by, from a peer on `peer_side` of it.
+    fn gate(&self, peer_side: Side) -> Gate<'_> {
         Gate {
             me: worker_id(&self.peer),
             service: self.hello.service.as_deref().unwrap_or_default(),
             digest: self.hello.digest.as_deref().unwrap_or_default(),
             admit: &self.admit,
             credentials: self.credentials.as_ref(),
+            secret: self.secret.as_ref(),
+            peer_side,
             named: true,
         }
+    }
+
+    /// The worker's hello on `side` of `conn`: with the proof of its
+    /// shared secret, if it has one, which is good on that connection only.
+    fn hello_on(&self, conn: &dyn Connection, side: Side) -> Result<Hello, LinkError> {
+        let mut hello = self.hello.clone();
+        if let Some(secret) = &self.secret {
+            hello.proof = secret.prove(conn, side, &self.peer)?;
+        }
+        Ok(hello)
     }
 }
 
@@ -500,7 +517,7 @@ impl Task {
         let asked = |l: &Taken| matches!(l.stage, Stage::Asked(_));
         let links = self.links.iter().filter(|(_, l)| asked(l));
         for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
-            self.post(link, &Frame::Hello(self.config.hello.clone()));
+            self.greet(link);
         }
         Ok(Some(incarnation))
     }
@@ -623,6 +640,17 @@ impl Task {
         }));
     }
 
+    /// Sends the worker's hello on a link whose peer it has admitted.
+    fn greet(&mut self, link: u64) {
+        let Some(l) = self.links.get(&link) else {
+            return;
+        };
+        match self.config.hello_on(&*l.conn, Side::Accepted) {
+            Ok(hello) => self.post(link, &Frame::Hello(hello)),
+            Err(_) => self.hang_up(link),
+        }
+    }
+
     fn post(&mut self, link: u64, frame: &Frame) {
         let Some(l) = self.links.get(&link) else {
             return;
@@ -687,8 +715,7 @@ impl Task {
                     self.refuse(link, 0, RefusedReason::Denied, message);
                     return;
                 }
-                let (peer, local) = (l.conn.peer_id(), l.conn.local_peer());
-                match self.config.gate().decide(peer, local, &hello) {
+                match self.config.gate(Side::Opened).decide(&*l.conn, &hello) {
                     (_, Decision::Deny(why)) => {
                         self.refuse(link, 0, RefusedReason::Denied, why);
                     }
@@ -703,7 +730,7 @@ impl Task {
             }
             (Stage::Admitted(true), Frame::Join(join)) => {
                 l.stage = Stage::Asked(join.id);
-                self.post(link, &Frame::Hello(self.config.hello.clone()));
+                self.greet(link);
                 self.step(join::Input::Asked(link));
                 // Nothing follows but the end of the link.
                 self.read(link);
@@ -711,8 +738,8 @@ impl Task {
             (Stage::Admitted(false), Frame::Join(join)) => {
                 let message = format!(
                     "this group runs {} with package {}",
-                    self.config.gate().service,
-                    self.config.gate().digest
+                    self.config.gate(Side::Opened).service,
+                    self.config.gate(Side::Opened).digest
                 );
                 self.refuse(link, join.id, RefusedReason::Denied, message);
             }
@@ -767,10 +794,8 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
             return Ok((conn, None, Ok(own)));
         }
         let mut unsent = None;
-        for frame in [
-            Frame::Hello(config.hello.clone()),
-            Frame::Join(wire::Join { id: 1 }),
-        ] {
+        let hello = (config.hello_on(&*conn, Side::Opened)).map_err(|e| e.to_string())?;
+        for frame in [Frame::Hello(hello), Frame::Join(wire::Join { id: 1 })] {
             let bytes = wire::encode(&frame).map_err(|f| f.message)?;
             if let Err(e) = conn.send(bytes).await {
                 unsent = Some(e.to_string());
@@ -855,9 +880,7 @@ async fn next_answer(
         };
         match wire::decode(&bytes).map_err(|f| f.message)? {
             Frame::Hello(hello) if other_version(&hello).is_none() => {
-                let decided = config
-                    .gate()
-                    .decide(conn.peer_id(), conn.local_peer(), &hello);
+                let decided = config.gate(Side::Accepted).decide(conn, &hello);
                 if let ((true, Decision::Allow), Some(incarnation)) = (decided, hello.incarnation) {
                     let worker = worker_id(&conn.peer_id());
                     // So that it refuses an earlier start of that worker
@@ -901,6 +924,11 @@ async fn next_answer(
                     return Err("its reports break the protocol".into());
                 }
                 return Ok(Answer::Joining(from, joining.reports));
+            }
+            // Only a member this worker admitted may let it in: whoever
+            // else answers at the address is no member of its group.
+            Frame::Admitted(_) if from.is_none() => {
+                return Err("this worker does not admit the one that answered".into());
             }
             Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted)),
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
@@ -951,6 +979,10 @@ impl Connection for Replayed {
 
     fn local_peer(&self) -> Option<LocalPeer> {
         self.conn.local_peer()
+    }
+
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+        self.conn.export(label)
     }
 }
 
