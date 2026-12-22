@@ -14,16 +14,14 @@
 //! the links it dialled and those dialled to it, and lists only those.
 //!
 //! The model measures what that rule promises: from members that may link
-//! to anyone, one hop, the same relay for everyone, load spread over the
-//! members, and, when a relay fails, the same next relay for everyone,
-//! also before the targets that listed it list another. From fenced
-//! members it runs attempts as the runtime library does
-//! ([`fenced`]): over the links each member holds, with the marks of the
-//! dials that failed, and with dials that cannot open hanging until the
-//! attempt gives up. It also reports how many targets of *other* relays
-//! move when a relay fails: a target that listed the failed member among
-//! its three lists another in its place, and that one can outrank its
-//! first relay.
+//! to anyone, one hop, also when a relay fails and before the targets that
+//! listed it list another; and, as each member draws its own order, the
+//! members that need a relay to one busy target spread over the relays it
+//! lists. From fenced members it runs attempts as the runtime library
+//! does ([`fenced`]): over the links each member holds, with the marks of
+//! the dials that failed and of the relays that answered they have no
+//! path, and with dials that cannot open hanging until the attempt gives
+//! up.
 
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
@@ -243,37 +241,36 @@ pub fn run(args: &Args, r: &mut Report) {
     let mut rng = Rng::new(args.seed ^ 0x7e1a);
     let (mut group, hidden) = build(n, &mut rng, DIALLED);
 
-    // The first relay of every hidden member, as seen by every member that
-    // may link to anyone and needs one, and as seen once a relay has failed.
+    // Whether the first relay of every hidden member links to it, for
+    // every member that may link to anyone and needs one, and once a relay
+    // has failed.
     let first = relay_choices(&group, &group.via, &hidden);
-    let disagreements: u64 = first.values().map(|c| c.disagreements).sum();
     let pairs: u64 = first.values().map(|c| c.requesters).sum();
     let one_hop: u64 = first.values().map(|c| c.one_hop).sum();
-    let mut load: BTreeMap<WorkerId, u64> = BTreeMap::new();
-    for c in first.values() {
-        *load.entry(c.relay).or_default() += 1;
-    }
-    let busiest = load
-        .iter()
-        .max_by_key(|&(w, l)| (l, std::cmp::Reverse(*w)))
-        .map(|(&w, &l)| (w, l))
-        .unwrap_or((0, 0));
-    let relaying = load.len().max(1) as f64;
 
-    // The busiest relay fails. Before the targets that listed it list
-    // another, the members that need a relay go by the lists before.
+    // How the members that need a relay to one busy member spread over the
+    // relays it lists.
+    let spread = balance(&group, &hidden);
+
+    // The member the most hidden members list fails. Before the targets
+    // that listed it list another, the members that need a relay go by the
+    // lists before.
+    let mut listing: BTreeMap<WorkerId, u64> = BTreeMap::new();
+    for d in &hidden {
+        for &v in &group.via[d] {
+            *listing.entry(v).or_default() += 1;
+        }
+    }
+    let busiest = (listing.iter())
+        .max_by_key(|&(w, l)| (l, std::cmp::Reverse(*w)))
+        .map_or(0, |(&w, _)| w);
     let stale = group.via.clone();
-    group.failed = BTreeSet::from([busiest.0]);
+    group.failed = BTreeSet::from([busiest]);
     let before = relay_choices(&group, &stale, &hidden);
     group.via = (0..n).map(|w| (w, group.listed(w))).collect();
     let after = relay_choices(&group, &group.via, &hidden);
-    let moved_wrongly = first
-        .iter()
-        .filter(|(d, c)| c.relay != busiest.0 && after[d].relay != c.relay)
-        .count();
     let stranded = after.values().filter(|c| c.one_hop < c.requesters).count();
     let stranded_before = before.values().filter(|c| c.one_hop < c.requesters).count();
-    let after_disagreements: u64 = after.values().map(|c| c.disagreements).sum();
     group.failed.clear();
     group.via = stale;
 
@@ -296,50 +293,28 @@ pub fn run(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "workers that rank another first relay than the rest",
-        disagreements as f64,
+        format!(
+            "one busy target: first relays its busiest listed relay carries, over the mean of its listed relays (most of {HOT} targets)"
+        ),
+        spread,
         "",
-        Limit::AtMost(0.0),
+        if n <= 3_000 {
+            Limit::AtMost(2.0)
+        } else {
+            Limit::Report
+        },
     );
     r.add(
         S,
-        "hidden workers per relaying worker: busiest",
-        busiest.1 as f64,
-        "",
-        Limit::Report,
-    );
-    r.add(
-        S,
-        "hidden workers per relaying worker: mean",
-        hidden.len() as f64 / relaying,
-        "",
-        Limit::Report,
-    );
-    r.add(
-        S,
-        "the busiest relay fails: targets of other relays that moved",
-        moved_wrongly as f64,
-        "",
-        Limit::Report,
-    );
-    r.add(
-        S,
-        "the busiest relay fails: targets left without a one-hop relay",
+        "the worker the most list fails: targets left without a one-hop relay",
         stranded as f64,
         "",
         Limit::AtMost(0.0),
     );
     r.add(
         S,
-        "the busiest relay fails, before its targets list another: targets left without a one-hop relay",
+        "the worker the most list fails, before its targets list another: targets left without a one-hop relay",
         stranded_before as f64,
-        "",
-        Limit::AtMost(0.0),
-    );
-    r.add(
-        S,
-        "the busiest relay fails: workers that disagree on the next relay",
-        after_disagreements as f64,
         "",
         Limit::AtMost(0.0),
     );
@@ -368,19 +343,18 @@ fn before_order(g: &Group, s: WorkerId, d: WorkerId) -> Vec<WorkerId> {
 
 /// How the members that need a relay to one hidden member choose it.
 struct Choice {
-    /// The relay most of them chose.
-    relay: WorkerId,
     /// Members that need a relay to the target.
     requesters: u64,
     /// Of those, members whose first relay that answers holds a direct
     /// link to it.
     one_hop: u64,
-    /// Of those, members whose first relay is not `relay`.
-    disagreements: u64,
 }
 
 /// Every hidden member's relay, as each member that may link to anyone and
-/// needs one orders them by the lists `via`: the first that answers.
+/// needs one orders them by the lists `via`: the first that answers. Its
+/// classes are the same for all of them, and only the order within a
+/// class differs from one to another, so one order, a requester skipping
+/// itself, tells for each whether its first relay is one hop away.
 fn relay_choices(
     g: &Group,
     via: &BTreeMap<WorkerId, Vec<WorkerId>>,
@@ -388,8 +362,6 @@ fn relay_choices(
 ) -> BTreeMap<WorkerId, Choice> {
     let mut out = BTreeMap::new();
     for &d in hidden {
-        // Every such member knows the same: the order is computed once,
-        // and a requester skips itself.
         let ranked = order(g, via, ANY, d, &[], 2);
         let answers = |q: WorkerId| {
             (ranked.iter())
@@ -397,7 +369,6 @@ fn relay_choices(
                 .find(|&w| w != q && g.links(q, w))
                 .expect("a relay")
         };
-        let mut chosen: BTreeMap<WorkerId, u64> = BTreeMap::new();
         let (mut requesters, mut one_hop) = (0, 0);
         for &q in g.view.members() {
             // d itself and the members it holds a link to need no relay;
@@ -406,25 +377,51 @@ fn relay_choices(
                 continue;
             }
             requesters += 1;
-            let relay = answers(q);
-            if g.links(relay, d) {
+            if g.links(answers(q), d) {
                 one_hop += 1;
             }
-            *chosen.entry(relay).or_default() += 1;
         }
-        let (&relay, &most) = chosen
-            .iter()
-            .max_by_key(|&(w, c)| (c, std::cmp::Reverse(*w)))
-            .expect("requesters");
         out.insert(
             d,
             Choice {
-                relay,
                 requesters,
                 one_hop,
-                disagreements: requesters - most,
             },
         );
     }
     out
+}
+
+/// The hidden members taken as busy targets in [`balance`].
+const HOT: usize = 8;
+
+/// For each of the first [`HOT`] hidden members as a busy target: every
+/// member that may link to anyone and needs a relay to it orders the
+/// relays by its own salt and takes the first that answers. The most first
+/// relays one relay carries, over the mean of the relays the target lists
+/// that link to it; the most of that over the targets.
+fn balance(g: &Group, hidden: &BTreeSet<WorkerId>) -> f64 {
+    let mut worst = 0f64;
+    for &d in hidden.iter().take(HOT) {
+        let listed = g.via[&d].iter().filter(|&&v| g.links(v, d)).count();
+        if listed == 0 {
+            continue;
+        }
+        let mut load: BTreeMap<WorkerId, u64> = BTreeMap::new();
+        let mut requesters = 0u64;
+        for &q in g.view.members() {
+            if q == d || g.links(q, d) || g.fenced.contains(&q) || g.failed.contains(&q) {
+                continue;
+            }
+            let ranked = order(g, &g.via, q, d, &[], 2);
+            if let Some(relay) = ranked.iter().map(|c| c.worker).find(|&w| g.links(q, w)) {
+                requesters += 1;
+                *load.entry(relay).or_default() += 1;
+            }
+        }
+        let mean = requesters as f64 / listed as f64;
+        let most = load.values().max().copied().unwrap_or(0) as f64;
+        worst = worst.max(most / mean.max(1.0));
+    }
+    worst
 }

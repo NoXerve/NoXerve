@@ -9,8 +9,9 @@
 //! the longer path, the link between `x` and `d` is listed.
 //!
 //! [`order`] ranks the candidates in five classes, each by a rendezvous
-//! score keyed by `t`, so that every worker that knows the same ranks them
-//! alike:
+//! score keyed by the worker and `t`, so that the workers that need a
+//! relay to one member spread over the relays it lists, and no relay of a
+//! busy member carries all its relayed streams:
 //!
 //! 1. the members `t` lists that the worker holds a link to;
 //! 2. the members the worker holds a link to that a listed link joins to a
@@ -118,7 +119,9 @@ pub fn order(
         .into_iter()
         .filter(|&w| !left_out(w))
         .collect();
-    let key = to.to_be_bytes();
+    // Keyed by the caller too: the classes, and with them the dials, are
+    // the same for every caller, and each draws its own order within them.
+    let key = [me.to_be_bytes(), to.to_be_bytes()].concat();
     let rank = |ids: Vec<WorkerId>| {
         let n = ids.len();
         place(salt, &View::new(0, ids), domain, &key, n)
