@@ -35,6 +35,10 @@
 //!   voter is back later, and the candidate hears so at any moment after
 //!   ([`HoldCandidate::voter_back`]): a release round still under way asks
 //!   it again, but one that ended with a quorum does not.
+//! - **Holders alive again.** A voter that knows the holder dead may hear
+//!   that it is alive again, as after a false accusation, up to
+//!   [`WaitsModel::revives`] times ([`HoldVoter::verdict`]): it holds there
+//!   again, until the voter learns it dead once more.
 //! - **Probes.** A candidate may ask the voters whose keys it does not
 //!   know for them, at any moment, up to [`WaitsModel::probes`] times
 //!   ([`HoldCandidate::probe`]).
@@ -125,6 +129,7 @@ use stateright::{Model, Property};
 
 mod laws;
 pub mod links;
+mod prune;
 mod seen;
 
 pub use seen::{Count, Longest, Seen};
@@ -203,6 +208,7 @@ pub struct World {
     reached: BTreeMap<(WorkerId, WorkerId), RoundId>,
     /// Links that may still open again.
     reopens: u8,
+    revives: u8,
     /// Whether a link opened again.
     pub reopened: bool,
     /// Grants held back on a link that closed, by candidate and voter:
@@ -290,6 +296,8 @@ pub enum Action {
     Deliver(WorkerId, WorkerId),
     /// A voter learns that the holder is dead.
     Dead(WorkerId),
+    /// A voter that knows the holder dead hears that it is alive again.
+    Alive(WorkerId),
     /// Membership's heartbeat comes to a candidate.
     Heartbeat(WorkerId),
     /// The ranks of 20 and 30 turn around.
@@ -343,6 +351,10 @@ pub struct WaitsModel {
     /// How many grants may come late, after the links reported that no
     /// way took them.
     pub delays: u8,
+    /// How often a voter that knows the holder dead may hear that it is
+    /// alive again, as after a false accusation: it holds there again,
+    /// until the voter learns it dead once more.
+    pub revives: u8,
     /// What the check saw, shared by every copy of the model.
     pub seen: Arc<Seen>,
     /// Voters forget a withdrawn round once no pre-vote that it concerns
@@ -391,6 +403,7 @@ impl WaitsModel {
             + used(self.lates, w.lates)
             + used(self.reopens, w.reopens)
             + used(self.delays, w.delays)
+            + used(self.revives, w.revives)
             + beats
     }
 
@@ -662,6 +675,9 @@ impl World {
             // A link that may still close and open again counts twice too:
             // once for itself, once for the voter's news of the close.
             + 2 * usize::from(self.reopens)
+            // A holder that may still come back counts twice: once for
+            // itself, once for the voter that learns it dead again.
+            + 2 * usize::from(self.revives)
             + 2 * self.delayed.len()
             + self.opened.len()
             + self.closes.len()
@@ -699,6 +715,7 @@ impl Model for WaitsModel {
             came_late: false,
             reached: BTreeMap::new(),
             reopens: self.reopens,
+            revives: self.revives,
             reopened: false,
             delayed: BTreeMap::new(),
             opened: BTreeSet::new(),
@@ -751,6 +768,9 @@ impl WaitsModel {
         }
         actions.extend(w.links.keys().map(|&(from, to)| Action::Deliver(from, to)));
         for v in VOTERS {
+            if w.knows.contains(&v) && w.revives > 0 {
+                actions.push(Action::Alive(v));
+            }
             if !w.knows.contains(&v) {
                 actions.push(Action::Dead(v));
             }
@@ -802,6 +822,13 @@ impl WaitsModel {
                     w.links.remove(&(from, to));
                 }
                 self.deliver(&mut w, Envelope { from, to, msg });
+            }
+            Action::Alive(id) => {
+                w.knows.remove(&id).then_some(())?;
+                w.revives -= 1;
+                let v = VOTERS.iter().position(|&v| v == id)?;
+                w.voters[v].verdict(DEAD, Verdict::Alive);
+                self.due(&mut w, v);
             }
             Action::Dead(id) => {
                 w.knows.insert(id);
@@ -950,46 +977,5 @@ impl WaitsModel {
         }
         self.forget_counts(&mut w);
         Some(w)
-    }
-
-    /// Forgets what each candidate sent, by kind, unless the check keeps
-    /// it ([`WaitsModel::counts`]).
-    fn forget_counts(&self, w: &mut World) {
-        if !self.counts {
-            w.by = Default::default();
-            w.second = [0; 3];
-        }
-    }
-
-    /// A voter's withdrawn round matters only to a pre-vote of it or an
-    /// older one that may still come: one on its link, or, while pre-votes
-    /// may still come late, the newest or the older one kept for that. Once
-    /// none may, it is forgotten, which changes no answer and merges states
-    /// that differ only in it.
-    fn forget_withdrawn(w: &mut World) {
-        let World {
-            voters,
-            links,
-            newest,
-            older,
-            lates,
-            ..
-        } = w;
-        for (&id, voter) in VOTERS.iter().zip(voters.iter_mut()) {
-            voter.forget_withdrawn_unless(|from, withdrawn| {
-                let early = |r: &HoldRequest| {
-                    matches!(r, HoldRequest::PreVote { round, .. } if *round <= withdrawn)
-                };
-                let on_link = links.get(&(from, id)).is_some_and(|queue| {
-                    queue
-                        .iter()
-                        .any(|m| matches!(m, Msg::Request(r) if early(r)))
-                });
-                let late = *lates > 0
-                    && (newest.get(&(from, id)).is_some_and(early)
-                        || older.get(&(from, id)).is_some_and(early));
-                on_link || late
-            });
-        }
     }
 }

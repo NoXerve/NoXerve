@@ -1058,6 +1058,9 @@ struct Round {
     held_by: BTreeMap<WorkerId, Stamp>,
     /// The holder each voter names as its last word in this round.
     naming: BTreeMap<WorkerId, WorkerId>,
+    /// The holder that each voter's last answer in this round named, of
+    /// any kind: what counts a voter out on membership's word.
+    word: BTreeMap<WorkerId, WorkerId>,
     /// Voters that named this candidate itself as holder: a handover to it
     /// whose take-over has not come.
     mine: BTreeSet<WorkerId>,
@@ -1087,6 +1090,7 @@ impl Round {
             told_again: BTreeSet::new(),
             held_by: BTreeMap::new(),
             naming: BTreeMap::new(),
+            word: BTreeMap::new(),
             mine: BTreeSet::new(),
             let_go: BTreeMap::new(),
             retold: BTreeSet::new(),
@@ -1833,13 +1837,14 @@ impl HoldCandidate {
     /// an evicted key, to other rounds, or repeated, are ignored.
     pub fn handle(&mut self, from: WorkerId, signed: SignedReply) -> Vec<Output> {
         let marked = self.unreleased.len();
+        let reply = signed.reply;
         let mut out = self.take_reply(from, signed);
         // A voter counts in reach again: an attempt that stalled for want
         // of it asks anew.
         if self.unreleased.len() < marked {
             out.extend(self.counted_in_again());
         }
-        self.mark_apart();
+        self.take_word(from, &reply);
         out.extend(self.make_way_for_unreleased());
         out
     }

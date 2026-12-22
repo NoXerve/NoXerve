@@ -60,6 +60,7 @@ impl WaitsModel {
             lates: 0,
             reopens: 0,
             delays: 0,
+            revives: 0,
             seen: Default::default(),
             prune: true,
             counts: true,

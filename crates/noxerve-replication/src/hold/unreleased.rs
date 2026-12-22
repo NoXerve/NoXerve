@@ -146,17 +146,49 @@ impl HoldCandidate {
         out
     }
 
-    /// Counts out of reach each voter of the attempt under way that names
-    /// a member apart from this candidate as holder, and has not said yes.
-    pub(super) fn mark_apart(&mut self) {
+    /// Counts out of reach each voter of the attempt under way whose last
+    /// answer named a member apart from this candidate as holder, and that
+    /// has not said yes.
+    fn mark_apart(&mut self) {
         let Some(round) = self.attempt_round() else {
             return;
         };
-        let voters: Vec<(WorkerId, WorkerId)> = (round.naming.iter())
+        let voters: Vec<(WorkerId, WorkerId)> = (round.word.iter())
             .filter(|&(v, h)| self.apart.contains(h) && !round.yes.contains(v))
             .map(|(&v, &h)| (v, h))
             .collect();
         self.unreleased.extend(voters);
+    }
+
+    /// Takes in `reply` of `voter` as its last word in the attempt under
+    /// way: one that names a member apart from this candidate as holder
+    /// counts the voter out of reach, unless it said yes.
+    pub(super) fn take_word(&mut self, voter: WorkerId, reply: &HoldReply) {
+        let round = match &mut self.state {
+            State::PreVote { round } | State::Grant { round, .. } => round,
+            _ => return,
+        };
+        if reply.round() != round.id {
+            return;
+        }
+        let holder = match *reply {
+            HoldReply::PreVote {
+                refusal: Some(Refusal::Held { holder }),
+                ..
+            }
+            | HoldReply::Refused {
+                refusal: Refusal::Held { holder },
+                ..
+            } => holder,
+            _ => {
+                round.word.remove(&voter);
+                return;
+            }
+        };
+        round.word.insert(voter, holder);
+        if self.apart.contains(&holder) && !round.yes.contains(&voter) {
+            self.unreleased.insert(voter, holder);
+        }
     }
 
     /// Ends the attempt under way, as stalled, if the voters that may grant

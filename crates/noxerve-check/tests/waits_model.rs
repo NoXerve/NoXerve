@@ -433,6 +433,24 @@ fn a_lone_candidate_holds_once_the_holder_is_dead() {
     holds(&WaitsModel::pattern(0b0_0000_0011), &[]);
 }
 
+/// A voter that took the holder 9 for dead hears that it is alive again,
+/// as after a false accusation, once in a run: 9 holds there again, the
+/// naming ends, and the waiters that rank before 9 hear `held` naming it
+/// once more; the voter learns 9 dead again later. 10 and 20 reach voters
+/// 1 and 2, and one of them holds, without breaking a law. Its own graph,
+/// searched in full on every run: no other graph has the dimension.
+#[test]
+fn a_holder_alive_again_after_a_false_accusation() {
+    holds(&revived(), &[]);
+}
+
+/// The model of [`a_holder_alive_again_after_a_false_accusation`].
+fn revived() -> WaitsModel {
+    let mut m = WaitsModel::pattern(0b000_011_011);
+    m.revives = 1;
+    m
+}
+
 /// Voters 4 and 5 are dead from the start, so the quorum, 3 of 5, is every
 /// voter that lives. 10 and 30 reach voters 1, 2 and 3. A voter that came
 /// free while only 30 waited there names 30, and 10's pre-vote comes after:
@@ -810,6 +828,9 @@ fn missed_without_a_path() -> WaitsModel {
 ///   names the next waiter at once, which asks in vain while that member
 ///   asks again: one failed attempt wakes every worse-ranked candidate in
 ///   turn, past the allowance of one attempt per candidate and event;
+/// - `names-past-a-holder-alive-again`: a voter that took the holder for
+///   dead and hears that it is alive again keeps naming another member
+///   while that holder holds there;
 /// - `ignores-members-apart`: a candidate goes on waiting at voters that
 ///   name a member that membership has out of its reach, which no claim
 ///   tells to make way, and nobody gets the hold;
@@ -871,7 +892,10 @@ fn a_planted_bug_is_found() {
         "late-no-way-counts" => (reopened(), HOLDER),
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
         "ignores-members-apart" => (missed_without_a_path(), HOLDER),
-        "frees-the-naming-when-its-member-makes-way" => (WaitsModel::pattern(0b1_1111_1111), BOUNDED),
+        "names-past-a-holder-alive-again" => (revived(), NAMING),
+        "frees-the-naming-when-its-member-makes-way" => {
+            (WaitsModel::pattern(0b1_1111_1111), BOUNDED)
+        }
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
