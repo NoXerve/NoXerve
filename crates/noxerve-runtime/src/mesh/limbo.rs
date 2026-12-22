@@ -4,13 +4,18 @@
 //! tells those that ask it meanwhile that it is joining, with the join
 //! machine its door ran. Once that start is gone, it joins again with that
 //! machine, as the same start, through the same addresses, and goes on
-//! telling them what it depends on.
+//! telling them what it depends on. Meanwhile it watches that start
+//! through its other addresses, in turns on the membership rounds.
 
 use super::*;
 use crate::driver::Running;
 use crate::joining::Answer;
 use crate::machines::join::{self, Join, PAUSE_TICKS};
 use crate::worker::JoinError;
+
+mod turns;
+
+use turns::Turns;
 
 /// How a worker came to be in limbo.
 pub(crate) struct Limbo {
@@ -60,6 +65,7 @@ impl Mesh {
                 pauses: BTreeMap::new(),
                 admitted: BTreeMap::new(),
                 refusals: BTreeMap::new(),
+                turns: Turns::new([]),
                 watches: BTreeMap::new(),
                 next: 0,
                 over: false,
@@ -93,7 +99,10 @@ struct Task {
     /// start that admitted it.
     admitted: BTreeMap<usize, (Admitted, Option<wire::Start>)>,
     refusals: BTreeMap<usize, Refused>,
-    /// The watches on the start that admitted this worker, by address.
+    /// The turns of the addresses the start that admitted this worker is
+    /// watched through.
+    turns: Turns,
+    /// The watches on that start, by address.
     watches: BTreeMap<usize, Running<()>>,
     next: u64,
     /// The start cannot go on.
@@ -102,7 +111,8 @@ struct Task {
 
 impl Task {
     async fn run(mut self, mesh: &Arc<Mesh>, mut heard: mpsc::UnboundedReceiver<Heard>) {
-        self.watch_all(mesh);
+        let mut rounds = mesh.leaving.rounds.subscribe();
+        self.watch_anew(mesh);
         loop {
             let woken = mesh.in_group.notified();
             tokio::pin!(woken);
@@ -115,6 +125,7 @@ impl Task {
                 biased;
                 () = woken => {}
                 Some(heard) = heard.recv() => self.take(mesh, heard),
+                Ok(()) = rounds.changed() => self.round(mesh),
             }
         }
     }
@@ -146,8 +157,7 @@ impl Task {
                 self.watches.clear();
                 join::Input::Again(None)
             }
-            // Workers may have come back: those not watched are asked.
-            Heard::Started(..) => return self.watch_all(mesh),
+            Heard::Started(..) => return,
             // A member said that the start that admitted this worker left
             // its view: it joins again, and keeps that start's address,
             // which then only an answer settles.
@@ -155,7 +165,10 @@ impl Task {
                 if self.admitter.1 != Some(start) || self.watches.remove(&at).is_none() {
                     return;
                 }
+                // Without a word, this address is asked again on a later
+                // round.
                 let Answer::Gone = answer else {
+                    self.turns.ended(at);
                     return;
                 };
                 self.watches.clear();
@@ -166,18 +179,35 @@ impl Task {
         self.step(mesh, input);
     }
 
-    /// While this worker waits for its admitter's list, asks every other
-    /// address it joins through to say once the start that admitted it
-    /// leaves the view there; those asked already go on.
-    fn watch_all(&mut self, mesh: &Arc<Mesh>) {
+    /// Watches the start that admitted this worker through each address it
+    /// joins through but that start's, in turns.
+    fn watch_anew(&mut self, mesh: &Arc<Mesh>) {
+        let addrs = self.config.addrs.iter().enumerate();
+        let others = addrs.filter(|(_, addr)| **addr != self.admitter.0);
+        self.turns = Turns::new(others.map(|(at, _)| at).collect::<Vec<_>>());
+        self.watches.clear();
+        self.watch(mesh);
+    }
+
+    /// A membership round: the watches whose turn is over give way, and
+    /// those whose turn came, or that ended without a word, are asked.
+    fn round(&mut self, mesh: &Arc<Mesh>) {
+        for at in self.turns.round() {
+            self.watches.remove(&at);
+        }
+        self.watch(mesh);
+    }
+
+    /// While this worker waits for its admitter's list, asks the addresses
+    /// whose turn it is to say once the start that admitted it leaves the
+    /// view there.
+    fn watch(&mut self, mesh: &Arc<Mesh>) {
         let Some(start) = self.admitter.1.filter(|_| self.join.has_ended()) else {
             return;
         };
-        for (at, addr) in self.config.addrs.iter().enumerate() {
-            if *addr == self.admitter.0 || self.watches.contains_key(&at) {
-                continue;
-            }
-            let (config, heard, addr) = (self.config.clone(), self.heard.clone(), addr.clone());
+        for at in self.turns.ask() {
+            let (config, heard) = (self.config.clone(), self.heard.clone());
+            let addr = self.config.addrs[at].clone();
             let watch = mesh.driver.run(async move {
                 let answer = joining::watch(&config, &addr, start).await;
                 let _ = heard.send(Heard::Watched(at, start, answer));
@@ -341,7 +371,7 @@ impl Task {
         }
         mesh.relist(Some(admitted.members));
         mesh.step_view(view::Input::Join(vec![addr]));
-        self.watch_all(mesh);
+        self.watch_anew(mesh);
     }
 
     /// Nothing is asked any more.

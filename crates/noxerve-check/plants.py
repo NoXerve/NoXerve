@@ -203,9 +203,10 @@ PLANTS |= {
 
 # The runtime (crates/noxerve-runtime/src/): a worker in limbo, admitted
 # and not in the group yet, that admits whoever asks; one that keeps
-# waiting for the start that admitted it once that start is gone; and a
-# catch-up that waits no more for a listed worker that membership declared
-# dead, which may come back with a write. And membership
+# waiting for the start that admitted it once that start is gone, takes no
+# member's word that it is, or asks no member again whose watch ended
+# without one; and a catch-up that waits no more for a listed worker that
+# membership declared dead, which may come back with a write. And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
 PLANTS |= {
@@ -246,6 +247,15 @@ PLANTS |= {
             "                            if pending.remove(&(name.clone(), from))\n"
             f"                                && (_complete || !{on_runtime('drops-lost-lists')})\n"
             "                            {\n",
+        )
+    ],
+    "no-rewatch": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "                    self.turns.ended(at);\n",
+            f"                    if !{on_runtime('no-rewatch')} {{\n"
+            "                        self.turns.ended(at);\n"
+            "                    }\n",
         )
     ],
     "deaf-in-limbo": [
@@ -323,6 +333,9 @@ CHECKS = {
     "sim::tests::catch_up::a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write",
     "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "mesh::leave::tests::a_catch_up_takes_the_keys_of_a_worker_that_lost_its_state_too",
+    "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
     "deaf-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_is_gone_for_good_enters_through_a_member",

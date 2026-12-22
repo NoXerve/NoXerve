@@ -305,3 +305,42 @@ fn a_worker_whose_admitter_is_gone_for_good_enters_through_a_member() {
         });
     }
 }
+
+/// Worker 1 admits worker 2, which joins through member 3 as well; 1
+/// crashes for good before 2 has its group's list, and 3 crashes at once,
+/// so that 2's watch through 3 ends without a word. 3 starts again
+/// through member 5: 2 asks it again on a later round, hears from it that
+/// the start of 1 is gone, and enters the group through 3.
+#[test]
+fn a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 3, (&[1], Founding::Wait), |_, _| {});
+            start_in(g, 5, (&[1], Founding::Wait), |_, _| {});
+            group
+                .until("workers 1, 3 and 5 see each other", || sees(&[1, 3, 5]))
+                .await;
+            start_in(g, 2, (&[1, 3], Founding::Wait), |group, worker| {
+                in_limbo(group, worker);
+                group.crash(1);
+                group.crash(3);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            start_in(g, 3, (&[5], Founding::Wait), |_, _| {});
+            group
+                .until("workers 2, 3 and 5 see each other", || sees(&[2, 3, 5]))
+                .await;
+        });
+    }
+}

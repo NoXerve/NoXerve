@@ -325,7 +325,7 @@ impl Mesh {
             complete: OnceLock::new(),
             in_group: Notify::new(),
             limbo: Mutex::new(None),
-            watches: Mutex::new(BTreeMap::new()),
+            watches: Mutex::default(),
             pool: Mutex::new(BTreeMap::new()),
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
@@ -1132,7 +1132,10 @@ impl Mesh {
                 view::Output::ViewChanged(_) => {}
                 view::Output::Member(event) => {
                     self.hear_of(&event);
-                    self.check_watches();
+                    use noxerve_membership::Event as E;
+                    if let E::Died(id) | E::Left(id) = event {
+                        self.check_watches(Some(id));
+                    }
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
                     }
@@ -1152,7 +1155,7 @@ impl Mesh {
                 view::Output::Event(e) => self.events.emit(e),
                 view::Output::InGroup => {
                     self.in_group.notify_waiters();
-                    self.check_watches();
+                    self.check_watches(None);
                 }
                 view::Output::Round => {
                     self.leaving.rounds.send_modify(|n| *n += 1);

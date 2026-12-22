@@ -85,7 +85,7 @@ async fn a_member_answers_a_watch_once_the_start_is_declared_dead() {
         gone(&asker.sent) == [(5, None)]
     })
     .await;
-    assert!(mesh.watches.lock().unwrap().is_empty());
+    assert!(mesh.watches.lock().unwrap().len() == 0);
     mesh.leave().await;
 }
 
@@ -160,8 +160,42 @@ async fn a_watch_is_dropped_with_its_link() {
     .await;
     drop(tx);
     until("the watch is dropped", || {
-        mesh.watches.lock().unwrap().is_empty()
+        mesh.watches.lock().unwrap().len() == 0
     })
     .await;
+    mesh.leave().await;
+}
+
+/// An event about a worker visits only the watches on its starts: one
+/// about a worker nobody watches visits none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_about_a_worker_nobody_watches_visits_no_watch() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let (watched, other) = (peer(), peer());
+    tell(&mesh, watched, watched, Status::Alive);
+    tell(&mesh, other, other, Status::Alive);
+    let mut askers = Vec::new();
+    for id in 1..=3 {
+        let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), id);
+        tx.send(watch(id, watched, 8 << 32)).unwrap();
+        askers.push((asker, tx));
+    }
+    until("the watches are kept", || {
+        mesh.watches.lock().unwrap().len() == 3
+    })
+    .await;
+    let visits = || mesh.watches.lock().unwrap().visits;
+    let before = visits();
+    tell(&mesh, other, other, Status::Dead);
+    assert_eq!(mesh.hear(other, 9 << 32), Ok(()));
+    assert_eq!(visits(), before);
+    tell(&mesh, watched, watched, Status::Dead);
+    until("the askers hear that the start is gone", || {
+        askers.iter().all(|(asker, _)| gone(&asker.sent).len() == 1)
+    })
+    .await;
+    assert_eq!(visits(), before + 3);
+    assert_eq!(mesh.watches.lock().unwrap().len(), 0);
     mesh.leave().await;
 }

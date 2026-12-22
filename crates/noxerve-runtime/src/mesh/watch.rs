@@ -2,13 +2,105 @@
 //! start that admitted its worker to leave the member's view (protocol.md,
 //! section 9.7). A watch is answered on an event, never on a clock: a
 //! change of the view, a later start heard of, or this worker's own entry
-//! into its group.
+//! into its group. An event about a worker visits only the watches on
+//! that worker's starts.
 
 use super::*;
 
-/// The watches kept, by the worker that asked and the start it watches:
-/// the link it asked on, and its request id.
-pub(super) type Watches = BTreeMap<(WorkerId, wire::Start), (Arc<Link>, u64)>;
+/// A watch kept: the worker that asked, the link it asked on, and its
+/// request id.
+type Kept = (WorkerId, Arc<Link>, u64);
+
+/// The watches kept, by the worker watched, then the start watched and the
+/// worker that asked; and the keys of those asked on each link.
+#[derive(Default)]
+pub(super) struct Watches {
+    by_worker: BTreeMap<WorkerId, BTreeMap<(u64, WorkerId), Kept>>,
+    by_link: BTreeMap<u64, BTreeSet<(WorkerId, u64, WorkerId)>>,
+    /// The watches an event looked at, for the tests.
+    #[cfg(test)]
+    pub(super) visits: usize,
+}
+
+impl Watches {
+    fn insert(&mut self, start: wire::Start, kept: Kept) {
+        let key = (start.incarnation, kept.0);
+        let link = kept.1.id;
+        let watches = self.by_worker.entry(start.worker).or_default();
+        if let Some((_, earlier, _)) = watches.insert(key, kept) {
+            self.unlink(earlier.id, (start.worker, key.0, key.1));
+        }
+        let keys = self.by_link.entry(link).or_default();
+        keys.insert((start.worker, key.0, key.1));
+    }
+
+    fn unlink(&mut self, link: u64, key: (WorkerId, u64, WorkerId)) {
+        if let Some(keys) = self.by_link.get_mut(&link) {
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.by_link.remove(&link);
+            }
+        }
+    }
+
+    /// Takes out the watches on `worker`'s starts that `answer` gives a
+    /// frame for, with that frame.
+    fn answer(
+        &mut self,
+        worker: WorkerId,
+        mut answer: impl FnMut(wire::Start, u64) -> Option<Frame>,
+    ) -> Vec<(Arc<Link>, Frame)> {
+        let Some(watches) = self.by_worker.get_mut(&worker) else {
+            return Vec::new();
+        };
+        let mut answered = Vec::new();
+        let mut unlinked = Vec::new();
+        #[cfg(test)]
+        let mut visits = 0;
+        watches.retain(|&(incarnation, asker), (_, link, id)| {
+            #[cfg(test)]
+            {
+                visits += 1;
+            }
+            let start = wire::Start {
+                worker,
+                incarnation,
+            };
+            let frame = match link.is_closed() {
+                true => None,
+                false => match answer(start, *id) {
+                    Some(frame) => Some(frame),
+                    None => return true,
+                },
+            };
+            unlinked.push((link.id, (worker, incarnation, asker)));
+            answered.extend(frame.map(|f| (link.clone(), f)));
+            false
+        });
+        if watches.is_empty() {
+            self.by_worker.remove(&worker);
+        }
+        for (link, key) in unlinked {
+            self.unlink(link, key);
+        }
+        #[cfg(test)]
+        {
+            self.visits += visits;
+        }
+        answered
+    }
+
+    /// The workers watched.
+    fn watched(&self) -> Vec<WorkerId> {
+        self.by_worker.keys().copied().collect()
+    }
+
+    /// The number of watches kept.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_worker.values().map(BTreeMap::len).sum()
+    }
+}
 
 impl Mesh {
     /// A worker asks on `link` to hear once `watch.start` leaves this
@@ -18,64 +110,73 @@ impl Mesh {
             let why = "it is not of this worker's group".to_string();
             return self.refuse(link, watch.id, RefusedReason::Denied, why);
         }
-        let key = (link.worker, watch.start);
-        let entry = (link.clone(), watch.id);
-        self.watches
-            .lock()
-            .expect("watches lock")
-            .insert(key, entry);
-        self.check_watches();
+        let kept = (link.worker, link.clone(), watch.id);
+        let mut watches = self.watches.lock().expect("watches lock");
+        watches.insert(watch.start, kept);
+        drop(watches);
+        self.check_watches(Some(watch.start.worker));
     }
 
-    /// Answers each watch whose start has left this worker's view, once
-    /// it is in its group; refuses them all once it has left it. Until it
-    /// is in its group, they wait.
-    pub(super) fn check_watches(&self) {
-        let (joined, left) = self
-            .with_membership(|m| (m.is_joined(), m.has_left()))
-            .unwrap_or_default();
+    /// Answers each watch on `worker`'s starts, or on every worker's if
+    /// `None`, whose start has left this worker's view, once it is in its
+    /// group; refuses them once it has left it. Until it is in its group,
+    /// they wait.
+    pub(super) fn check_watches(&self, worker: Option<WorkerId>) {
+        let workers = match worker {
+            Some(worker) => vec![worker],
+            None => self.watches.lock().expect("watches lock").watched(),
+        };
+        // One look at the view, for every worker the event is about.
+        let Some((joined, left, in_view)) = self.with_membership(|m| {
+            let in_view = |w: &WorkerId| m.status(*w).is_some_and(|s| s.in_view());
+            let in_view: BTreeSet<WorkerId> = workers.iter().copied().filter(in_view).collect();
+            (m.is_joined(), m.has_left(), in_view)
+        }) else {
+            return;
+        };
         if !joined && !left {
             return;
         }
+        let mut answered = Vec::new();
         let mut watches = self.watches.lock().expect("watches lock");
-        watches.retain(|&(_, start), (link, id)| {
-            if link.is_closed() {
-                return false;
-            }
-            let frame = match self.gone(start) {
-                _ if left => Frame::Refused(Refused {
-                    id: *id,
-                    reason: RefusedReason::NotAnnounced,
-                    message: "this worker has left its group".into(),
-                    incarnation: None,
-                }),
-                Some(later) => Frame::StartGone(wire::StartGone {
-                    id: *id,
-                    start,
-                    later,
-                }),
-                None => return true,
+        for worker in workers {
+            let gone = |start: wire::Start| match self.starts.passing(worker, start.incarnation) {
+                Some(later) => Some(Some(later)),
+                None => (!in_view.contains(&worker)).then_some(None),
             };
-            let _ = link.post(&frame);
-            false
-        });
-    }
-
-    /// Whether `start` has left this worker's view, and the later start of
-    /// its worker known if one passed it: its worker is not in the view,
-    /// or a later start of it is known.
-    fn gone(&self, start: wire::Start) -> Option<Option<u64>> {
-        if let Some(later) = self.starts.passing(start.worker, start.incarnation) {
-            return Some(Some(later));
+            answered.extend(watches.answer(worker, |start, id| {
+                if left {
+                    return Some(Frame::Refused(Refused {
+                        id,
+                        reason: RefusedReason::NotAnnounced,
+                        message: "this worker has left its group".into(),
+                        incarnation: None,
+                    }));
+                }
+                let later = gone(start)?;
+                Some(Frame::StartGone(wire::StartGone { id, start, later }))
+            }));
         }
-        let in_view = self.with_membership(|m| m.status(start.worker).is_some_and(|s| s.in_view()));
-        (!in_view.unwrap_or(false)).then_some(None)
+        drop(watches);
+        for (link, frame) in answered {
+            let _ = link.post(&frame);
+        }
     }
 
     /// The link closed: the watches asked on it are dropped.
     pub(super) fn drop_watches(&self, link: u64) {
         let mut watches = self.watches.lock().expect("watches lock");
-        watches.retain(|_, (l, _)| l.id != link);
+        let Some(keys) = watches.by_link.remove(&link) else {
+            return;
+        };
+        for (worker, incarnation, asker) in keys {
+            if let Some(kept) = watches.by_worker.get_mut(&worker) {
+                kept.remove(&(incarnation, asker));
+                if kept.is_empty() {
+                    watches.by_worker.remove(&worker);
+                }
+            }
+        }
     }
 }
 
