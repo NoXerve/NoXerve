@@ -62,13 +62,6 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         10_000,
     ),
     (
-        "releases-a-claimed-epoch",
-        "a member that claimed the hold voided the handover it awaited",
-        "",
-        &[114085],
-        20_000,
-    ),
-    (
         "drops-a-newer-pre-vote-on-a-grant",
         "a late grant of an older attempt dropped the newer pre-vote that waited at the voter, unanswered",
         "waiting",

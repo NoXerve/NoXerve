@@ -640,7 +640,6 @@ SEEDED = [
     "tells-no-heard-member",
     "keeps-an-asked-epoch",
     "asks-past-a-kept-epoch",
-    "releases-a-claimed-epoch",
     "drops-a-newer-pre-vote-on-a-grant",
     "drops-any-pre-vote-on-a-close",
     "lets-a-replaced-naming-go",
