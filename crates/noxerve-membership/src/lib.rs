@@ -613,13 +613,16 @@ impl Membership {
         self.members.iter().map(|(&id, r)| member(id, r))
     }
 
-    /// The members that surely lived a moment ago: a fresh heartbeat came
-    /// from each in this round or the one before, and it is in the view and
-    /// not suspected. They are few, however large the view is.
-    pub fn heard_lately(&self) -> impl Iterator<Item = WorkerId> {
+    /// The members that surely lived a moment ago, each with the round its
+    /// last fresh heartbeat came in: this round or the one before, and it
+    /// is in the view and not suspected. They are few, however large the
+    /// view is.
+    pub fn heard_lately(&self) -> impl Iterator<Item = (WorkerId, u64)> {
         let well =
             |id: &WorkerId| (self.members.get(id)).is_some_and(|r| r.status == Status::Alive);
-        self.recent.keys().copied().filter(well)
+        (self.recent.iter())
+            .filter(move |(id, _)| well(id))
+            .map(|(&id, &round)| (id, round))
     }
 
     /// The members of the view that are suspected now, ordered by ID.
