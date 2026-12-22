@@ -477,8 +477,12 @@ fn no_call_fails_when_a_site_is_lost_that_comes_first_for_its_key() {
                 Vec::<&(f64, Result<Value, String>)>::new(),
                 "seed {seed}"
             );
+            // The probe of a lost worker as in the test above, and then the last attempt
+            // waits up to two rounds for news of a worker that lives: one
+            // heard in a round after the call moved on is told when the
+            // next begins.
             let most = waits.iter().copied().fold(0.0, f64::max);
-            assert!(most <= 6.0, "seed {seed}: {most}");
+            assert!(most <= 8.0, "seed {seed}: {most}");
         });
     }
 }

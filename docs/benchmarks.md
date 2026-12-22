@@ -176,9 +176,9 @@ How long a call waits that its worker was lost with, in rounds of membership (1 
 | 3, 30 | the same | below 5 | 6 | 0 |
 | 30 | two machines, the second up to 5 s later | below 5 | 9 | 0 |
 | 3 | two machines, the second up to 5 s later | below 8 | 9 | no last attempt |
-| 30 | five machines at once, those that come first for the key | below 6 | 6 | 0 for 45 calls, 1 for 8, 2 for 5 |
+| 30 | five machines at once, those that come first for the key | below 7 | 8 | 0 for 45 calls, 1 for 8, 2 for 5 |
 
-The limits follow from the probe that finds a lost worker: a call waits for at least one whole round before its worker is probed, the probe takes a round, and its helpers answer after two. If the second worker is lost meanwhile and was the only helper, the probe starts again. The size of the group is in none of them: a member that waits suspects a lost one after 4.4 rounds at most among 3,000. A call that waits a long time for a worker that is well may find its loss up to three rounds later, or a quarter of the rounds it has waited, if that is more.
+The limits follow from the probe that finds a lost worker: a call waits for at least one whole round before its worker is probed, the probe takes a round, and its helpers answer after two. If the second worker is lost meanwhile and was the only helper, the probe starts again. When the next workers in order are lost as well, the last attempt then waits up to two rounds for news of a worker that lives. The size of the group is in none of them: a member that waits suspects a lost one after 4.4 rounds at most among 3,000. A call that waits a long time for a worker that is well may find its loss up to three rounds later, or a quarter of the rounds it has waited, if that is more.
 
 What a loss and a wait cost, at 30 workers:
 
