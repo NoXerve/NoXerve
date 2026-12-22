@@ -252,8 +252,9 @@ pub enum BlobInput {
     Unpin(BlobId, Vec<u8>),
     /// More sources of a blob: [`BlobStore::add_sources`].
     AddSources(BlobId, Vec<WorkerId>),
-    /// A peer asked for an item: [`BlobStore::touch`].
-    Touch(WorkerId, Hash),
+    /// A piece of a peer's answer to a request came:
+    /// [`BlobStore::touch`].
+    Touch(WorkerId, Hash, u64),
     /// A stored item turned out lost or corrupt: [`BlobStore::lost`].
     Lost(Hash),
     /// Collect what no pin keeps: [`BlobStore::collect`].
@@ -314,8 +315,8 @@ impl<S: Storage> Machine for BlobStore<S> {
                 self.add_sources(blob, &sources);
                 Vec::new()
             }
-            BlobInput::Touch(from, hash) => {
-                self.touch(from, &hash);
+            BlobInput::Touch(from, hash, request) => {
+                self.touch(from, &hash, request);
                 Vec::new()
             }
             BlobInput::Lost(hash) => {

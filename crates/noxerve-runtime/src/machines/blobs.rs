@@ -3,8 +3,9 @@
 //! It wraps the blob store of `noxerve-replication`, which decides what to
 //! pull from whom, and keeps what a worker adds to it: the pins this worker
 //! made for its holders and where they went, the repair of the replica sets
-//! as the view changes, the items that arrive in pieces, the reads that
-//! keep a blob here, and when to collect.
+//! as the view changes, the writes that wait for their replica sets to
+//! confirm, the items that arrive in pieces, the reads that keep a blob
+//! here, and when to collect.
 //!
 //! It holds no item: it knows which ones are stored, and the driver stores,
 //! reads, checks and removes them. The outputs of one input come in the
@@ -22,8 +23,8 @@ use std::time::Duration;
 use noxerve_machine::Machine;
 use noxerve_placement::{View, WorkerId, place};
 use noxerve_replication::blob::{
-    BlobEvent, BlobId, BlobMessage, BlobOutput, BlobStore, Checked, Hash, ItemState, Manifest,
-    PinNumber, Pinner, Storage,
+    BlobEvent, BlobId, BlobMessage, BlobOutput, BlobStore, Checked, Hash, ItemState,
+    MISSING_SOURCES, Manifest, PinNumber, Pinner, Storage,
 };
 
 mod events;
@@ -118,8 +119,18 @@ struct Assembly {
     size: u64,
     got: u64,
     pieces: Vec<Vec<u8>>,
-    /// The object's tick at which the last piece arrived.
-    last: u64,
+}
+
+/// A write that waits for its replica set to confirm its pin.
+#[derive(Clone, Debug)]
+struct Placing {
+    blob: BlobId,
+    holder: Vec<u8>,
+    /// The members of the set the write began with that are still in the
+    /// set, and neither confirmed nor were lost.
+    waiting: BTreeSet<WorkerId>,
+    /// Whether one of them confirmed.
+    confirmed: bool,
 }
 
 /// What an input led to, until it is given in order.
@@ -144,8 +155,10 @@ pub(crate) struct Blobs {
     count: u64,
     /// Reads in progress, by blob.
     reads: BTreeMap<BlobId, usize>,
-    /// Items arriving, by sender and hash.
-    arriving: BTreeMap<(WorkerId, Hash), Assembly>,
+    /// Items arriving, by sender, hash and request.
+    arriving: BTreeMap<(WorkerId, Hash, u64), Assembly>,
+    /// Writes waiting for their replica sets, by number.
+    placing: BTreeMap<u64, Placing>,
     /// The blobs whose pins stable storage holds.
     recorded: BTreeSet<BlobId>,
     /// The blobs whose pins or manifest it failed to take.
@@ -224,6 +237,7 @@ impl Blobs {
             count: 0,
             reads: BTreeMap::new(),
             arriving: BTreeMap::new(),
+            placing: BTreeMap::new(),
             recorded,
             unsaved: BTreeSet::new(),
             unwanted: BTreeSet::new(),
@@ -247,6 +261,48 @@ impl Blobs {
     /// Whether a collection has more to remove.
     pub(crate) fn is_collecting(&self) -> bool {
         self.store.collecting() || !self.unwanted.is_empty()
+    }
+
+    /// Whether write `write` is placed: `None` while a member of its
+    /// replica set has neither confirmed its pin nor been lost; then
+    /// whether any other worker confirmed it.
+    pub(crate) fn placed(&self, write: u64) -> Option<bool> {
+        let p = self.placing.get(&write)?;
+        p.waiting.is_empty().then_some(p.confirmed)
+    }
+
+    /// The members a `missing` answer for `hash` names: the sources and
+    /// pinners of the blobs here that use it.
+    pub(crate) fn named(&self, hash: &Hash) -> Vec<WorkerId> {
+        self.store.named(hash, |w| self.view.contains(w))
+    }
+
+    /// Takes in that member `by` confirmed a pin, or was lost: a write
+    /// that waited only for it is placed.
+    fn placing(&mut self, by: WorkerId, pin: Option<(BlobId, &[u8])>, acts: &mut Acts) {
+        let mut placed = false;
+        for p in self.placing.values_mut() {
+            let ours = pin.is_none_or(|(blob, holder)| p.blob == blob && p.holder == holder);
+            if ours && p.waiting.remove(&by) {
+                p.confirmed |= pin.is_some();
+                placed |= p.waiting.is_empty();
+            }
+        }
+        if placed {
+            acts.rest.push(Output::Changed);
+        }
+    }
+
+    /// Member `by` answered the pin of `blob` with `missing`: it declares
+    /// no such `blob` object, and a write that waits for it counts it lost.
+    fn unpinnable(&mut self, by: WorkerId, blob: BlobId, acts: &mut Acts) {
+        let mut placed = false;
+        for p in self.placing.values_mut().filter(|p| p.blob == blob) {
+            placed |= p.waiting.remove(&by) && p.waiting.is_empty();
+        }
+        if placed {
+            acts.rest.push(Output::Changed);
+        }
     }
 
     /// The replica set of `id` in the current view.
@@ -298,6 +354,10 @@ impl Blobs {
             match o {
                 BlobOutput::Send(to, message) => acts.rest.push(Output::Send(to, message)),
                 BlobOutput::Event(BlobEvent::Complete(_)) => acts.rest.push(Output::Changed),
+                BlobOutput::Event(BlobEvent::Unavailable(hash)) => {
+                    let after = self.store.reported(&hash);
+                    acts.rest.push(Output::Unavailable(hash, after));
+                }
                 BlobOutput::Event(BlobEvent::Corrupt { from, .. }) => {
                     acts.rest.push(Output::Corrupt(from));
                 }
@@ -324,6 +384,7 @@ impl Blobs {
                     }
                     if !m.unpinning() && number == m.number {
                         m.confirmed.insert(by);
+                        self.placing(by, Some((blob, &holder)), acts);
                     } else {
                         m.confirmed.remove(&by);
                     }
@@ -374,14 +435,16 @@ impl Blobs {
             self.sets.insert(id, set);
         }
         for id in mine {
-            self.repair_blob(id, acts);
+            self.repair_blob(id, None, acts);
         }
         for id in kept {
             self.store.add_sources(id, &self.sets[&id]);
         }
     }
 
-    fn repair_blob(&mut self, id: BlobId, acts: &mut Acts) {
+    /// Sends the pins of `id` that a member of its set has not confirmed,
+    /// and its unpins that are not confirmed: to `only`, if given.
+    fn repair_blob(&mut self, id: BlobId, only: Option<WorkerId>, acts: &mut Acts) {
         let me = self.settings.me;
         let set = self.replica_set(id);
         let pins = || {
@@ -409,7 +472,8 @@ impl Blobs {
             .take_while(|((b, _), _)| *b == id);
         for ((_, holder), m) in pins {
             if m.unpinning() {
-                let targets = m.sent.iter().filter(|(w, _)| self.view.contains(**w));
+                let targets = (m.sent.iter())
+                    .filter(|(w, _)| self.view.contains(**w) && only.is_none_or(|o| o == **w));
                 for (&to, &number) in targets {
                     acts.rest.push(Output::Send(
                         to,
@@ -422,7 +486,7 @@ impl Blobs {
                 }
             } else {
                 for &to in &set {
-                    if to == me || m.confirmed.contains(&to) {
+                    if to == me || m.confirmed.contains(&to) || only.is_some_and(|o| o != to) {
                         continue;
                     }
                     if m.sent.insert(to, m.number) != Some(m.number) {
@@ -471,7 +535,7 @@ impl Blobs {
         acts.persist.insert(blob);
         let out = self.store.poll();
         self.store_outputs(out, acts);
-        self.repair_blob(blob, acts);
+        self.repair_blob(blob, None, acts);
     }
 
     /// Takes back a reason to pin `blob` for `holder`, as `drop` notes, and
@@ -496,12 +560,53 @@ impl Blobs {
         }
         self.store.unpin(blob, &key.1);
         acts.persist.insert(blob);
-        self.repair_blob(blob, acts);
+        self.repair_blob(blob, None, acts);
     }
 
-    fn unreachable(&mut self, workers: impl IntoIterator<Item = WorkerId>, acts: &mut Acts) {
+    /// The pins and unpins sent to `to` that it has not confirmed may not
+    /// have reached it: a link to it closed, or membership began to
+    /// suspect it. They are sent again, as requests for items are.
+    fn resend_pins(&mut self, to: WorkerId, acts: &mut Acts) {
+        let unconfirmed = |m: &Mine| m.sent.contains_key(&to) && !m.confirmed.contains(&to);
+        let blobs: BTreeSet<BlobId> = (self.mine.iter())
+            .filter(|(_, m)| unconfirmed(m))
+            .map(|((id, _), _)| *id)
+            .collect();
+        for id in blobs {
+            self.repair_blob(id, Some(to), acts);
+        }
+    }
+
+    /// The replica sets changed: a write no longer waits for a member that
+    /// left the set of its blob. A member that joined the set is pinned by
+    /// the repair, but the write does not wait for it.
+    fn regroup(&mut self, acts: &mut Acts) {
+        let sets: Vec<(u64, Vec<WorkerId>)> = (self.placing.iter())
+            .map(|(&write, p)| (write, self.replica_set(p.blob)))
+            .collect();
+        let mut placed = false;
+        for (write, set) in sets {
+            let Some(p) = self.placing.get_mut(&write) else {
+                continue;
+            };
+            let waited = !p.waiting.is_empty();
+            p.waiting.retain(|w| set.contains(w));
+            placed |= waited && p.waiting.is_empty();
+        }
+        if placed {
+            acts.rest.push(Output::Changed);
+        }
+    }
+
+    /// Members lost: a request or a pin could not be sent to them, or, if
+    /// `gone`, membership declared them dead or gone.
+    fn unreachable(&mut self, workers: Vec<WorkerId>, gone: bool, acts: &mut Acts) {
         for w in workers {
-            let out = self.store.unreachable(w);
+            self.placing(w, None, acts);
+            let out = match gone {
+                true => self.store.gone(w),
+                false => self.store.unreachable(w),
+            };
             self.store_outputs(out, acts);
         }
     }
@@ -524,9 +629,10 @@ impl Blobs {
             m.confirmed.clear();
         }
         self.repair(acts);
+        self.regroup(acts);
         let out = self.store.view_changed();
         self.store_outputs(out, acts);
-        self.unreachable(left, acts);
+        self.unreachable(left, true, acts);
     }
 
     fn tick(&mut self, acts: &mut Acts) {
@@ -534,9 +640,13 @@ impl Blobs {
         self.store_outputs(out, acts);
         let now = self.store.ticks();
         let config = self.settings.config;
-        let stale = config.timeout_ticks.saturating_mul(2);
-        self.arriving
-            .retain(|_, a| now.saturating_sub(a.last) < stale);
+        // An item arrives only while the request for it is out to its
+        // sender: the rest of one moved on is dropped.
+        let store = &self.store;
+        self.arriving.retain(|(from, hash, request), _| {
+            matches!(store.item(hash), ItemState::Fetching { from: f, request: r, .. }
+                if (f, r) == (*from, *request))
+        });
         if now >= self.repaired + REPAIR_TICKS {
             self.repair(acts);
         }
@@ -545,25 +655,30 @@ impl Blobs {
         }
     }
 
-    /// Takes in a piece of an item this worker asked `from` for. Pieces
-    /// come in order; anything else drops what arrived of the item.
+    /// Takes in a piece of the answer of `from` to request `request` for
+    /// `hash`. The pieces of each answer are kept apart, and only those of
+    /// the request out are kept. They come in order on one link: an answer
+    /// that does not, or is larger than an item may be, fails its check.
     fn piece(
         &mut self,
-        from: WorkerId,
-        hash: Hash,
+        (from, hash, request): (WorkerId, Hash, u64),
         (offset, size): (u64, u64),
         data: Vec<u8>,
         acts: &mut Acts,
     ) {
-        let key = (from, hash);
-        let now = self.store.ticks();
+        let key = (from, hash, request);
+        let asked = matches!(
+            self.store.item(&hash),
+            ItemState::Fetching { from: f, request: r, .. } if (f, r) == (from, request)
+        );
         if offset == 0 {
-            let asked = matches!(
-                self.store.item(&hash),
-                ItemState::Fetching { from: f, .. } if f == from
-            );
             self.arriving.remove(&key);
-            if !asked || size > MAX_ITEM as u64 {
+            if !asked {
+                return;
+            }
+            if size > MAX_ITEM as u64 {
+                let out = self.store.checked(from, hash, request, Checked::Corrupt);
+                self.store_outputs(out, acts);
                 return;
             }
             self.arriving.insert(
@@ -572,7 +687,6 @@ impl Blobs {
                     size,
                     got: 0,
                     pieces: Vec::new(),
-                    last: now,
                 },
             );
         }
@@ -582,23 +696,34 @@ impl Blobs {
         let got = a.got + data.len() as u64;
         if a.got != offset || a.size != size || got > size {
             self.arriving.remove(&key);
+            if asked {
+                let out = self.store.checked(from, hash, request, Checked::Corrupt);
+                self.store_outputs(out, acts);
+            }
             return;
         }
         a.got = got;
         a.pieces.push(data);
-        a.last = now;
-        self.store.touch(from, &hash);
+        self.store.touch(from, &hash, request);
         if got == size
             && let Some(a) = self.arriving.remove(&key)
         {
-            acts.rest.push(Output::Arrived(from, hash, a.pieces));
+            acts.rest
+                .push(Output::Arrived(from, hash, request, a.pieces));
         }
     }
 
     fn act(&mut self, input: Input, acts: &mut Acts) {
         match input {
             Input::View(members) => self.view_changed(members, acts),
-            Input::Unreachable(workers) => self.unreachable(workers, acts),
+            Input::Unreachable(workers) => self.unreachable(workers, false, acts),
+            Input::Closed(workers) => {
+                for w in workers {
+                    let out = self.store.resend(w);
+                    self.store_outputs(out, acts);
+                    self.resend_pins(w, acts);
+                }
+            }
             Input::Tick => self.tick(acts),
             Input::Continue => {
                 let out = self.store.poll();
@@ -637,10 +762,23 @@ impl Blobs {
                 manifest,
                 holder,
             } => {
+                let blob = manifest.id();
                 let writes = |m: &mut Mine| {
                     m.writes.insert(write);
                 };
-                self.pin(manifest.id(), Some(manifest), holder, writes, acts);
+                self.pin(blob, Some(manifest), holder.clone(), writes, acts);
+                let me = self.settings.me;
+                let set = self.replica_set(blob).into_iter().filter(|&w| w != me);
+                let placing = Placing {
+                    blob,
+                    holder,
+                    waiting: set.collect(),
+                    confirmed: false,
+                };
+                if placing.waiting.is_empty() {
+                    acts.rest.push(Output::Changed);
+                }
+                self.placing.insert(write, placing);
             }
             Input::WriteOver {
                 write,
@@ -648,6 +786,7 @@ impl Blobs {
                 holder,
                 stored,
             } => {
+                self.placing.remove(&write);
                 let whole = stored && self.store.is_settled(blob);
                 let over = |m: &mut Mine| {
                     m.writes.remove(&write);
@@ -669,6 +808,11 @@ impl Blobs {
                 let out = self.store.poll();
                 self.store_outputs(out, acts);
             }
+            Input::Wait(hash) => {
+                self.store.renew(&hash);
+                let out = self.store.poll();
+                self.store_outputs(out, acts);
+            }
             Input::ReadOver(blob) => {
                 if let Some(count) = self.reads.get_mut(&blob) {
                     *count -= 1;
@@ -678,9 +822,25 @@ impl Blobs {
                     }
                 }
             }
-            Input::Receive(from, message) => {
+            Input::Receive(from, mut message) => {
                 if let BlobMessage::Pin { blob, .. } | BlobMessage::Unpin { blob, .. } = &message {
                     acts.persist.insert(*blob);
+                }
+                // The names outside the view are dropped, then the first
+                // that a `missing` may name are kept.
+                if let BlobMessage::Missing {
+                    hash,
+                    request,
+                    sources,
+                } = &mut message
+                {
+                    sources.retain(|&w| self.view.contains(w));
+                    sources.truncate(MISSING_SOURCES);
+                    // A worker without this blob object answers a pin so,
+                    // with request 0; any other answers a `get`.
+                    if *request == 0 {
+                        self.unpinnable(from, BlobId(*hash), acts);
+                    }
                 }
                 let out = self.store.handle(from, message);
                 self.store_outputs(out, acts);
@@ -688,20 +848,25 @@ impl Blobs {
             Input::Piece {
                 from,
                 hash,
+                request,
                 offset,
                 size,
                 data,
-            } => self.piece(from, hash, (offset, size), data, acts),
-            Input::Checked(from, hash, item) => {
+            } => self.piece((from, hash, request), (offset, size), data, acts),
+            Input::Checked(from, hash, request, item) => {
                 if item != Checked::Corrupt {
                     self.store.storage_mut().present.insert(hash);
                     if self.store.is_unused(&hash) {
                         self.unwanted.insert(hash);
                     }
                 }
-                let out = self.store.checked(from, hash, item);
+                let out = self.store.checked(from, hash, request, item);
                 self.store_outputs(out, acts);
                 acts.rest.push(Output::Changed);
+            }
+            Input::Unkept(from, hash, request) => {
+                let out = self.store.unkept(from, hash, request);
+                self.store_outputs(out, acts);
             }
             Input::Lost(hash) => {
                 if self.store.storage().contains(&hash) {
