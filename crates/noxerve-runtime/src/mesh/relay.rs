@@ -9,9 +9,10 @@
 //! [`UNLINKED_ROUNDS`](crate::machines::links::UNLINKED_ROUNDS) membership
 //! rounds, or until a direct link to it opens: the worker reaches it
 //! through relays meanwhile, and does not dial it as a relay. Each worker
-//! advertises, in its membership metadata (`via`), up to [`VIA_COUNT`]
-//! members that hold a direct link to it: a few worker ids, whatever the
-//! size of the group.
+//! advertises, in its membership metadata (`via`), up to
+//! [`relays::VIA_COUNT`] members that hold a direct link to it, or up to
+//! [`relays::VIA_ALONE`] if it dialled every one of those links: a few
+//! worker ids, whatever the size of the group.
 //!
 //! **Path choice.** [`noxerve_placement::relays::order`] ranks the
 //! candidate relays for a destination from the `via` lists and this
@@ -64,7 +65,7 @@ use std::sync::Weak;
 
 use async_trait::async_trait;
 use noxerve_net::{Carrier, RelaySession};
-use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES, VIA_COUNT};
+use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES};
 
 use super::*;
 use crate::wire::{
@@ -1383,7 +1384,7 @@ impl Mesh {
     }
 
     /// Recomputes the `via` list, and announces it when it changed: up to
-    /// [`VIA_COUNT`] members with a direct link to this worker, chosen by a
+    /// [`relays::VIA_COUNT`] members with a direct link to this worker, chosen by a
     /// rendezvous score keyed by this worker; up to [`relays::VIA_ALONE`]
     /// if this worker dialled every one of those links.
     pub(super) fn refresh_via(self: &Arc<Self>) {
