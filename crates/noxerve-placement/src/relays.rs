@@ -26,9 +26,12 @@
 //! the listed paths come first. Classes 2 and 3 need a second relay, and
 //! come apart only when the path may still pass through two; for the last
 //! relay, the members the worker holds a link to come as one class after
-//! the first. The order is a function of the records and of the worker's
-//! own links: whom class 3 puts first is fixed by them, and a relay that
-//! fails is unlinked, so the next attempt moves on.
+//! the first. If `t` lists more members than [`VIA_COUNT`], the list is
+//! all of its links, and the last relay tries only the members on it,
+//! those it holds a link to first: its other links cannot lead to `t`.
+//! The order is a function of the records and of the worker's own links:
+//! whom class 3 puts first is fixed by them, and a relay that fails is
+//! unlinked or marked, so the next attempt moves on.
 //!
 //! **What it promises.** With current records, when a listed path exists,
 //! the first stream the worker opens goes along one, each relay taking the
@@ -122,6 +125,15 @@ pub fn order(
     };
     let linked = |w: &WorkerId| links.linked(*w);
     let unlinked = |w: &WorkerId| links.unlinked(*w);
+    let ranked = |classes: Vec<Vec<WorkerId>>| {
+        let ranked = classes.into_iter().flat_map(rank);
+        ranked
+            .map(|worker| Candidate {
+                worker,
+                dial: !links.linked(worker),
+            })
+            .collect::<Vec<_>>()
+    };
 
     let to_dial: Vec<WorkerId> = (listed.iter().copied())
         .filter(|w| !linked(w) && !unlinked(w))
@@ -131,6 +143,14 @@ pub fn order(
         .filter(|&w| !left_out(w) && !listed.contains(&w))
         .collect();
     let held: Vec<WorkerId> = others.iter().copied().filter(linked).collect();
+    // A list longer than a member lists of links it accepted is all of
+    // its links: only the members on it can link to it.
+    let complete = links.via(to).len() > VIA_COUNT;
+    if relays < 2 && complete {
+        // The last relay: only a member `to` lists can pass it on.
+        classes.push(to_dial);
+        return ranked(classes);
+    }
     if relays >= 2 {
         // Members that list a member `to` lists, or that one lists.
         let near: BTreeSet<WorkerId> = listed.iter().flat_map(|&d| links.via(d)).collect();
@@ -149,14 +169,7 @@ pub fn order(
             .collect(),
     );
 
-    let mut ranked = Vec::new();
-    for class in classes {
-        ranked.extend(rank(class).into_iter().map(|worker| Candidate {
-            worker,
-            dial: !links.linked(worker),
-        }));
-    }
-    ranked
+    ranked(classes)
 }
 
 #[cfg(test)]

@@ -1954,7 +1954,7 @@ Credit is counted in bytes per stream, so a stream never waits for another strea
 4. the other workers that `d` lists;
 5. the rest of its view.
 
-Classes 1 to 3 need no dial and come before every class that does; among them the listed paths come first. Classes 2 and 3 come apart only while the stream may still pass through two relays; for the last relay, the workers it holds a link to come as one class after the first. Each class is ranked by
+Classes 1 to 3 need no dial and come before every class that does; among them the listed paths come first. Classes 2 and 3 come apart only while the stream may still pass through two relays; for the last relay, the workers it holds a link to come as one class after the first. If `d` lists more than three workers in `via`, the list is all of its direct links, and for the last relay the candidates are only the workers on it: classes 1 and 4. Each class is ranked by
 
 ```text
 place(salt, class, service_id || "/relay", u64be(d), len(class))

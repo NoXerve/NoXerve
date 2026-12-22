@@ -229,6 +229,13 @@ PLANTS |= {
             f"|| (!{on('no-mark')} && links.no_path(w, to))",
         )
     ],
+    "complete-list-ignored": [
+        (
+            PLACEMENT + "relays.rs",
+            "let complete = links.via(to).len() > VIA_COUNT;",
+            f"let complete = links.via(to).len() > VIA_COUNT && !{on('complete-list-ignored')};",
+        )
+    ],
     "lists-a-subset": [
         (
             PLACEMENT + "relays.rs",
@@ -269,8 +276,10 @@ CHECKS = {
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
-    "dial-before-held": RELAYS.format("dials made while a link the worker holds was untried"),
+    "dial-before-held": RELAYS.format("dials made while a held link that can still lead to the end was untried"),
     "no-mark": RELAYS.format("over links they hold .* that 3 attempts miss"),
+    "complete-list-ignored": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::the_last_relay_tries_only_the_members_of_a_complete_list -- --exact",
     "lists-a-subset": RELAYS.format("over links they hold .* that 3 attempts miss"),
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",

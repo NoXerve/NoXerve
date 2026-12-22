@@ -364,7 +364,7 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
     let attempts = (current.attempts + stale.attempts).max(1) as f64;
     add(
         r,
-        "dials made while a link the worker holds was untried".into(),
+        "dials made while a held link that can still lead to the end was untried".into(),
         (current.early + stale.early) as f64,
         Limit::AtMost(0.0),
     );

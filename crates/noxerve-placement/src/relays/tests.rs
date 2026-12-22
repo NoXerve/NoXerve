@@ -310,6 +310,34 @@ fn the_order_that_dials_first_is_found() {
     assert!(broken.contains("Hangs"), "{broken}");
 }
 
+/// A list longer than [`VIA_COUNT`] is all the links of its member: the
+/// last relay tries only the members on it, those it holds a link to
+/// first, and none of its other links; a shorter list leaves them in.
+#[test]
+fn the_last_relay_tries_only_the_members_of_a_complete_list() {
+    // `t` (9) links to 1 to 4 only; the relay `x` (0) links to 2 and to
+    // 5 to 8, which do not link to `t`.
+    let mut edges: Vec<(WorkerId, WorkerId)> = (1..=4).map(|d| (d, 9)).collect();
+    edges.extend([(0, 2), (0, 5), (0, 6), (0, 7), (0, 8)]);
+    let mut g = Graph::new(10, edges);
+    g.via.insert(9, vec![1, 2, 3, 4]);
+    let ranked = by_order(&g, 0, 9, &[], 1);
+    let workers: BTreeSet<WorkerId> = ranked.iter().map(|c| c.worker).collect();
+    assert_eq!(workers, BTreeSet::from([1, 2, 3, 4]), "{ranked:?}");
+    assert_eq!(
+        ranked[0],
+        Candidate {
+            worker: 2,
+            dial: false
+        }
+    );
+    assert!(ranked[1..].iter().all(|c| c.dial));
+    // With three listed, the list may leave links out.
+    g.via.insert(9, vec![1, 2, 3]);
+    let ranked = by_order(&g, 0, 9, &[], 1);
+    assert!(ranked.iter().any(|c| c.worker == 5), "{ranked:?}");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
