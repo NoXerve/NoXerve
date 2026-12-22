@@ -323,6 +323,6 @@ fn blob(message: &BlobMessage) -> &'static str {
         BlobMessage::Pinned { .. } | BlobMessage::Unpinned { .. } => "pinned",
         BlobMessage::Get { .. } => "get",
         BlobMessage::Item { .. } => "item",
-        BlobMessage::Missing(_) => "missing",
+        BlobMessage::Missing { .. } => "missing",
     }
 }

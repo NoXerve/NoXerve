@@ -1742,10 +1742,7 @@ mod tests {
         forbid_direct(ka.peer_id(), kc.peer_id());
         // B relays but keeps no blobs: whatever C reads comes from A,
         // through B.
-        let opts = crate::BlobOptions::new()
-            .replicas(1)
-            .chunk_size(256 << 10)
-            .timeout(Duration::from_millis(500));
+        let opts = crate::BlobOptions::new().replicas(1).chunk_size(256 << 10);
         let start = async |key: PeerKey, join: Option<&Worker>, blobs: bool| {
             let mut builder = Worker::builder("org.test.relay").admit_any().key(key);
             if blobs {
@@ -1765,7 +1762,7 @@ mod tests {
         })
         .await;
         let d: Vec<u8> = (0..(3 << 20) + 7).map(|i| (i * 7 % 251) as u8).collect();
-        let id = a.blob("files").unwrap().put(&d).await.unwrap();
+        let id = a.blob("files").unwrap().put(&d).await.unwrap().id();
         let got = c
             .blob("files")
             .unwrap()
