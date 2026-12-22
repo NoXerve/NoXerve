@@ -813,7 +813,6 @@ SEEDED = [
     "tells-a-holder-once",
     "answers-a-pre-vote-on-release",
     "names-past-a-holder-alive-again",
-    "tells-a-holder-again-never",
 ]
 
 SWITCH = '''

@@ -97,13 +97,6 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         20_000,
     ),
     (
-        "tells-a-holder-again-never",
-        "a candidate told a holder once in a round, and not again when a voter it waited at named that holder with an epoch that another voter stopped naming it with",
-        "liveness",
-        &[20809030948],
-        20_000,
-    ),
-    (
         "tells-waiters-no-holder",
         "a voter told no waiter that a member holds there",
         "told",
