@@ -391,10 +391,23 @@ PLANTS = {
     "grants-past-a-naming": [
         (
             HOLD,
-            "                } else if let Some(holder) = self.named_before(from)\n                    && self.check(from, version).is_ok()",
-            "                } else if let Some(holder) = self.named_before(from)\n"
-            f"                    && !{on('grants-past-a-naming')}\n"
-            "                    && self.check(from, version).is_ok()",
+            "        if let Some(holder) = self.named_before(from)\n            && self.check(from, version).is_ok()",
+            "        if let Some(holder) = self.named_before(from)\n"
+            f"            && !{on('grants-past-a-naming')}\n"
+            "            && self.check(from, version).is_ok()",
+        )
+    ],
+    "confirms-past-a-naming": [
+        (
+            HOLD,
+            "                    // over a link that closed, would hold it again.\n"
+            "                    self.grant_unless_named(from, round, token, version)",
+            "                    // over a link that closed, would hold it again.\n"
+            f"                    if {on('confirms-past-a-naming')} {{\n"
+            "                        self.grant(from, round, token, version)\n"
+            "                    } else {\n"
+            "                        self.grant_unless_named(from, round, token, version)\n"
+            "                    }",
         )
     ],
     "answers-a-pre-vote-on-release": [
@@ -658,6 +671,7 @@ TESTS = {
     "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
     "retries-at-once": "hold::tests::told::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "grants-past-a-naming": "hold::tests::told::a_voter_that_names_a_member_grants_only_that_one",
+    "confirms-past-a-naming": "hold::tests::told::a_voter_that_names_a_member_takes_no_confirm_of_another_as_a_grant",
     "names-past-a-holder-alive-again": "hold::tests::told::a_holder_taken_for_dead_by_mistake_holds_again_for_the_waiters",
     "answers-a-pre-vote-on-release": "hold::tests::told::a_holder_that_asks_again_before_its_release_comes_stays_named",
     "keeps-a-naming-past-its-release": "hold::tests::told::a_release_ends_the_naming_of_an_older_pre_vote_of_its_member",

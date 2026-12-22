@@ -73,6 +73,38 @@ fn a_voter_that_names_a_member_grants_only_that_one() {
     assert!(matches!(reply, HoldReply::Granted { .. }), "{reply:?}");
 }
 
+/// A voter that names 10 takes no confirm of 20 as a grant, as it takes
+/// no grant of 20: here a confirm of the epoch 20 held elsewhere comes
+/// late, over a link that closed, after 20 released that epoch here, which
+/// the voter took without storing it. Granted, 20 would hold that epoch
+/// here again after it let it go.
+#[test]
+fn a_voter_that_names_a_member_takes_no_confirm_of_another_as_a_grant() {
+    let mut v = held(None);
+    ask(&mut v, &[20]);
+    v.verdict(9, Verdict::Dead);
+    assert_eq!(v.due().map(|(w, _)| w), Some(20), "20 named");
+    ask(&mut v, &[10]);
+    assert_eq!(v.named(), Some(10), "10 ranks before it");
+    let release = HoldRequest::Release {
+        round: r(4),
+        token: token(2),
+        successor: None,
+        version: 0,
+        waits: false,
+    };
+    let reply = v.handle(20, &release);
+    assert!(matches!(reply, HoldReply::Released { .. }), "{reply:?}");
+    let confirm = HoldRequest::Confirm {
+        round: r(3),
+        token: token(2),
+        version: 0,
+    };
+    let reply = v.handle(20, &confirm);
+    assert_eq!(refusal(&reply), Some(Refusal::Named { holder: 10 }));
+    assert_eq!(v.holding(), None);
+}
+
 /// 20 counted the yeses of voters 1 and 2, but they named 10, which
 /// ranks before it, meanwhile: they refuse its grant naming 10. 20 makes
 /// way: it releases its epoch only where it may be stored, its pre-votes

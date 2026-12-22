@@ -711,6 +711,32 @@ impl HoldVoter {
 
     /// The decision on a grant of `token` to `from`, which the voter has not
     /// granted before.
+    /// The decision on a grant of a token this voter has not granted: a
+    /// voter that names a better-ranked member grants only that one, as a
+    /// yes it gave before binds nobody, and the member it refuses makes
+    /// way; otherwise [`grant`](Self::grant).
+    fn grant_unless_named(
+        &self,
+        from: WorkerId,
+        round: RoundId,
+        token: Stamp,
+        version: u64,
+    ) -> Vote {
+        if let Some(holder) = self.named_before(from)
+            && self.check(from, version).is_ok()
+        {
+            return Vote {
+                reply: HoldReply::Refused {
+                    round,
+                    refusal: Refusal::Named { holder },
+                    highest: self.durable.highest,
+                },
+                store: None,
+            };
+        }
+        self.grant(from, round, token, version)
+    }
+
     fn grant(&self, from: WorkerId, round: RoundId, token: Stamp, version: u64) -> Vote {
         let d = self.durable;
         let refused = |refusal| Vote {
@@ -836,22 +862,8 @@ impl HoldVoter {
                 if self.of_record(from, round, token) {
                     // A copy of a grant already given.
                     self.again(from, round, token, version)
-                } else if let Some(holder) = self.named_before(from)
-                    && self.check(from, version).is_ok()
-                {
-                    // A voter that names a better-ranked member grants
-                    // only that one: a yes it gave before binds nobody,
-                    // and the one it lost makes way.
-                    Vote {
-                        reply: HoldReply::Refused {
-                            round,
-                            refusal: Refusal::Named { holder },
-                            highest: d.highest,
-                        },
-                        store: None,
-                    }
                 } else {
-                    self.grant(from, round, token, version)
+                    self.grant_unless_named(from, round, token, version)
                 }
             }
             HoldRequest::Confirm {
@@ -864,8 +876,10 @@ impl HoldVoter {
                 } else if token > d.highest {
                     // A grant that a majority gave without this voter: the
                     // confirm asks for it, under the same checks as a grant
-                    // that arrives late.
-                    self.grant(from, round, token, version)
+                    // that arrives late, the naming's included. One that
+                    // comes after the member released that epoch here,
+                    // over a link that closed, would hold it again.
+                    self.grant_unless_named(from, round, token, version)
                 } else {
                     Vote {
                         reply: HoldReply::Refused {
