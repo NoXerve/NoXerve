@@ -50,11 +50,9 @@ const fn asked_after(n: usize) -> u32 {
 }
 const AFTER: &str = "once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers";
 const RACED: &str = "the successor, whose pre-vote waits at the voters, is answered when they vote for its handover, and asks for that epoch itself while the take-over is on its way";
-const REANNOUNCED: &str = "the holder announces again on every link that opens (#126 stage C: announce again only to a worker whose link closed before the earlier announcement was sent)";
 // Before stage B of #126 a lost holder was replaced out of order in 0.33 to
 // 1.0 of the draws (crash and power loss, 30 to 1,000 workers); this one
 // draw is what is left.
-const LEARNED: &str = "the next in order learns of the power loss after another candidate, which the voters that know of it grant as nobody better asks, and which then makes way to the next: 30 workers, seed 5, draw 3, 66 frames asked after the loss was known (#178: the voters get the successor's waiting pre-vote as the event to wait for)";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
@@ -86,7 +84,7 @@ const PROMISES: &[Promise] = &[
     (MAP_WRITE, "rounds", COPIES, "three replicas get it at once; from then on those that have it double", None),
     (MAP_WRITE, "bytes for each byte delivered", AtMost(2), "a repair sends what is missing and little else", Some(BUCKETS)),
     (KEYS_LEARNT, "frames", LINEAR, "every worker asks each of five voters once", None),
-    ("hold, acquire", "frames", LINEAR, "five voters, and every worker hears once who holds it", Some(REANNOUNCED)),
+    ("hold, acquire", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     ("hold, acquire", "syncs at one worker", AtMost(1), "one sync makes one batch of votes durable", Some(SYNCS)),
     ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", None),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
@@ -99,7 +97,7 @@ const PROMISES: &[Promise] = &[
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (POWER, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
     (POWER, "asked after/frames", AtMostFrom(asked_after(5), 5), AFTER, None),
-    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(LEARNED)),
+    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)", None),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(RACED)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
