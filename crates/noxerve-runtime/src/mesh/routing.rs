@@ -262,6 +262,14 @@ impl Mesh {
         }
     }
 
+    /// The rounds from moving on to the last attempt, of each call routed
+    /// here that made one.
+    #[cfg(test)]
+    pub(crate) fn last_tries(&self) -> Vec<u64> {
+        let core = self.core.lock().expect("core lock");
+        core.calls.last_tries.clone()
+    }
+
     /// Feeds `input` to the `calls` state machine, and gives its outputs.
     pub(crate) fn step_calls(&self, input: calls::Input) -> Vec<calls::Output> {
         let mut out = Vec::new();

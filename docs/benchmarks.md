@@ -163,20 +163,20 @@ The target is that no call fails that another worker could answer. Precisely, a 
 - it came to a worker of the group that stays up, from a program, a component or a client;
 - its function may run more than once: `read-only`, `idempotent`, or `once` with an effect key. Any other `once` call is answered if no link to its worker opened, for it has not run then, and else fails with the outcome not known;
 - the workers that are lost are lost within one round, however many they are and in whatever way, before the call or while it is under way; and
-- its last attempt goes to a worker that stays up. For a call of a program or a client that is the receiver itself. A call of a component has to run on another worker, and goes to one that its worker heard in the last two rounds: that one may be among the lost only if the call needs its last attempt within these two rounds.
+- its last attempt goes to a worker that stays up. For a call of a program or a client that is the receiver itself. A call of a component has to run on another worker, and goes to one heard after the call moved on, by a heartbeat in a later round or an answer to another call: it waits for such news rather than go to a worker that may be lost as well.
 
 A call that meets losses in later rounds as well may fail: it is sent to three workers at most, so that a call that brings its worker down cannot go through the group, and the last of the three may be lost after it was heard ([protocol.md](protocol.md) §9.3).
 
-How long a call waits that its worker was lost with, in rounds of membership (1 s each), from the simulated world:
+How long a call waits that its worker was lost with, in rounds of membership (1 s each), from the simulated world; and, for the calls that needed a last attempt, the rounds from the moment the call moved on until that attempt went out, which waits for news of a worker that lives (seed 0):
 
-| Workers | Lost | Longest wait | Limit in CI |
-|---|---|---|---|
-| 2, 3, 30 | one or two processes end, and their links close | below 1 | 6 |
-| 2 | one machine loses its power, and no link says so | below 3 | 6 |
-| 3, 30 | the same | below 5 | 6 |
-| 30 | two machines, the second up to 5 s later | below 5 | 9 |
-| 3 | two machines, the second up to 5 s later | below 8 | 9 |
-| 30 | five machines at once, those that come first for the key | below 6 | 6 |
+| Workers | Lost | Longest wait | Limit in CI | Moving on to the last attempt |
+|---|---|---|---|---|
+| 2, 3, 30 | one or two processes end, and their links close | below 1 | 6 | 0 |
+| 2 | one machine loses its power, and no link says so | below 3 | 6 | no last attempt |
+| 3, 30 | the same | below 5 | 6 | 0 |
+| 30 | two machines, the second up to 5 s later | below 5 | 9 | 0 |
+| 3 | two machines, the second up to 5 s later | below 8 | 9 | no last attempt |
+| 30 | five machines at once, those that come first for the key | below 6 | 6 | 0 for 45 calls, 1 for 8, 2 for 5 |
 
 The limits follow from the probe that finds a lost worker: a call waits for at least one whole round before its worker is probed, the probe takes a round, and its helpers answer after two. If the second worker is lost meanwhile and was the only helper, the probe starts again. The size of the group is in none of them: a member that waits suspects a lost one after 4.4 rounds at most among 3,000. A call that waits a long time for a worker that is well may find its loss up to three rounds later, or a quarter of the rounds it has waited, if that is more.
 
@@ -184,7 +184,7 @@ What a loss and a wait cost, at 30 workers:
 
 | Case | Cost |
 |---|---|
-| A loss by power, for each call that waited for the lost worker | up to two new attempts, made at once; the first answer counts |
+| A loss by power, for each call that waited for the lost worker | up to two new attempts: the next at once, the last once a worker is heard since; the first answer counts |
 | 290 calls from 29 workers, one worker lost | 317 to 318 runs; the busiest of the others ran 18, 1.7 times the mean (limit: twice) |
 | 290 calls of two rounds from one worker, as a front makes them, five others lost | 45 to 47 calls waited for the lost ones; each ran once more on the front, the surest worker, so it ran as many; the busiest other got 9 |
 | 30 workers that each wait 30 rounds for a worker that is well | 626 frames and 533 KB at that worker, of which the group takes 168 and 227 KB without the calls, and the calls and their answers 60; with a probe in every round it was 1,912 frames and 974 KB |

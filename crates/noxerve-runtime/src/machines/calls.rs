@@ -243,6 +243,10 @@ pub(crate) struct Calls {
     answered_at: BTreeMap<WorkerId, u64>,
     routes: BTreeMap<u64, Route>,
     next: u64,
+    /// For each last attempt that went out after its call moved on, the
+    /// rounds of membership from then.
+    #[cfg(test)]
+    pub(crate) last_tries: Vec<u64>,
 }
 
 /// Whether a worker is in doubt, and its health.
@@ -265,6 +269,8 @@ impl Calls {
             answered_at: BTreeMap::new(),
             routes: BTreeMap::new(),
             next: 0,
+            #[cfg(test)]
+            last_tries: Vec::new(),
         }
     }
 
@@ -422,6 +428,10 @@ impl Calls {
         let (Some(target), Some(route)) = (next, self.routes.get_mut(&id)) else {
             return false;
         };
+        #[cfg(test)]
+        if Self::is_last(route) && !route.tried.is_empty() {
+            self.last_tries.push(self.round - route.since.0);
+        }
         // The first round that begins was under way for a part only.
         (route.rounds, route.check) = (0, 2);
         route.sent += 1;

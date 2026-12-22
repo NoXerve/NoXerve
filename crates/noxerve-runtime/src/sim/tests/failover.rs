@@ -79,6 +79,15 @@ impl Group {
     /// `lost`. Half of them have a key, whose first workers are those of
     /// machines 2 and 3. They begin in the first 300 ms and take up to
     /// 400 ms to run. Returns the rounds that each waited, and the failures.
+    /// The rounds from moving on to the last attempt, of each call of the
+    /// workers up that made one.
+    fn last_tries(&self) -> Vec<u64> {
+        let up = self.up.lock().unwrap();
+        up.values()
+            .flat_map(|(_, w)| w.mesh().last_tries())
+            .collect()
+    }
+
     async fn many_calls(&self, lost: &[u64]) -> (Vec<f64>, Vec<Failure>) {
         let callers: Vec<u64> = {
             let up = self.up.lock().unwrap();
@@ -320,6 +329,16 @@ fn a_call_that_may_not_repeat_says_that_its_outcome_is_not_known() {
 }
 
 /// How many of `waits` ended within each number of rounds.
+/// How many of `rounds` there are of each number.
+fn tally(rounds: &[u64]) -> String {
+    let mut counts = BTreeMap::new();
+    for &r in rounds {
+        *counts.entry(r).or_insert(0) += 1;
+    }
+    let counts = counts.into_iter().map(|(r, n)| format!("{r}: {n}"));
+    counts.collect::<Vec<_>>().join(", ")
+}
+
 fn spread(waits: &[f64]) -> String {
     let most = waits.iter().fold(0.0f64, |a, &b| a.max(b)).ceil() as usize;
     (1..=most)
@@ -341,11 +360,11 @@ fn no_call_fails_when_workers_are_lost_that_others_can_stand_in_for() {
             if n == 2 && second {
                 continue;
             }
-            let mut waits = Vec::new();
+            let (mut waits, mut last) = (Vec::new(), Vec::new());
             for seed in seeds().0.take(count) {
                 let world = World::new(seed);
                 let group = Group::new(seed, &world);
-                let all = Arc::new(Mutex::new(Vec::new()));
+                let all = Arc::new(Mutex::new((Vec::new(), Vec::new())));
                 let got = all.clone();
                 world.run(async move {
                     group.of(n).await;
@@ -362,9 +381,11 @@ fn no_call_fails_when_workers_are_lost_that_others_can_stand_in_for() {
                     let lost: &[u64] = if second { &[2, 3] } else { &[2] };
                     let ((waits, failures), ()) = tokio::join!(group.many_calls(lost), losses);
                     assert_eq!(failures, [], "{n} workers, seed {seed}");
-                    *got.lock().unwrap() = waits;
+                    *got.lock().unwrap() = (waits, group.last_tries());
                 });
-                waits.append(&mut all.lock().unwrap());
+                let (mut w, mut l) = std::mem::take(&mut *all.lock().unwrap());
+                waits.append(&mut w);
+                last.append(&mut l);
             }
             let what = if power { "power" } else { "crash" };
             let times = if second { "two" } else { "one" };
@@ -372,6 +393,11 @@ fn no_call_fails_when_workers_are_lost_that_others_can_stand_in_for() {
                 "WAITS {n} workers, {times} by {what}, {} calls, by rounds: {}",
                 waits.len(),
                 spread(&waits)
+            );
+            eprintln!(
+                "LAST TRIES {n} workers, {times} by {what}, {} calls, by rounds from moving on: {}",
+                last.len(),
+                tally(&last)
             );
             // A call waits for a round before its worker is probed, and the
             // probe takes a round, two until its helpers answer, and what
@@ -439,6 +465,12 @@ fn no_call_fails_when_a_site_is_lost_that_comes_first_for_its_key() {
             group.befell(&format!(
                 "WAITS 5 of 30 by power, by rounds: {}",
                 spread(&waits)
+            ));
+            let last = group.last_tries();
+            group.befell(&format!(
+                "LAST TRIES 5 of 30 by power, {} calls, by rounds from moving on: {}",
+                last.len(),
+                tally(&last)
             ));
             assert_eq!(
                 failed,
