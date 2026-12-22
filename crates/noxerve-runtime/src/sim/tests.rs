@@ -399,9 +399,12 @@ struct Ended {
 
 /// One run: the group starts, its programs run while links are cut and
 /// workers crash or stop, the faults end, and the group is whole again.
+/// The faults, and the times between them, are drawn from a source of
+/// their own: those of a seed stay the same whatever the workers draw.
 fn run(seed: u64, plan: Plan) -> Ended {
     let world = World::new(seed);
     let group = Group::new(seed, &world);
+    let mut faults = Rng(!seed);
     let sum = world.run({
         let group = group.clone();
         async move {
@@ -419,22 +422,22 @@ fn run(seed: u64, plan: Plan) -> Ended {
                 group.program(machine, end);
             }
             while world.now() < end {
-                world.sleep(millis(500 + world.draw(4_000))).await;
-                let a = 1 + world.draw(MACHINES);
-                let b = 1 + (a + world.draw(MACHINES - 1)) % MACHINES;
-                if world.draw(3) == 0 {
-                    if plan.stops && world.draw(2) == 0 {
+                world.sleep(millis(500 + faults.below(4_000))).await;
+                let a = 1 + faults.below(MACHINES);
+                let b = 1 + (a + faults.below(MACHINES - 1)) % MACHINES;
+                if faults.below(3) == 0 {
+                    if plan.stops && faults.below(2) == 0 {
                         group.stop(a).await;
                     } else {
                         group.crash(a);
                     }
-                    world.sleep(millis(world.draw(6_000))).await;
+                    world.sleep(millis(faults.below(6_000))).await;
                     group.start(a).await;
                     group.program(a, end);
                 } else {
                     group.befell(&format!("machines {a} and {b} are cut off"));
                     world.cut(a, b);
-                    world.sleep(millis(world.draw(6_000))).await;
+                    world.sleep(millis(faults.below(6_000))).await;
                     world.heal(a, b);
                     group.befell(&format!("machines {a} and {b} reach each other"));
                 }
