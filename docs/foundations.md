@@ -1053,6 +1053,52 @@ What they mean for NoXerve:
 - **Each caller balances with two choices, and keys with a bound.** A second random choice is what removes the long queues, so a caller needs no global view of load: the calls it has in flight and the latency it measures are enough (see [placement.md](placement.md#choosing-by-load) for the measurements). Bounded loads keeps every worker within c times the mean at the price of moving a key's calls only while its worker is overloaded.
 - **All-to-all updates carry the κ term.** State in which every worker's update must reach every other worker, such as a large room, grows its coordination cost with p², so it is split into shards as it grows. Replies that are independent of each other add no κ term.
 
+## Correctness, data and adaptation
+
+Every guarantee of NoXerve is of one of three kinds, and each kind is stated and checked in the mathematics that fits it ([design principle 17](README.md#design-principles)). A guarantee is of the kind of the question it answers: what may and must happen, what a combination of values gives, or how fast and how steadily the whole follows a change.
+
+| Kind | What it covers | Stated as | Checked by |
+|---|---|---|---|
+| **Correctness** | the `hold`, `register` and epoch counter runtime primitives, membership's verdicts, joining | invariants and temporal properties of state machines | model checks and seeded simulation buses |
+| **Data** | merges, combiners, state kinds, queries | equations | law tests, one property test per law |
+| **Adaptation** | the worker count following load, gossip spreading news, load balancing, failure detection | laws of discrete-time dynamical systems, in rounds | `noxerve-sim`, each result held to a limit taken from its law |
+
+**Correctness. Definition.** A state machine of section 16 with its inputs is a transition system (Σ, Σ₀, →): its states, its initial states, and the steps its inputs allow. An **invariant** is a set I ⊆ Σ that contains Σ₀ and is closed under →. A **temporal property** is a set of runs, written in linear temporal logic: □P, P in every state of every run, for safety; ◇P, P in some state, under fairness, for liveness.
+
+**Unfolding.** Safety says what never happens: two holders of one epoch, a history of `register` operations that is not linearizable, a second group founded next to one that could admit its founder. Liveness says what happens once the faults end: an operation completes, a candidate gets the hold. A property is checked by exploring the runs of the real state machines, every run within bounds (model checking) or many runs drawn from seeds (seeded walks). Tests: `the_hold_is_safe_and_live`, `random_runs_are_linearizable`, `every_operation_completes_when_the_network_is_fair`, `three_workers_found_one_group_whatever_their_addresses`, and the others [below](#how-the-laws-are-tested).
+
+**Data.** The algebra of [laws and the freedoms they license](#laws-and-the-freedoms-they-license) and of the runtime primitives R1 to R13: semilattices, monoids and their homomorphisms, each law an equation with a property test named after it, such as `map_merge_is_the_least_upper_bound`.
+
+**Adaptation. Definition.** An adaptive mechanism is a map F: X × U → X, where X is its state and U its inputs, such as the view, the load each worker observes and the declared `[workers] min` and `max`. It steps once per membership round t ∈ ℕ: x_{t+1} = F(x_t, u_t). For a constant input u, its **targets** are its fixed points, the equalizer of F(−, u) and id_X.
+
+**Unfolding.** Time enters only as the count t of the worker's own rounds. The length of a round in seconds decides nothing, as [zero time](concepts.md#what-the-properties-mean) requires, so a law in rounds holds on a slow node and on a fast one.
+
+**Laws.** For every constant input u and every start x₀:
+
+- **Convergence.** x_t is a target for every t ≥ k, where k is a stated bound in rounds that may grow with the group's size n.
+- **No oscillation.** There is a map V: X → ℕ that is 0 exactly on the targets and falls at every other step, V(F(x, u)) < V(x). So no state comes back once left, and k ≤ V(x₀). [Homeostasis](#17-behaviours-of-the-whole) is this law for reconciliation, with V = ρ_δ.
+- **Bounded overshoot.** A quantity y that follows a target y*(u), such as the worker count following load, never passes it by more than a stated b: y_t ≤ y*(u) + b for every t.
+- **Spread.** News that one worker holds reaches every worker within O(log n) rounds with high probability, the bound of epidemic spread.
+- **Balance.** In every round, the busiest worker's load is at most twice the mean: max_i ℓ_i ≤ (2/n) Σ_i ℓ_i. A queue grows without bound once its arrivals outpace its service, so this ratio bounds how far below its capacity a group must run.
+
+Tests: the `noxerve-sim` groups ([below](#how-performance-is-checked)) `membership`, whose views converge within ⌈20 log₁₀ n⌉ rounds of the last join and whose crash verdicts reach every view within a detection bound that spreads them in 4⌈log₁₀ n⌉ rounds; `fanout`, whose broadcast trees are no deeper than a heap of their fan-out and whose busiest worker forwards at most 1.2 times the mean; and `balance`, in which bounded loads keep every worker within ⌈1.25 × mean⌉ keyed calls. The laws of scaling are planned with scaling itself ([architecture.md](architecture.md#scaling-and-spawning-planned)).
+
+## Depth and span
+
+A service's call reaches the runtime library through layers of code, and it waits through a chain of steps. These are the two measures that [design principle 16](README.md#design-principles) keeps small.
+
+**Definition.** The path of a call through the code is a composite c = ℓ_d ∘ ⋯ ∘ ℓ₁ of arrows, from a service's call to the system call or frame that it causes, where each ℓ_i is the code of one **layer**: a module with an interface of its own, such as the SDK, the runtime library's interface or a state machine. The **depth** of the call is d.
+
+**Definition.** A layer is a **deep module** when its interface is small next to the work behind it. It is a **zero-cost abstraction** when writing it and the layer it calls as one function, ℓ_{i+1} ∘ ℓ_i, would save no instruction, allocation, copy, message or sync.
+
+**Unfolding.** A deep layer earns its place by the work it hides. A thin layer that passes a call on adds instructions to every call, and a layer that hands the call to a queue, a channel or another task adds a wait. A stack of thin layers is ruled out even when each one is cheap, because their costs add up along every call.
+
+**Definition.** One run of an operation is a finite acyclic graph of steps, with an arrow u → v when v cannot start before u ends. Each step weighs (m, s, i) ∈ ℕ³: the messages it sends, the syncs it makes and the instructions it runs. The **work** T₁ of the run is the sum of the weights of all its steps; its **span** T∞ is the largest sum along one path, taken for each of the three counts on its own.
+
+**Unfolding.** The span is what the caller waits for however many processors and links there are; the work is what the operation costs everyone together. A request with its reply has a span of 2 messages. On P processors a run takes at least max(T₁/P, T∞), and a greedy scheduler stays within T₁/P + T∞ (see [series-parallel work](#composition-laws)).
+
+**How they are counted.** The span in messages is the chain of [benchmarks.md](benchmarks.md#what-an-operation-costs), next to the least possible. Syncs are counted as work, which bounds their span from above. `noxerve-bench` counts the instructions of one operation on one thread, where work and span are equal. Nothing counts depth yet ([hardening list](security.md#principles-not-yet-enforced)).
+
 ## How the laws are tested
 
 The tests follow the tiers.
@@ -1120,3 +1166,10 @@ Performance is checked by counting, never by timing. A count is the same on ever
 - V. Mirrokni, M. Thorup, M. Zadimoghaddam. Consistent hashing with bounded loads. SODA 2018.
 - K. P. Birman, M. Hayden, O. Ozkasap, Z. Xiao, M. Budiu, Y. Minsky. Bimodal multicast. ACM TOCS 17(2), 1999.
 - J. Leitão, J. Pereira, L. Rodrigues. Epidemic broadcast trees. SRDS 2007.
+- A. Demers, D. Greene, C. Hauser, W. Irish, J. Larson, S. Shenker, H. Sturgis, D. Swinehart, D. Terry. Epidemic algorithms for replicated database maintenance. PODC 1987.
+- R. Karp, C. Schindelhauer, S. Shenker, B. Vöcking. Randomized rumor spreading. FOCS 2000.
+- L. Lamport. The temporal logic of actions. ACM TOPLAS 16(3), 1994.
+- E. W. Dijkstra. Self-stabilizing systems in spite of distributed control. CACM 17(11), 1974.
+- G. E. Blelloch. Programming parallel algorithms. CACM 39(3), 1996.
+- B. Stroustrup. Foundations of C++. ESOP 2012.
+- J. Ousterhout. A Philosophy of Software Design. Yaknyam Press, 2018.

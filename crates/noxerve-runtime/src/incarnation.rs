@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
@@ -231,6 +231,15 @@ struct Known {
 pub(crate) struct KnownStarts {
     heard: Mutex<Heard>,
     dir: Option<StoragePath>,
+    faults: Mutex<Faults>,
+}
+
+/// Who hears of a write that failed: nobody until the mesh runs, and the
+/// failures before that wait for it.
+#[derive(Default)]
+struct Faults {
+    to: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    waiting: Vec<String>,
 }
 
 /// What was heard, and how much of it is in the file. All of it changes
@@ -273,6 +282,7 @@ impl KnownStarts {
                 ..Heard::default()
             }),
             dir: Some(dir.clone()),
+            faults: Mutex::default(),
         })
     }
 
@@ -301,6 +311,49 @@ impl KnownStarts {
         let begins = self.dir.is_some() && !heard.writing;
         heard.writing |= begins;
         Ok(begins)
+    }
+
+    /// Whether news is left that no write took, as after a write that
+    /// failed: the caller is then to call [`store`](Self::store).
+    pub(crate) fn unstored(&self) -> bool {
+        let mut heard = self.heard.lock().expect("starts lock");
+        let begins = self.dir.is_some() && heard.unwritten && !heard.writing;
+        heard.writing |= begins;
+        begins
+    }
+
+    /// The write that [`hear`](Self::hear) or [`unstored`](Self::unstored)
+    /// asked for does not take place: the next news, or the next call to
+    /// `unstored`, asks for it again.
+    pub(crate) fn unclaim(&self) {
+        let mut heard = self.heard.lock().expect("starts lock");
+        heard.writing = false;
+    }
+
+    /// From now on `to` hears of each write that failed, and first of those
+    /// that failed before.
+    pub(crate) fn report_to(&self, to: impl Fn(String) + Send + Sync + 'static) {
+        let waiting = {
+            let mut faults = self.faults.lock().expect("faults lock");
+            faults.to = Some(Arc::new(to));
+            std::mem::take(&mut faults.waiting)
+        };
+        for message in waiting {
+            self.failed(message);
+        }
+    }
+
+    /// A write failed: whoever [`report_to`](Self::report_to) named hears of
+    /// it, or will.
+    pub(crate) fn failed(&self, message: String) {
+        let to = {
+            let mut faults = self.faults.lock().expect("faults lock");
+            match &faults.to {
+                Some(to) => to.clone(),
+                None => return faults.waiting.push(message),
+            }
+        };
+        to(message);
     }
 
     /// The newest start known of `worker` before its start `incarnation`.

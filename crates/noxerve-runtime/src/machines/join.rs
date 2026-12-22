@@ -22,9 +22,15 @@
 //!
 //! A member that knows a later start of the worker refuses it
 //! (protocol.md, section 2.5). The worker then goes on as a start after
-//! that one, which it is from that step on: it asks every address again
-//! under the new start, that member's at once, and tells those that asked
-//! it its reports anew, so that none of them goes by the start it was.
+//! that one, which it is from that step on: it asks that member again at
+//! once, the others once they have answered the start before, and tells
+//! those that asked it its reports anew, so that none of them goes by the
+//! start it was. Another member may know a still later start: until every
+//! request made before the raise has been answered, or its link closed,
+//! an admission waits, and a refusal among those answers raises the start
+//! again. Meanwhile the worker depends on someone that can admit it: it
+//! neither fails nor founds with an admission in hand, or a request made
+//! before the raise open.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -88,6 +94,8 @@ pub(crate) enum Input {
     },
     /// The address gave no answer, or its link closed before one: why.
     Unanswered(usize, String),
+    /// The address has not answered within [`ASK_TICKS`]; it may still.
+    Late(usize),
     /// A worker asks this one to admit it, on this link.
     Asked(u64),
     /// The link of a worker that asked closed.
@@ -134,6 +142,9 @@ enum At {
     Waiting(Start, Reports),
     /// Asked again after a pause.
     Pausing,
+    /// Its worker admitted this start, while a request made before a raise
+    /// still waits for its answer.
+    Held,
 }
 
 /// One address.
@@ -145,6 +156,8 @@ struct Address {
     failed: u32,
     /// Whether its worker refused, and has not answered otherwise since.
     refused: bool,
+    /// It was asked by a start before this one, and has not answered yet.
+    earlier: bool,
     /// Why the last attempt got no answer.
     why: String,
 }
@@ -238,6 +251,7 @@ impl Join {
                     at: At::Ready,
                     failed: 0,
                     refused: false,
+                    earlier: false,
                     why: String::new(),
                 };
                 order.len()
@@ -267,7 +281,22 @@ impl Join {
     /// The starts that can still admit this worker, if all of them are
     /// joining themselves; `None` while anyone else can.
     fn on(&self) -> Option<Vec<Start>> {
-        if self.end.is_some() {
+        // A request made before a raise, whose answer it waits for to take
+        // one, can still admit it, however settled its address was. So
+        // can an admission in hand, which waits only for such a request:
+        // it is taken the moment none is open.
+        #[cfg(test)]
+        assert!(
+            self.end.is_some()
+                || self.earlier()
+                || self.config.rule == model::Rule::Unwaited
+                || self.addresses.iter().all(|a| a.at != At::Held),
+            "an admission waits in hand with no earlier request open"
+        );
+        let pending = |a: &Address| a.earlier;
+        #[cfg(test)]
+        let pending = |a: &Address| self.config.rule != model::Rule::Unawaited && pending(a);
+        if self.end.is_some() || self.addresses.iter().any(pending) {
             return None;
         }
         let mut on = BTreeSet::new();
@@ -330,15 +359,64 @@ impl Join {
         let asked = asked && self.config.rule != model::Rule::Unasked;
         // That one asked to be asked again, and is a member.
         let a = &mut self.addresses[at];
-        (a.at, a.failed, a.refused) = (At::Ready, 0, false);
+        (a.at, a.failed, a.refused, a.earlier) = (At::Ready, 0, false, false);
         self.queue.push_front(at);
         for i in 0..self.addresses.len() {
-            if asked && self.awaits(i) {
+            match self.addresses[i].at {
+                // Its answer may name a still later start: it is waited for.
+                At::Asked if asked => self.addresses[i].earlier = true,
+                // It admitted a start that this one passes, or answered
+                // that it is joining to that start.
+                At::Held | At::Waiting(..) if asked => {
+                    if self.addresses[i].at != At::Held {
+                        out.push(Output::Drop(i));
+                    }
+                    self.addresses[i].at = At::Ready;
+                    self.queue.push_back(i);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether a request made before a raise still waits for its answer.
+    fn earlier(&self) -> bool {
+        self.addresses.iter().any(|a| a.earlier)
+    }
+
+    /// An answer to the start before this one: it counts only as a
+    /// refusal, a raise or a closed link. Whether it was one.
+    fn answered_earlier(&mut self, input: &Input, out: &mut Vec<Output>) -> bool {
+        let i = match input {
+            Input::Admitted(i) | Input::Unanswered(i, _) | Input::Late(i) => *i,
+            Input::Refused { at, .. } | Input::Raised { at, .. } | Input::Joining { at, .. } => *at,
+            _ => return false,
+        };
+        if !self
+            .addresses
+            .get(i)
+            .is_some_and(|a| a.earlier && a.at == At::Asked)
+        {
+            return false;
+        }
+        match input {
+            // It may still answer.
+            Input::Late(_) => {}
+            // What it said to the start before counts for nothing: it is
+            // asked again. A refusal that does not deny the worker is of
+            // that start too: the start after it may pass what it knows.
+            Input::Admitted(_) | Input::Joining { .. } | Input::Refused { denied: false, .. } => {
+                self.addresses[i].earlier = false;
                 self.addresses[i].at = At::Ready;
                 self.queue.push_back(i);
                 out.push(Output::Drop(i));
             }
+            _ => {
+                self.addresses[i].earlier = false;
+                return false;
+            }
         }
+        true
     }
 
     /// Asks the addresses that are next, those that are not settled first.
@@ -453,6 +531,7 @@ impl Machine for Join {
             }
             // Once the join is over, only those that ask matter.
             _ if self.end.is_some() => return,
+            ref input if self.answered_earlier(input, out) => {}
             Input::Start => self.started = true,
             Input::Paused(i) => {
                 if self.addresses.get(i).is_some_and(|a| a.at == At::Pausing) {
@@ -461,8 +540,7 @@ impl Machine for Join {
                 }
             }
             Input::Admitted(i) if self.awaits(i) => {
-                self.end = Some(End::InGroup);
-                out.push(Output::Joined(i));
+                self.addresses[i].at = At::Held;
             }
             Input::Refused { at, denied } if self.awaits(at) => {
                 self.refused = Some(at);
@@ -499,6 +577,14 @@ impl Machine for Join {
                     self.pause(at, out);
                 }
             }
+            Input::Late(i) if self.awaits(i) => {
+                let most = self.config.attempts;
+                let a = &mut self.addresses[i];
+                a.failed = (a.failed + 1).min(most);
+                a.why = "no answer".into();
+                out.push(Output::Drop(i));
+                self.pause(i, out);
+            }
             Input::Unanswered(i, why) if self.awaits(i) => {
                 let most = self.config.attempts;
                 let a = &mut self.addresses[i];
@@ -510,7 +596,20 @@ impl Machine for Join {
             | Input::Refused { .. }
             | Input::Raised { .. }
             | Input::Joining { .. }
-            | Input::Unanswered(..) => {}
+            | Input::Unanswered(..)
+            | Input::Late(_) => {}
+        }
+        // An admission counts once no request made before a raise waits.
+        let held = self.addresses.iter().position(|a| a.at == At::Held);
+        let waits = self.earlier();
+        #[cfg(test)]
+        let waits = waits && self.config.rule != model::Rule::Unwaited;
+        if let Some(i) = held
+            && self.end.is_none()
+            && !waits
+        {
+            self.end = Some(End::InGroup);
+            out.push(Output::Joined(i));
         }
         if self.started && self.end.is_none() {
             self.ask(out);

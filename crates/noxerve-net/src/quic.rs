@@ -115,6 +115,8 @@ impl QuicLink {
             let mut transport = TransportConfig::default();
             transport
                 .keep_alive_interval(Some(Duration::from_secs(10)))
+                // 30 s without a packet ends a link (protocol.md, section 4.2.1).
+                .max_idle_timeout(Some(VarInt::from_u32(30_000).into()))
                 .max_concurrent_bidi_streams(VarInt::from_u32(bidi))
                 .max_concurrent_uni_streams(VarInt::from_u32(0));
             Arc::new(transport)
