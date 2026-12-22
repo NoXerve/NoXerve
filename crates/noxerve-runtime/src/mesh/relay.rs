@@ -1683,6 +1683,30 @@ mod tests {
         }
     }
 
+    /// C sees a path from A, to which it has no direct link, through B:
+    /// the last link is one that C's own `via` list names, and the first
+    /// one that A's names. Membership keeps no record of C itself, so a
+    /// path read from it alone would never end at C, and a voter at C would
+    /// refuse every handover to A.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_sees_a_path_through_a_relay_its_own_via_names() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let (from, at) = (a.worker.id(), c.worker.mesh());
+        until("c sees a path from a", async || at.sees_path_from(from)).await;
+        assert!(
+            pooled(&c, &a).is_none_or(|l| l.relayed),
+            "c has a direct link to a"
+        );
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_blob_travels_through_a_relay() {
         let [ka, kb, kc] = keys();
