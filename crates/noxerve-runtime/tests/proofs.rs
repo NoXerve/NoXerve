@@ -318,12 +318,10 @@ async fn a_proof_replayed_on_another_connection_is_refused() {
 
     let conn = dial(&w, &key).await;
     send(&*conn, &hello(taken.proof)).await;
-    let decoded: Vec<Frame> = (rest(&*conn).await.iter())
-        .map(|b| wire::decode(b).unwrap())
-        .collect();
+    let answer = next(&*conn).await;
     assert!(
-        matches!(&decoded[..], [Frame::Refused(r)] if r.reason == RefusedReason::Denied),
-        "a replayed proof got {decoded:?}"
+        matches!(&answer, Frame::Refused(r) if r.reason == RefusedReason::Denied),
+        "a replayed proof got {answer:?}"
     );
     w.shutdown().await;
 }
