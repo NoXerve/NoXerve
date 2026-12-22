@@ -177,6 +177,17 @@ impl Counted {
         // knows: it is counted apart all the same.
         let waited = self.world.so_far_without(&home, ANNOUNCEMENT);
         let before_by = self.world.so_far_by_home();
+        // The most that one worker other than the next and the voters asked
+        // until then: a candidate makes way and asks again at most once.
+        let other_most = (self.workers().into_iter())
+            .filter(|(h, w)| h.id != home.id && w.id() != order[1] && !voters.contains(&w.id()))
+            .filter_map(|(h, _)| before_by.get(&h.id))
+            .map(|kinds| {
+                let asked = kinds.iter().filter(|(k, _)| *k != ANNOUNCEMENT);
+                asked.map(|(_, sent)| sent.frames).sum::<u64>()
+            })
+            .max()
+            .unwrap_or(0);
         let held = self.until(|| (stops(), others.iter().any(has)).1).await;
         // Rounds in which both believed that they held: none if it had
         // stopped before.
@@ -277,6 +288,7 @@ impl Counted {
             // Asked before anybody could be granted the hold, and after.
             let (frames, bytes) = (waited.frames, waited.bytes);
             cost["asked until known"] = json!({"frames": frames, "bytes": bytes});
+            cost["asked until known by one other"] = json!({"frames": other_most});
             let after = |all: u64, announced: u64, before: u64| {
                 (all - announced)
                     .checked_sub(before)
@@ -382,11 +394,12 @@ fn the_next_in_order_replaces_a_lost_holder() {
     }
 }
 
-/// A holder that crashes in a group of 30 costs little until the voters
-/// know: a candidate whose rank changes as the loss reaches its view tells
-/// a member it named its new rank only if the rank it told before did not
-/// rank before that member, so the member does not make way and ask again
-/// at each view that changes.
+/// Until the voters know that a holder crashed, a worker other than the
+/// next and the voters makes way and asks again at most once: a candidate
+/// whose rank changes as the loss reaches its view tells a member it named
+/// its new rank only if the rank it told before did not rank before that
+/// member, not at each view that changes. Without that, one worker makes
+/// way twice here, and seven times in a group of 300.
 #[test]
 fn a_crashed_holder_costs_little_until_the_voters_know() {
     let world = World::new(1);
@@ -403,7 +416,8 @@ fn a_crashed_holder_costs_little_until_the_voters_know() {
         group.settled().await;
         group.replaced(Loss::Crash).await
     });
-    let until = cost["asked until known"]["frames"].as_u64();
-    println!("UNTIL KNOWN {cost}");
-    assert!(until.is_some_and(|f| f <= 40), "{cost}");
+    // Withdrawn and released at each of five voters, and asked of each
+    // again: once.
+    let other = cost["asked until known by one other"]["frames"].as_u64();
+    assert!(other.is_some_and(|f| f <= 3 * 5), "{cost}");
 }
