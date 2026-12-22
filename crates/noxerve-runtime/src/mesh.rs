@@ -1010,6 +1010,10 @@ impl Mesh {
         // attempts that wait read their record again, and ask again.
         if link.is_member() {
             self.effects.done.notify_waiters();
+            // Requests for items sent over it may be lost.
+            for blob in self.blobs.values() {
+                blob.closed(link.worker);
+            }
         }
         for lending in self.lending.values() {
             lending.closed(self, link.id);
@@ -1387,10 +1391,11 @@ impl Mesh {
                 }
             }
             Frame::Blob(BlobFrame { name, message }) => {
-                if link.is_member()
-                    && let Some(blob) = self.blobs.get(&name)
-                {
-                    blob.receive(self, link, message);
+                if link.is_member() {
+                    match self.blobs.get(&name) {
+                        Some(blob) => blob.receive(self, link, message),
+                        None => crate::blob::undeclared(link, name, message),
+                    }
                 }
             }
             Frame::LocalHold(request) => {
@@ -2225,9 +2230,6 @@ pub(crate) struct Queues {
 /// One large item on a link's bulk queue, as frames.
 pub(crate) struct Bulk {
     pieces: VecDeque<Bytes>,
-    /// Dropped if its first frame cannot go out by then.
-    start_by: Deadline,
-    bytes: usize,
 }
 
 /// Whether bulk frames should wait: the link they travel over is busy.
@@ -2281,11 +2283,7 @@ async fn write_loop(
                     },
                     item = bulk.recv() => {
                         let Some(item) = item else { break };
-                        if driver.passed(item.start_by) {
-                            queues.bulk.fetch_sub(item.bytes, Ordering::Relaxed);
-                        } else {
-                            current = item.pieces;
-                        }
+                        current = item.pieces;
                         continue;
                     }
                 }
@@ -2383,17 +2381,11 @@ mod tests {
         let queues = Arc::new(Queues::default());
         let piece = Bytes::from_static(b"piece");
         let driver = Driver::os(Arc::new(PeerKey::generate().unwrap()));
-        let item = |n: usize, start_by: Deadline| Bulk {
+        let item = |n: usize| Bulk {
             pieces: std::iter::repeat_n(piece.clone(), n).collect(),
-            start_by,
-            bytes: n * piece.len(),
         };
-        let soon = driver.deadline(Duration::from_secs(5));
-        // One item that is too late to start, then one of 40 pieces.
-        bulk.send(item(10, driver.deadline(Duration::ZERO)))
-            .unwrap();
-        bulk.send(item(40, soon)).unwrap();
-        queues.bulk.store(50 * piece.len(), Ordering::Relaxed);
+        bulk.send(item(40)).unwrap();
+        queues.bulk.store(40 * piece.len(), Ordering::Relaxed);
         let writer = tokio::spawn(write_loop(
             driver.clone(),
             conn.clone(),
@@ -2412,11 +2404,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let sent = conn.sent.lock().unwrap().clone();
-        assert_eq!(
-            sent.len(),
-            41,
-            "the late item was sent, or a frame is missing"
-        );
+        assert_eq!(sent.len(), 41, "a frame is missing");
         let at = sent.iter().position(|f| f.as_ref() == b"call").unwrap();
         assert!(at < 30, "the call waited behind {at} pieces");
         assert_eq!(queues.main.load(Ordering::Relaxed), 0);
