@@ -121,7 +121,8 @@ interface group {
 interface peer {
     use types.{worker-id, payload, error};
 
-    /// Calls one peer.
+    /// Calls one peer. A call to this worker itself fails with `invalid`:
+    /// a worker calls its own functions directly.
     call: func(target: worker-id, function: string, args: payload) -> result<payload, error>;
 
     /// Calls one other worker of the current view, which the runtime
