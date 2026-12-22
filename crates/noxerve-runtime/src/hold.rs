@@ -440,6 +440,8 @@ impl Hold {
             }
             Waiting::begin(&self.rt, &mut st.calls, false)
         };
+        #[cfg(test)]
+        self.rt.woken_by.give();
         self.rt.wake.notify_one();
         self.wait_until(waiting, |_| None).await
     }
@@ -475,6 +477,8 @@ impl Hold {
             self.rt.kick(&self.mesh, &mut st);
             (waiting, st.failures)
         };
+        #[cfg(test)]
+        self.rt.woken_by.give();
         self.rt.wake.notify_one();
         self.wait_until(waiting, move |st| {
             (st.failures > failures).then_some(match st.last_failure {
@@ -808,6 +812,9 @@ pub(crate) struct HoldRt {
     ticked: Notify,
     changed: Notify,
     wake: Notify,
+    /// What woke the hold through `wake`, for the depth check.
+    #[cfg(test)]
+    woken_by: crate::depth::Handoff,
     events: broadcast::Sender<HoldEvent>,
 }
 
@@ -1002,6 +1009,8 @@ impl HoldRt {
             ticked: Notify::new(),
             changed: Notify::new(),
             wake: Notify::new(),
+            #[cfg(test)]
+            woken_by: Default::default(),
             events,
         }))
     }
@@ -1161,6 +1170,11 @@ impl HoldRt {
         loop {
             self.wake.notified().await;
             let Some(m) = mesh.upgrade() else { break };
+            // In test builds, what an operation hands on to this task
+            // continues its stack, for the depth check.
+            #[cfg(test)]
+            self.woken_by.run(|| self.look(&m));
+            #[cfg(not(test))]
             self.look(&m);
         }
     }

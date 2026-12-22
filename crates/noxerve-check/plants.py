@@ -27,7 +27,8 @@ still find theirs.
 
 It fails, and changes nothing, when a place to plant in is gone, or on an
 argument it does not know; without `--plant` it changes nothing. It never
-runs on a tree that is kept: `git checkout crates` removes the bugs again.
+runs on a tree that is kept: `git checkout crates .github` removes the bugs
+again.
 """
 
 import argparse
@@ -721,6 +722,103 @@ PLANTS |= {
     ],
 }
 
+# Depth: a module that only passes a peer call on to the mesh is a layer
+# more on the hot path of a call (docs/foundations.md, "Depth and span"):
+# one in no layer yet, and one of a declared layer, which takes the call
+# over the limit.
+PASSES_ON = (
+    "\n"
+    "pub(crate) mod passes_on {\n"
+    "    use std::sync::Arc;\n\n"
+    "    #[allow(clippy::too_many_arguments)]\n"
+    "    pub(crate) async fn peer_call(\n"
+    "        mesh: &Arc<crate::mesh::Mesh>,\n"
+    "        target: noxerve_placement::WorkerId,\n"
+    "        function: &str,\n"
+    "        args: Vec<noxerve_datatype::Value>,\n"
+    "        handles: Vec<crate::callables::Handle>,\n"
+    "        caller: Option<&crate::credentials::Caller>,\n"
+    "        pedigree: crate::pedigree::Pedigree,\n"
+    "    ) -> crate::mesh::Answer {\n"
+    "        mesh.peer_call(target, function, args, handles, caller, pedigree).await\n"
+    "    }\n"
+    "}\n"
+)
+
+
+def passed_on(module):
+    return (
+        f"crate::{module}::passes_on::peer_call(\n"
+        "                &self.mesh,\n"
+        "                target,\n"
+        "                &function,\n"
+        "                args,\n"
+        "                handles,\n"
+        "                self.caller.as_deref(),\n"
+        "                pedigree,\n"
+        "            )\n"
+        "            .await\n"
+    )
+
+
+PLANTS |= {
+    "pass-on-layer": [
+        (
+            RUNTIME + "callables.rs",
+            "use crate::serve::Job;\n",
+            "use crate::serve::Job;\n" + PASSES_ON,
+        ),
+        (
+            RUNTIME + "host/guest.rs",
+            "        let answer = self\n            .mesh\n            .peer_call(\n",
+            f"        let answer = if {on('pass-on-layer')} {{\n"
+            "            " + passed_on("callables") +
+            f"        }} else if {on('pass-on-declared-layer')} {{\n"
+            "            " + passed_on("replicas") +
+            "        } else {\n"
+            "            self\n            .mesh\n            .peer_call(\n",
+        ),
+        (
+            RUNTIME + "host/guest.rs",
+            "                pedigree,\n            )\n            .await;\n        self.answer(answer)\n    }\n\n    async fn call_any(",
+            "                pedigree,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    async fn call_any(",
+        ),
+    ],
+    "pass-on-declared-layer": [
+        (
+            RUNTIME + "replicas.rs",
+            "use std::time::Duration;\n",
+            "use std::time::Duration;\n" + PASSES_ON,
+        ),
+    ],
+}
+
+# The list of the hot paths over the depth limit only gets shorter, and
+# no hot path stops being measured: a change that lists one more is
+# refused, and so is one that drops the register read from the test and
+# from the list.
+PLANTS |= {
+    "deep-path-added": [
+        (
+            ".github/deep-paths.sh",
+            'cp "$list" "$now"\n',
+            'cp "$list" "$now"\n'
+            'if [ "${NOXERVE_PLANTED:-}" = deep-path-added ]; then echo "call 5" >> "$now"; fi\n',
+        ),
+    ],
+    "path-dropped": [
+        (
+            ".github/deep-paths.sh",
+            'measured < "$test" > "$paths"\n',
+            'measured < "$test" > "$paths"\n'
+            'if [ "${NOXERVE_PLANTED:-}" = path-dropped ]; then\n'
+            '  kept=$(grep -vx register-read "$paths"); echo "$kept" > "$paths"\n'
+            '  kept=$(grep -v "^register-read " "$now"); echo "$kept" > "$now"\n'
+            'fi\n',
+        ),
+    ],
+}
+
 # Calls: the last attempt goes only to a worker heard since it became due,
 # and waits for one (docs/protocol.md, section 9.3).
 PLANTS |= {
@@ -778,6 +876,16 @@ CHECKS = {
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    # In the dev profile, whose line tables the depth check reads.
+    "pass-on-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
+    "| grep 'call: callables.rs:[0-9]* is on the path and in no layer'",
+    "pass-on-declared-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
+    "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
+    "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",
+    "path-dropped": "sh .github/deep-paths.sh HEAD 2>&1 "
+    "| grep 'register-read: measured at HEAD and no longer'",
     "heard-before": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
     "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
     "since-moved-on": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"

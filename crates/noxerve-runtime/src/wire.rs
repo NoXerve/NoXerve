@@ -1608,6 +1608,9 @@ impl Failure {
 
 /// Encodes a frame.
 pub fn encode(frame: &Frame) -> Result<Bytes, Failure> {
+    // Where the depth check reads the stack of a hot path.
+    #[cfg(test)]
+    crate::depth::encoded();
     let mut out = Vec::new();
     ciborium::into_writer(frame, &mut out)
         .map_err(|e| Failure::new(FailureKind::Invalid, format!("cannot encode: {e}")))?;
