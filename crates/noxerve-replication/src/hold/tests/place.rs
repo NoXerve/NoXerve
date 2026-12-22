@@ -157,3 +157,35 @@ fn a_member_that_made_way_and_gives_up_leaves_its_place() {
         .collect();
     assert_eq!(withdrawn, BTreeSet::from([1, 2, 3]), "{out:?}");
 }
+
+/// A release with `waits` that comes after a newer pre-vote of its member,
+/// as one sent again over the next link, takes nothing's place: that
+/// pre-vote waits on, and the voter, free again as the holder's lifetime
+/// ended, names it as of its own round. Named as of the release, the member would withdraw that answer
+/// to a round that is over, and its pre-vote would be gone where it
+/// believes that it waits.
+#[test]
+fn a_late_release_leaves_a_newer_pre_vote_of_its_member_waiting() {
+    let mut v = HoldVoter::new();
+    v.handle(10, &pre_vote(1));
+    v.handle(10, &grant(1, 1));
+    assert_eq!(
+        refusal(&v.handle(20, &pre_vote(5))),
+        Some(Refusal::Held { holder: 10 })
+    );
+    while v.due().is_some() {}
+    // The holder's lifetime ends: the voter is free, and takes the release.
+    v.lifetime(10, r(1).incarnation + 1);
+    assert!(matches!(
+        v.handle(20, &release(4, 2, true)),
+        HoldReply::Released { .. }
+    ));
+    assert_eq!(v.kept_round(20), Some(r(5)));
+    match v.due() {
+        Some((20, HoldReply::PreVote { round, refusal, .. })) => {
+            assert_eq!(round, r(5), "named as of its own round");
+            assert_eq!(refusal, None);
+        }
+        other => panic!("20 is named as of its pre-vote: {other:?}"),
+    }
+}

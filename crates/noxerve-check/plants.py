@@ -303,6 +303,14 @@ PLANTS = {
             "            self.state = State::Idle;\n            out.extend(self.start_attempt());\n        }\n",
         )
     ],
+    "a-late-release-takes-a-newer-place": [
+        (
+            WAIT,
+            "        let newer = self.kept_round(from).is_some_and(|r| r > round);\n",
+            "        let newer = self.kept_round(from).is_some_and(|r| r > round)\n"
+            f"            && !{on('a-late-release-takes-a-newer-place')};\n",
+        )
+    ],
     "keeps-a-voter-unreleased": [
         (
             UNRELEASED,
@@ -651,6 +659,7 @@ COSTS = {
 # By name: the test that finds the bug, a library test of
 # noxerve-replication unless RUNTIME names it.
 TESTS = {
+    "a-late-release-takes-a-newer-place": "hold::tests::place::a_late_release_leaves_a_newer_pre_vote_of_its_member_waiting",
     "reads-its-own-via-from-membership": "mesh::relay::tests::a_worker_sees_a_path_through_a_relay_its_own_via_names",
     "votes-for-an-unseen-successor": "hold::tests::a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from",
     "keeps-a-voter-unreleased": "hold::tests::a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch",

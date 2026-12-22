@@ -270,7 +270,15 @@ impl HoldVoter {
             .keys()
             .any(|&o| o != from && self.ranks_before(o, from));
         let withdrawn = w.withdrawn.get(&from).is_some_and(|&r| r >= round);
-        if !matches!(reply, HoldReply::Released { .. }) || w.named.is_some() || better || withdrawn
+        // A release that comes after a newer pre-vote of its member, as one
+        // sent again over the next link, takes nothing's place: that
+        // pre-vote waits on, and is named as any other.
+        let newer = self.kept_round(from).is_some_and(|r| r > round);
+        if !matches!(reply, HoldReply::Released { .. })
+            || w.named.is_some()
+            || better
+            || withdrawn
+            || newer
         {
             return;
         }
