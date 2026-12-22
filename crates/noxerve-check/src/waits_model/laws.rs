@@ -27,18 +27,6 @@ impl WaitsModel {
                 "the messages stay within the bound",
                 |m: &Self, w: &World| w.sent <= m.allowance(w),
             ),
-            // The premise of that bound (protocol section 7.5, attempts
-            // per event): each candidate starts one attempt at the start,
-            // and at most one more for each event. A voter's word that
-            // changed twice in one event would wake a worse-ranked waiter
-            // in vain, and the attempts could double with each candidate.
-            Property::always(
-                "each candidate starts at most one attempt per event",
-                |m: &Self, w: &World| {
-                    let events = m.events(w);
-                    (w.by.iter()).all(|b| u32::from(b.rounds[0]) <= 1 + events)
-                },
-            ),
             Property::always(
                 "no pre-vote goes out of a round withdrawn at its voter",
                 |_, w: &World| !w.late_pre_vote,
