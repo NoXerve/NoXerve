@@ -146,8 +146,12 @@ impl Counted {
                 self.world.add(
                     home.id,
                     Box::pin(async move {
+                        // A planned handover ends with a certificate, never
+                        // as a plain release: the run fails otherwise.
                         let handed = holder.hold("lead").unwrap().handover(next).await;
-                        handed.unwrap();
+                        if let Err(e) = handed {
+                            panic!("a planned handover ended {e:?}, not with a certificate");
+                        }
                     }),
                 );
             }
