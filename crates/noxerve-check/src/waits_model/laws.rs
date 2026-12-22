@@ -27,6 +27,19 @@ impl WaitsModel {
                 "the messages stay within the bound",
                 |m: &Self, w: &World| w.sent <= m.allowance(w),
             ),
+            // The attempts that the bound allows for (protocol section
+            // 7.5, attempts per event): the candidates together start
+            // at most one attempt each at the start and for each event.
+            // Measured, not proved: one candidate may start several in
+            // one event, as a `back` or a voter's word wakes it, while
+            // the others start none.
+            Property::always(
+                "the candidates start at most one attempt each per event",
+                |m: &Self, w: &World| {
+                    let attempts: u32 = w.by.iter().map(|b| u32::from(b.rounds[0])).sum();
+                    attempts <= CANDIDATES.len() as u32 * (1 + m.events(w))
+                },
+            ),
             Property::always(
                 "no pre-vote goes out of a round withdrawn at its voter",
                 |_, w: &World| !w.late_pre_vote,

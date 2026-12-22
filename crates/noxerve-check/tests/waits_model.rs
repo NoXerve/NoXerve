@@ -43,6 +43,7 @@ impl<M: Model> Reporter<M> for Progress {
 
 const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum leads to a holder";
 const BOUNDED: &str = "the messages stay within the bound";
+const ATTEMPTS: &str = "the candidates start at most one attempt each per event";
 const ONE: &str = "no two candidates hold at once";
 const NAMING: &str = "a voter names nobody while another member holds there";
 const ASKED: &str = "a voter names only a candidate that asked to wait";
@@ -154,8 +155,8 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             // Past the bound fails at once: what else fails ends the walk.
             true => HasDiscoveries::AnyOf(
                 [
-                    HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-                    WAITING, TOLD,
+                    HOLDER, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+                    BETTER, WAITING, TOLD,
                 ]
                 .into(),
             ),
@@ -199,8 +200,8 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             &m,
             &c,
             &[
-                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER, WAITING,
-                TOLD,
+                HOLDER, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
+                WAITING, TOLD,
             ],
         );
         return;
@@ -215,8 +216,8 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         m,
         c,
         &[
-            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-            WAITING, TOLD,
+            HOLDER, BOUNDED, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+            BETTER, WAITING, TOLD,
         ],
     );
 }
@@ -828,6 +829,9 @@ fn missed_without_a_path() -> WaitsModel {
 /// - `votes-for-an-unseen-successor`: a voter votes for the successor of
 ///   a handover that has no path to it, and keeps an epoch for it that its
 ///   release cannot reach;
+/// - `asks-twice-on-a-word`: a candidate that made way and hears a
+///   voter's word starts two attempts for it, one after the other, past
+///   the attempts that the bound of messages allows for;
 /// - `names-past-a-holder-alive-again`: a voter that took the holder for
 ///   dead and hears that it is alive again keeps naming another member
 ///   while that holder holds there;
@@ -893,6 +897,10 @@ fn a_planted_bug_is_found() {
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
         "ignores-members-apart" => (missed_without_a_path(), HOLDER),
         "names-past-a-holder-alive-again" => (revived(), NAMING),
+        "asks-twice-on-a-word" => (WaitsModel::pattern(0b1_1111_1111), ATTEMPTS),
+        "frees-the-naming-when-its-member-makes-way" => {
+            (WaitsModel::pattern(0b1_1111_1111), ATTEMPTS)
+        }
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),
