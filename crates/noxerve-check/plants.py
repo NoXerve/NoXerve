@@ -267,6 +267,25 @@ PLANTS = {
             f"            Some(_) if !seen && !{on('votes-for-an-unseen-successor')} => Vote {{",
         )
     ],
+    "counts-out-on-a-closed-link": [
+        (
+            ATTEMPT,
+            "                _ => Vec::new(),\n            };\n        }\n        Vec::new()\n    }",
+            "                _ => Vec::new(),\n            };\n        }\n"
+            f"        if {on('counts-out-on-a-closed-link')} {{\n"
+            "            self.apart.insert(member);\n"
+            "            self.mark_apart();\n"
+            "            return self.make_way_for_unreleased();\n"
+            "        }\n        Vec::new()\n    }",
+        )
+    ],
+    "ignores-members-apart": [
+        (
+            UNRELEASED,
+            "        if apart == self.apart {",
+            f"        if apart == self.apart || {on('ignores-members-apart')} {{",
+        )
+    ],
     "keeps-a-voter-unreleased": [
         (
             UNRELEASED,
@@ -564,6 +583,7 @@ PLANTS = {
 MODELS = {
     "votes-for-an-unseen-successor": "waits_model",
     "keeps-a-voter-unreleased": "waits_model",
+    "ignores-members-apart": "waits_model",
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
     "waits-for-a-better-claim": "waits_model",
@@ -582,6 +602,7 @@ MODELS = {
 # By name: a promise of crates/noxerve-runtime/src/sim/tests/costs/promises.rs
 # that the bug breaks, for a bug that costs messages and not the hold.
 COSTS = {
+    "counts-out-on-a-closed-link": "hold, replaced after a crash: asked after/frames",
     "attempt-deadline": "hold, replaced after a crash: asked after/frames",
 }
 
@@ -591,6 +612,8 @@ TESTS = {
     "reads-its-own-via-from-membership": "mesh::relay::tests::a_worker_sees_a_path_through_a_relay_its_own_via_names",
     "votes-for-an-unseen-successor": "hold::tests::a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from",
     "keeps-a-voter-unreleased": "hold::tests::a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch",
+    "counts-out-on-a-closed-link": "hold::tests::a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link",
+    "ignores-members-apart": "hold::tests::a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link",
     "counts-an-older-back-as-kept": "hold::tests::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",

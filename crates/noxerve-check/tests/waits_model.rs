@@ -805,6 +805,9 @@ fn missed_without_a_path() -> WaitsModel {
 /// - `votes-for-an-unseen-successor`: a voter votes for the successor of
 ///   a handover that has no path to it, and keeps an epoch for it that its
 ///   release cannot reach;
+/// - `ignores-members-apart`: a candidate goes on waiting at voters that
+///   name a member that membership has out of its reach, which no claim
+///   tells to make way, and nobody gets the hold;
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
 ///   voter answered it without naming that member;
@@ -862,6 +865,7 @@ fn a_planted_bug_is_found() {
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
+        "ignores-members-apart" => (missed_without_a_path(), HOLDER),
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),

@@ -18,7 +18,9 @@
 //!   ([`HoldCandidate::unreachable`]); a `back` that no way takes is
 //!   lost, and its sender hears so ([`HoldCandidate::back_lost`]).
 //!   Membership has told each candidate which voters are out of its
-//!   reach ([`HoldCandidate::voters_out_of_reach`]).
+//!   reach ([`HoldCandidate::voters_out_of_reach`]), and which candidates
+//!   ([`HoldCandidate::members_apart`]); the dead holder is in nobody's
+//!   view, so apart from nobody.
 //! - **Time.** There is none. Each link carries its messages in order, and
 //!   the next message of any link may arrive next. A voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
 //!   that changed it. Membership's heartbeat comes to each candidate
@@ -69,9 +71,9 @@
 //!   search for cycles needs;
 //! - always: the members send at most the allowance ([`WaitsModel::allowance`]) messages in a run;
 //! - always: a candidate counts a voter out of reach on another member's
-//!   word that its release found no way there (`unreleased`), or as its
-//!   own claim found no way to the holder that voter named, only until the
-//!   voter answers it without naming that member as holder;
+//!   word that its release found no way there (`unreleased`), or as
+//!   membership has the holder that voter named out of its reach, only
+//!   until the voter answers it without naming that member as holder;
 //! - always: a candidate believes its pre-vote waits at a voter only while
 //!   the voter keeps it, waiting or named, or what the voter said of it
 //!   last made it wait no more ([`World::waits_kept`]);
@@ -215,9 +217,10 @@ pub struct World {
     /// hold before.
     pub holds: u8,
     /// Per candidate and voter, once the candidate heard that a release
-    /// found no way to that voter, or its claim no way to the holder that
-    /// voter named: `None` until the voter answers it after that, then the
-    /// holder that the last answer named, if any.
+    /// found no way to that voter, or counted it out as membership has the
+    /// holder that voter named out of its reach: `None` until the voter
+    /// answers it after that, then the holder that the last answer named,
+    /// if any.
     heard: BTreeMap<(WorkerId, WorkerId), Option<Option<WorkerId>>>,
     /// Whether a grant held back came.
     pub came_delayed: bool,
@@ -553,15 +556,6 @@ impl WaitsModel {
                         (&m, Self::index(from))
                     {
                         let out = w.candidates[s].back_lost(to);
-                        // The voters it counts out for that member count
-                        // as reported now.
-                        let marked = (w.candidates[s].unreleased().iter())
-                            .filter(|&(_, &h)| h == to)
-                            .map(|(&v, _)| (from, v))
-                            .collect::<Vec<_>>();
-                        for key in marked {
-                            w.heard.insert(key, None);
-                        }
                         Self::outputs(w, s, out);
                     }
                     return;
@@ -720,6 +714,7 @@ impl Model for WaitsModel {
         };
         for (c, &id) in CANDIDATES.iter().enumerate() {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
+            out.extend(w.candidates[c].members_apart(self.apart(id)));
             out.extend(w.candidates[c].resume());
             Self::outputs(&mut w, c, out);
         }
@@ -941,6 +936,7 @@ impl WaitsModel {
                 w.named_worse = true;
             }
         }
+        Self::note_counted_out(before, &mut w);
         let held = Self::holders(before);
         if Self::holders(&w).iter().any(|h| !held.contains(h)) {
             w.holds = w.holds.saturating_add(1);

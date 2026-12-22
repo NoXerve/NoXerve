@@ -1328,11 +1328,14 @@ fn a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch() {
 }
 
 /// 10 waits for voters 1 and 2, as voter 3 is out of its reach; voter 1
-/// names 20 as holder, and no way takes 10's claim to 20. 10 counts voter
-/// 1 out, has too few voters left, and makes way, so that voter 2 may name
-/// another member; once a link to 20 opens, it asks again.
+/// names 20 as holder, and no way takes 10's claim to 20. A closed link
+/// alone changes nothing: 20 may have crashed, and voter 1 frees itself
+/// once membership tells it so. Once membership has 20 out of 10's reach,
+/// 10 counts voter 1 out, has too few voters left, and makes way, so that
+/// voter 2 may name another member; once membership has 20 in reach
+/// again, it asks again.
 #[test]
-fn a_candidate_whose_claim_finds_no_way_makes_way() {
+fn a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link() {
     let mut c = HoldCandidate::new(10, 1, config(), 1);
     let pre_vote = |round, refusal, e| HoldReply::PreVote {
         round,
@@ -1352,7 +1355,10 @@ fn a_candidate_whose_claim_finds_no_way_makes_way() {
             .any(|o| matches!(o, Output::Peer(20, PeerMessage::Back { claims: true, .. }))),
         "{out:?}"
     );
-    let out = c.back_lost(20);
+    assert!(c.back_lost(20).is_empty());
+    assert!(!c.is_stalled());
+    assert!(c.unreleased().is_empty());
+    let out = c.members_apart([20].into());
     assert!(
         out.iter().any(|o| matches!(o, Output::Withdraw(2, _))),
         "{out:?}"
@@ -1364,7 +1370,7 @@ fn a_candidate_whose_claim_finds_no_way_makes_way() {
     );
     assert!(c.is_stalled());
     assert_eq!(c.unreleased().get(&1), Some(&20));
-    let out = c.voter_back(20);
+    let out = c.members_apart(BTreeSet::new());
     assert!(c.unreleased().is_empty());
     assert!(
         out.iter()
@@ -1373,11 +1379,12 @@ fn a_candidate_whose_claim_finds_no_way_makes_way() {
     );
 }
 
-/// 10's claim finds no way to 20, which voter 1 names as holder; 20 is
-/// dead, and once membership tells voter 1 so, the voter answers the
-/// pre-vote that still waits there, and 10 asks anew.
+/// Voter 1 names 20 as holder, which membership has out of 10's reach;
+/// once voter 1 is free of 20's epoch, as when 20's release reaches it,
+/// the voter answers the pre-vote that still waits there, and 10 asks
+/// anew.
 #[test]
-fn a_candidate_that_made_way_for_a_dead_holder_asks_anew_when_its_voter_answers() {
+fn a_candidate_that_made_way_for_a_holder_out_of_reach_asks_anew_when_its_voter_answers() {
     let mut c = HoldCandidate::new(10, 1, config(), 1);
     let pre_vote = |round, refusal, e| HoldReply::PreVote {
         round,
@@ -1392,7 +1399,7 @@ fn a_candidate_that_made_way_for_a_dead_holder_asks_anew_when_its_voter_answers(
         1,
         sign(1, 10, pre_vote(r(1), Some(Refusal::Held { holder: 20 }), 2)),
     );
-    c.back_lost(20);
+    c.members_apart([20].into());
     assert!(c.is_stalled());
     let out = c.handle(1, sign(1, 10, pre_vote(r(1), None, 2)));
     assert!(c.unreleased().is_empty());
@@ -1404,10 +1411,11 @@ fn a_candidate_that_made_way_for_a_dead_holder_asks_anew_when_its_voter_answers(
     );
 }
 
-/// Voters 1 and 2 name the dead 9, which no claim reaches, and voter 3 is
-/// out of reach: 10 makes way. Voter 1 answers once it learns 9 dead, and
-/// 10 asks anew, but voter 2 still counts out and it makes way again: its
-/// pre-vote stays at voter 2, which answers in turn, and 10 asks anew.
+/// Voters 1 and 2 name 9, which membership has out of 10's reach, and
+/// voter 3 is out of reach: 10 makes way. Voter 1 answers once it is free
+/// of 9's epoch, and 10 asks anew, but voter 2 still counts out and it
+/// makes way again: its pre-vote stays at voter 2, which answers in turn,
+/// and 10 asks anew.
 #[test]
 fn a_candidate_leaves_its_pre_votes_at_every_voter_it_counts_out() {
     let mut c = HoldCandidate::new(10, 1, config(), 1);
@@ -1422,7 +1430,7 @@ fn a_candidate_leaves_its_pre_votes_at_every_voter_it_counts_out() {
     c.unreachable(3, r(1));
     c.handle(1, sign(1, 10, pre_vote(r(1), held)));
     c.handle(2, sign(2, 10, pre_vote(r(1), held)));
-    let out = c.back_lost(9);
+    let out = c.members_apart([9].into());
     assert!(c.is_stalled());
     assert!(
         !out.iter().any(|o| matches!(o, Output::Withdraw(..))),

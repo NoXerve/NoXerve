@@ -1146,6 +1146,10 @@ pub struct HoldCandidate {
     /// to them, by that member: out of reach of the attempts that wait on
     /// them, until this candidate hears from them again.
     unreleased: BTreeMap<WorkerId, WorkerId>,
+    /// Members that membership has in its view and out of this one's
+    /// reach: no claim of their hold reaches them, so the voters that name
+    /// them count out of reach of the attempt under way.
+    apart: BTreeSet<WorkerId>,
     /// Members that told this one, by a `back` with `claims`, that voters
     /// name it as holder, each with the newest epoch it said a voter keeps
     /// for this one: the first release of that epoch takes them as its
@@ -1225,6 +1229,7 @@ impl HoldCandidate {
             kept_for: BTreeSet::new(),
             lost_backs: BTreeSet::new(),
             unreleased: BTreeMap::new(),
+            apart: BTreeSet::new(),
             told: BTreeMap::new(),
             claimers: BTreeSet::new(),
             last_release: None,
@@ -1793,6 +1798,7 @@ impl HoldCandidate {
         if self.unreleased.len() < marked {
             out.extend(self.counted_in_again());
         }
+        self.mark_apart();
         out.extend(self.make_way_for_unreleased());
         out
     }

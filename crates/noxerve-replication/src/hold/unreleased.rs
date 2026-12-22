@@ -1,16 +1,16 @@
 //! A voter that keeps an epoch for a member whose release finds no way to
 //! it: that member says so to those that claim its hold, and a candidate
 //! that waits for that voter makes way, until it hears from the voter
-//! again. A candidate whose claim finds no way to the member that voters
-//! name does the same.
+//! again. A candidate does the same for the voters that name a member
+//! that membership has out of its reach.
 
 use super::*;
 
 impl HoldCandidate {
     /// The voters this candidate counts out of reach as keeping an epoch
     /// for a member that cannot release it there, by that member: its
-    /// release found no way to them, or this candidate's claim found no
-    /// way to it.
+    /// release found no way to them, or membership has it out of this
+    /// candidate's reach, so that no claim tells it to make way.
     pub fn unreleased(&self) -> &BTreeMap<WorkerId, WorkerId> {
         &self.unreleased
     }
@@ -114,21 +114,48 @@ impl HoldCandidate {
         self.unstall()
     }
 
-    /// No way took a claim to `member`: the attempt under way counts each
-    /// voter that named `member` as holder, and has not said yes, out of
-    /// reach, as on `member`'s word that its release found no way there.
-    pub(super) fn holder_unreached(&mut self, member: WorkerId) -> Vec<Output> {
-        let Some(round) = self.attempt_round() else {
+    /// Takes in the members that membership has in its view and out of
+    /// this candidate's reach, as it changes: an event of membership, never
+    /// a link that closed. No claim tells such a member to make way, so the
+    /// attempt under way counts each voter that names it as holder, and
+    /// has not said yes, out of reach, as on that member's word that its
+    /// release found no way there ([`PeerMessage::Unreleased`]). A member
+    /// that membership has in reach again counts as a link to it that
+    /// opened ([`Self::voter_back`]): the voters counted out for it count
+    /// in again. A member that membership says is dead is apart from
+    /// nobody: each voter frees the epoch it keeps for it once its own
+    /// membership says so, and answers the pre-vote that waits there.
+    ///
+    /// [`PeerMessage::Unreleased`]: super::PeerMessage::Unreleased
+    pub fn members_apart(&mut self, apart: BTreeSet<WorkerId>) -> Vec<Output> {
+        if apart == self.apart {
             return Vec::new();
-        };
-        let voters: Vec<WorkerId> = (round.naming.iter())
-            .filter(|&(v, &h)| h == member && !round.yes.contains(v))
-            .map(|(&v, _)| v)
-            .collect();
-        for voter in voters {
-            self.unreleased.insert(voter, member);
         }
-        self.make_way_for_unreleased()
+        let back: BTreeSet<WorkerId> = self.apart.difference(&apart).copied().collect();
+        self.apart = apart;
+        let marked = self.unreleased.len();
+        self.unreleased.retain(|_, m| !back.contains(m));
+        let mut out = if self.unreleased.len() < marked {
+            self.counted_in_again()
+        } else {
+            Vec::new()
+        };
+        self.mark_apart();
+        out.extend(self.make_way_for_unreleased());
+        out
+    }
+
+    /// Counts out of reach each voter of the attempt under way that names
+    /// a member apart from this candidate as holder, and has not said yes.
+    pub(super) fn mark_apart(&mut self) {
+        let Some(round) = self.attempt_round() else {
+            return;
+        };
+        let voters: Vec<(WorkerId, WorkerId)> = (round.naming.iter())
+            .filter(|&(v, h)| self.apart.contains(h) && !round.yes.contains(v))
+            .map(|(&v, &h)| (v, h))
+            .collect();
+        self.unreleased.extend(voters);
     }
 
     /// Ends the attempt under way, as stalled, if the voters that may grant

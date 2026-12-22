@@ -50,14 +50,12 @@ impl HoldCandidate {
     /// the candidate is idle, and by ending the attempt and asking anew if
     /// it waits. A member that is told no more changes nothing.
     ///
-    /// An attempt still under way counts the voters that named `member` as
-    /// holder out of reach, as it does on `member`'s own word that its
-    /// release found no way to a voter ([`PeerMessage::Unreleased`]):
-    /// `member` does not hear that it should make way, and those voters
-    /// keep its epoch.
+    /// The voters that name `member` as holder count out of reach on
+    /// membership's word alone ([`members_apart`]), never on a link that
+    /// closed: a holder that crashed closes its links at once, and its
+    /// voters free themselves once membership tells them it is dead.
     ///
-    /// [`PeerMessage::Unreleased`]: super::PeerMessage::Unreleased
-    ///
+    /// [`members_apart`]: Self::members_apart
     /// [`holder_heard`]: Self::holder_heard
     /// [`voter_back`]: Self::voter_back
     pub fn back_lost(&mut self, member: WorkerId) -> Vec<Output> {
@@ -76,7 +74,7 @@ impl HoldCandidate {
                 _ => Vec::new(),
             };
         }
-        self.holder_unreached(member)
+        Vec::new()
     }
 
     /// The members that voters named as holders in the attempt under way.

@@ -130,6 +130,9 @@ pub enum CandidateInput {
     /// These voters are out of reach:
     /// [`HoldCandidate::voters_out_of_reach`].
     VotersOutOfReach(BTreeSet<WorkerId>),
+    /// These members, in membership's view, are out of reach:
+    /// [`HoldCandidate::members_apart`].
+    MembersApart(BTreeSet<WorkerId>),
     /// The link to this voter closed: [`HoldCandidate::link_closed`].
     LinkClosed(WorkerId),
     /// This voter is back: [`HoldCandidate::voter_back`].
@@ -175,6 +178,7 @@ impl Machine for HoldCandidate {
             CandidateInput::Release => self.release(),
             CandidateInput::HandOver(successor) => self.hand_over(successor),
             CandidateInput::VotersOutOfReach(gone) => self.voters_out_of_reach(gone),
+            CandidateInput::MembersApart(apart) => self.members_apart(apart),
             CandidateInput::LinkClosed(voter) => self.link_closed(voter),
             CandidateInput::VoterBack(voter) => self.voter_back(voter),
             CandidateInput::Heartbeat => self.heartbeat(),

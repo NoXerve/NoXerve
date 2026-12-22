@@ -161,6 +161,14 @@ impl WaitsModel {
             .collect()
     }
 
+    /// The other candidates out of `candidate`'s reach, which membership
+    /// has in its view.
+    pub(super) fn apart(&self, candidate: WorkerId) -> BTreeSet<WorkerId> {
+        (CANDIDATES.into_iter())
+            .filter(|&c| c != candidate && !self.reaches(candidate, c))
+            .collect()
+    }
+
     /// Whether some candidate reaches a quorum of voters.
     pub fn some_reaches(&self) -> bool {
         let config = self.config();

@@ -98,24 +98,31 @@ impl HoldRt {
 
     /// Tells the candidate which voters are out of reach: a release that
     /// the others can no longer finish ends, and a holder that cannot be
-    /// confirmed stops.
+    /// confirmed stops. It tells it too which members membership has in
+    /// its view and out of reach, for which voters that name them count
+    /// out of reach as well; a member that membership says is dead is not
+    /// one of them, as its voters free themselves.
     pub(super) fn tell_reach(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
         let Some(voters) = st.voters.as_ref().filter(|_| !st.stopped) else {
             return;
         };
         let settled = self.settled(mesh);
         let others = voters.iter().copied().filter(|&w| w != self.me);
-        let gone: Option<BTreeSet<WorkerId>> = mesh.with_membership(|ms| {
+        let reach = mesh.with_membership(|ms| {
             // A voter that membership does not know is one it has yet to
             // hear of, or one that died long ago.
             let known = |&w: &WorkerId| settled || ms.status(w).is_some();
             let gone = |w: &WorkerId| ms.is_out_of_reach(*w);
-            others.filter(known).filter(gone).collect()
+            let apart = (ms.members())
+                .filter(|m| m.status.in_view() && ms.is_out_of_reach(m.id))
+                .map(|m| m.id);
+            (others.filter(known).filter(gone).collect(), apart.collect())
         });
-        if let Some(gone) = gone
+        if let Some((gone, apart)) = reach
             && let Some(c) = st.candidate_mut()
         {
-            let out = c.voters_out_of_reach(gone);
+            let mut out = c.voters_out_of_reach(gone);
+            out.extend(c.members_apart(apart));
             self.run(mesh, st, out);
         }
     }

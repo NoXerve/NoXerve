@@ -113,6 +113,19 @@ impl WaitsModel {
             }),
         ]
     }
+
+    /// A voter that a candidate counts out of reach anew, as on a report,
+    /// counts as reported now, for the law that it counts out only until
+    /// the voter answers otherwise.
+    pub(super) fn note_counted_out(before: &World, w: &mut World) {
+        for (c, (old, new)) in before.candidates.iter().zip(&w.candidates).enumerate() {
+            for (&v, &m) in new.unreleased() {
+                if old.unreleased().get(&v) != Some(&m) {
+                    w.heard.insert((CANDIDATES[c], v), None);
+                }
+            }
+        }
+    }
 }
 
 impl World {
