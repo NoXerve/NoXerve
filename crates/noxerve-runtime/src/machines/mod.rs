@@ -15,6 +15,8 @@ pub(crate) mod view;
 
 #[cfg(test)]
 mod sim;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,6 +49,10 @@ pub(crate) struct Core {
     blob_round: pacer::Every,
     /// The members membership suspected at the last of those rounds.
     suspected: BTreeSet<WorkerId>,
+    /// A planted fault: report every suspect at every round, not only
+    /// those newly suspected.
+    #[cfg(test)]
+    every_round: bool,
 }
 
 /// One input to the core.
@@ -98,6 +104,8 @@ impl Core {
             blobs,
             blob_round: pacer::Every::pace(blobs::ROUND),
             suspected: BTreeSet::new(),
+            #[cfg(test)]
+            every_round: false,
         }
     }
 
@@ -275,6 +283,10 @@ impl Core {
                     .filter(|m| m.status == Status::Suspect)
                     .map(|m| m.id),
             );
+        }
+        #[cfg(test)]
+        if self.every_round {
+            self.suspected.clear();
         }
         let new: Vec<WorkerId> = suspects.difference(&self.suspected).copied().collect();
         self.suspected = suspects;
