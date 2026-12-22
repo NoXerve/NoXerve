@@ -113,8 +113,9 @@ impl Waiting {
                 // The waiters rank after it: they need not hear of it. Its
                 // pre-vote counts as answered, so that an older one that
                 // comes late waits for nothing. A release of the member
-                // named ends nothing: it asked again since it held, and
-                // that pre-vote is its own.
+                // named answers nothing here: a pre-vote newer than the
+                // release asked again since it held, and is its own; one
+                // older than it waits no more ([`take_pre_vote`]).
                 self.named = None;
                 self.let_go(n, round);
                 self.told = Some((holder, durable.highest));
@@ -337,6 +338,17 @@ impl HoldVoter {
             } = reply
             {
                 self.made_way(from, link, request);
+            }
+            // A release ends every attempt of its member older than it: a
+            // member releases only between attempts, and sends a release
+            // again with its round of then. A pre-vote of an older round,
+            // open or named, waits no more, as after a withdraw, so that a
+            // better waiter can be named; one of a newer round asked again
+            // since, and stays.
+            if let HoldRequest::Release { round, .. } = *request
+                && let Some(older) = self.kept_round(from).filter(|&r| r < round)
+            {
+                self.withdraw(from, older);
             }
             self.keep_place(from, link, request, reply);
             return;

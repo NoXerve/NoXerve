@@ -273,16 +273,17 @@ fn a_candidate_makes_no_way_at_a_voter_that_spoke_again() {
     );
 }
 
-/// 20 holds, asks again, and releases, its pre-vote taken first: the voter
-/// names it still. That pre-vote is its own, newer than its grant, and the
-/// release does not answer it; a copy of it that comes again waits here.
+/// 20 holds, releases, and asks again; its release, lost on a link that
+/// closed, comes again after its new pre-vote: the voter names it still.
+/// That pre-vote is its own, newer than the release, which does not answer
+/// it.
 #[test]
-fn a_holder_that_asks_again_before_its_release_stays_named() {
+fn a_holder_that_asks_again_before_its_release_comes_stays_named() {
     let mut v = HoldVoter::new();
     ask(&mut v, &[20]);
     v.handle(20, &grant(2, 1));
     assert_eq!(v.holding().map(|h| h.worker), Some(20));
-    let again = pre_vote(3);
+    let again = pre_vote(5);
     let reply = v.vote(20, &again).reply;
     v.take_pre_vote(20, 0, &again, &reply);
     assert_eq!(v.named(), Some(20));
@@ -295,6 +296,38 @@ fn a_holder_that_asks_again_before_its_release_stays_named() {
     };
     v.handle(20, &release);
     assert_eq!(v.named(), Some(20), "its pre-vote is not answered");
+}
+
+/// 30 holds at the voter, where 10, which ranks before it, waits. 30 asks
+/// again, and is named, then makes way and releases: its release ends that
+/// attempt, and 10 is named. Left named, 30 would hold the voter from 10,
+/// while voters that name 10 hold it from 30.
+#[test]
+fn a_release_ends_the_naming_of_an_older_pre_vote_of_its_member() {
+    for waits in [true, false] {
+        let mut v = HoldVoter::new();
+        ask(&mut v, &[30]);
+        v.handle(30, &grant(2, 1));
+        assert_eq!(
+            refusal(&v.handle(10, &pre_vote(1))),
+            Some(Refusal::Held { holder: 30 })
+        );
+        while v.due().is_some() {}
+        let again = pre_vote(3);
+        let reply = v.vote(30, &again).reply;
+        v.take_pre_vote(30, 0, &again, &reply);
+        assert_eq!(v.named(), Some(30));
+        let release = HoldRequest::Release {
+            round: r(4),
+            token: token(1),
+            successor: None,
+            version: 0,
+            waits,
+        };
+        assert!(matches!(v.handle(30, &release), HoldReply::Released { .. }));
+        assert_eq!(v.due().map(|(w, _)| w), Some(10), "waits: {waits}");
+        assert_eq!(v.named(), Some(10));
+    }
 }
 
 /// The voter names 5 while it takes the holder 9 for dead by mistake, and
