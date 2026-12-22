@@ -1,0 +1,167 @@
+//! A member answers a watch once the start watched leaves its view, and
+//! not before.
+
+use noxerve_membership::{Message, Status, Update};
+
+use super::super::tests::{alone, link_from, until};
+use super::*;
+use crate::serve::worker_id;
+
+/// Runs the membership of `mesh`, through `seeds`: with none, a group of
+/// its own.
+fn membership(mesh: &Arc<Mesh>, seeds: Vec<String>) {
+    let membership = Membership::new(
+        mesh.me,
+        "quic://127.0.0.1:1".to_string(),
+        mesh.meta(),
+        MembershipConfig::default(),
+        NodeDraws::new(mesh.draw_key.clone(), mesh.me, mesh.incarnation),
+    );
+    let mut machine = ViewMachine::new(membership, Some(Vec::new()));
+    machine.step(view::Input::Join(seeds), &mut Vec::new());
+    mesh.core.lock().unwrap().view = Some(machine);
+    mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
+}
+
+/// Tells `mesh` of `id` with `status`, as gossip from `from`.
+fn tell(mesh: &Arc<Mesh>, from: WorkerId, id: WorkerId, status: Status) {
+    let news = Update {
+        id,
+        incarnation: 3,
+        status,
+        addr: "quic://127.0.0.1:2".into(),
+        meta: Default::default(),
+        accuser: None,
+    };
+    mesh.step_view(view::Input::Receive {
+        from,
+        link: 0,
+        message: Message::Gossip {
+            heartbeat: 0,
+            gossip: vec![news],
+        },
+    });
+}
+
+fn watch(id: u64, worker: WorkerId, incarnation: u64) -> Bytes {
+    let start = wire::Start {
+        worker,
+        incarnation,
+    };
+    wire::encode(&Frame::WatchStart(wire::WatchStart { id, start })).unwrap()
+}
+
+/// The answers to watches sent on a link: their ids, and the later starts.
+fn gone(sent: &Mutex<Vec<Frame>>) -> Vec<(u64, Option<u64>)> {
+    let sent = sent.lock().unwrap();
+    let gone = sent.iter().filter_map(|f| match f {
+        Frame::StartGone(g) => Some((g.id, g.later)),
+        _ => None,
+    });
+    gone.collect()
+}
+
+fn peer() -> WorkerId {
+    worker_id(&PeerKey::generate().unwrap().peer_id())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_answers_a_watch_once_the_start_is_declared_dead() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let admitter = peer();
+    tell(&mesh, admitter, admitter, Status::Alive);
+    let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    tx.send(watch(5, admitter, 8 << 32)).unwrap();
+    until("the watch is kept", || {
+        mesh.watches.lock().unwrap().len() == 1
+    })
+    .await;
+    // A while, in which it could answer.
+    mesh.driver.until(mesh.driver.after(20)).await;
+    assert_eq!(gone(&asker.sent), []);
+    tell(&mesh, admitter, admitter, Status::Dead);
+    until("the asker hears that the start is gone", || {
+        gone(&asker.sent) == [(5, None)]
+    })
+    .await;
+    assert!(mesh.watches.lock().unwrap().is_empty());
+    mesh.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_answers_at_once_a_watch_on_a_start_a_later_one_passed() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let admitter = peer();
+    tell(&mesh, admitter, admitter, Status::Alive);
+    assert_eq!(mesh.hear(admitter, 9 << 32), Ok(()));
+    let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    tx.send(watch(6, admitter, 8 << 32)).unwrap();
+    until("the asker hears of the later start", || {
+        gone(&asker.sent) == [(6, Some(9 << 32))]
+    })
+    .await;
+    mesh.leave().await;
+}
+
+/// A worker that is not in its group yet, as one in limbo, keeps the watch
+/// until it is, and then answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_not_in_its_group_yet_answers_a_watch_once_it_is() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, vec!["quic://127.0.0.1:7".into()]);
+    let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    tx.send(watch(7, peer(), 8 << 32)).unwrap();
+    until("the watch is kept", || {
+        mesh.watches.lock().unwrap().len() == 1
+    })
+    .await;
+    mesh.driver.until(mesh.driver.after(20)).await;
+    assert_eq!(gone(&asker.sent), []);
+    let seed = peer();
+    let list = Update {
+        id: seed,
+        incarnation: 1,
+        status: Status::Alive,
+        addr: "quic://127.0.0.1:7".into(),
+        meta: Default::default(),
+        accuser: None,
+    };
+    mesh.step_view(view::Input::Receive {
+        from: seed,
+        link: 0,
+        message: Message::Sync {
+            heartbeat: 1,
+            members: vec![list],
+            reply: false,
+        },
+    });
+    assert_eq!(mesh.with_membership(|m| m.is_joined()), Some(true));
+    until("the asker hears that the start is gone", || {
+        gone(&asker.sent) == [(7, None)]
+    })
+    .await;
+    mesh.leave().await;
+}
+
+/// A watch asked on a link that closes is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_is_dropped_with_its_link() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let admitter = peer();
+    tell(&mesh, admitter, admitter, Status::Alive);
+    let (_asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    tx.send(watch(8, admitter, 8 << 32)).unwrap();
+    until("the watch is kept", || {
+        mesh.watches.lock().unwrap().len() == 1
+    })
+    .await;
+    drop(tx);
+    until("the watch is dropped", || {
+        mesh.watches.lock().unwrap().is_empty()
+    })
+    .await;
+    mesh.leave().await;
+}

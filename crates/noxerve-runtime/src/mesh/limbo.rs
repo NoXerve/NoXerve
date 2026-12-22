@@ -37,6 +37,8 @@ pub(crate) enum Heard {
     Paused(usize),
     /// This start of a worker is known.
     Started(WorkerId, Incarnation),
+    /// The watch through this address on this start ended so.
+    Watched(usize, wire::Start, Answer),
 }
 
 impl Mesh {
@@ -58,6 +60,7 @@ impl Mesh {
                 pauses: BTreeMap::new(),
                 admitted: BTreeMap::new(),
                 refusals: BTreeMap::new(),
+                watches: BTreeMap::new(),
                 next: 0,
                 over: false,
             };
@@ -90,6 +93,8 @@ struct Task {
     /// start that admitted it.
     admitted: BTreeMap<usize, (Admitted, Option<wire::Start>)>,
     refusals: BTreeMap<usize, Refused>,
+    /// The watches on the start that admitted this worker, by address.
+    watches: BTreeMap<usize, Running<()>>,
     next: u64,
     /// The start cannot go on.
     over: bool,
@@ -97,6 +102,7 @@ struct Task {
 
 impl Task {
     async fn run(mut self, mesh: &Arc<Mesh>, mut heard: mpsc::UnboundedReceiver<Heard>) {
+        self.watch_all(mesh);
         loop {
             let woken = mesh.in_group.notified();
             tokio::pin!(woken);
@@ -137,11 +143,47 @@ impl Task {
             // does not answer for a while, says nothing of the kind: the
             // gossip join goes on asking it.
             Heard::Started(worker, incarnation) if self.is_passed(worker, incarnation) => {
+                self.watches.clear();
                 join::Input::Again(None)
             }
-            Heard::Started(..) => return,
+            // Workers may have come back: those not watched are asked.
+            Heard::Started(..) => return self.watch_all(mesh),
+            // A member said that the start that admitted this worker left
+            // its view: it joins again, and keeps that start's address,
+            // which then only an answer settles.
+            Heard::Watched(at, start, answer) => {
+                if self.admitter.1 != Some(start) || self.watches.remove(&at).is_none() {
+                    return;
+                }
+                let Answer::Gone = answer else {
+                    return;
+                };
+                self.watches.clear();
+                let kept = self.config.addrs.iter().position(|a| *a == self.admitter.0);
+                join::Input::Again(kept)
+            }
         };
         self.step(mesh, input);
+    }
+
+    /// While this worker waits for its admitter's list, asks every other
+    /// address it joins through to say once the start that admitted it
+    /// leaves the view there; those asked already go on.
+    fn watch_all(&mut self, mesh: &Arc<Mesh>) {
+        let Some(start) = self.admitter.1.filter(|_| self.join.has_ended()) else {
+            return;
+        };
+        for (at, addr) in self.config.addrs.iter().enumerate() {
+            if *addr == self.admitter.0 || self.watches.contains_key(&at) {
+                continue;
+            }
+            let (config, heard, addr) = (self.config.clone(), self.heard.clone(), addr.clone());
+            let watch = mesh.driver.run(async move {
+                let answer = joining::watch(&config, &addr, start).await;
+                let _ = heard.send(Heard::Watched(at, start, answer));
+            });
+            self.watches.insert(at, watch);
+        }
     }
 
     /// Whether this start of a worker passes the one that admitted this
@@ -203,6 +245,7 @@ impl Task {
             },
             Answer::None(why) => join::Input::Unanswered(at, why),
             Answer::Late => join::Input::Late(at),
+            Answer::Gone => join::Input::Unanswered(at, "no answer to a join".into()),
         })
     }
 
@@ -298,6 +341,7 @@ impl Task {
         }
         mesh.relist(Some(admitted.members));
         mesh.step_view(view::Input::Join(vec![addr]));
+        self.watch_all(mesh);
     }
 
     /// Nothing is asked any more.
@@ -305,6 +349,7 @@ impl Task {
         self.asks.clear();
         self.pauses.clear();
         self.admitted.clear();
+        self.watches.clear();
     }
 
     /// Nobody admits this worker any more: its start ends, as one that

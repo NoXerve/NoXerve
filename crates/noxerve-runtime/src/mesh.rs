@@ -44,6 +44,7 @@ mod ranking;
 pub(crate) mod relay;
 mod routing;
 pub(crate) mod starts;
+mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -230,6 +231,8 @@ pub(crate) struct Mesh {
     in_group: Notify,
     /// What a worker in limbo hears of, until it is in its group.
     limbo: Mutex<Option<mpsc::UnboundedSender<limbo::Heard>>>,
+    /// The watches workers in limbo keep here.
+    watches: Mutex<watch::Watches>,
     pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
     /// Set, under the `links` lock, once this worker has left: from then on
@@ -322,6 +325,7 @@ impl Mesh {
             complete: OnceLock::new(),
             in_group: Notify::new(),
             limbo: Mutex::new(None),
+            watches: Mutex::new(BTreeMap::new()),
             pool: Mutex::new(BTreeMap::new()),
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
@@ -999,6 +1003,7 @@ impl Mesh {
         }
         link.shut();
         link.held.close();
+        self.drop_watches(link.id);
         leave::lost(self, link.id);
         self.relay_closed(link.id);
         // A wait for an effect record sent over the link may be lost: the
@@ -1123,6 +1128,7 @@ impl Mesh {
                 view::Output::ViewChanged(_) => {}
                 view::Output::Member(event) => {
                     self.hear_of(&event);
+                    self.check_watches();
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
                     }
@@ -1140,7 +1146,10 @@ impl Mesh {
                     }
                 }
                 view::Output::Event(e) => self.events.emit(e),
-                view::Output::InGroup => self.in_group.notify_waiters(),
+                view::Output::InGroup => {
+                    self.in_group.notify_waiters();
+                    self.check_watches();
+                }
                 view::Output::Round => {
                     self.leaving.rounds.send_modify(|n| *n += 1);
                     self.refresh_via();
@@ -1221,7 +1230,8 @@ impl Mesh {
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => self.answer(link, join.id),
-            Frame::Admitted(_) | Frame::Joining(_) => {}
+            Frame::WatchStart(watch) => self.watch_start(link, watch),
+            Frame::Admitted(_) | Frame::Joining(_) | Frame::StartGone(_) => {}
             Frame::Membership(message) => {
                 if !link.is_member() {
                     return;

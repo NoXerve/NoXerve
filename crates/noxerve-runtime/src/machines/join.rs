@@ -303,6 +303,11 @@ impl Join {
         (0..self.addresses.len()).any(|i| self.addresses[i].kept && !self.is_settled(i))
     }
 
+    /// Whether the join is over: admitted, founded or failed.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.end.is_some()
+    }
+
     /// Whether the address gives an answer this worker waits for.
     fn awaits(&self, i: usize) -> bool {
         matches!(

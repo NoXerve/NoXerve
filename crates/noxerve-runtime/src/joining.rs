@@ -272,6 +272,8 @@ pub(crate) enum Answer {
     None(String),
     /// Nothing within [`ASK_TICKS`]; the request goes on.
     Late,
+    /// The start watched left the member's view: [`wire::StartGone`].
+    Gone,
 }
 
 /// What happened to the door.
@@ -475,6 +477,7 @@ impl Task {
                     },
                     Answer::None(why) => join::Input::Unanswered(at, why),
                     Answer::Late => join::Input::Late(at),
+                    Answer::Gone => join::Input::Unanswered(at, "no answer to a join".into()),
                 };
                 self.step(input);
             }
@@ -909,6 +912,7 @@ async fn next_answer(
             }
             Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted, *from)),
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
+            Frame::StartGone(_) => return Ok(Answer::Gone),
             _ => {}
         }
     }
@@ -961,3 +965,6 @@ impl Connection for Replayed {
 
 #[cfg(test)]
 mod tests;
+mod watch;
+
+pub(crate) use watch::watch;

@@ -31,6 +31,7 @@ impl Mesh {
     ) -> Result<(), Incarnation> {
         hear(&self.driver, &self.starts, worker, incarnation)?;
         self.hear_in_limbo(super::limbo::Heard::Started(worker, incarnation));
+        self.check_watches();
         Ok(())
     }
 

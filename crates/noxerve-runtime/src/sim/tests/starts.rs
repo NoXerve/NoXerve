@@ -150,7 +150,7 @@ fn a_joining_worker_answers_joins_and_opens_no_other_link() {
 fn start_in(
     group: &Group,
     machine: u64,
-    (through, founding): (Option<u64>, Founding),
+    (through, founding): (&[u64], Founding),
     then: impl FnOnce(&Group, &Worker) + Send + 'static,
 ) {
     let world = &group.world;
@@ -164,7 +164,7 @@ fn start_in(
         .data_dir("data")
         .register("marks")
         .driver(home.driver());
-    if let Some(through) = through {
+    for through in through {
         builder = builder.join(format!("quic://127.0.0.1:{through}"));
     }
     let group = group.clone();
@@ -202,10 +202,10 @@ fn a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again() {
             world.run(async move {
                 let g = &group;
                 let up = move |machine: u64| move || g.worker(machine).is_some();
-                start_in(g, 1, (None, Founding::Wait), |_, _| {});
+                start_in(g, 1, (&[], Founding::Wait), |_, _| {});
                 group.until("worker 1 is up", up(1)).await;
                 let first = group.worker(1).unwrap().mesh().incarnation;
-                start_in(g, 2, (Some(1), Founding::Wait), |group, worker| {
+                start_in(g, 2, (&[1], Founding::Wait), |group, worker| {
                     group.crash(1);
                     in_limbo(group, worker);
                 });
@@ -213,7 +213,7 @@ fn a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again() {
                 if empty {
                     group.world.set_files(1, BTreeMap::new());
                 }
-                start_in(g, 1, (Some(2), Founding::Found), |_, _| {});
+                start_in(g, 1, (&[2], Founding::Found), |_, _| {});
                 group.until("worker 1 is up again", up(1)).await;
                 let both =
                     || (1..=2).all(|m| group.worker(m).is_some_and(|w| w.peers().len() == 2));
@@ -242,11 +242,11 @@ fn a_worker_whose_link_to_its_admitter_breaks_for_a_while_joins_the_same_group()
         world.run(async move {
             let g = &group;
             let up = move |machine: u64| move || g.worker(machine).is_some();
-            start_in(g, 1, (None, Founding::Wait), |_, _| {});
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
             group.until("worker 1 is up", up(1)).await;
             // Set to found, it would start a group of its own if it took
             // its admitter for gone.
-            start_in(g, 2, (Some(1), Founding::Found), |group, worker| {
+            start_in(g, 2, (&[1], Founding::Found), |group, worker| {
                 group.world.cut(1, 2);
                 in_limbo(group, worker);
             });
@@ -259,6 +259,49 @@ fn a_worker_whose_link_to_its_admitter_breaks_for_a_while_joins_the_same_group()
             group.until("workers 1 and 2 see each other", both).await;
             assert_eq!(starts().collect::<Vec<_>>(), before, "seed {seed}");
             assert!(group.worker(1).unwrap().admitted().is_none(), "seed {seed}");
+        });
+    }
+}
+
+/// Worker 1 admits worker 2, which joins through member 3 as well, cut
+/// from it meanwhile, and crashes for good before 2 has its group's list;
+/// once 2 reaches 3 again, worker 4 joins through 2 alone. 3, asked by 2,
+/// tells it once it has declared 1 dead: 2 joins again, through 3, and 2
+/// and 4 end in the group. Without that word, 2 would wait for 1 for
+/// ever, and 4 for 2.
+#[test]
+fn a_worker_whose_admitter_is_gone_for_good_enters_through_a_member() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 3, (&[1], Founding::Wait), |_, _| {});
+            group
+                .until("workers 1 and 3 see each other", || sees(&[1, 3]))
+                .await;
+            group.world.cut(2, 3);
+            start_in(g, 2, (&[1, 3], Founding::Wait), |group, worker| {
+                in_limbo(group, worker);
+                group.crash(1);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            // Past the break of the links between 2 and 3 that the cut
+            // brings about.
+            group.world.sleep(millis(3_500)).await;
+            group.world.heal(2, 3);
+            start_in(g, 4, (&[2], Founding::Wait), |_, _| {});
+            group
+                .until("workers 2, 3 and 4 see each other", || sees(&[2, 3, 4]))
+                .await;
         });
     }
 }
