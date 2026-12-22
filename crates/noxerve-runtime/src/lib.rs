@@ -107,7 +107,7 @@ pub mod watch;
 pub mod wire;
 pub mod worker;
 
-pub use blob::{Blob, BlobOptions, BlobReader};
+pub use blob::{Blob, BlobOptions, BlobReader, Written};
 pub use callables::CallableRef;
 pub use credentials::{Caller, Credentials};
 pub use hold::{
