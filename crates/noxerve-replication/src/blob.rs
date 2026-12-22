@@ -28,16 +28,36 @@
 //!   fewest failures in a row, then the least busy, and spreads items over
 //!   equal sources.
 //! - **Retries.** A request is **overdue** when its source answered
-//!   `overtaken` requests sent after it, when the caller reports the source
-//!   [unreachable](BlobStore::unreachable) (its link closed, or membership
-//!   suspects it), or, as a last resort, after `timeout_ticks` ticks of the
-//!   store without a piece of the answer. An overdue request counts as a
-//!   failure of its source and goes to another. A source that failed `f`
-//!   times in a row is skipped for `backoff_ticks × 2^(f-1)` ticks. A
+//!   `overtaken` requests sent after it, or when the caller reports the
+//!   source [unreachable](BlobStore::unreachable): a request could not
+//!   be sent to it, or membership declared it dead or gone. A request whose link closed is [asked again](BlobStore::resend).
+//!   Each request has a number that its answers carry back: an answer to
+//!   any request but the one out ends nothing and spends no source.
+//!   No time makes a request overdue: a source that is reachable
+//!   answers. An overdue request counts as a failure of its source and
+//!   goes to another. A source that was only overtaken may still answer,
+//!   as it serves requests in parallel: it stays a source for the item. A source that failed `f`
+//!   times in a row is skipped for `backoff_ticks × 2^(f-1)` ticks: the
+//!   back-off paces the asks, and decides nothing else. A
 //!   source that answered [`Missing`](BlobMessage::Missing), or sent an
 //!   item that does not match its hash, is not asked for that item again
 //!   until `recheck_fetches` other items arrived, the view changed, or, as
-//!   a last resort, `recheck_ticks` ticks passed.
+//!   a last resort, `recheck_ticks` ticks passed. A `missing` answer names
+//!   where the item may still be: the answering replica's own sources and
+//!   pinners for it, which become sources too.
+//! - **Unavailable.** Each source is asked for an item at most once until
+//!   the item is [unavailable](BlobEvent::Unavailable): every source the
+//!   store knows for it answered the request for it `missing`, sent it
+//!   corrupt, or could not be sent it. A source that backs off is not
+//!   spent: the item waits until it is asked. A member that membership
+//!   declared gone is no source ([`BlobStore::gone`]). The store reports
+//!   the item, and a read that waits for it ends there if every source
+//!   failed it since the wait began ([`BlobStore::renew`],
+//!   [`BlobStore::reported`]): each failure has a number, so a wait that
+//!   begins later does not undo the progress of one before it. A
+//!   pinned blob goes on pulling it, as the back-offs and rechecks allow.
+//!   The sources are finite, so this ends on answers alone, also when
+//!   replicas that lack the item name each other.
 //! - **Checks.** Every item is checked against its hash before it is
 //!   stored. A corrupt one is dropped and reported
 //!   ([`BlobEvent::Corrupt`]).
@@ -78,6 +98,13 @@ pub use messages::{BlobEvent, BlobMessage, BlobOutput, Checked, ItemState};
 pub use pins::{Holder, PinNumber, Pinner};
 pub use storage::{MemoryStorage, Storage};
 
+/// The most workers a `missing` answer names. It names the sources and
+/// the pinners of the blobs that use the item on the answering replica:
+/// a replica set of `[workers] replicas` workers and the writer that pins
+/// the blob, with room for the workers that pin it later. The rest of
+/// them are named by the workers named.
+pub const MISSING_SOURCES: usize = 16;
+
 /// Limits of a [`BlobStore`], in ticks of the store's own loop and in
 /// counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,9 +112,6 @@ pub struct BlobConfig {
     /// A request whose source answered this many requests sent after it,
     /// with no piece of its own answer since, is overdue.
     pub overtaken: u32,
-    /// The last resort: a request with no piece of its answer for this many
-    /// ticks is overdue.
-    pub timeout_ticks: u64,
     /// The back-off after a source's first failure in a row, in ticks; it
     /// doubles with every further one.
     pub backoff_ticks: u64,
@@ -112,14 +136,13 @@ pub struct BlobConfig {
 }
 
 impl Default for BlobConfig {
-    /// For a loop that ticks every 100 ms: overdue after 4 later answers or
-    /// 20 ticks, back-off from 2 to 256 ticks, a lacking source asked again
+    /// For a loop that ticks every 100 ms: overdue after 4 later answers,
+    /// back-off from 2 to 256 ticks, a lacking source asked again
     /// after 16 other fetches or 50 ticks, 16 requests in flight and 4 per
     /// source, 6000 ticks of grace, and 1024 chunks a call.
     fn default() -> Self {
         Self {
             overtaken: 4,
-            timeout_ticks: 20,
             backoff_ticks: 2,
             max_backoff_ticks: 256,
             recheck_fetches: 16,
@@ -204,6 +227,9 @@ pub struct BlobStore<S> {
     fetched: u64,
     /// Requests sent so far.
     requests: u64,
+    /// Failures of a source for an item so far, each of which has its
+    /// number: see [`BlobStore::failures`].
+    failures: u64,
 }
 
 impl<S: Storage> BlobStore<S> {
@@ -228,6 +254,7 @@ impl<S: Storage> BlobStore<S> {
             ticks: 0,
             fetched: 0,
             requests: 0,
+            failures: 0,
         }
     }
 
@@ -362,6 +389,7 @@ impl<S: Storage> BlobStore<S> {
             Some(a) => ItemState::Fetching {
                 from: a.from,
                 since: a.since,
+                request: a.order,
             },
             None if self.need(hash).is_some() => ItemState::Want,
             None => ItemState::None,
@@ -413,8 +441,8 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    /// Runs one tick: moves on requests overdue for `timeout_ticks`, and
-    /// sends new ones. Call it at a steady pace, such as every 100 ms.
+    /// Runs one tick: sends the requests that the back-offs and rechecks
+    /// held back. Call it at a steady pace, such as every 100 ms.
     pub fn tick(&mut self) -> Vec<BlobOutput> {
         self.ticks += 1;
         self.poll()
@@ -446,8 +474,10 @@ impl<S: Storage> BlobStore<S> {
     /// events to report.
     pub fn handle(&mut self, from: WorkerId, msg: BlobMessage) -> Vec<BlobOutput> {
         let mut out = Vec::new();
-        if let BlobMessage::Item { hash, .. } | BlobMessage::Missing(hash) = &msg {
-            self.overtake(from, hash);
+        if let BlobMessage::Item { hash, request, .. }
+        | BlobMessage::Missing { hash, request, .. } = &msg
+        {
+            self.overtake(from, hash, *request);
         }
         match msg {
             BlobMessage::Pin {
@@ -506,17 +536,38 @@ impl<S: Storage> BlobStore<S> {
                     number,
                 }));
             }
-            BlobMessage::Get(hash) => {
+            BlobMessage::Get { hash, request } => {
                 let reply = match self.storage.get(&hash) {
-                    Some(bytes) => BlobMessage::Item { hash, bytes },
-                    None => BlobMessage::Missing(hash),
+                    Some(bytes) => BlobMessage::Item {
+                        hash,
+                        request,
+                        bytes,
+                    },
+                    None => BlobMessage::Missing {
+                        hash,
+                        request,
+                        sources: self.named(&hash, |_| true),
+                    },
                 };
                 out.push(BlobOutput::Send(from, reply));
             }
-            BlobMessage::Item { hash, bytes } => self.receive(from, hash, bytes, &mut out),
-            BlobMessage::Missing(hash) => {
-                self.lack(from, hash);
-                self.unask(&hash, Some(from));
+            BlobMessage::Item {
+                hash,
+                request,
+                bytes,
+            } => self.receive((from, request), hash, bytes, &mut out),
+            BlobMessage::Missing {
+                hash,
+                request,
+                sources,
+            } => {
+                // An answer to an earlier request only names sources.
+                if self.answers(&hash, (from, request)) {
+                    self.lack(from, hash);
+                    self.spend(from, &hash);
+                    self.unask(&hash, Some(request));
+                }
+                self.learn(&hash, &sources);
             }
         }
         self.scan();
@@ -524,16 +575,36 @@ impl<S: Storage> BlobStore<S> {
         out
     }
 
-    /// Takes in an answer from `from` to the request for `hash`, whose
-    /// item the caller checked against its hash and, unless it is corrupt,
-    /// put in the [`storage`](Self::storage_mut). For a caller that checks
-    /// and stores items away from this state machine; [`handle`](Self::handle)
-    /// with [`BlobMessage::Item`] does both here.
-    pub fn checked(&mut self, from: WorkerId, hash: Hash, item: Checked) -> Vec<BlobOutput> {
+    /// The item `from` sent for `hash`, answering request `request`, could
+    /// not be stored here: the request ends, and `from` is not asked for
+    /// the item again for a while, as after `missing`.
+    pub fn unkept(&mut self, from: WorkerId, hash: Hash, request: u64) -> Vec<BlobOutput> {
         let mut out = Vec::new();
-        self.overtake(from, &hash);
+        if self.answers(&hash, (from, request)) {
+            self.lack(from, hash);
+            self.spend(from, &hash);
+            self.unask(&hash, Some(request));
+        }
+        self.schedule(&mut out);
+        out
+    }
+
+    /// Takes in the answer of `from` to its request `request` for `hash`,
+    /// whose item the caller checked against its hash and, unless it is
+    /// corrupt, put in the [`storage`](Self::storage_mut). For a caller
+    /// that checks and stores items away from this state machine;
+    /// [`handle`](Self::handle) with [`BlobMessage::Item`] does both here.
+    pub fn checked(
+        &mut self,
+        from: WorkerId,
+        hash: Hash,
+        request: u64,
+        item: Checked,
+    ) -> Vec<BlobOutput> {
+        let mut out = Vec::new();
+        self.overtake(from, &hash, request);
         match self.need_or_asked(&hash) {
-            Some(need) => self.take(from, hash, need, item, &mut out),
+            Some(need) => self.take((from, request), hash, need, item, &mut out),
             // It came too late for the one who wanted it.
             None => self.stored(&hash),
         }

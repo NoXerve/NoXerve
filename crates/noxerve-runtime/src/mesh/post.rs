@@ -154,7 +154,7 @@ fn about(frame: &Frame) -> About {
                 BlobMessage::Pin { .. } | BlobMessage::Unpin { .. } => "a request to keep a blob",
                 BlobMessage::Pinned { .. } | BlobMessage::Unpinned { .. } => "a replica's answer",
                 BlobMessage::Get { .. } => "a request for a blob",
-                BlobMessage::Item { .. } | BlobMessage::Missing(_) => "a piece of a blob",
+                BlobMessage::Item { .. } | BlobMessage::Missing { .. } => "a piece of a blob",
             };
             (format!("{what} of [state.{name}]"), vec![], Program)
         }
@@ -462,10 +462,9 @@ impl Link {
 
     /// Queues the frames of one large item on the bulk queue. They go out
     /// in order, one at a time, whenever no other frame waits, so that the
-    /// item does not hold up calls on the link. They are dropped, unsent,
-    /// if the first cannot go out by `start_by`. Fails if a frame is too
+    /// item does not hold up calls on the link. Fails if a frame is too
     /// large, the bulk queue is full or the link is closed.
-    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Deadline) -> Result<(), Failure> {
+    pub(crate) fn post_bulk(&self, frames: &[Frame]) -> Result<(), Failure> {
         let mut pieces = VecDeque::with_capacity(frames.len());
         let mut bytes = 0;
         for frame in frames {
@@ -487,16 +486,10 @@ impl Link {
                 "the link's bulk queue is full",
             ));
         }
-        self.bulk
-            .send(Bulk {
-                pieces,
-                start_by,
-                bytes,
-            })
-            .map_err(|_| {
-                self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
-                Failure::new(FailureKind::Unavailable, "the link closed")
-            })
+        self.bulk.send(Bulk { pieces }).map_err(|_| {
+            self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+            Failure::new(FailureKind::Unavailable, "the link closed")
+        })
     }
 
     /// Answers request `id`.
