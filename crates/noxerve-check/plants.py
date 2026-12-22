@@ -496,13 +496,14 @@ PLANTS = {
     "lets-a-replaced-naming-go": [
         (
             WAIT,
-            "                    self.waiting.open.insert(n, (r, v));\n                }\n            }",
-            "                    self.waiting.open.insert(n, (r, v));\n"
-            f"                    if {on('lets-a-replaced-naming-go')} {{\n"
-            "                        self.waiting.open.remove(&n);\n"
-            "                        self.waiting.let_go(n, r);\n"
-            "                    }\n"
-            "                }\n            }",
+            "                    Some((n, r, v)) => self.waiting.reopen(n, r, v),",
+            "                    Some((n, r, v)) => {\n"
+            "                        self.waiting.reopen(n, r, v);\n"
+            f"                        if {on('lets-a-replaced-naming-go')} {{\n"
+            "                            self.waiting.open.remove(&n);\n"
+            "                            self.waiting.let_go(n, r);\n"
+            "                        }\n"
+            "                    }",
         )
     ],
     "withdrawn-pre-vote-waits": [
