@@ -75,11 +75,13 @@ pub(crate) enum Input {
         /// Whether the reason is `denied`.
         denied: bool,
     },
-    /// The worker at this address knows a later start of this worker, which
-    /// goes on as a start after that.
+    /// The worker at this address knows a later start of this worker, or,
+    /// with no address, a worker that watches an earlier start of this
+    /// worker named one this start does not pass: this worker goes on as a
+    /// start after that.
     Raised {
-        /// The address.
-        at: usize,
+        /// The address, if one refused.
+        at: Option<usize>,
         /// The incarnation of the new start.
         incarnation: u64,
     },
@@ -102,6 +104,13 @@ pub(crate) enum Input {
     Gone(u64),
     /// The worker cannot go on with its start.
     Stopped,
+    /// The start that admitted this worker is gone, and this worker is not
+    /// in the group yet: nobody gives it the group's list. It joins again,
+    /// as the same start, through the same addresses, and goes on telling
+    /// those that asked what it depends on. With the place of that start's
+    /// address if a member said that start is gone, and no later start of
+    /// it is known: no silence there settles it.
+    Again(Option<usize>),
 }
 
 /// One output of the `join` state machine.
@@ -158,6 +167,8 @@ struct Address {
     refused: bool,
     /// It was asked by a start before this one, and has not answered yet.
     earlier: bool,
+    /// It is kept: only an answer settles it, never silence.
+    kept: bool,
     /// Why the last attempt got no answer.
     why: String,
 }
@@ -183,6 +194,8 @@ pub(crate) struct Join {
     addresses: Vec<Address>,
     /// The addresses to ask, in order.
     queue: VecDeque<usize>,
+    /// That order, to join again by.
+    order: Vec<usize>,
     /// This worker's own report.
     report: Report,
     /// The workers that asked, by link: the reports each has.
@@ -252,11 +265,13 @@ impl Join {
                     failed: 0,
                     refused: false,
                     earlier: false,
+                    kept: false,
                     why: String::new(),
                 };
                 order.len()
             ],
-            queue: order.into(),
+            queue: order.clone().into(),
+            order,
             report,
             askers: BTreeMap::new(),
             refused: None,
@@ -265,9 +280,34 @@ impl Join {
         }
     }
 
+    /// This machine, for the mesh to go on with once the door that ran it
+    /// closes: those that asked the door ask the mesh again.
+    pub(crate) fn handed(mut self) -> Self {
+        self.askers.clear();
+        self
+    }
+
     fn is_settled(&self, i: usize) -> bool {
         let a = &self.addresses[i];
+        self.is_quiet(i) && (a.refused || !a.kept)
+    }
+
+    /// Whether the address refused, or its attempts got no answer: asking
+    /// it again changes nothing until it answers.
+    fn is_quiet(&self, i: usize) -> bool {
+        let a = &self.addresses[i];
         !matches!(a.at, At::Waiting(..)) && (a.refused || a.failed >= self.config.attempts)
+    }
+
+    /// Whether an address that only an answer settles is not settled.
+    #[cfg(test)]
+    fn keeps(&self) -> bool {
+        (0..self.addresses.len()).any(|i| self.addresses[i].kept && !self.is_settled(i))
+    }
+
+    /// Whether the join is over: admitted, founded or failed.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.end.is_some()
     }
 
     /// Whether the address gives an answer this worker waits for.
@@ -338,11 +378,12 @@ impl Join {
         out.push(Output::Pause(i));
     }
 
-    /// Goes on as the start `incarnation`, which the worker at this address
-    /// admits. Nothing said to the start before counts for this one, and as
+    /// Goes on as the start `incarnation`, which the worker at this address,
+    /// if any, admits. Nothing said to the start before counts for this one,
+    /// and as
     /// it depends on no start yet, neither end of a link keeps a report of
     /// the one before.
-    fn raise(&mut self, at: usize, incarnation: u64, out: &mut Vec<Output>) {
+    fn raise(&mut self, at: Option<usize>, incarnation: u64, out: &mut Vec<Output>) {
         let me = Start {
             incarnation,
             ..self.config.me
@@ -358,9 +399,11 @@ impl Join {
         #[cfg(test)]
         let asked = asked && self.config.rule != model::Rule::Unasked;
         // That one asked to be asked again, and is a member.
-        let a = &mut self.addresses[at];
-        (a.at, a.failed, a.refused, a.earlier) = (At::Ready, 0, false, false);
-        self.queue.push_front(at);
+        if let Some(at) = at {
+            let a = &mut self.addresses[at];
+            (a.at, a.failed, a.refused, a.earlier) = (At::Ready, 0, false, false);
+            self.queue.push_front(at);
+        }
         for i in 0..self.addresses.len() {
             match self.addresses[i].at {
                 // Its answer may name a still later start: it is waited for.
@@ -389,7 +432,9 @@ impl Join {
     fn answered_earlier(&mut self, input: &Input, out: &mut Vec<Output>) -> bool {
         let i = match input {
             Input::Admitted(i) | Input::Unanswered(i, _) | Input::Late(i) => *i,
-            Input::Refused { at, .. } | Input::Raised { at, .. } | Input::Joining { at, .. } => *at,
+            Input::Refused { at, .. }
+            | Input::Raised { at: Some(at), .. }
+            | Input::Joining { at, .. } => *at,
             _ => return false,
         };
         if !self
@@ -529,6 +574,24 @@ impl Machine for Join {
             Input::Gone(link) => {
                 self.askers.remove(&link);
             }
+            // Its report goes on past what it said before.
+            Input::Again(kept) if self.end == Some(End::InGroup) => {
+                let again = Self::new(self.config.clone(), self.order.clone());
+                let report = Report {
+                    number: self.report.number,
+                    ..again.report
+                };
+                let askers = std::mem::take(&mut self.askers);
+                *self = Self {
+                    report,
+                    askers,
+                    started: true,
+                    ..again
+                };
+                if let Some(a) = kept.and_then(|i| self.addresses.get_mut(i)) {
+                    a.kept = true;
+                }
+            }
             // Once the join is over, only those that ask matter.
             _ if self.end.is_some() => return,
             ref input if self.answered_earlier(input, out) => {}
@@ -553,7 +616,7 @@ impl Machine for Join {
                 self.addresses[at].why = "refused".into();
                 self.pause(at, out);
             }
-            Input::Raised { at, incarnation } if self.awaits(at) => {
+            Input::Raised { at, incarnation } if at.is_none_or(|at| self.awaits(at)) => {
                 self.raise(at, incarnation, out);
             }
             Input::Stopped => self.end = Some(End::Failed),
@@ -597,7 +660,8 @@ impl Machine for Join {
             | Input::Raised { .. }
             | Input::Joining { .. }
             | Input::Unanswered(..)
-            | Input::Late(_) => {}
+            | Input::Late(_)
+            | Input::Again(_) => {}
         }
         // An admission counts once no request made before a raise waits.
         let held = self.addresses.iter().position(|a| a.at == At::Held);

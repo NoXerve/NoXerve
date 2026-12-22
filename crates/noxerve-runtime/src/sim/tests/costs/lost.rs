@@ -150,10 +150,24 @@ impl Counted {
             // Asked before anybody could be granted the hold, and after.
             let (frames, bytes) = (waited.frames, waited.bytes);
             cost["asked until known"] = json!({"frames": frames, "bytes": bytes});
-            cost["asked after"] = json!({
-                "frames": all.frames - announced.frames - frames,
-                "bytes": all.bytes - announced.bytes - bytes,
+            // What was sent until the loss was known is part of all that
+            // was sent, unless the hold was granted, and announced, before.
+            let after = |all: u64, announced: u64, until: u64| {
+                let asked = all.checked_sub(announced);
+                asked.and_then(|a| a.checked_sub(until)).unwrap_or_else(|| {
+                    panic!(
+                        "{}: {until} sent until the loss was known, of {all} in all, \
+                         {announced} of them announcements; held after {held} rounds \
+                         once known: {cost}",
+                        loss.cost()
+                    )
+                })
+            };
+            let after = json!({
+                "frames": after(all.frames, announced.frames, frames),
+                "bytes": after(all.bytes, announced.bytes, bytes),
             });
+            cost["asked after"] = after;
         }
         cost
     }
@@ -200,6 +214,9 @@ fn the_next_in_order_replaces_a_lost_holder() {
         for machine in 1..=3 {
             group.start(machine).await;
         }
+        // Each worker contends once it sees the others, so that the first
+        // to contend does not pin a set of voters of its own view alone.
+        group.whole().await;
         group.losses().await
     });
     for (name, cost) in costs {

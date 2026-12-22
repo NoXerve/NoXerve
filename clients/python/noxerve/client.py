@@ -31,7 +31,7 @@ from .keys import PeerKey, worker_id
 from .link import UnixLink
 
 #: The envelope version this library speaks (section 9.1).
-VERSION = 9
+VERSION = 10
 #: The label a link exports the proof of a shared secret under (section 9.7).
 PROOF_LABEL = b"EXPORTER-noxerve hello proof"
 #: The labels of the two sides of a link in a proof: the side that opened

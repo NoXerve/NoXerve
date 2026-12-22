@@ -32,6 +32,7 @@ use crate::credentials::Credentials;
 use crate::driver::{DialError, Driver, Running};
 use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
+use crate::mesh::limbo::Limbo;
 use crate::mesh::starts;
 use crate::secret::{SharedSecret, Side};
 use crate::serve::worker_id;
@@ -183,6 +184,9 @@ pub(crate) struct Joined {
     /// The address that admitted the worker and its answer, `None` if the
     /// worker starts a group.
     pub(crate) through: Option<(String, Admitted)>,
+    /// Admitted, the worker is in limbo until a worker of the group gives
+    /// it the list: the mesh goes on with this join meanwhile.
+    pub(crate) limbo: Option<Limbo>,
 }
 
 /// How a join ended, or why it did not end well.
@@ -287,15 +291,19 @@ pub(crate) async fn release(driver: &Arc<Driver>, listeners: Vec<Box<dyn Listene
 }
 
 /// What a worker asked answered.
-enum Answer {
+pub(crate) enum Answer {
     /// It is joining itself: its start, and the reports it sent.
     Joining(Start, Vec<Report>),
-    Admitted(Admitted),
+    /// Admitted, by this start if its hello named one.
+    Admitted(Admitted, Option<Start>),
     Refused(wire::Refused),
     /// Nothing, or the link closed.
     None(String),
     /// Nothing within [`ASK_TICKS`]; the request goes on.
     Late,
+    /// The start watched left the view of the worker asked, with the later
+    /// start it knows, if one: [`wire::StartGone`].
+    Gone(Option<u64>),
 }
 
 /// What happened to the door.
@@ -350,8 +358,9 @@ struct Task {
     links: BTreeMap<u64, Taken>,
     /// The number of the next request or link.
     next: u64,
-    /// The admissions this start has, by address, until one counts.
-    admitted: BTreeMap<usize, Admitted>,
+    /// The admissions this start has, by address, until one counts, with
+    /// the start that admitted it.
+    admitted: BTreeMap<usize, (Admitted, Option<Start>)>,
     refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
     /// Dropped with the task, when the door closes: a refusal still
@@ -477,15 +486,18 @@ impl Task {
                 }
                 let input = match answer {
                     Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
-                    Answer::Admitted(admitted) => {
+                    Answer::Admitted(admitted, from) => {
                         // One of a start before this one counts for nothing.
                         if by == self.config.hello.incarnation {
-                            self.admitted.insert(at, admitted);
+                            self.admitted.insert(at, (admitted, from));
                         }
                         join::Input::Admitted(at)
                     }
                     Answer::Refused(refused) => match self.raise(&refused) {
-                        Ok(Some(incarnation)) => join::Input::Raised { at, incarnation },
+                        Ok(Some(incarnation)) => join::Input::Raised {
+                            at: Some(at),
+                            incarnation,
+                        },
                         Ok(None) => {
                             let denied = refused.reason == RefusedReason::Denied;
                             self.refusals.insert(at, refused);
@@ -498,6 +510,7 @@ impl Task {
                     },
                     Answer::None(why) => join::Input::Unanswered(at, why),
                     Answer::Late => join::Input::Late(at),
+                    Answer::Gone(_) => join::Input::Unanswered(at, "no answer to a join".into()),
                 };
                 self.step(input);
             }
@@ -519,6 +532,16 @@ impl Task {
         if refused.reason != RefusedReason::Superseded || !passes(known, taken.get()) {
             return Ok(None);
         }
+        self.raise_past(known).map(Some)
+    }
+
+    /// Goes on as the start after `known`, a start of this worker that
+    /// another worker knows and this one does not pass, and greets those
+    /// that asked as that start.
+    fn raise_past(&mut self, known: u64) -> std::io::Result<u64> {
+        let Some(taken) = &mut self.taken else {
+            return Ok(self.config.hello.incarnation.unwrap_or_default());
+        };
         // It blocks, as taking the first one did: until it is stored, this
         // worker has nothing to say.
         taken.raise(self.config.driver.platform(), known)?;
@@ -531,7 +554,7 @@ impl Task {
         for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
             self.greet(link);
         }
-        Ok(Some(incarnation))
+        Ok(incarnation)
     }
 
     /// Feeds the join, and carries out what it gives.
@@ -571,10 +594,10 @@ impl Task {
                     }
                 }
                 join::Output::Joined(at) => {
-                    let admitted = self.admitted.remove(&at).expect("the answer");
-                    self.ended(Some((self.config.addrs[at].clone(), admitted)));
+                    let (admitted, from) = self.admitted.remove(&at).expect("the answer");
+                    self.ended(Some((self.config.addrs[at].clone(), admitted)), from);
                 }
-                join::Output::Found => self.ended(None),
+                join::Output::Found => self.ended(None, None),
                 join::Output::Refused(at) => {
                     let refused = self.refusals.remove(&at).expect("the refusal");
                     self.end(Err(WorkerError::Join(JoinError::Refused {
@@ -595,9 +618,20 @@ impl Task {
     }
 
     /// The worker is in a group, through this address or as its founder.
-    fn ended(&mut self, through: Option<(String, Admitted)>) {
+    fn ended(&mut self, through: Option<(String, Admitted)>, admitter: Option<Start>) {
         let taken = self.taken.take().expect("a join ends once");
-        self.end(Ok(Joined { taken, through }));
+        let limbo = through.as_ref().map(|(addr, _)| Limbo {
+            join: self.join.clone().handed(),
+            config: self.config.clone(),
+            admitter: (addr.clone(), admitter),
+            // Known once the data directory is open.
+            fresh: false,
+        });
+        self.end(Ok(Joined {
+            taken,
+            through,
+            limbo,
+        }));
     }
 
     /// The join is over: nothing is asked any more.
@@ -755,6 +789,7 @@ impl Task {
                 );
                 self.refuse(link, join.id, RefusedReason::Denied, message);
             }
+            (Stage::Admitted(true), Frame::WatchStart(watch)) => self.watched(link, watch),
             (Stage::Asked(_), _) => {}
             _ => l.stage = Stage::Held,
         }
@@ -788,7 +823,7 @@ async fn accept(
 /// [`ASK_TICKS`], it says so ([`Answer::Late`]) and goes on waiting, until
 /// the link closes; a worker that is joining itself gives the next when it
 /// has one, however long that takes.
-async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
+pub(crate) async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
     let driver = &config.driver;
     let open = async {
         let parsed: LinkAddr = addr.parse().map_err(|e| format!("{e}"))?;
@@ -937,20 +972,22 @@ async fn next_answer(
                 }
                 return Ok(Answer::Joining(from, joining.reports));
             }
-            // Only a member this worker admitted may let it in: whoever
-            // else answers at the address is no member of its group.
+            // Only a worker this one admitted may let it in, move its state
+            // aside or teach it a start: whoever else answers is no member.
             Frame::Admitted(_) if from.is_none() => {
                 return Err("this worker does not admit the one that answered".into());
             }
-            Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted)),
-            // Only a member this worker admitted knows its later starts:
-            // whoever else answers at the address cannot move its state.
+            Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted, *from)),
             Frame::Refused(refused)
                 if refused.reason == RefusedReason::Superseded && from.is_none() =>
             {
                 return Err("one it does not admit says it was passed".into());
             }
+            Frame::StartGone(_) if from.is_none() => {
+                return Err("one it does not admit says a start left".into());
+            }
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
+            Frame::StartGone(gone) => return Ok(Answer::Gone(gone.later)),
             _ => {}
         }
     }
@@ -958,3 +995,6 @@ async fn next_answer(
 
 #[cfg(test)]
 mod tests;
+mod watch;
+
+pub(crate) use watch::{successor, watch};

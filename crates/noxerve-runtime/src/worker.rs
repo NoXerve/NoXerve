@@ -94,7 +94,7 @@ use crate::serve::{self, Job};
 use crate::starts::{self, Claim, Kept};
 use crate::storage::{OfStart, StoragePath};
 use crate::watch::{Cursor, Watch};
-use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
+use crate::wire::{self, Admitted, Failure, FailureKind, Stored};
 
 mod admission;
 mod callable;
@@ -104,7 +104,7 @@ mod stop;
 pub(crate) use admission::Admit;
 pub use admission::{Decision, Presented, Role, admit_by_credential, admit_by_shared_secret};
 pub use callable::Callable;
-pub use error::WorkerError;
+pub use error::{JoinError, WorkerError};
 pub use stop::Drained;
 
 /// Facts about a worker for people and programs, such as its name. The
@@ -190,28 +190,14 @@ pub enum Event {
         /// The incarnation of the later start.
         incarnation: noxerve_replication::Incarnation,
     },
-}
-
-/// Why a worker could not join a group.
-#[derive(Debug, thiserror::Error)]
-pub enum JoinError {
-    /// A member answered and refused, and no other admits the worker.
-    #[error("{addr} refused the join ({reason}): {message}")]
-    Refused {
-        /// The member's address.
-        addr: String,
-        /// Why.
-        reason: RefusedReason,
-        /// Its message.
-        message: String,
-    },
-    /// Nobody can admit the worker: no address answered, or those that did
-    /// lead to workers that are joining themselves, none of which starts a
-    /// group.
-    #[error("no member answered: {}", .tried.iter().map(|(a, e)| format!("{a}: {e}")).collect::<Vec<_>>().join("; "))]
-    Unreachable {
-        /// Each address, and why it did not admit the worker.
-        tried: Vec<(String, String)>,
+    /// The start that admitted this worker went away before the worker had
+    /// its group's list, which only a worker in the group gives, and the
+    /// worker could not join again: no member admits it, and its
+    /// [`Founding`] says to fail, or a member refused it. This start has
+    /// stopped: shut it down, and start the worker again.
+    JoinFailed {
+        /// Why, as [`JoinError`] says it.
+        reason: String,
     },
 }
 
@@ -1178,7 +1164,11 @@ impl WorkerBuilder {
     ) -> Result<Worker, WorkerError> {
         // Join through a member before starting: it admits this worker and
         // gives it the group's seed.
-        let Joined { taken, through } = door.joined().await?;
+        let Joined {
+            taken,
+            through,
+            limbo,
+        } = door.joined().await?;
         let incarnation = taken.get();
         let (seeds, admitted) = match through {
             Some((addr, answer)) => (vec![addr], Some(answer)),
@@ -1269,6 +1259,7 @@ impl WorkerBuilder {
             Some(dir) => mesh.state.open_dir(dir)?,
             None => true,
         };
+        let limbo = limbo.map(|l| crate::mesh::limbo::Limbo { fresh, ..l });
         let known = |a: &Admitted| a.earlier.is_some() || a.members.contains(&me);
         if taken.is_passed() || (fresh && admitted.as_ref().is_some_and(known)) {
             mesh.state.lost_state()?;
@@ -1364,7 +1355,7 @@ impl WorkerBuilder {
         }
         // The mesh serves from here on, and answers those that asked.
         let (listeners, links) = door.close().await;
-        mesh.start(listeners, member_addr, seeds, listed, complete);
+        mesh.start(listeners, member_addr, (seeds, limbo), listed, complete);
         for link in links {
             mesh.accept(link);
         }
@@ -1534,8 +1525,10 @@ impl Worker {
         self.mesh().addrs()
     }
 
-    /// The answer of the member that admitted it, if it joined through
-    /// one.
+    /// The first answer of a member that admitted it, if it joined through
+    /// one. A worker admitted while its admitter's start ended, before it
+    /// had the group's list, is admitted again: the members that answer
+    /// lists are those its holds and its catch-up go by, not these.
     pub fn admitted(&self) -> Option<&Admitted> {
         self.inner.admitted.as_ref()
     }
@@ -2141,7 +2134,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::wire::Frame;
+    use crate::wire::{Frame, RefusedReason};
     use noxerve_net::Link as _;
 
     /// A member at a Unix socket under `dir` that refuses every join with

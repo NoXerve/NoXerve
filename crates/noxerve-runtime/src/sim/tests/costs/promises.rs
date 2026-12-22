@@ -41,6 +41,7 @@ const ORDER: &str = "once a holder is lost, the voters grant the hold to the wai
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
+const DRAWS: &str = "draws of the next and a voter competing; attempts are measured, not bounded; until the nightly states these rows over seeds";
 const RECORDS: &str =
     "each change of an effect record reads its slot first, then writes it with a compare-and-set";
 
@@ -79,14 +80,10 @@ const PROMISES: &[Promise] = &[
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // This one holds only by the draws of the seeds: after a power loss the
-    // hold may pass through several holders while the waiting workers ask
-    // again and again, so a single run asks 13 to 66 frames at 30 or 300
-    // workers (docs/benchmarks.md, "Replacing a lost holder"). When the
-    // draws break it, it is known again, as after a crash, until a
-    // successor waits for a handover in flight and contention ends by
-    // events.
-    (POWER, "asked after/frames", CONSTANT, "the same", None),
+    // This one holds or breaks by the draws of the seeds: after a power loss
+    // the hold may pass through several holders while the waiting workers
+    // ask again and again (docs/benchmarks.md, "Replacing a lost holder").
+    (POWER, "asked after/frames", CONSTANT, "the same", Some(DRAWS)),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
