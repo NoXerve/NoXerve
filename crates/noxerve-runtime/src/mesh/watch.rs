@@ -179,6 +179,12 @@ impl Mesh {
         }
     }
 
+    /// The number of watches this worker keeps.
+    #[cfg(test)]
+    pub(crate) fn watches_kept(&self) -> usize {
+        self.watches.lock().expect("watches lock").len()
+    }
+
     /// The link closed: the watches asked on it are dropped.
     pub(super) fn drop_watches(&self, link: u64) {
         let mut watches = self.watches.lock().expect("watches lock");

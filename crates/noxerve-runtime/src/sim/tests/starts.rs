@@ -306,11 +306,12 @@ fn a_worker_whose_admitter_is_gone_for_good_enters_through_a_member() {
     }
 }
 
-/// Worker 1 admits worker 2, which joins through member 3 as well; 1
-/// crashes for good before 2 has its group's list, and 3 crashes at once,
-/// so that 2's watch through 3 ends without a word. 3 starts again
-/// through member 5: 2 asks it again on a later round, hears from it that
-/// the start of 1 is gone, and enters the group through 3.
+/// Worker 1 admits worker 2, which joins through 3 as well, not up yet; 1
+/// crashes for good before 2 has its group's list. 3 joins through member
+/// 5, and crashes once it keeps 2's watch, before it knows that the start
+/// of 1 is gone, so that the watch ends without a word. 3 starts again
+/// through 5: 2 asks it again on a later round, hears from it that the
+/// start of 1 is gone, and enters the group through 3.
 #[test]
 fn a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again() {
     let (seeds, _) = seeds();
@@ -326,17 +327,19 @@ fn a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again() {
             };
             start_in(g, 1, (&[], Founding::Wait), |_, _| {});
             group.until("worker 1 is up", up(1)).await;
-            start_in(g, 3, (&[1], Founding::Wait), |_, _| {});
             start_in(g, 5, (&[1], Founding::Wait), |_, _| {});
             group
-                .until("workers 1, 3 and 5 see each other", || sees(&[1, 3, 5]))
+                .until("workers 1 and 5 see each other", || sees(&[1, 5]))
                 .await;
             start_in(g, 2, (&[1, 3], Founding::Wait), |group, worker| {
                 in_limbo(group, worker);
                 group.crash(1);
-                group.crash(3);
             });
             group.until("worker 2 is up", up(2)).await;
+            start_in(g, 3, (&[5], Founding::Wait), |_, _| {});
+            let watched = || g.worker(3).is_some_and(|w| w.mesh().watches_kept() == 1);
+            group.until("worker 3 keeps the watch of 2", watched).await;
+            group.crash(3);
             start_in(g, 3, (&[5], Founding::Wait), |_, _| {});
             group
                 .until("workers 2, 3 and 5 see each other", || sees(&[2, 3, 5]))
