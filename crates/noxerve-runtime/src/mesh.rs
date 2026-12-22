@@ -1159,6 +1159,12 @@ impl Mesh {
                     self.refuse(link, 0, RefusedReason::Denied, why);
                     return;
                 }
+                // Only now does a peer that opened the link learn who
+                // this worker is: also a start that is over, which takes
+                // the refusal below only from a worker it admitted.
+                if !link.opened {
+                    self.greet(link);
+                }
                 // A start that another one this worker knows passes is over.
                 if let Some(incarnation) = incarnation {
                     if let Err(newest) = self.hear(link.worker, incarnation) {
@@ -1171,11 +1177,6 @@ impl Mesh {
                         hold.lifetime(link.worker, incarnation);
                     }
                     self.roots.lifetime(link.worker, incarnation);
-                }
-                // Only now does a peer that opened the link learn who
-                // this worker is.
-                if !link.opened {
-                    self.greet(link);
                 }
                 link.admitted.store(true, Ordering::Relaxed);
                 link.member.store(member, Ordering::Relaxed);
