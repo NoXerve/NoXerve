@@ -120,6 +120,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The history, for the list of deep paths at the merge base.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -155,6 +158,24 @@ jobs:
           fi
           [ -z "$new$stale" ]
 
+      # Design principle 16: the hot paths over the depth limit, listed in
+      # .github/deep-paths.txt, only get fewer and shallower, and no hot
+      # path stops being measured. A change is compared with where it leaves
+      # master; a push to master with the commit before it.
+      - name: The list of deep paths only gets shorter
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base=$BEFORE
+          else
+            git fetch -q origin master
+            base=$(git merge-base "${BASE:-origin/master}" HEAD)
+          fi
+          case "$base" in ""|*[!0]*) ;; *) echo "no commit before this one"; exit 0 ;; esac
+          sh .github/deep-paths.sh "$base"
+
   check:
     name: Clippy, tests and end-to-end tests (${{ matrix.os }})
     needs: pick
@@ -186,6 +207,16 @@ jobs:
           cargo test --locked
           ${{ needs.pick.outputs.packages || '--workspace --exclude noxerve-example-pair --exclude noxerve-example-hold --exclude noxerve-example-host-wasm' }}
           ${{ !needs.pick.outputs.packages && runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
+      # Design principle 16: the layers and the waits of each hot path, read
+      # from the stack of the frames it causes, against a limit. The layers
+      # of the runtime library are measured; the SDK and the WIT boundary
+      # are counted by rule, one each. The paths over the limit are listed
+      # in .github/deep-paths.txt, and the list only gets shorter. It reuses
+      # the build of the tests above; a run of other crates alone leaves it
+      # out.
+      - name: Depth of the hot paths
+        if: ${{ runner.os == 'Linux' && (!needs.pick.outputs.packages || contains(needs.pick.outputs.packages, 'noxerve-runtime')) }}
+        run: cargo test --locked -p noxerve-runtime --lib depth -- --nocapture
       # Here only their test that holds one seed of each bus and one model to
       # fixed values runs; on Linux it runs with the others.
       - name: Protocol checks, the same runs on every OS

@@ -348,6 +348,10 @@ impl Driver {
 
     /// Runs `task` on the executor.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Task {
+        // A task that an operation starts continues the operation's stack
+        // for the depth check.
+        #[cfg(test)]
+        let task = crate::depth::traced(task);
         self.executor.spawn(Box::pin(task))
     }
 
