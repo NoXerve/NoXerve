@@ -9,10 +9,11 @@ impl World {
     /// The events of the watches of worker `i`, in limbo, through each of
     /// its addresses: a watch asked, again once one ended without a word
     /// (planted `NoRewatch`: never again); one under way that ends without
-    /// a word; and a word (planted `Deaf`: never taken) of a member, once
-    /// the start that admitted `i` is not in the group, or a later one is,
-    /// or of that later start itself, which is up, joining or not, once its
-    /// incarnation is greater (planted `NoSuccessor`: never).
+    /// a word; and a word of a member, once the start that admitted `i` is
+    /// not in the group, or a later one is, or of that later start itself,
+    /// which is up, joining or not, once its incarnation is greater
+    /// (planted `NoSuccessor`: never). Planted `Deaf`, and `Limbo`, which
+    /// takes that start for gone in no way, take no word.
     pub(super) fn watch_events(&self, s: &Setting, i: usize, events: &mut Vec<Event>) {
         let Some(&(through, start, incarnation)) = self.admitted_by.get(&i) else {
             return;
@@ -33,7 +34,7 @@ impl World {
                     if self.losses > 0 {
                         events.push(Event::Lost(i, j));
                     }
-                    if says(j) && s.rule != Rule::Deaf {
+                    if says(j) && !matches!(s.rule, Rule::Deaf | Rule::Limbo) {
                         events.push(Event::Verdict(i, j));
                     }
                 }
