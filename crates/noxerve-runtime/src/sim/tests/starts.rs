@@ -144,3 +144,282 @@ fn a_joining_worker_answers_joins_and_opens_no_other_link() {
         });
     }
 }
+
+/// Starts worker `machine` of `group`, through `through`, set to
+/// `founding`. Once it runs, `then` does its part.
+fn start_in(
+    group: &Group,
+    machine: u64,
+    (through, founding): (&[u64], Founding),
+    then: impl FnOnce(&Group, &Worker) + Send + 'static,
+) {
+    let world = &group.world;
+    let key = World::key(machine);
+    let home = world.home(machine, &key);
+    let mut builder = Worker::builder(SERVICE)
+        .key(key)
+        .admit_any()
+        .listen(format!("quic://127.0.0.1:{machine}"))
+        .founding(founding)
+        .data_dir("data")
+        .register("marks")
+        .driver(home.driver());
+    for through in through {
+        builder = builder.join(format!("quic://127.0.0.1:{through}"));
+    }
+    let group = group.clone();
+    home.driver().spawn(async move {
+        let worker = builder.start().await.expect("a start");
+        then(&group, &worker);
+        let id = worker.mesh().incarnation;
+        group.befell(&format!("machine {machine} has started as {id}"));
+        group.up.lock().unwrap().insert(machine, (home, worker));
+        std::future::pending::<()>().await;
+    });
+}
+
+/// Worker 2, admitted and not in the group yet: the gossip that would give
+/// it the list has not come.
+fn in_limbo(group: &Group, worker: &Worker) {
+    let joined = worker.mesh().with_membership(|m| m.is_joined());
+    assert_eq!(joined, Some(false), "seed {}", group.seed);
+}
+
+/// Worker 1 admits worker 2 and crashes before 2 has its group's list, then
+/// starts again through worker 2 alone, set to found, with its directory
+/// or with an empty one. Worker 2 admits nobody before it is in the group:
+/// once the start that admitted it is gone, it joins again through worker
+/// 1's address, and the two end in one group, which the later start of
+/// worker 1 founds. The start without its state passes the one worker 2
+/// knew.
+#[test]
+fn a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        for empty in [false, true] {
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            world.run(async move {
+                let g = &group;
+                let up = move |machine: u64| move || g.worker(machine).is_some();
+                start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+                group.until("worker 1 is up", up(1)).await;
+                let first = group.worker(1).unwrap().mesh().incarnation;
+                start_in(g, 2, (&[1], Founding::Wait), |group, worker| {
+                    group.crash(1);
+                    in_limbo(group, worker);
+                });
+                group.until("worker 2 is up", up(2)).await;
+                if empty {
+                    group.world.set_files(1, BTreeMap::new());
+                }
+                start_in(g, 1, (&[2], Founding::Found), |_, _| {});
+                group.until("worker 1 is up again", up(1)).await;
+                let both =
+                    || (1..=2).all(|m| group.worker(m).is_some_and(|w| w.peers().len() == 2));
+                group.until("workers 1 and 2 see each other", both).await;
+                let now = group.worker(1).unwrap().mesh().incarnation;
+                assert!(
+                    crate::incarnation::passes(now, first)
+                        && !crate::incarnation::passes(first, now),
+                    "seed {seed}: {now} after {first}"
+                );
+            });
+        }
+    }
+}
+
+/// Worker 1 admits worker 2, and the link between them breaks before 2 has
+/// its group's list, for a while. Worker 2 knows of no later start of 1: it
+/// goes on asking 1 for the list, also set to found, and once the link is
+/// back the two end in one group, each still the start it was.
+#[test]
+fn a_worker_whose_link_to_its_admitter_breaks_for_a_while_joins_the_same_group() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            // Set to found, it would start a group of its own if it took
+            // its admitter for gone.
+            start_in(g, 2, (&[1], Founding::Found), |group, worker| {
+                group.world.cut(1, 2);
+                in_limbo(group, worker);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            let starts = || (1..=2).map(|m| group.worker(m).unwrap().mesh().incarnation);
+            let before: Vec<_> = starts().collect();
+            group.world.sleep(millis(3_000)).await;
+            group.world.heal(1, 2);
+            let both = || (1..=2).all(|m| group.worker(m).is_some_and(|w| w.peers().len() == 2));
+            group.until("workers 1 and 2 see each other", both).await;
+            assert_eq!(starts().collect::<Vec<_>>(), before, "seed {seed}");
+            assert!(group.worker(1).unwrap().admitted().is_none(), "seed {seed}");
+        });
+    }
+}
+
+/// Worker 1 admits worker 2, which joins through member 3 as well, cut
+/// from it meanwhile, and crashes for good before 2 has its group's list;
+/// once 2 reaches 3 again, worker 4 joins through 2 alone. 3, asked by 2,
+/// tells it once it has declared 1 dead: 2 joins again, through 3, and 2
+/// and 4 end in the group. Without that word, 2 would wait for 1 for
+/// ever, and 4 for 2.
+#[test]
+fn a_worker_whose_admitter_is_gone_for_good_enters_through_a_member() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 3, (&[1], Founding::Wait), |_, _| {});
+            group
+                .until("workers 1 and 3 see each other", || sees(&[1, 3]))
+                .await;
+            group.world.cut(2, 3);
+            start_in(g, 2, (&[1, 3], Founding::Wait), |group, worker| {
+                in_limbo(group, worker);
+                group.crash(1);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            // Past the break of the links between 2 and 3 that the cut
+            // brings about.
+            group.world.sleep(millis(3_500)).await;
+            group.world.heal(2, 3);
+            start_in(g, 4, (&[2], Founding::Wait), |_, _| {});
+            group
+                .until("workers 2, 3 and 4 see each other", || sees(&[2, 3, 4]))
+                .await;
+        });
+    }
+}
+
+/// Worker 1 admits worker 2, which joins through 3 as well, not up yet; 1
+/// crashes for good before 2 has its group's list. 3 joins through member
+/// 5, and crashes once it keeps 2's watch, before it knows that the start
+/// of 1 is gone, so that the watch ends without a word. 3 starts again
+/// through 5: 2 asks it again on a later round, hears from it that the
+/// start of 1 is gone, and enters the group through 3.
+#[test]
+fn a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 5, (&[1], Founding::Wait), |_, _| {});
+            group
+                .until("workers 1 and 5 see each other", || sees(&[1, 5]))
+                .await;
+            start_in(g, 2, (&[1, 3], Founding::Wait), |group, worker| {
+                in_limbo(group, worker);
+                group.crash(1);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            start_in(g, 3, (&[5], Founding::Wait), |_, _| {});
+            let watched = || g.worker(3).is_some_and(|w| w.mesh().watches_kept() == 1);
+            group.until("worker 3 keeps the watch of 2", watched).await;
+            group.crash(3);
+            start_in(g, 3, (&[5], Founding::Wait), |_, _| {});
+            group
+                .until("workers 2, 3 and 5 see each other", || sees(&[2, 3, 5]))
+                .await;
+        });
+    }
+}
+
+/// Starts worker `machine` of `group` as [`start_in`] does, set to fail,
+/// and marks it in `failed` once its start fails.
+fn start_to_fail(group: &Group, machine: u64, through: &[u64], failed: Arc<Mutex<BTreeSet<u64>>>) {
+    let world = &group.world;
+    let key = World::key(machine);
+    let home = world.home(machine, &key);
+    let mut builder = Worker::builder(SERVICE)
+        .key(key)
+        .admit_any()
+        .listen(format!("quic://127.0.0.1:{machine}"))
+        .founding(Founding::Fail)
+        .data_dir("data")
+        .register("marks")
+        .driver(home.driver());
+    for through in through {
+        builder = builder.join(format!("quic://127.0.0.1:{through}"));
+    }
+    let group = group.clone();
+    home.driver().spawn(async move {
+        match builder.start().await {
+            Ok(worker) => {
+                group.up.lock().unwrap().insert(machine, (home, worker));
+                std::future::pending::<()>().await;
+            }
+            Err(_) => {
+                group.befell(&format!("the start of machine {machine} fails"));
+                failed.lock().unwrap().insert(machine);
+            }
+        }
+    });
+}
+
+/// Members 1 and 2 crash and come back without their state, set to fail;
+/// 1 admitted worker 3, set to wait, which is in limbo. 2 comes back
+/// through 3, and 1 through 2: each waits for the next, and 3 for the
+/// start of 1 before. 3 watches that start at 1's address, where the
+/// later start of 1, which counts as many starts, learns of it, goes on
+/// as the start after it, and says that it is gone: 3 joins again through
+/// 1, and the join of each, which nobody can admit, closes. 1 and 2 fail,
+/// as they are set to.
+#[test]
+fn members_that_come_back_without_state_through_a_worker_in_limbo_fail() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 2, (&[1], Founding::Wait), |_, _| {});
+            group
+                .until("workers 1 and 2 see each other", || sees(&[1, 2]))
+                .await;
+            group.crash(2);
+            group.world.set_files(2, BTreeMap::new());
+            start_in(g, 3, (&[1], Founding::Wait), |group, worker| {
+                in_limbo(group, worker);
+                group.crash(1);
+                group.world.set_files(1, BTreeMap::new());
+            });
+            group.until("worker 3 is up", up(3)).await;
+            let failed = Arc::new(Mutex::new(BTreeSet::new()));
+            start_to_fail(g, 2, &[3], failed.clone());
+            start_to_fail(g, 1, &[2], failed.clone());
+            let both = || failed.lock().unwrap().len() == 2;
+            group.until("the starts of 1 and 2 fail", both).await;
+        });
+    }
+}

@@ -256,7 +256,7 @@ async fn the_goodbye_waits_for_the_link_that_opens_for_it() {
     mesh.start(
         vec![],
         "quic://127.0.0.1:1".into(),
-        vec![],
+        (vec![], None),
         None,
         Default::default(),
     );
@@ -314,7 +314,7 @@ async fn the_goodbye_waits_for_the_link_that_opens_for_it() {
 async fn a_leave_ends_on_the_verdict_on_a_member_that_stopped() {
     let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
     let at = "quic://127.0.0.1:1";
-    mesh.start(vec![], at.into(), vec![], None, Default::default());
+    mesh.start(vec![], at.into(), (vec![], None), None, Default::default());
     let peer = PeerKey::generate().unwrap().peer_id();
     let member = worker_id(&peer);
     let there = "quic://127.0.0.1:2";
@@ -383,7 +383,7 @@ fn started_with_a_client(
     mesh.start(
         vec![],
         "quic://127.0.0.1:1".into(),
-        vec![],
+        (vec![], None),
         None,
         Default::default(),
     );
@@ -446,4 +446,88 @@ async fn the_end_cuts_a_link_that_writes_nothing_for_a_round() {
     // The peer took the hello at most: it read nothing.
     assert!(link.queues.written.load(Ordering::Relaxed) <= 1);
     take_all(&theirs).await;
+}
+
+/// A catch-up after a loss of state asks every listed worker, and waits
+/// for one that membership declared dead, which may come back with its
+/// state; it waits no more for one that answers that it lost its state.
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_waits_for_a_worker_declared_dead_until_it_says_its_state_is_lost() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    mesh.start(
+        vec![],
+        "quic://127.0.0.1:1".into(),
+        (vec![], None),
+        None,
+        Default::default(),
+    );
+    let member = worker_id(&PeerKey::generate().unwrap().peer_id());
+    let news = |status| Update {
+        id: member,
+        incarnation: 3,
+        status,
+        addr: "quic://127.0.0.1:2".into(),
+        meta: Default::default(),
+        accuser: None,
+    };
+    let tell = |status| {
+        mesh.step_view(view::Input::Receive {
+            from: member,
+            link: 0,
+            message: Message::Gossip {
+                heartbeat: 0,
+                gossip: vec![news(status)],
+            },
+        })
+    };
+    tell(Status::Alive);
+    mesh.state.lost_state().unwrap();
+    crate::replicas::Replicas::catch_up(&mesh, &[member]);
+    ticks(&mesh, 3 * crate::replicas::RESEND_TICKS).await;
+    assert!(mesh.state.is_catching_up(), "it waits for the member");
+    tell(Status::Dead);
+    ticks(&mesh, 3 * crate::replicas::RESEND_TICKS).await;
+    assert!(
+        mesh.state.is_catching_up(),
+        "it waits for a member declared dead"
+    );
+    mesh.state.answer_catch_ups(member, &[], false);
+    // The clock stands still once nothing else is left to happen.
+    let caught = tokio::time::timeout(Duration::from_secs(3_600), mesh.state.caught_up()).await;
+    assert_eq!(
+        caught,
+        Ok(true),
+        "the catch-up waits for no worker that lost its state"
+    );
+}
+
+/// A worker that lost its state and has not caught up may hold a replica
+/// it recovered since, which a later write quorum counted: a catch-up
+/// takes the keys it lists, though its list is not complete.
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_takes_the_keys_of_a_worker_that_lost_its_state_too() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    mesh.start(
+        vec![],
+        "quic://127.0.0.1:1".into(),
+        (vec![], None),
+        None,
+        Default::default(),
+    );
+    let (lost, kept) = (
+        worker_id(&PeerKey::generate().unwrap().peer_id()),
+        worker_id(&PeerKey::generate().unwrap().peer_id()),
+    );
+    mesh.state.lost_state().unwrap();
+    crate::replicas::Replicas::catch_up(&mesh, &[lost, kept]);
+    ticks(&mesh, 1).await;
+    assert!(mesh.state.is_catching_up(), "it waits for both");
+    mesh.state.answer_catch_ups(lost, &[b"k"], false);
+    mesh.state.answer_catch_ups(kept, &[], true);
+    let caught = tokio::time::timeout(Duration::from_secs(3_600), mesh.state.caught_up()).await;
+    assert_eq!(caught, Ok(true), "both answered");
+    assert!(
+        mesh.state.recovers(b"k"),
+        "the key that only the worker that lost its state listed is recovered"
+    );
 }

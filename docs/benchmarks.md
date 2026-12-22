@@ -228,21 +228,21 @@ Counted on whole workers in the simulated world, by its own links and disks: the
 
 | Operation | Frames until it returns | Frames after it | Least possible | Bytes until it returns | Bytes after it | Chain | Shortest possible | Rounds | Syncs |
 |---|---|---|---|---|---|---|---|---|---|
-| blob, put of 1 MiB | 11.7, 14.3, 12 | 29.7, 49.3, 52.3 | 32, 46.4, 47.8 | 351 k, 351 k, 1,667 | 1.75 M, 2.8 M, 3.15 M | 2.33, 2.33, 3 | – | 0.02 | 22, 31.3, 40 |
-| blob, put of 4 KiB | 6.98, 11, 11.1 | 3.1, 6.58, 6.96 | 2, 2.9, 2.99 | 2,306, 3,070, 3,201 | 7,172, 11.1 k, 11.2 k | 2.25, 2.48, 2.42 | – | 0.02 | 23.4, 33.9, 44.1 |
+| blob, put of 1 MiB | 12.3, 15.3, 14.7 | 28.3, 49.7, 48.3 | 32, 46.4, 47.8 | 351 k, 352 k, 352 k | 1.75 M, 2.8 M, 2.8 M | 2, 2.33, 2 | – | 0.02 | 22, 31.7, 40 |
+| blob, put of 4 KiB | 6.96, 10.8, 11.1 | 3.08, 6.46, 6.79 | 2, 2.9, 2.99 | 2,152, 3,119, 3,237 | 7,380, 11 k, 11.3 k | 2.19, 2.35, 2.38 | – | 0.02 | 23.4, 33.5, 44 |
 | call, any worker | 2 | 0 | 2 | 187, 186, 186 | 0 | 2 | 2 | 0.01 | 0 |
 | call, by key | 2 | 0 | 2 | 187, 186, 186 | 0 | 2 | 2 | 0.01 | 0 |
-| call, with an effect key | 25.3, 38.8, 40.1 | 3.73, 5.23, 6.1 | 6, 9.6, 9.96 | 8,512, 13.1 k, 13.5 k | 1,716, 2,324, 2,778 | 13.2, 14.1, 14.2 | 6 | 0.07, 0.08, 0.08 | 29.8, 30.4, 32 |
+| call, with an effect key | 25.7, 38.4, 39.7 | 3.73, 6.21, 6.14 | 6, 9.6, 9.96 | 8,713, 12.9 k, 13.4 k | 1,629, 2,807, 2,732 | 13.2, 14.1, 14.2 | 6 | 0.07, 0.08, 0.09 | 29.7, 30.4, 32 |
 | effect key, kept, each round | – | 0.39, 0.58, 0.6 | – | – | 182, 271, 279 | – | – | – | – |
-| hold, acquire | 9, 32.8, 158 | 1, 16.2, 161 | 8, 19.3, 19.9 | 2,017, 11.3 k, 76.2 k | 381, 8,029, 84 k | 4 | 4 | 0.61, 3.42, 26.3 | 6, 10, 10 |
-| hold, confirm | 4.67, 26.7, 140 | 1.33, 12.3, 169 | 4, 9.67, 9.97 | 1,173, 11 k, 70.1 k | 493, 6,357, 88.2 k | 2 | 2 | 0.01 | 0 |
-| hold, first use until every worker knows the voters | 18, 325, 3,045 | 0 | – | 3,616, 69 k, 636 k | 0 | 5, 9, 9 | – | 0.3, 7.63, 57.8 | 0 |
-| hold, handover | 6.33, 39.3, 310 | 2.67, 29.7, 299 | 5, 10.7, 11 | 1,276, 4,761, 23 k | 1,073, 15.4 k, 156 k | 2 | 2 | 0.01 | 6, 10, 10 |
-| map, write until every worker has it | 2, 3, 3 | 0, 35.3, 400 | 2, 29, 299 | 2,316, 3,474, 3,474 | 0, 278 k, 3.1 M | – | – | 0.02, 4.72, 8.72 | – |
-| register, compare-and-set | 14.3, 20.1, 20.9 | 0.38, 0.15, 0.19 | 4, 7.6, 7.96 | 3,379, 4,683, 4,886 | 50.9, 19.6, 25.3 | 5.33, 6.75, 7.04 | 4 | 0.03, 0.04, 0.04 | 12 |
-| register, first write of a key | 7.67, 11.6, 11.8 | 0.33, 0.17, 0.21 | 4, 7.6, 7.96 | 1,503, 2,238, 2,281 | 45.2, 22.4, 26.1 | 4 | 4 | 0.02, 0.03, 0.03 | 12.1, 12.6, 14.5 |
-| register, read | 3.65, 5.73, 5.88 | 0.35, 0.15, 0.12 | 2, 3.8, 3.98 | 770, 1,230, 1,262 | 102, 41.6, 35.7 | 2 | 2 | 0.01 | 0 |
-| register, write | 7.67, 11.5, 11.8 | 0.33, 0.15, 0.12 | 4, 7.6, 7.96 | 1,697, 2,503, 2,564 | 48.6, 25.2, 16.8 | 4 | 4 | 0.02 | 6 |
+| hold, acquire | 8.83, 34.5, 180 | 1.17, 13.2, 139 | 8, 19.3, 19.9 | 1,970, 12.1 k, 87.8 k | 426, 6,919, 72.5 k | 4 | 4 | 0.53, 2.85, 25.1 | 6, 10, 10 |
+| hold, confirm | 4.5, 22.2, 142 | 1.5, 16.2, 167 | 4, 9.67, 9.97 | 1,126, 8,880, 71.2 k | 539, 8,358, 87.1 k | 2 | 2 | 0.01 | 0 |
+| hold, first use until every worker knows the voters | 18, 325, 3,045 | 0 | – | 3,616, 69 k, 636 k | 0 | 5, 10, 10 | – | 0.32, 5.74, 29.7 | 0 |
+| hold, handover | 6.33, 38.7, 310 | 2.67, 29.7, 299 | 5, 10.7, 11 | 1,276, 4,471, 22.9 k | 1,073, 15.5 k, 156 k | 2 | 2 | 0.01, 0.01, 0.02 | 6, 10, 10 |
+| map, write until every worker has it | 2, 3, 3 | 0, 35, 400 | 2, 29, 299 | 2,316, 3,474, 3,474 | 0, 268 k, 3.08 M | – | – | 0.02, 4.65, 9.22 | – |
+| register, compare-and-set | 14.5, 20.3, 20.8 | 0.33, 0.21, 0.21 | 4, 7.6, 7.96 | 3,421, 4,744, 4,859 | 48.4, 25.4, 28 | 5.42, 6.83, 7 | 4 | 0.03, 0.04, 0.04 | 12 |
+| register, first write of a key | 7.65, 11.6, 11.9 | 0.35, 0.19, 0.15 | 4, 7.6, 7.96 | 1,504, 2,238, 2,288 | 44.2, 25.4, 19.7 | 4 | 4 | 0.02, 0.03, 0.03 | 12.1, 12.6, 14.5 |
+| register, read | 3.71, 5.67, 5.88 | 0.29, 0.12, 0.12 | 2, 3.8, 3.98 | 788, 1,218, 1,262 | 83.8, 35.8, 35.6 | 2 | 2 | 0.01 | 0 |
+| register, write | 7.6, 11.5, 11.8 | 0.4, 0.12, 0.17 | 4, 7.6, 7.96 | 1,692, 2,493, 2,558 | 53.7, 16.8, 22.4 | 4 | 4 | 0.02 | 6 |
 
 <!-- end -->
 
@@ -265,8 +265,8 @@ Calls that the caller serves itself send nothing. The table has the cost of thos
 
 | Call | Served by the caller itself, % |
 |---|---|
-| call, any worker | 29.2, 52.1, 95.8 |
-| call, by key | 39.6, 0, 0 |
+| call, any worker | 31.2, 47.9, 91.7 |
+| call, by key | 31.2, 2.08, 0 |
 | call, with an effect key | 0 |
 
 <!-- end -->
@@ -278,7 +278,7 @@ What the bytes are, at 300 workers:
 | Operation | Kinds of message, by their share of the bytes |
 |---|---|
 | blob, put of 1 MiB | blob.item 100% |
-| blob, put of 4 KiB | blob.item 87%, blob.pin 5% |
+| blob, put of 4 KiB | blob.item 86%, blob.pin 5% |
 | call, any worker | call.request 77%, call.reply 23% |
 | call, by key | call.request 77%, call.reply 23% |
 | call, with an effect key | effects.register.reply 55%, effects.register.request 44% |
@@ -287,7 +287,7 @@ What the bytes are, at 300 workers:
 | hold, confirm | hold.holder 99% |
 | hold, first use until every worker knows the voters | hold.vote 65%, hold.ask 35% |
 | hold, handover | hold.holder 98% |
-| map, write until every worker has it | map.repair 75%, map.delta 25% |
+| map, write until every worker has it | map.repair 76%, map.delta 24% |
 | register, compare-and-set | register.request 53%, register.reply 47% |
 | register, first write of a key | register.request 58%, register.reply 42% |
 | register, read | register.reply 66%, register.request 34% |
@@ -305,16 +305,16 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 | From the loss until the next worker holds | after a crash | after a power loss | by plan |
 |---|---|---|---|
-| rounds until it is known to be lost | 7.8, 9.28, 13.4 | 8.8, 9.25, 13.4 | – |
-| rounds from then until the next one holds | 0.03, 0.1, 0.1 | 0.04, 0.1, 0.05 | 0.02, 0.02, 0.03 |
-| frames of the hold until it is known | 40, 768, 2,341 | 88, 969, 3,091 | – |
-| frames of the hold after that | 4, 12, 37 | 4, 35, 55 | 5, 27, 46 |
-| bytes of the hold until it is known | 8,040, 161 k, 489 k | 15.1 k, 192 k, 614 k | – |
-| bytes of the hold after that | 805, 2,542, 7,651 | 805, 7,886, 11 k | 1,417, 6,345, 10.2 k |
-| frames to announce the new holder | 1, 28, 298 | 1, 86, 299 | 4, 58, 598 |
-| bytes to announce the new holder | 400, 14.6 k, 156 k | 400, 31.8 k, 156 k | 934, 17.2 k, 177 k |
-| syncs of all workers | 4, 6, 6 | 4, 12, 6 | 6, 10, 10 |
-| runs where the next one is the next in order, % | 100, 40, 66.7 | 100, 0, 0 | 100 |
+| rounds until it is known to be lost | 7.9, 10, 14.2 | 8.72, 9.44, 13.7 | – |
+| rounds from then until the next one holds | 0.04, 0.18, 0.07 | 0.03, 0.12, 0.15 | 0.02, 0.02, 0.03 |
+| frames of the hold until it is known | 42, 850, 2,423 | 88, 1,023, 3,088 | – |
+| frames of the hold after that | 4, 32, 39 | 4, 20, 26 | 5, 39, 51 |
+| bytes of the hold until it is known | 8,442, 178 k, 506 k | 15.1 k, 203 k, 614 k | – |
+| bytes of the hold after that | 805, 7,388, 8,834 | 805, 3,997, 5,124 | 1,417, 8,956, 11.2 k |
+| frames to announce the new holder | 1, 28, 894 | 1, 29, 299 | 4, 58, 598 |
+| bytes to announce the new holder | 400, 14.6 k, 331 k | 400, 15.2 k, 156 k | 934, 17.2 k, 177 k |
+| syncs of all workers | 4, 12, 12 | 4, 6, 8 | 6, 10, 10 |
+| runs where the next one is the next in order, % | 100, 40, 33.3 | 100, 40, 33.3 | 100 |
 
 <!-- end -->
 
@@ -370,9 +370,9 @@ A round is one second. Every worker has a full member record: a package digest, 
 
 | One worker in a round | Mean | Busiest | Mean, hold contested | Busiest, hold contested |
 |---|---|---|---|---|
-| frames sent | 2.57, 2.57, 2.52 | 2.58, 2.68, 2.74 | 10.8, 9.09, 5.38 | 13.1, 80.4, 632 |
-| bytes sent | 754, 1,417, 2,455 | 775, 2,166, 6,028 | 2,675, 3,381, 3,675 | 3,660, 36.4 k, 322 k |
-| open links | 2, 29, 299 | 2, 29, 300 | 2, 29, 299 | 2, 29, 300 |
+| frames sent | 2.57, 2.57, 2.52 | 2.58, 2.67, 2.73 | 10.8, 9.1, 5.38 | 13.1, 80.4, 632 |
+| bytes sent | 754, 1,417, 2,455 | 775, 2,164, 5,129 | 2,675, 3,383, 3,675 | 3,659, 36.1 k, 321 k |
+| open links | 2, 29.3, 299 | 2, 31, 304 | 2, 29.3, 299 | 2, 31, 304 |
 
 <!-- end -->
 
@@ -382,11 +382,11 @@ By kind of message, for the mean worker:
 
 | Kind of message | Frames | Bytes | Frames, hold contested | Bytes, hold contested |
 |---|---|---|---|---|
-| hold.ask | – | – | 1.7, 1.83, 0.37 | 224, 274, 55.4 |
-| hold.back | – | – | 0.85, 0.39, 0.08 | 128, 66.3, 13 |
+| hold.ask | – | – | 1.7, 1.83, 0.37 | 224, 275, 55.4 |
+| hold.back | – | – | 0.85, 0.4, 0.08 | 128, 66.4, 13 |
 | hold.confirm | – | – | 1.33, 0.27, 0.03 | 207, 46.1, 4.64 |
 | hold.holder | – | – | 1.33, 1.93, 1.99 | 533, 1,009, 1,040 |
-| hold.vote | – | – | 3.03, 2.1, 0.4 | 828, 564, 107 |
+| hold.vote | – | – | 3.03, 2.1, 0.4 | 828, 566, 107 |
 | map.digest | 0.5 | 533 | 0.5 | 533 |
 | membership.ack | 1 | 60, 60, 62 | 1 | 60.8, 62, 62 |
 | membership.full list | 0.07, 0.07, 0.02 | 83.9, 747, 1,781 | 0.07, 0.07, 0.02 | 84, 747, 1,781 |
@@ -402,12 +402,12 @@ Workers start 50 ms apart, each through up to three that started before it. The 
 
 | Until the group is quiet | At 3, 30 and 300 workers |
 |---|---|
-| new records that a worker announced of itself | 1.67, 6.73, 13.7 |
-| frames sent by a worker | 23.3, 131, 1,083 |
-| bytes sent by a worker | 13.1 k, 296 k, 4.39 M |
-| bytes sent by the busiest worker | 15.4 k, 367 k, 12.6 M |
-| rounds until every worker sees every other | 1.2, 8.48, 42.2 |
-| rounds from then until the group is quiet | 5, 29, 271 |
+| new records that a worker announced of itself | 1.67, 6.53, 13.6 |
+| frames sent by a worker | 25.7, 138, 1,095 |
+| bytes sent by a worker | 13.3 k, 288 k, 4.41 M |
+| bytes sent by the busiest worker | 14.5 k, 369 k, 12.7 M |
+| rounds until every worker sees every other | 1.2, 8.49, 42.2 |
+| rounds from then until the group is quiet | 5, 27, 272 |
 
 <!-- end -->
 
@@ -467,37 +467,37 @@ A promise that is known to be broken is listed with [what has to change](#what-b
 | `place` of 3 replicas: instructions | n | one hash for each member | 2,708; 20.9 k; 199 k; 1.97 M; 6.57 M at 3; 30; 300; 3,000; 10 k | 1.00 | yes |
 | call, by key: frames | constant | one request and one reply | 2; 2; 2; 2 at 3; 30; 300; 1,000 | 0.00 | yes |
 | call, by key: bytes | constant | the same | 187; 186; 186; 186 at 3; 30; 300; 1,000 | 0.00 | yes |
-| call, with an effect key: frames | constant | its record has three replicas | 29.1; 44.1; 46.2; 46.1 at 3; 30; 300; 1,000 | −0.00 | yes |
-| call, with an effect key: bytes | constant | the same | 10.2 k; 15.4 k; 16.3 k; 16.3 k at 3; 30; 300; 1,000 | −0.00 | yes |
-| register, read: frames | constant | a key has three replicas | 4; 5.88; 6; 6 at 3; 30; 300; 1,000 | 0.00 | yes |
-| register, read: bytes | constant | the same | 872; 1,272; 1,298; 1,298 at 3; 30; 300; 1,000 | 0.00 | yes |
-| register, write: frames | constant | the same | 8; 11.7; 11.9; 12 at 3; 30; 300; 1,000 | 0.01 | yes |
-| register, write: bytes | constant | the same | 1,746; 2,528; 2,580; 2,598 at 3; 30; 300; 1,000 | 0.01 | yes |
-| register, compare-and-set: frames | constant | a key has three replicas | 14.7; 20.2; 21.1; 20 at 3; 30; 300; 1,000 | −0.05 | yes |
-| register, compare-and-set: bytes | constant | the same | 3,430; 4,702; 4,912; 4,671 at 3; 30; 300; 1,000 | −0.04 | yes |
-| map, write until every worker has it: rounds | log (n ÷ 3) | three replicas get it at once; from then on those that have it double | 0.02; 4.72; 8.72; 10.6 at 3; 30; 300; 1,000 | 0.16 | yes |
+| call, with an effect key: frames | constant | its record has three replicas | 29.4; 44.6; 45.8; 46.1 at 3; 30; 300; 1,000 | 0.01 | yes |
+| call, with an effect key: bytes | constant | the same | 10.3 k; 15.8 k; 16.1 k; 16.3 k at 3; 30; 300; 1,000 | 0.01 | yes |
+| register, read: frames | constant | a key has three replicas | 4; 5.79; 6; 6 at 3; 30; 300; 1,000 | 0.00 | yes |
+| register, read: bytes | constant | the same | 872; 1,253; 1,298; 1,298 at 3; 30; 300; 1,000 | 0.00 | yes |
+| register, write: frames | constant | the same | 8; 11.6; 11.9; 12 at 3; 30; 300; 1,000 | 0.01 | yes |
+| register, write: bytes | constant | the same | 1,746; 2,510; 2,580; 2,598 at 3; 30; 300; 1,000 | 0.01 | yes |
+| register, compare-and-set: frames | constant | a key has three replicas | 14.8; 20.5; 21; 20 at 3; 30; 300; 1,000 | −0.04 | yes |
+| register, compare-and-set: bytes | constant | the same | 3,469; 4,769; 4,887; 4,671 at 3; 30; 300; 1,000 | −0.04 | yes |
+| map, write until every worker has it: rounds | log (n ÷ 3) | three replicas get it at once; from then on those that have it double | 0.02; 4.65; 9.22; 10.6 at 3; 30; 300; 1,000 | 0.11 | yes |
 | hold, first use until every worker knows the voters: frames | n | every worker asks each of five voters once | 18; 325; 3,045; 10.1 k at 3; 30; 300; 1,000 | 0.99 | yes |
-| hold, acquire: frames | n | five voters, and every worker hears once who holds it | 10; 49; 319; 1,019 at 3; 30; 300; 1,000 | 0.96 | yes |
-| hold, confirm: frames | constant | only the five voters are asked | 6; 39; 309; 1,009 at 3; 30; 300; 1,000 | 0.98 | **no** |
-| hold, handover: frames | n | five voters, and every worker hears once who holds it | 9; 69; 609; 2,009 at 3; 30; 300; 1,000 | 0.99 | yes |
-| hold, replaced after a crash: rounds until the loss is known | log n, in steps | a probe, the wait for others' progress, then gossip | 7.8; 9.28; 13.4; 17 at 3; 30; 300; 1,000 | 0.20 | yes |
-| hold, replaced after a crash: frames but for the announcement | constant | only the hold's voters are asked | 44; 801; 2,348; 3,731 at 3; 30; 300; 1,000 | 0.38 | **no** |
-| hold, replaced after a crash: frames once the loss is known | constant | the same | 4; 12; 37; 59 at 3; 30; 300; 1,000 | 0.39 | **no** |
-| hold, replaced after a power loss: rounds until the loss is known | log n, in steps | a probe, the wait for others' progress, then gossip | 8.8; 9.25; 13.4; 16.7 at 3; 30; 300; 1,000 | 0.18 | yes |
-| hold, replaced after a power loss: frames but for the announcement | constant | only the hold's voters are asked | 92; 994; 3,110; 3,757 at 3; 30; 300; 1,000 | 0.16 | **no** |
-| hold, replaced after a power loss: frames once the loss is known | constant | the same | 4; 35; 55; 9 at 3; 30; 300; 1,000 | −1.50 | **no** |
-| hold, replaced by plan: frames but for the announcement | constant | only the hold's voters are asked | 5; 27; 46; 54 at 3; 30; 300; 1,000 | 0.13 | **no** |
-| blob, put of 4 KiB: frames | constant | a blob has three replicas | 10.1; 17.5; 18; 17.3 at 3; 30; 300; 1,000 | −0.04 | yes |
+| hold, acquire: frames | n | five voters, and every worker hears once who holds it | 10; 47.7; 319; 1,019 at 3; 30; 300; 1,000 | 0.96 | yes |
+| hold, confirm: frames | constant | only the five voters are asked | 6; 38.3; 309; 1,009 at 3; 30; 300; 1,000 | 0.98 | **no** |
+| hold, handover: frames | n | five voters, and every worker hears once who holds it | 9; 68.3; 609; 2,009 at 3; 30; 300; 1,000 | 0.99 | yes |
+| hold, replaced after a crash: rounds until the loss is known | log n, in steps | a probe, the wait for others' progress, then gossip | 7.9; 10; 14.2; 17 at 3; 30; 300; 1,000 | 0.15 | yes |
+| hold, replaced after a crash: frames but for the announcement | constant | only the hold's voters are asked | 46; 869; 2,472; 3,731 at 3; 30; 300; 1,000 | 0.34 | **no** |
+| hold, replaced after a crash: frames once the loss is known | constant | the same | 4; 32; 39; 59 at 3; 30; 300; 1,000 | 0.34 | **no** |
+| hold, replaced after a power loss: rounds until the loss is known | log n, in steps | a probe, the wait for others' progress, then gossip | 8.72; 9.44; 13.7; 16.7 at 3; 30; 300; 1,000 | 0.17 | yes |
+| hold, replaced after a power loss: frames but for the announcement | constant | only the hold's voters are asked | 92; 1,039; 3,113; 3,757 at 3; 30; 300; 1,000 | 0.16 | **no** |
+| hold, replaced after a power loss: frames once the loss is known | constant | the same | 4; 20; 26; 9 at 3; 30; 300; 1,000 | −0.88 | **no** |
+| hold, replaced by plan: frames but for the announcement | constant | only the hold's voters are asked | 5; 39; 51; 54 at 3; 30; 300; 1,000 | 0.05 | **no** |
+| blob, put of 4 KiB: frames | constant | a blob has three replicas | 10; 17.3; 17.9; 17.3 at 3; 30; 300; 1,000 | −0.03 | yes |
 | blob, put of 1 MiB: bytes | constant | the same | 2.1 M; 3.15 M; 3.15 M; 3.15 M at 3; 30; 300; 1,000 | −0.00 | yes |
-| a group forms: rumors | constant | a worker announces its own record when it joins, and again only when what it says changes | 1.67; 6.73; 13.7; 17.8 at 3; 30; 300; 1,000 | 0.22 | **no** |
-| a group forms: rounds after whole | log n, in steps | the last news of a member reaches every worker in about log n rounds | 5; 29; 271; 926 at 3; 30; 300; 1,000 | 1.02 | **no** |
-| a group forms: bytes | n log n | every worker learns the record of each other, passed on about log n times | 13.1 k; 296 k; 4.39 M; 21.4 M at 3; 30; 300; 1,000 | 1.31 | **no** |
+| a group forms: rumors | constant | a worker announces its own record when it joins, and again only when what it says changes | 1.67; 6.53; 13.6; 17.8 at 3; 30; 300; 1,000 | 0.22 | **no** |
+| a group forms: rounds after whole | log n, in steps | the last news of a member reaches every worker in about log n rounds | 5; 27; 272; 926 at 3; 30; 300; 1,000 | 1.02 | **no** |
+| a group forms: bytes | n log n | every worker learns the record of each other, passed on about log n times | 13.3 k; 288 k; 4.41 M; 21.4 M at 3; 30; 300; 1,000 | 1.31 | **no** |
 | effect key, kept, each round: frames | constant | only the worker that wrote it looks after it | 0.39; 0.58; 0.6; 0.6 at 3; 30; 300; 1,000 | 0.00 | yes |
 | idle worker, each round: frames | constant | one probe, one answer and half a digest in a round | 2.57; 2.57; 2.52; 2.51 at 3; 30; 300; 1,000 | −0.00 | yes |
 | idle worker, each round: bytes | log n | news of members, each passed on about log n times | 754; 1,417; 2,455; 5,410 at 3; 30; 300; 1,000 | 0.66 | **no** |
-| idle worker, each round: links | log n | links to the workers that it has work with | 2; 29; 299; 999 at 3; 30; 300; 1,000 | 1.00 | **no** |
-| idle worker, hold contested, each round: frames | constant | a worker that waits asks nobody | 10.8; 9.09; 5.38; 4.84 at 3; 30; 300; 1,000 | −0.09 | yes |
-| idle worker, hold contested, each round: bytes | log n | as without a hold | 2,675; 3,381; 3,675; 6,520 at 3; 30; 300; 1,000 | 0.48 | **no** |
+| idle worker, each round: links | log n | links to the workers that it has work with | 2; 29.3; 299; 999 at 3; 30; 300; 1,000 | 1.00 | **no** |
+| idle worker, hold contested, each round: frames | constant | a worker that waits asks nobody | 10.8; 9.1; 5.38; 4.84 at 3; 30; 300; 1,000 | −0.09 | yes |
+| idle worker, hold contested, each round: bytes | log n | as without a hold | 2,675; 3,383; 3,675; 6,520 at 3; 30; 300; 1,000 | 0.48 | **no** |
 | idle worker, hold contested, each round: frames of the busiest | constant | the holder asks five voters | 13.1; 80.4; 632; 2,038 at 3; 30; 300; 1,000 | 0.97 | **no** |
 | one worker crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 9; 8; 11; 16; 21 at 3; 5; 30; 300; 1,000 | 0.23 | yes |
 | a tenth of the group crashes, all others drop it: rounds | log n, in steps | a probe, the wait for others' progress, then gossip | 12; 20; 27 at 30; 300; 1,000 | 0.25 | **no** |
@@ -519,37 +519,37 @@ Both axes are logarithmic, so a power of n is a straight line, and its slope is 
 
 <p align="center"><img width="440" src="../imgs/growth/place-of-3-replicas-instructions.svg" alt="place of 3 replicas: instructions: 2,708 at 3, 20.9 k at 30, 199 k at 300, 1.97 M at 3,000, 6.57 M at 10 k workers. Declared growth: n."/> <img width="440" src="../imgs/growth/call-by-key-frames.svg" alt="call, by key: frames: 2 at 3, 2 at 30, 2 at 300, 2 at 1,000 workers. Declared growth: constant."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/call-by-key-bytes.svg" alt="call, by key: bytes: 187 at 3, 186 at 30, 186 at 300, 186 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/call-with-an-effect-key-frames.svg" alt="call, with an effect key: frames: 29.1 at 3, 44.1 at 30, 46.2 at 300, 46.1 at 1,000 workers. Declared growth: constant."/></p>
+<p align="center"><img width="440" src="../imgs/growth/call-by-key-bytes.svg" alt="call, by key: bytes: 187 at 3, 186 at 30, 186 at 300, 186 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/call-with-an-effect-key-frames.svg" alt="call, with an effect key: frames: 29.4 at 3, 44.6 at 30, 45.8 at 300, 46.1 at 1,000 workers. Declared growth: constant."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/call-with-an-effect-key-bytes.svg" alt="call, with an effect key: bytes: 10.2 k at 3, 15.4 k at 30, 16.3 k at 300, 16.3 k at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-read-frames.svg" alt="register, read: frames: 4 at 3, 5.88 at 30, 6 at 300, 6 at 1,000 workers. Declared growth: constant."/></p>
+<p align="center"><img width="440" src="../imgs/growth/call-with-an-effect-key-bytes.svg" alt="call, with an effect key: bytes: 10.3 k at 3, 15.8 k at 30, 16.1 k at 300, 16.3 k at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-read-frames.svg" alt="register, read: frames: 4 at 3, 5.79 at 30, 6 at 300, 6 at 1,000 workers. Declared growth: constant."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/register-read-bytes.svg" alt="register, read: bytes: 872 at 3, 1,272 at 30, 1,298 at 300, 1,298 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-write-frames.svg" alt="register, write: frames: 8 at 3, 11.7 at 30, 11.9 at 300, 12 at 1,000 workers. Declared growth: constant."/></p>
+<p align="center"><img width="440" src="../imgs/growth/register-read-bytes.svg" alt="register, read: bytes: 872 at 3, 1,253 at 30, 1,298 at 300, 1,298 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-write-frames.svg" alt="register, write: frames: 8 at 3, 11.6 at 30, 11.9 at 300, 12 at 1,000 workers. Declared growth: constant."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/register-write-bytes.svg" alt="register, write: bytes: 1,746 at 3, 2,528 at 30, 2,580 at 300, 2,598 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-compare-and-set-frames.svg" alt="register, compare-and-set: frames: 14.7 at 3, 20.2 at 30, 21.1 at 300, 20 at 1,000 workers. Declared growth: constant."/></p>
+<p align="center"><img width="440" src="../imgs/growth/register-write-bytes.svg" alt="register, write: bytes: 1,746 at 3, 2,510 at 30, 2,580 at 300, 2,598 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/register-compare-and-set-frames.svg" alt="register, compare-and-set: frames: 14.8 at 3, 20.5 at 30, 21 at 300, 20 at 1,000 workers. Declared growth: constant."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/register-compare-and-set-bytes.svg" alt="register, compare-and-set: bytes: 3,430 at 3, 4,702 at 30, 4,912 at 300, 4,671 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/map-write-until-every-worker-has-it-rounds.svg" alt="map, write until every worker has it: rounds: 0.02 at 3, 4.72 at 30, 8.72 at 300, 10.6 at 1,000 workers. Declared growth: log (n ÷ 3)."/></p>
+<p align="center"><img width="440" src="../imgs/growth/register-compare-and-set-bytes.svg" alt="register, compare-and-set: bytes: 3,469 at 3, 4,769 at 30, 4,887 at 300, 4,671 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/map-write-until-every-worker-has-it-rounds.svg" alt="map, write until every worker has it: rounds: 0.02 at 3, 4.65 at 30, 9.22 at 300, 10.6 at 1,000 workers. Declared growth: log (n ÷ 3)."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-first-use-until-every-worker-knows-the-voters-frames.svg" alt="hold, first use until every worker knows the voters: frames: 18 at 3, 325 at 30, 3,045 at 300, 10.1 k at 1,000 workers. Declared growth: n."/> <img width="440" src="../imgs/growth/hold-acquire-frames.svg" alt="hold, acquire: frames: 10 at 3, 49 at 30, 319 at 300, 1,019 at 1,000 workers. Declared growth: n."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-first-use-until-every-worker-knows-the-voters-frames.svg" alt="hold, first use until every worker knows the voters: frames: 18 at 3, 325 at 30, 3,045 at 300, 10.1 k at 1,000 workers. Declared growth: n."/> <img width="440" src="../imgs/growth/hold-acquire-frames.svg" alt="hold, acquire: frames: 10 at 3, 47.7 at 30, 319 at 300, 1,019 at 1,000 workers. Declared growth: n."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-confirm-frames.svg" alt="hold, confirm: frames: 6 at 3, 39 at 30, 309 at 300, 1,009 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-handover-frames.svg" alt="hold, handover: frames: 9 at 3, 69 at 30, 609 at 300, 2,009 at 1,000 workers. Declared growth: n."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-confirm-frames.svg" alt="hold, confirm: frames: 6 at 3, 38.3 at 30, 309 at 300, 1,009 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-handover-frames.svg" alt="hold, handover: frames: 9 at 3, 68.3 at 30, 609 at 300, 2,009 at 1,000 workers. Declared growth: n."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a crash: rounds until the loss is known: 7.8 at 3, 9.28 at 30, 13.4 at 300, 17 at 1,000 workers. Declared growth: log n, in steps."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-but-for-the-announcement.svg" alt="hold, replaced after a crash: frames but for the announcement: 44 at 3, 801 at 30, 2,348 at 300, 3,731 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a crash: rounds until the loss is known: 7.9 at 3, 10 at 30, 14.2 at 300, 17 at 1,000 workers. Declared growth: log n, in steps."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-but-for-the-announcement.svg" alt="hold, replaced after a crash: frames but for the announcement: 46 at 3, 869 at 30, 2,472 at 300, 3,731 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-once-the-loss-is-known.svg" alt="hold, replaced after a crash: frames once the loss is known: 4 at 3, 12 at 30, 37 at 300, 59 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a power loss: rounds until the loss is known: 8.8 at 3, 9.25 at 30, 13.4 at 300, 16.7 at 1,000 workers. Declared growth: log n, in steps."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-once-the-loss-is-known.svg" alt="hold, replaced after a crash: frames once the loss is known: 4 at 3, 32 at 30, 39 at 300, 59 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a power loss: rounds until the loss is known: 8.72 at 3, 9.44 at 30, 13.7 at 300, 16.7 at 1,000 workers. Declared growth: log n, in steps."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-but-for-the-announcement.svg" alt="hold, replaced after a power loss: frames but for the announcement: 92 at 3, 994 at 30, 3,110 at 300, 3,757 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-once-the-loss-is-known.svg" alt="hold, replaced after a power loss: frames once the loss is known: 4 at 3, 35 at 30, 55 at 300, 9 at 1,000 workers. Declared growth: constant, broken at 300."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-but-for-the-announcement.svg" alt="hold, replaced after a power loss: frames but for the announcement: 92 at 3, 1,039 at 30, 3,113 at 300, 3,757 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-once-the-loss-is-known.svg" alt="hold, replaced after a power loss: frames once the loss is known: 4 at 3, 20 at 30, 26 at 300, 9 at 1,000 workers. Declared growth: constant, broken at 300."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-replaced-by-plan-frames-but-for-the-announcement.svg" alt="hold, replaced by plan: frames but for the announcement: 5 at 3, 27 at 30, 46 at 300, 54 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/blob-put-of-4-kib-frames.svg" alt="blob, put of 4 KiB: frames: 10.1 at 3, 17.5 at 30, 18 at 300, 17.3 at 1,000 workers. Declared growth: constant."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-by-plan-frames-but-for-the-announcement.svg" alt="hold, replaced by plan: frames but for the announcement: 5 at 3, 39 at 30, 51 at 300, 54 at 1,000 workers. Declared growth: constant, broken at 300."/> <img width="440" src="../imgs/growth/blob-put-of-4-kib-frames.svg" alt="blob, put of 4 KiB: frames: 10 at 3, 17.3 at 30, 17.9 at 300, 17.3 at 1,000 workers. Declared growth: constant."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/blob-put-of-1-mib-bytes.svg" alt="blob, put of 1 MiB: bytes: 2.1 M at 3, 3.15 M at 30, 3.15 M at 300, 3.15 M at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/a-group-forms-rumors.svg" alt="a group forms: rumors: 1.67 at 3, 6.73 at 30, 13.7 at 300, 17.8 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/></p>
+<p align="center"><img width="440" src="../imgs/growth/blob-put-of-1-mib-bytes.svg" alt="blob, put of 1 MiB: bytes: 2.1 M at 3, 3.15 M at 30, 3.15 M at 300, 3.15 M at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/a-group-forms-rumors.svg" alt="a group forms: rumors: 1.67 at 3, 6.53 at 30, 13.6 at 300, 17.8 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/a-group-forms-rounds-after-whole.svg" alt="a group forms: rounds after whole: 5 at 3, 29 at 30, 271 at 300, 926 at 1,000 workers. Declared growth: log n, in steps, broken at 300 and 1,000 and 1,000."/> <img width="440" src="../imgs/growth/a-group-forms-bytes.svg" alt="a group forms: bytes: 13.1 k at 3, 296 k at 30, 4.39 M at 300, 21.4 M at 1,000 workers. Declared growth: n log n, broken at 1,000 and 1,000."/></p>
+<p align="center"><img width="440" src="../imgs/growth/a-group-forms-rounds-after-whole.svg" alt="a group forms: rounds after whole: 5 at 3, 27 at 30, 272 at 300, 926 at 1,000 workers. Declared growth: log n, in steps, broken at 300 and 1,000 and 1,000."/> <img width="440" src="../imgs/growth/a-group-forms-bytes.svg" alt="a group forms: bytes: 13.3 k at 3, 288 k at 30, 4.41 M at 300, 21.4 M at 1,000 workers. Declared growth: n log n, broken at 1,000 and 1,000."/></p>
 
 <p align="center"><img width="440" src="../imgs/growth/effect-key-kept-each-round-frames.svg" alt="effect key, kept, each round: frames: 0.39 at 3, 0.58 at 30, 0.6 at 300, 0.6 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/idle-worker-each-round-frames.svg" alt="idle worker, each round: frames: 2.57 at 3, 2.57 at 30, 2.52 at 300, 2.51 at 1,000 workers. Declared growth: constant."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/idle-worker-each-round-bytes.svg" alt="idle worker, each round: bytes: 754 at 3, 1,417 at 30, 2,455 at 300, 5,410 at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000."/> <img width="440" src="../imgs/growth/idle-worker-each-round-links.svg" alt="idle worker, each round: links: 2 at 3, 29 at 30, 299 at 300, 999 at 1,000 workers. Declared growth: log n, broken at 300 and 1,000 and 1,000."/></p>
+<p align="center"><img width="440" src="../imgs/growth/idle-worker-each-round-bytes.svg" alt="idle worker, each round: bytes: 754 at 3, 1,417 at 30, 2,455 at 300, 5,410 at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000."/> <img width="440" src="../imgs/growth/idle-worker-each-round-links.svg" alt="idle worker, each round: links: 2 at 3, 29.3 at 30, 299 at 300, 999 at 1,000 workers. Declared growth: log n, broken at 300 and 1,000 and 1,000."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-frames.svg" alt="idle worker, hold contested, each round: frames: 10.8 at 3, 9.09 at 30, 5.38 at 300, 4.84 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-bytes.svg" alt="idle worker, hold contested, each round: bytes: 2,675 at 3, 3,381 at 30, 3,675 at 300, 6,520 at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000."/></p>
+<p align="center"><img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-frames.svg" alt="idle worker, hold contested, each round: frames: 10.8 at 3, 9.1 at 30, 5.38 at 300, 4.84 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-bytes.svg" alt="idle worker, hold contested, each round: bytes: 2,675 at 3, 3,383 at 30, 3,675 at 300, 6,520 at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000."/></p>
 
 <p align="center"><img width="440" src="../imgs/growth/idle-worker-hold-contested-each-round-frames-of-the-busiest.svg" alt="idle worker, hold contested, each round: frames of the busiest: 13.1 at 3, 80.4 at 30, 632 at 300, 2,038 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000."/> <img width="440" src="../imgs/growth/one-worker-crashes-all-others-drop-it-rounds.svg" alt="one worker crashes, all others drop it: rounds: 9 at 3, 8 at 5, 11 at 30, 16 at 300, 21 at 1,000 workers. Declared growth: log n, in steps."/></p>
 
@@ -565,16 +565,16 @@ Both axes are logarithmic, so a power of n is a straight line, and its slope is 
 |---|---|---|---|---|
 | call, with an effect key: chain | at most 6 | the call, one round trip to claim its key and one to record its outcome | 13.2; 14.1; 14.2; 14.2 at 3; 30; 300; 1,000 | **not at 3, 30, 300, 1,000** |
 | register, write: syncs at one worker | at most 1 | one sync makes one batch of writes durable | 2; 2; 2; 2 at 3; 30; 300; 1,000 | **not at 3, 30, 300, 1,000** |
-| map, write until every worker has it: bytes for each byte delivered | at most 2 | a repair sends what is missing and little else | 1.13; 9.48; 10.1; 10.2 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| map, write until every worker has it: bytes for each byte delivered | at most 2 | a repair sends what is missing and little else | 1.13; 9.15; 10.1; 10.2 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
 | hold, acquire: syncs at one worker | at most 1 | one sync makes one batch of votes durable | 2; 2; 2; 2 at 3; 30; 300; 1,000 | **not at 3, 30, 300, 1,000** |
-| hold, replaced after a crash: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0.6; 0.33; 1 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
-| hold, replaced after a power loss: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 1; 1; 1 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| hold, replaced after a crash: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0.6; 0.67; 1 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| hold, replaced after a power loss: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0.6; 0.67; 1 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
 | hold, replaced by plan: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
-| blob, put of 4 KiB: frames | at most 12 | each of three replicas is pinned, says so, asks once for the item and gets it | 10.1; 17.5; 18; 17.3 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
-| idle worker, each round: frames, busiest ÷ mean | at most 2 | no worker has a special part | 1.01; 1.05; 1.09; 1.11 at 3; 30; 300; 1,000 | yes |
-| idle worker, each round: bytes, busiest ÷ mean | at most 2 | the same | 1.03; 1.53; 2.46; 2.75 at 3; 30; 300; 1,000 | **not at 300, 1,000** |
+| blob, put of 4 KiB: frames | at most 12 | each of three replicas is pinned, says so, asks once for the item and gets it | 10; 17.3; 17.9; 17.3 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| idle worker, each round: frames, busiest ÷ mean | at most 2 | no worker has a special part | 1.01; 1.04; 1.08; 1.11 at 3; 30; 300; 1,000 | yes |
+| idle worker, each round: bytes, busiest ÷ mean | at most 2 | the same | 1.03; 1.53; 2.09; 2.75 at 3; 30; 300; 1,000 | **not at 300, 1,000** |
 | idle worker, hold contested, each round: frames, busiest ÷ mean | at most 2 | the holder does little more than the others | 1.21; 8.84; 117; 421 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
-| idle worker, hold contested, each round: bytes, busiest ÷ mean | at most 2 | the same | 1.37; 10.8; 87.7; 162 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
+| idle worker, hold contested, each round: bytes, busiest ÷ mean | at most 2 | the same | 1.37; 10.7; 87.4; 162 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |
 
 <!-- end -->
 
@@ -587,16 +587,17 @@ Two more limits have no measurement yet: after a crash, no call fails that anoth
 | What has to change | Promises it breaks today |
 |---|---|
 | a message has room for 16 updates, so the news of many crashes waits in line | a tenth of the group crashes, all others drop it: rounds: 12; 20; 27 at 30; 300; 1,000, declared log n, in steps<br>almost half of the group crashes, all others drop it: rounds: 9; 20; 42; 65 at 5; 30; 300; 1,000, declared log n, in steps |
-| a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets | map, write until every worker has it: bytes for each byte delivered: 1.13; 9.48; 10.1; 10.2 at 3; 30; 300; 1,000, declared at most 2; mostly map.repair 75%, map.delta 25% |
-| a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them | blob, put of 4 KiB: frames: 10.1; 17.5; 18; 17.3 at 3; 30; 300; 1,000, declared at most 12; mostly blob.item 87%, blob.pin 5% |
-| a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it | a group forms: rumors: 1.67; 6.73; 13.7; 17.8 at 3; 30; 300; 1,000, declared constant<br>a group forms: rounds after whole: 5; 29; 271; 926 at 3; 30; 300; 1,000, declared log n, in steps<br>a group forms: bytes: 13.1 k; 296 k; 4.39 M; 21.4 M at 3; 30; 300; 1,000, declared n log n; mostly membership.ack 32%, membership.ping 32%, membership.full list 30% |
-| a worker links to every other, and closes no link | idle worker, each round: links: 2; 29; 299; 999 at 3; 30; 300; 1,000, declared log n |
-| a worker that waits for a hold asks the voters again and again, also while nothing has changed | hold, replaced after a crash: frames but for the announcement: 44; 801; 2,348; 3,731 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a crash: frames once the loss is known: 4; 12; 37; 59 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a power loss: frames but for the announcement: 92; 994; 3,110; 3,757 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a power loss: frames once the loss is known: 4; 35; 55; 9 at 3; 30; 300; 1,000, declared constant<br>hold, replaced by plan: frames but for the announcement: 5; 27; 46; 54 at 3; 30; 300; 1,000, declared constant |
+| a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets | map, write until every worker has it: bytes for each byte delivered: 1.13; 9.15; 10.1; 10.2 at 3; 30; 300; 1,000, declared at most 2; mostly map.repair 76%, map.delta 24% |
+| a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them | blob, put of 4 KiB: frames: 10; 17.3; 17.9; 17.3 at 3; 30; 300; 1,000, declared at most 12; mostly blob.item 86%, blob.pin 5% |
+| a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it | a group forms: rumors: 1.67; 6.53; 13.6; 17.8 at 3; 30; 300; 1,000, declared constant<br>a group forms: rounds after whole: 5; 27; 272; 926 at 3; 30; 300; 1,000, declared log n, in steps<br>a group forms: bytes: 13.3 k; 288 k; 4.41 M; 21.4 M at 3; 30; 300; 1,000, declared n log n; mostly membership.ack 32%, membership.ping 32%, membership.full list 31% |
+| a worker links to every other, and closes no link | idle worker, each round: links: 2; 29.3; 299; 999 at 3; 30; 300; 1,000, declared log n |
+| a worker that waits for a hold asks the voters again and again, also while nothing has changed | hold, replaced after a crash: frames but for the announcement: 46; 869; 2,472; 3,731 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a crash: frames once the loss is known: 4; 32; 39; 59 at 3; 30; 300; 1,000, declared constant<br>hold, replaced after a power loss: frames but for the announcement: 92; 1,039; 3,113; 3,757 at 3; 30; 300; 1,000, declared constant<br>hold, replaced by plan: frames but for the announcement: 5; 39; 51; 54 at 3; 30; 300; 1,000, declared constant |
+| draws of the next and a voter competing; attempts are measured, not bounded; until the nightly states these rows over seeds | hold, replaced after a power loss: frames once the loss is known: 4; 20; 26; 9 at 3; 30; 300; 1,000, declared constant |
 | each change of an effect record reads its slot first, then writes it with a compare-and-set | call, with an effect key: chain: 13.2; 14.1; 14.2; 14.2 at 3; 30; 300; 1,000, declared at most 6 |
 | each write is a file of its own, synced with its directory | register, write: syncs at one worker: 2; 2; 2; 2 at 3; 30; 300; 1,000, declared at most 1<br>hold, acquire: syncs at one worker: 2; 2; 2; 2 at 3; 30; 300; 1,000, declared at most 1 |
-| once a holder is lost, the voters grant the hold to the waiting worker that asks first, not to the next in order | hold, replaced after a crash: share of runs where another than the next in order got it: 0; 0.6; 0.33; 1 at 3; 30; 300; 1,000, declared at most 0<br>hold, replaced after a power loss: share of runs where another than the next in order got it: 0; 1; 1; 1 at 3; 30; 300; 1,000, declared at most 0 |
-| the holder tells every worker of each confirm itself | hold, confirm: frames: 6; 39; 309; 1,009 at 3; 30; 300; 1,000, declared constant; mostly hold.holder 99%<br>idle worker, hold contested, each round: frames of the busiest: 13.1; 80.4; 632; 2,038 at 3; 30; 300; 1,000, declared constant<br>idle worker, hold contested, each round: frames, busiest ÷ mean: 1.21; 8.84; 117; 421 at 3; 30; 300; 1,000, declared at most 2<br>idle worker, hold contested, each round: bytes, busiest ÷ mean: 1.37; 10.8; 87.7; 162 at 3; 30; 300; 1,000, declared at most 2 |
-| workers exchange whole member lists | idle worker, each round: bytes: 754; 1,417; 2,455; 5,410 at 3; 30; 300; 1,000, declared log n; mostly membership.full list 73%, map.digest 22%<br>idle worker, each round: bytes, busiest ÷ mean: 1.03; 1.53; 2.46; 2.75 at 3; 30; 300; 1,000, declared at most 2<br>idle worker, hold contested, each round: bytes: 2,675; 3,381; 3,675; 6,520 at 3; 30; 300; 1,000, declared log n; mostly membership.full list 48%, hold.holder 28%, map.digest 15% |
+| once a holder is lost, the voters grant the hold to the waiting worker that asks first, not to the next in order | hold, replaced after a crash: share of runs where another than the next in order got it: 0; 0.6; 0.67; 1 at 3; 30; 300; 1,000, declared at most 0<br>hold, replaced after a power loss: share of runs where another than the next in order got it: 0; 0.6; 0.67; 1 at 3; 30; 300; 1,000, declared at most 0 |
+| the holder tells every worker of each confirm itself | hold, confirm: frames: 6; 38.3; 309; 1,009 at 3; 30; 300; 1,000, declared constant; mostly hold.holder 99%<br>idle worker, hold contested, each round: frames of the busiest: 13.1; 80.4; 632; 2,038 at 3; 30; 300; 1,000, declared constant<br>idle worker, hold contested, each round: frames, busiest ÷ mean: 1.21; 8.84; 117; 421 at 3; 30; 300; 1,000, declared at most 2<br>idle worker, hold contested, each round: bytes, busiest ÷ mean: 1.37; 10.7; 87.4; 162 at 3; 30; 300; 1,000, declared at most 2 |
+| workers exchange whole member lists | idle worker, each round: bytes: 754; 1,417; 2,455; 5,410 at 3; 30; 300; 1,000, declared log n; mostly membership.full list 73%, map.digest 22%<br>idle worker, each round: bytes, busiest ÷ mean: 1.03; 1.53; 2.09; 2.75 at 3; 30; 300; 1,000, declared at most 2<br>idle worker, hold contested, each round: bytes: 2,675; 3,383; 3,675; 6,520 at 3; 30; 300; 1,000, declared log n; mostly membership.full list 48%, hold.holder 28%, map.digest 15% |
 
 <!-- end -->
 

@@ -37,6 +37,10 @@ def on(name):
     return f'crate::planted("{name}")'
 
 
+def on_runtime(name):
+    return f'noxerve_replication::planted("{name}")'
+
+
 # By name: the file, the text there, and the text that plants the bug.
 PLANTS = {
     "never-yield": [
@@ -195,6 +199,114 @@ PLANTS |= {
             "let end = self.round + self.config.suspicion_rounds(self.len())"
             f" + u64::from({on('longer-window')});",
         )
+    ],
+}
+
+# The runtime (crates/noxerve-runtime/src/): a worker in limbo, admitted
+# and not in the group yet, that admits whoever asks; one that keeps
+# waiting for the start that admitted it once that start is gone, takes no
+# member's word that it is, or asks no member again whose watch ended
+# without one; a later start of the worker that admitted it that does not
+# answer its watch, or that a watch naming the start before it teaches
+# nothing; and a catch-up that waits no more for a listed worker that
+# membership declared dead, which may come back with a write. And membership
+# (crates/noxerve-membership/src/): a member not in the group yet that
+# gives its list.
+PLANTS |= {
+    "admits-in-limbo": [
+        (
+            RUNTIME + "mesh/admission.rs",
+            "Some((true, false)) => break,",
+            f"Some((joined, false)) if joined || {on_runtime('admits-in-limbo')} => break,",
+        )
+    ],
+    "waits-in-limbo": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
+            f"        if matches!(input, join::Input::Again(_)) && {on_runtime('waits-in-limbo')} {{\n"
+            "            return;\n        }\n"
+            "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
+        )
+    ],
+    "drops-the-dead": [
+        (
+            RUNTIME + "replicas/catch_up.rs",
+            "            while !pending.is_empty() {\n",
+            "            while !pending.is_empty() {\n"
+            f"                if {on_runtime('drops-the-dead')} {{\n"
+            "                    let dead = |w: WorkerId| {\n"
+            "                        let status = mesh.with_membership(|m| m.status(w)).flatten();\n"
+            "                        status.is_some_and(|s| !s.in_view())\n"
+            "                    };\n"
+            "                    pending.retain(|(_, w)| !dead(*w));\n"
+            "                }\n",
+        )
+    ],
+    "drops-lost-lists": [
+        (
+            RUNTIME + "replicas/catch_up.rs",
+            "                            if pending.remove(&(name.clone(), from)) {\n",
+            "                            if pending.remove(&(name.clone(), from))\n"
+            f"                                && (_complete || !{on_runtime('drops-lost-lists')})\n"
+            "                            {\n",
+        )
+    ],
+    "no-rewatch": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "                    self.turns.ended(at);\n",
+            f"                    if !{on_runtime('no-rewatch')} {{\n"
+            "                        self.turns.ended(at);\n"
+            "                    }\n",
+        )
+    ],
+    "no-successor-answer": [
+        (
+            RUNTIME + "joining/watch.rs",
+            "    let later = start.worker == me && incarnation::succeeds(own, start.incarnation);\n",
+            "    let later = start.worker == me && incarnation::succeeds(own, start.incarnation)\n"
+            f"        && !{on_runtime('no-successor-answer')};\n",
+        )
+    ],
+    "watch-teaches-nothing": [
+        (
+            RUNTIME + "joining/watch.rs",
+            "            && incarnation::ties(watch.start.incarnation, now)\n",
+            "            && incarnation::ties(watch.start.incarnation, now)\n"
+            f"            && !{on_runtime('watch-teaches-nothing')}\n",
+        )
+    ],
+    "deaf-in-limbo": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "                let Answer::Gone(later) = answer else {\n",
+            "                let (Answer::Gone(later), false) =\n"
+            f"                    (answer, {on_runtime('deaf-in-limbo')})\n"
+            "                else {\n",
+        )
+    ],
+    "lists-in-limbo": [
+        (
+            MEMBERSHIP + "exchange.rs",
+            "if self.joined && self.round >= self.next_sync {",
+            f"if (self.joined || {on('lists-in-limbo')}) && self.round >= self.next_sync {{",
+        ),
+        (
+            MEMBERSHIP + "exchange.rs",
+            "&& !self.left && self.joined {",
+            f"&& !self.left && (self.joined || {on('lists-in-limbo')}) {{",
+        ),
+        (
+            MEMBERSHIP + "exchange.rs",
+            "if !self.left && self.joined && member.id == from",
+            f"if !self.left && (self.joined || {on('lists-in-limbo')}) && member.id == from",
+        ),
+        (
+            MEMBERSHIP + "lib.rs",
+            "if self.left || !self.joined || digest == self.digest {",
+            f"if self.left || (!self.joined && !{on('lists-in-limbo')}) || digest == self.digest {{",
+        ),
     ],
 }
 
@@ -368,6 +480,30 @@ CHECKS = {
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
+    "admits-in-limbo": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::admission::tests::a_worker_in_limbo_admits_nobody_and_says_it_is_joining",
+    "waits-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",
+    "drops-the-dead": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::catch_up::a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write",
+    "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::leave::tests::a_catch_up_takes_the_keys_of_a_worker_that_lost_its_state_too",
+    "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
+    "no-successor-answer": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
+    "watch-teaches-nothing": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
+    "deaf-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_whose_admitter_is_gone_for_good_enters_through_a_member",
+    "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::a_member_not_in_the_group_yet_gives_no_list",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
