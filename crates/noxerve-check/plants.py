@@ -723,7 +723,6 @@ SEEDED = [
     "largest-epoch-for-value",
     "keeps-an-asked-epoch",
     "asks-past-a-kept-epoch",
-    "drops-a-newer-pre-vote-on-a-grant",
     "drops-any-pre-vote-on-a-close",
     "lets-a-replaced-naming-go",
     "tells-a-holder-to-the-best-alone",

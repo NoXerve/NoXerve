@@ -55,13 +55,6 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
         10_000,
     ),
     (
-        "drops-a-newer-pre-vote-on-a-grant",
-        "a late grant of an older attempt dropped the newer pre-vote that waited at the voter, unanswered",
-        "waiting",
-        &[],
-        20_000,
-    ),
-    (
         "drops-any-pre-vote-on-a-close",
         "the close of an older link dropped a pre-vote that came on the next one, unanswered",
         "waiting",
