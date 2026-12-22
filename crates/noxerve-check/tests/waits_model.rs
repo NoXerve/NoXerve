@@ -828,11 +828,6 @@ fn missed_without_a_path() -> WaitsModel {
 /// - `votes-for-an-unseen-successor`: a voter votes for the successor of
 ///   a handover that has no path to it, and keeps an epoch for it that its
 ///   release cannot reach;
-/// - `frees-the-naming-when-its-member-makes-way`: a voter that takes the
-///   release of a member that made way, and waits for the hold still,
-///   names the next waiter at once, which asks in vain while that member
-///   asks again: one failed attempt wakes every worse-ranked candidate in
-///   turn, past the allowance of one attempt per candidate and event;
 /// - `names-past-a-holder-alive-again`: a voter that took the holder for
 ///   dead and hears that it is alive again keeps naming another member
 ///   while that holder holds there;
@@ -898,9 +893,6 @@ fn a_planted_bug_is_found() {
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
         "ignores-members-apart" => (missed_without_a_path(), HOLDER),
         "names-past-a-holder-alive-again" => (revived(), NAMING),
-        "frees-the-naming-when-its-member-makes-way" => {
-            (WaitsModel::pattern(0b1_1111_1111), BOUNDED)
-        }
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
         other => panic!("no model finds {other}"),

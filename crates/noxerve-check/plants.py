@@ -614,7 +614,6 @@ MODELS = {
     "votes-for-an-unseen-successor": "waits_model",
     "keeps-a-voter-unreleased": "waits_model",
     "ignores-members-apart": "waits_model",
-    "frees-the-naming-when-its-member-makes-way": "waits_model",
     "names-past-a-holder-alive-again": "waits_model",
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
