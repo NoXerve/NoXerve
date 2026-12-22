@@ -239,16 +239,21 @@ impl Setting {
         !self.cut.contains(&(i, j))
     }
 
+    /// The setting of worker `i` when it joins: its own, or, for a member
+    /// that comes back, the one it comes back with. One that comes back
+    /// with no address starts a group, as a worker given none does.
+    fn founding(&self, i: usize) -> Option<Founding> {
+        match (self.founding[i], self.addresses[i].is_empty()) {
+            (Some(founding), _) => Some(founding),
+            (None, true) => self.rising.map(|_| Founding::Found),
+            (None, false) => self.rising,
+        }
+    }
+
     fn join(&self, i: usize, incarnation: u64) -> Join {
         let config = Config {
             me: start(i as u64, incarnation),
-            // A member that comes back with no address starts a group, as
-            // a worker given none does.
-            founding: match (self.founding[i], self.addresses[i].is_empty()) {
-                (Some(founding), _) => founding,
-                (None, true) => Founding::Found,
-                (None, false) => self.rising.expect("a member that comes back joining"),
-            },
+            founding: self.founding(i).expect("a joining worker"),
             attempts: self.attempts,
             rule: self.rule,
         };
@@ -356,7 +361,7 @@ impl World {
 
     fn founder(&self, s: &Setting, workers: &BTreeSet<usize>) -> Option<usize> {
         workers.iter().copied().find(|&i| {
-            s.founding[i] == Some(Founding::Found) && matches!(self.workers[i], Worker::Joining(_))
+            s.founding(i) == Some(Founding::Found) && matches!(self.workers[i], Worker::Joining(_))
         })
     }
 
