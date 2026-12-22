@@ -11,6 +11,13 @@ impl Replicas {
     /// first sees from then on start empty. A key it answered for before
     /// its loss is held by another replica of a quorum that counted it, so
     /// it is listed.
+    ///
+    /// It waits for every worker asked, also one that membership declared
+    /// dead: a worker declared dead may come back with its state, and hold
+    /// a key that no other worker lists. Only a worker that answers that it
+    /// lost its state too, and has not caught up, is waited for no more:
+    /// what it held before is gone, so a key that it alone could list was
+    /// written on a quorum that lost its state.
     /// `members` are the workers the join answer listed: the universe
     /// takes them in first.
     pub(crate) fn catch_up(mesh: &Arc<Mesh>, members: &[WorkerId]) {
@@ -48,12 +55,6 @@ impl Replicas {
                 .expect("catch-ups lock")
                 .insert(id, tx);
             while !pending.is_empty() {
-                // A worker that membership declares dead or gone answers no
-                // more: what it kept with this one another replica keeps.
-                pending.retain(|(_, w)| !mesh.is_gone(*w));
-                if pending.is_empty() {
-                    break;
-                }
                 for (name, to) in &pending {
                     mesh.send_state(
                         *to,
@@ -77,7 +78,8 @@ impl Replicas {
                                 this.finish(false);
                                 return;
                             };
-                            if complete && pending.remove(&(name.clone(), from)) {
+                            // One that lost its state lists nothing.
+                            if pending.remove(&(name.clone(), from)) && complete {
                                 listed.extend(keys.into_iter().map(|k| (name.clone(), k)));
                             }
                         }
@@ -152,5 +154,20 @@ impl Replicas {
                 let _ = root.join(LOST).remove();
             }
         });
+    }
+}
+
+#[cfg(test)]
+impl Replicas {
+    /// Gives every catch-up under way the answer of `from` for each
+    /// register object: no keys, and whether its list is complete.
+    pub(crate) fn answer_catch_ups(&self, from: WorkerId, complete: bool) {
+        let names = (self.kinds.iter()).filter(|(_, k)| **k == StateKind::Register);
+        let catch_ups = self.catch_ups.lock().expect("catch-ups lock");
+        for (name, _) in names {
+            for tx in catch_ups.values() {
+                let _ = tx.send((from, name.clone(), Vec::new(), complete));
+            }
+        }
     }
 }

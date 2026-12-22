@@ -449,10 +449,10 @@ async fn the_end_cuts_a_link_that_writes_nothing_for_a_round() {
 }
 
 /// A catch-up after a loss of state asks every listed worker, and waits
-/// for no worker that membership declared gone: what that one kept, the
-/// other replicas keep.
+/// for one that membership declared dead, which may come back with its
+/// state; it waits no more for one that answers that it lost its state.
 #[tokio::test(start_paused = true)]
-async fn a_catch_up_waits_for_no_worker_declared_dead() {
+async fn a_catch_up_waits_for_a_worker_declared_dead_until_it_says_its_state_is_lost() {
     let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
     mesh.start(
         vec![],
@@ -485,13 +485,18 @@ async fn a_catch_up_waits_for_no_worker_declared_dead() {
     crate::replicas::Replicas::catch_up(&mesh, &[member]);
     ticks(&mesh, 3 * crate::replicas::RESEND_TICKS).await;
     assert!(mesh.state.is_catching_up(), "it waits for the member");
-    tell(Status::Left);
-    assert!(mesh.is_gone(member));
+    tell(Status::Dead);
+    ticks(&mesh, 3 * crate::replicas::RESEND_TICKS).await;
+    assert!(
+        mesh.state.is_catching_up(),
+        "it waits for a member declared dead"
+    );
+    mesh.state.answer_catch_ups(member, false);
     // The clock stands still once nothing else is left to happen.
     let caught = tokio::time::timeout(Duration::from_secs(3_600), mesh.state.caught_up()).await;
     assert_eq!(
         caught,
         Ok(true),
-        "the catch-up waits for a worker that left"
+        "the catch-up waits for no worker that lost its state"
     );
 }

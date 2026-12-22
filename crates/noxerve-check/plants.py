@@ -204,7 +204,10 @@ PLANTS |= {
 # The runtime (crates/noxerve-runtime/src/): a worker in limbo, admitted
 # and not in the group yet, that admits whoever asks; one that keeps
 # waiting for the start that admitted it once that start is gone; and a
-# catch-up that waits for a listed worker that membership declared dead.
+# catch-up that waits no more for a listed worker that membership declared
+# dead, which may come back with a write. And membership
+# (crates/noxerve-membership/src/): a member not in the group yet that
+# gives its list.
 PLANTS |= {
     "admits-in-limbo": [
         (
@@ -222,12 +225,41 @@ PLANTS |= {
             "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
         )
     ],
-    "waits-on-the-dead": [
+    "drops-the-dead": [
         (
             RUNTIME + "replicas/catch_up.rs",
-            "pending.retain(|(_, w)| !mesh.is_gone(*w));",
-            f"pending.retain(|(_, w)| {on_runtime('waits-on-the-dead')} || !mesh.is_gone(*w));",
+            "            while !pending.is_empty() {\n",
+            "            while !pending.is_empty() {\n"
+            f"                if {on_runtime('drops-the-dead')} {{\n"
+            "                    let dead = |w: WorkerId| {\n"
+            "                        let status = mesh.with_membership(|m| m.status(w)).flatten();\n"
+            "                        status.is_some_and(|s| !s.in_view())\n"
+            "                    };\n"
+            "                    pending.retain(|(_, w)| !dead(*w));\n"
+            "                }\n",
         )
+    ],
+    "lists-in-limbo": [
+        (
+            MEMBERSHIP + "exchange.rs",
+            "if self.joined && self.round >= self.next_sync {",
+            f"if (self.joined || {on('lists-in-limbo')}) && self.round >= self.next_sync {{",
+        ),
+        (
+            MEMBERSHIP + "exchange.rs",
+            "&& !self.left && self.joined {",
+            f"&& !self.left && (self.joined || {on('lists-in-limbo')}) {{",
+        ),
+        (
+            MEMBERSHIP + "exchange.rs",
+            "if !self.left && self.joined && member.id == from",
+            f"if !self.left && (self.joined || {on('lists-in-limbo')}) && member.id == from",
+        ),
+        (
+            MEMBERSHIP + "lib.rs",
+            "if self.left || !self.joined || digest == self.digest {",
+            f"if self.left || (!self.joined && !{on('lists-in-limbo')}) || digest == self.digest {{",
+        ),
     ],
 }
 
@@ -250,8 +282,11 @@ CHECKS = {
     "waits-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",
-    "waits-on-the-dead": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
-    "mesh::leave::tests::a_catch_up_waits_for_no_worker_declared_dead",
+    "drops-the-dead": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::catch_up::a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write",
+    "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::a_member_not_in_the_group_yet_gives_no_list",
 }
 
 # By name: the test that finds the bug.

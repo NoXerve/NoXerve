@@ -13,6 +13,7 @@ mod costs;
 mod leaves;
 mod roots;
 
+mod catch_up;
 mod failover;
 mod gone;
 mod holds;
