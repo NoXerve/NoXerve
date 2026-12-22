@@ -355,7 +355,8 @@ impl Blobs {
                 BlobOutput::Send(to, message) => acts.rest.push(Output::Send(to, message)),
                 BlobOutput::Event(BlobEvent::Complete(_)) => acts.rest.push(Output::Changed),
                 BlobOutput::Event(BlobEvent::Unavailable(hash)) => {
-                    acts.rest.push(Output::Unavailable(hash));
+                    let after = self.store.reported(&hash);
+                    acts.rest.push(Output::Unavailable(hash, after));
                 }
                 BlobOutput::Event(BlobEvent::Corrupt { from, .. }) => {
                     acts.rest.push(Output::Corrupt(from));
@@ -827,11 +828,19 @@ impl Blobs {
                 }
                 // The names outside the view are dropped, then the first
                 // that a `missing` may name are kept.
-                if let BlobMessage::Missing { hash, sources, .. } = &mut message {
+                if let BlobMessage::Missing {
+                    hash,
+                    request,
+                    sources,
+                } = &mut message
+                {
                     sources.retain(|&w| self.view.contains(w));
                     sources.truncate(MISSING_SOURCES);
-                    // A worker without this blob object answers a pin so.
-                    self.unpinnable(from, BlobId(*hash), acts);
+                    // A worker without this blob object answers a pin so,
+                    // with request 0; any other answers a `get`.
+                    if *request == 0 {
+                        self.unpinnable(from, BlobId(*hash), acts);
+                    }
                 }
                 let out = self.store.handle(from, message);
                 self.store_outputs(out, acts);

@@ -1,7 +1,7 @@
 //! Pulling a blob: which items are missing, which source is asked for
 //! each, and what happens when a source fails.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use noxerve_placement::WorkerId;
@@ -18,13 +18,19 @@ pub(super) struct Want {
     pub(super) asked: Option<Asked>,
     /// Sources asked for it before.
     pub(super) tried: BTreeSet<WorkerId>,
-    /// Sources that cannot give it for now: since the last wait for it
-    /// began, they answered the request for it `missing`, sent it corrupt,
-    /// or could not be sent it. None of them is asked for it again until
-    /// it is reported unavailable or a new wait begins.
+    /// Sources not to ask for it again until it is reported unavailable
+    /// or a new wait for it begins: they failed it since the last of
+    /// these. They pace the asks, and decide nothing else.
     spent: BTreeSet<WorkerId>,
-    /// It was reported unavailable, and no source was asked since.
-    reported: bool,
+    /// The [failure](BlobStore::failures) of each source that failed it
+    /// last: answered the request for it `missing`, sent it corrupt, or
+    /// could not be sent it.
+    failed: BTreeMap<WorkerId, u64>,
+    /// The failure it was reported unavailable after: every source had
+    /// failed it after this one.
+    reported: u64,
+    /// The number of failures when the last wait for it began.
+    waited: u64,
 }
 
 /// What a pinned blob needs under a hash.
@@ -182,17 +188,32 @@ impl<S: Storage> BlobStore<S> {
         self.unreachable(source)
     }
 
-    /// A read begins to wait for `hash`: only what its sources answer from
-    /// now on spends them, so the item is reported unavailable to this
-    /// wait only once each of them failed it since. Each is asked once
-    /// more, at once, the ones that lacked it before included.
+    /// A read begins to wait for `hash`: each of its sources is asked once
+    /// more, at once, the ones that failed it or lacked it before
+    /// included. The wait ends unavailable once every source failed it
+    /// after [`failures`](Self::failures) as it is now: see
+    /// [`reported`](Self::reported). Waits do not undo each other's
+    /// progress: a failure counts for every wait that began before it.
     pub fn renew(&mut self, hash: &Hash) {
-        let Some(w) = self.wants.get_mut(hash) else {
-            return;
-        };
-        w.reported = false;
-        w.spent.clear();
+        if let Some(w) = self.wants.get_mut(hash) {
+            w.spent.clear();
+            w.waited = self.failures;
+        }
         self.lacks.retain(|(_, l), _| l != hash);
+    }
+
+    /// How many times a source failed an item, in all, since this store
+    /// began: each failure has its number.
+    pub fn failures(&self) -> u64 {
+        self.failures
+    }
+
+    /// The failure after which `hash` was last reported unavailable: every
+    /// source had failed it after that one. A wait that began when
+    /// [`failures`](Self::failures) was at most this ends there. 0 if it
+    /// was not reported.
+    pub fn reported(&self, hash: &Hash) -> u64 {
+        self.wants.get(hash).map_or(0, |w| w.reported)
     }
 
     /// Whether `(from, request)` is the request out for `hash`. An answer to
@@ -205,10 +226,13 @@ impl<S: Storage> BlobStore<S> {
     }
 
     /// `source` cannot give `hash` for now: it answered the request out to
-    /// it so, or the request could not be sent to it.
+    /// it so, or the request could not be sent to it. The failure takes
+    /// the next number.
     pub(super) fn spend(&mut self, source: WorkerId, hash: &Hash) {
         if let Some(w) = self.wants.get_mut(hash) {
+            self.failures += 1;
             w.spent.insert(source);
+            w.failed.insert(source, self.failures);
         }
     }
 
@@ -222,16 +246,29 @@ impl<S: Storage> BlobStore<S> {
             .collect()
     }
 
-    /// Whether every source of `hash` is spent for it, and it was not
-    /// reported so since its sources were asked again. A source that
-    /// backs off is not spent: the item waits for it.
-    fn exhausted(&self, hash: &Hash) -> bool {
-        let want = self.wants.get(hash);
-        if want.is_some_and(|w| w.reported) {
-            return false;
+    /// The failure to report `hash` unavailable after, if it is to be
+    /// reported: the earliest of the last failures of its sources, if every
+    /// source failed it and that failure came after the one it was last
+    /// reported after. A source that backs off, or was not asked, has not
+    /// failed it: the item waits for it. An item with no source fails at
+    /// once, as a new failure, if a wait began since it was last reported.
+    fn exhausted(&mut self, hash: &Hash) -> Option<u64> {
+        let sources = self.sources_of(hash);
+        let w = self.wants.get(hash);
+        let (waited, reported) = w.map_or((0, 0), |w| (w.waited, w.reported));
+        if sources.is_empty() {
+            if waited < reported {
+                return None;
+            }
+            self.failures += 1;
+            return Some(self.failures);
         }
-        let spent = |s: &WorkerId| want.is_some_and(|w| w.spent.contains(s));
-        self.sources_of(hash).iter().all(spent)
+        let failed = &w?.failed;
+        let mut first = u64::MAX;
+        for s in sources {
+            first = first.min(*failed.get(&s)?);
+        }
+        (first > reported).then_some(first)
     }
 
     /// What a pinned blob needs under `hash`, if it is not stored.
@@ -309,14 +346,17 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
+    /// `from` sent `hash` corrupt. Only an answer to the request out for
+    /// it counts against `from`: a copy of an earlier answer may come on
+    /// a link that damaged it, and says nothing of the source now.
     fn corrupt(&mut self, (from, request): (WorkerId, u64), hash: Hash, out: &mut Vec<BlobOutput>) {
         out.push(BlobOutput::Event(BlobEvent::Corrupt { from, hash }));
-        self.lack(from, hash);
         if self.answers(&hash, (from, request)) {
+            self.lack(from, hash);
             self.spend(from, &hash);
             self.unask(&hash, Some(request));
+            self.fail(from);
         }
-        self.fail(from);
     }
 
     /// `from` lacks `hash`, or sent it corrupt: not asked for it again for
@@ -467,7 +507,6 @@ impl<S: Storage> BlobStore<S> {
                     overtaken: 0,
                 });
                 w.tried.insert(source);
-                w.reported = false;
                 self.asked.insert(h);
                 self.sources.entry(source).or_default().in_flight += 1;
                 let request = self.requests;
@@ -475,12 +514,16 @@ impl<S: Storage> BlobStore<S> {
                     source,
                     BlobMessage::Get { hash: h, request },
                 ));
-            } else if !self.asked.contains(&h) && self.exhausted(&h) {
-                // Every source failed it once: report it, and let the
-                // back-offs and rechecks pace the next round of asks.
+            }
+            // Whether or not a source was asked again, as a new wait has
+            // them asked: a report must not wait for a round of asks.
+            if let Some(first) = self.exhausted(&h) {
+                // Every source failed it since it was last reported: report
+                // it, and let the back-offs and rechecks pace the next
+                // round of asks.
                 let w = self.wants.entry(h).or_default();
                 w.spent.clear();
-                w.reported = true;
+                w.reported = first;
                 out.push(BlobOutput::Event(BlobEvent::Unavailable(h)));
             }
             if !stuck.contains(&id)

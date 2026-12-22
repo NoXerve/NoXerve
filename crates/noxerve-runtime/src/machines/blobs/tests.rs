@@ -256,7 +256,11 @@ fn pieces_out_of_order_fail_the_answer() {
     // Its only source sent it out of order: it is spent for the item.
     let out = step(&mut m, piece(first, 3, b" "));
     assert!(out.contains(&Output::Corrupt(from)), "{out:?}");
-    assert!(out.contains(&Output::Unavailable(hash)), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Unavailable(h, _) if *h == hash)),
+        "{out:?}"
+    );
     assert_eq!(step(&mut m, piece(first, 2, b"e ")), []);
     // A read that waits for it has it asked for again, once the source's
     // back-off is over.
@@ -492,7 +496,7 @@ impl Net {
                         }
                         queue.push_back((at, Input::Checked(from, hash, request, item)));
                     }
-                    Output::Unavailable(hash) => self.unavailable.push((at, hash)),
+                    Output::Unavailable(hash, _) => self.unavailable.push((at, hash)),
                     _ => {}
                 }
             }
@@ -605,6 +609,15 @@ fn a_write_is_placed_once_each_replica_confirmed_or_was_lost() {
     step(&mut m, written(1));
     assert_eq!(m.placed(1), None);
     step(&mut m, Input::Unreachable(vec![set[0]]));
+    assert_eq!(m.placed(1), None);
+    // A `missing` for the blob id that answers a `get` says nothing of
+    // the pin.
+    let lacks = BlobMessage::Missing {
+        hash: id.0,
+        request: 7,
+        sources: Vec::new(),
+    };
+    step(&mut m, Input::Receive(set[1], lacks));
     assert_eq!(m.placed(1), None);
     let sources = Vec::new();
     let missing = BlobMessage::Missing {

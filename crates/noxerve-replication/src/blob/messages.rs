@@ -99,8 +99,9 @@ pub enum BlobEvent {
         hash: Hash,
     },
     /// No source can give the item for now: each source of the blobs that
-    /// use it answered `missing`, sent it corrupt, or could not be reached,
-    /// since the item was last reported so. Reported once each time.
+    /// use it answered `missing`, sent it corrupt, or could not be reached.
+    /// [`BlobStore::reported`](super::BlobStore::reported) says after
+    /// which failure: the waits that began before it end.
     Unavailable(Hash),
     /// A replica confirmed a pin.
     Pinned {

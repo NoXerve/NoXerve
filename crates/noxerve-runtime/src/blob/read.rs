@@ -90,7 +90,10 @@ impl Reading {
         hash: Hash,
         here: impl Fn(&Self) -> bool,
     ) -> Result<bool, Failure> {
-        let waiting = Waiting::new(&self.rt, hash);
+        let mut waiting = Waiting::new(&self.rt, hash);
+        // Every failure from now on comes after the wait began, those of
+        // the step that begins it included.
+        waiting.from = self.rt.ask(&self.mesh, |b| b.store().failures());
         self.rt.step(&self.mesh, Input::Wait(hash));
         loop {
             self.changed.borrow_and_update();
@@ -161,27 +164,30 @@ impl Reading {
 pub(super) struct Waiting {
     rt: Arc<BlobRt>,
     hash: Hash,
-    /// How many times the item was reported before the wait began.
+    /// The number of failures when the wait began: it ends once the item
+    /// is reported unavailable after a later failure. Until it is known,
+    /// no report ends it.
     from: u64,
 }
 
 impl Waiting {
     pub(super) fn new(rt: &Arc<BlobRt>, hash: Hash) -> Self {
         let mut waits = rt.waits.lock().expect("blob waits lock");
-        let (readers, reports) = waits.entry(hash).or_default();
-        *readers += 1;
-        let from = *reports;
+        waits.entry(hash).or_default().0 += 1;
         Self {
             rt: rt.clone(),
             hash,
-            from,
+            from: u64::MAX,
         }
     }
 
-    /// Whether the item was reported unavailable since the wait began.
+    /// Whether the item was reported unavailable after a failure that
+    /// came after the wait began: every source failed it since.
     pub(super) fn reported(&self) -> bool {
         let waits = self.rt.waits.lock().expect("blob waits lock");
-        waits.get(&self.hash).is_some_and(|&(_, n)| n > self.from)
+        waits
+            .get(&self.hash)
+            .is_some_and(|&(_, after)| after > self.from)
     }
 }
 

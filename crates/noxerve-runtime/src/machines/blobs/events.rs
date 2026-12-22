@@ -181,8 +181,10 @@ pub(crate) enum Output {
     /// A manifest or a chunk was stored, or a write placed: reads and
     /// writes look again.
     Changed,
-    /// No source can give this item for now: reads that wait for it end.
-    Unavailable(Hash),
+    /// No source can give this item for now: every source failed it after
+    /// failure number `after` of [`BlobStore::failures`]. The reads that
+    /// began to wait for it no later than that failure end.
+    Unavailable(Hash, u64),
     /// A blob is not scanned to its end: give [`Input::Continue`], other
     /// inputs first, for as long as [`Blobs::is_busy`](super::Blobs::is_busy).
     Continue,

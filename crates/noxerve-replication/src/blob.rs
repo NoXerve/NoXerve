@@ -51,8 +51,10 @@
 //!   corrupt, or could not be sent it. A source that backs off is not
 //!   spent: the item waits until it is asked. A member that membership
 //!   declared gone is no source ([`BlobStore::gone`]). The store reports
-//!   the item, and a read that waits for it ends there; a wait counts only
-//!   what the sources answered since it began ([`BlobStore::renew`]). A
+//!   the item, and a read that waits for it ends there if every source
+//!   failed it since the wait began ([`BlobStore::renew`],
+//!   [`BlobStore::reported`]): each failure has a number, so a wait that
+//!   begins later does not undo the progress of one before it. A
 //!   pinned blob goes on pulling it, as the back-offs and rechecks allow.
 //!   The sources are finite, so this ends on answers alone, also when
 //!   replicas that lack the item name each other.
@@ -225,6 +227,9 @@ pub struct BlobStore<S> {
     fetched: u64,
     /// Requests sent so far.
     requests: u64,
+    /// Failures of a source for an item so far, each of which has its
+    /// number: see [`BlobStore::failures`].
+    failures: u64,
 }
 
 impl<S: Storage> BlobStore<S> {
@@ -249,6 +254,7 @@ impl<S: Storage> BlobStore<S> {
             ticks: 0,
             fetched: 0,
             requests: 0,
+            failures: 0,
         }
     }
 

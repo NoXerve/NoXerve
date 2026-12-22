@@ -378,7 +378,7 @@ impl Bus {
                 Output::WriteOver(_, whole) => self.blobs.whole = whole,
                 Output::Corrupt(_) => self.blobs.saw("a corrupt item came"),
                 Output::Changed => {}
-                Output::Unavailable(_) => self.blobs.saw("an item was unavailable"),
+                Output::Unavailable(..) => self.blobs.saw("an item was unavailable"),
                 Output::Continue => {
                     let event = Event::Continue(self.start(id));
                     self.at(1, BusEvent::Blob(event));

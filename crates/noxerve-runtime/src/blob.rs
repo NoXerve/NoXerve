@@ -204,12 +204,13 @@ impl BlobOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Written {
     /// Stored here and pinned on the replica set: another worker of the
-    /// set confirmed the pin, and each of the others confirmed it or was
-    /// lost.
+    /// set confirmed the pin, and each of the others it waited for
+    /// confirmed it, was lost or left the set.
     Replicated(BlobId),
     /// Stored on this worker only: no other worker of the replica set
-    /// confirmed the pin, because each was lost or declares no such
-    /// `blob` object, or the set holds only this worker. This worker keeps pinning the blob on the set as the
+    /// confirmed the pin, because each it waited for was lost, declares
+    /// no such `blob` object or left the set, or the set holds only this
+    /// worker. This worker keeps pinning the blob on the set as the
     /// view changes; until a member pulls it, the blob is only in this
     /// worker's storage.
     WriterOnly(BlobId),
@@ -544,8 +545,8 @@ pub(crate) struct BlobRt {
     /// Bumped whenever an item is stored, an item is reported unavailable,
     /// a write is placed or the worker leaves, for reads and writes.
     changed: watch::Sender<u64>,
-    /// The items reads wait for: how many reads wait, and how many times
-    /// the item was reported unavailable while one waited.
+    /// The items reads wait for: how many reads wait, and the latest
+    /// failure the item was reported unavailable after while one waited.
     waits: Mutex<BTreeMap<Hash, (usize, u64)>>,
     /// The worker left: what waits ends.
     stopped: AtomicBool,
@@ -792,10 +793,10 @@ impl BlobRt {
                         self.changed.send_modify(|n| *n += 1);
                         None
                     }
-                    Output::Unavailable(hash) => {
+                    Output::Unavailable(hash, after) => {
                         let mut waits = self.waits.lock().expect("blob waits lock");
-                        if let Some((_, reports)) = waits.get_mut(&hash) {
-                            *reports += 1;
+                        if let Some((_, reported)) = waits.get_mut(&hash) {
+                            *reported = (*reported).max(after);
                             self.changed.send_modify(|n| *n += 1);
                         }
                         None

@@ -233,12 +233,16 @@ fn a_wait_counts_only_the_answers_given_since_it_began() {
     let other = 4 - one;
     let out = b.handle(one, missing(h, out_for(&b, &h)));
     assert_eq!(gets(&out), vec![(other, h)]);
+    let wait = b.failures();
     b.renew(&h);
+    // Each source failed it now, but not each since the wait began: the
+    // report, if any, does not end it.
     let out = b.handle(other, missing(h, out_for(&b, &h)));
-    assert!(events(&out).is_empty(), "{out:?}");
+    assert!(b.reported(&h) <= wait, "{out:?}");
     assert_eq!(gets(&out), vec![(one, h)]);
     let out = b.handle(one, missing(h, out_for(&b, &h)));
     assert_eq!(events(&out), vec![BlobEvent::Unavailable(h)]);
+    assert!(b.reported(&h) > wait);
 }
 
 /// A source a request could not be sent to is spent for that item only:
@@ -277,7 +281,10 @@ fn a_source_that_backs_off_is_waited_for() {
     }
     assert!(asked, "1 was not asked once its back-off ended");
     let out = b.unreachable(1);
-    assert_eq!(events(&out), vec![BlobEvent::Unavailable(h3)]);
+    assert!(
+        events(&out).contains(&BlobEvent::Unavailable(h3)),
+        "{out:?}"
+    );
 }
 
 /// A source that membership declared gone is no source any more: an item
@@ -324,4 +331,60 @@ fn an_answer_to_an_earlier_request_ends_nothing() {
     assert_eq!(gets(&out), vec![(1, h)]);
     let out = b.handle(1, missing(h, out_for(&b, &h)));
     assert_eq!(events(&out), vec![BlobEvent::Unavailable(h)]);
+}
+
+/// Reads that begin to wait for a lost item faster than its sources
+/// answer do not undo each other: each failure counts for every wait that
+/// began before it, so every wait ends once each source failed since it
+/// began, however many waits came after it.
+#[test]
+fn waits_that_come_faster_than_the_answers_all_end() {
+    let d = data(SMALL as usize, 18);
+    let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
+    let h = m.chunks()[0];
+    let mut b = store(2);
+    b.pin(m.id(), Some(m.clone()), b"r", &[1, 3]).unwrap();
+    b.tick();
+    let mut waits = Vec::new();
+    for _ in 0..20 {
+        // A new wait begins before the source asked answers.
+        waits.push(b.failures());
+        b.renew(&h);
+        b.poll();
+        let asked = b.wants[&h].asked.expect("a request out");
+        b.handle(asked.from, missing(h, asked.order));
+    }
+    // Two sources: a wait ends once both answered after it began.
+    let reported = b.reported(&h);
+    let ended = waits.iter().filter(|&&w| reported > w).count();
+    assert!(ended >= waits.len() - 2, "{ended} of {} ended", waits.len());
+}
+
+/// A corrupt answer to an earlier request is reported, and counts against
+/// nobody: the source is neither held back for the item nor backed off,
+/// and the request out stays.
+#[test]
+fn a_corrupt_answer_to_an_earlier_request_counts_against_nobody() {
+    let d = data(SMALL as usize, 19);
+    let m = store(1).put(&d, SMALL, b"w", &[]).unwrap();
+    let h = m.chunks()[0];
+    let mut b = store(2);
+    b.pin(m.id(), Some(m.clone()), b"r", &[1]).unwrap();
+    assert_eq!(gets(&b.tick()), vec![(1, h)]);
+    let first = out_for(&b, &h);
+    assert_eq!(gets(&b.resend(1)), vec![(1, h)]);
+    let second = out_for(&b, &h);
+    let bytes = vec![0; 10];
+    let out = b.handle(
+        1,
+        BlobMessage::Item {
+            hash: h,
+            request: first,
+            bytes,
+        },
+    );
+    assert_eq!(events(&out), vec![BlobEvent::Corrupt { from: 1, hash: h }]);
+    assert_eq!(out_for(&b, &h), second, "the second request is still out");
+    assert!(!b.lacks.contains_key(&(1, h)), "held back");
+    assert_eq!(b.sources.get(&1).map_or(0, |s| s.failures), 0, "backed off");
 }
