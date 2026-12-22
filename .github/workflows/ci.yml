@@ -15,6 +15,12 @@
 # their own, which would push master's out. Incremental compilation is off,
 # and Cargo.toml limits debug info to line tables, which keeps the cache
 # small and fast to restore.
+#
+# On demand, a run can hold one part: `only` names the jobs to run (fmt,
+# check, msrv, example, scale, scale-nightly, bench), `os` the systems of the
+# check job, and `packages` the crates that the check and msrv jobs lint,
+# build and test, without the end-to-end tests. Such a run has no coverage.
+# Pushes, pull requests and the nightly run always run everything.
 name: CI
 
 on:
@@ -43,6 +49,15 @@ on:
         description: Also run the benchmarks
         type: boolean
         default: false
+      only:
+        description: "Only these jobs, separated by commas, such as: check, scale. Of fmt, check, msrv, example, scale, scale-nightly, bench"
+        default: ""
+      os:
+        description: "Only these systems for the check job, separated by commas, such as: ubuntu-latest. Of ubuntu-latest, macos-latest, windows-latest"
+        default: ""
+      packages:
+        description: "Only these crates in the lints and tests of the check and msrv jobs, without the end-to-end tests, separated by commas, such as: noxerve-membership"
+        default: ""
 
 # A newer push to the same branch cancels the run it replaces.
 concurrency:
@@ -59,8 +74,48 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
+  # The part of an on-demand run that its inputs name. It runs only then: on
+  # pushes, pull requests and the nightly run it is skipped, and every job
+  # runs. A name that matches nothing fails the run.
+  pick:
+    name: Pick the part
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.only || inputs.os || inputs.packages) }}
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.pick.outputs.jobs }}
+      os: ${{ steps.pick.outputs.os }}
+      packages: ${{ steps.pick.outputs.packages }}
+    steps:
+      - id: pick
+        env:
+          ONLY: ${{ inputs.only }}
+          OS: ${{ inputs.os }}
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -f
+          list() { jq -cn --arg s "$1" '$s | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))'; }
+          jobs='["fmt", "check", "msrv", "example", "scale", "scale-nightly", "bench"]'
+          systems='["ubuntu-latest", "macos-latest", "windows-latest"]'
+          only=$(list "$ONLY"); os=$(list "$OS")
+          [ "$only" != "[]" ] || only=$jobs
+          [ "$os" != "[]" ] || os=$systems
+          unknown=$(jq -cn --argjson n "$only" --argjson a "$jobs" '$n - $a')
+          [ "$unknown" = "[]" ] || { echo "::error::no job named $unknown"; exit 1; }
+          unknown=$(jq -cn --argjson n "$os" --argjson a "$systems" '$n - $a')
+          [ "$unknown" = "[]" ] || { echo "::error::no system named $unknown"; exit 1; }
+          flags=
+          for p in $(echo "$PACKAGES" | tr ',' ' '); do
+            case "$p" in *[!a-z0-9_-]*) echo "::error::no crate named $p"; exit 1 ;; esac
+            flags="$flags -p $p"
+          done
+          echo "jobs=$only" >> "$GITHUB_OUTPUT"
+          echo "os=$os" >> "$GITHUB_OUTPUT"
+          echo "packages=${flags# }" >> "$GITHUB_OUTPUT"
+
   fmt:
     name: Format
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'fmt')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -102,13 +157,15 @@ jobs:
 
   check:
     name: Clippy, tests and end-to-end tests (${{ matrix.os }})
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'check')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       # One OS failing should not hide the others' results.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.pick.outputs.os || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -120,20 +177,19 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       # Clippy first: it shares the dependency build with the tests.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked -- -D warnings
       # The protocol checks of crates/noxerve-check run on Linux only: they
       # drive the state machines in memory, with no network or clock, and
       # the same seed gives the same run on every OS.
       - name: Tests
         run: >
-          cargo test --workspace --locked
-          --exclude noxerve-example-pair --exclude noxerve-example-hold
-          --exclude noxerve-example-host-wasm
-          ${{ runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
+          cargo test --locked
+          ${{ needs.pick.outputs.packages || '--workspace --exclude noxerve-example-pair --exclude noxerve-example-hold --exclude noxerve-example-host-wasm' }}
+          ${{ !needs.pick.outputs.packages && runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
       # Here only their test that holds one seed of each bus and one model to
       # fixed values runs; on Linux it runs with the others.
       - name: Protocol checks, the same runs on every OS
-        if: ${{ runner.os != 'Linux' }}
+        if: ${{ runner.os != 'Linux' && !needs.pick.outputs.packages }}
         run: cargo test --locked -p noxerve-check --test everywhere
       # The examples' tests start the example programs as separate
       # processes, pair them over QUIC and drive them with the client
@@ -143,7 +199,7 @@ jobs:
       # These steps run even when an earlier one failed, so that one failure
       # does not hide the others' results.
       - name: End-to-end tests of the examples
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !needs.pick.outputs.packages }}
         run: cargo test --locked -p noxerve-example-pair -p noxerve-example-hold -p noxerve-example-host-wasm
         timeout-minutes: 10
       # The Python client library: the protocol's vectors, then three
@@ -154,11 +210,11 @@ jobs:
       # the library supports (and the one of nixpkgs 26.05), then with the
       # newest.
       - uses: actions/setup-python@v5
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        if: ${{ !cancelled() && runner.os != 'Windows' && !needs.pick.outputs.packages }}
         with:
           python-version: "3.10"
       - name: Python client library
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        if: ${{ !cancelled() && runner.os != 'Windows' && !needs.pick.outputs.packages }}
         run: |
           cargo build --locked -p noxerve-example-local
           python -m pip install './clients/python[test]'
@@ -174,6 +230,8 @@ jobs:
   # name the same release.
   msrv:
     name: Minimum supported Rust
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'msrv')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -198,18 +256,18 @@ jobs:
           shared-key: msrv
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Build
-        run: cargo build --workspace --all-targets --locked
+        run: cargo build ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked
       - name: Tests
         run: >
-          cargo test --workspace --locked
-          --exclude noxerve-example-pair --exclude noxerve-example-hold
-          --exclude noxerve-example-host-wasm
+          cargo test --locked
+          ${{ needs.pick.outputs.packages || '--workspace --exclude noxerve-example-pair --exclude noxerve-example-hold --exclude noxerve-example-host-wasm' }}
 
   # Line coverage of the workspace's tests, on pushes to master and on
-  # demand: the report as an artifact, and the total for the badge.
+  # demand when the run holds every job: the report as an artifact, and the
+  # total for the badge.
   coverage:
     name: Coverage
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && !inputs.only && !inputs.os && !inputs.packages) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -292,6 +350,8 @@ jobs:
 
   example:
     name: SDK and example package (wasm32-wasip2)
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'example')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -343,7 +403,8 @@ jobs:
   # checks run 1,000 members on every change, in five parallel parts.
   scale:
     name: Scale checks, 1,000 members (${{ matrix.only }})
-    if: ${{ github.event_name != 'schedule' }}
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result != 'failure' && (inputs.only && contains(fromJSON(needs.pick.outputs.jobs), 'scale') || !inputs.only && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -381,7 +442,8 @@ jobs:
   # in view.
   scale-nightly:
     name: Scale checks, ${{ matrix.members }} members (${{ matrix.only }})
-    if: ${{ github.event_name == 'schedule' || inputs.nightly }}
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result != 'failure' && (inputs.only && contains(fromJSON(needs.pick.outputs.jobs), 'scale-nightly') || !inputs.only && (github.event_name == 'schedule' || inputs.nightly)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -436,7 +498,8 @@ jobs:
   # crates/noxerve-bench/baseline.json.
   bench:
     name: Benchmarks (instruction counts)
-    if: ${{ github.event_name == 'schedule' || inputs.nightly || inputs.bench }}
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result != 'failure' && (inputs.only && contains(fromJSON(needs.pick.outputs.jobs), 'bench') || !inputs.only && (github.event_name == 'schedule' || inputs.nightly || inputs.bench)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

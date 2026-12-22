@@ -58,6 +58,9 @@ cargo run -p noxerve-bench --bin bench-costs -- --runs runs.json --write
 # The same counts on CI, for a branch: what moved is listed in the run's summary
 gh workflow run costs.yml --ref <branch>
 
+# Only the scale checks on CI, for a branch, at another size (the inputs of ci.yml)
+gh workflow run ci.yml --ref <branch> -f only=scale -f members=3000
+
 # Latency and throughput of the link drivers
 cargo bench -p noxerve-net --bench links
 
