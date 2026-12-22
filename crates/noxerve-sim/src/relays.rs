@@ -35,6 +35,10 @@ use std::collections::{BTreeMap, BTreeSet};
 mod fenced;
 
 const DIALLED: usize = 8;
+
+/// What members that accept no links, and fenced ones, dial in the variant
+/// where they dial more than they may list.
+const WIDE: usize = VIA_ALONE + 2;
 const SERVICE: &[u8] = b"org.example.sim";
 
 /// A member that stands for every member that may open a link to anyone:
@@ -181,10 +185,10 @@ fn order(
     relays::order(&salt(), &domain, &g.view, me, to, exclude, hops, &seen)
 }
 
-pub fn run(args: &Args, r: &mut Report) {
-    const S: &str = "relays";
-    let n = args.members();
-    let mut rng = Rng::new(args.seed ^ 0x7e1a);
+/// A group of `n` members, where the members that accept no links and the
+/// fenced ones each dial `dials` members; and the members that accept
+/// no links.
+fn build(n: u64, rng: &mut Rng, dials: usize) -> (Group, BTreeSet<WorkerId>) {
     let hidden: BTreeSet<WorkerId> = (0..n).filter(|_| rng.chance(0.1)).collect();
     let fenced: BTreeSet<WorkerId> = (0..n)
         .filter(|w| !hidden.contains(w) && rng.chance(0.05))
@@ -194,11 +198,11 @@ pub fn run(args: &Args, r: &mut Report) {
         .collect();
     let dialled: BTreeMap<WorkerId, Vec<WorkerId>> = (hidden.iter().chain(&fenced))
         .map(|&d| {
-            let mut dialled = BTreeSet::new();
-            while dialled.len() < DIALLED.min(open.len()) {
-                dialled.insert(open[rng.index(open.len())]);
+            let mut mine = BTreeSet::new();
+            while mine.len() < dials.min(open.len()) {
+                mine.insert(open[rng.index(open.len())]);
             }
-            (d, dialled.into_iter().collect())
+            (d, mine.into_iter().collect())
         })
         .collect();
     let mut group = Group {
@@ -230,6 +234,14 @@ pub fn run(args: &Args, r: &mut Report) {
         }
     }
     group.via = (0..n).map(|w| (w, group.listed(w))).collect();
+    (group, hidden)
+}
+
+pub fn run(args: &Args, r: &mut Report) {
+    const S: &str = "relays";
+    let n = args.members();
+    let mut rng = Rng::new(args.seed ^ 0x7e1a);
+    let (mut group, hidden) = build(n, &mut rng, DIALLED);
 
     // The first relay of every hidden member, as seen by every member that
     // may link to anyone and needs one, and as seen once a relay has failed.
@@ -331,7 +343,11 @@ pub fn run(args: &Args, r: &mut Report) {
         "",
         Limit::AtMost(0.0),
     );
-    fenced::measure(&mut group, &mut rng, r);
+    fenced::measure(&mut group, &mut rng, r, "");
+    // Members that dialled more than they list: a list cut at its most
+    // leaves members out that may be the only ones left with a link.
+    let (mut wide, _) = build(n, &mut rng, WIDE);
+    fenced::measure(&mut wide, &mut rng, r, &format!("dialling {WIDE}: "));
 }
 
 /// The order before [`relays::order`]: the members `d` lists, then the

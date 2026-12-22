@@ -219,21 +219,30 @@ PLANTS |= {
 }
 
 # Relays: a worker tries the paths through links it holds before any it
-# would dial, and one that accepted none of its links lists them all
+# would dial, and one that accepted none of its links lists them all; a
+# mark only demotes a relay, and a list leaves no member out
 # (docs/placement.md, "Relays").
 PLANTS |= {
     "no-mark": [
         (
             PLACEMENT + "relays.rs",
-            "|| links.no_path(w, to)",
-            f"|| (!{on('no-mark')} && links.no_path(w, to))",
+            ".partition(|&w| !links.no_path(w, to));",
+            f".partition(|&w| {on('no-mark')} || !links.no_path(w, to));",
         )
     ],
-    "complete-list-ignored": [
+    "marks-leave-out": [
         (
             PLACEMENT + "relays.rs",
-            "let complete = links.via(to).len() > VIA_COUNT;",
-            f"let complete = links.via(to).len() > VIA_COUNT && !{on('complete-list-ignored')};",
+            "(fresh.into_iter().chain(marked))",
+            f"(fresh.into_iter().chain(marked.into_iter().filter(|_| !{on('marks-leave-out')})))",
+        )
+    ],
+    "list-bounds-the-last-relay": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([held, to_dial]);",
+            f"if {on('list-bounds-the-last-relay')} && links.via(to).len() > VIA_COUNT {{ classes.push(to_dial); return ranked(classes); }}\n"
+            "        classes.extend([held, to_dial]);",
         )
     ],
     "lists-a-subset": [
@@ -278,9 +287,11 @@ CHECKS = {
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "dial-before-held": RELAYS.format("dials made while a held link that can still lead to the end was untried"),
     "no-mark": "! cargo test --release --locked -p noxerve-placement --lib "
-    "relays::tests::a_relay_that_answered_it_has_no_path_is_left_out -- --exact",
-    "complete-list-ignored": "! cargo test --release --locked -p noxerve-placement --lib "
-    "relays::tests::the_last_relay_tries_only_the_members_of_a_complete_list -- --exact",
+    "relays::tests::a_relay_that_answered_it_has_no_path_comes_last -- --exact",
+    "marks-leave-out": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "mesh::relay::listed::a_relay_whose_path_came_back_is_tried_again -- --exact",
+    "list-bounds-the-last-relay": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::the_last_relay_tries_the_members_a_full_list_leaves_out -- --exact",
     "lists-a-subset": RELAYS.format("over links they hold .* that 3 attempts miss"),
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",

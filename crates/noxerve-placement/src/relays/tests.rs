@@ -2,7 +2,8 @@
 //! along one, within the bounds of an attempt, whether a dial that cannot
 //! open fails at once or hangs. And two planted orders that break it: the
 //! one of three tries, and one that dials before it takes the paths it
-//! holds. A relay that answered it has no path is left out.
+//! holds. A relay that answered it has no path comes last, and a list
+//! leaves no member out.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -310,32 +311,26 @@ fn the_order_that_dials_first_is_found() {
     assert!(broken.contains("Hangs"), "{broken}");
 }
 
-/// A list longer than [`VIA_COUNT`] is all the links of its member: the
-/// last relay tries only the members on it, those it holds a link to
-/// first, and none of its other links; a shorter list leaves them in.
+/// What a member lists is a hint: a list is cut at [`VIA_ALONE`] and may
+/// be stale. A member that dialled ten lists eight; when only the ninth
+/// and the tenth still link to it, the last relay, which holds links to
+/// them, tries them before it dials any member on the list.
 #[test]
-fn the_last_relay_tries_only_the_members_of_a_complete_list() {
-    // `t` (9) links to 1 to 4 only; the relay `x` (0) links to 2 and to
-    // 5 to 8, which do not link to `t`.
-    let mut edges: Vec<(WorkerId, WorkerId)> = (1..=4).map(|d| (d, 9)).collect();
-    edges.extend([(0, 2), (0, 5), (0, 6), (0, 7), (0, 8)]);
-    let mut g = Graph::new(10, edges);
-    g.via.insert(9, vec![1, 2, 3, 4]);
-    let ranked = by_order(&g, 0, 9, &[], 1);
-    let workers: BTreeSet<WorkerId> = ranked.iter().map(|c| c.worker).collect();
-    assert_eq!(workers, BTreeSet::from([1, 2, 3, 4]), "{ranked:?}");
-    assert_eq!(
-        ranked[0],
-        Candidate {
-            worker: 2,
-            dial: false
-        }
-    );
-    assert!(ranked[1..].iter().all(|c| c.dial));
-    // With three listed, the list may leave links out.
-    g.via.insert(9, vec![1, 2, 3]);
-    let ranked = by_order(&g, 0, 9, &[], 1);
-    assert!(ranked.iter().any(|c| c.worker == 5), "{ranked:?}");
+fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
+    // `t` (13) dialled 1 to 10 and lists 1 to 8, which no longer link to
+    // it; the relay `x` (0) links to 9 and 10, and to 11.
+    let mut edges: Vec<(WorkerId, WorkerId)> = vec![(9, 13), (10, 13)];
+    edges.extend([(0, 9), (0, 10), (0, 11)]);
+    let mut g = Graph::new(14, edges);
+    g.via.insert(13, (1..=8).collect());
+    let ranked = by_order(&g, 0, 13, &[], 1);
+    let held: BTreeSet<WorkerId> = (ranked.iter())
+        .take_while(|c| !c.dial)
+        .map(|c| c.worker)
+        .collect();
+    assert_eq!(held, BTreeSet::from([9, 10, 11]), "{ranked:?}");
+    let listed: BTreeSet<WorkerId> = ranked[3..].iter().map(|c| c.worker).collect();
+    assert!((1..=8).all(|d| listed.contains(&d)), "{ranked:?}");
 }
 
 /// What worker `me` knows, with the relays that answered it that they
@@ -360,11 +355,11 @@ impl Links for Marked<'_> {
     }
 }
 
-/// A relay that answered that it has no path to a worker is left out of
-/// the order to that worker, whatever else ranks it, and stays in the
-/// order to any other.
+/// A relay that answered that it has no path to a worker comes after
+/// every relay that did not, in the order to that worker only, and is
+/// never left out: the path may come back.
 #[test]
-fn a_relay_that_answered_it_has_no_path_is_left_out() {
+fn a_relay_that_answered_it_has_no_path_comes_last() {
     // `t` (9) links to 1 to 4; the relay `x` (0) links to 2 and 3.
     let mut edges: Vec<(WorkerId, WorkerId)> = (1..=4).map(|d| (d, 9)).collect();
     edges.extend([(0, 2), (0, 3), (5, 6)]);
@@ -377,11 +372,12 @@ fn a_relay_that_answered_it_has_no_path_is_left_out() {
         let order = order(&salt(), DOMAIN, &g.view, 0, to, &[], 2, &links);
         order.into_iter().map(|c| c.worker).collect::<Vec<_>>()
     };
-    assert!(ranked(&[], 9).contains(&2));
+    let plain = ranked(&[], 9);
     let marked = ranked(&[(2, 9)], 9);
-    assert!(!marked.contains(&2), "{marked:?}");
-    assert!(marked.contains(&3), "{marked:?}");
-    assert!(ranked(&[(2, 9)], 6).contains(&2));
+    assert_eq!(marked.last(), Some(&2), "{marked:?}");
+    let without = |v: &[WorkerId]| v.iter().copied().filter(|&w| w != 2).collect::<Vec<_>>();
+    assert_eq!(without(&marked), without(&plain));
+    assert_eq!(ranked(&[(2, 9)], 6), ranked(&[], 6));
 }
 
 proptest! {

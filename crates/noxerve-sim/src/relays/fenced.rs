@@ -247,7 +247,8 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
     t
 }
 
-pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
+/// Measures the attempts in `group`, its metrics named after `prefix`.
+pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report, prefix: &str) {
     const S: &str = "relays";
     let n = group.view.members().len();
     let current = tally(group, &group.via);
@@ -282,7 +283,7 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
     group.failed.clear();
 
     let add = |r: &mut Report, metric: String, value: f64, limit: Limit| {
-        r.add(S, metric, value, "", limit);
+        r.add(S, format!("{prefix}{metric}"), value, "", limit);
     };
     add(
         r,

@@ -114,3 +114,51 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
         m.worker.shutdown().await;
     }
 }
+
+/// S cannot link to D, and R is its only relay. R's link to D drops, and
+/// R answers S that it has no path to D; then the link comes back, with no
+/// verdict on anyone. S's next call goes through R: the mark of R only
+/// puts it after other relays, and there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_whose_path_came_back_is_tried_again() {
+    let [ks, kr, kd] = keys();
+    let (sp, rp, dp) = (ks.peer_id(), kr.peer_id(), kd.peer_id());
+    forbid_direct(sp, dp);
+    let r = start(kr, None).await;
+    let s = start(ks, Some(&r.worker)).await;
+    let d = start(kd, Some(&r.worker)).await;
+    all_see(&[&s, &r, &d]).await;
+    let expected = Some(Value::Int(d.worker.id() as i64));
+    until("s reaches d", async || {
+        whoami(&s, &d).await.ok() == expected
+    })
+    .await;
+
+    // The link between R and D drops, and cannot open for now.
+    forbid_direct(rp, dp);
+    for (a, b) in [(&r, &d), (&d, &r)] {
+        if let Some(link) = pooled(a, b) {
+            link.conn.close().await;
+        }
+    }
+    until("the link between r and d is gone", async || {
+        pooled(&r, &d).is_none_or(|l| l.is_closed()) && pooled(&s, &d).is_none_or(|l| l.is_closed())
+    })
+    .await;
+    assert!(whoami(&s, &d).await.is_err(), "s reached d with no path");
+
+    // It comes back.
+    allow_direct(rp, dp);
+    // R dials D again once its back-off from the failed dial is over.
+    until("r links to d again", async || {
+        r.worker.mesh().direct_link(d.worker.id()).await.is_ok()
+    })
+    .await;
+    assert_eq!(whoami(&s, &d).await.ok(), expected);
+    let link = pooled(&s, &d).expect("a pooled link to d");
+    assert_eq!(link.via, Some(r.worker.id()));
+
+    for m in [d, s, r] {
+        m.worker.shutdown().await;
+    }
+}

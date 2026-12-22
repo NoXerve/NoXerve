@@ -1158,6 +1158,12 @@ impl Mesh {
                 view::Output::ViewChanged(_) => {}
                 view::Output::Member(event) => {
                     self.hear_of(&event);
+                    if let noxerve_membership::Event::Joined(id)
+                    | noxerve_membership::Event::Updated(id)
+                    | noxerve_membership::Event::Recovered(id) = event
+                    {
+                        self.relay_member_news(id);
+                    }
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
                     }

@@ -395,6 +395,16 @@ pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
     FORBIDDEN.lock().expect("forbidden lock").push((a, b));
 }
 
+/// Lets `a` and `b` open direct links with each other again (tests only).
+#[cfg(test)]
+pub(crate) fn allow_direct(a: PeerId, b: PeerId) {
+    let pair = |&(x, y): &(PeerId, PeerId)| (x, y) == (a, b) || (y, x) == (a, b);
+    FORBIDDEN
+        .lock()
+        .expect("forbidden lock")
+        .retain(|p| !pair(p));
+}
+
 /// Pairs of workers whose dials to each other never end, to test relaying.
 #[cfg(test)]
 static HUNG: Mutex<Vec<(PeerId, PeerId)>> = Mutex::new(Vec::new());
@@ -631,12 +641,26 @@ impl Mesh {
     }
 
     /// Marks `relay` as having no path to `to` over `hops` relays if it
-    /// refused a stream for `to` with those hops as unreachable: the next
-    /// attempt moves on to the next relays.
+    /// answered a stream for `to` with those hops that `to` is unreachable:
+    /// the next attempt tries it after the other relays. The mark holds
+    /// while what `to` lists stays as it is now.
     fn no_path_through(&self, relay: WorkerId, to: WorkerId, hops: u8, refusal: &Refusal) {
         if refusal.0 == RelayRefusal::Unreachable {
-            self.step_links(links::Input::NoPath { relay, to, hops });
+            let via = self.member_via(to);
+            self.step_links(links::Input::NoPath {
+                relay,
+                to,
+                hops,
+                via,
+            });
         }
+    }
+
+    /// What membership said of member `id`: a mark of a relay with no path
+    /// to it ends once it lists other members.
+    pub(super) fn relay_member_news(&self, id: WorkerId) {
+        let via = self.member_via(id);
+        self.step_links(links::Input::Via(id, via));
     }
 
     /// The members this worker holds an open direct link to, pooled or not.
@@ -787,8 +811,10 @@ impl Mesh {
             budget.opened += 1;
             let (key, credit) = match self.open_stream(&first, &peer, &me, hops, deadline).await {
                 Ok(opened) => opened,
-                Err(refusal) => {
-                    self.no_path_through(relay, to, hops, &refusal);
+                Err((refusal, sent)) => {
+                    if sent {
+                        self.no_path_through(relay, to, hops, &refusal);
+                    }
                     answered = Some(refusal_failure(refusal, relay));
                     continue;
                 }
@@ -846,6 +872,7 @@ impl Mesh {
         if !link.relayed {
             self.step_links(links::Input::DirectFailed(link.worker, false));
         }
+        self.step_links(links::Input::Linked(link.worker));
         let opener = |l: &Link| if l.opened { self.key.peer_id() } else { l.peer };
         let mut pool = self.pool.lock().expect("pool lock");
         let replace = match pool.get(&link.worker) {
@@ -913,7 +940,9 @@ impl Mesh {
     }
 
     /// Opens a stream towards `to` on `link` and waits for the answer: the
-    /// stream, and the credit the next hop granted.
+    /// stream, and the credit the next hop granted. A refusal says whether
+    /// the next hop sent it: one made here, for a link that closed or an
+    /// answer that did not come in time, says nothing of its paths.
     async fn open_stream(
         &self,
         link: &Arc<Link>,
@@ -921,7 +950,7 @@ impl Mesh {
         from: &PeerId,
         hops: u8,
         deadline: Deadline,
-    ) -> Result<(Key, usize), Refusal> {
+    ) -> Result<(Key, usize), (Refusal, bool)> {
         let stream = self.relays.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         let key = (link.id, stream, true);
         let (tx, rx) = oneshot::channel();
@@ -939,17 +968,20 @@ impl Mesh {
             deadline_ms: remaining_ms(&self.driver, deadline),
         });
         let answer = match link.post(&open) {
-            Err(f) => Err((RelayRefusal::Unreachable, f.message)),
+            Err(f) => Err(((RelayRefusal::Unreachable, f.message), false)),
             Ok(()) => match self.driver.within(deadline, rx).await {
-                Ok(Ok(answer)) => answer,
-                Ok(Err(_)) => Err((RelayRefusal::Unreachable, "the link closed".into())),
+                Ok(Ok(answer)) => answer.map_err(|refusal| (refusal, true)),
+                Ok(Err(_)) => Err(((RelayRefusal::Unreachable, "the link closed".into()), false)),
                 Err(_) => {
                     // Too late: whatever the answer, the stream is not used.
                     let _ = link.post(&Frame::RelayClose(RelayClose {
                         stream,
                         opener: true,
                     }));
-                    Err((RelayRefusal::Unreachable, "no answer in time".into()))
+                    Err((
+                        (RelayRefusal::Unreachable, "no answer in time".into()),
+                        false,
+                    ))
                 }
             },
         };
@@ -1341,8 +1373,8 @@ impl Mesh {
                     opened = Some((next, next_key, credit));
                     break;
                 }
-                Err(refusal) => {
-                    if next.worker != to_worker {
+                Err((refusal, sent)) => {
+                    if sent && next.worker != to_worker {
                         self.no_path_through(next.worker, to_worker, hops, &refusal);
                     }
                     last = refusal;
