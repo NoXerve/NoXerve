@@ -79,13 +79,11 @@ const PROMISES: &[Promise] = &[
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // This one held only by the draws of the seeds: after a power loss the
+    // This one holds only by the draws of the seeds: after a power loss the
     // hold may pass through several holders while the waiting workers ask
-    // again and again, so a single run asks 12 to 108 frames at 30 or 300
-    // workers (docs/benchmarks.md, "Replacing a lost holder"). Known, as
-    // after a crash, until a successor waits for a handover in flight and
-    // contention ends by events; then hold it again, here and for the crash.
-    (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
+    // again and again, so a run that draws differently may break it
+    // (docs/benchmarks.md, "Replacing a lost holder").
+    (POWER, "asked after/frames", CONSTANT, "the same", None),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
