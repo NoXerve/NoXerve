@@ -203,3 +203,32 @@ fn a_voter_that_answered_counts_in_reach_after_the_attempt() {
     let asked = |o: &Output| matches!(o, Output::Request(3, HoldRequest::PreVote { round: r, .. }) if *r > round);
     assert!(out.iter().any(asked), "{out:?}");
 }
+
+/// 20 holds, and 10, which ranks before it, asks: its claim is lost on
+/// the way to 20, as a link that took it breaks, and 20 keeps the hold
+/// while 10 waits, sending nothing. Once a way to 20 is back and 10 hears of it again, 10
+/// claims the hold once more, and 20 makes way for it. Were the claim not
+/// sent again, 10 would wait for good on voters that name 20, which would
+/// never hear of 10.
+#[test]
+fn a_claim_lost_before_a_way_is_back_is_sent_again() {
+    let ids = |w: &World| w.holders().iter().map(|&(id, _)| id).collect::<Vec<_>>();
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(1);
+    assert_eq!(ids(&w), vec![20]);
+    w.cands.insert(10, HoldCandidate::new(10, 1, config(), 0));
+    w.peer_lost.insert((10, 20));
+    let out = w.cands.get_mut(&10).unwrap().resume();
+    w.run(10, out);
+    w.peer_lost.clear();
+    for _ in 0..3 {
+        w.tick(20);
+        let c = w.cands.get_mut(&10).unwrap();
+        assert_eq!(sent(&c.heartbeat()), 0, "10 waits, and sends nothing");
+    }
+    assert_eq!(ids(&w), vec![20], "10's claim was lost");
+    let out = w.cands.get_mut(&10).unwrap().holder_heard(20);
+    w.run(10, out);
+    w.tick(20);
+    assert_eq!(ids(&w), vec![10], "20 made way once it heard the claim");
+}

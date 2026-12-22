@@ -91,6 +91,9 @@ struct World {
     lose_take_overs: bool,
     /// Pairs of a candidate and a voter between which there is no way.
     cut: BTreeSet<(WorkerId, WorkerId)>,
+    /// Pairs of candidates, sender first, whose messages are lost on the
+    /// way, as when a link breaks after it took them: nobody hears so.
+    peer_lost: BTreeSet<(WorkerId, WorkerId)>,
     cands: BTreeMap<WorkerId, HoldCandidate>,
     events: Vec<(WorkerId, HoldEvent)>,
 }
@@ -106,6 +109,7 @@ impl World {
             slow: BTreeSet::new(),
             lose_take_overs: false,
             cut: BTreeSet::new(),
+            peer_lost: BTreeSet::new(),
             cands: cands
                 .iter()
                 .map(|&(id, rank)| (id, HoldCandidate::new(id, 1, config(), rank)))
@@ -146,6 +150,7 @@ impl World {
                     continue;
                 }
                 Output::Peer(_, PeerMessage::TakeOver { .. }) if self.lose_take_overs => continue,
+                Output::Peer(to, _) if self.peer_lost.contains(&(from, to)) => continue,
                 Output::Peer(to, msg) => match self.cands.get_mut(&to) {
                     Some(c) => (to, c.handle_peer(from, msg)),
                     None => continue,
