@@ -261,3 +261,39 @@ async fn watches_leave_the_link_that_serves_their_worker() {
     }
     mesh.leave().await;
 }
+
+/// A worker that opens a link again, with the same start, while its old one
+/// is half open, is served by the new one from its hello on: nothing posted
+/// to it after that goes to the old link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_opened_again_by_the_same_start_serves_it_at_once() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let worker = worker_id(&peer);
+    let serving = || mesh.pool.lock().unwrap().get(&worker).map(|l| l.id);
+    let (old, _old_tx) = link_from(&mesh, peer, 1);
+    until("the first link serves the worker", || serving().is_some()).await;
+    let first = serving();
+    let (new, _new_tx) = link_from(&mesh, peer, 1);
+    until("the new link serves the worker", || {
+        serving().is_some_and(|id| Some(id) != first)
+    })
+    .await;
+    let start = wire::Start {
+        worker,
+        incarnation: 1,
+    };
+    let posted = Frame::StartGone(wire::StartGone {
+        id: 99,
+        start,
+        later: None,
+    });
+    mesh.send_frame(worker, posted);
+    until("the new link has what was posted", || {
+        gone(&new.sent) == [(99, None)]
+    })
+    .await;
+    assert_eq!(gone(&old.sent), []);
+    mesh.leave().await;
+}

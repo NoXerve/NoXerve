@@ -208,7 +208,8 @@ PLANTS |= {
 # member's word that it is, or asks no member again whose watch ended
 # without one; a later start of the worker that admitted it that does not
 # answer its watch, or that a watch naming the start before it teaches
-# nothing; and a catch-up that waits no more for a listed worker that
+# nothing; a member that holds back a link its worker opened again with the
+# same start until that link carries more than its hello; and a catch-up that waits no more for a listed worker that
 # membership declared dead, which may come back with a write. And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
@@ -259,6 +260,17 @@ PLANTS |= {
             f"                    if !{on_runtime('no-rewatch')} {{\n"
             "                        self.turns.ended(at);\n"
             "                    }\n",
+        )
+    ],
+    "holds-back-at-hello": [
+        (
+            RUNTIME + "mesh/watch.rs",
+            "        *link.displaced.lock().expect(\"displaced lock\") = serving;\n",
+            "        let held = serving.is_some();\n"
+            "        *link.displaced.lock().expect(\"displaced lock\") = serving;\n"
+            f"        if held && {on_runtime('holds-back-at-hello')} {{\n"
+            "            return;\n"
+            "        }\n",
         )
     ],
     "no-successor-answer": [
@@ -493,6 +505,8 @@ CHECKS = {
     "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
+    "holds-back-at-hello": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::watch::tests::a_link_opened_again_by_the_same_start_serves_it_at_once",
     "no-successor-answer": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",

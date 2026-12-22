@@ -48,7 +48,7 @@ mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -912,7 +912,7 @@ impl Mesh {
             dialed: OnceLock::new(),
             admitted: AtomicBool::new(false),
             member: AtomicBool::new(false),
-            unpooled: AtomicBool::new(false),
+            displaced: Mutex::default(),
             out,
             bulk,
             queues: queues.clone(),
@@ -1178,7 +1178,6 @@ impl Mesh {
     // ----- frames ----------------------------------------------------------
 
     fn dispatch(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
-        self.pool_used(link, &frame);
         match frame {
             Frame::Hello(hello) => {
                 if link.hello.get().is_some() {
@@ -1789,9 +1788,9 @@ pub(crate) struct Link {
     dialed: OnceLock<String>,
     admitted: AtomicBool,
     member: AtomicBool,
-    /// A member's link that waits to serve its worker for a frame that is
-    /// not a watch, as another link of the same start does.
-    unpooled: AtomicBool,
+    /// The open link of the same start that this one took the place of at
+    /// hello, which takes it back if this one only carries a watch.
+    displaced: Mutex<Option<Weak<Link>>>,
     out: mpsc::UnboundedSender<Outgoing>,
     /// Large items, sent a frame at a time whenever `out` is empty.
     bulk: mpsc::UnboundedSender<Bulk>,

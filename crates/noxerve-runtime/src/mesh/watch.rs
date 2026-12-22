@@ -103,29 +103,20 @@ impl Watches {
 }
 
 impl Mesh {
-    /// Pools `link`, a member's that has just said hello, unless another
-    /// open link of the same start serves that worker: then it waits for a
-    /// frame that is not a watch, so that a link that only carries a watch
-    /// never takes the place of the worker's own.
+    /// Pools `link`, a member's that has just said hello: the newest link
+    /// of a start serves its worker at once, as one that the worker opened
+    /// again while the old one is half open must. It keeps the open link of
+    /// the same start it takes the place of, to give the place back if it
+    /// only carries a watch.
     pub(super) fn pool_greeted(&self, link: &Arc<Link>) {
         let pool = self.pool.lock().expect("pool lock");
-        let kept = pool.get(&link.worker).is_some_and(|l| {
+        let serving = pool.get(&link.worker).filter(|l| {
             !Arc::ptr_eq(l, link) && !l.is_closed() && l.incarnation() == link.incarnation()
         });
+        let serving = serving.map(Arc::downgrade);
         drop(pool);
-        match kept {
-            true => link.unpooled.store(true, Ordering::Relaxed),
-            false => self.pool_member(link),
-        }
-    }
-
-    /// Pools `link`, which waited, once it carries a frame that is not a
-    /// watch.
-    pub(super) fn pool_used(&self, link: &Arc<Link>, frame: &Frame) {
-        let watch = matches!(frame, Frame::Hello(_) | Frame::WatchStart(_));
-        if !watch && link.unpooled.swap(false, Ordering::Relaxed) {
-            self.pool_member(link);
-        }
+        *link.displaced.lock().expect("displaced lock") = serving;
+        self.pool_member(link);
     }
 
     /// A worker asks on `link` to hear once `watch.start` leaves this
@@ -135,12 +126,19 @@ impl Mesh {
             let why = "it is not of this worker's group".to_string();
             return self.refuse(link, watch.id, RefusedReason::Denied, why);
         }
-        // A link that carries a watch serves no other purpose: the asker
-        // reads no other frame on it.
-        link.unpooled.store(false, Ordering::Relaxed);
+        // A link that carries a watch serves no other purpose, as the asker
+        // reads no other frame on it: the link it took the place of at
+        // hello, if still open, serves the worker again.
+        let displaced = link.displaced.lock().expect("displaced lock").take();
+        let displaced = displaced
+            .and_then(|l| l.upgrade())
+            .filter(|l| !l.is_closed());
         let mut pool = self.pool.lock().expect("pool lock");
         if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
-            pool.remove(&link.worker);
+            match displaced {
+                Some(displaced) => pool.insert(link.worker, displaced),
+                None => pool.remove(&link.worker),
+            };
         }
         drop(pool);
         // The start watched is this one, which runs.
