@@ -697,6 +697,8 @@ impl World {
 
     /// Where no event is left, nobody that can reach a group, or a worker
     /// that may found one, waits outside it, and nobody set to fail waits.
+    /// A worker still in limbo then waits as [`World::waits_to_enter`]
+    /// allows, for a group it cannot enter: it is in none.
     fn settled(&self, s: &Setting) -> Result<(), String> {
         if let Some(i) = (0..self.workers.len()).find(|&i| self.waits_to_enter(s, i)) {
             return Err(format!("a cycle of joining waits: {}", self.waits(i)));
@@ -706,10 +708,11 @@ impl World {
                 continue;
             }
             let others = self.admitters(s, i, true);
-            if let Some(j) = self
-                .in_a_group(&others)
-                .or_else(|| self.founder(s, &others))
-            {
+            let member = others
+                .iter()
+                .copied()
+                .find(|&j| self.workers[j] == Worker::Member);
+            if let Some(j) = member.or_else(|| self.founder(s, &others)) {
                 return Err(format!("{i} waits for ever, and can reach {j}"));
             }
             if s.founding[i] == Some(Founding::Fail) {
