@@ -407,9 +407,10 @@ impl WaitsModel {
             + beats
     }
 
-    /// The messages that the members may send for each event: after an
-    /// event, each candidate may make one attempt more
-    /// ([`per_attempt`]). 3 × 27 = 81 with 3 voters, all live; 3 × 35 = 105
+    /// The messages that the members may send for each event: one attempt
+    /// more of each candidate ([`per_attempt`]), as many as the
+    /// candidates together start at most per event, a measure that the
+    /// law of attempts checks and no rule proves. 3 × 27 = 81 with 3 voters, all live; 3 × 35 = 105
     /// with 2 more, dead.
     pub fn per_event(&self) -> u32 {
         let n = self.config().voters().len() as u32;
