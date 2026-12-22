@@ -353,6 +353,19 @@ mod unix {
         drop(listener);
         assert!(!dir.path().join("a.sock").exists());
     }
+
+    /// Only this account can connect: the socket file has mode `0600`,
+    /// whatever the umask let through.
+    #[tokio::test]
+    async fn only_this_account_can_connect() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let listener = UnixLink::new(key()).listen(&socket(&dir)).await.unwrap();
+        let meta = std::fs::symlink_metadata(dir.path().join("a.sock")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        drop(listener);
+    }
 }
 
 #[cfg(unix)]

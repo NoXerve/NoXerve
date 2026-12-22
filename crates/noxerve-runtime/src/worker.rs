@@ -599,6 +599,7 @@ impl Wasm {
         let digest = digest.into();
         let description = noxerve_pkg::Description::of_component(wasm, &manifest, &digest)
             .map_err(|e| WorkerError::Invalid(format!("the component: {e}")))?;
+        host.claim(&manifest.service.id)?;
         Ok(Wasm {
             component: crate::driver::Engine::compile(&*host, wasm)?,
             host,
