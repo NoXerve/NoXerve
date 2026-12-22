@@ -1018,7 +1018,6 @@ impl Mesh {
         let parsed: LinkAddr = addr
             .parse()
             .map_err(|e| unavailable(format!("{addr}: {e}")))?;
-        let limit = self.driver.after(DIAL_TICKS);
         let conn = match self.driver.dial(&parsed).await {
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
                 conn.abort();
@@ -1040,6 +1039,7 @@ impl Mesh {
         };
         let link = self.adopt(conn);
         link.dialed.set(addr.to_string()).ok();
+        let limit = self.driver.after(DIAL_TICKS);
         if let Err(f) = self.greeted(&link, limit).await {
             self.step_links(links::Input::Failed(addr.into()));
             return Err(Failure::new(f.kind, format!("{addr}: {}", f.message)));

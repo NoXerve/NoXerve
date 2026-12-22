@@ -258,10 +258,12 @@ async fn a_replica_restarted_without_data_does_not_bring_back_an_old_value() {
     history.record("k", Op::Write(2), call, true);
     c.net.heal();
     // Worker 2 loses its disk; worker 1 is slow, so 0 and 2 answer first.
+    // A link opened to it waits that delay at each step of its handshake
+    // and of the hellos, and must still open within the read's deadline.
     c.crash(2).await;
     c.restart(2, false).await;
     c.until_views(&[0, 1, 2]).await;
-    c.net.slow(1, Some(std::time::Duration::from_millis(500)));
+    c.net.slow(1, Some(std::time::Duration::from_millis(250)));
     let call = history.now();
     let read = kv::get_local(c.worker(0), "k").await.unwrap();
     history.record("k", Op::Read(read), call, true);
