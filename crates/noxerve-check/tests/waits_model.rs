@@ -43,6 +43,7 @@ impl<M: Model> Reporter<M> for Progress {
 
 const HOLDER: &str = "once the holder is dead, a candidate that reaches a quorum leads to a holder";
 const BOUNDED: &str = "the messages stay within the bound";
+const ATTEMPTS: &str = "each candidate starts at most one attempt per event";
 const ONE: &str = "no two candidates hold at once";
 const NAMING: &str = "a voter names nobody while another member holds there";
 const ASKED: &str = "a voter names only a candidate that asked to wait";
@@ -154,8 +155,8 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             // Past the bound fails at once: what else fails ends the walk.
             true => HasDiscoveries::AnyOf(
                 [
-                    HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-                    WAITING, TOLD,
+                    HOLDER, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+                    BETTER, WAITING, TOLD,
                 ]
                 .into(),
             ),
@@ -199,8 +200,8 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             &m,
             &c,
             &[
-                HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER, WAITING,
-                TOLD,
+                HOLDER, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
+                WAITING, TOLD,
             ],
         );
         return;
@@ -215,8 +216,8 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         m,
         c,
         &[
-            HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-            WAITING, TOLD,
+            HOLDER, BOUNDED, ATTEMPTS, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN,
+            BETTER, WAITING, TOLD,
         ],
     );
 }
@@ -899,7 +900,7 @@ fn a_planted_bug_is_found() {
         "ignores-members-apart" => (missed_without_a_path(), HOLDER),
         "names-past-a-holder-alive-again" => (revived(), NAMING),
         "frees-the-naming-when-its-member-makes-way" => {
-            (WaitsModel::pattern(0b1_1111_1111), BOUNDED)
+            (WaitsModel::pattern(0b1_1111_1111), ATTEMPTS)
         }
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
