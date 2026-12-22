@@ -522,3 +522,6 @@ fn returned(callables: &[Lent]) -> Vec<Desc> {
 fn millis(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests;
