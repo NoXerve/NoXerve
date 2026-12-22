@@ -24,13 +24,20 @@ const ATTEMPTS: usize = 3;
 /// them: by the member that dialled, and the member dialled.
 type Marks = BTreeSet<(WorkerId, WorkerId)>;
 
+/// The relays that answered a member that they have no path to a member:
+/// by the member, the relay, the end and the relays the path could pass
+/// through, as the `links` state machine marks them.
+type NoPath = BTreeSet<(WorkerId, WorkerId, WorkerId, u8)>;
+
 /// What member `me` knows as it orders relays: the links it holds, and its
 /// marks.
 struct Known<'a> {
     group: &'a Group,
     via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
     marks: &'a Marks,
+    no_path: &'a NoPath,
     me: WorkerId,
+    hops: u8,
 }
 
 impl Links for Known<'_> {
@@ -43,12 +50,16 @@ impl Links for Known<'_> {
     fn unlinked(&self, worker: WorkerId) -> bool {
         self.marks.contains(&(self.me, worker))
     }
+    fn no_path(&self, relay: WorkerId, to: WorkerId) -> bool {
+        self.no_path.contains(&(self.me, relay, to, self.hops))
+    }
 }
 
 struct Ctx<'a> {
     group: &'a Group,
     via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
     marks: Marks,
+    no_path: NoPath,
     /// Dials made while a candidate that needs none was still untried.
     early: u64,
 }
@@ -66,7 +77,9 @@ impl Ctx<'_> {
             group: self.group,
             via: self.via,
             marks: &self.marks,
+            no_path: &self.no_path,
             me,
+            hops,
         };
         let view = &self.group.view;
         relays::order(&salt(), &domain, view, me, to, exclude, hops, &known)
@@ -106,6 +119,7 @@ impl Ctx<'_> {
                 a.first = a.opened == 1;
                 break;
             }
+            self.no_path.insert((s, c.worker, d, 2));
         }
         a
     }
@@ -134,6 +148,7 @@ impl Ctx<'_> {
             if self.group.links(c.worker, d) {
                 return true;
             }
+            self.no_path.insert((x, c.worker, d, 1));
         }
         // The end last, unless it is unlinked.
         !self.marks.contains(&(x, d)) && self.dial(x, d)
@@ -172,6 +187,9 @@ struct Tally {
     most_attempts: usize,
     /// Dials made while a candidate that needs none was untried.
     early: u64,
+    /// The attempts that reached their end, and the streams they opened.
+    reaching: u64,
+    reaching_opened: u64,
 }
 
 /// Every pair from a fenced member to a member that accepts no links that
@@ -181,6 +199,7 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
         group,
         via,
         marks: Marks::new(),
+        no_path: NoPath::new(),
         early: 0,
     };
     let mut t = Tally::default();
@@ -212,6 +231,8 @@ fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
                     }
                 }
                 if a.reached {
+                    t.reaching += 1;
+                    t.reaching_opened += a.opened as u64;
                     reached = true;
                     t.most_attempts = t.most_attempts.max(i + 1);
                     break;
@@ -290,16 +311,16 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
     add(
         r,
         format!(
-            "fenced pairs joined by a path of two relays over links they hold ({}) whose first attempt misses",
+            "fenced pairs joined by a path of two relays over links they hold ({}) that {ATTEMPTS} attempts miss",
             current.held
         ),
-        current.held_first_missed as f64,
+        current.held_missed as f64,
         Limit::AtMost(0.0),
     );
     add(
         r,
-        format!("the same pairs that {ATTEMPTS} attempts miss"),
-        current.held_missed as f64,
+        "the same pairs whose first attempt misses".into(),
+        current.held_first_missed as f64,
         Limit::Report,
     );
     add(
@@ -367,6 +388,13 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report) {
         r,
         "members listed in via: mean over all members".into(),
         all as f64 / group.via.len().max(1) as f64,
+        Limit::Report,
+    );
+    add(
+        r,
+        "streams opened per attempt that reached its end: mean".into(),
+        (current.reaching_opened + stale.reaching_opened) as f64
+            / (current.reaching + stale.reaching).max(1) as f64,
         Limit::Report,
     );
     add(

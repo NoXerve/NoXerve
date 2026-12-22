@@ -622,11 +622,21 @@ impl Mesh {
             mesh: self,
             linked: self.direct_links(),
             unlinked: self.unlinked(),
+            no_path: self.no_path(to, relays),
         };
         let view = self.view();
         relays::order(
             &self.salt, &domain, &view, self.me, to, exclude, relays, &known,
         )
+    }
+
+    /// Marks `relay` as having no path to `to` over `hops` relays if it
+    /// refused a stream for `to` with those hops as unreachable: the next
+    /// attempt moves on to the next relays.
+    fn no_path_through(&self, relay: WorkerId, to: WorkerId, hops: u8, refusal: &Refusal) {
+        if refusal.0 == RelayRefusal::Unreachable {
+            self.step_links(links::Input::NoPath { relay, to, hops });
+        }
     }
 
     /// The members this worker holds an open direct link to, pooled or not.
@@ -778,6 +788,7 @@ impl Mesh {
             let (key, credit) = match self.open_stream(&first, &peer, &me, hops, deadline).await {
                 Ok(opened) => opened,
                 Err(refusal) => {
+                    self.no_path_through(relay, to, hops, &refusal);
                     answered = Some(refusal_failure(refusal, relay));
                     continue;
                 }
@@ -1330,7 +1341,12 @@ impl Mesh {
                     opened = Some((next, next_key, credit));
                     break;
                 }
-                Err(refusal) => last = refusal,
+                Err(refusal) => {
+                    if next.worker != to_worker {
+                        self.no_path_through(next.worker, to_worker, hops, &refusal);
+                    }
+                    last = refusal;
+                }
             }
         }
         let mut streams = self.relays.streams.lock().expect("streams lock");
@@ -1454,6 +1470,9 @@ struct Known<'a> {
     mesh: &'a Mesh,
     linked: BTreeSet<WorkerId>,
     unlinked: BTreeSet<WorkerId>,
+    /// The relays that answered lately that they have no path to the
+    /// member the order is for.
+    no_path: BTreeSet<WorkerId>,
 }
 
 impl relays::Links for Known<'_> {
@@ -1465,6 +1484,9 @@ impl relays::Links for Known<'_> {
     }
     fn unlinked(&self, worker: WorkerId) -> bool {
         self.unlinked.contains(&worker)
+    }
+    fn no_path(&self, relay: WorkerId, _: WorkerId) -> bool {
+        self.no_path.contains(&relay)
     }
 }
 

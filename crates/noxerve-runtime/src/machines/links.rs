@@ -1,6 +1,6 @@
 //! The `links` state machine: what this worker decides about its links.
 //!
-//! Today it holds two gates:
+//! Today it holds three gates:
 //!
 //! - **Dials.** After an attempt to open a link to an address fails, the
 //!   address is not dialed again for [`BACKOFF_TICKS`] ticks of the pacer,
@@ -10,11 +10,18 @@
 //!   **unlinked**: for [`UNLINKED_ROUNDS`] membership rounds the worker
 //!   reaches it through relays, and does not dial it as a relay either. A
 //!   direct link to it that opens, from either side, ends that at once.
+//! - **Relays with no path.** A relay that answered a relayed stream for a
+//!   member with no path to it, within the relays the stream allowed
+//!   after it, is not tried for that member with as many again for
+//!   [`UNLINKED_ROUNDS`] membership rounds, so the next attempt moves on to
+//!   the next relays. One attempt marks at most as many relays as it opens
+//!   streams; a mark ends with the membership verdict on either member it
+//!   names.
 //!
 //! The rest of the link table moves here next (docs/architecture.md, "The
 //! deterministic core").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
@@ -45,6 +52,18 @@ pub(crate) enum Input {
     /// A direct link to this member failed (`true`) or opened (`false`),
     /// whichever side opened it.
     DirectFailed(WorkerId, bool),
+    /// This relay answered that it has no path to this member.
+    NoPath {
+        /// The relay.
+        relay: WorkerId,
+        /// The member it has no path to.
+        to: WorkerId,
+        /// The relays the path could pass through, the relay's own place
+        /// included.
+        hops: u8,
+    },
+    /// The membership verdict: this member left the view.
+    Gone(WorkerId),
 }
 
 /// One output of the `links` state machine.
@@ -74,12 +93,24 @@ pub(crate) struct LinksMachine {
     failed: BTreeMap<String, u64>,
     /// The round a direct link to a member last failed, while it counts.
     direct: BTreeMap<WorkerId, u64>,
+    /// The round a relay last answered it has no path to a member, by the
+    /// relay, the member and the hops, while it counts.
+    no_path: BTreeMap<(WorkerId, WorkerId, u8), u64>,
 }
 
 impl LinksMachine {
     /// The members that are unlinked now.
     pub(crate) fn unlinked(&self) -> impl Iterator<Item = WorkerId> + '_ {
         self.direct.keys().copied()
+    }
+
+    /// The relays that answered lately that they have no path to `to`
+    /// over `hops` relays.
+    pub(crate) fn no_path(&self, to: WorkerId, hops: u8) -> BTreeSet<WorkerId> {
+        (self.no_path.keys())
+            .filter(|&&(_, t, h)| t == to && h == hops)
+            .map(|&(relay, _, _)| relay)
+            .collect()
     }
 }
 
@@ -98,6 +129,7 @@ impl Machine for LinksMachine {
                 self.rounds += 1;
                 let now = self.rounds;
                 self.direct.retain(|_, &mut at| now - at < UNLINKED_ROUNDS);
+                self.no_path.retain(|_, &mut at| now - at < UNLINKED_ROUNDS);
             }
             Input::Dial(addr) => match self.failed.get(&addr) {
                 Some(&at) => out.push(Output::Refuse {
@@ -118,6 +150,14 @@ impl Machine for LinksMachine {
             }
             Input::DirectFailed(id, false) => {
                 self.direct.remove(&id);
+            }
+            Input::NoPath { relay, to, hops } => {
+                self.no_path.insert((relay, to, hops), self.rounds);
+            }
+            Input::Gone(id) => {
+                self.direct.remove(&id);
+                self.no_path
+                    .retain(|&(relay, to, _), _| relay != id && to != id);
             }
         }
     }
@@ -148,6 +188,34 @@ mod tests {
         out.clear();
         m.step(Input::Dial(a()), &mut out);
         assert_eq!(out, [Output::Dial(a())]);
+    }
+
+    /// A relay with no path to a member stays out of its relays for the
+    /// rounds of a mark, and the verdict on either member ends the mark.
+    #[test]
+    fn a_relay_with_no_path_is_left_out_for_its_rounds_or_until_a_verdict() {
+        let mut m = LinksMachine::default();
+        let mut out = Vec::new();
+        let no_path = |relay, to, hops| Input::NoPath { relay, to, hops };
+        m.step(no_path(2, 9, 2), &mut out);
+        m.step(no_path(3, 9, 2), &mut out);
+        m.step(no_path(3, 8, 2), &mut out);
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2, 3]));
+        // A path over more relays may still exist.
+        m.step(no_path(4, 9, 1), &mut out);
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2, 3]));
+        for _ in 0..UNLINKED_ROUNDS - 1 {
+            m.step(Input::Round, &mut out);
+        }
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2, 3]));
+        m.step(Input::Gone(2), &mut out);
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([3]));
+        m.step(Input::Gone(8), &mut out);
+        assert!(m.no_path(8, 2).is_empty());
+        m.step(Input::Round, &mut out);
+        assert!(m.no_path(9, 2).is_empty());
+        assert!(m.no_path(9, 1).is_empty());
+        assert!(out.is_empty());
     }
 
     /// A member stays unlinked for its rounds, however many ticks pass,

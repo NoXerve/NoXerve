@@ -724,6 +724,12 @@ impl Mesh {
         core.links.unlinked().collect()
     }
 
+    /// The relays that answered lately that they have no path to `to`
+    /// over `hops` relays.
+    pub(crate) fn no_path(&self, to: WorkerId, hops: u8) -> BTreeSet<WorkerId> {
+        self.core.lock().expect("core lock").links.no_path(to, hops)
+    }
+
     /// Feeds `input` to the `effects` state machine, and gives what it
     /// gives: the outputs of the attempt the input was for.
     pub(crate) fn step_effects(
@@ -1158,6 +1164,7 @@ impl Mesh {
                 view::Output::Gone(id) => {
                     self.leaving.gone.notify_waiters();
                     self.relays.gates.lock().expect("gates lock").remove(&id);
+                    self.step_links(links::Input::Gone(id));
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);

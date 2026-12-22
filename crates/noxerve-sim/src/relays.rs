@@ -160,6 +160,9 @@ impl Links for Seen<'_> {
     fn linked(&self, worker: WorkerId) -> bool {
         self.group.links(self.me, worker)
     }
+    fn no_path(&self, _: WorkerId, _: WorkerId) -> bool {
+        false
+    }
     fn unlinked(&self, _: WorkerId) -> bool {
         false
     }

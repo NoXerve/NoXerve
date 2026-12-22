@@ -77,6 +77,9 @@ pub trait Links {
     fn linked(&self, worker: WorkerId) -> bool;
     /// Whether a direct link from this worker to `worker` failed lately.
     fn unlinked(&self, worker: WorkerId) -> bool;
+    /// Whether `relay` lately answered this worker that it has no path to
+    /// `to`.
+    fn no_path(&self, relay: WorkerId, to: WorkerId) -> bool;
 }
 
 /// One relay to try.
@@ -104,7 +107,9 @@ pub fn order(
     relays: u8,
     links: &impl Links,
 ) -> Vec<Candidate> {
-    let left_out = |w: WorkerId| w == me || w == to || exclude.contains(&w) || !view.contains(w);
+    let left_out = |w: WorkerId| {
+        w == me || w == to || exclude.contains(&w) || !view.contains(w) || links.no_path(w, to)
+    };
     let listed: BTreeSet<WorkerId> = links
         .via(to)
         .into_iter()

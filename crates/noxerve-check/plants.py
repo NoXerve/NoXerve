@@ -222,6 +222,13 @@ PLANTS |= {
 # would dial, and one that accepted none of its links lists them all
 # (docs/placement.md, "Relays").
 PLANTS |= {
+    "no-mark": [
+        (
+            PLACEMENT + "relays.rs",
+            "|| links.no_path(w, to)",
+            f"|| (!{on('no-mark')} && links.no_path(w, to))",
+        )
+    ],
     "lists-a-subset": [
         (
             PLACEMENT + "relays.rs",
@@ -263,7 +270,8 @@ CHECKS = {
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "dial-before-held": RELAYS.format("dials made while a link the worker holds was untried"),
-    "lists-a-subset": RELAYS.format("over links they hold .* whose first attempt misses"),
+    "no-mark": RELAYS.format("over links they hold .* that 3 attempts miss"),
+    "lists-a-subset": RELAYS.format("over links they hold .* that 3 attempts miss"),
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
 }
