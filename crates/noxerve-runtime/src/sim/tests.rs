@@ -110,6 +110,13 @@ impl Group {
                 drop(ledger);
                 let world = world.clone();
                 async move {
+                    // It may be told which worker refuses it.
+                    if let Ok(Value::Text(refuses)) = req.arg(1)
+                        && *refuses == req.worker.id().to_string()
+                    {
+                        let refused = crate::wire::FailureKind::Unavailable;
+                        return Err(crate::wire::Failure::new(refused, "it refuses"));
+                    }
                     // It may be told how many milliseconds to take.
                     if let Ok(Value::Int(takes)) = req.arg(0) {
                         world.sleep(millis(*takes as u64)).await;

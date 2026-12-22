@@ -269,6 +269,45 @@ PLANTS |= {
     ],
 }
 
+# Calls: the last attempt goes only to a worker heard since it became due,
+# and waits for one (docs/protocol.md, section 9.3).
+PLANTS |= {
+    "heard-before": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "if let Some(sure) = sure {",
+            f"if let Some(sure) = sure.filter(|s| s.is_some() || !{on('heard-before')}) {{",
+        ),
+        (
+            RUNTIME + "machines/calls.rs",
+            ".filter(|&(_, &r)| r > round)",
+            f".filter(|&(_, &r)| r > round || {on('heard-before')})",
+        ),
+    ],
+    "since-moved-on": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "            && Self::is_last(route)\n            && route.due.is_none()\n",
+            f"            && (if {on('since-moved-on')} {{ !route.tried.is_empty() && "
+            "!Self::is_last(route) } else { Self::is_last(route) && route.due.is_none() })\n",
+        ),
+    ],
+    "due-after-unsent": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "if !Self::is_last(route) {",
+            f"if !Self::is_last(route) && !{on('due-after-unsent')} {{",
+        ),
+    ],
+    "waits-past-deadline": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "route.open.is_empty() && now >= route.deadline",
+            f"route.open.is_empty() && now >= route.deadline && !{on('waits-past-deadline')}",
+        ),
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -304,6 +343,14 @@ CHECKS = {
     "lists-a-subset": RELAYS.format("over links they hold .* that 3 attempts miss"),
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    "heard-before": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
+    "since-moved-on": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "tests::the_last_attempt_takes_news_from_when_it_became_due -- --exact",
+    "due-after-unsent": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "tests::an_attempt_that_never_went_out_leaves_the_last_one_not_due -- --exact",
+    "waits-past-deadline": "! cargo test --release --locked -p noxerve-runtime --lib machines::sim::"
+    "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
 }
 
 # By name: the test that finds the bug.
