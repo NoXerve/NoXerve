@@ -1043,6 +1043,12 @@ impl Mesh {
             .map_err(|e| unavailable(format!("{addr}: {e}")))?;
         let limit = self.driver.after(DIAL_TICKS);
         let conn = match self.driver.dial(&parsed).await {
+            Ok(conn) if self.hangs_direct(&conn.peer_id()) => {
+                // Hangs until the worker leaves, or whoever waits gives up.
+                conn.abort();
+                while self.ticks(1_000).await {}
+                return Err(unavailable(format!("{addr}: no answer")));
+            }
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
                 conn.abort();
                 self.step_links(links::Input::Failed(addr.into()));

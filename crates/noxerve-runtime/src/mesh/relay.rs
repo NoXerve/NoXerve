@@ -390,6 +390,18 @@ pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
     FORBIDDEN.lock().expect("forbidden lock").push((a, b));
 }
 
+/// Pairs of workers whose dials to each other never end, to test relaying.
+#[cfg(test)]
+static HUNG: Mutex<Vec<(PeerId, PeerId)>> = Mutex::new(Vec::new());
+
+/// Makes every dial between `a` and `b` hang until whoever waits for it
+/// gives up or the worker leaves, and refuses the link it opened (tests
+/// only).
+#[cfg(test)]
+pub(crate) fn hang_direct(a: PeerId, b: PeerId) {
+    HUNG.lock().expect("hung lock").push((a, b));
+}
+
 /// How many relays the streams some workers open may pass through, by
 /// peer ID, to test relaying.
 #[cfg(test)]
@@ -446,10 +458,22 @@ impl Mesh {
         #[cfg(test)]
         {
             let me = self.key.peer_id();
-            FORBIDDEN
-                .lock()
-                .expect("forbidden lock")
-                .iter()
+            let pair = |&(a, b): &(PeerId, PeerId)| (a, b) == (me, *peer) || (b, a) == (me, *peer);
+            FORBIDDEN.lock().expect("forbidden lock").iter().any(pair) || self.hangs_direct(peer)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = peer;
+            false
+        }
+    }
+
+    /// Whether a dial from this worker to `peer` hangs (tests only).
+    pub(super) fn hangs_direct(&self, peer: &PeerId) -> bool {
+        #[cfg(test)]
+        {
+            let me = self.key.peer_id();
+            (HUNG.lock().expect("hung lock").iter())
                 .any(|&(a, b)| (a, b) == (me, *peer) || (b, a) == (me, *peer))
         }
         #[cfg(not(test))]

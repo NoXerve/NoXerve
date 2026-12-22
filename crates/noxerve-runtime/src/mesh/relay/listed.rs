@@ -51,10 +51,64 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
     let link = pooled(&s, &t).expect("a pooled link to t");
     assert!(link.relayed && link.opened);
     assert_eq!(link.via, Some(x.worker.id()));
-    // Each member it could not dial is unlinked: the next attempt dials
-    // none of them.
+    // It took the path it holds before it dialled any of them.
     let unlinked = mesh.unlinked();
-    assert!(listed.iter().all(|v| unlinked.contains(v)), "{unlinked:?}");
+    assert!(listed.iter().all(|v| !unlinked.contains(v)), "{unlinked:?}");
+
+    for m in [t, v3, v2, v1, x, s] {
+        m.worker.shutdown().await;
+    }
+}
+
+/// As above, but S's dials to the members T lists, and X's dial to T,
+/// never end. S holds a listed path through X, so its first stream takes
+/// it before any dial, and X passes it to a member T lists, which it holds
+/// a link to, before it dials T: no deadline of a dial or of an attempt
+/// decides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
+    let [ks, kx, k1, k2, k3, kt] = keys();
+    let (s, t) = (ks.peer_id(), kt.peer_id());
+    forbid_direct(s, t);
+    for v in [k1.peer_id(), k2.peer_id(), k3.peer_id()] {
+        hang_direct(s, v);
+    }
+    hang_direct(kx.peer_id(), t);
+    set_hop_limit(t, 0);
+    let x = start(kx, None).await;
+    let v1 = start(k1, Some(&x.worker)).await;
+    let v2 = start(k2, Some(&x.worker)).await;
+    let v3 = start(k3, Some(&x.worker)).await;
+    let t = start(kt, Some(&v1.worker)).await;
+    let mut listed = [v1.worker.id(), v2.worker.id(), v3.worker.id()];
+    listed.sort_unstable();
+    let knows = |m: &Member| {
+        let mut via = m.worker.mesh().member_via(t.worker.id());
+        via.sort_unstable();
+        via == listed
+    };
+    until("x knows the three members t lists", async || knows(&x)).await;
+    let s = start(ks, Some(&x.worker)).await;
+    all_see(&[&s, &x, &v1, &v2, &v3, &t]).await;
+    assert!(knows(&s), "s does not know the three members t lists");
+    if let Some(early) = pooled(&s, &t) {
+        early.conn.close().await;
+        until("the early link is gone", async || {
+            pooled(&s, &t).is_none_or(|l| l.is_closed())
+        })
+        .await;
+    }
+
+    let got = whoami(&s, &t).await;
+    assert_eq!(got.ok(), Some(Value::Int(t.worker.id() as i64)));
+    let link = pooled(&s, &t).expect("a pooled link to t");
+    assert!(link.relayed && link.opened);
+    assert_eq!(link.via, Some(x.worker.id()));
+    // No attempt of S or X waited for a dial: none was cut, so neither
+    // marked the member it dialled.
+    let unlinked = s.worker.mesh().unlinked();
+    assert!(listed.iter().all(|v| !unlinked.contains(v)), "{unlinked:?}");
+    assert!(!x.worker.mesh().unlinked().contains(&t.worker.id()));
 
     for m in [t, v3, v2, v1, x, s] {
         m.worker.shutdown().await;

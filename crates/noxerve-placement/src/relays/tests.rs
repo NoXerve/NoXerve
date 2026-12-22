@@ -1,6 +1,8 @@
 //! The law of [`order`]: when a listed path exists, the first stream goes
-//! along one, within the bounds of an attempt. And a planted order, the
-//! one before it, that breaks it.
+//! along one, within the bounds of an attempt, whether a dial that cannot
+//! open fails at once or hangs. And two planted orders that break it: the
+//! one of three tries, and one that dials before it takes the paths it
+//! holds.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,12 +130,22 @@ struct Attempt {
     reached: bool,
 }
 
+/// What a dial to a member that cannot be linked to does.
+#[derive(Clone, Copy, Debug)]
+enum Dial {
+    /// It fails at once, and the attempt goes on.
+    Fails,
+    /// It never ends: the attempt ends with it, whatever its deadline.
+    Hangs,
+}
+
 /// The first of `candidates` that `me` can link to, within the dials left.
 fn next(
     g: &Graph,
     me: WorkerId,
     candidates: &mut impl Iterator<Item = Candidate>,
     dials: &mut usize,
+    dial: Dial,
 ) -> Option<WorkerId> {
     for c in candidates {
         if c.dial {
@@ -141,6 +153,9 @@ fn next(
                 continue;
             }
             *dials += 1;
+            if matches!(dial, Dial::Hangs) && !g.linked(me, c.worker) {
+                return None;
+            }
         }
         if g.linked(me, c.worker) {
             return Some(c.worker);
@@ -149,7 +164,7 @@ fn next(
     None
 }
 
-fn attempt(g: &Graph, order: Order, s: WorkerId, t: WorkerId) -> Attempt {
+fn attempt(g: &Graph, order: Order, s: WorkerId, t: WorkerId, dial: Dial) -> Attempt {
     let mut a = Attempt {
         opened: 0,
         dials: 0,
@@ -158,7 +173,7 @@ fn attempt(g: &Graph, order: Order, s: WorkerId, t: WorkerId) -> Attempt {
     };
     let mut candidates = order(g, s, t, &[], 2).into_iter();
     while a.opened < RELAY_TRIES {
-        let Some(x) = next(g, s, &mut candidates, &mut a.dials) else {
+        let Some(x) = next(g, s, &mut candidates, &mut a.dials, dial) else {
             break;
         };
         a.opened += 1;
@@ -169,7 +184,7 @@ fn attempt(g: &Graph, order: Order, s: WorkerId, t: WorkerId) -> Attempt {
             let mut tries = 0;
             let mut found = false;
             while tries < RELAY_TRIES {
-                let Some(d) = next(g, x, &mut second, &mut dials) else {
+                let Some(d) = next(g, x, &mut second, &mut dials, dial) else {
                     break;
                 };
                 tries += 1;
@@ -190,15 +205,21 @@ fn attempt(g: &Graph, order: Order, s: WorkerId, t: WorkerId) -> Attempt {
 }
 
 /// The law: whenever a listed path leads from `s` to `t`, the first stream
-/// reaches `t`; no attempt opens more than [`RELAY_TRIES`] streams or dials
-/// more than [`DIALS`] members.
+/// reaches `t`, also where every dial that cannot open hangs; no attempt
+/// opens more than [`RELAY_TRIES`] streams or dials more than [`DIALS`]
+/// members.
 fn holds(g: &Graph, order: Order) -> Result<(), String> {
+    holds_with(g, order, Dial::Fails)?;
+    holds_with(g, order, Dial::Hangs)
+}
+
+fn holds_with(g: &Graph, order: Order, dial: Dial) -> Result<(), String> {
     for &s in g.view.members() {
         for &t in g.view.members() {
             if s == t || g.linked(s, t) {
                 continue;
             }
-            let a = attempt(g, order, s, t);
+            let a = attempt(g, order, s, t, dial);
             if a.opened > RELAY_TRIES || a.dials > DIALS {
                 return Err(format!(
                     "{s} to {t}: {} streams, {} dials",
@@ -207,7 +228,7 @@ fn holds(g: &Graph, order: Order) -> Result<(), String> {
             }
             if g.listed_path(s, t) && !a.first {
                 return Err(format!(
-                    "{s} to {t}: a listed path, and the first stream misses it"
+                    "{s} to {t}: a listed path, and the first stream misses it where a dial {dial:?}"
                 ));
             }
         }
@@ -230,8 +251,13 @@ fn three_miss() -> (Graph, WorkerId, WorkerId) {
 fn the_first_stream_takes_a_listed_path_where_three_tries_missed() {
     let (g, s, t) = three_miss();
     assert!(g.listed_path(s, t));
-    let a = attempt(&g, by_order, s, t);
-    assert!(a.first, "the first stream did not reach {t}");
+    for dial in [Dial::Fails, Dial::Hangs] {
+        let a = attempt(&g, by_order, s, t, dial);
+        assert!(
+            a.first,
+            "the first stream did not reach {t} where a dial {dial:?}"
+        );
+    }
     holds(&g, by_order).unwrap();
 }
 
@@ -240,9 +266,45 @@ fn the_first_stream_takes_a_listed_path_where_three_tries_missed() {
 #[test]
 fn the_order_before_is_found() {
     let (g, s, t) = three_miss();
-    assert!(!attempt(&g, planted, s, t).reached);
+    assert!(!attempt(&g, planted, s, t, Dial::Fails).reached);
     let broken = holds(&g, planted).unwrap_err();
     assert!(broken.contains("misses"), "{broken}");
+}
+
+/// Planted: the members `to` lists that need a dial before the members
+/// this worker holds a link to that a listed link joins to them.
+fn dials_first(
+    g: &Graph,
+    me: WorkerId,
+    to: WorkerId,
+    exclude: &[WorkerId],
+    relays: u8,
+) -> Vec<Candidate> {
+    let mut ranked = by_order(g, me, to, exclude, relays);
+    let via = &g.via[&to];
+    let held = ranked
+        .iter()
+        .take_while(|c| !c.dial && via.contains(&c.worker))
+        .count();
+    let (listed, rest): (Vec<_>, Vec<_>) = ranked
+        .split_off(held)
+        .into_iter()
+        .partition(|c| c.dial && via.contains(&c.worker));
+    ranked.extend(listed);
+    ranked.extend(rest);
+    ranked
+}
+
+/// The planted order that dials first: where dials fail at once it still
+/// takes the listed path first, but a dial that hangs ends the attempt
+/// before it.
+#[test]
+fn the_order_that_dials_first_is_found() {
+    let (g, s, t) = three_miss();
+    assert!(attempt(&g, dials_first, s, t, Dial::Fails).first);
+    assert!(!attempt(&g, dials_first, s, t, Dial::Hangs).reached);
+    let broken = holds(&g, dials_first).unwrap_err();
+    assert!(broken.contains("Hangs"), "{broken}");
 }
 
 proptest! {
