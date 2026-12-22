@@ -1,12 +1,12 @@
 //! Members that crash and come back as starts that join, through workers
-//! that were admitted and are not in the group yet. Such a worker enters
-//! the group once the worker that admitted it answers its gossip, which a
-//! start that joins does not, so the two could wait for each other, also
-//! through others. It admits whoever asks, as a member does. The law:
-//! where no event is left, no worker waits to enter the group unless the
-//! worker that admitted it is down for good, or waits for ever itself as
-//! its setting says, since it reaches nobody that is in a group or may
-//! found one ([`World::waits`]).
+//! that were admitted and are not in the group yet. Such a worker is in
+//! limbo: it admits nobody, and enters the group only once the start that
+//! admitted it answers its gossip with the group's list, which no worker in
+//! limbo gives. Once that start is gone, it joins again, as the same start,
+//! through its own addresses, and answers those that ask it with that
+//! join's reports. The laws: no worker takes a list from one in limbo for
+//! the group's (no island, [`World::enters`]); and where no event is left,
+//! no worker waits in limbo ([`World::waits`]).
 
 use super::*;
 
@@ -28,6 +28,42 @@ impl World {
             }
             _ => true,
         }
+    }
+
+    /// Worker `i`, in limbo, takes the list of the worker that admitted it:
+    /// only one in the group has the group's.
+    pub(super) fn enters(&mut self, i: usize) -> Result<(), String> {
+        let Worker::Admitted(_, through) = self.workers[i] else {
+            unreachable!("only a worker in limbo enters");
+        };
+        if self.workers[through] != Worker::Member {
+            return Err(format!(
+                "an island: {i} takes the list of {through}, which is not in the group"
+            ));
+        }
+        self.workers[i] = Worker::Member;
+        Ok(())
+    }
+
+    /// The start that admitted worker `i`, in limbo, is gone: `i` joins
+    /// again as the same start, and answers those that wait on it with the
+    /// reports of that join, numbered past what it said before.
+    pub(super) fn orphaned(&mut self, s: &Setting, i: usize) -> Result<(), String> {
+        let Worker::Admitted(old, _) = &self.workers[i] else {
+            unreachable!("only a worker in limbo is orphaned");
+        };
+        let mut join = s.join(i, self.incarnations[i]);
+        join.report.number = old.report.number + 1;
+        self.workers[i] = Worker::Joining(join);
+        self.input(s, i, Input::Start)?;
+        let waiting: Vec<usize> = (self.links.iter())
+            .filter(|&(&(_, to), link)| to == i && matches!(link, Link::Open(_)))
+            .map(|(&(from, _), _)| from)
+            .collect();
+        for k in waiting {
+            self.input(s, i, Input::Asked(k as u64))?;
+        }
+        Ok(())
     }
 
     /// What worker `i` waits for, followed until a worker comes again or
@@ -71,126 +107,155 @@ impl World {
 
 /// Worker 1 is admitted by member 0, which may crash before 1 is in the
 /// group, and comes back as a start that asks 1 alone, with its state or
-/// without it, set to wait or to fail.
+/// without it, set to wait, to fail or to found.
 fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
     let mut settings = Vec::new();
-    for rising in [WAIT, FAIL] {
-        for amnesia in [false, true] {
-            for frames in [false, true] {
-                settings.push(Setting {
-                    addresses: vec![BTreeSet::from([1]), BTreeSet::from([0])],
-                    cut: BTreeSet::new(),
-                    founding: vec![MEMBER, WAIT],
-                    rule,
-                    attempts: 1,
-                    crashes: 0,
-                    raises: 0,
-                    falls: 1,
-                    lates: 0,
-                    limbo: true,
-                    rising,
-                    amnesia,
-                    frames,
-                });
-            }
+    for (rising, amnesia) in [(WAIT, false), (FAIL, true), (FOUND, false), (FOUND, true)] {
+        for frames in [false, true] {
+            settings.push(Setting {
+                addresses: vec![BTreeSet::from([1]), BTreeSet::from([0])],
+                cut: BTreeSet::new(),
+                founding: vec![MEMBER, WAIT],
+                rule,
+                attempts: 1,
+                crashes: 0,
+                raises: 0,
+                falls: 1,
+                lates: 0,
+                limbo: true,
+                rising,
+                amnesia,
+                frames,
+            });
         }
     }
     settings
 }
 
-/// Two members and a joining worker, each with any of the others'
-/// addresses, and at least one; both members may crash and come back as
-/// starts that join, set to wait, or set to fail and without their state.
-fn members_that_come_back(rule: Rule) -> Vec<Setting> {
-    let n = 3;
-    let subsets = |i: usize| -> Vec<BTreeSet<usize>> {
+/// Members and joining workers, `founding`, each with any of the others'
+/// addresses, none included, or with `one` address each; `falls` members
+/// may crash and come back as starts that join, set to wait, to found, or
+/// to fail and without their state. With one fall, a member survives that
+/// may never hear of the worker its fallen peer admitted.
+fn members_that_come_back(
+    founding: &[Option<Founding>],
+    one: bool,
+    falls: u32,
+    rule: Rule,
+) -> Vec<Setting> {
+    let n = founding.len();
+    let sets = |i: usize| -> Vec<BTreeSet<usize>> {
         (0..1usize << n)
             .map(|bits| (0..n).filter(|j| bits >> j & 1 == 1).collect())
-            .filter(|set: &BTreeSet<usize>| !set.is_empty() && !set.contains(&i))
+            .filter(|set: &BTreeSet<usize>| !set.contains(&i) && (!one || set.len() == 1))
             .collect()
     };
+    let mut graphs = vec![Vec::new()];
+    for i in 0..n {
+        graphs = (graphs.into_iter())
+            .flat_map(|g: Vec<BTreeSet<usize>>| {
+                sets(i)
+                    .into_iter()
+                    .map(move |set| [g.clone(), vec![set]].concat())
+            })
+            .collect();
+    }
     let mut settings = Vec::new();
-    for a in subsets(0) {
-        for b in subsets(1) {
-            for c in subsets(2) {
-                for (rising, amnesia) in [(WAIT, false), (FAIL, true)] {
-                    settings.push(Setting {
-                        addresses: vec![a.clone(), b.clone(), c.clone()],
-                        cut: BTreeSet::new(),
-                        founding: vec![MEMBER, MEMBER, WAIT],
-                        rule,
-                        attempts: 1,
-                        crashes: 0,
-                        raises: 0,
-                        falls: 2,
-                        lates: 0,
-                        limbo: true,
-                        rising,
-                        amnesia,
-                        frames: false,
-                    });
-                }
-            }
+    for addresses in graphs {
+        for (rising, amnesia) in [(WAIT, false), (FOUND, false), (FAIL, true)] {
+            settings.push(Setting {
+                addresses: addresses.clone(),
+                cut: BTreeSet::new(),
+                founding: founding.to_vec(),
+                rule,
+                attempts: 1,
+                crashes: 0,
+                raises: 0,
+                falls,
+                lates: 0,
+                limbo: true,
+                rising,
+                amnesia,
+                frames: false,
+            });
         }
     }
     settings
 }
 
-/// A worker that its member admitted, and that is not in the group yet,
-/// admits the later start of that member: neither waits for the other.
+/// Member 1 crashes and comes back through member 0, which admits it; the
+/// joining worker 2 asks 1 meanwhile, and 0 crashes and comes back through
+/// 2 alone.
+fn three_in_a_ring(rule: Rule) -> Vec<Setting> {
+    let all = members_that_come_back(&[MEMBER, MEMBER, WAIT], true, 2, rule);
+    let ring = [
+        BTreeSet::from([2]),
+        BTreeSet::from([0]),
+        BTreeSet::from([1]),
+    ];
+    all.into_iter().filter(|s| s.addresses == ring).collect()
+}
+
+/// A worker in limbo whose admitter crashed joins again, so that it and
+/// the later start of its admitter, set to found, end in one group; set to
+/// wait or fail, they wait or fail as their settings say.
 #[test]
-fn a_worker_admitted_by_a_member_that_crashed_admits_its_later_start() {
+fn a_worker_whose_admitter_crashed_before_it_entered_joins_again() {
     holds(&run(
         &admitter_comes_back(Rule::Closed),
         "the admitter comes back",
     ));
 }
 
-/// Members that crash and come back through any worker, admitted or not:
-/// no cycle of joining waits forms, in any order of events.
 #[test]
-fn members_that_come_back_as_starts_that_join_wait_in_no_cycle() {
-    holds(&run(
-        &members_that_come_back(Rule::Closed),
-        "members come back",
-    ));
-}
-
-/// Member 1 crashes and comes back through member 0, which admits it; the
-/// joining worker 2 asks 1 meanwhile, and 0 crashes and comes back through
-/// 2 alone. Were 1 to admit only the members its admission named, 0 would
-/// wait for 2, 2 for 1, and 1 for 0.
-fn three_in_a_ring(rule: Rule) -> Vec<Setting> {
-    let ring = members_that_come_back(rule).into_iter().filter(|s| {
-        s.addresses
-            == [
-                BTreeSet::from([2]),
-                BTreeSet::from([0]),
-                BTreeSet::from([1]),
-            ]
-            && s.rising == WAIT
-    });
-    ring.collect()
-}
-
-#[test]
-fn three_workers_that_would_wait_in_a_ring_join() {
+fn three_workers_that_would_wait_in_a_ring_end() {
     holds(&run(&three_in_a_ring(Rule::Closed), "three in a ring"));
 }
 
-/// The planted rules: a worker that answers whoever asks it that it is
-/// joining, until it is in the group, waits for the later start of the
-/// member that admitted it, and that start for it, directly or through
-/// others. One that admits that start alone still waits in the ring.
+/// Two members and a joining worker, any addresses, one member or both
+/// coming back; and chains and rings of four, each with one address. In
+/// limbo nobody admits, nobody takes a list for the group's from one in
+/// limbo, and nobody stays in limbo where no event is left. The sweeps of
+/// protocol.yml.
 #[test]
-fn a_worker_that_admits_nobody_before_it_enters_is_found() {
-    let cycle = |settings: Vec<Setting>, label: &str| {
+fn members_that_come_back_leave_no_island_and_nobody_in_limbo() {
+    if !full() {
+        return;
+    }
+    let (three, four) = ([MEMBER, MEMBER, WAIT], [MEMBER, MEMBER, WAIT, WAIT]);
+    for (founding, one, falls) in [
+        (&three[..], false, 1),
+        (&three[..], false, 2),
+        (&four[..], true, 2),
+    ] {
+        let label = format!("{founding:?}, one address {one}, {falls} falls");
+        holds(&run(
+            &members_that_come_back(founding, one, falls, Rule::Closed),
+            &label,
+        ));
+    }
+}
+
+/// The planted rules: a worker in limbo that waits for its admitter's
+/// start when that is gone, and the later start of that admitter, set to
+/// found, wait for each other for ever; one that admits whoever asks, and
+/// whose list they take for the group's, makes an island.
+#[test]
+fn a_worker_in_limbo_that_waits_for_ever_or_admits_is_found() {
+    let broken = |settings: Vec<Setting>, label: &str, law: &str| {
         let swept = run(&settings, label);
         let (_, broken) = swept.broken.first().expect("a broken law");
-        assert!(broken.contains("a cycle of joining waits"), "{broken}");
+        assert!(broken.contains(law), "{broken}");
     };
-    cycle(admitter_comes_back(Rule::Limbo), "Limbo");
-    cycle(three_in_a_ring(Rule::Limbo), "Limbo");
-    holds(&run(&admitter_comes_back(Rule::Admitter), "Admitter"));
-    cycle(three_in_a_ring(Rule::Admitter), "Admitter");
+    broken(
+        admitter_comes_back(Rule::Limbo),
+        "Limbo",
+        "a cycle of joining waits",
+    );
+    broken(
+        three_in_a_ring(Rule::Limbo),
+        "Limbo",
+        "a cycle of joining waits",
+    );
+    broken(admitter_comes_back(Rule::Island), "Island", "an island");
 }

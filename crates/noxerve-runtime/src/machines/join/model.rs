@@ -52,12 +52,12 @@ pub(crate) enum Rule {
     /// Planted: a worker counts an address that the start before asked,
     /// whose answer it waits for, as settled, as it counts any other.
     Unawaited,
-    /// Planted: a worker that is admitted, and not in the group yet,
-    /// answers each worker that asks it that it is joining.
+    /// Planted: a worker that is admitted, and not in the group yet, keeps
+    /// waiting for the start that admitted it when that start is gone.
     Limbo,
-    /// Planted: such a worker admits only a later start of the worker that
-    /// admitted it, and answers any other that it is joining.
-    Admitter,
+    /// Planted: such a worker admits whoever asks, and the workers it
+    /// admitted take its list for the group's.
+    Island,
 }
 
 impl Rule {
@@ -69,7 +69,7 @@ impl Rule {
             | Rule::Unwaited
             | Rule::Unawaited
             | Rule::Limbo
-            | Rule::Admitter => closed,
+            | Rule::Island => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -218,6 +218,9 @@ enum Event {
     Link(usize, usize),
     Paused(usize, usize),
     Enters(usize),
+    /// The start that admitted this worker, which is not in the group yet,
+    /// is gone: it joins again.
+    Orphaned(usize),
     Crash(usize),
     Restart(usize),
     /// The second worker, a member, comes to know the start of the first
@@ -239,7 +242,13 @@ impl Setting {
     fn join(&self, i: usize, incarnation: u64) -> Join {
         let config = Config {
             me: start(i as u64, incarnation),
-            founding: self.founding[i].or(self.rising).expect("a joining worker"),
+            // A member that comes back with no address starts a group, as
+            // a worker given none does.
+            founding: match (self.founding[i], self.addresses[i].is_empty()) {
+                (Some(founding), _) => founding,
+                (None, true) => Founding::Found,
+                (None, false) => self.rising.expect("a member that comes back joining"),
+            },
             attempts: self.attempts,
             rule: self.rule,
         };
@@ -325,16 +334,22 @@ impl World {
             .find(|&i| matches!(self.workers[i], Worker::Member | Worker::Admitted(..)))
     }
 
-    /// Whether worker `j` admits `i` as soon as it asks: it is a member,
-    /// or it is admitted and not in the group yet.
-    fn admits(&self, s: &Setting, i: usize, j: usize) -> bool {
+    /// Whether worker `j` admits a worker as soon as it asks: it is in the
+    /// group. One that is admitted, and not in it yet, does not.
+    fn admits(&self, s: &Setting, j: usize) -> bool {
         match &self.workers[j] {
             Worker::Member => true,
-            Worker::Admitted(_, through) => match s.rule {
-                Rule::Limbo => false,
-                Rule::Admitter => i == *through,
-                _ => true,
-            },
+            Worker::Admitted(..) => s.rule == Rule::Island,
+            _ => false,
+        }
+    }
+
+    /// Whether the start that worker `through` admitted a worker as is in
+    /// the group, and so answers its gossip with the group's list.
+    fn lists(&self, s: &Setting, through: usize) -> bool {
+        match self.workers[through] {
+            Worker::Member => true,
+            Worker::Admitted(..) => s.rule == Rule::Island,
             _ => false,
         }
     }
@@ -483,7 +498,7 @@ impl World {
         for (&(i, j), link) in &self.links {
             let moves = match link {
                 Link::Asked | Link::Closed => true,
-                Link::Open(frames) => !frames.is_empty() || self.admits(s, i, j),
+                Link::Open(frames) => !frames.is_empty() || self.admits(s, j),
             };
             // A request that reaches a joining worker commutes with every
             // other event, as the frames that wait on its link are
@@ -527,14 +542,13 @@ impl World {
         for (i, w) in self.workers.iter().enumerate() {
             match w {
                 Worker::Joining(_) if self.crashes > 0 => events.push(Event::Crash(i)),
-                // Once the worker that admitted it answers its gossip.
-                Worker::Admitted(_, through)
-                    if matches!(
-                        self.workers[*through],
-                        Worker::Member | Worker::Admitted(..)
-                    ) =>
-                {
+                // Once the worker that admitted it answers its gossip with
+                // the group's list; once that start is gone, it joins again.
+                Worker::Admitted(_, through) if self.lists(s, *through) => {
                     events.push(Event::Enters(i));
+                }
+                Worker::Admitted(..) if s.rule != Rule::Limbo => {
+                    events.push(Event::Orphaned(i));
                 }
                 Worker::Down => events.push(Event::Restart(i)),
                 Worker::Member if self.falls > 0 && s.founding[i].is_none() => {
@@ -553,10 +567,8 @@ impl World {
                 self.paused.remove(&(i, j));
                 self.input(s, i, Input::Paused(s.place(i, j)))
             }
-            Event::Enters(i) => {
-                self.workers[i] = Worker::Member;
-                Ok(())
-            }
+            Event::Enters(i) => self.enters(i),
+            Event::Orphaned(i) => self.orphaned(s, i),
             Event::Crash(i) => {
                 self.restarted |= i == 0;
                 self.crashes -= 1;
@@ -607,7 +619,7 @@ impl World {
             Event::Link(i, j) => {
                 let at = s.place(i, j);
                 let up = s.can_reach(i, j) && self.is_up(j);
-                let admits = self.admits(s, i, j);
+                let admits = self.admits(s, j);
                 let link = self.links.get_mut(&(i, j)).expect("a link");
                 match link {
                     Link::Asked if up && !admits => {
