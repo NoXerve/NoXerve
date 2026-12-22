@@ -219,12 +219,14 @@ pub trait Connection: Send + Sync {
     /// [`close`](Self::close) would wait.
     fn abort(&self);
 
-    /// 32 bytes that only the two ends of this connection can derive, from
-    /// its handshake and `label`: the TLS exporter (RFC 8446, section 7.5,
-    /// with an empty context) on the QUIC and relayed links, and on the
-    /// Unix-socket and shared-memory links a hash of the handshake's
-    /// challenges and keys (docs/protocol.md, sections 4.2.3, 4.3.6 and
-    /// 4.4.2). A value bound to it is good for this connection only.
+    /// 32 bytes of this connection, from its handshake and `label`: on the
+    /// QUIC and relayed links the TLS exporter (RFC 8446, section 7.5, with
+    /// an empty context), which only the two ends can derive; on the
+    /// Unix-socket and shared-memory links a hash of the handshake's fresh
+    /// challenges and keys, which is new for every connection but which a
+    /// process that reads the traffic can derive as well (docs/protocol.md,
+    /// sections 4.2.3, 4.3.6 and 4.4.2). A value bound to it is good for
+    /// this connection only.
     fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError>;
 
     /// The operating-system identity of the process at the other end, as

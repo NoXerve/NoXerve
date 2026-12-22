@@ -718,9 +718,15 @@ impl Mesh {
                     };
                     // Pooled at the peer's hello.
                     let link = self.adopt_with(conn, hop.opened, Some(hop));
-                    match self.greeted(&link, deadline).await {
-                        Ok(()) => return Ok(link),
-                        Err(f) => answered = Some(f),
+                    match self.driver.within(deadline, self.greeted(&link)).await {
+                        Ok(Ok(())) => return Ok(link),
+                        Ok(Err(f)) => answered = Some(f),
+                        Err(_) => {
+                            link.conn.abort();
+                            let f =
+                                Failure::new(FailureKind::Timeout, "the peer did not say hello");
+                            answered = Some(f);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1161,6 +1167,8 @@ impl Mesh {
                     opened: false,
                 };
                 let _ = self.adopt_with(conn, hop.opened, Some(hop));
+                #[cfg(test)]
+                super::greet::RELAYED.lock().unwrap().push((to, from));
             }
             return;
         }
@@ -1523,6 +1531,8 @@ mod tests {
 
     use super::*;
     use crate::{Functions, Law, Reply, Worker};
+
+    mod admission;
 
     /// How many times each worker ran each counted function.
     #[derive(Default)]

@@ -62,6 +62,54 @@ def _shared_secret(secret: bytes | None) -> bytes | None:
     return secret
 
 
+def _varint(data: bytes, pos: int) -> tuple[int, int] | None:
+    value, shift = 0, 0
+    while pos < len(data) and shift < 64:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+    return None
+
+
+def _is_credential(data: bytes) -> bool:
+    """Whether `data` has the form of an admission credential (section 14):
+    a Biscuit token, whose top-level fields are an optional root key id
+    (1), the authority block (2), more blocks (3) and the proof (4). Only
+    the form: the worker checks the rest."""
+    pos, numbers = 0, []
+    while pos < len(data):
+        tag = _varint(data, pos)
+        if tag is None:
+            return False
+        (key, pos), number = tag, tag[0] >> 3
+        if (number, key & 7) == (1, 0):
+            read = _varint(data, pos)
+        elif number in (2, 3, 4) and key & 7 == 2:
+            read = _varint(data, pos)
+            if read is not None:
+                read = (0, read[1] + read[0])
+        else:
+            return False
+        if read is None or read[1] > len(data):
+            return False
+        pos = read[1]
+        numbers.append(number)
+    return numbers.count(1) <= 1 and numbers.count(2) == 1 and numbers.count(4) == 1
+
+
+def _admission_credential(credential: bytes) -> bytes:
+    credential = bytes(credential)
+    if credential and not _is_credential(credential):
+        raise ValueError(
+            "the credential is no admission credential: a shared secret goes in `secret`, "
+            "and never in a hello"
+        )
+    return credential
+
+
 @dataclass(frozen=True)
 class Callable:
     """A callable that a worker lent to this client, valid while the connection is open."""
@@ -158,6 +206,7 @@ class Client:
     ):
         self._link = link
         self._secret = _shared_secret(secret)
+        credential = _admission_credential(credential)
         self._lock = threading.Lock()
         # Held while a call frame is numbered and sent, so that the worker
         # reads a credential's bytes before any call that names its number.
@@ -217,6 +266,9 @@ class Client:
         Raises :class:`~noxerve.errors.Refused` if the worker does not admit
         this client.
         """
+        # Nothing goes out with a credential or secret that cannot be used.
+        _admission_credential(credential)
+        _shared_secret(secret)
         if key is None:
             key = PeerKey.load_or_create(key_file) if key_file is not None else PeerKey.generate()
         link = UnixLink.connect(path, key, peer, timeout)

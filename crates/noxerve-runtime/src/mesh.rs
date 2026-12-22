@@ -65,7 +65,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
-use crate::driver::{DIAL_TICKS, Deadline, DialError, Driver, Moment};
+use crate::driver::{Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::incarnation::KnownStarts;
@@ -993,9 +993,9 @@ impl Mesh {
     /// kernel-mode worker calls.
     ///
     /// A link is open once the peer's hello has come: what a frame carries
-    /// depends on who the peer is. The ticks a dial may take count for the
-    /// hello too, so a peer that takes the connection and stays silent is
-    /// one that did not answer.
+    /// depends on who the peer is. A peer that takes the connection and
+    /// says nothing for a whole round of membership after this worker's
+    /// hello went out is one that did not answer.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
         let gate = self
@@ -1039,8 +1039,7 @@ impl Mesh {
         };
         let link = self.adopt(conn);
         link.dialed.set(addr.to_string()).ok();
-        let limit = self.driver.after(DIAL_TICKS);
-        if let Err(f) = self.greeted(&link, limit).await {
+        if let Err(f) = self.greeted(&link).await {
             self.step_links(links::Input::Failed(addr.into()));
             return Err(Failure::new(f.kind, format!("{addr}: {}", f.message)));
         }
@@ -1053,22 +1052,22 @@ impl Mesh {
         Ok(link)
     }
 
-    /// Waits until the peer of `link`, which this worker opened, has said
-    /// hello and is admitted. A link that closes first, or whose peer says
-    /// nothing until `limit`, fails, and is closed.
-    async fn greeted(&self, link: &Arc<Link>, limit: Deadline) -> Result<(), Failure> {
+    /// Waits until the peer of `link`, which this worker opened, has said hello and is admitted.
+    /// A link that closes first, or writes no frame for a whole round of membership, fails.
+    async fn greeted(&self, link: &Arc<Link>) -> Result<(), Failure> {
         let mut greeted = link.greeted.subscribe();
-        let failure = match self
-            .driver
-            .within(limit, greeted.wait_for(Option::is_some))
-            .await
-        {
-            Ok(Ok(answer)) if *answer == Some(true) => return Ok(()),
-            Ok(_) => Failure::new(
-                FailureKind::Unavailable,
-                "the link closed before the peer was admitted",
-            ),
-            Err(_) => Failure::new(FailureKind::Timeout, "the peer did not say hello"),
+        let rounds = self.leaving.rounds.subscribe();
+        let failure = tokio::select! {
+            answer = greeted.wait_for(Option::is_some) => match answer {
+                Ok(answer) if *answer == Some(true) => return Ok(()),
+                _ => Failure::new(
+                    FailureKind::Unavailable,
+                    "the link closed before the peer was admitted",
+                ),
+            },
+            () = link.stalls(rounds) => {
+                Failure::new(FailureKind::Timeout, "the peer did not say hello")
+            }
         };
         link.conn.abort();
         Err(failure)

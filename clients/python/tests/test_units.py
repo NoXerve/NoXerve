@@ -225,3 +225,21 @@ def datatype_dumps(frame) -> bytes:
     from noxerve import datatype
 
     return datatype.dumps(frame)
+
+
+def test_a_credential_that_is_no_admission_credential_is_refused():
+    import json
+    import pathlib
+
+    from noxerve.client import Client, _is_credential
+
+    vectors = pathlib.Path(__file__).parents[3] / "spec" / "vectors" / "credentials.json"
+    for made in json.loads(vectors.read_text())["credentials"]:
+        well_formed = made["name"] != "garbage"
+        assert _is_credential(bytes.fromhex(made["bytes"])) == well_formed, made["name"]
+    for raw in (b"the secret this group shares", bytes(range(32)), b"\x12\x05abc"):
+        assert not _is_credential(raw)
+        with pytest.raises(ValueError):
+            Client(_ProvingLink(), credential=raw)
+        with pytest.raises(ValueError):
+            Client.connect_unix("/nonexistent/socket", credential=raw)

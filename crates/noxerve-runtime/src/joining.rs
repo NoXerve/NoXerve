@@ -23,9 +23,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use bytes::Bytes;
-use noxerve_net::{Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId};
+use noxerve_net::{Connection, LinkAddr, LinkError, Listener, PeerId};
 use noxerve_placement::WorkerId;
 use tokio::sync::{mpsc, oneshot};
 
@@ -39,9 +38,15 @@ use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
 use crate::worker::{Admit, Decision, Founding, JoinError, Presented, Role, WorkerError};
 
+mod replayed;
+use replayed::Replayed;
+
 /// The frames that may wait for one worker that asked before its link is
 /// closed: it reads nothing.
 const UNREAD: usize = 64;
+
+/// Why a hello whose credential is no admission credential is refused.
+pub(crate) const NO_CREDENTIAL: &str = "the credential is no admission credential";
 
 /// What a worker checks a hello by.
 pub(crate) struct Gate<'a> {
@@ -90,6 +95,13 @@ impl Gate<'_> {
             }
             _ => None,
         };
+        // A hello carries an admission credential or none: other bytes,
+        // such as a secret sent by mistake, are refused unread.
+        let unparsed = !hello.credential.is_empty()
+            && noxerve_credential::Credential::from_bytes(&hello.credential).is_err();
+        if unparsed {
+            return (member, Decision::Deny(NO_CREDENTIAL.into()));
+        }
         let decision = (self.admit)(&Presented {
             peer,
             worker,
@@ -931,58 +943,16 @@ async fn next_answer(
                 return Err("this worker does not admit the one that answered".into());
             }
             Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted)),
+            // Only a member this worker admitted knows its later starts:
+            // whoever else answers at the address cannot move its state.
+            Frame::Refused(refused)
+                if refused.reason == RefusedReason::Superseded && from.is_none() =>
+            {
+                return Err("one it does not admit says it was passed".into());
+            }
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
             _ => {}
         }
-    }
-}
-
-/// A link the door took in: the frames it carried come again first.
-struct Replayed {
-    conn: Arc<dyn Connection>,
-    seen: Mutex<VecDeque<Bytes>>,
-    /// The door's writer, until it has sent what the door gave it.
-    unsent: tokio::sync::Mutex<Option<Running<()>>>,
-}
-
-#[async_trait]
-impl Connection for Replayed {
-    fn peer_id(&self) -> PeerId {
-        self.conn.peer_id()
-    }
-
-    async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
-        let mut unsent = self.unsent.lock().await;
-        if let Some(writer) = unsent.as_mut() {
-            writer.ended().await;
-            *unsent = None;
-        }
-        drop(unsent);
-        self.conn.send(frame).await
-    }
-
-    async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
-        let seen = self.seen.lock().expect("seen lock").pop_front();
-        match seen {
-            Some(frame) => Ok(Some(frame)),
-            None => self.conn.recv().await,
-        }
-    }
-
-    async fn close(&self) {
-        self.conn.close().await;
-    }
-
-    fn abort(&self) {
-        self.conn.abort();
-    }
-
-    fn local_peer(&self) -> Option<LocalPeer> {
-        self.conn.local_peer()
-    }
-
-    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
-        self.conn.export(label)
     }
 }
 

@@ -126,7 +126,9 @@ impl SharedSecret {
 
 /// What a proof signs: `E || R || P`.
 fn message(exporter: &[u8; 32], side: Side, prover: &PeerId) -> Vec<u8> {
-    [&exporter[..], side.label(), &prover.0[..]].concat()
+    let side = side.label();
+    let prover = &prover.0[..];
+    [&exporter[..], side, prover].concat()
 }
 
 impl std::fmt::Debug for SharedSecret {

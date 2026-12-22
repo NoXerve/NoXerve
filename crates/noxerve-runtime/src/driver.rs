@@ -35,8 +35,8 @@ use crate::storage::{Files, Storage};
 /// A future the driver's interfaces give.
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The ticks of the pacer that opening a connection may take before the
-/// attempt fails (3 s at the pace), and then again its peer's hello.
+/// The ticks of the pacer that opening a link may take before the attempt
+/// fails (3 s at the pace).
 pub(crate) const DIAL_TICKS: u64 = 300;
 
 /// The clock the pacer reads, the stable storage, and the randomness for

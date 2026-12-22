@@ -17,6 +17,15 @@ use crate::secret::Side;
 use crate::wire::{self, Frame, Hello};
 use crate::worker::Detail;
 
+/// Each hello a mesh sent on a link it accepted, and each link it accepted
+/// through a relay, as (this worker, the peer), to test what a peer learns.
+#[cfg(test)]
+pub(crate) static GREETED: Seen = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) static RELAYED: Seen = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+type Seen = std::sync::Mutex<Vec<(noxerve_net::PeerId, noxerve_net::PeerId)>>;
+
 impl Mesh {
     /// Sends this worker's hello on `link`, or closes the link if the
     /// proof for it cannot be made.
@@ -40,6 +49,11 @@ impl Mesh {
                     return;
                 }
             }
+        }
+        #[cfg(test)]
+        if !link.opened {
+            let seen = (self.key.peer_id(), link.peer);
+            GREETED.lock().expect("greeted lock").push(seen);
         }
         let _ = link.post(&Frame::Hello(hello));
     }

@@ -1,7 +1,9 @@
 //! Admission by a shared secret over real QUIC links: the side that
 //! accepts a link says nothing about itself before it has admitted the
-//! peer, the secret never crosses a link, and a proof of it is good on its
-//! own connection only.
+//! peer, also while it joins, the secret never crosses a link, and a proof
+//! of it is good on its own connection, and for its own side, only. A
+//! hello carries an admission credential or none, and only a worker that
+//! was admitted can say that a later start passed this one.
 
 // The tests act as programs do: they wait on the clock.
 #![allow(clippy::disallowed_methods)]
@@ -12,11 +14,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use noxerve_runtime::client::{Client, ClientError, Connect};
-use noxerve_runtime::net::{Connection, Link, LinkError, QuicLink};
-use noxerve_runtime::wire::{self, Frame, Hello};
+use noxerve_runtime::net::{Connection, Link, LinkError, Listener, QuicLink};
+use noxerve_runtime::wire::{self, Frame, Hello, Refused};
 use noxerve_runtime::{
-    Functions, PROOF_LABEL, PeerId, PeerKey, RefusedReason, Reply, SharedSecret, Side, Value,
-    Worker,
+    Founding, Functions, PROOF_LABEL, PeerId, PeerKey, RefusedReason, Reply, SharedSecret, Side,
+    Value, Worker, WorkerBuilder,
 };
 
 const SERVICE: &str = "org.example.proofs";
@@ -30,15 +32,50 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
         .expect("timed out")
 }
 
-async fn worker() -> Worker {
+fn builder() -> WorkerBuilder {
     Worker::builder(SERVICE)
-        .listen("quic://127.0.0.1:0")
         .admit_shared_secret(SharedSecret::new(SECRET).unwrap())
         .detail("name", NAME)
         .functions(Functions::new().add("p.ping", |_| async { Ok(Reply::new(Value::Null)) }))
+}
+
+async fn worker() -> Worker {
+    builder()
+        .listen("quic://127.0.0.1:0")
         .start()
         .await
         .unwrap()
+}
+
+/// A QUIC listener with `key`, and its address.
+async fn listener(key: &PeerKey) -> (Box<dyn Listener>, String) {
+    let link = QuicLink::new(key).unwrap();
+    let listener = link.listen(&"quic://127.0.0.1:0".parse().unwrap()).await;
+    let listener = listener.unwrap();
+    let at = listener.local_addr().to_string();
+    (listener, at)
+}
+
+/// The next frame on `conn`.
+async fn next(conn: &dyn Connection) -> Frame {
+    wire::decode(&within(conn.recv()).await.unwrap().unwrap()).unwrap()
+}
+
+/// Asserts that a peer that sent `first` on `conn` gets a refusal for
+/// `denied` and nothing else, and nothing of the worker.
+async fn refused_alone(conn: &dyn Connection, first: &Frame) {
+    send(conn, first).await;
+    let frames = rest(conn).await;
+    let decoded: Vec<Frame> = frames.iter().map(|b| wire::decode(b).unwrap()).collect();
+    assert!(
+        matches!(&decoded[..], [Frame::Refused(r)] if r.reason == RefusedReason::Denied),
+        "a peer that is not admitted received {decoded:?}"
+    );
+    for bytes in &frames {
+        for told in [SECRET, SERVICE.as_bytes(), NAME.as_bytes()] {
+            assert!(!contains(bytes, told), "the refusal tells {told:?}");
+        }
+    }
 }
 
 /// A QUIC connection to `worker` as the peer of `key`.
@@ -105,7 +142,10 @@ impl Connection for Tapped {
 
 /// A client that holds the secret, over a connection whose frames are
 /// kept: its hello, as sent.
-async fn honest_client(worker: &Worker, key: &Arc<PeerKey>) -> (Client, Bytes) {
+async fn honest_client(
+    worker: &Worker,
+    key: &Arc<PeerKey>,
+) -> (Result<Client, ClientError>, Bytes) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let conn = Tapped {
         conn: dial(worker, key).await,
@@ -116,9 +156,7 @@ async fn honest_client(worker: &Worker, key: &Arc<PeerKey>) -> (Client, Bytes) {
         secret: Some(SharedSecret::new(SECRET).unwrap()),
         ..Connect::default()
     };
-    let client = within(Client::with(Box::new(conn), &options))
-        .await
-        .unwrap();
+    let client = within(Client::with(Box::new(conn), &options)).await;
     let first = sent.lock().unwrap()[0].clone();
     (client, first)
 }
@@ -137,20 +175,93 @@ async fn a_peer_that_is_not_admitted_learns_nothing_of_the_worker() {
     as_worker.incarnation = Some(1);
     for first in [hello(Vec::new()), Frame::Hello(as_worker)] {
         let conn = dial(&w, &PeerKey::generate().unwrap()).await;
-        send(&*conn, &first).await;
-        let frames = rest(&*conn).await;
-        let decoded: Vec<Frame> = frames.iter().map(|b| wire::decode(b).unwrap()).collect();
-        assert!(
-            matches!(&decoded[..], [Frame::Refused(r)] if r.reason == RefusedReason::Denied),
-            "a peer that is not admitted received {decoded:?}"
-        );
-        for bytes in &frames {
-            for told in [SECRET, SERVICE.as_bytes(), NAME.as_bytes()] {
-                assert!(!contains(bytes, told), "the refusal tells {told:?}");
-            }
-        }
+        refused_alone(&*conn, &first).await;
     }
     w.shutdown().await;
+}
+
+/// While a worker joins, the door it listens at tells a peer it does not
+/// admit nothing either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_is_not_admitted_learns_nothing_of_a_joining_worker() {
+    // It asks a worker that never answers, and so waits at its door.
+    let (_silent, at) = listener(&PeerKey::generate().unwrap()).await;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let door = format!("quic://{}", socket.local_addr().unwrap());
+    let joining = builder().listen_socket(socket).join(at);
+    let joining = tokio::spawn(joining.founding(Founding::Wait).start());
+    let key = PeerKey::generate().unwrap();
+    let conn = within(
+        QuicLink::new(&key)
+            .unwrap()
+            .connect(&door.parse().unwrap(), None),
+    )
+    .await;
+    refused_alone(&*conn.unwrap(), &hello(vec![7; 32])).await;
+    joining.abort();
+}
+
+/// A hello whose credential is no admission credential, such as a secret
+/// sent by mistake, is refused, also with a good proof; and a client does
+/// not send one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_that_is_no_admission_credential_is_refused() {
+    let w = worker().await;
+    let key = PeerKey::generate().unwrap();
+    let conn = dial(&w, &key).await;
+    let exported = conn.export(PROOF_LABEL).unwrap();
+    let secret = SharedSecret::new(SECRET).unwrap();
+    let proof = secret.proof(&exported, Side::Opened, &key.peer_id());
+    let Frame::Hello(mut raw) = hello(proof.to_vec()) else {
+        unreachable!()
+    };
+    raw.credential = b"a raw secret where a credential goes".to_vec();
+    refused_alone(&*conn, &Frame::Hello(raw)).await;
+
+    let options = Connect {
+        credential: b"a raw secret where a credential goes".to_vec(),
+        ..Connect::default()
+    };
+    let refused = Client::connect(&w.addrs()[0], &options).await.err();
+    assert!(
+        matches!(refused, Some(ClientError::Invalid(_))),
+        "{refused:?}"
+    );
+    w.shutdown().await;
+}
+
+/// Whoever answers at an address a worker joins through, without being a
+/// worker it admits, cannot make it take a later start and set its state
+/// aside by saying that a later one passed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_admitted_worker_can_say_that_a_later_start_passed_this_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, data) = (dir.path().join("key"), dir.path().join("data"));
+    let start = || builder().key_file(&key).data_dir(&data);
+    start().start().await.unwrap().shutdown().await;
+
+    let (listener, at) = listener(&PeerKey::generate().unwrap()).await;
+    let joining = tokio::spawn(start().join(at).founding(Founding::Wait).start());
+    let conn = within(listener.accept()).await.unwrap();
+    let Frame::Hello(first) = next(&*conn).await else {
+        panic!("the worker's first frame is no hello");
+    };
+    let started = first.incarnation.expect("a worker's hello names its start");
+    let later = Frame::Refused(Refused {
+        id: 0,
+        reason: RefusedReason::Superseded,
+        message: "a later start is known".into(),
+        incarnation: Some(started + (1 << 32)),
+    });
+    send(&*conn, &later).await;
+    // It asks again, as the same start, and kept its state.
+    let again = within(listener.accept()).await.unwrap();
+    let Frame::Hello(second) = next(&*again).await else {
+        panic!("the worker's first frame is no hello");
+    };
+    assert_eq!(second.incarnation, Some(started), "it took a later start");
+    assert!(!data.join("passed").exists(), "it set its state aside");
+    joining.abort();
 }
 
 /// Neither the client's hello nor the worker's carries the secret, and
@@ -159,11 +270,12 @@ async fn a_peer_that_is_not_admitted_learns_nothing_of_the_worker() {
 async fn the_secret_never_crosses_the_link() {
     let w = worker().await;
     let key = Arc::new(PeerKey::generate().unwrap());
-    let (mut client, mine) = honest_client(&w, &key).await;
+    let (client, mine) = honest_client(&w, &key).await;
     assert!(
         !contains(&mine, SECRET),
         "the client's hello carries the secret"
     );
+    let mut client = client.unwrap();
     let Frame::Hello(sent) = wire::decode(&mine).unwrap() else {
         panic!("the client's first frame is no hello");
     };
@@ -214,6 +326,44 @@ async fn a_proof_replayed_on_another_connection_is_refused() {
         "a replayed proof got {decoded:?}"
     );
     w.shutdown().await;
+}
+
+/// A proof sent back to its sender as the other side's proves nothing, even
+/// from the same peer key: a listener that answers a client with the
+/// client's own proof is not taken for a worker that holds the secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_sent_back_as_the_other_side_is_refused() {
+    let key = Arc::new(PeerKey::generate().unwrap());
+    let (listener, at) = listener(&key).await;
+    let mirror = tokio::spawn(async move {
+        let conn = within(listener.accept()).await.unwrap();
+        let Frame::Hello(theirs) = next(&*conn).await else {
+            panic!("the client's first frame is no hello");
+        };
+        let back = Hello {
+            service: Some(SERVICE.into()),
+            proof: theirs.proof,
+            ..Hello::client()
+        };
+        send(&*conn, &Frame::Hello(back)).await;
+        rest(&*conn).await;
+    });
+    let conn = QuicLink::new(&key).unwrap();
+    let conn = within(conn.connect(&at.parse().unwrap(), None))
+        .await
+        .unwrap();
+    let options = Connect {
+        key: Some(key.clone()),
+        secret: Some(SharedSecret::new(SECRET).unwrap()),
+        ..Connect::default()
+    };
+    let taken = within(Client::with(conn, &options)).await;
+    assert!(
+        matches!(taken, Err(ClientError::Protocol(_))),
+        "a reflected proof is taken: {:?}",
+        taken.err()
+    );
+    mirror.abort();
 }
 
 /// A client with another secret is refused.
