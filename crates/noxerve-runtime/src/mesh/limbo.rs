@@ -167,11 +167,16 @@ impl Task {
                 }
                 // Without a word, this address is asked again on a later
                 // round.
-                let Answer::Gone = answer else {
+                let Answer::Gone(later) = answer else {
                     self.turns.ended(at);
                     return;
                 };
                 self.watches.clear();
+                // A later start is known: as on hearing of it.
+                if let Some(later) = later {
+                    let _ = mesh.hear(start.worker, later);
+                    return;
+                }
                 let kept = self.config.addrs.iter().position(|a| *a == self.admitter.0);
                 join::Input::Again(kept)
             }
@@ -180,11 +185,10 @@ impl Task {
     }
 
     /// Watches the start that admitted this worker through each address it
-    /// joins through but that start's, in turns.
+    /// joins through, that start's own among them, where a later start of
+    /// that worker answers, in turns.
     fn watch_anew(&mut self, mesh: &Arc<Mesh>) {
-        let addrs = self.config.addrs.iter().enumerate();
-        let others = addrs.filter(|(_, addr)| **addr != self.admitter.0);
-        self.turns = Turns::new(others.map(|(at, _)| at).collect::<Vec<_>>());
+        self.turns = Turns::new(0..self.config.addrs.len());
         self.watches.clear();
         self.watch(mesh);
     }
@@ -206,6 +210,12 @@ impl Task {
             return;
         };
         for at in self.turns.ask() {
+            // While a link to the worker that admitted this one is open, its
+            // address waits for a later round.
+            if self.config.addrs[at] == self.admitter.0 && mesh.links_to(start.worker) {
+                self.turns.ended(at);
+                continue;
+            }
             let (config, heard) = (self.config.clone(), self.heard.clone());
             let addr = self.config.addrs[at].clone();
             let watch = mesh.driver.run(async move {
@@ -275,7 +285,7 @@ impl Task {
             },
             Answer::None(why) => join::Input::Unanswered(at, why),
             Answer::Late => join::Input::Late(at),
-            Answer::Gone => join::Input::Unanswered(at, "no answer to a join".into()),
+            Answer::Gone(_) => join::Input::Unanswered(at, "no answer to a join".into()),
         })
     }
 
@@ -397,6 +407,12 @@ impl Task {
 }
 
 impl Mesh {
+    /// Whether a link to `worker` is open.
+    fn links_to(&self, worker: WorkerId) -> bool {
+        let pool = self.pool.lock().expect("pool lock");
+        pool.get(&worker).is_some_and(|l| !l.is_closed())
+    }
+
     /// The members the answer that admitted this worker named: its first
     /// view is complete once it holds those still alive.
     fn relist(&self, listed: Option<Vec<WorkerId>>) {

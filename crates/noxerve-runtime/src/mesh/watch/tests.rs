@@ -199,3 +199,32 @@ async fn an_event_about_a_worker_nobody_watches_visits_no_watch() {
     assert_eq!(mesh.watches.lock().unwrap().len(), 0);
     mesh.leave().await;
 }
+
+/// A worker asked to watch its own start, which runs, refuses the watch,
+/// and the link it came on does not take the place of the asker's own;
+/// asked to watch a start of its own that it ties with, it says nothing
+/// either: neither is shown to come after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_says_nothing_of_itself_or_of_one_it_ties_with() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let (asker, tx) = link_from(&mesh, peer, 1);
+    tx.send(watch(1, mesh.me, mesh.incarnation)).unwrap();
+    let (other, more) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    more.send(watch(2, mesh.me, mesh.incarnation ^ 2)).unwrap();
+    until("the watch on itself is refused", || {
+        let sent = asker.sent.lock().unwrap();
+        sent.iter()
+            .any(|f| matches!(f, Frame::Refused(r) if r.id == 1))
+    })
+    .await;
+    until("the watch on a start it ties with is kept", || {
+        mesh.watches.lock().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(gone(&other.sent), []);
+    let pooled = mesh.pool.lock().unwrap().values().any(|l| l.peer == peer);
+    assert!(!pooled);
+    mesh.leave().await;
+}

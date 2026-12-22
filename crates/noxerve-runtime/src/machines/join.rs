@@ -75,11 +75,13 @@ pub(crate) enum Input {
         /// Whether the reason is `denied`.
         denied: bool,
     },
-    /// The worker at this address knows a later start of this worker, which
-    /// goes on as a start after that.
+    /// The worker at this address knows a later start of this worker, or,
+    /// with no address, a worker that watches an earlier start of this
+    /// worker named one this start does not pass: this worker goes on as a
+    /// start after that.
     Raised {
-        /// The address.
-        at: usize,
+        /// The address, if one refused.
+        at: Option<usize>,
         /// The incarnation of the new start.
         incarnation: u64,
     },
@@ -376,11 +378,12 @@ impl Join {
         out.push(Output::Pause(i));
     }
 
-    /// Goes on as the start `incarnation`, which the worker at this address
-    /// admits. Nothing said to the start before counts for this one, and as
+    /// Goes on as the start `incarnation`, which the worker at this address,
+    /// if any, admits. Nothing said to the start before counts for this one,
+    /// and as
     /// it depends on no start yet, neither end of a link keeps a report of
     /// the one before.
-    fn raise(&mut self, at: usize, incarnation: u64, out: &mut Vec<Output>) {
+    fn raise(&mut self, at: Option<usize>, incarnation: u64, out: &mut Vec<Output>) {
         let me = Start {
             incarnation,
             ..self.config.me
@@ -396,9 +399,11 @@ impl Join {
         #[cfg(test)]
         let asked = asked && self.config.rule != model::Rule::Unasked;
         // That one asked to be asked again, and is a member.
-        let a = &mut self.addresses[at];
-        (a.at, a.failed, a.refused, a.earlier) = (At::Ready, 0, false, false);
-        self.queue.push_front(at);
+        if let Some(at) = at {
+            let a = &mut self.addresses[at];
+            (a.at, a.failed, a.refused, a.earlier) = (At::Ready, 0, false, false);
+            self.queue.push_front(at);
+        }
         for i in 0..self.addresses.len() {
             match self.addresses[i].at {
                 // Its answer may name a still later start: it is waited for.
@@ -427,7 +432,9 @@ impl Join {
     fn answered_earlier(&mut self, input: &Input, out: &mut Vec<Output>) -> bool {
         let i = match input {
             Input::Admitted(i) | Input::Unanswered(i, _) | Input::Late(i) => *i,
-            Input::Refused { at, .. } | Input::Raised { at, .. } | Input::Joining { at, .. } => *at,
+            Input::Refused { at, .. }
+            | Input::Raised { at: Some(at), .. }
+            | Input::Joining { at, .. } => *at,
             _ => return false,
         };
         if !self
@@ -609,7 +616,7 @@ impl Machine for Join {
                 self.addresses[at].why = "refused".into();
                 self.pause(at, out);
             }
-            Input::Raised { at, incarnation } if self.awaits(at) => {
+            Input::Raised { at, incarnation } if at.is_none_or(|at| self.awaits(at)) => {
                 self.raise(at, incarnation, out);
             }
             Input::Stopped => self.end = Some(End::Failed),

@@ -207,7 +207,7 @@ fn beyond_the_bound_a_worker_reports_that_anyone_may_admit_it() {
 #[test]
 fn an_admission_after_a_raise_waits_for_the_requests_made_before() {
     let raised = |at, count: u64| Input::Raised {
-        at,
+        at: Some(at),
         incarnation: count << 32,
     };
     let joined = |out: &[Output]| out.iter().any(|o| matches!(o, Output::Joined(_)));
@@ -274,7 +274,7 @@ fn a_join_with_an_admission_in_hand_does_not_end_otherwise() {
         out.extend(step(&mut join, Input::Paused(c)));
         // A knows a later start, and then goes down.
         let raised = Input::Raised {
-            at: a,
+            at: Some(a),
             incarnation: 2 << 32,
         };
         out.extend(step(&mut join, raised));

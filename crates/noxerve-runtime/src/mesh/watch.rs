@@ -110,6 +110,22 @@ impl Mesh {
             let why = "it is not of this worker's group".to_string();
             return self.refuse(link, watch.id, RefusedReason::Denied, why);
         }
+        // The start watched is this one, which runs: the link serves no
+        // other purpose, and does not take the place of the asker's own.
+        if watch.start.worker == self.me && watch.start.incarnation == self.incarnation {
+            let mut pool = self.pool.lock().expect("pool lock");
+            if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
+                pool.remove(&link.worker);
+            }
+            drop(pool);
+            let why = "this worker is that start, and runs".to_string();
+            return self.refuse(link, watch.id, RefusedReason::Unknown, why);
+        }
+        // A later start of the worker watched says so at once.
+        if let Some(gone) = joining::successor(self.me, self.incarnation, &watch) {
+            let _ = link.post(&Frame::StartGone(gone));
+            return;
+        }
         let kept = (link.worker, link.clone(), watch.id);
         let mut watches = self.watches.lock().expect("watches lock");
         watches.insert(watch.start, kept);

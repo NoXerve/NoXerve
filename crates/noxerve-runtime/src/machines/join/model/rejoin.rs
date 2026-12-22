@@ -55,7 +55,7 @@ impl World {
     /// address of that start; by a later start of that worker, at that
     /// address, it does not.
     pub(super) fn verdict(&mut self, s: &Setting, i: usize, j: usize) -> Result<(), String> {
-        let &(through, _) = self.admitted_by.get(&i).expect("an admitter");
+        let &(through, ..) = self.admitted_by.get(&i).expect("an admitter");
         let kept = (j != through).then(|| s.place(i, through));
         self.orphaned(s, i, kept)
     }
@@ -81,7 +81,7 @@ impl World {
     /// join, or its gossip reaches one that runs. Planted `Hasty`: as soon
     /// as that start does not answer.
     pub(super) fn orphaned_now(&self, s: &Setting, i: usize) -> bool {
-        let Some(&(through, start)) = self.admitted_by.get(&i) else {
+        let Some(&(through, start, _)) = self.admitted_by.get(&i) else {
             return false;
         };
         match s.rule {
@@ -99,7 +99,7 @@ impl World {
     /// while the start that admitted it is in the group, or away for a
     /// while and to come back.
     pub(super) fn abandons(&self, s: &Setting, i: usize, what: &str) -> Result<(), String> {
-        let Some(&(through, start)) = self.admitted_by.get(&i) else {
+        let Some(&(through, start, _)) = self.admitted_by.get(&i) else {
             return Ok(());
         };
         let there = match self.workers[through] {
@@ -409,7 +409,9 @@ fn a_worker_in_limbo_whose_admitter_is_gone_for_good_enters_through_a_member() {
 /// its admitter for gone while it is away founds a group of its own or
 /// fails; one that takes no word of a member that its admitter is gone,
 /// or asks no member again whose watch ended without a word, waits for
-/// ever, with those that wait for it.
+/// ever, with those that wait for it; and so does one whose admitter's
+/// later start does not answer its watch, or, joining with the count of
+/// the start before, does not take a later one when the watch names it.
 #[test]
 fn a_worker_in_limbo_that_waits_for_ever_or_admits_is_found() {
     let broken = |settings: Vec<Setting>, label: &str, law: &str| {
@@ -444,5 +446,9 @@ fn a_worker_in_limbo_that_waits_for_ever_or_admits_is_found() {
             "NoRewatch",
             "a cycle of joining waits",
         );
+    }
+    for rule in [Rule::NoSuccessor, Rule::Untaught] {
+        let label = format!("{rule:?}");
+        broken(three_in_a_ring(rule), &label, "a cycle of joining waits");
     }
 }

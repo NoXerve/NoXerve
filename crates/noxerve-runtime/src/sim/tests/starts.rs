@@ -344,3 +344,79 @@ fn a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again() {
         });
     }
 }
+
+/// Starts worker `machine` of `group` as [`start_in`] does, set to fail,
+/// and marks it in `failed` once its start fails.
+fn start_to_fail(group: &Group, machine: u64, through: &[u64], failed: Arc<Mutex<BTreeSet<u64>>>) {
+    let world = &group.world;
+    let key = World::key(machine);
+    let home = world.home(machine, &key);
+    let mut builder = Worker::builder(SERVICE)
+        .key(key)
+        .admit_any()
+        .listen(format!("quic://127.0.0.1:{machine}"))
+        .founding(Founding::Fail)
+        .data_dir("data")
+        .register("marks")
+        .driver(home.driver());
+    for through in through {
+        builder = builder.join(format!("quic://127.0.0.1:{through}"));
+    }
+    let group = group.clone();
+    home.driver().spawn(async move {
+        match builder.start().await {
+            Ok(worker) => {
+                group.up.lock().unwrap().insert(machine, (home, worker));
+                std::future::pending::<()>().await;
+            }
+            Err(_) => {
+                group.befell(&format!("the start of machine {machine} fails"));
+                failed.lock().unwrap().insert(machine);
+            }
+        }
+    });
+}
+
+/// Members 1 and 2 crash and come back without their state, set to fail;
+/// 1 admitted worker 3, set to wait, which is in limbo. 2 comes back
+/// through 3, and 1 through 2: each waits for the next, and 3 for the
+/// start of 1 before. 3 watches that start at 1's address, where the
+/// later start of 1, which counts as many starts, learns of it, goes on
+/// as the start after it, and says that it is gone: 3 joins again through
+/// 1, and the join of each, which nobody can admit, closes. 1 and 2 fail,
+/// as they are set to.
+#[test]
+fn members_that_come_back_without_state_through_a_worker_in_limbo_fail() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_in(g, 1, (&[], Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 2, (&[1], Founding::Wait), |_, _| {});
+            group
+                .until("workers 1 and 2 see each other", || sees(&[1, 2]))
+                .await;
+            group.crash(2);
+            group.world.set_files(2, BTreeMap::new());
+            start_in(g, 3, (&[1], Founding::Wait), |group, worker| {
+                in_limbo(group, worker);
+                group.crash(1);
+                group.world.set_files(1, BTreeMap::new());
+            });
+            group.until("worker 3 is up", up(3)).await;
+            let failed = Arc::new(Mutex::new(BTreeSet::new()));
+            start_to_fail(g, 2, &[3], failed.clone());
+            start_to_fail(g, 1, &[2], failed.clone());
+            let both = || failed.lock().unwrap().len() == 2;
+            group.until("the starts of 1 and 2 fail", both).await;
+        });
+    }
+}

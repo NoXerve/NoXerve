@@ -28,7 +28,14 @@ impl World {
         self.incarnations[i] = known + 1;
         self.held.retain(|&(w, _), _| w != i);
         let incarnation = known + 1;
-        self.input(s, i, Input::Raised { at, incarnation })
+        self.input(
+            s,
+            i,
+            Input::Raised {
+                at: Some(at),
+                incarnation,
+            },
+        )
     }
 
     /// Worker `i` joins: no member that a start before this one asked,

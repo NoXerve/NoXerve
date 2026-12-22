@@ -67,6 +67,12 @@ pub(crate) enum Rule {
     /// Planted: such a worker does not ask a member again whose watch on
     /// that start ended without a word.
     NoRewatch,
+    /// Planted: a later start of the worker that admitted it does not
+    /// answer its watch.
+    NoSuccessor,
+    /// Planted: a joining start that a watch names an earlier start of its
+    /// own with the same count takes no later one.
+    Untaught,
 }
 
 impl Rule {
@@ -81,7 +87,9 @@ impl Rule {
             | Rule::Island
             | Rule::Hasty
             | Rule::Deaf
-            | Rule::NoRewatch => closed,
+            | Rule::NoRewatch
+            | Rule::NoSuccessor
+            | Rule::Untaught => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -208,14 +216,15 @@ struct World {
     /// The starts each worker has had.
     starts: Vec<u64>,
     /// The worker that admitted each one that was in limbo, and its start
-    /// then, until the admitted one crashes.
-    admitted_by: BTreeMap<usize, (usize, u64)>,
+    /// and incarnation then, until the admitted one crashes.
+    admitted_by: BTreeMap<usize, (usize, u64, u64)>,
     /// The newest start of each joining worker that each member knows, by
     /// the member, then the worker.
     known: BTreeMap<(usize, usize), u64>,
     /// The admissions of its start that each worker has in hand, by the
-    /// worker, then the member: the start of the member that gave it.
-    held: BTreeMap<(usize, usize), u64>,
+    /// worker, then the member: the start of the member that gave it, and
+    /// its incarnation.
+    held: BTreeMap<(usize, usize), (u64, u64)>,
     /// The workers an address answered after they had settled it, and told
     /// the others so, and those they admitted: only a crash brings that
     /// about.
@@ -523,8 +532,9 @@ impl World {
                     let was = std::mem::replace(&mut self.workers[i], Worker::Member);
                     if let (Worker::Joining(join), Some(through)) = (was, through) {
                         self.workers[i] = Worker::Admitted(join, through);
-                        let start = by.unwrap_or(self.starts[through]);
-                        self.admitted_by.insert(i, (through, start));
+                        let now = (self.starts[through], self.incarnations[through]);
+                        let (start, incarnation) = by.unwrap_or(now);
+                        self.admitted_by.insert(i, (through, start, incarnation));
                     }
                     if self.workers[i] == Worker::Member {
                         // Its answers to those that asked follow.
@@ -632,10 +642,7 @@ impl World {
             }
             Event::Enters(i) => self.enters(i),
             Event::Orphaned(i) => self.orphaned(s, i, None),
-            Event::Watch(i, j) => {
-                self.watches.insert((i, j), true);
-                Ok(())
-            }
+            Event::Watch(i, j) => self.watch(s, i, j),
             Event::Lost(i, j) => {
                 self.losses -= 1;
                 self.watches.insert((i, j), false);
@@ -735,7 +742,8 @@ impl World {
                     if self.revived.contains(&j) {
                         self.revived.insert(i);
                     }
-                    self.held.insert((i, j), self.starts[j]);
+                    self.held
+                        .insert((i, j), (self.starts[j], self.incarnations[j]));
                     self.input(s, i, Input::Admitted(at))
                 }
             }
@@ -910,7 +918,7 @@ fn the_join_machine_obeys_the_laws_of_state_machines() {
                 7 | 8 => Input::Asked(below(3)),
                 9 => Input::Gone(below(3)),
                 10 => Input::Raised {
-                    at,
+                    at: (below(4) > 0).then_some(at),
                     incarnation: 2 + below(5),
                 },
                 _ => Input::Paused(at),

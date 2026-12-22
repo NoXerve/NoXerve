@@ -272,8 +272,9 @@ pub(crate) enum Answer {
     None(String),
     /// Nothing within [`ASK_TICKS`]; the request goes on.
     Late,
-    /// The start watched left the member's view: [`wire::StartGone`].
-    Gone,
+    /// The start watched left the view of the worker asked, with the later
+    /// start it knows, if one: [`wire::StartGone`].
+    Gone(Option<u64>),
 }
 
 /// What happened to the door.
@@ -464,7 +465,10 @@ impl Task {
                         join::Input::Admitted(at)
                     }
                     Answer::Refused(refused) => match self.raise(&refused) {
-                        Ok(Some(incarnation)) => join::Input::Raised { at, incarnation },
+                        Ok(Some(incarnation)) => join::Input::Raised {
+                            at: Some(at),
+                            incarnation,
+                        },
                         Ok(None) => {
                             let denied = refused.reason == RefusedReason::Denied;
                             self.refusals.insert(at, refused);
@@ -477,7 +481,7 @@ impl Task {
                     },
                     Answer::None(why) => join::Input::Unanswered(at, why),
                     Answer::Late => join::Input::Late(at),
-                    Answer::Gone => join::Input::Unanswered(at, "no answer to a join".into()),
+                    Answer::Gone(_) => join::Input::Unanswered(at, "no answer to a join".into()),
                 };
                 self.step(input);
             }
@@ -499,6 +503,16 @@ impl Task {
         if refused.reason != RefusedReason::Superseded || !passes(known, taken.get()) {
             return Ok(None);
         }
+        self.raise_past(known).map(Some)
+    }
+
+    /// Goes on as the start after `known`, a start of this worker that
+    /// another worker knows and this one does not pass, and greets those
+    /// that asked as that start.
+    fn raise_past(&mut self, known: u64) -> std::io::Result<u64> {
+        let Some(taken) = &mut self.taken else {
+            return Ok(self.config.hello.incarnation.unwrap_or_default());
+        };
         // It blocks, as taking the first one did: until it is stored, this
         // worker has nothing to say.
         taken.raise(self.config.driver.platform(), known)?;
@@ -511,7 +525,7 @@ impl Task {
         for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
             self.post(link, &Frame::Hello(self.config.hello.clone()));
         }
-        Ok(Some(incarnation))
+        Ok(incarnation)
     }
 
     /// Feeds the join, and carries out what it gives.
@@ -736,6 +750,7 @@ impl Task {
                 );
                 self.refuse(link, join.id, RefusedReason::Denied, message);
             }
+            (Stage::Admitted(true), Frame::WatchStart(watch)) => self.watched(link, watch),
             (Stage::Asked(_), _) => {}
             _ => l.stage = Stage::Held,
         }
@@ -924,7 +939,7 @@ async fn next_answer(
             }
             Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted, *from)),
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
-            Frame::StartGone(_) => return Ok(Answer::Gone),
+            Frame::StartGone(gone) => return Ok(Answer::Gone(gone.later)),
             _ => {}
         }
     }
@@ -979,4 +994,4 @@ impl Connection for Replayed {
 mod tests;
 mod watch;
 
-pub(crate) use watch::watch;
+pub(crate) use watch::{successor, watch};

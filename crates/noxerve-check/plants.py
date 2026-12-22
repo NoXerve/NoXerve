@@ -205,7 +205,9 @@ PLANTS |= {
 # and not in the group yet, that admits whoever asks; one that keeps
 # waiting for the start that admitted it once that start is gone, takes no
 # member's word that it is, or asks no member again whose watch ended
-# without one; and a catch-up that waits no more for a listed worker that
+# without one; a later start of the worker that admitted it that does not
+# answer its watch, or that a watch naming the start before it teaches
+# nothing; and a catch-up that waits no more for a listed worker that
 # membership declared dead, which may come back with a write. And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
@@ -258,11 +260,29 @@ PLANTS |= {
             "                    }\n",
         )
     ],
+    "no-successor-answer": [
+        (
+            RUNTIME + "joining/watch.rs",
+            "    let later = start.worker == me && incarnation::succeeds(own, start.incarnation);\n",
+            "    let later = start.worker == me && incarnation::succeeds(own, start.incarnation)\n"
+            f"        && !{on_runtime('no-successor-answer')};\n",
+        )
+    ],
+    "watch-teaches-nothing": [
+        (
+            RUNTIME + "joining/watch.rs",
+            "            && incarnation::ties(watch.start.incarnation, now)\n",
+            "            && incarnation::ties(watch.start.incarnation, now)\n"
+            f"            && !{on_runtime('watch-teaches-nothing')}\n",
+        )
+    ],
     "deaf-in-limbo": [
         (
             RUNTIME + "mesh/limbo.rs",
-            "                let Answer::Gone = answer else {\n",
-            f"                let (Answer::Gone, false) = (answer, {on_runtime('deaf-in-limbo')}) else {{\n",
+            "                let Answer::Gone(later) = answer else {\n",
+            "                let (Answer::Gone(later), false) =\n"
+            f"                    (answer, {on_runtime('deaf-in-limbo')})\n"
+            "                else {\n",
         )
     ],
     "lists-in-limbo": [
@@ -336,6 +356,12 @@ CHECKS = {
     "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
+    "no-successor-answer": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
+    "watch-teaches-nothing": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
     "deaf-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_is_gone_for_good_enters_through_a_member",
