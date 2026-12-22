@@ -149,7 +149,7 @@ impl HoldCandidate {
     /// Counts out of reach each voter of the attempt under way whose last
     /// answer named a member apart from this candidate as holder, and that
     /// has not said yes.
-    fn mark_apart(&mut self) {
+    pub(super) fn mark_apart(&mut self) {
         let Some(round) = self.attempt_round() else {
             return;
         };
