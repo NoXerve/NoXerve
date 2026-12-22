@@ -35,6 +35,7 @@ impl HoldRt {
     /// one of the candidate's that waited at the voter on the other end.
     pub(crate) fn link_closed(&self, mesh: &Arc<Mesh>, worker: WorkerId, link: u64) {
         self.desk.link_closed((worker, link));
+        self.lock().told.forget(worker);
         self.answer_waiting(mesh);
         self.step(mesh, |c| c.link_closed(worker));
     }
@@ -60,6 +61,7 @@ impl HoldRt {
     /// candidate that voters named it to, and that ranks before it, tells
     /// it again that it is back, as the first `back` may have found no way.
     pub(crate) fn back(&self, mesh: &Arc<Mesh>, worker: WorkerId) {
+        self.lock().told.forget(worker);
         if let Some(certificate) = self.certificate()
             && self.scoped(mesh).contains(worker)
         {

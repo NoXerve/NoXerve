@@ -87,6 +87,17 @@ impl HoldCandidate {
         }
     }
 
+    /// The newest epoch that voters named `holder` for keep for it, in the
+    /// attempt under way.
+    pub fn named_epoch(&self, holder: WorkerId) -> Option<crate::Stamp> {
+        match &self.state {
+            State::PreVote { round } | State::Grant { round, .. } => {
+                round.held_by.get(&holder).copied()
+            }
+            _ => None,
+        }
+    }
+
     /// The candidate's rank changed while it asks, and it now ranks before
     /// `holder`, a member that voters named as holder in the attempt under
     /// way: `holder` hears again that this one is back, now with its new

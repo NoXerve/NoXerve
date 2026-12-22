@@ -257,9 +257,16 @@ PLANTS = {
     ],
     "tells-every-new-rank": [
         (
-            RUNTIME + "hold.rs",
-            "                    .is_some_and(|o| (rank as usize) < o && !told(h, o))",
-            f"                    .is_some_and(|o| (rank as usize) < o && (!told(h, o) || {on('tells-every-new-rank')}))",
+            RUNTIME + "hold/told.rs",
+            "        !self.ranks.get(&member).is_some_and(made_way)",
+            f"        {on('tells-every-new-rank')} || !self.ranks.get(&member).is_some_and(made_way)",
+        )
+    ],
+    "keeps-what-it-told-across-a-reopen": [
+        (
+            RUNTIME + "hold/told.rs",
+            "        self.ranks.remove(&member);",
+            f"        if !{on('keeps-what-it-told-across-a-reopen')} {{\n            self.ranks.remove(&member);\n        }}",
         )
     ],
     "reads-its-own-via-from-membership": [
@@ -802,11 +809,16 @@ TESTS = {
     "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
     "releases-once-past-its-quorum": "hold::tests::waits::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
     "tells-every-new-rank": "sim::tests::costs::lost::a_crashed_holder_costs_little_until_the_voters_know",
+    "keeps-what-it-told-across-a-reopen": "hold::told::tests::a_back_lost_on_a_link_that_closed_is_told_again",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
 # The bugs whose test is a library test of noxerve-runtime.
-IN_RUNTIME = {"reads-its-own-via-from-membership", "tells-every-new-rank"}
+IN_RUNTIME = {
+    "reads-its-own-via-from-membership",
+    "tells-every-new-rank",
+    "keeps-what-it-told-across-a-reopen",
+}
 
 SEEDED = [
     "ignores-claims",

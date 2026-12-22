@@ -157,6 +157,7 @@ mod events;
 mod order;
 mod peer;
 mod send;
+mod told;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -816,9 +817,8 @@ struct RtState {
     candidate: Option<HoldCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
-    /// The rank that the last `back` to each member carried: a member that
-    /// it ranks before made way on it, and needs no new rank.
-    told: BTreeMap<WorkerId, u32>,
+    /// The rank that the last `back` to each member carried.
+    told: told::Told,
     /// The program's calls that wait for the hold.
     calls: Calls,
     /// The worker leaves: it wants no hold any more.
@@ -972,7 +972,7 @@ impl HoldRt {
                 voters: pinned.clone(),
                 candidate: None,
                 cand_voters: Vec::new(),
-                told: BTreeMap::new(),
+                told: told::Told::default(),
                 calls,
                 leaving: false,
                 lent: false,
@@ -1084,7 +1084,11 @@ impl HoldRt {
     /// its handshake said.
     pub(crate) fn lifetime(&self, mesh: &Arc<Mesh>, member: WorkerId, incarnation: Incarnation) {
         self.desk.lifetime(member, incarnation);
-        self.lock().lifetimes.insert(member, incarnation);
+        let mut st = self.lock();
+        if st.lifetimes.insert(member, incarnation) != Some(incarnation) {
+            st.told.forget(member);
+        }
+        drop(st);
         self.answer_waiting(mesh);
     }
 
@@ -1286,19 +1290,22 @@ impl HoldRt {
             let changed = c.rank() != rank;
             let mut out = c.set_rank(rank);
             // Each member named in the attempt that this one now ranks
-            // before hears its new rank, unless the rank of the last `back`
-            // it heard ranks before it too: it made way on that one, and
+            // before hears its new rank, unless a `back` it took about the
+            // same epoch ranks before it too: it made way on that one, and
             // each view that changes would tell it again for nothing. One
             // that left the view hears nothing.
-            let told = |h: &WorkerId, o: usize| st.told.get(h).is_some_and(|&r| (r as usize) < o);
             let after = |h: &WorkerId| {
+                let needs = |o| c.named_epoch(*h).is_none_or(|t| st.told.needs(*h, t, o));
                 ranked
                     .rank(*h)
-                    .is_some_and(|o| (rank as usize) < o && !told(h, o))
+                    .is_some_and(|o| (rank as usize) < o && needs(o))
             };
             if changed {
-                for holder in c.named_holders().iter().filter(|h| after(h)) {
-                    out.extend(c.tell_rank(*holder));
+                let tell: Vec<WorkerId> = (c.named_holders().into_iter())
+                    .filter(|h| after(h))
+                    .collect();
+                for holder in tell {
+                    out.extend(c.tell_rank(holder));
                 }
             }
             self.run(mesh, st, out);
@@ -1345,6 +1352,11 @@ impl HoldRt {
         while let Some(o) = queue.pop_front() {
             match o {
                 Output::Request(to, request) => {
+                    if let HoldRequest::PreVote { round, .. } | HoldRequest::Grant { round, .. } =
+                        request
+                    {
+                        st.told.asks(round);
+                    }
                     let voters = st.voters.clone().unwrap_or_default();
                     if to == self.me {
                         self.ask_self(mesh, voters, request);
@@ -1357,8 +1369,8 @@ impl HoldRt {
                     // it the hold: the epoch its attempt asked for is
                     // released at once, not kept for a handover. The back
                     // still goes, for a worker that no longer holds.
-                    if let PeerMessage::Back { rank, .. } = message {
-                        st.told.insert(to, rank);
+                    if let PeerMessage::Back { rank, token, .. } = message {
+                        st.told.sent(to, token, rank);
                         let ranked = self.ranked(mesh);
                         let place = |w| ranked.rank(w);
                         if place(to).is_some_and(|h| place(self.me).is_none_or(|me| h < me))
