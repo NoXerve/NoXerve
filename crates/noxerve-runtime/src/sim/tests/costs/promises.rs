@@ -75,6 +75,11 @@ const PROMISES: &[Promise] = &[
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
+    // Known, unlike the same count after a power loss below: the counted
+    // run breaks it after a crash, and keeps it after a power loss, by the
+    // draws of the seeds in both (docs/benchmarks.md, "Replacing a lost
+    // holder"). Whichever way a draw turns either, it moves to the other
+    // side of this list.
     (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),

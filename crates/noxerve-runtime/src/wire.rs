@@ -58,7 +58,7 @@ pub use relay::{
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -1632,6 +1632,9 @@ pub(crate) const META_PEER: &str = "peer";
 /// a worker, at most three, by worker id in decimal, separated by spaces:
 /// the relays others try first when they cannot link to it.
 pub(crate) const META_VIA: &str = "via";
+/// The membership metadata key a worker sets to `1` when its `via` names
+/// every direct link it holds: it accepted none, and holds at most eight.
+pub(crate) const META_VIA_ALL: &str = "via-all";
 
 /// A metadata map for membership: the service, the package digest, the
 /// other addresses and the detail.

@@ -33,7 +33,7 @@ type NoPath = BTreeSet<(WorkerId, WorkerId, WorkerId, u8)>;
 /// marks.
 struct Known<'a> {
     group: &'a Group,
-    via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
+    via: &'a Lists,
     marks: &'a Marks,
     no_path: &'a NoPath,
     me: WorkerId,
@@ -53,11 +53,20 @@ impl Links for Known<'_> {
     fn no_path(&self, relay: WorkerId, to: WorkerId) -> bool {
         self.no_path.contains(&(self.me, relay, to, self.hops))
     }
+    fn held(&self) -> Vec<WorkerId> {
+        self.group.near(self.me)
+    }
+    fn whole(&self, worker: WorkerId) -> bool {
+        self.via.whole.contains(&worker)
+    }
+    fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
+        self.via.listing.get(&worker).cloned().unwrap_or_default()
+    }
 }
 
 struct Ctx<'a> {
     group: &'a Group,
-    via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
+    via: &'a Lists,
     marks: Marks,
     no_path: NoPath,
     /// Dials made while a candidate that needs none was still untried.
@@ -65,10 +74,16 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// Counts the dial of candidate `i` of `order` if a later one needs no
-    /// dial.
-    fn dials_early(&mut self, order: &[Candidate], i: usize) {
-        self.early += u64::from(order[i + 1..].iter().any(|c| !c.dial));
+    /// Counts the dial of candidate `i` of `order`, which `me` made for a
+    /// path to `to` of `hops` relays, if a later one needs no dial and can
+    /// still lead to the end: it has not answered `me` that it has no
+    /// path, and, as the last relay, it links to `to`.
+    fn dials_early(&mut self, order: &[Candidate], i: usize, me: WorkerId, to: WorkerId, hops: u8) {
+        let leads = |c: &Candidate| {
+            !self.no_path.contains(&(me, c.worker, to, hops))
+                && (hops > 1 || self.group.links(c.worker, to))
+        };
+        self.early += u64::from(order[i + 1..].iter().any(|c| !c.dial && leads(c)));
     }
 
     fn order(&self, me: WorkerId, to: WorkerId, exclude: &[WorkerId], hops: u8) -> Vec<Candidate> {
@@ -107,7 +122,7 @@ impl Ctx<'_> {
                 if a.dials == DIALS {
                     continue;
                 }
-                self.dials_early(&order, i);
+                self.dials_early(&order, i, s, d, 2);
                 a.dials += 1;
                 if !self.dial(s, c.worker) {
                     break;
@@ -137,7 +152,7 @@ impl Ctx<'_> {
                 continue;
             }
             if c.dial {
-                self.dials_early(&order, i);
+                self.dials_early(&order, i, x, d, 1);
                 dials += 1;
                 if !self.dial(x, c.worker) {
                     return false;
@@ -194,7 +209,7 @@ struct Tally {
 
 /// Every pair from a fenced member to a member that accepts no links that
 /// a path of two relays joins, with the lists `via`.
-fn tally(group: &Group, via: &BTreeMap<WorkerId, Vec<WorkerId>>) -> Tally {
+fn tally(group: &Group, via: &Lists) -> Tally {
     let mut ctx = Ctx {
         group,
         via,
@@ -365,7 +380,7 @@ pub(super) fn measure(group: &mut Group, rng: &mut Rng, r: &mut Report, prefix: 
     let attempts = (current.attempts + stale.attempts).max(1) as f64;
     add(
         r,
-        "dials made while a held link that can still lead to the end was untried".into(),
+        "dials made while a held link that can still lead to the end was untried (not one that answered it has no path, and, for the last relay, one that links to the end)".into(),
         (current.early + stale.early) as f64,
         Limit::AtMost(0.0),
     );

@@ -1344,7 +1344,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 8. It is not the version of this document |
+| `version` | unsigned integer | the envelope version: 9. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -1948,7 +1948,7 @@ Credit is counted in bytes per stream, so a stream never waits for another strea
 | `busy` | the receiver passes on as many streams as it allows |
 | `invalid` | `to` or `from` is not 32 bytes |
 
-**Reachability.** A worker learns that it cannot link to a worker when opening a direct link to it opens no connection (section 9.2), or none in time, also when the attempt it served gave up on it first, whether it wanted the worker as an end or as a relay. A worker that answered and turned the link down is not one it cannot link to. That worker is then **unlinked** for `unlinked-rounds` of the worker's own membership rounds (section 9.2), 30 in the reference implementation, or until a direct link with it opens, whichever side opens it: meanwhile the worker reaches it through relays, and does not dial it as a relay. Each worker lists in its membership metadata, under `via`, up to three workers that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), n)` with `n` the smaller of 3 and the number of those links; a worker that opened every one of those links itself uses 8 for 3, since every path to a worker that accepts no links runs through a link it holds, and announces a change at most once a second. This is the only reachability state that travels: a few worker ids per worker, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing. A worker whose `relay-open` for `d` with `hops` set to `h` a relay refused with `unreachable` marks that relay for `d` over `h` relays: it tries it after every candidate that is not marked, so the next attempt moves on to the next candidates first, and never leaves it out. The mark holds until `d`'s `via` differs from what it was when the mark was made, a link to the relay or to `d` opens, or membership gives its verdict on either; no count of rounds ends it. No other refusal marks a relay, nor does a link that closed or a `relay-open` that got no answer in time.
+**Reachability.** A worker learns that it cannot link to a worker when opening a direct link to it opens no connection (section 9.2), or none in time, also when the attempt it served gave up on it first, whether it wanted the worker as an end or as a relay. A worker that answered and turned the link down is not one it cannot link to. That worker is then **unlinked** for `unlinked-rounds` of the worker's own membership rounds (section 9.2), 30 in the reference implementation, or until a direct link with it opens, whichever side opens it: meanwhile the worker reaches it through relays, and does not dial it as a relay. Each worker lists in its membership metadata, under `via`, up to three workers that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), n)` with `n` the smaller of 3 and the number of those links; a worker that opened every one of those links itself uses 8 for 3, since every path to a worker that accepts no links runs through a link it holds, and announces a change at most once a second. Such a worker that lists every direct link it holds, at most 8, also sets the metadata key `via-all` to `1`, and drops it in the same announcement that lists a link it accepted or more links than 8: the flag says the list names all its links, a fact only it knows. Another worker never infers it from the length of a list. This is the only reachability state that travels: a few worker ids per worker, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing. A worker whose `relay-open` for `d` with `hops` set to `h` a relay refused with `unreachable` marks that relay for `d` over `h` relays: it tries it after every candidate that is not marked, so the next attempt moves on to the next candidates first, and never leaves it out. The mark holds until `d`'s `via` differs from what it was when the mark was made, a link to the relay or to `d` opens, or membership gives its verdict on either; no count of rounds ends it. No other refusal marks a relay, nor does a link that closed or a `relay-open` that got no answer in time.
 
 **Path choice.** The opening end orders candidate relays for the worker `d` it wants to reach in five classes, leaving out itself, `d` and unlinked workers that it would have to dial ([placement.md, "Relays"](placement.md#relays), which also defines a listed path):
 
@@ -1958,7 +1958,7 @@ Credit is counted in bytes per stream, so a stream never waits for another strea
 4. the other workers that `d` lists;
 5. the rest of its view.
 
-Classes 1 to 3 need no dial and come before every class that does; among them the listed paths come first. Classes 2 and 3 come apart only while the stream may still pass through two relays; for the last relay, the workers it holds a link to come as one class after the first. A `via` list is a hint: no worker is left out for not being on it, however many it names. Each class is ranked by
+Classes 1 to 3 need no dial and come before every class that does; among them the listed paths come first. Classes 2 and 3 come apart only while the stream may still pass through two relays. For the last relay, the candidates are only the workers it holds a link to and the workers `d` lists, never the rest of its view: class 1; then the workers it holds a link to whose own `via` lists `d`; then its other links; then class 4. If `d` sets `via-all`, class 4 comes right after class 1 instead: the workers on the list come first, held or dialled, and the others after them. A `via` list and its flag are hints, never filters: no worker the relay holds a link to is left out for not being on the list, so a flag that went stale only makes a path come later. Each class is ranked by
 
 ```text
 place(salt, class, service_id || "/relay", u64be(s) || u64be(d), len(class))
@@ -2126,7 +2126,7 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 8 in the hello | the frames of section 9 |
+| Envelope | `version` 9 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:
@@ -2167,6 +2167,7 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the parameters of the relayed link's session, the Unix handshake byte by byte, link addresses (sections 2 to 4) |
 | `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_cluster` results, the last under the key `prefer_site` (section 6) |
+| `relays.json` | the order of candidate relays, for the first relay and the last, with and without `via-all`, with a marked relay, and with a list that names members outside the view (section 9.8) |
 | `draw.json` | draw keys, draws at every kind of pedigree and label with their indices, two-choices candidates by attempt (sections 6.9 and 6.10) |
 | `select.json` | distances, balls, heights and covers of a declared and a measured cost table; selections at every kind of scope, order and count; sampled decisions; exact sizes (sections 6.11 and 6.12) |
 | `fencing.json` | tag order, stamped writes, freshest reads, quorum validity (section 7) |

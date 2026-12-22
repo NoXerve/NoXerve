@@ -23,6 +23,8 @@ struct Graph {
     view: View,
     edges: BTreeSet<(WorkerId, WorkerId)>,
     via: BTreeMap<WorkerId, Vec<WorkerId>>,
+    /// The members that say their list names all their links.
+    whole: BTreeSet<WorkerId>,
 }
 
 impl Graph {
@@ -41,7 +43,12 @@ impl Graph {
                 (w, listed)
             })
             .collect();
-        Graph { view, edges, via }
+        Graph {
+            view,
+            edges,
+            via,
+            whole: BTreeSet::new(),
+        }
     }
 
     fn linked(&self, a: WorkerId, b: WorkerId) -> bool {
@@ -84,6 +91,20 @@ impl Links for Seen<'_> {
     }
     fn unlinked(&self, _: WorkerId) -> bool {
         false
+    }
+    fn held(&self) -> Vec<WorkerId> {
+        (self.graph.view.members().iter().copied())
+            .filter(|&w| self.graph.linked(self.me, w))
+            .collect()
+    }
+    fn whole(&self, worker: WorkerId) -> bool {
+        self.graph.whole.contains(&worker)
+    }
+    fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
+        (self.graph.via.iter())
+            .filter(|(_, v)| v.contains(&worker))
+            .map(|(&w, _)| w)
+            .collect()
     }
 }
 
@@ -333,6 +354,39 @@ fn the_last_relay_tries_the_members_a_full_list_leaves_out() {
     assert!((1..=8).all(|d| listed.contains(&d)), "{ranked:?}");
 }
 
+/// A member that says its list names all its links puts the members on it
+/// first for the last relay, dialled or not; a flag that went stale, as
+/// when the member accepted a link a moment ago, leaves no link of the
+/// relay out: the one it accepted is still tried, after them.
+#[test]
+fn a_stale_whole_list_still_reaches_the_member_through_a_link_it_leaves_out() {
+    // `t` (9) lists 1 to 4 and says that is all; none links to it any
+    // more, but 5, which it accepted a link from since, does. The relay
+    // `x` (0) links to 5 and 6, and to 1.
+    let edges = [(5, 9), (0, 5), (0, 6), (0, 1)];
+    let mut g = Graph::new(10, edges);
+    g.via.insert(9, vec![1, 2, 3, 4]);
+    g.whole.insert(9);
+    let ranked: Vec<WorkerId> = by_order(&g, 0, 9, &[], 1)
+        .iter()
+        .map(|c| c.worker)
+        .collect();
+    assert_eq!(&ranked[..1], [1], "{ranked:?}");
+    let mut dialled = ranked[1..4].to_vec();
+    dialled.sort_unstable();
+    assert_eq!(dialled, [2, 3, 4], "{ranked:?}");
+    let mut rest = ranked[4..].to_vec();
+    rest.sort_unstable();
+    assert_eq!(rest, [5, 6], "{ranked:?}");
+    // Without the flag, the links the relay holds come before the dials.
+    g.whole.clear();
+    let ranked: Vec<WorkerId> = by_order(&g, 0, 9, &[], 1)
+        .iter()
+        .map(|c| c.worker)
+        .collect();
+    assert!(ranked[..3].contains(&5), "{ranked:?}");
+}
+
 /// What worker `me` knows, with the relays that answered it that they
 /// have no path to a worker.
 struct Marked<'a> {
@@ -352,6 +406,15 @@ impl Links for Marked<'_> {
     }
     fn unlinked(&self, worker: WorkerId) -> bool {
         self.seen.unlinked(worker)
+    }
+    fn held(&self) -> Vec<WorkerId> {
+        self.seen.held()
+    }
+    fn whole(&self, worker: WorkerId) -> bool {
+        self.seen.whole(worker)
+    }
+    fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
+        self.seen.listing(worker)
     }
 }
 

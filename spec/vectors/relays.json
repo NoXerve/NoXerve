@@ -1,0 +1,499 @@
+{
+  "about": "The order of relays (docs/protocol.md, section 9.8, \"Path choice\"). The worker `me` orders the candidate relays to `to` for a path of `relays` relays, its own place included, leaving out `exclude`. `seed` gives the group salt; `domain` is `service_id || \"/relay\"`; byte strings are hex. `via` is what each member lists, `whole` the members that set `via-all`, `held` the members `me` holds a direct link to, `unlinked` those it does not dial, and `marked` the relays that answered it that they have no path to `to`. `order` lists the candidates best first, each with whether trying it needs a dial.",
+  "orders": [
+    {
+      "domain": "6f72672e6578616d706c652f72656c6179",
+      "exclude": [],
+      "held": [
+        1,
+        4,
+        5,
+        6,
+        8
+      ],
+      "marked": [],
+      "me": 0,
+      "members": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "name": "the first relay: five classes",
+      "order": [
+        {
+          "dial": false,
+          "worker": 1
+        },
+        {
+          "dial": false,
+          "worker": 4
+        },
+        {
+          "dial": false,
+          "worker": 6
+        },
+        {
+          "dial": false,
+          "worker": 8
+        },
+        {
+          "dial": false,
+          "worker": 5
+        },
+        {
+          "dial": true,
+          "worker": 2
+        },
+        {
+          "dial": true,
+          "worker": 3
+        },
+        {
+          "dial": true,
+          "worker": 10
+        },
+        {
+          "dial": true,
+          "worker": 12
+        },
+        {
+          "dial": true,
+          "worker": 9
+        }
+      ],
+      "relays": 2,
+      "seed": "6c6162",
+      "to": 11,
+      "unlinked": [
+        7
+      ],
+      "via": {
+        "1": [
+          11,
+          7
+        ],
+        "11": [
+          1,
+          2,
+          3
+        ],
+        "4": [
+          2,
+          8
+        ],
+        "5": [
+          11,
+          9
+        ],
+        "6": [
+          10
+        ],
+        "8": [
+          12
+        ]
+      },
+      "whole": []
+    },
+    {
+      "domain": "6f72672e6578616d706c652f72656c6179",
+      "exclude": [],
+      "held": [
+        1,
+        4,
+        5,
+        6,
+        8
+      ],
+      "marked": [],
+      "me": 0,
+      "members": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "name": "the last relay: links that list the end first, then its other links, then the list",
+      "order": [
+        {
+          "dial": false,
+          "worker": 1
+        },
+        {
+          "dial": false,
+          "worker": 5
+        },
+        {
+          "dial": false,
+          "worker": 6
+        },
+        {
+          "dial": false,
+          "worker": 8
+        },
+        {
+          "dial": false,
+          "worker": 4
+        },
+        {
+          "dial": true,
+          "worker": 2
+        },
+        {
+          "dial": true,
+          "worker": 3
+        }
+      ],
+      "relays": 1,
+      "seed": "6c6162",
+      "to": 11,
+      "unlinked": [
+        7
+      ],
+      "via": {
+        "1": [
+          11,
+          7
+        ],
+        "11": [
+          1,
+          2,
+          3
+        ],
+        "4": [
+          2,
+          8
+        ],
+        "5": [
+          11,
+          9
+        ],
+        "6": [
+          10
+        ],
+        "8": [
+          12
+        ]
+      },
+      "whole": []
+    },
+    {
+      "domain": "6f72672e6578616d706c652f72656c6179",
+      "exclude": [],
+      "held": [
+        1,
+        4,
+        5,
+        6,
+        8
+      ],
+      "marked": [],
+      "me": 0,
+      "members": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "name": "the last relay, with via-all: the list right after its links on it",
+      "order": [
+        {
+          "dial": false,
+          "worker": 1
+        },
+        {
+          "dial": true,
+          "worker": 2
+        },
+        {
+          "dial": true,
+          "worker": 3
+        },
+        {
+          "dial": false,
+          "worker": 5
+        },
+        {
+          "dial": false,
+          "worker": 6
+        },
+        {
+          "dial": false,
+          "worker": 8
+        },
+        {
+          "dial": false,
+          "worker": 4
+        }
+      ],
+      "relays": 1,
+      "seed": "6c6162",
+      "to": 11,
+      "unlinked": [
+        7
+      ],
+      "via": {
+        "1": [
+          11,
+          7
+        ],
+        "11": [
+          1,
+          2,
+          3
+        ],
+        "4": [
+          2,
+          8
+        ],
+        "5": [
+          11,
+          9
+        ],
+        "6": [
+          10
+        ],
+        "8": [
+          12
+        ]
+      },
+      "whole": [
+        11
+      ]
+    },
+    {
+      "domain": "6f72672e6578616d706c652f72656c6179",
+      "exclude": [],
+      "held": [
+        1,
+        4,
+        5,
+        6,
+        8
+      ],
+      "marked": [
+        1
+      ],
+      "me": 0,
+      "members": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "name": "a relay that answered it has no path comes last",
+      "order": [
+        {
+          "dial": false,
+          "worker": 4
+        },
+        {
+          "dial": false,
+          "worker": 6
+        },
+        {
+          "dial": false,
+          "worker": 8
+        },
+        {
+          "dial": false,
+          "worker": 5
+        },
+        {
+          "dial": true,
+          "worker": 2
+        },
+        {
+          "dial": true,
+          "worker": 3
+        },
+        {
+          "dial": true,
+          "worker": 10
+        },
+        {
+          "dial": true,
+          "worker": 12
+        },
+        {
+          "dial": true,
+          "worker": 9
+        },
+        {
+          "dial": false,
+          "worker": 1
+        }
+      ],
+      "relays": 2,
+      "seed": "6c6162",
+      "to": 11,
+      "unlinked": [
+        7
+      ],
+      "via": {
+        "1": [
+          11,
+          7
+        ],
+        "11": [
+          1,
+          2,
+          3
+        ],
+        "4": [
+          2,
+          8
+        ],
+        "5": [
+          11,
+          9
+        ],
+        "6": [
+          10
+        ],
+        "8": [
+          12
+        ]
+      },
+      "whole": []
+    },
+    {
+      "domain": "6f72672e6578616d706c652f72656c6179",
+      "exclude": [
+        4
+      ],
+      "held": [
+        1,
+        4,
+        5,
+        6,
+        8
+      ],
+      "marked": [],
+      "me": 0,
+      "members": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "name": "a list that names members outside the view, and an excluded member",
+      "order": [
+        {
+          "dial": false,
+          "worker": 1
+        },
+        {
+          "dial": false,
+          "worker": 6
+        },
+        {
+          "dial": false,
+          "worker": 8
+        },
+        {
+          "dial": false,
+          "worker": 5
+        },
+        {
+          "dial": true,
+          "worker": 2
+        },
+        {
+          "dial": true,
+          "worker": 3
+        },
+        {
+          "dial": true,
+          "worker": 10
+        },
+        {
+          "dial": true,
+          "worker": 12
+        },
+        {
+          "dial": true,
+          "worker": 9
+        }
+      ],
+      "relays": 2,
+      "seed": "6c6162",
+      "to": 11,
+      "unlinked": [
+        7
+      ],
+      "via": {
+        "1": [
+          11,
+          7
+        ],
+        "11": [
+          1,
+          2,
+          3,
+          99
+        ],
+        "4": [
+          2,
+          8
+        ],
+        "5": [
+          11,
+          9
+        ],
+        "6": [
+          10
+        ],
+        "8": [
+          12
+        ]
+      },
+      "whole": []
+    }
+  ]
+}

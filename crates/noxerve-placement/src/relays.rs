@@ -25,11 +25,16 @@
 //! dial may take as long as the worker lets it, and a longer path through
 //! a link the worker holds costs less than a dial that hangs. Within them
 //! the listed paths come first. Classes 2 and 3 need a second relay, and
-//! come apart only when the path may still pass through two; for the last
-//! relay, the members the worker holds a link to come as one class after
-//! the first. What `t` lists is a hint, never a bound: a list is cut at
-//! [`VIA_ALONE`] members and may be stale, so no member is left out for
-//! not being on it. A relay that answered lately that it has no path to
+//! come apart only when the path may still pass through two.
+//!
+//! The last relay ranks only its own links and the members `t` lists,
+//! never the whole view: after class 1, the members it holds a link to
+//! that list `t` themselves, then its other links, then class 4. If `t`
+//! says its list names all its links (`via-all`: it accepted none, and
+//! holds at most [`VIA_ALONE`]), class 4 comes right after class 1
+//! instead. What `t` lists is a hint, never a bound: a list is cut at
+//! [`VIA_ALONE`] members and may be stale, as may the flag, so no member
+//! the relay holds a link to is left out for not being on it. A relay that answered lately that it has no path to
 //! `t` is **marked**: it keeps its class, but comes after every member
 //! that is not, so a path it loses and regains is still found. The order
 //! is a function of the records and of the worker's own links: whom class
@@ -86,6 +91,14 @@ pub trait Links {
     /// Whether `relay` lately answered this worker that it has no path to
     /// `to`.
     fn no_path(&self, relay: WorkerId, to: WorkerId) -> bool;
+    /// The members this worker holds an open direct link to.
+    fn held(&self) -> Vec<WorkerId>;
+    /// Whether `worker` says that its list names every direct link it
+    /// holds (`via-all`): it accepted none, and holds at most
+    /// [`VIA_ALONE`].
+    fn whole(&self, worker: WorkerId) -> bool;
+    /// The members that list `worker` as holding a direct link to them.
+    fn listing(&self, worker: WorkerId) -> Vec<WorkerId>;
 }
 
 /// One relay to try.
@@ -145,21 +158,33 @@ pub fn order(
         .filter(|w| !linked(w) && !unlinked(w))
         .collect();
     let mut classes: Vec<Vec<WorkerId>> = vec![listed.iter().copied().filter(linked).collect()];
+    if relays < 2 {
+        // The last relay: only its own links and the members `to` lists
+        // are ranked, never the whole view. Of its links, those to members
+        // that list `to` come first: they hold a link to it.
+        let listing: BTreeSet<WorkerId> = links.listing(to).into_iter().collect();
+        let (lists, rest): (Vec<WorkerId>, Vec<WorkerId>) = (links.held().into_iter())
+            .filter(|&w| !left_out(w) && !listed.contains(&w))
+            .partition(|w| listing.contains(w));
+        if links.whole(to) {
+            // `to` says that the members it lists are all its links: they
+            // come first, held or dialled, and the rest after them.
+            classes.extend([to_dial, lists, rest]);
+        } else {
+            classes.extend([lists, rest, to_dial]);
+        }
+        return ranked(classes);
+    }
     let others: Vec<WorkerId> = (view.members().iter().copied())
         .filter(|&w| !left_out(w) && !listed.contains(&w))
         .collect();
     let held: Vec<WorkerId> = others.iter().copied().filter(linked).collect();
-    if relays >= 2 {
-        // Members that list a member `to` lists, or that one lists.
-        let near: BTreeSet<WorkerId> = listed.iter().flat_map(|&d| links.via(d)).collect();
-        let joined =
-            |x: &WorkerId| near.contains(x) || links.via(*x).iter().any(|d| listed.contains(d));
-        let (two, three) = held.into_iter().partition(joined);
-        classes.extend([two, three, to_dial]);
-    } else {
-        // The last relay: any of them may link to `to`.
-        classes.extend([held, to_dial]);
-    }
+    // Members that list a member `to` lists, or that one lists.
+    let near: BTreeSet<WorkerId> = listed.iter().flat_map(|&d| links.via(d)).collect();
+    let joined =
+        |x: &WorkerId| near.contains(x) || links.via(*x).iter().any(|d| listed.contains(d));
+    let (two, three) = held.into_iter().partition(joined);
+    classes.extend([two, three, to_dial]);
     classes.push(
         others
             .into_iter()

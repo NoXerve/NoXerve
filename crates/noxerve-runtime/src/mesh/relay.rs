@@ -69,8 +69,8 @@ use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES};
 
 use super::*;
 use crate::wire::{
-    META_PEER, META_VIA, RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal,
-    RelayRefused,
+    META_PEER, META_VIA, META_VIA_ALL, RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened,
+    RelayRefusal, RelayRefused,
 };
 
 /// How many relays a stream may pass through, by default.
@@ -336,8 +336,11 @@ pub(crate) struct Relays {
     /// One relayed open at a time per destination, until membership's
     /// verdict on it.
     pub(super) gates: Mutex<BTreeMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
-    /// The `via` list last announced, and when.
-    via: Mutex<(String, Option<u64>)>,
+    /// The `via` list last announced, whether it names all of this
+    /// worker's direct links, and when.
+    via: Mutex<(String, bool, Option<u64>)>,
+    /// What each member lists, and the members that list each member.
+    listing: Mutex<Listing>,
     session: OnceLock<Arc<RelaySession>>,
     /// Whether this worker changes the bytes it passes on, to test that
     /// the ends notice.
@@ -356,7 +359,8 @@ impl Relays {
             streams: Mutex::new(Streams::new(limits)),
             limits,
             gates: Mutex::new(BTreeMap::new()),
-            via: Mutex::new((String::new(), None)),
+            via: Mutex::new((String::new(), false, None)),
+            listing: Mutex::new(Listing::default()),
             session: OnceLock::new(),
             #[cfg(test)]
             tamper: AtomicBool::new(false),
@@ -365,9 +369,37 @@ impl Relays {
         }
     }
 
-    /// The `via` list this worker announces.
-    pub(crate) fn via(&self) -> String {
-        self.via.lock().expect("via lock").0.clone()
+    /// The `via` list this worker announces, and whether it names all of
+    /// its direct links.
+    pub(crate) fn via(&self) -> (String, bool) {
+        let via = self.via.lock().expect("via lock");
+        (via.0.clone(), via.1)
+    }
+
+    /// Records that member `id` lists `via`: none once it is gone.
+    pub(crate) fn list(&self, id: WorkerId, via: Vec<WorkerId>) {
+        let mut l = self.listing.lock().expect("listing lock");
+        for old in l.lists.remove(&id).unwrap_or_default() {
+            if let Some(by) = l.by.get_mut(&old) {
+                by.remove(&id);
+                if by.is_empty() {
+                    l.by.remove(&old);
+                }
+            }
+        }
+        for &to in &via {
+            l.by.entry(to).or_default().insert(id);
+        }
+        if !via.is_empty() {
+            l.lists.insert(id, via);
+        }
+    }
+
+    /// The members that list `id`.
+    fn listing(&self, id: WorkerId) -> Vec<WorkerId> {
+        let l = self.listing.lock().expect("listing lock");
+        l.by.get(&id)
+            .map_or_else(Vec::new, |by| by.iter().copied().collect())
     }
 
     /// Makes this worker change the bytes it passes on (tests only).
@@ -660,7 +692,15 @@ impl Mesh {
     /// to it ends once it lists other members.
     pub(super) fn relay_member_news(&self, id: WorkerId) {
         let via = self.member_via(id);
+        self.relays.list(id, via.clone());
         self.step_links(links::Input::Via(id, via));
+    }
+
+    /// Whether member `id` says its `via` names all its direct links.
+    fn member_whole(&self, id: WorkerId) -> bool {
+        self.with_membership(|m| m.member(id)?.meta.get(META_VIA_ALL).cloned())
+            .flatten()
+            .is_some_and(|all| all == "1")
     }
 
     /// The members this worker holds an open direct link to, pooled or not.
@@ -1451,6 +1491,9 @@ impl Mesh {
             )
         };
         let n = relays::via_count(direct.len(), accepted);
+        // It names all its links only if it accepted none and lists them
+        // all; the flag goes in the same announce as the list.
+        let all = !accepted && direct.len() <= relays::VIA_ALONE;
         let domain = [self.service.as_bytes(), b"/via"].concat();
         let mut chosen = noxerve_placement::place(
             &self.salt,
@@ -1469,10 +1512,10 @@ impl Mesh {
             let mut via = self.relays.via.lock().expect("via lock");
             let now = self.driver.now();
             let every = crate::machines::pacer::ticks(VIA_EVERY);
-            if via.0 == text || via.1.is_some_and(|t| now - t < every) {
+            if (via.0 == text && via.1 == all) || via.2.is_some_and(|t| now - t < every) {
                 return;
             }
-            *via = (text, Some(now));
+            *via = (text, all, Some(now));
         }
         self.publish_meta();
     }
@@ -1520,6 +1563,24 @@ impl relays::Links for Known<'_> {
     fn no_path(&self, relay: WorkerId, _: WorkerId) -> bool {
         self.no_path.contains(&relay)
     }
+    fn held(&self) -> Vec<WorkerId> {
+        self.linked.iter().copied().collect()
+    }
+    fn whole(&self, worker: WorkerId) -> bool {
+        self.mesh.member_whole(worker)
+    }
+    fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
+        self.mesh.relays.listing(worker)
+    }
+}
+
+/// What each member lists, and the members that list each member, kept as
+/// membership announces them, so that an order finds the members that list
+/// its end without reading every member's records.
+#[derive(Default)]
+struct Listing {
+    lists: BTreeMap<WorkerId, Vec<WorkerId>>,
+    by: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
 }
 
 /// Tells whatever `remove` took out that its stream ended.

@@ -490,9 +490,12 @@ impl Mesh {
         meta.extend(self.holds.values().filter_map(|l| l.advert()));
         meta.insert(wire::META_PEER.into(), self.key.peer_id().to_string());
         meta.insert(wire::META_START.into(), self.incarnation.to_string());
-        let via = self.relays.via();
+        let (via, all) = self.relays.via();
         if !via.is_empty() {
             meta.insert(wire::META_VIA.into(), via);
+        }
+        if all {
+            meta.insert(wire::META_VIA_ALL.into(), "1".into());
         }
         meta.extend(self.announced.lock().expect("announced lock").clone());
         meta
@@ -1173,6 +1176,7 @@ impl Mesh {
                 }
                 view::Output::Gone(id) => {
                     self.leaving.gone.notify_waiters();
+                    self.relays.list(id, Vec::new());
                     self.relays.gates.lock().expect("gates lock").remove(&id);
                     self.step_links(links::Input::Gone(id));
                     self.oversized.gone(id);

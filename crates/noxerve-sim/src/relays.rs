@@ -43,6 +43,39 @@ const SERVICE: &[u8] = b"org.example.sim";
 /// it is in no view, so no order leaves it out.
 const ANY: WorkerId = WorkerId::MAX;
 
+/// What the members list, as one member's records have them: the links
+/// each names, by the member; the members that say they named all their
+/// links (`via-all`); and the members that name each member.
+#[derive(Clone, Default)]
+struct Lists {
+    via: BTreeMap<WorkerId, Vec<WorkerId>>,
+    whole: BTreeSet<WorkerId>,
+    listing: BTreeMap<WorkerId, Vec<WorkerId>>,
+}
+
+impl Lists {
+    fn new(lists: impl IntoIterator<Item = (WorkerId, Vec<WorkerId>, bool)>) -> Self {
+        let mut l = Lists::default();
+        for (w, via, whole) in lists {
+            for &v in &via {
+                l.listing.entry(v).or_default().push(w);
+            }
+            if whole {
+                l.whole.insert(w);
+            }
+            l.via.insert(w, via);
+        }
+        l
+    }
+}
+
+impl std::ops::Deref for Lists {
+    type Target = BTreeMap<WorkerId, Vec<WorkerId>>;
+    fn deref(&self) -> &Self::Target {
+        &self.via
+    }
+}
+
 /// Who links to whom.
 struct Group {
     view: View,
@@ -56,7 +89,7 @@ struct Group {
     /// The links each member dialled itself.
     own: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
     /// What each member lists.
-    via: BTreeMap<WorkerId, Vec<WorkerId>>,
+    via: Lists,
     /// Members that failed: they link to nobody, and nobody to them.
     failed: BTreeSet<WorkerId>,
 }
@@ -95,25 +128,27 @@ impl Group {
 
     /// The top [`VIA_COUNT`] of a member's direct links, by a score keyed
     /// by its own id; all of them, up to [`VIA_ALONE`], if it accepted
-    /// none of them.
-    fn listed(&self, w: WorkerId) -> Vec<WorkerId> {
+    /// none of them; and whether that is all of them (`via-all`).
+    fn listed(&self, w: WorkerId) -> (WorkerId, Vec<WorkerId>, bool) {
         let direct = self.near(w);
         let domain = [SERVICE, b"/via"].concat();
         let own = self.own.get(&w);
         let accepted = direct.iter().any(|o| own.is_none_or(|d| !d.contains(o)));
         let n = relays::via_count(direct.len(), accepted);
-        place(&salt(), &View::new(0, direct), &domain, &w.to_be_bytes(), n)
+        let whole = !accepted && direct.len() <= VIA_ALONE;
+        let via = place(&salt(), &View::new(0, direct), &domain, &w.to_be_bytes(), n);
+        (w, via, whole)
+    }
+
+    /// What every member lists now.
+    fn lists(&self) -> Lists {
+        Lists::new(self.view.members().iter().map(|&w| self.listed(w)))
     }
 
     /// Whether a listed path leads from fenced `s` to `d` by the lists
     /// `via`: `s` holds a link to the first relay, `d` lists the last, and
     /// the link before it is held and listed at either end.
-    fn listed_path_with(
-        &self,
-        via: &BTreeMap<WorkerId, Vec<WorkerId>>,
-        s: WorkerId,
-        d: WorkerId,
-    ) -> bool {
+    fn listed_path_with(&self, via: &Lists, s: WorkerId, d: WorkerId) -> bool {
         let lists = |a: WorkerId, b: WorkerId| via[&a].contains(&b) || via[&b].contains(&a);
         let first = self.near(s);
         via[&d].iter().any(|&v| {
@@ -152,7 +187,7 @@ struct Seen<'a> {
     group: &'a Group,
     me: WorkerId,
     /// The `via` lists it goes by, which may be older than the group's.
-    via: &'a BTreeMap<WorkerId, Vec<WorkerId>>,
+    via: &'a Lists,
 }
 
 impl Links for Seen<'_> {
@@ -168,11 +203,22 @@ impl Links for Seen<'_> {
     fn unlinked(&self, _: WorkerId) -> bool {
         false
     }
+    fn held(&self) -> Vec<WorkerId> {
+        (self.group.view.members().iter().copied())
+            .filter(|&w| self.group.links(self.me, w))
+            .collect()
+    }
+    fn whole(&self, worker: WorkerId) -> bool {
+        self.via.whole.contains(&worker)
+    }
+    fn listing(&self, worker: WorkerId) -> Vec<WorkerId> {
+        self.via.listing.get(&worker).cloned().unwrap_or_default()
+    }
 }
 
 fn order(
     g: &Group,
-    via: &BTreeMap<WorkerId, Vec<WorkerId>>,
+    via: &Lists,
     me: WorkerId,
     to: WorkerId,
     exclude: &[WorkerId],
@@ -207,7 +253,7 @@ fn build(n: u64, rng: &mut Rng, dials: usize) -> (Group, BTreeSet<WorkerId>) {
         view: View::new(0, 0..n),
         dialled,
         fenced,
-        via: BTreeMap::new(),
+        via: Lists::default(),
         held: BTreeMap::new(),
         own: BTreeMap::new(),
         failed: BTreeSet::new(),
@@ -231,7 +277,7 @@ fn build(n: u64, rng: &mut Rng, dials: usize) -> (Group, BTreeSet<WorkerId>) {
             group.held.entry(b).or_default().insert(a);
         }
     }
-    group.via = (0..n).map(|w| (w, group.listed(w))).collect();
+    group.via = group.lists();
     (group, hidden)
 }
 
@@ -267,7 +313,7 @@ pub fn run(args: &Args, r: &mut Report) {
     let stale = group.via.clone();
     group.failed = BTreeSet::from([busiest]);
     let before = relay_choices(&group, &stale, &hidden);
-    group.via = (0..n).map(|w| (w, group.listed(w))).collect();
+    group.via = group.lists();
     let after = relay_choices(&group, &group.via, &hidden);
     let stranded = after.values().filter(|c| c.one_hop < c.requesters).count();
     let stranded_before = before.values().filter(|c| c.one_hop < c.requesters).count();
@@ -357,7 +403,7 @@ struct Choice {
 /// itself, tells for each whether its first relay is one hop away.
 fn relay_choices(
     g: &Group,
-    via: &BTreeMap<WorkerId, Vec<WorkerId>>,
+    via: &Lists,
     hidden: &BTreeSet<WorkerId>,
 ) -> BTreeMap<WorkerId, Choice> {
     let mut out = BTreeMap::new();
