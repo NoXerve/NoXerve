@@ -217,8 +217,8 @@ PLANTS |= {
     ],
 }
 
-# Calls: the last attempt goes only to a worker heard since the call moved
-# on, and waits for one (docs/protocol.md, section 9.3).
+# Calls: the last attempt goes only to a worker heard since it became due,
+# and waits for one (docs/protocol.md, section 9.3).
 PLANTS |= {
     "heard-before": [
         (
@@ -228,8 +228,16 @@ PLANTS |= {
         ),
         (
             RUNTIME + "machines/calls.rs",
-            "self.heard.get(w).is_some_and(|&r| r > round)",
-            f"self.heard.get(w).is_some_and(|&r| r > round || {on('heard-before')})",
+            ".filter(|&(_, &r)| r > round)",
+            f".filter(|&(_, &r)| r > round || {on('heard-before')})",
+        ),
+    ],
+    "since-moved-on": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "            && Self::is_last(route)\n            && route.due.is_none()\n",
+            f"            && (if {on('since-moved-on')} {{ !route.tried.is_empty() && "
+            "!Self::is_last(route) } else { Self::is_last(route) && route.due.is_none() })\n",
         ),
     ],
 }
@@ -254,6 +262,8 @@ CHECKS = {
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "heard-before": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
     "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
+    "since-moved-on": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "tests::the_last_attempt_takes_news_from_when_it_became_due -- --exact",
 }
 
 # By name: the test that finds the bug.

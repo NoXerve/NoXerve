@@ -21,7 +21,8 @@ pub(super) struct Routed(Mutex<BTreeMap<u64, mpsc::UnboundedSender<calls::Output
 impl Routed {
     /// Tells the call that `output` is about.
     pub(super) fn tell(&self, output: calls::Output) {
-        let calls::Output::Send { id, .. } = output else {
+        // A call ends here too: its last attempt had no worker left.
+        let (calls::Output::Send { id, .. } | calls::Output::Return(id)) = output else {
             return;
         };
         if let Some(call) = self.0.lock().expect("routed lock").get(&id) {
@@ -262,8 +263,8 @@ impl Mesh {
         }
     }
 
-    /// The rounds from moving on to the last attempt, of each call routed
-    /// here that made one.
+    /// The rounds from when the last attempt became due until it went out,
+    /// of each call routed here that made one.
     #[cfg(test)]
     pub(crate) fn last_tries(&self) -> Vec<u64> {
         let core = self.core.lock().expect("core lock");

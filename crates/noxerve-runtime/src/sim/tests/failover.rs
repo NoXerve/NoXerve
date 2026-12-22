@@ -75,12 +75,8 @@ impl Group {
         }
     }
 
-    /// Makes 120 calls that may repeat from the machines that are not to be
-    /// `lost`. Half of them have a key, whose first workers are those of
-    /// machines 2 and 3. They begin in the first 300 ms and take up to
-    /// 400 ms to run. Returns the rounds that each waited, and the failures.
-    /// The rounds from moving on to the last attempt, of each call of the
-    /// workers up that made one.
+    /// The rounds from when the last attempt became due until it went out,
+    /// of each call of the workers up that made one.
     fn last_tries(&self) -> Vec<u64> {
         let up = self.up.lock().unwrap();
         up.values()
@@ -88,6 +84,10 @@ impl Group {
             .collect()
     }
 
+    /// Makes 120 calls that may repeat from the machines that are not to be
+    /// `lost`. Half of them have a key, whose first workers are those of
+    /// machines 2 and 3. They begin in the first 300 ms and take up to
+    /// 400 ms to run. Returns the rounds that each waited, and the failures.
     async fn many_calls(&self, lost: &[u64]) -> (Vec<f64>, Vec<Failure>) {
         let callers: Vec<u64> = {
             let up = self.up.lock().unwrap();
@@ -328,7 +328,6 @@ fn a_call_that_may_not_repeat_says_that_its_outcome_is_not_known() {
     }
 }
 
-/// How many of `waits` ended within each number of rounds.
 /// How many of `rounds` there are of each number.
 fn tally(rounds: &[u64]) -> String {
     let mut counts = BTreeMap::new();
@@ -339,6 +338,7 @@ fn tally(rounds: &[u64]) -> String {
     counts.collect::<Vec<_>>().join(", ")
 }
 
+/// How many of `waits` ended within each number of rounds.
 fn spread(waits: &[f64]) -> String {
     let most = waits.iter().fold(0.0f64, |a, &b| a.max(b)).ceil() as usize;
     (1..=most)
@@ -395,7 +395,7 @@ fn no_call_fails_when_workers_are_lost_that_others_can_stand_in_for() {
                 spread(&waits)
             );
             eprintln!(
-                "LAST TRIES {n} workers, {times} by {what}, {} calls, by rounds from moving on: {}",
+                "LAST TRIES {n} workers, {times} by {what}, {} calls, by rounds from due: {}",
                 last.len(),
                 tally(&last)
             );
@@ -407,6 +407,72 @@ fn no_call_fails_when_workers_are_lost_that_others_can_stand_in_for() {
             let most = waits.iter().copied().fold(0.0, f64::max);
             assert!(most <= limit, "{n} workers, {times} by {what}: {most}");
         }
+    }
+}
+
+/// A call moves on from a worker that refuses it, which is no loss. The
+/// workers of another site, among them the next for its key, answer other
+/// calls of its caller, and then lose their power together. The last
+/// attempt of the call goes to none of them: only news from after its
+/// worker came into doubt counts.
+#[test]
+fn no_call_fails_when_a_site_is_lost_after_a_call_moved_on_for_a_refusal() {
+    for seed in seeds().0.take(3) {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.of(30).await;
+            let (callers, others, site) = (1..=10u64, 11..=20u64, 21..=30u64);
+            let id = |m| group.worker(m).unwrap().id();
+            let first = |m: u64, n: usize| {
+                let worker = group.worker(m).unwrap();
+                move |key: &Vec<u8>| worker.mesh().key_order(key, true, n)
+            };
+            let keys = || (0..u64::MAX).map(|n| n.to_be_bytes().to_vec());
+            // Its first worker refuses, and its next is of the site.
+            let order = first(1, 2);
+            let key = keys()
+                .find(|k| {
+                    let o = order(k);
+                    others.clone().any(|m| id(m) == o[0]) && site.clone().any(|m| id(m) == o[1])
+                })
+                .unwrap();
+            let (refuses, next) = (order(&key)[0], order(&key)[1]);
+            let refuses = Value::Text(refuses.to_string());
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            for caller in callers.clone() {
+                let worker = group.worker(caller).unwrap();
+                let (key, refuses) = (key.clone(), refuses.clone());
+                let answers = answers.clone();
+                group.world.spawn(async move {
+                    let args = vec![Value::Int(3_000), refuses];
+                    let got = worker.call_key(&key, "w.where", args, vec![]).await;
+                    answers.lock().unwrap().push(got.map(|r| r.value));
+                });
+            }
+            // A round later, every other worker of the site answers each
+            // caller: the next one has the calls, and comes first for no key.
+            group.world.sleep(millis(1_000)).await;
+            for caller in callers.clone() {
+                let worker = group.worker(caller).unwrap();
+                let order = first(caller, 1);
+                for m in site.clone().filter(|&m| id(m) != next) {
+                    let key = keys().find(|k| order(k)[0] == id(m)).unwrap();
+                    let got = worker.call_key(&key, "w.where", vec![Value::Int(0)], vec![]);
+                    assert!(got.await.is_ok(), "seed {seed}");
+                }
+            }
+            group.world.sleep(millis(500)).await;
+            for m in site.clone() {
+                group.lose_power(m);
+            }
+            while answers.lock().unwrap().len() < callers.clone().count() {
+                group.world.sleep(millis(50)).await;
+            }
+            let answers = answers.lock().unwrap();
+            let failed: Vec<_> = answers.iter().filter(|got| got.is_err()).collect();
+            assert!(failed.is_empty(), "seed {seed}: {failed:?}");
+        });
     }
 }
 
@@ -468,7 +534,7 @@ fn no_call_fails_when_a_site_is_lost_that_comes_first_for_its_key() {
             ));
             let last = group.last_tries();
             group.befell(&format!(
-                "LAST TRIES 5 of 30 by power, {} calls, by rounds from moving on: {}",
+                "LAST TRIES 5 of 30 by power, {} calls, by rounds from due: {}",
                 last.len(),
                 tally(&last)
             ));

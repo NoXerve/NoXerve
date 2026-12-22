@@ -292,6 +292,79 @@ fn the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt() {
     assert_eq!(step(&mut c, ended(2, Some(unavailable()))), []);
 }
 
+/// A call that moved on for a failure, and not a loss, may have heard the
+/// workers of another site after that, which are then lost together: the
+/// last attempt goes only to a worker heard since it became due, when the
+/// worker before it came into doubt.
+#[test]
+fn the_last_attempt_takes_news_from_when_it_became_due() {
+    let members: Vec<WorkerId> = (1..=9).collect();
+    let mut c = routed_in(&members, &[], false);
+    // 4 refuses: the call moves on to 2.
+    assert_eq!(step(&mut c, ended(4, Some(unavailable()))), send(2));
+    // 7 answers another call, then 7 and 2 lose their power.
+    assert_eq!(step(&mut c, answered(7)), []);
+    assert_eq!(step(&mut c, round(2, &[7])), []);
+    // 2 comes into doubt: the last attempt is due, and 7 was heard before.
+    assert_eq!(step(&mut c, Input::Doubted(vec![2])), []);
+    assert_eq!(step(&mut c, round(3, &[7])), []);
+    // 5 is heard after it.
+    assert_eq!(step(&mut c, round(4, &[5])), send(5));
+}
+
+/// With its last attempt waiting, a call whose workers left are gone from
+/// the view ends at once, as when it has tried as many as it may.
+#[test]
+fn a_call_ends_at_once_when_no_worker_is_left_for_its_last_attempt() {
+    let mut c = routed_in(&[1, 2, 3, 4], &[], false);
+    assert_eq!(step(&mut c, ended(4, Some(unavailable()))), send(2));
+    assert_eq!(step(&mut c, ended(2, Some(unavailable()))), []);
+    assert_eq!(step(&mut c, view(&[1, 2, 4], &[])), [Output::Return(1)]);
+    // Nothing is left of it.
+    assert_eq!(step(&mut c, answered(3)), []);
+}
+
+/// News costs nothing while no call waits, and for each call that waits
+/// it looks at the workers heard since its last attempt became due, however
+/// large the view is.
+#[test]
+fn news_looks_only_at_the_calls_that_wait() {
+    for n in [1_000, 3_000] {
+        let members: Vec<WorkerId> = (1..=n).collect();
+        let mut c = calls();
+        step(&mut c, view(&members, &[]));
+        step(&mut c, round(1, &[]));
+        for _ in 0..10 {
+            step(&mut c, answered(9));
+        }
+        assert_eq!(c.visits, (0, 0), "{n} workers");
+        // Ten calls wait for their last attempt.
+        for id in 1..=10 {
+            let route = Input::Route {
+                how: by_key(&[4, 2, 3]),
+                own: own(),
+                repeat: true,
+                deadline: 100,
+                now: 0,
+            };
+            step(&mut c, route);
+            let failed = |target| Input::Attempted {
+                id,
+                target,
+                failure: Some(unavailable()),
+                sent: true,
+                now: 1,
+                own: own(),
+            };
+            step(&mut c, failed(4));
+            assert_eq!(step(&mut c, failed(2)), [], "{n} workers");
+        }
+        // A worker tried by all answers: each call looks at it, and waits on.
+        assert_eq!(step(&mut c, answered(2)), [], "{n} workers");
+        assert_eq!(c.visits, (10, 10), "{n} workers");
+    }
+}
+
 #[test]
 fn an_attempt_that_never_went_out_does_not_count() {
     let unsent = |target| match ended(target, Some(unavailable())) {
@@ -336,6 +409,12 @@ fn an_attempt_that_never_went_out_does_not_count() {
     while let [Output::Send { target, .. }] = step(&mut c, unsent(tried[tried.len() - 1]))[..] {
         tried.push(target);
     }
+    // If it ran this one already, the last waits for news.
+    let news = (5..=40).find(|w| !tried.contains(w)).expect("a worker");
+    if let [Output::Send { target, .. }] = step(&mut c, answered(news))[..] {
+        tried.push(target);
+    }
+    assert_eq!(tried.len(), PICKS, "{tried:?}");
     assert!(tried.contains(&1), "{tried:?}");
     // Among such, three attempts still go out.
     let mut c = routed_in(&members, &[], false);
@@ -404,6 +483,7 @@ fn a_worker_is_checked_on_while_a_call_waits_for_it_that_can_go_elsewhere() {
     assert_eq!(step(&mut c, round(1, &[])), []);
     assert_eq!(step(&mut c, round(1, &[])), [Output::CheckOn(2)]);
     step(&mut c, ended(2, Some(unavailable())));
+    assert_eq!(step(&mut c, answered(3)), send(3));
     step(&mut c, round(1, &[]));
     assert_eq!(step(&mut c, round(1, &[])), []);
     // Nor does a call that may not repeat, or a worker in doubt already.

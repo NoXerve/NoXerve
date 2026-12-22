@@ -22,10 +22,11 @@
 //! The workers next in order may be lost as well, with the first or after
 //! it, and so may any worker heard before. So the last attempt goes to a
 //! worker that surely lives: this one, if it may run the call, or else one
-//! heard since the call last moved on, by a fresh heartbeat in a later
+//! heard since that attempt became due, by a fresh heartbeat in a later
 //! round of membership or by an answer to any call. Until there is one,
 //! the last attempt waits, and is not spent on a worker that may be lost
-//! too: news of one ends the wait, and the deadline the call. An
+//! too: news of one ends the wait. Only the calls that wait are looked at
+//! when news comes; with no worker left for them, they end at once. An
 //! attempt that never went out, because no link to its worker opened, does
 //! not count, and after it even a call that may not repeat goes on, for it
 //! has surely not run. Every other attempt counts, whatever became of its
@@ -211,12 +212,10 @@ struct Route {
     open: Vec<WorkerId>,
     tries: usize,
     deadline: u64,
-    /// When the call last moved on to another worker: the round of
-    /// membership under way, and the answers counted. Only a worker heard
-    /// after it takes the last attempt.
-    since: (u64, u64),
-    /// Whether its last attempt waits for news of a worker that lives.
-    waits: bool,
+    /// When its last attempt became due: the round of membership under
+    /// way, and the answers counted. Only a worker heard after it takes
+    /// that attempt.
+    due: Option<(u64, u64)>,
     /// What the caller gets if no worker can be tried at all.
     last: Failure,
 }
@@ -239,14 +238,21 @@ pub(crate) struct Calls {
     answered: BTreeSet<WorkerId>,
     /// The answers to calls counted.
     answers: u64,
-    /// The count at each worker's last answer.
-    answered_at: BTreeMap<WorkerId, u64>,
+    /// The workers that answered, by the count of their last answer.
+    answer_log: BTreeMap<u64, WorkerId>,
+    /// The count of each worker's last answer.
+    last_answer: BTreeMap<WorkerId, u64>,
+    /// The calls whose last attempt waits for news of a worker that lives.
+    waiting: BTreeSet<u64>,
     routes: BTreeMap<u64, Route>,
     next: u64,
-    /// For each last attempt that went out after its call moved on, the
-    /// rounds of membership from then.
+    /// For each last attempt, the rounds of membership from when it became
+    /// due until it went out.
     #[cfg(test)]
     pub(crate) last_tries: Vec<u64>,
+    /// The calls looked at for news, and the workers looked at for them.
+    #[cfg(test)]
+    pub(crate) visits: (u64, u64),
 }
 
 /// Whether a worker is in doubt, and its health.
@@ -266,11 +272,15 @@ impl Calls {
             heard: BTreeMap::new(),
             answered: BTreeSet::new(),
             answers: 0,
-            answered_at: BTreeMap::new(),
+            answer_log: BTreeMap::new(),
+            last_answer: BTreeMap::new(),
+            waiting: BTreeSet::new(),
             routes: BTreeMap::new(),
             next: 0,
             #[cfg(test)]
             last_tries: Vec::new(),
+            #[cfg(test)]
+            visits: (0, 0),
         }
     }
 
@@ -374,23 +384,21 @@ impl Calls {
     }
 
     /// A worker that surely lives and that call `route` has not tried: this
-    /// one, if it may run the call, or else one heard since the call last
-    /// moved on, by load.
+    /// one, if it may run the call, or else one heard since its last
+    /// attempt became due, by load.
     fn sure(&self, route: &Route) -> Option<WorkerId> {
         let me = route.own.me.0;
         if route.how.here && !route.tried.contains(&me) {
             return Some(me);
         }
-        let (round, answers) = route.since;
-        let since = |w: &WorkerId| {
-            self.heard.get(w).is_some_and(|&r| r > round)
-                || self.answered_at.get(w).is_some_and(|&a| a > answers)
-        };
+        let (round, answers) = route.due?;
         let lives = |w: &WorkerId| {
             *w != me && self.view.contains(*w) && !self.is_doubted(*w) && !route.tried.contains(w)
         };
-        let heard: BTreeSet<WorkerId> = (self.heard.keys().chain(self.answered_at.keys()))
-            .filter(|w| lives(w) && since(w))
+        let heard = (self.heard.iter()).filter(|&(_, &r)| r > round);
+        let answered = self.answer_log.range(answers + 1..).map(|(_, w)| w);
+        let heard: BTreeSet<WorkerId> = (heard.map(|(w, _)| w).chain(answered))
+            .filter(|w| lives(w))
             .copied()
             .collect();
         let heard = || heard.iter().copied();
@@ -403,41 +411,49 @@ impl Calls {
     }
 
     /// Whether the last attempt of call `route` waits for news of a worker
-    /// that lives: there is a worker it may still go to, and none was heard
-    /// since the call last moved on.
+    /// that lives: a worker of the view is left that it may go to, and none
+    /// was heard since that attempt became due.
     fn waits_for_news(&self, route: &Route) -> bool {
         let me = route.own.me.0;
-        let left = || (self.view.members().iter()).any(|&w| w != me && !route.tried.contains(&w));
+        let others = self.view.members().len() - usize::from(self.view.contains(me));
+        let tried = (route.tried.iter()).filter(|&&w| w != me && self.view.contains(w));
         route.sent < route.tries
             && route.tried.len() < PICKS
             && Self::is_last(route)
             && self.next_target(route).is_none()
-            && left()
+            && others > tried.count()
+    }
+
+    /// The last attempt of call `id` becomes due, unless it is already.
+    fn due(&mut self, id: u64) {
+        let now = (self.round, self.answers);
+        if let Some(route) = self.routes.get_mut(&id)
+            && Self::is_last(route)
+            && route.due.is_none()
+        {
+            route.due = Some(now);
+        }
     }
 
     /// Sends the next attempt of call `id`, if a worker is left for it.
     fn next_attempt(&mut self, id: u64, out: &mut Vec<Output>) -> bool {
-        let (round, answers) = (self.round, self.answers);
-        if let Some(route) = self.routes.get_mut(&id)
-            && !route.tried.is_empty()
-            && !Self::is_last(route)
-        {
-            route.since = (round, answers);
-        }
+        self.due(id);
         let next = self.routes.get(&id).and_then(|r| self.next_target(r));
         let (Some(target), Some(route)) = (next, self.routes.get_mut(&id)) else {
             return false;
         };
-        #[cfg(test)]
-        if Self::is_last(route) && !route.tried.is_empty() {
-            self.last_tries.push(self.round - route.since.0);
+        if Self::is_last(route) {
+            #[cfg(test)]
+            self.last_tries
+                .extend(route.due.map(|(r, _)| self.round - r));
+            route.due = None;
         }
         // The first round that begins was under way for a part only.
         (route.rounds, route.check) = (0, 2);
         route.sent += 1;
-        route.waits = false;
         route.tried.push(target);
         route.open.push(target);
+        self.waiting.remove(&id);
         out.push(Output::Send { id, target });
         true
     }
@@ -454,16 +470,52 @@ impl Calls {
     /// the next: it makes the attempts it has left at once, but for those
     /// at workers in doubt.
     fn move_on(&mut self, out: &mut Vec<Output>) {
-        let waiting = (self.routes.iter()).filter(|(_, r)| r.waits || self.waits_in_doubt(r));
+        let waiting = self.routes.iter().filter(|(_, r)| self.waits_in_doubt(r));
         let waiting: Vec<u64> = waiting.map(|(&id, _)| id).collect();
         for id in waiting {
-            let well = |c: &Self| {
-                let next = c.next_target(&c.routes[&id]);
-                next.is_some_and(|w| !c.is_doubted(w))
-            };
-            while well(self) && self.next_attempt(id, out) {}
-            let waits = self.waits_for_news(&self.routes[&id]);
-            self.routes.get_mut(&id).expect("the route").waits = waits;
+            self.go_on(id, out);
+        }
+    }
+
+    /// News of a worker that lives, or of the view: only the calls whose
+    /// last attempt waits are looked at.
+    fn news(&mut self, out: &mut Vec<Output>) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let waiting: Vec<u64> = self.waiting.iter().copied().collect();
+        for id in waiting {
+            #[cfg(test)]
+            {
+                self.visits.0 += 1;
+                let due = self.routes[&id].due.unwrap_or_default();
+                let heard = self.heard.values().filter(|&&r| r > due.0).count();
+                let answered = self.answer_log.range(due.1 + 1..).count();
+                self.visits.1 += (heard + answered) as u64;
+            }
+            self.go_on(id, out);
+        }
+    }
+
+    /// Makes the attempts that call `id` has left, but for those at workers
+    /// in doubt. Its last attempt waits for news of a worker that lives;
+    /// with no worker left for it and none under way, the call ends.
+    fn go_on(&mut self, id: u64, out: &mut Vec<Output>) {
+        loop {
+            self.due(id);
+            let next = self.routes.get(&id).and_then(|r| self.next_target(r));
+            if !next.is_some_and(|w| !self.is_doubted(w)) || !self.next_attempt(id, out) {
+                break;
+            }
+        }
+        let Some(route) = self.routes.get(&id) else {
+            return;
+        };
+        if self.waits_for_news(route) {
+            self.waiting.insert(id);
+        } else if self.waiting.remove(&id) && route.open.is_empty() {
+            self.routes.remove(&id);
+            out.push(Output::Return(id));
         }
     }
 }
@@ -476,15 +528,18 @@ impl Machine for Calls {
         match input {
             Input::View { view, unwell } => {
                 self.loads.retain(|w| view.contains(w));
-                self.answered_at.retain(|&w, _| view.contains(w));
+                self.last_answer.retain(|&w, _| view.contains(w));
+                self.answer_log.retain(|_, w| view.contains(*w));
                 (self.view, self.unwell) = (view, unwell);
                 self.move_on(out);
+                self.news(out);
             }
             Input::Doubted(doubted) => {
                 self.doubted = doubted;
                 if !self.doubted.is_empty() {
                     self.move_on(out);
                 }
+                self.news(out);
             }
             Input::Round { round, heard } => {
                 self.round = round;
@@ -505,7 +560,7 @@ impl Machine for Calls {
                 self.answered.clear();
                 let well = overdue.into_iter().filter(|&w| !self.is_doubted(w));
                 out.extend(well.map(Output::CheckOn));
-                self.move_on(out);
+                self.news(out);
             }
             Input::Began(worker) => self.loads.begin(worker),
             Input::Ended {
@@ -518,8 +573,11 @@ impl Machine for Calls {
                 if ok {
                     self.answered.insert(worker);
                     self.answers += 1;
-                    self.answered_at.insert(worker, self.answers);
-                    self.move_on(out);
+                    if let Some(old) = self.last_answer.insert(worker, self.answers) {
+                        self.answer_log.remove(&old);
+                    }
+                    self.answer_log.insert(self.answers, worker);
+                    self.news(out);
                 }
             }
             Input::Abandoned(worker) => self.loads.abandon(worker),
@@ -560,8 +618,7 @@ impl Machine for Calls {
                         open: Vec::new(),
                         tries: if repeat { TRIES } else { 1 },
                         deadline,
-                        since: (self.round, self.answers),
-                        waits: false,
+                        due: None,
                         last: Failure::new(FailureKind::Unavailable, last),
                     },
                 );
@@ -588,7 +645,9 @@ impl Machine for Calls {
                 let passes = failure.as_ref().is_some_and(|f| !sent || f.is_retryable());
                 if passes {
                     self.heard.remove(&target);
-                    self.answered_at.remove(&target);
+                    if let Some(old) = self.last_answer.remove(&target) {
+                        self.answer_log.remove(&old);
+                    }
                 }
                 let more = passes && now < route.deadline;
                 // Another attempt may still answer, unless it is in doubt.
@@ -598,7 +657,9 @@ impl Machine for Calls {
                 let waits = passes && !route.open.is_empty();
                 let news = more && stuck && !again && self.waits_for_news(route);
                 if news {
-                    self.routes.get_mut(&id).expect("the route").waits = true;
+                    self.waiting.insert(id);
+                } else {
+                    self.waiting.remove(&id);
                 }
                 if !again && !waits && !news {
                     self.routes.remove(&id);
@@ -607,6 +668,7 @@ impl Machine for Calls {
             }
             Input::Dropped(id) => {
                 self.routes.remove(&id);
+                self.waiting.remove(&id);
             }
         }
     }
