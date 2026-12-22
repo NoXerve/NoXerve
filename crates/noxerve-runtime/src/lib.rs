@@ -77,6 +77,8 @@ mod callables;
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub mod client;
 pub mod credentials;
+#[cfg(test)]
+mod depth;
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod driver;
 mod effects;

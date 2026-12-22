@@ -217,6 +217,55 @@ PLANTS |= {
     ],
 }
 
+# Depth: a module that only passes a peer call on to the mesh is a layer
+# more on the hot path of a call (docs/foundations.md, "Depth and span").
+PLANTS |= {
+    "pass-on-layer": [
+        (
+            RUNTIME + "callables.rs",
+            "use crate::serve::Job;\n",
+            "use crate::serve::Job;\n\n"
+            "pub(crate) mod passes_on {\n"
+            "    use std::sync::Arc;\n\n"
+            "    #[allow(clippy::too_many_arguments)]\n"
+            "    pub(crate) async fn peer_call(\n"
+            "        mesh: &Arc<crate::mesh::Mesh>,\n"
+            "        target: noxerve_placement::WorkerId,\n"
+            "        function: &str,\n"
+            "        args: Vec<noxerve_datatype::Value>,\n"
+            "        handles: Vec<super::Handle>,\n"
+            "        caller: Option<&crate::credentials::Caller>,\n"
+            "        pedigree: crate::pedigree::Pedigree,\n"
+            "    ) -> crate::mesh::Answer {\n"
+            "        mesh.peer_call(target, function, args, handles, caller, pedigree).await\n"
+            "    }\n"
+            "}\n",
+        ),
+        (
+            RUNTIME + "host/guest.rs",
+            "        let answer = self\n            .mesh\n            .peer_call(\n",
+            f"        let answer = if {on('pass-on-layer')} {{\n"
+            "            crate::callables::passes_on::peer_call(\n"
+            "                &self.mesh,\n"
+            "                target,\n"
+            "                &function,\n"
+            "                args,\n"
+            "                handles,\n"
+            "                self.caller.as_deref(),\n"
+            "                pedigree,\n"
+            "            )\n"
+            "            .await\n"
+            "        } else {\n"
+            "            self\n            .mesh\n            .peer_call(\n",
+        ),
+        (
+            RUNTIME + "host/guest.rs",
+            "                pedigree,\n            )\n            .await;\n        self.answer(answer)\n    }\n\n    async fn call_any(",
+            "                pedigree,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    async fn call_any(",
+        ),
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -235,6 +284,10 @@ CHECKS = {
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    # In the dev profile, whose line tables the depth check reads.
+    "pass-on-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
+    "| grep 'call: callables.rs:[0-9]* is on the path and in no layer'",
 }
 
 # By name: the test that finds the bug.

@@ -654,7 +654,6 @@ In the order in which they tell most about a running service:
 4. **Growth in keys, replicas and bytes**, and whole workers beyond 1,000: the simulated world needs more memory there than a CI machine has.
 5. **Latency and throughput under an open load**, cold start, speed-up from 1 to 30 workers, and COST, on a machine of their own with a clock. Which machine is not decided; nothing that can be counted waits for it.
 6. **`noxerve-sim` below 10 workers** for every scenario. Today only the scenarios `crashes` and `joins` run 3 and 5.
-7. **The depth of the hot paths**: the layers between a service's call and the frame or system call it causes ([foundations.md](foundations.md#depth-and-span)).
 
 ## References
 

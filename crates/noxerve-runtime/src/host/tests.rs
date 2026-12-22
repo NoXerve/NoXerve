@@ -53,6 +53,117 @@ pub(crate) async fn call_as_component(
     Ok(s.take(payload).unwrap().unwrap().0)
 }
 
+/// A component on the worker of `mesh`, as the host sees it: what it gets
+/// from the platform's imports. `state` is what its manifest declares.
+pub(crate) struct Component(
+    WorkerState,
+    /// The hold it holds, and its token.
+    Option<(
+        wasmtime::component::Resource<holds::HoldingRef>,
+        wasmtime::component::Resource<holds::TokenRef>,
+    )>,
+);
+
+impl Component {
+    pub(crate) fn on(mesh: &Arc<Mesh>, state: &[(&str, StateKind)]) -> Self {
+        let mut s = state_on(mesh);
+        s.declared = state.iter().map(|&(n, k)| (n.to_string(), k)).collect();
+        Self(s, None)
+    }
+
+    fn reply(&mut self, got: Result<WitPayload, WitError>) -> Result<Value, String> {
+        let payload = got.map_err(|e| format!("{e:?}"))?;
+        Ok(self.0.take(payload).unwrap().unwrap().0)
+    }
+
+    /// `peer.call` of `function` on `target`.
+    pub(crate) async fn call(
+        &mut self,
+        target: WorkerId,
+        function: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let got = self.0.call(target, function.into(), args).await.unwrap();
+        self.reply(got)
+    }
+
+    /// `peer.call-key` of `function` for `key`, or `peer.call-any` without
+    /// a key.
+    pub(crate) async fn call_routed(
+        &mut self,
+        key: Option<&[u8]>,
+        function: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let got = match key {
+            Some(key) => {
+                self.0
+                    .call_key(key.to_vec(), 0, function.into(), args)
+                    .await
+            }
+            None => self.0.call_any(function.into(), args).await,
+        };
+        self.reply(got.unwrap())
+    }
+
+    fn store(&mut self, name: &str) -> wasmtime::component::Resource<StoreRef> {
+        self.0.table.push(StoreRef { name: name.into() }).unwrap()
+    }
+
+    /// `state.store.get` of `key` in `name`.
+    pub(crate) async fn get(&mut self, name: &str, key: &[u8]) -> Result<Option<Value>, String> {
+        use bindings::noxerve::platform::state::HostStore;
+        let store = self.store(name);
+        let got = self.0.get(store, key.to_vec()).await.unwrap();
+        match got.map_err(|e| format!("{e:?}"))? {
+            Some(payload) => self.reply(Ok(payload)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// `state.store.put` of `value` under `key` in `name`.
+    pub(crate) async fn put(
+        &mut self,
+        name: &str,
+        key: &[u8],
+        value: &Value,
+    ) -> Result<(), String> {
+        use bindings::noxerve::platform::state::HostStore;
+        let store = self.store(name);
+        let value = self.0.give(value, Vec::new()).unwrap();
+        let got = self.0.put(store, key.to_vec(), value).await.unwrap();
+        got.map_err(|e| format!("{e:?}"))
+    }
+
+    /// `hold.holding.try-acquire` of the hold `name`: whether it got it.
+    pub(crate) async fn try_acquire(&mut self, name: &str) -> Result<bool, String> {
+        use bindings::noxerve::platform::hold::HostHolding;
+        use wasmtime::component::Resource;
+        let open = self.0.open(name.into(), None).await.unwrap();
+        let holding = open.map_err(|e| format!("{e:?}"))?;
+        let again = Resource::<holds::HoldingRef>::new_borrow(holding.rep());
+        match self.0.try_acquire(holding).await.unwrap() {
+            Ok(token) => {
+                self.1 = Some((again, token));
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// `hold.holding.release` of the hold it got last.
+    pub(crate) async fn release(&mut self) -> Result<(), String> {
+        use bindings::noxerve::platform::hold::HostHolding;
+        let (holding, token) = self.1.take().ok_or("holds nothing")?;
+        let released = self.0.release(holding, token).await.unwrap();
+        released.map_err(|e| format!("{e:?}"))
+    }
+}
+
 /// Hosts the hello component as the service `manifest` describes,
 /// with the grant `kernel`.
 pub(super) async fn spawn_with(

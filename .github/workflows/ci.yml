@@ -186,6 +186,14 @@ jobs:
           cargo test --locked
           ${{ needs.pick.outputs.packages || '--workspace --exclude noxerve-example-pair --exclude noxerve-example-hold --exclude noxerve-example-host-wasm' }}
           ${{ !needs.pick.outputs.packages && runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
+      # Design principle 16: the layers and the waits of each hot path, read
+      # from the stack of the frames it causes, against a limit. The paths
+      # over it are listed in .github/deep-paths.txt, and the list only gets
+      # shorter. It reuses the build of the tests above; a run of other
+      # crates alone leaves it out.
+      - name: Depth of the hot paths
+        if: ${{ runner.os == 'Linux' && (!needs.pick.outputs.packages || contains(needs.pick.outputs.packages, 'noxerve-runtime')) }}
+        run: cargo test --locked -p noxerve-runtime --lib depth -- --nocapture
       # Here only their test that holds one seed of each bus and one model to
       # fixed values runs; on Linux it runs with the others.
       - name: Protocol checks, the same runs on every OS
