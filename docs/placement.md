@@ -118,9 +118,24 @@ Classes 1 to 3 need no dial, and come before every class that does: a dial may t
 
 **What it promises.** With current records, whenever a listed path from `s` to `d` exists, the first stream `s` opens goes along one, however long a dial would take. No attempt dials a worker while a link it holds that can still lead to `d` is untried. One attempt opens at most three streams and dials at most six workers, whatever the size of the group. When `d` accepted none of its links, every path of two relays to it through links the workers on it hold is found within three attempts, as long as `s` holds at most nine links ([`RELAY_TRIES`](../crates/noxerve-placement/src/relays.rs) streams per attempt, each failed relay marked). A path through a link neither end lists, to a worker that accepts links, is found only through classes 3 to 5, and not surely: finding every such path would take asking every worker `s` links to, which is a flood.
 
-**Measured.** `noxerve-sim` applies this rule to 1,000 workers on every change, and 5,000 nightly, of which a tenth accept no links and hold direct links only to the eight workers each dialled. Every worker that needs a relay to such a worker ranks the same first relay, and that relay holds a direct link to it, so every relayed pair is one hop apart. No worker relays for more than 2 of them (3 at 5,000 workers), against a mean of 1.06. When the busiest relay fails, every worker moves its targets to the same next relay. A target that listed the failed worker without relaying through it lists another in its place, and that one can outrank its first relay: at 5,000 workers, one target of 502 changed relays this way.
+**Measured.** `noxerve-sim` applies this rule to 1,000 workers on every change, and 5,000 nightly, of which a tenth accept no links and hold direct links only to the eight workers each dialled; each of those lists all eight. Every worker that needs a relay to such a worker ranks the same first relay, and that relay holds a direct link to it, so every relayed pair is one hop apart. No worker relays for more than 2 of them at 1,000 workers, and 3 at 3,000 and 5,000, against a mean of 1.04 to 1.11. When the busiest relay fails, every worker moves its targets to the same next relay, and no target of another relay moves.
 
-A twentieth of the workers are also fenced: they hold direct links only to the eight workers they dialled and can open no other. The other workers each dial eight workers too, and every worker lists only links it holds. From each fenced worker to each worker that accepts no links, the simulation makes attempts as the runtime library does: by the links each worker holds, with the marks of the dials that failed, and with every dial that cannot open hanging until the attempt gives up. It counts the pairs whose first stream misses a listed path, which the promise above bounds at none, and reports the rest as measured: the pairs that three attempts miss, also with lists that are stale because a fiftieth of the workers failed, and the streams and dials of an attempt, bounded by three and six.
+A twentieth of the workers are also fenced: they hold direct links only to the eight workers they dialled and can open no other. The other workers each dial eight workers too, and list three of the links they hold. From each fenced worker to each worker that accepts no links, the simulation makes up to three attempts as the runtime library does: by the links each worker holds, with the marks of the dials that failed and of the relays that answered they have no path, and with every dial that cannot open hanging until the attempt gives up. It asserts that no first stream misses a listed path, that no attempt dials while a link it holds can still lead to the end, and that three attempts reach every pair a path of two relays over held links joins. It measured, in one run each (seed 1):
+
+| | 1,000 workers | 3,000 workers | 5,000 workers |
+|---|---|---|---|
+| fenced pairs joined by a path of two relays | 4,230 | 42,534 | 103,914 |
+| of them over links the workers on it hold | 3,033 | 14,619 | 23,230 |
+| of them with a listed path | 1,462 | 5,526 | 8,564 |
+| pairs the first attempt misses | 0 | 0 | 0 |
+| pairs three attempts miss | 0 | 0 | 0 |
+| the same, with lists stale because a fiftieth of the workers failed | 0 | 288 | 335 |
+| pairs the order before this one misses in three tries | 4,114 | 42,137 | 103,366 |
+| streams opened per attempt: mean, most | 1.00, 1 | 1.03, 3 | 1.01, 3 |
+| workers the opening worker dialled per attempt: mean, most | 0, 0 | 0.003, 1 | 0.002, 1 |
+| workers listed in `via`: mean over all workers, most | 3.70, 8 | 3.74, 8 | 3.71, 8 |
+
+The bounds of an attempt are three streams and six dials; the most observed is three streams and one dial. With stale lists, some pairs are missed until the lists of the failed workers' neighbours change; the simulation counts them and does not bound them.
 
 ### Select: counts, shares and scopes
 
