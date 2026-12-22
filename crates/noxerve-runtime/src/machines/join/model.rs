@@ -64,6 +64,9 @@ pub(crate) enum Rule {
     /// Planted: such a worker takes no word of a member that the start
     /// that admitted it is gone.
     Deaf,
+    /// Planted: such a worker does not ask a member again whose watch on
+    /// that start ended without a word.
+    NoRewatch,
 }
 
 impl Rule {
@@ -77,7 +80,8 @@ impl Rule {
             | Rule::Limbo
             | Rule::Island
             | Rule::Hasty
-            | Rule::Deaf => closed,
+            | Rule::Deaf
+            | Rule::NoRewatch => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -152,6 +156,9 @@ struct Setting {
     amnesia: bool,
     /// Whether the frames that wait on a link are delivered one by one.
     frames: bool,
+    /// The watches of workers in limbo that end without a word: the word
+    /// is lost, or the link closes.
+    losses: u32,
 }
 
 /// One worker of the composite.
@@ -221,6 +228,13 @@ struct World {
     taken: Vec<Input>,
     /// Whether worker 0 crashed, which ended that join.
     restarted: bool,
+    /// The newest start of the second worker that the first heard of on a
+    /// link of a join.
+    learned: BTreeMap<(usize, usize), u64>,
+    /// The watches of workers in limbo, by the worker, then the member
+    /// asked: whether it is under way, or ended without a word.
+    watches: BTreeMap<(usize, usize), bool>,
+    losses: u32,
 }
 
 /// One event of the composite.
@@ -234,10 +248,15 @@ enum Event {
     /// The start that admitted this worker, which is not in the group yet,
     /// is gone: it joins again.
     Orphaned(usize),
-    /// A member that this worker, not in the group yet, asks tells it that
-    /// the start that admitted it is gone: it joins again, and keeps the
-    /// address of that start.
-    Verdict(usize),
+    /// The first worker, not in the group yet, asks the second to say
+    /// once the start that admitted it is gone.
+    Watch(usize, usize),
+    /// That watch ends without a word.
+    Lost(usize, usize),
+    /// The second worker, a member, tells the first, which watches through
+    /// it, that the start that admitted it is gone: it joins again, and
+    /// keeps the address of that start.
+    Verdict(usize, usize),
     Crash(usize),
     Restart(usize),
     /// The second worker, a member, comes to know the start of the first
@@ -310,6 +329,9 @@ impl Setting {
             revived: BTreeSet::new(),
             taken: Vec::new(),
             restarted: false,
+            learned: BTreeMap::new(),
+            watches: BTreeMap::new(),
+            losses: self.losses,
         };
         for i in 0..n {
             if self.founding[i].is_some() {
@@ -405,6 +427,7 @@ impl World {
             }
         }
         self.paused.retain(|&(from, _)| from != i);
+        self.end_watches(i);
     }
 
     /// Worker `i` closes its link to `j`.
@@ -588,9 +611,7 @@ impl World {
                     if self.orphaned_now(s, i) {
                         events.push(Event::Orphaned(i));
                     }
-                    if self.verdict_now(s, i) {
-                        events.push(Event::Verdict(i));
-                    }
+                    self.watch_events(s, i, &mut events);
                 }
                 Worker::Down => events.push(Event::Restart(i)),
                 Worker::Member if self.falls > 0 && s.founding[i].is_none() => {
@@ -611,7 +632,16 @@ impl World {
             }
             Event::Enters(i) => self.enters(i),
             Event::Orphaned(i) => self.orphaned(s, i, None),
-            Event::Verdict(i) => self.verdict(s, i),
+            Event::Watch(i, j) => {
+                self.watches.insert((i, j), true);
+                Ok(())
+            }
+            Event::Lost(i, j) => {
+                self.losses -= 1;
+                self.watches.insert((i, j), false);
+                Ok(())
+            }
+            Event::Verdict(i, _) => self.verdict(s, i),
             Event::Crash(i) => {
                 self.restarted |= i == 0;
                 self.admitted_by.remove(&i);
@@ -670,12 +700,14 @@ impl World {
                 let link = self.links.get_mut(&(i, j)).expect("a link");
                 match link {
                     Link::Asked if up && !admits => {
+                        self.learn(j, i);
                         return self.input(s, j, Input::Asked(i as u64));
                     }
                     Link::Open(frames) if !frames.is_empty() => {
                         let (from, reports) = frames.pop_front().expect("a frame");
                         let from = start(j as u64, from);
                         self.answered(i, at);
+                        self.learn(i, j);
                         return self.input(s, i, Input::Joining { at, from, reports });
                     }
                     _ => {}
@@ -684,6 +716,7 @@ impl World {
                 if link == Link::Closed || !up {
                     self.input(s, i, Input::Unanswered(at, String::new()))
                 } else {
+                    self.learn(i, j);
                     let (asked, now) = (self.askers[&(i, j)], self.incarnations[i]);
                     if let Some(&known) = self.known.get(&(j, i)).filter(|&&k| k >= asked) {
                         return self.refuse(s, i, j, known);
@@ -830,6 +863,7 @@ fn sweep(
             rising: None,
             amnesia: false,
             frames: false,
+            losses: 0,
         }));
     }
     let label = format!(
@@ -838,94 +872,14 @@ fn sweep(
     run(&settings, &label)
 }
 
-#[test]
-fn three_workers_found_one_group_whatever_their_addresses() {
-    for founding in [
-        [FOUND, WAIT, WAIT],
-        [FOUND, WAIT, MEMBER],
-        [FOUND, FAIL, FAIL],
-        [FOUND, FAIL, WAIT],
-        [FAIL, FAIL, FAIL],
-        [FAIL, FAIL, MEMBER],
-        [FOUND, FOUND, WAIT],
-        [FOUND, FOUND, FOUND],
-        [FOUND, FOUND, MEMBER],
-    ] {
-        holds(&sweep(&founding, 2, true, (0, 0), Rule::Closed, false));
-    }
-}
-
-/// Three joining workers next to a member of an existing group: all 512
-/// ways to hand out their addresses.
-#[test]
-fn no_worker_founds_next_to_a_group_that_can_admit_it() {
-    let swept = sweep(
-        &[FOUND, WAIT, WAIT, MEMBER],
-        3,
-        false,
-        (0, 0),
-        Rule::Closed,
-        false,
-    );
-    assert_eq!(swept.settings, 512);
-    holds(&swept);
-}
-
-/// The planted rules: a founder that looks at its own addresses alone, and
-/// one that looks one worker further. The sweep finds the second group
-/// each starts.
-#[test]
-fn a_founder_that_does_not_look_all_the_way_is_found() {
-    let settings = [FOUND, WAIT, WAIT, MEMBER];
-    let joining = sweep(&settings, 3, false, (0, 0), Rule::Joining, false);
-    let waiting = sweep(&settings, 3, false, (0, 0), Rule::Waiting, false);
-    assert!(joining.broken.len() > waiting.broken.len());
-    let (chain, broken) = waiting
-        .broken
-        .iter()
-        .min_by_key(|(s, _)| s.addresses.iter().map(BTreeSet::len).sum::<usize>())
-        .expect("a second group");
-    assert_eq!(
-        chain.addresses,
-        [vec![1], vec![2], vec![3], vec![]].map(BTreeSet::from_iter),
-        "{broken}"
-    );
-}
-
-/// One joining worker crashes and starts again, at any point.
-#[test]
-fn a_crash_of_a_joining_worker_starts_no_second_group() {
-    for founding in [[FOUND, WAIT, MEMBER], [FOUND, FAIL, MEMBER]] {
-        holds(&sweep(&founding, 2, true, (1, 0), Rule::Closed, false));
-    }
-}
-
 mod raised;
 mod random;
 mod rejoin;
 mod search;
+mod sweeps;
+mod watch;
 
 use search::*;
-
-/// The sweeps of protocol.yml.
-#[test]
-fn the_nightly_sweeps_hold() {
-    if !full() {
-        return;
-    }
-    let one = [FOUND, WAIT, WAIT, MEMBER];
-    let two = [FOUND, FOUND, WAIT, MEMBER];
-    for founding in [[FOUND, WAIT, WAIT], [FOUND, FAIL, WAIT], [FAIL, FAIL, FAIL]] {
-        holds(&sweep(&founding, 2, true, (1, 0), Rule::Closed, true));
-    }
-    holds(&sweep(&one, 3, true, (0, 0), Rule::Closed, true));
-    holds(&sweep(&two, 3, true, (0, 0), Rule::Closed, true));
-    holds(&sweep(&one, 3, false, (1, 0), Rule::Closed, true));
-    holds(&sweep(&one, 3, false, (0, 1), Rule::Closed, true));
-    holds(&sweep(&two, 3, false, (0, 1), Rule::Closed, true));
-    let alone = [FOUND, WAIT, WAIT, WAIT];
-    holds(&sweep(&alone, 2, true, (0, 0), Rule::Closed, true));
-}
 
 #[test]
 fn the_join_machine_obeys_the_laws_of_state_machines() {

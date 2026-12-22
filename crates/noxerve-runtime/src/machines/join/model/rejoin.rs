@@ -2,12 +2,15 @@
 //! that were admitted and are not in the group yet. Such a worker is in
 //! limbo: it admits nobody, and enters the group only once the start that
 //! admitted it answers its gossip with the group's list, which no worker in
-//! limbo gives. Once that start is gone, which it knows when a later start
-//! of that worker answers, it joins again, as the same start, through its
-//! own addresses, and answers those that ask it with that join's reports.
-//! It also asks the members among its addresses about that start: once one
-//! says that the start is gone, it joins again too, and keeps the address
-//! of that start, which no silence settles then.
+//! limbo gives. Once that start is gone, which it knows when it hears of a
+//! later start of that worker on a link (one that asks it, or answers it,
+//! or its gossip once that start runs), it joins again, as the same
+//! start, through its own addresses, and answers those that ask it with
+//! that join's reports. It also watches that start through the other
+//! workers among its addresses, asking again on a later round a watch
+//! that ended without a word ([`World::watch_events`]): once a member says
+//! that the start is gone, it joins again too, and keeps the address of
+//! that start, which no silence settles then.
 //! The laws: no worker takes a list from one in limbo for the group's (no
 //! island, [`World::enters`]); no worker that was in limbo founds or fails
 //! while the start that admitted it is in the group or away for a while
@@ -46,19 +49,6 @@ impl World {
         (s.addresses[i].iter().copied()).any(|j| s.can_reach(i, j) && self.is_up(j) && member(j))
     }
 
-    /// Whether worker `i`, in limbo, may hear from a member among its
-    /// addresses that the start that admitted it is gone: that start is
-    /// not in the group, or a later one is. Planted `Deaf`: never.
-    pub(super) fn verdict_now(&self, s: &Setting, i: usize) -> bool {
-        let Some(&(through, start)) = self.admitted_by.get(&i) else {
-            return false;
-        };
-        let gone = self.workers[through] != Worker::Member || self.starts[through] > start;
-        let member =
-            |&j: &usize| j != through && s.can_reach(i, j) && self.workers[j] == Worker::Member;
-        s.rule != Rule::Deaf && gone && s.addresses[i].iter().any(member)
-    }
-
     /// A member told worker `i`, in limbo, that the start that admitted it
     /// is gone: it joins again, and keeps the address of that start.
     pub(super) fn verdict(&mut self, s: &Setting, i: usize) -> Result<(), String> {
@@ -78,12 +68,14 @@ impl World {
             ));
         }
         self.workers[i] = Worker::Member;
+        self.watches.retain(|&(w, _), _| w != i);
         Ok(())
     }
 
     /// Whether worker `i`, in limbo, may know that the start that admitted
-    /// it is gone: a later start of that worker is up. Planted `Hasty`: as
-    /// soon as that start does not answer.
+    /// it is gone: it heard of a later start of that worker on a link of a
+    /// join, or its gossip reaches one that runs. Planted `Hasty`: as soon
+    /// as that start does not answer.
     pub(super) fn orphaned_now(&self, s: &Setting, i: usize) -> bool {
         let Some(&(through, start)) = self.admitted_by.get(&i) else {
             return false;
@@ -91,7 +83,11 @@ impl World {
         match s.rule {
             Rule::Limbo => false,
             Rule::Hasty => !self.lists(s, through),
-            _ => self.starts[through] > start && self.is_up(through),
+            _ => {
+                let heard = self.learned.get(&(i, through)).is_some_and(|&l| l > start);
+                let runs = matches!(self.workers[through], Worker::Member | Worker::Admitted(..));
+                heard || (s.can_reach(i, through) && runs && self.starts[through] > start)
+            }
         }
     }
 
@@ -129,6 +125,7 @@ impl World {
             unreachable!("only a worker in limbo is orphaned");
         };
         self.workers[i] = Worker::Joining(join.clone());
+        self.watches.retain(|&(w, _), _| w != i);
         self.input(s, i, Input::Again(kept))
     }
 
@@ -192,6 +189,7 @@ fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
                 rising,
                 amnesia,
                 frames,
+                losses: 0,
             });
         }
     }
@@ -243,6 +241,7 @@ fn members_that_come_back(
                 rising,
                 amnesia,
                 frames: false,
+                losses: 0,
             });
         }
     }
@@ -347,8 +346,8 @@ fn a_worker_in_limbo_whose_admitter_is_away_for_a_while_waits_for_it() {
 /// Worker 2 is admitted by member 0 or member 1, and 0 may crash before 2
 /// is in the group and come back without its state, set to fail, through
 /// 2, through 1 and 2, or through 2 that it cannot reach, when it fails:
-/// it may never be in the group again. With `waiter`, worker 3 joins
-/// through 2 alone.
+/// it may never be in the group again. A watch of 2 may end once without
+/// a word. With `waiter`, worker 3 joins through 2 alone.
 fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
     let mut settings = Vec::new();
     for founding in [WAIT, FOUND, FAIL] {
@@ -378,6 +377,7 @@ fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
                 rising: FAIL,
                 amnesia: true,
                 frames: false,
+                losses: 1,
             });
         }
     }
@@ -403,8 +403,9 @@ fn a_worker_in_limbo_whose_admitter_is_gone_for_good_enters_through_a_member() {
 /// found, wait for each other for ever; one that admits whoever asks, and
 /// whose list they take for the group's, makes an island; one that takes
 /// its admitter for gone while it is away founds a group of its own or
-/// fails; one that takes no word of a member that its admitter is gone
-/// waits for ever, with those that wait for it.
+/// fails; one that takes no word of a member that its admitter is gone,
+/// or asks no member again whose watch ended without a word, waits for
+/// ever, with those that wait for it.
 #[test]
 fn a_worker_in_limbo_that_waits_for_ever_or_admits_is_found() {
     let broken = |settings: Vec<Setting>, label: &str, law: &str| {
@@ -432,6 +433,11 @@ fn a_worker_in_limbo_that_waits_for_ever_or_admits_is_found() {
         broken(
             admitter_dies(waiter, Rule::Deaf),
             "Deaf",
+            "a cycle of joining waits",
+        );
+        broken(
+            admitter_dies(waiter, Rule::NoRewatch),
+            "NoRewatch",
             "a cycle of joining waits",
         );
     }

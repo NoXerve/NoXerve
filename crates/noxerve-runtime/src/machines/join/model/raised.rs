@@ -150,6 +150,7 @@ fn members_that_crash(founding: Option<Founding>, rule: Rule) -> Vec<Setting> {
         rising: None,
         amnesia: false,
         frames: false,
+        losses: 0,
     };
     let mut settings = vec![setting(1, 0)];
     if full() {
