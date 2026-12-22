@@ -5,14 +5,19 @@ use super::*;
 /// A worker that was shut down does nothing more, though its process goes
 /// on and a program keeps using its handle, and its machine's next worker
 /// is heard in its place. Every write it was told done stays in the group.
+/// Each shutdown the plan drew happened, and the seeds drew some.
 #[test]
 fn a_worker_that_was_shut_down_is_silent() {
-    let mut stopped = 0;
+    let mut drawn = 0;
     let (seeds, usual) = seeds();
     let seeds = if usual { 0..10 } else { seeds };
     for seed in seeds {
         let Ended {
-            ledger, sum, noise, ..
+            ledger,
+            sum,
+            noise,
+            stops,
+            ..
         } = run(seed, Plan { stops: true });
         check(seed, &ledger, sum);
         let some = &noise[..noise.len().min(5)];
@@ -21,9 +26,10 @@ fn a_worker_that_was_shut_down_is_silent() {
             "seed {seed}: {} times: {some:#?}",
             noise.len()
         );
-        stopped += ledger.stopped;
+        assert_eq!(ledger.stopped, stops, "seed {seed}: shutdowns");
+        drawn += stops;
     }
-    assert!(!usual || stopped > 5, "{stopped} workers were shut down");
+    assert!(!usual || drawn > 0, "the seeds drew no shutdown");
 }
 
 /// What a worker was before it left stays with it: it answers no request
@@ -75,7 +81,9 @@ impl Group {
         let lead = one.hold("lead").unwrap();
         lead.acquire().await.unwrap();
         lead.release().await.unwrap();
-        let blob = one.blob("files").unwrap().put(b"some bytes").await.unwrap();
+        let blob = (one.blob("files").unwrap().put(b"some bytes").await)
+            .unwrap()
+            .id();
         world.sleep(millis(1_000)).await;
 
         let to = gone.id();

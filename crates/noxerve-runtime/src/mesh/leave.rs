@@ -214,6 +214,9 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.stop();
         }
+        for blob in self.blobs.values() {
+            blob.stop();
+        }
     }
 
     /// Closes every link, and ends this start.
