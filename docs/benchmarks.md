@@ -639,6 +639,7 @@ For the rest, improving one cost can worsen another. These are the pairs, the se
 | First call without a wait | memory and keep-alives of open links | links stay open once used | every worker ends up with a link to every other |
 | One sync for many writes | latency of the first of them | writes are not batched | not measured yet |
 | A cut-off holder stops sooner | messages | a confirm every 5 rounds of the hold, a stop after 20 without one | what a confirm costs is [above](#what-an-operation-costs) |
+| A relay reaches a worker that accepted no links without streams on links that lead nowhere | dials while a link that leads there, unlisted, is untried | the last relay takes the worker's word (`via-dialled`): the workers it lists before the relay's other links ([placement.md](placement.md#relays)) | where such workers dial ten and list eight, three attempts still reach every pair; 95, 785 and 1,262 dials come first at 1,000, 3,000 and 5,000 workers, none where they dial eight |
 
 **The method.** Sweep one setting, measure both costs at each size, and keep only the values that no other value beats on both: the Pareto front. A setting is chosen on that front. A design that is beaten on both sides is waste to remove, not a trade-off; direct broadcast to 1,000 workers is an example. There is no total score, because it would hide what was given up.
 
