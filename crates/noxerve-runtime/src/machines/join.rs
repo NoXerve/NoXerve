@@ -105,8 +105,10 @@ pub(crate) enum Input {
     /// The start that admitted this worker is gone, and this worker is not
     /// in the group yet: nobody gives it the group's list. It joins again,
     /// as the same start, through the same addresses, and goes on telling
-    /// those that asked what it depends on.
-    Again,
+    /// those that asked what it depends on. With the place of that start's
+    /// address if a member said that start is gone, and no later start of
+    /// it is known: no silence there settles it.
+    Again(Option<usize>),
 }
 
 /// One output of the `join` state machine.
@@ -163,6 +165,8 @@ struct Address {
     refused: bool,
     /// It was asked by a start before this one, and has not answered yet.
     earlier: bool,
+    /// It is kept: only an answer settles it, never silence.
+    kept: bool,
     /// Why the last attempt got no answer.
     why: String,
 }
@@ -259,6 +263,7 @@ impl Join {
                     failed: 0,
                     refused: false,
                     earlier: false,
+                    kept: false,
                     why: String::new(),
                 };
                 order.len()
@@ -282,7 +287,20 @@ impl Join {
 
     fn is_settled(&self, i: usize) -> bool {
         let a = &self.addresses[i];
+        self.is_quiet(i) && (a.refused || !a.kept)
+    }
+
+    /// Whether the address refused, or its attempts got no answer: asking
+    /// it again changes nothing until it answers.
+    fn is_quiet(&self, i: usize) -> bool {
+        let a = &self.addresses[i];
         !matches!(a.at, At::Waiting(..)) && (a.refused || a.failed >= self.config.attempts)
+    }
+
+    /// Whether an address that only an answer settles is not settled.
+    #[cfg(test)]
+    fn keeps(&self) -> bool {
+        (0..self.addresses.len()).any(|i| self.addresses[i].kept && !self.is_settled(i))
     }
 
     /// Whether the address gives an answer this worker waits for.
@@ -545,7 +563,7 @@ impl Machine for Join {
                 self.askers.remove(&link);
             }
             // Its report goes on past what it said before.
-            Input::Again if self.end == Some(End::InGroup) => {
+            Input::Again(kept) if self.end == Some(End::InGroup) => {
                 let again = Self::new(self.config.clone(), self.order.clone());
                 let report = Report {
                     number: self.report.number,
@@ -558,6 +576,9 @@ impl Machine for Join {
                     started: true,
                     ..again
                 };
+                if let Some(a) = kept.and_then(|i| self.addresses.get_mut(i)) {
+                    a.kept = true;
+                }
             }
             // Once the join is over, only those that ask matter.
             _ if self.end.is_some() => return,
@@ -628,7 +649,7 @@ impl Machine for Join {
             | Input::Joining { .. }
             | Input::Unanswered(..)
             | Input::Late(_)
-            | Input::Again => {}
+            | Input::Again(_) => {}
         }
         // An admission counts once no request made before a raise waits.
         let held = self.addresses.iter().position(|a| a.at == At::Held);

@@ -137,7 +137,7 @@ impl Task {
             // does not answer for a while, says nothing of the kind: the
             // gossip join goes on asking it.
             Heard::Started(worker, incarnation) if self.is_passed(worker, incarnation) => {
-                join::Input::Again
+                join::Input::Again(None)
             }
             Heard::Started(..) => return,
         };

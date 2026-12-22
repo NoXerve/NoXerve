@@ -61,6 +61,9 @@ pub(crate) enum Rule {
     /// Planted: such a worker takes the start that admitted it for gone
     /// while it is away, as when its link breaks for a while.
     Hasty,
+    /// Planted: such a worker takes no word of a member that the start
+    /// that admitted it is gone.
+    Deaf,
 }
 
 impl Rule {
@@ -73,7 +76,8 @@ impl Rule {
             | Rule::Unawaited
             | Rule::Limbo
             | Rule::Island
-            | Rule::Hasty => closed,
+            | Rule::Hasty
+            | Rule::Deaf => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -203,8 +207,8 @@ struct World {
     /// the member, then the worker.
     known: BTreeMap<(usize, usize), u64>,
     /// The admissions of its start that each worker has in hand, by the
-    /// worker, then the member.
-    held: BTreeSet<(usize, usize)>,
+    /// worker, then the member: the start of the member that gave it.
+    held: BTreeMap<(usize, usize), u64>,
     /// The workers an address answered after they had settled it, and told
     /// the others so, and those they admitted: only a crash brings that
     /// about.
@@ -230,6 +234,10 @@ enum Event {
     /// The start that admitted this worker, which is not in the group yet,
     /// is gone: it joins again.
     Orphaned(usize),
+    /// A member that this worker, not in the group yet, asks tells it that
+    /// the start that admitted it is gone: it joins again, and keeps the
+    /// address of that start.
+    Verdict(usize),
     Crash(usize),
     Restart(usize),
     /// The second worker, a member, comes to know the start of the first
@@ -298,7 +306,7 @@ impl Setting {
             admitted_by: BTreeMap::new(),
             lates: self.lates,
             known: BTreeMap::new(),
-            held: BTreeSet::new(),
+            held: BTreeMap::new(),
             revived: BTreeSet::new(),
             taken: Vec::new(),
             restarted: false,
@@ -370,9 +378,12 @@ impl World {
         }
     }
 
+    /// One of `workers` that may found a group: set to, and joining, with
+    /// no address that only an answer settles left unsettled.
     fn founder(&self, s: &Setting, workers: &BTreeSet<usize>) -> Option<usize> {
         workers.iter().copied().find(|&i| {
-            s.founding(i) == Some(Founding::Found) && matches!(self.workers[i], Worker::Joining(_))
+            s.founding(i) == Some(Founding::Found)
+                && matches!(&self.workers[i], Worker::Joining(join) if !join.keeps())
         })
     }
 
@@ -459,7 +470,12 @@ impl World {
                     if o == Output::Found {
                         self.unawaited(i, "founds")?;
                     }
-                    self.held.retain(|&(w, _)| w != i);
+                    let by = |place| self.held.get(&(i, to(place))).copied();
+                    let by = match o {
+                        Output::Joined(place) => by(place),
+                        _ => None,
+                    };
+                    self.held.retain(|&(w, _), _| w != i);
                     if o == Output::Found {
                         let others = self.admitters(s, i, false);
                         if let Some(m) = self.in_a_group(&others) {
@@ -484,7 +500,8 @@ impl World {
                     let was = std::mem::replace(&mut self.workers[i], Worker::Member);
                     if let (Worker::Joining(join), Some(through)) = (was, through) {
                         self.workers[i] = Worker::Admitted(join, through);
-                        self.admitted_by.insert(i, (through, self.starts[through]));
+                        let start = by.unwrap_or(self.starts[through]);
+                        self.admitted_by.insert(i, (through, start));
                     }
                     if self.workers[i] == Worker::Member {
                         // Its answers to those that asked follow.
@@ -551,7 +568,7 @@ impl World {
             // Asking a settled address that still does not answer changes
             // nothing.
             let settled = match &self.workers[i] {
-                Worker::Joining(join) => join.is_settled(s.place(i, j)),
+                Worker::Joining(join) => join.is_quiet(s.place(i, j)),
                 _ => true,
             };
             if !settled || (s.can_reach(i, j) && self.is_up(j)) {
@@ -570,6 +587,9 @@ impl World {
                     }
                     if self.orphaned_now(s, i) {
                         events.push(Event::Orphaned(i));
+                    }
+                    if self.verdict_now(s, i) {
+                        events.push(Event::Verdict(i));
                     }
                 }
                 Worker::Down => events.push(Event::Restart(i)),
@@ -590,12 +610,13 @@ impl World {
                 self.input(s, i, Input::Paused(s.place(i, j)))
             }
             Event::Enters(i) => self.enters(i),
-            Event::Orphaned(i) => self.orphaned(s, i),
+            Event::Orphaned(i) => self.orphaned(s, i, None),
+            Event::Verdict(i) => self.verdict(s, i),
             Event::Crash(i) => {
                 self.restarted |= i == 0;
                 self.admitted_by.remove(&i);
                 self.crashes -= 1;
-                self.held.retain(|&(w, _)| w != i);
+                self.held.retain(|&(w, _), _| w != i);
                 self.workers[i] = Worker::Down;
                 self.close(i);
                 Ok(())
@@ -681,7 +702,7 @@ impl World {
                     if self.revived.contains(&j) {
                         self.revived.insert(i);
                     }
-                    self.held.insert((i, j));
+                    self.held.insert((i, j), self.starts[j]);
                     self.input(s, i, Input::Admitted(at))
                 }
             }
@@ -696,17 +717,18 @@ impl World {
     }
 
     /// Where no event is left, nobody that can reach a group, or a worker
-    /// that may found one, waits outside it, and nobody set to fail waits.
-    /// A worker still in limbo then waits as [`World::waits_to_enter`]
-    /// allows, for a group it cannot enter: it is in none.
+    /// that may found one, waits outside it, and nobody set to fail waits
+    /// but for an address that only an answer settles. A worker still in
+    /// limbo then waits as [`World::waits_to_enter`] allows, for a group it
+    /// cannot enter: it is in none.
     fn settled(&self, s: &Setting) -> Result<(), String> {
         if let Some(i) = (0..self.workers.len()).find(|&i| self.waits_to_enter(s, i)) {
             return Err(format!("a cycle of joining waits: {}", self.waits(i)));
         }
         for (i, w) in self.workers.iter().enumerate() {
-            if !matches!(w, Worker::Joining(_)) {
+            let Worker::Joining(join) = w else {
                 continue;
-            }
+            };
             let others = self.admitters(s, i, true);
             let member = others
                 .iter()
@@ -715,7 +737,7 @@ impl World {
             if let Some(j) = member.or_else(|| self.founder(s, &others)) {
                 return Err(format!("{i} waits for ever, and can reach {j}"));
             }
-            if s.founding[i] == Some(Founding::Fail) {
+            if s.founding[i] == Some(Founding::Fail) && !join.keeps() {
                 return Err(format!("{i} is set to fail, and waits for ever"));
             }
         }
@@ -772,14 +794,6 @@ const FOUND: Option<Founding> = Some(Founding::Found);
 const FAIL: Option<Founding> = Some(Founding::Fail);
 const MEMBER: Option<Founding> = None;
 
-/// What a sweep found.
-#[derive(Debug, Default)]
-struct Swept {
-    settings: usize,
-    states: usize,
-    broken: Vec<(Setting, String)>,
-}
-
 /// Explores `founding` over every graph with up to `most` addresses each,
 /// with every link as it is and, with `cut`, with each one cut; graphs
 /// that differ in names alone are taken once if `once`.
@@ -822,51 +836,6 @@ fn sweep(
         "{founding:?}, up to {most} addresses, cut {cut}, {crashes} crashes, {raises} raises, {rule:?}"
     );
     run(&settings, &label)
-}
-
-/// Explores each of `settings`, side by side.
-fn run(settings: &[Setting], label: &str) -> Swept {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let swept = std::sync::Mutex::new(Swept {
-        settings: settings.len(),
-        ..Swept::default()
-    });
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                while let Some(s) =
-                    settings.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    let result = explore(s);
-                    let mut swept = swept.lock().unwrap();
-                    match result {
-                        Ok(states) => swept.states += states,
-                        Err(e) => swept.broken.push((s.clone(), e)),
-                    }
-                }
-            });
-        }
-    });
-    let swept = swept.into_inner().unwrap();
-    eprintln!(
-        "{label}: {} settings, {} states, {} broken",
-        swept.settings,
-        swept.states,
-        swept.broken.len()
-    );
-    swept
-}
-
-fn holds(swept: &Swept) {
-    if let Some((_, e)) = swept.broken.iter().min_by_key(|(_, e)| e.len()) {
-        panic!("{} settings break the laws; {e}", swept.broken.len());
-    }
-}
-
-/// Whether the sweeps of the nightly run are asked for.
-fn full() -> bool {
-    std::env::var("NOXERVE_JOIN_SWEEP").is_ok_and(|v| v == "full")
 }
 
 #[test]

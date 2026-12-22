@@ -26,7 +26,7 @@ impl World {
             return self.input(s, i, Input::Refused { at, denied: false });
         }
         self.incarnations[i] = known + 1;
-        self.held.retain(|&(w, _)| w != i);
+        self.held.retain(|&(w, _), _| w != i);
         let incarnation = known + 1;
         self.input(s, i, Input::Raised { at, incarnation })
     }
@@ -58,7 +58,7 @@ impl World {
     /// the start it is in hand.
     pub(super) fn in_hand(&self, i: usize, does: &str) -> Result<(), String> {
         match self.held.range((i, 0)..(i + 1, 0)).next() {
-            Some((_, j)) => Err(format!("{i} {does} with an admission of {j} in hand")),
+            Some(((_, j), _)) => Err(format!("{i} {does} with an admission of {j} in hand")),
             None => Ok(()),
         }
     }

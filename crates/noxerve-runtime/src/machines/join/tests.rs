@@ -322,7 +322,7 @@ fn a_worker_whose_admitter_is_gone_joins_again_and_goes_on_telling_those_that_as
     // Admitted, and not in the group yet: nothing comes but its asks.
     assert_eq!(step(&mut join, Input::Paused(0)), []);
     assert_eq!(
-        step(&mut join, Input::Again),
+        step(&mut join, Input::Again(None)),
         [Output::Ask(0), Output::Ask(1)]
     );
     // Both answer that they are joining: it says what it depends on, past
@@ -351,7 +351,42 @@ fn a_worker_whose_admitter_is_gone_joins_again_and_goes_on_telling_those_that_as
         [Output::Joined(0), Output::Answer(7, vec![me(3, None)])]
     );
     assert_eq!(
-        step(&mut join, Input::Again),
+        step(&mut join, Input::Again(None)),
         [Output::Ask(0), Output::Ask(1)]
+    );
+}
+
+/// A worker that a member told that its admitter's start is gone joins
+/// again and keeps that start's address: no silence settles it, so it
+/// neither fails nor founds by it, and tells those that ask that anyone
+/// may still admit it. A refusal there settles it.
+#[test]
+fn a_worker_that_joins_again_on_a_members_word_keeps_its_admitters_address() {
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    step(&mut join, Input::Asked(7));
+    step(&mut join, Input::Start);
+    assert_eq!(step(&mut join, Input::Admitted(0)), [Output::Joined(0)]);
+    assert_eq!(
+        step(&mut join, Input::Again(Some(0))),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    let ends = |o: &Output| matches!(o, Output::Refused(_) | Output::Unreachable(_));
+    for _ in 0..2 * ATTEMPTS {
+        for at in [0, 1] {
+            assert!(!step(&mut join, silent(at)).iter().any(ends));
+            assert!(!step(&mut join, Input::Paused(at)).iter().any(ends));
+        }
+    }
+    assert!(!join.is_settled(0) && join.is_settled(1));
+    assert_eq!(join.report.on, None, "anyone may still admit it");
+    assert_eq!(
+        step(
+            &mut join,
+            Input::Refused {
+                at: 0,
+                denied: false
+            }
+        ),
+        [Output::Pause(0), Output::Refused(0)]
     );
 }
