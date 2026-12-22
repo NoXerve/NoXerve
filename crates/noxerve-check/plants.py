@@ -277,7 +277,8 @@ CHECKS = {
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "dial-before-held": RELAYS.format("dials made while a held link that can still lead to the end was untried"),
-    "no-mark": RELAYS.format("over links they hold .* that 3 attempts miss"),
+    "no-mark": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::a_relay_that_answered_it_has_no_path_is_left_out -- --exact",
     "complete-list-ignored": "! cargo test --release --locked -p noxerve-placement --lib "
     "relays::tests::the_last_relay_tries_only_the_members_of_a_complete_list -- --exact",
     "lists-a-subset": RELAYS.format("over links they hold .* that 3 attempts miss"),

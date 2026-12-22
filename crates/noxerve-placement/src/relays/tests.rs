@@ -2,7 +2,7 @@
 //! along one, within the bounds of an attempt, whether a dial that cannot
 //! open fails at once or hangs. And two planted orders that break it: the
 //! one of three tries, and one that dials before it takes the paths it
-//! holds.
+//! holds. A relay that answered it has no path is left out.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -336,6 +336,52 @@ fn the_last_relay_tries_only_the_members_of_a_complete_list() {
     g.via.insert(9, vec![1, 2, 3]);
     let ranked = by_order(&g, 0, 9, &[], 1);
     assert!(ranked.iter().any(|c| c.worker == 5), "{ranked:?}");
+}
+
+/// What worker `me` knows, with the relays that answered it that they
+/// have no path to a worker.
+struct Marked<'a> {
+    seen: Seen<'a>,
+    marks: BTreeSet<(WorkerId, WorkerId)>,
+}
+
+impl Links for Marked<'_> {
+    fn via(&self, worker: WorkerId) -> Vec<WorkerId> {
+        self.seen.via(worker)
+    }
+    fn linked(&self, worker: WorkerId) -> bool {
+        self.seen.linked(worker)
+    }
+    fn no_path(&self, relay: WorkerId, to: WorkerId) -> bool {
+        self.marks.contains(&(relay, to))
+    }
+    fn unlinked(&self, worker: WorkerId) -> bool {
+        self.seen.unlinked(worker)
+    }
+}
+
+/// A relay that answered that it has no path to a worker is left out of
+/// the order to that worker, whatever else ranks it, and stays in the
+/// order to any other.
+#[test]
+fn a_relay_that_answered_it_has_no_path_is_left_out() {
+    // `t` (9) links to 1 to 4; the relay `x` (0) links to 2 and 3.
+    let mut edges: Vec<(WorkerId, WorkerId)> = (1..=4).map(|d| (d, 9)).collect();
+    edges.extend([(0, 2), (0, 3), (5, 6)]);
+    let g = Graph::new(10, edges);
+    let ranked = |marks: &[(WorkerId, WorkerId)], to| {
+        let links = Marked {
+            seen: Seen { graph: &g, me: 0 },
+            marks: marks.iter().copied().collect(),
+        };
+        let order = order(&salt(), DOMAIN, &g.view, 0, to, &[], 2, &links);
+        order.into_iter().map(|c| c.worker).collect::<Vec<_>>()
+    };
+    assert!(ranked(&[], 9).contains(&2));
+    let marked = ranked(&[(2, 9)], 9);
+    assert!(!marked.contains(&2), "{marked:?}");
+    assert!(marked.contains(&3), "{marked:?}");
+    assert!(ranked(&[(2, 9)], 6).contains(&2));
 }
 
 proptest! {
