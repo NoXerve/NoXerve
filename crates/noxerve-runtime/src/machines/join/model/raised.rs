@@ -146,6 +146,7 @@ fn members_that_crash(founding: Option<Founding>, rule: Rule) -> Vec<Setting> {
         raises: 1,
         falls: 3,
         lates,
+        breaks: 0,
         limbo: false,
         rising: None,
         amnesia: false,

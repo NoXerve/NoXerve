@@ -102,6 +102,11 @@ pub(crate) enum Input {
     Gone(u64),
     /// The worker cannot go on with its start.
     Stopped,
+    /// The start that admitted this worker is gone, and this worker is not
+    /// in the group yet: nobody gives it the group's list. It joins again,
+    /// as the same start, through the same addresses, and goes on telling
+    /// those that asked what it depends on.
+    Again,
 }
 
 /// One output of the `join` state machine.
@@ -183,6 +188,8 @@ pub(crate) struct Join {
     addresses: Vec<Address>,
     /// The addresses to ask, in order.
     queue: VecDeque<usize>,
+    /// That order, to join again by.
+    order: Vec<usize>,
     /// This worker's own report.
     report: Report,
     /// The workers that asked, by link: the reports each has.
@@ -256,13 +263,21 @@ impl Join {
                 };
                 order.len()
             ],
-            queue: order.into(),
+            queue: order.clone().into(),
+            order,
             report,
             askers: BTreeMap::new(),
             refused: None,
             started: false,
             end: None,
         }
+    }
+
+    /// This machine, for the mesh to go on with once the door that ran it
+    /// closes: those that asked the door ask the mesh again.
+    pub(crate) fn handed(mut self) -> Self {
+        self.askers.clear();
+        self
     }
 
     fn is_settled(&self, i: usize) -> bool {
@@ -529,6 +544,21 @@ impl Machine for Join {
             Input::Gone(link) => {
                 self.askers.remove(&link);
             }
+            // Its report goes on past what it said before.
+            Input::Again if self.end == Some(End::InGroup) => {
+                let again = Self::new(self.config.clone(), self.order.clone());
+                let report = Report {
+                    number: self.report.number,
+                    ..again.report
+                };
+                let askers = std::mem::take(&mut self.askers);
+                *self = Self {
+                    report,
+                    askers,
+                    started: true,
+                    ..again
+                };
+            }
             // Once the join is over, only those that ask matter.
             _ if self.end.is_some() => return,
             ref input if self.answered_earlier(input, out) => {}
@@ -597,7 +627,8 @@ impl Machine for Join {
             | Input::Raised { .. }
             | Input::Joining { .. }
             | Input::Unanswered(..)
-            | Input::Late(_) => {}
+            | Input::Late(_)
+            | Input::Again => {}
         }
         // An admission counts once no request made before a raise waits.
         let held = self.addresses.iter().position(|a| a.at == At::Held);

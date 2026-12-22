@@ -46,24 +46,13 @@ impl World {
     }
 
     /// The start that admitted worker `i`, in limbo, is gone: `i` joins
-    /// again as the same start, and answers those that wait on it with the
-    /// reports of that join, numbered past what it said before.
+    /// again as the same start, and goes on answering those that ask it.
     pub(super) fn orphaned(&mut self, s: &Setting, i: usize) -> Result<(), String> {
-        let Worker::Admitted(old, _) = &self.workers[i] else {
+        let Worker::Admitted(join, _) = &self.workers[i] else {
             unreachable!("only a worker in limbo is orphaned");
         };
-        let mut join = s.join(i, self.incarnations[i]);
-        join.report.number = old.report.number + 1;
-        self.workers[i] = Worker::Joining(join);
-        self.input(s, i, Input::Start)?;
-        let waiting: Vec<usize> = (self.links.iter())
-            .filter(|&(&(_, to), link)| to == i && matches!(link, Link::Open(_)))
-            .map(|(&(from, _), _)| from)
-            .collect();
-        for k in waiting {
-            self.input(s, i, Input::Asked(k as u64))?;
-        }
-        Ok(())
+        self.workers[i] = Worker::Joining(join.clone());
+        self.input(s, i, Input::Again)
     }
 
     /// What worker `i` waits for, followed until a worker comes again or
@@ -107,7 +96,8 @@ impl World {
 
 /// Worker 1 is admitted by member 0, which may crash before 1 is in the
 /// group, and comes back as a start that asks 1 alone, with its state or
-/// without it, set to wait, to fail or to found.
+/// without it, set to wait, to fail or to found. Or 1's link to 0 breaks
+/// for a while.
 fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
     let mut settings = Vec::new();
     for (rising, amnesia) in [(WAIT, false), (FAIL, true), (FOUND, false), (FOUND, true)] {
@@ -122,6 +112,7 @@ fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
                 raises: 0,
                 falls: 1,
                 lates: 0,
+                breaks: 1,
                 limbo: true,
                 rising,
                 amnesia,
@@ -173,6 +164,7 @@ fn members_that_come_back(
                 raises: 0,
                 falls,
                 lates: 0,
+                breaks: 0,
                 limbo: true,
                 rising,
                 amnesia,
@@ -193,7 +185,10 @@ fn three_in_a_ring(rule: Rule) -> Vec<Setting> {
         BTreeSet::from([0]),
         BTreeSet::from([1]),
     ];
-    all.into_iter().filter(|s| s.addresses == ring).collect()
+    (all.into_iter())
+        .filter(|s| s.addresses == ring)
+        .map(|s| Setting { breaks: 1, ..s })
+        .collect()
 }
 
 /// A worker in limbo whose admitter crashed joins again, so that it and
@@ -231,8 +226,14 @@ fn members_that_come_back_leave_no_island_and_nobody_in_limbo() {
     ] {
         let label = format!("{founding:?}, one address {one}, {falls} falls");
         let settings = members_that_come_back(founding, one, falls, Rule::Closed);
+        // With one fall, the link to the admitter may also break for a
+        // while.
         let settings: Vec<Setting> = (settings.into_iter())
             .filter(|s| s.falls < 2 || s.rising != FOUND)
+            .map(|s| Setting {
+                breaks: u32::from(s.falls == 1),
+                ..s
+            })
             .collect();
         holds(&run(&settings, &label));
     }

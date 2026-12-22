@@ -133,6 +133,10 @@ struct Setting {
     falls: u32,
     /// The requests that are late: past [`ASK_TICKS`] without an answer.
     lates: u32,
+    /// The times a worker in limbo takes the start that admitted it, which
+    /// is still in the group, for gone, as when its link breaks for a
+    /// while: it joins again.
+    breaks: u32,
     /// Whether an admitted worker is in the group only after a while: once
     /// the worker that admitted it answers its gossip.
     limbo: bool,
@@ -190,6 +194,7 @@ struct World {
     raises: u32,
     falls: u32,
     lates: u32,
+    breaks: u32,
     /// The newest start of each joining worker that each member knows, by
     /// the member, then the worker.
     known: BTreeMap<(usize, usize), u64>,
@@ -285,6 +290,7 @@ impl Setting {
             crashes: self.crashes,
             raises: self.raises,
             falls: self.falls,
+            breaks: self.breaks,
             lates: self.lates,
             known: BTreeMap::new(),
             held: BTreeSet::new(),
@@ -551,6 +557,9 @@ impl World {
                 // the group's list; once that start is gone, it joins again.
                 Worker::Admitted(_, through) if self.lists(s, *through) => {
                     events.push(Event::Enters(i));
+                    if self.breaks > 0 && s.rule != Rule::Limbo {
+                        events.push(Event::Orphaned(i));
+                    }
                 }
                 Worker::Admitted(..) if s.rule != Rule::Limbo => {
                     events.push(Event::Orphaned(i));
@@ -573,7 +582,14 @@ impl World {
                 self.input(s, i, Input::Paused(s.place(i, j)))
             }
             Event::Enters(i) => self.enters(i),
-            Event::Orphaned(i) => self.orphaned(s, i),
+            Event::Orphaned(i) => {
+                if let Worker::Admitted(_, through) = self.workers[i]
+                    && self.lists(s, through)
+                {
+                    self.breaks -= 1;
+                }
+                self.orphaned(s, i)
+            }
             Event::Crash(i) => {
                 self.restarted |= i == 0;
                 self.crashes -= 1;
@@ -788,6 +804,7 @@ fn sweep(
             raises,
             falls: 0,
             lates: 0,
+            breaks: 0,
             limbo: false,
             rising: None,
             amnesia: false,

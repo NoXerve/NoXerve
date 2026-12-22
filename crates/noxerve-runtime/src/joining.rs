@@ -33,6 +33,7 @@ use crate::credentials::Credentials;
 use crate::driver::{DialError, Driver, Running};
 use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
+use crate::mesh::limbo::Limbo;
 use crate::mesh::starts;
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
@@ -154,6 +155,9 @@ pub(crate) struct Joined {
     /// The address that admitted the worker and its answer, `None` if the
     /// worker starts a group.
     pub(crate) through: Option<(String, Admitted)>,
+    /// Admitted, the worker is in limbo until a worker of the group gives
+    /// it the list: the mesh goes on with this join meanwhile.
+    pub(crate) limbo: Option<Limbo>,
 }
 
 /// How a join ended, or why it did not end well.
@@ -258,10 +262,11 @@ pub(crate) async fn release(driver: &Arc<Driver>, listeners: Vec<Box<dyn Listene
 }
 
 /// What a worker asked answered.
-enum Answer {
+pub(crate) enum Answer {
     /// It is joining itself: its start, and the reports it sent.
     Joining(Start, Vec<Report>),
-    Admitted(Admitted),
+    /// Admitted, by this start if its hello named one.
+    Admitted(Admitted, Option<Start>),
     Refused(wire::Refused),
     /// Nothing, or the link closed.
     None(String),
@@ -321,8 +326,9 @@ struct Task {
     links: BTreeMap<u64, Taken>,
     /// The number of the next request or link.
     next: u64,
-    /// The admissions this start has, by address, until one counts.
-    admitted: BTreeMap<usize, Admitted>,
+    /// The admissions this start has, by address, until one counts, with
+    /// the start that admitted it.
+    admitted: BTreeMap<usize, (Admitted, Option<Start>)>,
     refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
     /// Dropped with the task, when the door closes: a refusal still
@@ -448,10 +454,10 @@ impl Task {
                 }
                 let input = match answer {
                     Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
-                    Answer::Admitted(admitted) => {
+                    Answer::Admitted(admitted, from) => {
                         // One of a start before this one counts for nothing.
                         if by == self.config.hello.incarnation {
-                            self.admitted.insert(at, admitted);
+                            self.admitted.insert(at, (admitted, from));
                         }
                         join::Input::Admitted(at)
                     }
@@ -542,10 +548,10 @@ impl Task {
                     }
                 }
                 join::Output::Joined(at) => {
-                    let admitted = self.admitted.remove(&at).expect("the answer");
-                    self.ended(Some((self.config.addrs[at].clone(), admitted)));
+                    let (admitted, from) = self.admitted.remove(&at).expect("the answer");
+                    self.ended(Some((self.config.addrs[at].clone(), admitted)), from);
                 }
-                join::Output::Found => self.ended(None),
+                join::Output::Found => self.ended(None, None),
                 join::Output::Refused(at) => {
                     let refused = self.refusals.remove(&at).expect("the refusal");
                     self.end(Err(WorkerError::Join(JoinError::Refused {
@@ -566,9 +572,18 @@ impl Task {
     }
 
     /// The worker is in a group, through this address or as its founder.
-    fn ended(&mut self, through: Option<(String, Admitted)>) {
+    fn ended(&mut self, through: Option<(String, Admitted)>, admitter: Option<Start>) {
         let taken = self.taken.take().expect("a join ends once");
-        self.end(Ok(Joined { taken, through }));
+        let limbo = through.as_ref().map(|(addr, _)| Limbo {
+            join: self.join.clone().handed(),
+            config: self.config.clone(),
+            admitter: (addr.clone(), admitter),
+        });
+        self.end(Ok(Joined {
+            taken,
+            through,
+            limbo,
+        }));
     }
 
     /// The join is over: nothing is asked any more.
@@ -749,7 +764,7 @@ async fn accept(
 /// [`ASK_TICKS`], it says so ([`Answer::Late`]) and goes on waiting, until
 /// the link closes; a worker that is joining itself gives the next when it
 /// has one, however long that takes.
-async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
+pub(crate) async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
     let driver = &config.driver;
     let open = async {
         let parsed: LinkAddr = addr.parse().map_err(|e| format!("{e}"))?;
@@ -890,7 +905,7 @@ async fn next_answer(
                 }
                 return Ok(Answer::Joining(from, joining.reports));
             }
-            Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted)),
+            Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted, *from)),
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
             _ => {}
         }

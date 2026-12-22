@@ -145,68 +145,80 @@ fn a_joining_worker_answers_joins_and_opens_no_other_link() {
     }
 }
 
+/// Starts worker `machine` of `group`, through `through`, set to
+/// `founding`. Once it runs, `then` does its part.
+fn start_in(
+    group: &Group,
+    machine: u64,
+    (through, founding): (Option<u64>, Founding),
+    then: impl FnOnce(&Group, &Worker) + Send + 'static,
+) {
+    let world = &group.world;
+    let key = World::key(machine);
+    let home = world.home(machine, &key);
+    let mut builder = Worker::builder(SERVICE)
+        .key(key)
+        .admit_any()
+        .listen(format!("quic://127.0.0.1:{machine}"))
+        .founding(founding)
+        .data_dir("data")
+        .register("marks")
+        .driver(home.driver());
+    if let Some(through) = through {
+        builder = builder.join(format!("quic://127.0.0.1:{through}"));
+    }
+    let group = group.clone();
+    home.driver().spawn(async move {
+        let worker = builder.start().await.expect("a start");
+        then(&group, &worker);
+        let id = worker.mesh().incarnation;
+        group.befell(&format!("machine {machine} has started as {id}"));
+        group.up.lock().unwrap().insert(machine, (home, worker));
+        std::future::pending::<()>().await;
+    });
+}
+
+/// Worker 2, admitted and not in the group yet: the gossip that would give
+/// it the list has not come.
+fn in_limbo(group: &Group, worker: &Worker) {
+    let joined = worker.mesh().with_membership(|m| m.is_joined());
+    assert_eq!(joined, Some(false), "seed {}", group.seed);
+}
+
 /// Worker 1 admits worker 2 and crashes before 2 has its group's list, then
-/// starts again through worker 2 alone, with its directory or with an empty
-/// one. Worker 2, admitted and not in the group yet, admits that later
-/// start as a member would: neither waits for the other for ever, and the
-/// start without its state passes the one worker 2 knew.
+/// starts again through worker 2 alone, set to found, with its directory
+/// or with an empty one. Worker 2 admits nobody before it is in the group:
+/// once the start that admitted it is gone, it joins again through worker
+/// 1's address, and the two end in one group, which the later start of
+/// worker 1 founds. The start without its state passes the one worker 2
+/// knew.
 #[test]
-fn a_worker_admitted_by_a_member_that_crashed_admits_its_later_start() {
+fn a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again() {
     let (seeds, _) = seeds();
     for seed in seeds {
         for empty in [false, true] {
             let world = World::new(seed);
             let group = Group::new(seed, &world);
             world.run(async move {
-                let world = &group.world;
-                let start = |machine: u64, through: Option<u64>, crash: Option<u64>| {
-                    let key = World::key(machine);
-                    let home = world.home(machine, &key);
-                    let mut builder = Worker::builder(SERVICE)
-                        .key(key)
-                        .admit_any()
-                        .listen(format!("quic://127.0.0.1:{machine}"))
-                        .founding(Founding::Wait)
-                        .data_dir("data")
-                        .register("marks")
-                        .driver(home.driver());
-                    if let Some(through) = through {
-                        builder = builder.join(format!("quic://127.0.0.1:{through}"));
-                    }
-                    let group = group.clone();
-                    home.driver().spawn(async move {
-                        let worker = builder.start().await.expect("a start");
-                        // The member that admitted it is gone before the
-                        // gossip that would give it the list arrives.
-                        if let Some(admitter) = crash {
-                            group.crash(admitter);
-                            let joined = worker.mesh().with_membership(|m| m.is_joined());
-                            assert_eq!(joined, Some(false), "seed {}", group.seed);
-                        }
-                        let id = worker.mesh().incarnation;
-                        group.befell(&format!("machine {machine} has started as {id}"));
-                        group.up.lock().unwrap().insert(machine, (home, worker));
-                        std::future::pending::<()>().await;
-                    });
-                };
                 let g = &group;
                 let up = move |machine: u64| move || g.worker(machine).is_some();
-                start(1, None, None);
+                start_in(g, 1, (None, Founding::Wait), |_, _| {});
                 group.until("worker 1 is up", up(1)).await;
                 let first = group.worker(1).unwrap().mesh().incarnation;
-                start(2, Some(1), Some(1));
+                start_in(g, 2, (Some(1), Founding::Wait), |group, worker| {
+                    group.crash(1);
+                    in_limbo(group, worker);
+                });
                 group.until("worker 2 is up", up(2)).await;
                 if empty {
-                    world.set_files(1, BTreeMap::new());
+                    group.world.set_files(1, BTreeMap::new());
                 }
-                start(1, Some(2), None);
+                start_in(g, 1, (Some(2), Founding::Found), |_, _| {});
                 group.until("worker 1 is up again", up(1)).await;
                 let both =
                     || (1..=2).all(|m| group.worker(m).is_some_and(|w| w.peers().len() == 2));
                 group.until("workers 1 and 2 see each other", both).await;
-                let one = group.worker(1).unwrap();
-                assert!(one.admitted().is_some(), "seed {seed}: worker 1 founded");
-                let now = one.mesh().incarnation;
+                let now = group.worker(1).unwrap().mesh().incarnation;
                 assert!(
                     crate::incarnation::passes(now, first)
                         && !crate::incarnation::passes(first, now),
@@ -214,5 +226,37 @@ fn a_worker_admitted_by_a_member_that_crashed_admits_its_later_start() {
                 );
             });
         }
+    }
+}
+
+/// Worker 1 admits worker 2, and the link between them breaks before 2 has
+/// its group's list, for a while. Worker 2 takes its admitter for gone and
+/// joins again through 1's address, which admits it once the link is back:
+/// the two end in one group, each still the start it was.
+#[test]
+fn a_worker_whose_link_to_its_admitter_breaks_for_a_while_joins_the_same_group() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            start_in(g, 1, (None, Founding::Wait), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 2, (Some(1), Founding::Wait), |group, worker| {
+                group.world.cut(1, 2);
+                in_limbo(group, worker);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            let starts = || (1..=2).map(|m| group.worker(m).unwrap().mesh().incarnation);
+            let before: Vec<_> = starts().collect();
+            group.world.sleep(millis(3_000)).await;
+            group.world.heal(1, 2);
+            let both = || (1..=2).all(|m| group.worker(m).is_some_and(|w| w.peers().len() == 2));
+            group.until("workers 1 and 2 see each other", both).await;
+            assert_eq!(starts().collect::<Vec<_>>(), before, "seed {seed}");
+            assert!(group.worker(1).unwrap().admitted().is_none(), "seed {seed}");
+        });
     }
 }

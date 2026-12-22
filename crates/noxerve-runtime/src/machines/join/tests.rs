@@ -308,3 +308,50 @@ fn a_late_current_request_counts_as_an_attempt_without_an_answer() {
     assert_eq!(step(&mut join, Input::Admitted(0)), []);
     assert_eq!(step(&mut join, Input::Paused(0)), [Output::Ask(0)]);
 }
+
+#[test]
+fn a_worker_whose_admitter_is_gone_joins_again_and_goes_on_telling_those_that_asked() {
+    let mut join = Join::new(config(1, Founding::Wait), vec![0, 1]);
+    let me = |number, on| report(1, number, on);
+    step(&mut join, Input::Asked(7));
+    assert_eq!(
+        step(&mut join, Input::Start),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    assert_eq!(step(&mut join, Input::Admitted(1)), [Output::Joined(1)]);
+    // Admitted, and not in the group yet: nothing comes but its asks.
+    assert_eq!(step(&mut join, Input::Paused(0)), []);
+    assert_eq!(
+        step(&mut join, Input::Again),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    // Both answer that they are joining: it says what it depends on, past
+    // what it said before.
+    let joining = |at, worker| Input::Joining {
+        at,
+        from: start(worker, 1),
+        reports: vec![report(worker, 1, Some(&[]))],
+    };
+    step(&mut join, joining(0, 2));
+    assert_eq!(
+        step(&mut join, joining(1, 3)),
+        [Output::Answer(
+            7,
+            vec![
+                me(2, Some(&[2, 3])),
+                report(2, 1, Some(&[])),
+                report(3, 1, Some(&[])),
+            ]
+        )]
+    );
+    // Admitted again: anyone may admit it, and once more its admitter
+    // may be gone.
+    assert_eq!(
+        step(&mut join, Input::Admitted(0)),
+        [Output::Joined(0), Output::Answer(7, vec![me(3, None)])]
+    );
+    assert_eq!(
+        step(&mut join, Input::Again),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+}

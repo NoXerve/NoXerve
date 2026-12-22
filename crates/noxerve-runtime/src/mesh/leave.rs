@@ -187,6 +187,13 @@ impl Mesh {
         status.is_some_and(|s| !s.in_view())
     }
 
+    /// Whether worker `id` is gone, as this worker in its group sees it:
+    /// membership declared it dead or gone, or the list holds it no more.
+    pub(crate) fn is_gone(&self, id: WorkerId) -> bool {
+        let gone = |m: &Membership| m.is_joined() && m.status(id).is_none_or(|s| !s.in_view());
+        self.with_membership(gone).unwrap_or(false)
+    }
+
     /// Ends once membership declares `member` dead or gone; never for a
     /// peer that is no member.
     async fn verdict_on(&self, member: Option<WorkerId>) {

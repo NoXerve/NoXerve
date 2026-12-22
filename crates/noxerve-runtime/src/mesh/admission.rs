@@ -38,36 +38,23 @@ impl Mesh {
             );
             return Err(refused(RefusedReason::Denied, why));
         }
-        // A worker whose mesh runs admits whoever passed its hello as a
-        // member does, also before it has its group's list: that may wait
-        // for the member that admitted it, and that member, started again,
-        // for this worker, directly or through others. Before the mesh
-        // runs, it says that it is joining, and that a member may admit it.
-        let mut told = false;
-        let joined = loop {
+        // Only a worker in the group admits: one in limbo has no list to
+        // give. It says that it is joining, as its join machine has it, so
+        // that the newcomer waits on this link (the module `limbo`).
+        let mut asked = false;
+        loop {
             let woken = self.in_group.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
             match self.with_membership(|m| (m.is_joined(), m.has_left())) {
-                Some((joined, false)) => break joined,
+                Some((true, false)) => break,
                 Some((_, true)) => {
                     let why = "this worker has left its group".into();
                     return Err(refused(RefusedReason::NotAnnounced, why));
                 }
-                _ if !told => {
-                    told = true;
-                    let _ = link.post(&Frame::Joining(wire::Joining {
-                        id,
-                        reports: vec![wire::Report {
-                            of: wire::Start {
-                                worker: self.me,
-                                incarnation: self.incarnation,
-                            },
-                            number: u64::MAX,
-                            founds: false,
-                            on: None,
-                        }],
-                    }));
+                _ if !asked => {
+                    asked = true;
+                    self.hear_in_limbo(limbo::Heard::Asked(link.clone(), id));
                 }
                 _ => {}
             }
@@ -75,11 +62,12 @@ impl Mesh {
                 biased;
                 () = woken => {}
                 () = link.gone() => {
+                    self.hear_in_limbo(limbo::Heard::Gone(link.id));
                     let why = "this worker is not in a group yet".into();
                     return Err(refused(RefusedReason::NotAnnounced, why));
                 }
             }
-        };
+        }
         // A later start may be known since the hello: this one is over, and
         // closes none of that start's links.
         if let Some(newest) = self.passed_by(link) {
@@ -117,29 +105,14 @@ impl Mesh {
         // group of its own beside this one.
         fits.map_err(|why| refused(RefusedReason::Denied, why))?;
         let view = self.view();
-        // Before it has the list, this worker may not know that the
-        // newcomer was in the group: it says that it may have been, so that
-        // one without its state recovers before it answers.
-        let earlier = self.known_before(link);
         Ok(Admitted {
             id: 0,
             worker: link.worker,
             epoch: view.epoch(),
-            members: self.members_named(&view, joined),
+            members: view.members().to_vec(),
             seed: self.seed.clone(),
-            earlier: if joined { earlier } else { earlier.or(Some(0)) },
+            earlier: self.known_before(link),
         })
-    }
-
-    /// The members of `view`, and if this worker does not have its group's
-    /// list yet, also those that its own admission named.
-    fn members_named(&self, view: &View, joined: bool) -> Vec<WorkerId> {
-        let core = self.core.lock().expect("core lock");
-        let listed = core.view.as_ref().filter(|_| !joined);
-        let listed = listed.and_then(|v| v.listed()).unwrap_or_default();
-        let mut members: BTreeSet<WorkerId> = view.members().iter().copied().collect();
-        members.extend(listed);
-        members.into_iter().collect()
     }
 }
 
@@ -148,9 +121,9 @@ mod tests {
     use super::super::tests::{alone, alone_admitting, link_from, until};
     use super::*;
 
-    /// Puts `mesh` past its admission, before its group's list came: its
-    /// admission named `listed`.
-    fn not_in_the_group_yet(mesh: &Arc<Mesh>, listed: Vec<WorkerId>) {
+    /// Runs the membership of `mesh`, through `seeds`: alone, a group of
+    /// its own.
+    fn membership(mesh: &Arc<Mesh>, seeds: Vec<String>) {
         let membership = Membership::new(
             mesh.me,
             "quic://127.0.0.1:1".to_string(),
@@ -158,55 +131,113 @@ mod tests {
             MembershipConfig::default(),
             NodeDraws::new(mesh.draw_key.clone(), mesh.me, mesh.incarnation),
         );
-        let mut machine = ViewMachine::new(membership, Some(listed));
-        machine.step(
-            view::Input::Join(vec!["quic://127.0.0.1:7".into()]),
-            &mut Vec::new(),
-        );
-        assert!(!machine.membership().is_joined());
+        let mut machine = ViewMachine::new(membership, Some(Vec::new()));
+        machine.step(view::Input::Join(seeds), &mut Vec::new());
         mesh.core.lock().unwrap().view = Some(machine);
         mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
+    }
+
+    /// Puts `mesh` in limbo: admitted through its one address, before its
+    /// group's list came.
+    fn in_limbo(mesh: &Arc<Mesh>) {
+        use crate::machines::join::{self, ATTEMPTS, Input, Output};
+        let addr = "quic://127.0.0.1:7".to_string();
+        membership(mesh, vec![addr.clone()]);
+        assert!(mesh.with_membership(|m| !m.is_joined()).unwrap());
+        let me = wire::Start {
+            worker: mesh.me,
+            incarnation: mesh.incarnation,
+        };
+        let config = join::Config {
+            me,
+            founding: crate::Founding::Wait,
+            attempts: ATTEMPTS,
+            rule: join::model::Rule::Closed,
+        };
+        let mut join = join::Join::new(config, vec![0]);
+        join.step(Input::Start, &mut Vec::new());
+        let mut out = Vec::new();
+        join.step(Input::Admitted(0), &mut out);
+        assert_eq!(out, [Output::Joined(0)]);
+        let config = joining::Config {
+            driver: mesh.driver.clone(),
+            hello: Mesh::hello_from(
+                &mesh.service,
+                "",
+                "quic://127.0.0.1:1",
+                1,
+                &[],
+                &Detail::default(),
+            ),
+            peer: mesh.key.peer_id(),
+            admit: mesh.admit.clone(),
+            credentials: None,
+            founding: crate::Founding::Wait,
+            addrs: vec![addr.clone()],
+            draw: 0,
+            starts: mesh.starts.clone(),
+        };
+        mesh.enter_limbo(limbo::Limbo {
+            join,
+            config: Arc::new(config),
+            admitter: (addr, None),
+        });
     }
 
     fn join(id: u64) -> Bytes {
         wire::encode(&Frame::Join(wire::Join { id })).unwrap()
     }
 
-    /// A worker not in the group yet admits a newcomer it never heard of,
-    /// as a member would, names the members its own admission named, and
-    /// says that the newcomer may have been in the group.
+    /// A worker in limbo admits nobody: it says that it is joining, and
+    /// that anyone may still admit it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_worker_not_in_the_group_yet_admits_whoever_asks() {
+    async fn a_worker_in_limbo_admits_nobody_and_says_it_is_joining() {
         let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
-        not_in_the_group_yet(&mesh, vec![7]);
+        in_limbo(&mesh);
         let (newcomer, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
         tx.send(join(3)).unwrap();
-        let admitted = || {
+        let joining = || {
             let sent = newcomer.sent.lock().unwrap();
             sent.iter().find_map(|f| match f {
-                Frame::Admitted(a) => Some(a.clone()),
+                Frame::Joining(j) => Some(j.clone()),
                 _ => None,
             })
         };
-        until("the newcomer is admitted", || admitted().is_some()).await;
-        let admitted = admitted().unwrap();
-        assert_eq!((admitted.id, admitted.earlier), (3, Some(0)));
-        assert!(admitted.members.contains(&7), "{admitted:?}");
+        until("the newcomer hears that it is joining", || {
+            joining().is_some()
+        })
+        .await;
+        let joining = joining().unwrap();
+        assert_eq!(joining.id, 3);
+        let own = joining
+            .reports
+            .iter()
+            .find(|r| r.of.worker == mesh.me)
+            .unwrap();
+        assert_eq!(own.on, None);
+        // A while, in which it could admit it.
+        mesh.driver.until(mesh.driver.after(20)).await;
+        let sent = newcomer.sent.lock().unwrap().clone();
+        assert!(!sent.iter().any(|f| matches!(f, Frame::Admitted(_))));
         mesh.leave().await;
     }
 
-    /// It runs the same admission as a member first: a newcomer that the
-    /// program's decision refuses, or of another service, is refused.
+    /// It answers after the same checks as a member: a newcomer that the
+    /// program's decision refuses is refused.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_worker_not_in_the_group_yet_refuses_whom_a_member_would() {
+    async fn a_worker_in_limbo_refuses_whom_a_member_would() {
         let key = Arc::new(PeerKey::generate().unwrap());
         let (mesh, _jobs) = alone_admitting(key, Arc::new(|_| crate::Decision::Deny("no".into())));
-        not_in_the_group_yet(&mesh, vec![7]);
+        in_limbo(&mesh);
         let (refused, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
         tx.send(join(3)).unwrap();
         until("the link closes", || refused.closed.load(Ordering::Relaxed)).await;
         let sent = refused.sent.lock().unwrap().clone();
-        assert!(!sent.iter().any(|f| matches!(f, Frame::Admitted(_))));
+        assert!(
+            !sent
+                .iter()
+                .any(|f| matches!(f, Frame::Admitted(_) | Frame::Joining(_)))
+        );
         assert!(
             sent.iter()
                 .any(|f| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Denied))
@@ -220,7 +251,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_join_of_a_start_passed_since_its_hello_is_refused() {
         let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
-        not_in_the_group_yet(&mesh, Vec::new());
+        membership(&mesh, Vec::new());
         let peer = PeerKey::generate().unwrap().peer_id();
         let (older, tx) = link_from(&mesh, peer, 8 << 32);
         until("the older start is a member", || {

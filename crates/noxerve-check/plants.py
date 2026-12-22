@@ -201,17 +201,32 @@ PLANTS |= {
     ],
 }
 
-# The runtime: a worker admitted, and not in the group yet, that answers
-# whoever asks that it is joining, so that it and a later start of the
-# member that admitted it wait for each other
-# (crates/noxerve-runtime/src/mesh/admission.rs).
+# The runtime (crates/noxerve-runtime/src/): a worker in limbo, admitted
+# and not in the group yet, that admits whoever asks; one that keeps
+# waiting for the start that admitted it once that start is gone; and a
+# catch-up that waits for a listed worker that membership declared dead.
 PLANTS |= {
-    "admits-nobody-before-the-list": [
+    "admits-in-limbo": [
         (
             RUNTIME + "mesh/admission.rs",
-            "Some((joined, false)) => break joined,",
-            f"Some((joined, false)) if joined || !{on_runtime('admits-nobody-before-the-list')}"
-            " => break joined,",
+            "Some((true, false)) => break,",
+            f"Some((joined, false)) if joined || {on_runtime('admits-in-limbo')} => break,",
+        )
+    ],
+    "waits-in-limbo": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
+            f"        if input == join::Input::Again && {on_runtime('waits-in-limbo')} {{\n"
+            "            return;\n        }\n"
+            "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
+        )
+    ],
+    "waits-on-the-dead": [
+        (
+            RUNTIME + "replicas/catch_up.rs",
+            "pending.retain(|(_, w)| !mesh.is_gone(*w));",
+            f"pending.retain(|(_, w)| {on_runtime('waits-on-the-dead')} || !mesh.is_gone(*w));",
         )
     ],
 }
@@ -230,9 +245,13 @@ CHECKS = {
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
-    "admits-nobody-before-the-list": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "admits-in-limbo": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::admission::tests::a_worker_in_limbo_admits_nobody_and_says_it_is_joining",
+    "waits-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
-    "sim::tests::starts::a_worker_admitted_by_a_member_that_crashed_admits_its_later_start",
+    "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",
+    "waits-on-the-dead": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::leave::tests::a_catch_up_waits_for_no_worker_declared_dead",
 }
 
 # By name: the test that finds the bug.

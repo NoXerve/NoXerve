@@ -29,7 +29,9 @@ impl Mesh {
         worker: WorkerId,
         incarnation: Incarnation,
     ) -> Result<(), Incarnation> {
-        hear(&self.driver, &self.starts, worker, incarnation)
+        hear(&self.driver, &self.starts, worker, incarnation)?;
+        self.hear_in_limbo(super::limbo::Heard::Started(worker, incarnation));
+        Ok(())
     }
 
     /// Takes in these starts as [`hear`](Self::hear) does, those a start

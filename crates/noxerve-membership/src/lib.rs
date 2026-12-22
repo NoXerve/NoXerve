@@ -667,7 +667,7 @@ impl Membership {
     /// gossip is not catching up (typically after many workers joined at
     /// once): exchange full lists with the peer.
     fn compare_digest(&mut self, from: WorkerId, digest: u64) {
-        if self.left || digest == self.digest {
+        if self.left || !self.joined || digest == self.digest {
             self.mismatch_since = None;
             return;
         }

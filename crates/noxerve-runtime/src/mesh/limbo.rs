@@ -1,0 +1,328 @@
+//! A worker in limbo (protocol.md, section 9.7): admitted, and without its
+//! group's list yet, which only a worker in the group gives. It waits for
+//! the start that admitted it to answer its gossip, admits nobody, and
+//! tells those that ask it meanwhile that it is joining, with the join
+//! machine its door ran. Once that start is gone, it joins again with that
+//! machine, as the same start, through the same addresses, and goes on
+//! telling them what it depends on.
+
+use super::*;
+use crate::driver::Running;
+use crate::joining::Answer;
+use crate::machines::join::{self, Join, PAUSE_TICKS};
+use crate::worker::JoinError;
+
+/// How a worker came to be in limbo.
+pub(crate) struct Limbo {
+    /// The join machine of its door, which admitted it.
+    pub(crate) join: Join,
+    /// How the door joined.
+    pub(crate) config: Arc<joining::Config>,
+    /// The address that admitted it, and the start there, if its hello
+    /// named one.
+    pub(crate) admitter: (String, Option<wire::Start>),
+}
+
+/// What a worker in limbo hears of.
+pub(crate) enum Heard {
+    /// A worker asks on this link to be admitted, with this request id.
+    Asked(Arc<Link>, u64),
+    /// That link closed.
+    Gone(u64),
+    /// The request numbered so, to this address, was answered.
+    Answer(usize, u64, Answer),
+    /// The pause before this address is asked again is over.
+    Paused(usize),
+    /// A join request of membership to this address did not go out.
+    Unreachable(String),
+    /// A link to this start of a worker closed.
+    Closed(WorkerId, Option<Incarnation>),
+    /// This start of a worker is known.
+    Started(WorkerId, Incarnation),
+}
+
+impl Mesh {
+    /// Puts this worker in limbo until it is in its group, or its start
+    /// ends.
+    pub(crate) fn enter_limbo(self: &Arc<Self>, limbo: Limbo) {
+        let (tx, heard) = mpsc::unbounded_channel();
+        *self.limbo.lock().expect("limbo lock") = Some(tx.clone());
+        let mesh = self.clone();
+        let task = self.driver.spawn(async move {
+            let task = Task {
+                join: limbo.join,
+                config: limbo.config,
+                admitter: limbo.admitter,
+                heard: tx,
+                askers: BTreeMap::new(),
+                asks: BTreeMap::new(),
+                pauses: BTreeMap::new(),
+                admitted: BTreeMap::new(),
+                refusals: BTreeMap::new(),
+                next: 0,
+                over: false,
+            };
+            task.run(&mesh, heard).await;
+            *mesh.limbo.lock().expect("limbo lock") = None;
+        });
+        self.tasks.lock().expect("tasks lock").push(task);
+    }
+
+    /// Tells this worker's limbo what happened; whether it is in limbo.
+    pub(super) fn hear_in_limbo(&self, heard: Heard) -> bool {
+        let limbo = self.limbo.lock().expect("limbo lock");
+        limbo.as_ref().is_some_and(|tx| tx.send(heard).is_ok())
+    }
+}
+
+/// The task of a worker in limbo.
+struct Task {
+    join: Join,
+    config: Arc<joining::Config>,
+    admitter: (String, Option<wire::Start>),
+    heard: mpsc::UnboundedSender<Heard>,
+    /// The links of the workers that asked, and their request ids.
+    askers: BTreeMap<u64, (Arc<Link>, u64)>,
+    /// The requests under way, by address, each with its number.
+    asks: BTreeMap<usize, (u64, Running<()>)>,
+    pauses: BTreeMap<usize, Running<()>>,
+    /// The admissions this join has, by address, until one counts, with the
+    /// start that admitted it.
+    admitted: BTreeMap<usize, (Admitted, Option<wire::Start>)>,
+    refusals: BTreeMap<usize, Refused>,
+    next: u64,
+    /// The start cannot go on.
+    over: bool,
+}
+
+impl Task {
+    async fn run(mut self, mesh: &Arc<Mesh>, mut heard: mpsc::UnboundedReceiver<Heard>) {
+        loop {
+            let woken = mesh.in_group.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            let done = mesh.with_membership(|m| m.is_joined() || m.has_left());
+            if self.over || done == Some(true) || mesh.is_over() || mesh.is_passed() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = woken => {}
+                Some(heard) = heard.recv() => self.take(mesh, heard),
+            }
+        }
+    }
+
+    fn take(&mut self, mesh: &Arc<Mesh>, heard: Heard) {
+        let input = match heard {
+            Heard::Asked(link, id) => {
+                let at = link.id;
+                self.askers.insert(at, (link, id));
+                join::Input::Asked(at)
+            }
+            Heard::Gone(link) => {
+                self.askers.remove(&link);
+                join::Input::Gone(link)
+            }
+            Heard::Answer(at, number, answer) => match self.answered(mesh, at, number, answer) {
+                Some(input) => input,
+                None => return,
+            },
+            Heard::Paused(at) => {
+                self.pauses.remove(&at);
+                join::Input::Paused(at)
+            }
+            // The start that admitted this worker is gone, or may be: a
+            // link that breaks for a while costs a join again, which any
+            // worker may do.
+            Heard::Unreachable(addr) if addr == self.admitter.0 => join::Input::Again,
+            Heard::Closed(worker, incarnation)
+                if self.is_admitter(worker, incarnation) && !mesh.links_to(worker, incarnation) =>
+            {
+                join::Input::Again
+            }
+            Heard::Started(worker, incarnation) if self.is_passed(worker, incarnation) => {
+                join::Input::Again
+            }
+            Heard::Unreachable(_) | Heard::Closed(..) | Heard::Started(..) => return,
+        };
+        self.step(mesh, input);
+    }
+
+    /// Whether the start that admitted this worker is this one.
+    fn is_admitter(&self, worker: WorkerId, incarnation: Option<Incarnation>) -> bool {
+        self.admitter
+            .1
+            .is_some_and(|s| s.worker == worker && Some(s.incarnation) == incarnation)
+    }
+
+    /// Whether this start of a worker passes the one that admitted this
+    /// worker.
+    fn is_passed(&self, worker: WorkerId, incarnation: Incarnation) -> bool {
+        self.admitter.1.is_some_and(|s| {
+            s.worker == worker && crate::incarnation::passes(incarnation, s.incarnation)
+        })
+    }
+
+    /// The input an answer to a request of this join gives, if it counts.
+    fn answered(
+        &mut self,
+        mesh: &Arc<Mesh>,
+        at: usize,
+        number: u64,
+        answer: Answer,
+    ) -> Option<join::Input> {
+        if self.asks.get(&at).is_none_or(|(asked, _)| *asked != number) {
+            return None;
+        }
+        if !matches!(answer, Answer::Joining(..) | Answer::Late) {
+            self.asks.remove(&at);
+        }
+        Some(match answer {
+            Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
+            Answer::Admitted(admitted, by) => {
+                self.admitted.insert(at, (admitted, by));
+                join::Input::Admitted(at)
+            }
+            // A member knows a later start of this worker: this one is over,
+            // as it would be at a hello.
+            Answer::Refused(refused) => match refused.incarnation {
+                Some(newest)
+                    if refused.reason == RefusedReason::Superseded
+                        && crate::incarnation::passes(newest, mesh.incarnation) =>
+                {
+                    mesh.superseded(newest);
+                    self.over = true;
+                    join::Input::Stopped
+                }
+                _ => {
+                    let denied = refused.reason == RefusedReason::Denied;
+                    self.refusals.insert(at, refused);
+                    join::Input::Refused { at, denied }
+                }
+            },
+            Answer::None(why) => join::Input::Unanswered(at, why),
+            Answer::Late => join::Input::Late(at),
+        })
+    }
+
+    /// Feeds the join, and carries out what it gives.
+    fn step(&mut self, mesh: &Arc<Mesh>, input: join::Input) {
+        let mut out = Vec::new();
+        self.join.step(input, &mut out);
+        for o in out {
+            match o {
+                join::Output::Ask(at) => {
+                    self.next += 1;
+                    let (number, heard) = (self.next, self.heard.clone());
+                    let config = self.config.clone();
+                    let ask = mesh.driver.run(async move {
+                        joining::ask(&config, &config.addrs[at], |answer| {
+                            let _ = heard.send(Heard::Answer(at, number, answer));
+                        })
+                        .await;
+                    });
+                    self.asks.insert(at, (number, ask));
+                }
+                join::Output::Drop(at) => {
+                    self.asks.remove(&at);
+                }
+                join::Output::Pause(at) => {
+                    let (driver, heard) = (mesh.driver.clone(), self.heard.clone());
+                    let pause = mesh.driver.run(async move {
+                        driver.until(driver.after(PAUSE_TICKS)).await;
+                        let _ = heard.send(Heard::Paused(at));
+                    });
+                    self.pauses.insert(at, pause);
+                }
+                join::Output::Answer(link, reports) => {
+                    if let Some((link, id)) = self.askers.get(&link) {
+                        let _ = link.post(&Frame::Joining(wire::Joining { id: *id, reports }));
+                    }
+                }
+                join::Output::Joined(at) => {
+                    let (admitted, by) = self.admitted.remove(&at).expect("the answer");
+                    self.entered(mesh, at, admitted, by);
+                }
+                join::Output::Found => {
+                    self.stop();
+                    mesh.relist(None);
+                    mesh.step_view_then(view::Input::Join(Vec::new()), || {
+                        mesh.in_group.notify_waiters();
+                    });
+                }
+                join::Output::Refused(at) => {
+                    let refused = self.refusals.remove(&at).expect("the refusal");
+                    self.fail(
+                        mesh,
+                        JoinError::Refused {
+                            addr: self.config.addrs[at].clone(),
+                            reason: refused.reason,
+                            message: refused.message,
+                        },
+                    );
+                }
+                join::Output::Unreachable(tried) => {
+                    let tried = tried
+                        .into_iter()
+                        .map(|(at, why)| (self.config.addrs[at].clone(), why))
+                        .collect();
+                    self.fail(mesh, JoinError::Unreachable { tried });
+                }
+            }
+        }
+    }
+
+    /// A worker of the group admitted this one again: it waits for that
+    /// one's list.
+    fn entered(
+        &mut self,
+        mesh: &Arc<Mesh>,
+        at: usize,
+        admitted: Admitted,
+        by: Option<wire::Start>,
+    ) {
+        self.stop();
+        let addr = self.config.addrs[at].clone();
+        self.admitter = (addr.clone(), by);
+        mesh.relist(Some(admitted.members));
+        mesh.step_view(view::Input::Join(vec![addr]));
+    }
+
+    /// Nothing is asked any more.
+    fn stop(&mut self) {
+        self.asks.clear();
+        self.pauses.clear();
+        self.admitted.clear();
+    }
+
+    /// Nobody admits this worker any more: its start ends, as one that
+    /// could not join does.
+    fn fail(&mut self, mesh: &Arc<Mesh>, why: JoinError) {
+        self.stop();
+        self.over = true;
+        let (mesh, why) = (mesh.clone(), why.to_string());
+        mesh.clone().driver.spawn(async move {
+            mesh.halt();
+            mesh.end().await;
+            mesh.events.emit(Event::JoinFailed { reason: why });
+        });
+    }
+}
+
+impl Mesh {
+    /// Whether a link to this start of a worker is open.
+    fn links_to(&self, worker: WorkerId, incarnation: Option<Incarnation>) -> bool {
+        let links = self.links.lock().expect("links lock");
+        (links.values())
+            .any(|l| l.worker == worker && l.incarnation() == incarnation && !l.is_closed())
+    }
+
+    /// The members the answer that admitted this worker named: its first
+    /// view is complete once it holds those still alive.
+    fn relist(&self, listed: Option<Vec<WorkerId>>) {
+        if let Some(view) = self.core.lock().expect("core lock").view.as_mut() {
+            view.relist(listed);
+        }
+    }
+}

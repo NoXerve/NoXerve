@@ -37,6 +37,7 @@ mod admission;
 mod gossip;
 mod invoke;
 pub(crate) mod leave;
+pub(crate) mod limbo;
 mod lineage;
 pub(crate) mod post;
 mod ranking;
@@ -227,6 +228,8 @@ pub(crate) struct Mesh {
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,
+    /// What a worker in limbo hears of, until it is in its group.
+    limbo: Mutex<Option<mpsc::UnboundedSender<limbo::Heard>>>,
     pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
     /// Set, under the `links` lock, once this worker has left: from then on
@@ -318,6 +321,7 @@ impl Mesh {
             routed: routing::Routed::default(),
             complete: OnceLock::new(),
             in_group: Notify::new(),
+            limbo: Mutex::new(None),
             pool: Mutex::new(BTreeMap::new()),
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
@@ -604,7 +608,7 @@ impl Mesh {
         self: &Arc<Self>,
         listeners: Vec<Box<dyn Listener>>,
         addr: String,
-        join: Vec<String>,
+        (join, limbo): (Vec<String>, Option<limbo::Limbo>),
         listed: Option<Vec<WorkerId>>,
         complete: Arc<tokio::sync::watch::Sender<bool>>,
     ) {
@@ -626,6 +630,9 @@ impl Mesh {
             NodeDraws::new(self.draw_key.clone(), self.me, self.incarnation),
         );
         self.core.lock().expect("core lock").view = Some(ViewMachine::new(membership, listed));
+        if let Some(limbo) = limbo {
+            self.enter_limbo(limbo);
+        }
         self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
         for listener in listeners {
@@ -992,6 +999,7 @@ impl Mesh {
         }
         link.shut();
         link.held.close();
+        self.hear_in_limbo(limbo::Heard::Closed(link.worker, link.incarnation()));
         leave::lost(self, link.id);
         self.relay_closed(link.id);
         // A wait for an effect record sent over the link may be lost: the
@@ -2534,7 +2542,7 @@ mod tests {
         .await
         .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at, vec![], None, Default::default());
+        mesh.start(vec![listener], at, (vec![], None), None, Default::default());
         let peer = PeerKey::generate().unwrap().peer_id();
         let (first, _a) = link_from(&mesh, peer, 7 << 32);
         // A second link of the same start does not replace the first.
@@ -2585,7 +2593,7 @@ mod tests {
         .await
         .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at, vec![], None, Default::default());
+        mesh.start(vec![listener], at, (vec![], None), None, Default::default());
         for version in [wire::VERSION - 1, wire::VERSION + 1] {
             let peer = PeerKey::generate().unwrap().peer_id();
             let (link, tx) = link_of_version(&mesh, peer, 7, version);
@@ -2623,7 +2631,7 @@ mod tests {
         .await
         .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at, vec![], None, Default::default());
+        mesh.start(vec![listener], at, (vec![], None), None, Default::default());
         let peer = PeerKey::generate().unwrap().peer_id();
         let root = wire::Root {
             worker: worker_id(&peer),
@@ -2725,7 +2733,13 @@ mod tests {
             let any = "quic://127.0.0.1:0".parse().unwrap();
             let listener = crate::serve::listen(mesh.key.clone(), &any).await.unwrap();
             let at = listener.local_addr().to_string();
-            mesh.start(vec![listener], at.clone(), vec![], None, Default::default());
+            mesh.start(
+                vec![listener],
+                at.clone(),
+                (vec![], None),
+                None,
+                Default::default(),
+            );
             at
         };
         let (a, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
@@ -2790,7 +2804,13 @@ mod tests {
             .await
             .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at.clone(), vec![], None, Default::default());
+        mesh.start(
+            vec![listener],
+            at.clone(),
+            (vec![], None),
+            None,
+            Default::default(),
+        );
         let mut c = client(&at).await;
         let refused = c.call("notes.get", vec![]).await.unwrap_err();
         assert!(

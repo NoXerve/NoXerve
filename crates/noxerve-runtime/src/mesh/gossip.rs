@@ -53,7 +53,10 @@ impl Mesh {
                         Ok(_) => {}
                         // A join request that could not go out: the join
                         // tries the next address at once.
-                        Err(_) if to.is_none() => mesh.step_view(view::Input::Unreachable(addr)),
+                        Err(_) if to.is_none() => {
+                            mesh.hear_in_limbo(limbo::Heard::Unreachable(addr.clone()));
+                            mesh.step_view(view::Input::Unreachable(addr));
+                        }
                         Err(_) => {}
                     }
                 });
