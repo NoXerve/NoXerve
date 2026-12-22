@@ -477,6 +477,16 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "hold release of a member that makes way and waits for the hold still",
+            ask(HoldRequest::Release {
+                round: ROUND,
+                token: grant(5),
+                successor: None,
+                version: 6,
+                waits: true,
+            }),
+        ),
+        (
             "hold reply granted, signed by voter 1",
             hold(HoldMessage::Reply {
                 reply: HoldReply::Granted {
