@@ -454,8 +454,8 @@ impl HoldVoter {
         if self.waiting.open.is_empty() {
             return None;
         }
-        if let Some(named) = self.waiting.named {
-            return self.name_better(named);
+        if let Some((named, ..)) = self.waiting.named {
+            return self.behind_better(named);
         }
         let open = &self.waiting.open;
         let can: Vec<WorkerId> = (open.iter())
@@ -492,58 +492,33 @@ impl HoldVoter {
         Some((best, reply))
     }
 
-    /// The voter names `named`, and a waiter that ranks before it may be
-    /// named now: the voter names that one in its place, and `named` waits
-    /// again. A better-ranked waiter that the voter, free to grant, may not
-    /// name only because it asked under an older state version hears
-    /// `behind`, as when the voter names nobody: it asks again under its
-    /// own version, which may have caught up since, and is named then. A
-    /// yes binds nobody: the voter grants whoever asks first while it is
-    /// free, and naming the best waiter it may name is what lets the
-    /// best candidate gather a quorum where it needs every voter that lives
-    /// (protocol section 7.5). A waiter is one whose pre-vote came over a
-    /// link that is still open, so it reaches the voter.
-    fn name_better(
-        &mut self,
-        (named, round, version): (WorkerId, RoundId, u64),
-    ) -> Option<(WorkerId, HoldReply)> {
-        let open = &self.waiting.open;
-        let better: Vec<(WorkerId, RoundId, u64)> = (open.iter())
-            .map(|(&w, &(r, v))| (w, r, v))
-            .filter(|&(w, ..)| self.ranks_before(w, named))
-            .collect();
-        let can: Vec<WorkerId> = (better.iter())
-            .filter(|&&(w, _, v)| self.check(w, v).is_ok())
-            .map(|&(w, ..)| w)
-            .collect();
-        if can.is_empty() {
-            let behind = (better.iter())
-                .find(|&&(w, _, v)| matches!(self.check(w, v), Err(Refusal::Behind { .. })));
-            if self.holding().is_none()
-                && let Some(&(w, round, _)) = behind
-            {
-                self.waiting.open.remove(&w);
-                let reply = HoldReply::PreVote {
-                    round,
-                    refusal: Some(Refusal::Behind {
-                        version: self.durable.version,
-                    }),
-                    highest: self.durable.highest,
-                };
-                return Some((w, reply));
-            }
+    /// The voter names `named`: a better-ranked waiter that the voter,
+    /// free to grant, may not name only because it asked under an older
+    /// state version hears `behind`, as when the voter names nobody. It
+    /// asks again under its own version, which may have caught up since,
+    /// and its new pre-vote is named in place of `named` as it comes
+    /// ([`Self::take_pre_vote`]). Nothing else moves the naming: a waiter that
+    /// the voter could grant came after the naming, and took its place
+    /// then, or before it, and was named itself, as the voter names the
+    /// best waiter it may grant when it comes to be free.
+    fn behind_better(&mut self, named: WorkerId) -> Option<(WorkerId, HoldReply)> {
+        if self.holding().is_some() {
             return None;
         }
-        let best = self.waiting.best(can);
-        let (r, v) = self.waiting.open.remove(&best).expect("open");
-        self.waiting.open.insert(named, (round, version));
-        self.waiting.named = Some((best, r, v));
+        let behind = (self.waiting.open.iter())
+            .map(|(&w, &(r, v))| (w, r, v))
+            .filter(|&(w, ..)| self.ranks_before(w, named))
+            .find(|&(w, _, v)| matches!(self.check(w, v), Err(Refusal::Behind { .. })));
+        let (w, round, _) = behind?;
+        self.waiting.open.remove(&w);
         let reply = HoldReply::PreVote {
-            round: r,
-            refusal: None,
+            round,
+            refusal: Some(Refusal::Behind {
+                version: self.durable.version,
+            }),
             highest: self.durable.highest,
         };
-        Some((best, reply))
+        Some((w, reply))
     }
 
     /// Tells each waiter that ranks before the holder who holds now, once

@@ -842,9 +842,6 @@ fn missed_without_a_path() -> WaitsModel {
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
 ///   voter answered it without naming that member;
-/// - `keeps-a-worse-naming`: a free voter keeps naming a member while a
-///   better-ranked one waits there, and where the quorum is every voter
-///   that lives, each waits on a voter that names the other;
 /// - `names-a-worse-waiter`: a voter names a worse-ranked waiter in place
 ///   of the member it names;
 /// - `drops-a-newer-pre-vote-on-a-grant`: a grant of an older attempt that
@@ -893,7 +890,6 @@ fn a_planted_bug_is_found() {
         "keeps-waiting" => (stall(), HOLDER),
         "names-past-a-grant" => (WaitsModel::pattern(0b1_1111_1111), NAMING),
         "waits-for-a-better-claim" => (released_late(), HOLDER),
-        "keeps-a-worse-naming" => (live_quorum(), HOLDER),
         "drops-any-pre-vote-on-a-close" => (reopened(), WAITING),
         "retries-at-once" => (duel(), BOUNDED),
         "grants-past-a-naming" => (duel(), BOUNDED),
