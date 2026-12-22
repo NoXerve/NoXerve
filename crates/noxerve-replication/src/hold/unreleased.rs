@@ -67,6 +67,7 @@ impl HoldCandidate {
                     token,
                     successor: None,
                     version: self.version,
+                    waits: self.waits(None),
                 };
                 vec![Output::Request(voter, request)]
             }

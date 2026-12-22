@@ -47,6 +47,10 @@ pub(super) struct Waiting {
     /// version of that pre-vote, until that one or another holds, it goes,
     /// or it asks again.
     named: Option<(WorkerId, RoundId, u64)>,
+    /// Whether the member named made way, and this voter names it on its
+    /// release with `waits`: it has no pre-vote here, and once the naming
+    /// ends nothing of it waits.
+    made_way: bool,
     /// The holding that waiters were last told of: the holder, and the
     /// epoch it holds.
     told: Option<(WorkerId, Stamp)>,
@@ -119,7 +123,7 @@ impl Waiting {
                 if !durable.released && (durable.holder != before.holder || before.released) =>
             {
                 self.named = None;
-                self.open.insert(n, (round, version));
+                self.reopen(n, round, version);
             }
             _ => {}
         }
@@ -141,7 +145,7 @@ impl Waiting {
                 self.told = Some((holder, highest));
             }
             Some((n, round, version)) => {
-                self.open.insert(n, (round, version));
+                self.reopen(n, round, version);
                 self.told = None;
             }
             None => self.told = None,
@@ -149,6 +153,14 @@ impl Waiting {
         self.heard = None;
         if self.open.contains_key(&holder) {
             self.handed = Some(holder);
+        }
+    }
+
+    /// The member named before, `n`, is named no more: its pre-vote of
+    /// `round` waits again, unless it made way and has none here.
+    fn reopen(&mut self, n: WorkerId, round: RoundId, version: u64) {
+        if !std::mem::take(&mut self.made_way) {
+            self.open.insert(n, (round, version));
         }
     }
 
@@ -231,6 +243,42 @@ impl HoldVoter {
         self.waiting.links.insert(from, link);
     }
 
+    /// The release `request` of `from`, which came on `link`, says that it
+    /// makes way and waits for the hold still (`waits`): taken, with no
+    /// naming here, and no waiter here that ranks before `from`, the voter
+    /// names `from`, as it did before it granted it. So the hold, free
+    /// again, wakes no worse-ranked waiter, which would ask in vain while
+    /// `from` asks again; that new pre-vote of `from` takes the naming's
+    /// place at once. The naming ends as any other: when `from` holds,
+    /// withdraws, asks again, its link closes, or it dies; and a
+    /// better-ranked member that asks is named in its place.
+    fn keep_place(&mut self, from: WorkerId, link: u64, request: &HoldRequest, reply: &HoldReply) {
+        let &HoldRequest::Release {
+            round,
+            successor: None,
+            version,
+            waits: true,
+            ..
+        } = request
+        else {
+            return;
+        };
+        let w = &self.waiting;
+        let better = w
+            .open
+            .keys()
+            .any(|&o| o != from && self.ranks_before(o, from));
+        let withdrawn = w.withdrawn.get(&from).is_some_and(|&r| r >= round);
+        if !matches!(reply, HoldReply::Released { .. }) || w.named.is_some() || better || withdrawn
+        {
+            return;
+        }
+        self.waiting.open.remove(&from);
+        self.waiting.named = Some((from, round, version));
+        self.waiting.made_way = true;
+        self.waiting.links.insert(from, link);
+    }
+
     /// The candidates whose pre-votes wait here.
     pub fn waiting(&self) -> impl Iterator<Item = WorkerId> + '_ {
         self.waiting.open.keys().copied()
@@ -290,6 +338,7 @@ impl HoldVoter {
             {
                 self.made_way(from, link, request);
             }
+            self.keep_place(from, link, request, reply);
             return;
         };
         // A probe only asks for the voter's key: it waits for nothing.
@@ -348,8 +397,9 @@ impl HoldVoter {
             HoldReply::PreVote { refusal: None, .. } => {
                 self.waiting.open.remove(&from);
                 let before = self.waiting.named.replace((from, round, version));
-                if let Some((n, r, v)) = before.filter(|&(n, ..)| n != from) {
-                    self.waiting.open.insert(n, (r, v));
+                match before.filter(|&(n, ..)| n != from) {
+                    Some((n, r, v)) => self.waiting.reopen(n, r, v),
+                    None => self.waiting.made_way = false,
                 }
             }
             _ => {
@@ -484,6 +534,7 @@ impl HoldVoter {
         let best = self.waiting.best(can);
         let (round, version) = self.waiting.open.remove(&best).expect("open");
         self.waiting.named = Some((best, round, version));
+        self.waiting.made_way = false;
         let reply = HoldReply::PreVote {
             round,
             refusal: None,

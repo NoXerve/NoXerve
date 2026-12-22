@@ -473,6 +473,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     incarnation: 3,
                 }),
                 version: 6,
+                waits: false,
             }),
         ),
         (

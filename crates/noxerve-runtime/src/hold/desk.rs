@@ -550,6 +550,7 @@ mod tests {
                 },
                 successor: None,
                 version: 0,
+                waits: false,
             },
         );
         assert_eq!(release.reply, HoldReply::Released { round });

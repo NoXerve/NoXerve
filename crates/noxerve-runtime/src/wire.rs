@@ -1129,6 +1129,10 @@ pub enum HoldRequest {
         successor: Option<HoldHolder>,
         /// The holder's state version.
         version: u64,
+        /// The sender makes way and waits for the hold still: the voter
+        /// names it. Left out when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        waits: bool,
     },
 }
 
@@ -2037,6 +2041,7 @@ mod tests {
                         incarnation: 9,
                     }),
                     version: 4,
+                    waits: false,
                 },
             },
         }));

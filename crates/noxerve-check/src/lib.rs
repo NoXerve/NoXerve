@@ -237,6 +237,7 @@ pub fn answer(
                 round,
                 token,
                 successor,
+                waits,
                 ..
             },
         ) => handle(
@@ -247,6 +248,7 @@ pub fn answer(
                 successor,
                 // The voter's own: it passes, and tells the voter nothing.
                 version: voter.durable().version,
+                waits,
             },
         ),
         (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => voter.vote(from, request).reply,

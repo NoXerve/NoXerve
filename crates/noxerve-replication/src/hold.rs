@@ -250,6 +250,10 @@ pub enum HoldRequest {
         /// The holder's state version: a voter that knows a newer one
         /// votes no handover under it.
         version: u64,
+        /// The sender makes way, and waits for the hold still: a voter
+        /// that takes the release names it, so that the hold, free again,
+        /// wakes no worse-ranked waiter. Never with a successor.
+        waits: bool,
     },
 }
 
@@ -878,6 +882,7 @@ impl HoldVoter {
                 token,
                 successor,
                 version,
+                ..
             } => {
                 let seen = successor.is_none_or(|s| reaches(s.worker));
                 self.release(from, round, token, successor, version, seen)
@@ -1198,6 +1203,10 @@ pub struct HoldCandidate {
     /// The voters at which a pre-vote of the attempt under way, or of the
     /// last one, may wait or name this member: those it withdraws from.
     open: BTreeSet<WorkerId>,
+    /// Whether it released with `waits` since its last attempt began: the
+    /// voters that took that release name it, until its next pre-vote
+    /// comes, or it withdraws there as it wants the hold no more.
+    kept_place: bool,
     /// Voters that refused a grant of this member naming a better-ranked
     /// member: its pre-vote waits at each, and it asks again only once
     /// one of them says more of it.
@@ -1246,6 +1255,7 @@ impl HoldCandidate {
             evicted: BTreeSet::new(),
             gone: BTreeSet::new(),
             open: BTreeSet::new(),
+            kept_place: false,
             made_way_at: BTreeSet::new(),
             stalled: false,
             unreached: BTreeSet::new(),
@@ -1488,9 +1498,17 @@ impl HoldCandidate {
                     token: *token,
                     successor: *successor,
                     version: self.version,
+                    waits: self.waits(*successor),
                 },
             ),
         })
+    }
+
+    /// Whether a release with `successor` says that this member makes way
+    /// and waits for the hold still: none is named, and its program wants
+    /// the hold until it has it.
+    fn waits(&self, successor: Option<Holder>) -> bool {
+        successor.is_none() && self.wish == Wish::Hold
     }
 
     fn round_mut(&mut self) -> Option<&mut Round> {
@@ -1518,6 +1536,8 @@ impl HoldCandidate {
         self.state = State::PreVote { round };
         self.stalled = false;
         self.made_way_at.clear();
+        // Its pre-vote takes the place of each naming its release kept.
+        self.kept_place = false;
         self.send_round()
     }
 
@@ -1538,6 +1558,7 @@ impl HoldCandidate {
             self.kept_for.clear();
         }
         self.let_go = self.let_go.max(Some(token));
+        self.kept_place |= self.waits(successor);
         let round = self.new_round();
         if successor.is_none() {
             self.last_release = Some((round.id, token));
@@ -1714,8 +1735,28 @@ impl HoldCandidate {
         self.state = State::Idle;
         match self.stray {
             Some(stray) => self.start_release(stray, None),
+            None if self.wish != Wish::Hold => self.leave_place(),
             None => self.resume(),
         }
+    }
+
+    /// Withdraws at every voter, as of its newest round, if a release with
+    /// `waits` may have left a voter naming this member, which wants the
+    /// hold no more: that naming would otherwise stand until its link
+    /// closes, and keep every worse-ranked waiter there waiting.
+    fn leave_place(&mut self) -> Vec<Output> {
+        if !std::mem::take(&mut self.kept_place) {
+            return Vec::new();
+        }
+        let newest = RoundId {
+            incarnation: self.incarnation,
+            seq: self.next_round,
+        };
+        self.config
+            .voters
+            .iter()
+            .map(|&v| Output::Withdraw(v, newest))
+            .collect()
     }
 
     /// Stops holding `token` for `reason`, and releases it.
@@ -2562,7 +2603,9 @@ impl HoldCandidate {
             self.claims.clear();
         }
         if self.is_idle() {
-            return self.release_kept();
+            let mut out = self.leave_place();
+            out.extend(self.release_kept());
+            return out;
         }
         if let Some((t, _)) = self.pending.take() {
             self.stray = self.stray.max(Some(t));

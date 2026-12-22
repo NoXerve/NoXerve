@@ -122,14 +122,22 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
                 version,
             }
         }),
-        (round, token, proptest::option::of(holder), 0u64..3).prop_map(
-            |(round, token, successor, version)| HoldRequest::Release {
-                round,
-                token,
-                successor,
-                version
-            }
-        ),
+        (
+            round,
+            token,
+            proptest::option::of(holder),
+            0u64..3,
+            any::<bool>()
+        )
+            .prop_map(
+                |(round, token, successor, version, waits)| HoldRequest::Release {
+                    round,
+                    token,
+                    successor,
+                    version,
+                    waits,
+                }
+            ),
     ];
     let verdict = prop_oneof![
         Just(Verdict::Alive),

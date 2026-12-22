@@ -2184,11 +2184,13 @@ pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
             token,
             successor,
             version,
+            waits,
         } => wire::HoldRequest::Release {
             round: round_to_wire(round),
             token: token_to_wire(token),
             successor: successor.map(holder_to_wire),
             version,
+            waits,
         },
     }
 }
@@ -2227,11 +2229,13 @@ pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
             token,
             successor,
             version,
+            waits,
         } => HoldRequest::Release {
             round: round_from_wire(round),
             token: token_from_wire(token),
             successor: successor.map(holder_from_wire),
             version,
+            waits,
         },
     }
 }

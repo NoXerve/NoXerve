@@ -19,6 +19,7 @@ fn each_waiter_that_ranks_before_a_new_holder_hears_of_it() {
         token: token(1),
         successor: Some(lifetime(30)),
         version: 0,
+        waits: false,
     };
     let reply = v.handle(9, &handover);
     assert!(matches!(reply, HoldReply::Granted { .. }), "{reply:?}");
@@ -62,6 +63,7 @@ fn a_voter_that_names_a_member_grants_only_that_one() {
         token: token(2),
         successor: None,
         version: 0,
+        waits: false,
     };
     let reply = v.handle(20, &release);
     assert!(matches!(reply, HoldReply::Released { .. }), "{reply:?}");
@@ -158,6 +160,7 @@ fn a_waiter_hears_of_a_holder_again_under_each_epoch() {
         token: token(1),
         successor: None,
         version: 0,
+        waits: false,
     };
     v.handle(9, &release);
     assert_eq!(told(&mut v), [(10, None)], "10 is named");
@@ -288,6 +291,7 @@ fn a_holder_that_asks_again_before_its_release_stays_named() {
         token: token(1),
         successor: None,
         version: 0,
+        waits: false,
     };
     v.handle(20, &release);
     assert_eq!(v.named(), Some(20), "its pre-vote is not answered");

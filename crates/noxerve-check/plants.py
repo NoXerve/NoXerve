@@ -286,6 +286,14 @@ PLANTS = {
             f"        if apart == self.apart || {on('ignores-members-apart')} {{",
         )
     ],
+    "frees-the-naming-when-its-member-makes-way": [
+        (
+            WAIT,
+            "    fn keep_place(&mut self, from: WorkerId, link: u64, request: &HoldRequest, reply: &HoldReply) {\n",
+            "    fn keep_place(&mut self, from: WorkerId, link: u64, request: &HoldRequest, reply: &HoldReply) {\n"
+            f"        if {on('frees-the-naming-when-its-member-makes-way')} {{\n            return;\n        }}\n",
+        )
+    ],
     "keeps-a-voter-unreleased": [
         (
             UNRELEASED,
@@ -584,6 +592,7 @@ MODELS = {
     "votes-for-an-unseen-successor": "waits_model",
     "keeps-a-voter-unreleased": "waits_model",
     "ignores-members-apart": "waits_model",
+    "frees-the-naming-when-its-member-makes-way": "waits_model",
     "keeps-waiting": "waits_model",
     "names-past-a-grant": "waits_model",
     "waits-for-a-better-claim": "waits_model",
@@ -613,6 +622,7 @@ TESTS = {
     "votes-for-an-unseen-successor": "hold::tests::a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from",
     "keeps-a-voter-unreleased": "hold::tests::a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch",
     "counts-out-on-a-closed-link": "hold::tests::a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link",
+    "frees-the-naming-when-its-member-makes-way": "hold::tests::place::a_member_that_makes_way_keeps_its_place_at_a_voter_that_took_its_release",
     "ignores-members-apart": "hold::tests::a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link",
     "counts-an-older-back-as-kept": "hold::tests::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",

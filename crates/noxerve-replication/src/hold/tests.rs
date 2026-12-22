@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod place;
 mod stall;
 mod told;
 mod votes;
@@ -729,6 +730,7 @@ fn a_restarted_voter_goes_on_at_once() {
             token: token(1),
             successor: None,
             version: 0,
+            waits: false,
         },
     );
     // The process restarts with only the durable state, and grants at once.
@@ -779,6 +781,7 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
             token: token(1),
             successor: None,
             version: 0,
+            waits: false,
         },
     );
     assert_eq!(v.durable().version, 5);
@@ -995,6 +998,7 @@ fn a_planned_handover_has_no_gap() {
         token: old,
         successor: Some(lifetime(20)),
         version: 0,
+        waits: false,
     };
     assert_eq!(
         v.handle(10, &handover),
@@ -1030,6 +1034,7 @@ fn a_handover_to_a_lifetime_that_is_over_is_a_release() {
         token: token(1),
         successor: Some(lifetime(30)),
         version: 0,
+        waits: false,
     };
     assert!(matches!(
         v.handle(10, &handover),
@@ -2140,6 +2145,7 @@ fn a_release_takes_a_token_before_a_late_grant_can() {
         token: token(5),
         successor: None,
         version: 0,
+        waits: false,
     };
     assert!(matches!(v.handle(10, &release), HoldReply::Released { .. }));
     assert_eq!(v.durable().highest, token(5));
@@ -2712,6 +2718,7 @@ mod voter_properties {
                         token: token(epoch),
                         successor: successor.map(|(worker, incarnation)| Holder { worker, incarnation }),
                         version,
+                        waits: false,
                     },
                 };
                 let from = match s {
@@ -2790,6 +2797,7 @@ fn a_voter_with_a_newer_version_refuses_a_handover() {
         token: token(1),
         successor: Some(lifetime(30)),
         version,
+        waits: false,
     };
     let before = v.durable();
     assert_eq!(
@@ -2807,6 +2815,7 @@ fn a_voter_with_a_newer_version_refuses_a_handover() {
                 token: token(1),
                 successor: None,
                 version: 0,
+                waits: false,
             }
         ),
         HoldReply::Released { .. }
@@ -2825,6 +2834,7 @@ fn a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from() {
         token: token(1),
         successor: Some(lifetime(30)),
         version: 0,
+        waits: false,
     };
     let reply = v.handle_on(10, 0, &handover, |m| m != 30);
     assert_eq!(refusal(&reply), Some(Refusal::NoPath));
@@ -3017,6 +3027,7 @@ fn a_release_majority_may_count_a_voter_that_keeps_another_stray_grant() {
         token: token(epoch),
         successor: None,
         version: 0,
+        waits: false,
     };
     // Candidate 20's grant of epoch 1 reached voter 0 alone; candidate 10
     // won epoch 2 at the other four.

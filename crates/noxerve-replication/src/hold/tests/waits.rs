@@ -69,6 +69,7 @@ fn a_waiter_whose_link_closes_is_not_named() {
         token: token(1),
         successor: None,
         version: 0,
+        waits: false,
     };
     v.handle(9, &release);
     assert_eq!(v.due().map(|(w, _)| w), Some(20));
@@ -121,6 +122,7 @@ fn a_free_voter_names_a_better_waiter_in_place_of_the_one_it_named() {
         token: token(1),
         successor: None,
         version: 0,
+        waits: false,
     };
     v.handle(9, &release);
     let (named, reply) = v.due().expect("10 is named");
@@ -146,6 +148,7 @@ fn a_voter_names_nobody_once_a_member_that_released_holds_again() {
         token: token(2),
         successor: None,
         version: 0,
+        waits: false,
     };
     v.handle(10, &release);
     assert_eq!(v.holding(), None, "10 released");
@@ -183,6 +186,7 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
             incarnation: 1,
         }),
         version: 0,
+        waits: false,
     };
     v.handle(9, &handover);
     let (told, reply) = v.due().expect("10 is told");
