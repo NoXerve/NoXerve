@@ -346,12 +346,13 @@ fn a_worker_in_limbo_whose_admitter_is_away_for_a_while_waits_for_it() {
 
 /// Worker 2 is admitted by member 0 or member 1, and 0 may crash before 2
 /// is in the group and come back without its state, set to fail, through
-/// 2, or through 1 and 2: it may never be in the group again. With
-/// `waiter`, worker 3 joins through 2 alone.
+/// 2, through 1 and 2, or through none, when it fails at once: it may
+/// never be in the group again. With `waiter`, worker 3 joins through 2
+/// alone.
 fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
     let mut settings = Vec::new();
     for founding in [WAIT, FOUND, FAIL] {
-        for through in [BTreeSet::from([2]), BTreeSet::from([1, 2])] {
+        for through in [BTreeSet::new(), BTreeSet::from([2]), BTreeSet::from([1, 2])] {
             let mut addresses = vec![through, BTreeSet::new(), BTreeSet::from([0, 1])];
             let mut foundings = vec![MEMBER, MEMBER, founding];
             if waiter {
