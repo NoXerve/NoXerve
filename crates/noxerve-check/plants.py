@@ -404,6 +404,14 @@ PLANTS = {
             f"            Some((n, round, _)) if n == holder && (!durable.released || {on('answers-a-pre-vote-on-release')}) => {{",
         )
     ],
+    "keeps-a-naming-past-its-release": [
+        (
+            WAIT,
+            "                && let Some(older) = self.kept_round(from).filter(|&r| r < round)",
+            "                && let Some(older) = self.kept_round(from).filter(|&r| r < round)\n"
+            f"                && !{on('keeps-a-naming-past-its-release')}",
+        )
+    ],
     "names-past-a-holder-alive-again": [
         (
             HOLD,
@@ -651,7 +659,8 @@ TESTS = {
     "retries-at-once": "hold::tests::told::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "grants-past-a-naming": "hold::tests::told::a_voter_that_names_a_member_grants_only_that_one",
     "names-past-a-holder-alive-again": "hold::tests::told::a_holder_taken_for_dead_by_mistake_holds_again_for_the_waiters",
-    "answers-a-pre-vote-on-release": "hold::tests::told::a_holder_that_asks_again_before_its_release_stays_named",
+    "answers-a-pre-vote-on-release": "hold::tests::told::a_holder_that_asks_again_before_its_release_comes_stays_named",
+    "keeps-a-naming-past-its-release": "hold::tests::told::a_release_ends_the_naming_of_an_older_pre_vote_of_its_member",
     "stores-a-refused-release": "hold::tests::told::a_voter_that_names_a_member_grants_only_that_one",
     "makes-way-where-withdrawn": "hold::tests::told::a_candidate_makes_no_way_at_a_voter_that_spoke_again",
     "keeps-a-way-made-when-granted": "hold::tests::told::a_candidate_granted_despite_a_naming_does_not_make_way",
