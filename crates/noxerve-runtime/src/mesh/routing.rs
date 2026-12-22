@@ -231,6 +231,10 @@ impl Mesh {
                     next = self.step_calls(ended).pop();
                 }
                 Some(moved) = call.moves.recv() => next = Some(moved),
+                // The last attempt waits for news of a worker that lives.
+                () = self.driver.until(deadline), if attempts.is_empty() => {
+                    return answer.expect("an attempt ended");
+                }
             }
         }
     }
@@ -333,12 +337,17 @@ impl Mesh {
         let started = self.driver.moment();
         let answer = call.await;
         under_way.target = None;
-        self.step_calls(calls::Input::Ended {
+        let ended = calls::Input::Ended {
             worker: target,
             clock: self.now(),
             took: self.driver.since(started),
             ok: !matches!(&answer, Err(f) if f.is_retryable()),
-        });
+        };
+        // An answer is news of a worker that lives, which a last attempt
+        // may wait for.
+        for moved in self.step_calls(ended) {
+            self.routed.tell(moved);
+        }
         answer
     }
 }

@@ -217,6 +217,23 @@ PLANTS |= {
     ],
 }
 
+# Calls: the last attempt goes only to a worker heard since the call moved
+# on, and waits for one (docs/protocol.md, section 9.3).
+PLANTS |= {
+    "heard-before": [
+        (
+            RUNTIME + "machines/calls.rs",
+            "if let Some(sure) = sure {",
+            f"if let Some(sure) = sure.filter(|s| s.is_some() || !{on('heard-before')}) {{",
+        ),
+        (
+            RUNTIME + "machines/calls.rs",
+            "self.heard.get(w).is_some_and(|&r| r > round)",
+            f"self.heard.get(w).is_some_and(|&r| r > round || {on('heard-before')})",
+        ),
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -235,6 +252,8 @@ CHECKS = {
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    "heard-before": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
 }
 
 # By name: the test that finds the bug.
