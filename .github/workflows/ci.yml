@@ -120,6 +120,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The history, for the list of deep paths at the merge base.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -154,6 +157,24 @@ jobs:
             echo "::error::within the limit or gone: remove these lines from .github/long-files.txt"
           fi
           [ -z "$new$stale" ]
+
+      # Design principle 16: the hot paths over the depth limit, listed in
+      # .github/deep-paths.txt, only get fewer and shallower. A change is
+      # compared with where it leaves master; a push to master with the
+      # commit before it.
+      - name: The list of deep paths only gets shorter
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base=$BEFORE
+          else
+            git fetch -q origin master
+            base=$(git merge-base "${BASE:-origin/master}" HEAD)
+          fi
+          case "$base" in ""|*[!0]*) ;; *) echo "no commit before this one"; exit 0 ;; esac
+          sh .github/deep-paths.sh "$base"
 
   check:
     name: Clippy, tests and end-to-end tests (${{ matrix.os }})

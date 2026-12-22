@@ -106,11 +106,58 @@ fn a_layer_entered_again_counts_again() {
 }
 
 /// The stack of a frame encoded under [`measure`] is kept, with its file
-/// and line, and so is that of a task the operation starts.
+/// and line, and so is that of a task the operation starts, and that of
+/// work it hands on to a task that already runs.
+#[test]
+fn a_function_of_another_crate_is_in_no_layer() {
+    let mut stack = call();
+    stack.insert(
+        3,
+        Some(Entry {
+            file: "crates/noxerve-replication/src/register.rs".into(),
+            line: 40,
+            name: "write".into(),
+        }),
+    );
+    assert_eq!(walk(&stack).layers, ["host", "mesh"]);
+    assert_eq!(walk(&stack).functions, 9);
+}
+
+/// A place is read with or without its column, as backtraces give it on
+/// different systems; one that cannot be read fails the path.
+#[test]
+fn every_place_in_the_workspace_is_read_or_fails() {
+    let trace = "   0: noxerve_runtime::wire::encode
+             at /w/crates/noxerve-runtime/src/wire.rs:1567:5
+   1: post_then
+             at /w/crates/noxerve-runtime/src/mesh/post.rs:437
+   2: std::rt::lang_start
+             at /rustc/abc/library/std/src/rt.rs:206:5
+   3: guest
+             at /w/crates/noxerve-runtime/src/host/guest.rs
+";
+    let got = entries(trace, "/w/");
+    let places: Vec<_> = got.iter().map(|e| (short(&e.file), e.line)).collect();
+    assert_eq!(
+        places,
+        [
+            ("wire.rs", 1567),
+            ("mesh/post.rs", 437),
+            ("host/guest.rs", 0)
+        ]
+    );
+    assert_eq!(got[0].name, "noxerve_runtime::wire::encode");
+    let stack: Stack = got.into_iter().map(Some).collect();
+    let unknown = path(&stack, role).unwrap_err();
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].line, 0);
+}
+
 #[test]
 // Backtraces on Windows name the files of each crate relative to the
-// crate, so the stack cannot be placed in the workspace there; CI reads it
-// on Linux.
+// crate, so the stack cannot be placed in the workspace there. The test
+// runs on Linux and macOS, with the other tests and in its own step on
+// Linux.
 #[cfg_attr(
     windows,
     ignore = "backtraces on Windows name files relative to their crate"
@@ -123,15 +170,19 @@ fn an_operation_keeps_the_stacks_of_its_frames() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let ((), stacks) = runtime.block_on(measure(async move {
+    let handoff = Handoff::default();
+    let ((), stacks) = runtime.block_on(measure(async {
         crate::wire::encode(&frame).unwrap();
         let later = frame.clone();
         traced(async move {
             crate::wire::encode(&later).unwrap();
         })
         .await;
+        handoff.give();
+        // As a task that already runs would, for the code that woke it.
+        handoff.run(|| crate::wire::encode(&frame).unwrap());
     }));
-    assert_eq!(stacks.len(), 2, "{stacks:#?}");
+    assert_eq!(stacks.len(), 3, "{stacks:#?}");
     let first = stacks[0][0].as_ref().unwrap();
     assert_eq!(first.file, format!("{SRC}wire.rs"));
     assert!(
@@ -141,4 +192,5 @@ fn an_operation_keeps_the_stacks_of_its_frames() {
             .any(|e| e.file == format!("{SRC}depth/tests.rs"))
     );
     assert!(stacks[1].contains(&None), "{:#?}", stacks[1]);
+    assert!(stacks[2].contains(&None), "{:#?}", stacks[2]);
 }

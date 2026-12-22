@@ -16,7 +16,8 @@ still find theirs.
     plants.py --seeded  prints the bugs that the bus has seeds for
 
 It fails, and changes nothing, when a place to plant in is gone. It never
-runs on a tree that is kept: `git checkout crates` removes the bugs again.
+runs on a tree that is kept: `git checkout crates .github` removes the bugs
+again.
 """
 
 import pathlib
@@ -218,43 +219,58 @@ PLANTS |= {
 }
 
 # Depth: a module that only passes a peer call on to the mesh is a layer
-# more on the hot path of a call (docs/foundations.md, "Depth and span").
+# more on the hot path of a call (docs/foundations.md, "Depth and span"):
+# one in no layer yet, and one of a declared layer, which takes the call
+# over the limit.
+PASSES_ON = (
+    "\n"
+    "pub(crate) mod passes_on {\n"
+    "    use std::sync::Arc;\n\n"
+    "    #[allow(clippy::too_many_arguments)]\n"
+    "    pub(crate) async fn peer_call(\n"
+    "        mesh: &Arc<crate::mesh::Mesh>,\n"
+    "        target: noxerve_placement::WorkerId,\n"
+    "        function: &str,\n"
+    "        args: Vec<noxerve_datatype::Value>,\n"
+    "        handles: Vec<crate::callables::Handle>,\n"
+    "        caller: Option<&crate::credentials::Caller>,\n"
+    "        pedigree: crate::pedigree::Pedigree,\n"
+    "    ) -> crate::mesh::Answer {\n"
+    "        mesh.peer_call(target, function, args, handles, caller, pedigree).await\n"
+    "    }\n"
+    "}\n"
+)
+
+
+def passed_on(module):
+    return (
+        f"crate::{module}::passes_on::peer_call(\n"
+        "                &self.mesh,\n"
+        "                target,\n"
+        "                &function,\n"
+        "                args,\n"
+        "                handles,\n"
+        "                self.caller.as_deref(),\n"
+        "                pedigree,\n"
+        "            )\n"
+        "            .await\n"
+    )
+
+
 PLANTS |= {
     "pass-on-layer": [
         (
             RUNTIME + "callables.rs",
             "use crate::serve::Job;\n",
-            "use crate::serve::Job;\n\n"
-            "pub(crate) mod passes_on {\n"
-            "    use std::sync::Arc;\n\n"
-            "    #[allow(clippy::too_many_arguments)]\n"
-            "    pub(crate) async fn peer_call(\n"
-            "        mesh: &Arc<crate::mesh::Mesh>,\n"
-            "        target: noxerve_placement::WorkerId,\n"
-            "        function: &str,\n"
-            "        args: Vec<noxerve_datatype::Value>,\n"
-            "        handles: Vec<super::Handle>,\n"
-            "        caller: Option<&crate::credentials::Caller>,\n"
-            "        pedigree: crate::pedigree::Pedigree,\n"
-            "    ) -> crate::mesh::Answer {\n"
-            "        mesh.peer_call(target, function, args, handles, caller, pedigree).await\n"
-            "    }\n"
-            "}\n",
+            "use crate::serve::Job;\n" + PASSES_ON,
         ),
         (
             RUNTIME + "host/guest.rs",
             "        let answer = self\n            .mesh\n            .peer_call(\n",
             f"        let answer = if {on('pass-on-layer')} {{\n"
-            "            crate::callables::passes_on::peer_call(\n"
-            "                &self.mesh,\n"
-            "                target,\n"
-            "                &function,\n"
-            "                args,\n"
-            "                handles,\n"
-            "                self.caller.as_deref(),\n"
-            "                pedigree,\n"
-            "            )\n"
-            "            .await\n"
+            "            " + passed_on("callables") +
+            f"        }} else if {on('pass-on-declared-layer')} {{\n"
+            "            " + passed_on("replicas") +
             "        } else {\n"
             "            self\n            .mesh\n            .peer_call(\n",
         ),
@@ -262,6 +278,26 @@ PLANTS |= {
             RUNTIME + "host/guest.rs",
             "                pedigree,\n            )\n            .await;\n        self.answer(answer)\n    }\n\n    async fn call_any(",
             "                pedigree,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    async fn call_any(",
+        ),
+    ],
+    "pass-on-declared-layer": [
+        (
+            RUNTIME + "replicas.rs",
+            "use std::time::Duration;\n",
+            "use std::time::Duration;\n" + PASSES_ON,
+        ),
+    ],
+}
+
+# The list of the hot paths over the depth limit only gets shorter: a
+# change that lists one more is refused.
+PLANTS |= {
+    "deep-path-added": [
+        (
+            ".github/deep-paths.sh",
+            'cp "$list" "$now"\n',
+            'cp "$list" "$now"\n'
+            'if [ "${NOXERVE_PLANTED:-}" = deep-path-added ]; then echo "call 5" >> "$now"; fi\n',
         ),
     ],
 }
@@ -288,6 +324,10 @@ CHECKS = {
     "pass-on-layer": "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
     "| grep 'call: callables.rs:[0-9]* is on the path and in no layer'",
+    "pass-on-declared-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
+    "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
+    "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",
 }
 
 # By name: the test that finds the bug.

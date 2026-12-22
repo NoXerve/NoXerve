@@ -23,8 +23,10 @@ const LIMIT: usize = 4;
 /// The most tasks a hot path waits for before its frames leave.
 const WAITS: usize = 1;
 
-/// The paths deeper than [`LIMIT`], each with its depth.
-const DEEP: &str = include_str!("../../../../../.github/deep-paths.txt");
+/// The file that lists the paths deeper than [`LIMIT`], each with its
+/// depth. It is read when the test runs, so that the crate's tests build
+/// outside the workspace too.
+const DEEP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/deep-paths.txt");
 
 /// What a component asks of the host on a hot path.
 #[derive(Clone, Copy)]
@@ -124,7 +126,9 @@ fn show(stack: &Stack) -> String {
 
 /// The depths that `.github/deep-paths.txt` lists.
 fn listed() -> BTreeMap<String, usize> {
-    let lines = DEEP.lines().map(str::trim);
+    let text = std::fs::read_to_string(DEEP)
+        .unwrap_or_else(|e| panic!("{DEEP}: {e}; the test reads the workspace's list"));
+    let lines = text.lines().map(str::trim);
     let lines = lines.filter(|l| !l.is_empty() && !l.starts_with('#'));
     lines
         .map(|l| {
@@ -139,8 +143,9 @@ fn listed() -> BTreeMap<String, usize> {
 /// tasks; every file on it belongs to a layer.
 #[test]
 // Backtraces on Windows name the files of each crate relative to the
-// crate, so the stack cannot be placed in the workspace there; CI reads it
-// on Linux.
+// crate, so the stack cannot be placed in the workspace there. The test
+// runs on Linux and macOS, with the other tests and in its own step on
+// Linux.
 #[cfg_attr(
     windows,
     ignore = "backtraces on Windows name files relative to their crate"
@@ -186,12 +191,19 @@ fn hot_paths_are_shallow() {
                 }
                 Err(unknown) => {
                     for e in unknown {
-                        failures.push(format!(
-                            "{name}: {}:{} is on the path and in no layer: add it to LAYERS \
-                             in crates/noxerve-runtime/src/depth.rs",
-                            depth::short(&e.file),
-                            e.line
-                        ));
+                        failures.push(if e.line == 0 {
+                            format!(
+                                "{name}: cannot read the place of `{}` on the path: {}",
+                                e.name, e.file
+                            )
+                        } else {
+                            format!(
+                                "{name}: {}:{} is on the path and in no layer: add it to \
+                                 LAYERS in crates/noxerve-runtime/src/depth.rs",
+                                depth::short(&e.file),
+                                e.line
+                            )
+                        });
                     }
                     failures.push(show(stack));
                 }

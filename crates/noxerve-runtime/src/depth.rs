@@ -60,6 +60,20 @@ fn here() -> Vec<Entry> {
     let crate_dir = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
     let root = crate_dir.trim_end_matches("crates/noxerve-runtime");
     let trace = format!("{:#}", std::backtrace::Backtrace::force_capture());
+    // This file's own entries are the capture, innermost, and the poll of
+    // the operation or task, outermost.
+    entries(&trace, root)
+        .into_iter()
+        .skip_while(|e| e.file == HERE)
+        .take_while(|e| e.file != HERE)
+        .collect()
+}
+
+/// The functions in the workspace under `root` that `trace`, a backtrace in
+/// its alternate form, names, innermost first. A place under `root` that
+/// cannot be read as `file:line` or `file:line:column` is kept whole, with
+/// line 0, so that the check fails on it instead of missing a function.
+pub(crate) fn entries(trace: &str, root: &str) -> Vec<Entry> {
     let mut all = Vec::new();
     let mut name = String::new();
     for line in trace.lines() {
@@ -76,22 +90,25 @@ fn here() -> Vec<Entry> {
         let Some(file) = at.strip_prefix(root) else {
             continue;
         };
-        let mut parts = file.rsplitn(3, ':');
-        let (_, line, file) = (parts.next(), parts.next(), parts.next());
-        if let (Some(file), Some(Ok(line))) = (file, line.map(str::parse)) {
-            all.push(Entry {
-                file: file.to_string(),
-                line,
-                name: std::mem::take(&mut name),
-            });
-        }
+        let (file, line) = place(file).unwrap_or((file, 0));
+        all.push(Entry {
+            file: file.to_string(),
+            line,
+            name: std::mem::take(&mut name),
+        });
     }
-    // This file's own entries are the capture, innermost, and the poll of
-    // the operation or task, outermost.
-    all.into_iter()
-        .skip_while(|e| e.file == HERE)
-        .take_while(|e| e.file != HERE)
-        .collect()
+    all
+}
+
+/// The file and line of `at`, which is `file:line:column` or `file:line`.
+fn place(at: &str) -> Option<(&str, u32)> {
+    let number = |s: &str| s.parse::<u32>().ok();
+    let (rest, last) = at.rsplit_once(':')?;
+    let last = number(last)?;
+    match rest.rsplit_once(':') {
+        Some((file, line)) if number(line).is_some() => Some((file, number(line)?)),
+        _ => Some((rest, last)),
+    }
 }
 
 /// Called where a frame is encoded: keeps the stack, if an operation is
@@ -106,20 +123,52 @@ pub(crate) fn encoded() {
     });
 }
 
-/// A task that the driver starts: it continues the stack of the code that
-/// starts it, if an operation is measured.
-pub(crate) fn traced<F: Future<Output = ()> + Send + 'static>(task: F) -> Traced<F> {
-    let mark = MARK.with(|m| {
+/// The mark of code that the caller hands on to run later, if an operation
+/// is measured: it continues the caller's stack, after a wait.
+fn continued() -> Option<Mark> {
+    MARK.with(|m| {
         m.borrow().as_ref().map(|mark| {
             let mut parent: Stack = vec![None];
             parent.extend(here().into_iter().map(Some));
             parent.extend(mark.parent.iter().cloned());
             mark.child(parent)
         })
-    });
+    })
+}
+
+/// A task that the driver starts: it continues the stack of the code that
+/// starts it, if an operation is measured.
+pub(crate) fn traced<F: Future<Output = ()> + Send + 'static>(task: F) -> Traced<F> {
     Traced {
-        mark: mark.map(Arc::new),
+        mark: continued().map(Arc::new),
         task: Box::pin(task),
+    }
+}
+
+/// A hand-off to a task that already runs, such as one woken through a
+/// `Notify`: what the task does for it continues the stack of the code
+/// that handed it on, as a task that the code starts does. The last
+/// hand-off before the task runs counts.
+#[derive(Default)]
+pub(crate) struct Handoff(Mutex<Option<Mark>>);
+
+impl Handoff {
+    /// Called where the code hands on.
+    pub(crate) fn give(&self) {
+        if let Some(mark) = continued() {
+            *self.0.lock().expect("hand-off lock") = Some(mark);
+        }
+    }
+
+    /// Runs `work` for the last hand-off, if an operation is measured.
+    pub(crate) fn run<R>(&self, work: impl FnOnce() -> R) -> R {
+        let Some(mark) = self.0.lock().expect("hand-off lock").take() else {
+            return work();
+        };
+        let before = MARK.with(|m| m.borrow_mut().replace(mark));
+        let out = work();
+        MARK.with(|m| *m.borrow_mut() = before);
+        out
     }
 }
 
@@ -167,7 +216,8 @@ pub(crate) enum Role {
     Layer(&'static str),
     /// Where the path ends: the frame's encoding.
     End,
-    /// Code that runs paths but is none of them, such as the driver.
+    /// Code that runs paths but is none of them, such as the driver, or
+    /// that belongs to no layer, such as the other crates of the workspace.
     Aside,
 }
 
@@ -198,7 +248,8 @@ fn is_block(name: &str) -> bool {
 }
 
 /// Reads `stack` as a path, with `role` for each file. Fails with the
-/// entries whose file has no role.
+/// entries whose file has no role, and those whose place could not be read
+/// (line 0).
 pub(crate) fn path(stack: &Stack, role: impl Fn(&str) -> Option<Role>) -> Result<Walk, Vec<Entry>> {
     let mut inner: Vec<&'static str> = Vec::new();
     let mut functions = 0;
@@ -214,7 +265,7 @@ pub(crate) fn path(stack: &Stack, role: impl Fn(&str) -> Option<Role>) -> Result
         if is_test(&entry.file) {
             continue;
         }
-        match role(&entry.file) {
+        match role(&entry.file).filter(|_| entry.line > 0) {
             None => unknown.push(entry.clone()),
             Some(Role::End) => ended = true,
             Some(Role::Aside) => {}
@@ -264,9 +315,13 @@ const LAYERS: &[(&str, &[&str])] = &[
 /// The runtime library's own files, relative to the workspace.
 const SRC: &str = "crates/noxerve-runtime/src/";
 
-/// What `file` is on a hot path, if anything.
+/// What `file`, relative to the workspace, is on a hot path, if anything.
+/// The other crates of the workspace belong to no layer: a state machine
+/// that the runtime library drives is part of the module that drives it.
 pub(crate) fn role(file: &str) -> Option<Role> {
-    let local = file.strip_prefix(SRC)?;
+    let Some(local) = file.strip_prefix(SRC) else {
+        return file.starts_with("crates/").then_some(Role::Aside);
+    };
     match local {
         "wire.rs" => Some(Role::End),
         // The executor, the clock and the world: they run every path.

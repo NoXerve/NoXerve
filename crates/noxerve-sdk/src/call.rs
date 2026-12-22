@@ -151,7 +151,9 @@ impl<L: Law> Function<L> {
 
     /// A call of this function on another worker of the service, with
     /// `args`, whose value is the list of arguments, one per parameter.
-    /// A retry goes to the same worker.
+    /// A retry goes to the same worker. A call to this worker itself fails
+    /// with [`Error::Invalid`], from the host: "`function` is this worker's
+    /// own function; call it directly".
     pub fn call(&self, worker: WorkerId, args: Payload) -> Call<L> {
         self.to(To::Worker(worker), args)
     }
