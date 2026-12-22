@@ -44,6 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: fuzz
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           workspaces: fuzz -> target
       - run: cargo fmt --check --manifest-path fuzz/Cargo.toml
       - run: cargo install cargo-fuzz --locked

@@ -48,38 +48,55 @@ def binary() -> str:
 
 
 class Lines:
-    """Every line of every process, in the order they arrive."""
+    """Every line of every process, in the order they arrive. A wait for a
+    line ends on lines, never on a clock: when the line comes, when a line
+    comes that rules it out, or when every process has ended."""
 
     def __init__(self):
         self.q: queue.Queue = queue.Queue()
         self.seen: list[tuple[str, str]] = []
+        self.open = 0
 
     def follow(self, name: str, stream) -> None:
+        self.open += 1
+
         def pump():
             for line in stream:
                 self.q.put((name, line.rstrip("\n")))
+            self.q.put((name, None))
 
         threading.Thread(target=pump, daemon=True).start()
 
-    def expect(self, match, timeout: float = 20.0) -> tuple[str, str]:
-        """The first line, seen or to come, that `match(name, line)` accepts."""
+    def _take(self, item: tuple[str, str | None]) -> bool:
+        """Takes in `item`; False if it was the end of a process's lines."""
+        if item[1] is None:
+            self.open -= 1
+            print(f"{item[0]} ended")
+            return False
+        print(f"{item[0]}: {item[1]}")
+        return True
+
+    def expect(self, match, fails=lambda name, line: False) -> tuple[str, str]:
+        """The first line, seen or to come, that `match(name, line)` accepts.
+        Fails as soon as a line that `fails(name, line)` accepts is seen, and
+        once every process has ended without the line."""
         for item in self.seen:
             if match(*item):
                 self.seen.remove(item)
                 return item
-        end = time.monotonic() + timeout
+            if fails(*item):
+                raise AssertionError(f"{item}; lines so far: {self.seen[-30:]}")
         while True:
-            left = end - time.monotonic()
-            if left <= 0:
-                raise AssertionError(f"timed out; lines so far: {self.seen[-30:]}")
-            try:
-                item = self.q.get(timeout=left)
-            except queue.Empty:
+            if self.open == 0:
+                raise AssertionError(f"every process ended; lines so far: {self.seen[-30:]}")
+            item = self.q.get()
+            if not self._take(item):
                 continue
-            print(f"{item[0]}: {item[1]}")
             if match(*item):
                 return item
             self.seen.append(item)
+            if fails(*item):
+                raise AssertionError(f"{item}; lines so far: {self.seen[-30:]}")
 
     def drain(self) -> None:
         while True:
@@ -87,8 +104,8 @@ class Lines:
                 item = self.q.get_nowait()
             except queue.Empty:
                 return
-            print(f"{item[0]}: {item[1]}")
-            self.seen.append(item)
+            if self._take(item):
+                self.seen.append(item)
 
 
 class Process:
@@ -204,21 +221,28 @@ def contend(group, sockets: list[str]) -> None:
     b = contender(sockets[1], "b", lines)
     procs = {"a": a, "b": b}
     try:
-        first = lines.expect(lambda p, l: l.startswith("held "))
+        first = lines.expect(lambda p, l: l.startswith("held "), fails=lambda p, l: l == "lost")
         holder, other = first[0], "b" if first[0] == "a" else "a"
-        # The holder keeps it while it polls; the other waits.
+
+        # The holder keeps it while it polls; the other waits. Either one
+        # saying otherwise fails the test at once.
+        def keeps_failing(p: str, l: str) -> bool:
+            return (p == holder and l == "lost") or (p == other and l.startswith("held "))
+
         last = first
         for _ in range(10):
-            last = lines.expect(lambda p, l: p == holder and l.startswith("held "))
+            last = lines.expect(lambda p, l: p == holder and l.startswith("held "), fails=keeps_failing)
         assert token(last[1]) == token(first[1])
         lines.drain()
-        assert not any(p == other and l.startswith("held ") for p, l in lines.seen), lines.seen
+        assert not any(keeps_failing(p, l) for p, l in lines.seen), lines.seen
         # SIGKILL: no release, no goodbye. The worker sees the socket close.
-        lines.drain()
         procs[holder].kill()
         lines.drain()
         assert not any(p == other and l.startswith("held ") for p, l in lines.seen), lines.seen
-        taken = lines.expect(lambda p, l: p == other and l.startswith("held "))
+        taken = lines.expect(
+            lambda p, l: p == other and l.startswith("held "),
+            fails=lambda p, l: p == other and l == "lost",
+        )
         print(f"killed {holder} holding {token(first[1])}; {other} held {token(taken[1])}")
         assert token(taken[1]) > token(first[1])
     finally:
@@ -230,7 +254,7 @@ def contend(group, sockets: list[str]) -> None:
 
 def test_two_processes_contend_through_two_workers(group):
     w = group["workers"]
-    contend(group, [w["w0"]["socket"], w["w1"]["socket"]])
+    contend(group, [w["w1"]["socket"], w["w2"]["socket"]])
 
 
 def test_two_processes_contend_through_one_worker(group):

@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 
+use super::forms::FORMS;
 use super::lost::Loss;
 use super::{CONTESTED, EFFECT_KEPT, IDLE, KEYS_LEARNT, MAP_WRITE};
 use crate::hold::default_voters;
@@ -55,6 +56,8 @@ const REANNOUNCED: &str = "the holder announces again on every link that opens (
 // draw is what is left.
 const LEARNED: &str = "the next in order learns of the power loss after another candidate, which the voters that know of it grant as nobody better asks, and which then makes way to the next: 30 workers, seed 5, draw 3, 66 frames asked after the loss was known (#178: the voters get the successor's waiting pre-vote as the event to wait for)";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
+const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
+const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
 const RECORDS: &str =
     "each change of an effect record reads its slot first, then writes it with a compare-and-set";
 
@@ -101,7 +104,11 @@ const PROMISES: &[Promise] = &[
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(RACED)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
+    ("blob, put of 4 KiB", "frames", AtMost(12), "each of three replicas is pinned, says so, asks once for the item and gets it", Some(ASKS)),
     ("blob, put of 1 MiB", "bytes", CONSTANT, "the same", None),
+    (FORMS, "rumors", CONSTANT, "a worker announces its own record when it joins, and again only when what it says changes", Some(VIA)),
+    (FORMS, "rounds after whole", GOSSIP, "the last news of a member reaches every worker in about log n rounds", Some(VIA)),
+    (FORMS, "bytes", Grows("n log n"), "every worker learns the record of each other, passed on about log n times", Some(VIA)),
     (EFFECT_KEPT, "frames", CONSTANT, "only the worker that wrote it looks after it", None),
     (IDLE, "frames", AtMost(4), "one probe, one answer, half a digest, and at most one link opening in a round", None),
     (IDLE, "kinds/link.hello/frames", AtMost(1), "links are bounded, so a probe may go to a worker it has no link to: at most one link opens in a round", None),

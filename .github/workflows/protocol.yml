@@ -98,6 +98,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: protocol
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Hold model, four faults
         if: ${{ matrix.check == 'model' }}
         env:
@@ -246,6 +247,16 @@ jobs:
         env:
           NOXERVE_BURSTS: full
         run: cargo test --no-fail-fast --release --locked -p noxerve-replication --test reconcile_bursts --test reconcile_costs -- --nocapture --test-threads 1
+      - name: Member lists of up to 1,000 members, until all agree
+        if: ${{ matrix.check == 'reconcile model' }}
+        env:
+          NOXERVE_LISTS: full
+        run: cargo test --release --locked -p noxerve-membership --test list_costs -- --nocapture --test-threads 1
+      - name: Writes along the tree to up to 3,000 workers
+        if: ${{ matrix.check == 'reconcile model' }}
+        env:
+          NOXERVE_SPREAD: full
+        run: cargo test --release --locked -p noxerve-replication --test spread_costs -- --nocapture --test-threads 1
       - name: Reconciliation model, one more fault or write
         if: ${{ matrix.check == 'reconcile model' }}
         env:
@@ -274,6 +285,9 @@ jobs:
         env:
           NOXERVE_MEMBERS: "3000"
         run: cargo test --no-fail-fast --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
+      - name: Crashes and false deaths among 3,000 members, one in eight starved
+        if: ${{ matrix.check == 'suspicions' }}
+        run: cargo run --release --locked -p noxerve-sim -- --members 3000 --seed 201 --only joins-starved --summary "$GITHUB_STEP_SUMMARY"
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
         # The seeds run under a memory limit and a time limit, so that one
@@ -290,6 +304,11 @@ jobs:
             NOXERVE_PLANTED=$bug cargo test --release --locked -p "$package" --lib \
               "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
           done < tests.txt
+          python3 crates/noxerve-check/plants.py --checks > checks.txt
+          while read -r bug check; do
+            echo "== $bug: $check"
+            NOXERVE_PLANTED=$bug bash -c "$check" < /dev/null || blind="$blind $bug"
+          done < checks.txt
           ulimit -v 12000000
           for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
             echo "== $bug"
@@ -353,6 +372,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - env:
           REPEAT: ${{ inputs.repeat }}
           TIMES: ${{ inputs.times }}

@@ -322,14 +322,31 @@ impl Client {
         frame: &Frame,
         deadline: Duration,
     ) -> Result<Returned, ClientError> {
-        self.conn
-            .send(wire::encode(frame).map_err(ClientError::Failed)?)
-            .await?;
+        self.send(frame).await?;
         // The worker may take the whole deadline; allow for the trip.
         let wait = deadline + Duration::from_secs(2);
         match tokio::time::timeout(wait, self.answer(id)).await {
             Ok(answer) => answer,
             Err(_) => Err(ClientError::Timeout(wait)),
+        }
+    }
+
+    /// Sends `frame`. A worker that refuses this client closes the
+    /// connection only once this end has the refusal, so a send that finds
+    /// it closed reads what is left: a refusal there is the answer
+    /// (docs/protocol.md, section 9.7).
+    async fn send(&mut self, frame: &Frame) -> Result<(), ClientError> {
+        let bytes = wire::encode(frame).map_err(ClientError::Failed)?;
+        match self.conn.send(bytes).await {
+            Ok(()) => Ok(()),
+            Err(e @ LinkError::FrameTooLarge { .. }) => Err(e.into()),
+            Err(e) => loop {
+                match self.next_frame().await {
+                    Err(refused @ ClientError::Refused { .. }) => return Err(refused),
+                    Err(_) => return Err(e.into()),
+                    Ok(_) => {}
+                }
+            },
         }
     }
 
@@ -424,9 +441,7 @@ impl Client {
             name: name.to_string(),
             op,
         });
-        self.conn
-            .send(wire::encode(&frame).map_err(ClientError::Failed)?)
-            .await?;
+        self.send(&frame).await?;
         let answer = async {
             loop {
                 if let Frame::LocalHoldReply(reply) = self.next_frame().await?
@@ -502,10 +517,13 @@ impl Client {
         crate::nodes::members_of(returned.value).map_err(ClientError::Protocol)
     }
 
-    /// Closes the connection. The worker gives up the callables and
-    /// sessions it lent on it.
+    /// Closes the connection at once. The worker gives up the callables,
+    /// sessions and holds it lent on it, and stops the hold news it sends
+    /// on it. Every request the client waited for was read, since it was
+    /// answered; one it gave up waiting for may or may not have been,
+    /// as when it gave up.
     pub async fn close(self) {
-        self.conn.close().await;
+        self.conn.abort();
     }
 }
 
@@ -519,3 +537,6 @@ fn returned(callables: &[Lent]) -> Vec<Desc> {
 fn millis(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests;

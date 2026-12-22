@@ -158,6 +158,7 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 |---|---|---|
 | Links without encryption of their own (TCP, serial, radio) have no link driver yet | None today; such a driver must add encryption before it is offered | [Later](roadmap.md#later): more link drivers, with encryption added by the runtime library |
 | A relayed link checks 63 bits of the accepting end's peer ID | A worker that gossips another's record with a peer ID of its own needs a key that agrees with the target's in 63 bits (item 30) | Hardening: the whole peer ID |
+| A worker that leaves waits for each client link to take its frames, and membership gives no verdict on a client | A client that stops without dying and leaves its link full holds the leave until it reads again or its link closes | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, calls, which closes a link after a count of missed answers |
 | `quic://` addresses accept DNS names | A resolver decides which process a link reaches, though the handshake still proves the peer's key (item 16) | Hardening: link addresses without DNS names |
 | The decoder is lenient, the envelope's version is compared but not negotiated, membership frames are the reference crate's serde form, and the frame size is not negotiated | Two receivers can read one payload differently; an unknown field cannot be skipped (items 1, 5 and 17) | Hardening: protocol version 1 |
 
@@ -196,4 +197,6 @@ The [design principles](README.md#design-principles) each name their enforcer. T
 | 12. Platform independence | The driver's interfaces run whole workers on tokio and in a simulation; the engine is not yet behind one, and no build without an operating system is checked | Hardening: the deterministic core |
 | 13. Use published mechanisms | Review only, against the [decision checklist](decisions.md#the-decision-checklist) | none: a method, not a property |
 | 15. A protocol and a library, no program | Nothing checks that the workspace builds no program of NoXerve's own | Hardening: a CI check |
+| 16. Shallow nesting, deep modules | Nothing counts the [depth](foundations.md#depth-and-span) of a call, so no limit holds the layers of a hot path; instructions, messages and syncs are held | Hardening: a depth limit on the hot paths, with the SDK restructured |
+| 17. Each kind of guarantee in its own mathematics | The laws of [adaptation](foundations.md#correctness-data-and-adaptation) are checked for gossip, failure detection and balancing, but not for scaling: nothing checks that the worker count converges within its bound, never oscillates and overshoots by a bounded amount | [M2](roadmap.md#m2-many-nodes): scaling |
 | Minimal coordination ([foundations.md](foundations.md#the-principle-stated-formally), clause 4) | Checked for queries by the label laws of R13; elsewhere by review, against question 2 of the [decision checklist](decisions.md#the-decision-checklist) | none: review |

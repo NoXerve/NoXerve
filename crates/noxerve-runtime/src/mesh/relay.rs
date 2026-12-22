@@ -52,7 +52,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Weak;
-use std::sync::atomic::AtomicU8;
 
 use async_trait::async_trait;
 use noxerve_net::{Carrier, RelaySession};
@@ -336,7 +335,6 @@ pub(crate) struct Relays {
     /// The `via` list last announced, and when.
     via: Mutex<(String, Option<u64>)>,
     session: OnceLock<Arc<RelaySession>>,
-    hop_limit: AtomicU8,
     /// Whether this worker changes the bytes it passes on, to test that
     /// the ends notice.
     #[cfg(test)]
@@ -356,7 +354,6 @@ impl Relays {
             gates: Mutex::new(BTreeMap::new()),
             via: Mutex::new((String::new(), None)),
             session: OnceLock::new(),
-            hop_limit: AtomicU8::new(HOP_LIMIT),
             #[cfg(test)]
             tamper: AtomicBool::new(false),
             #[cfg(test)]
@@ -367,13 +364,6 @@ impl Relays {
     /// The `via` list this worker announces.
     pub(crate) fn via(&self) -> String {
         self.via.lock().expect("via lock").0.clone()
-    }
-
-    /// Sets how many relays the streams this worker opens may pass through
-    /// (tests only).
-    #[cfg(test)]
-    pub(crate) fn set_hop_limit(&self, hops: u8) {
-        self.hop_limit.store(hops, Ordering::Relaxed);
     }
 
     /// Makes this worker change the bytes it passes on (tests only).
@@ -401,6 +391,21 @@ pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
     FORBIDDEN.lock().expect("forbidden lock").push((a, b));
 }
 
+/// How many relays the streams some workers open may pass through, by
+/// peer ID, to test relaying.
+#[cfg(test)]
+static HOP_LIMITS: Mutex<Vec<(PeerId, u8)>> = Mutex::new(Vec::new());
+
+/// Sets how many relays the streams the worker `peer` opens may pass
+/// through, from now on, and from its start if it has not started (tests
+/// only).
+#[cfg(test)]
+pub(crate) fn set_hop_limit(peer: PeerId, hops: u8) {
+    let mut limits = HOP_LIMITS.lock().expect("hop limits lock");
+    limits.retain(|(p, _)| *p != peer);
+    limits.push((peer, hops));
+}
+
 fn not_in_view(id: WorkerId) -> Failure {
     Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
 }
@@ -423,6 +428,19 @@ fn peer_of(bytes: &[u8]) -> Option<PeerId> {
 }
 
 impl Mesh {
+    /// How many relays the streams this worker opens may pass through.
+    fn hop_limit(&self) -> u8 {
+        #[cfg(test)]
+        {
+            let me = self.key.peer_id();
+            let limits = HOP_LIMITS.lock().expect("hop limits lock");
+            if let Some(&(_, hops)) = limits.iter().find(|(p, _)| *p == me) {
+                return hops;
+            }
+        }
+        HOP_LIMIT
+    }
+
     /// Whether this worker refuses a direct link with `peer`. Only tests
     /// refuse any.
     pub(super) fn refuses_direct(&self, peer: &PeerId) -> bool {
@@ -663,7 +681,7 @@ impl Mesh {
             return Ok(link.clone());
         }
         let session = self.relay_session()?;
-        let hops = self.relays.hop_limit.load(Ordering::Relaxed);
+        let hops = self.hop_limit();
         let deadline = self.driver.deadline(OPEN_TIMEOUT);
         let me = self.key.peer_id();
         // A relay's answer tells more than a relay that cannot be reached.
@@ -754,7 +772,7 @@ impl Mesh {
             if let Some(old) = old.filter(|o| {
                 !Arc::ptr_eq(o, link) && !o.is_closed() && o.incarnation() != link.incarnation()
             }) {
-                self.driver.spawn(async move { old.conn.close().await });
+                old.conn.abort();
             }
         }
     }
@@ -1582,12 +1600,24 @@ mod tests {
         let worker = builder.start().await.unwrap();
         if join.is_some() {
             // Others may join through it once it is in the group.
-            until("the newcomer is in the group", async || {
-                worker.peers().len() > 1
-            })
-            .await;
+            sees(&worker, |n| n > 1).await;
         }
         Member { worker, counts }
+    }
+
+    /// Waits until the number of workers in `worker`'s view passes
+    /// `enough`: it looks again at each view the worker announces.
+    async fn sees(worker: &Worker, enough: impl Fn(usize) -> bool) {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut events = worker.events();
+        let mut seen = worker.peers().len();
+        while !enough(seen) {
+            seen = match events.recv().await {
+                Ok(Event::ViewChanged(view) | Event::ViewComplete(view)) => view.members().len(),
+                Ok(_) | Err(RecvError::Lagged(_)) => worker.peers().len(),
+                Err(RecvError::Closed) => panic!("the worker stopped"),
+            };
+        }
     }
 
     fn keys<const N: usize>() -> [PeerKey; N] {
@@ -1606,10 +1636,9 @@ mod tests {
 
     async fn all_see(members: &[&Member]) {
         let n = members.len();
-        until("every worker sees every other", async || {
-            members.iter().all(|m| m.worker.peers().len() == n)
-        })
-        .await;
+        for m in members {
+            sees(&m.worker, |seen| seen == n).await;
+        }
     }
 
     async fn whoami(from: &Member, to: &Member) -> Result<Value, Failure> {
@@ -1925,21 +1954,30 @@ mod tests {
         }
     }
 
+    /// A worker's hop limit bounds the paths of the links it opens. A link
+    /// between two workers serves both, whichever opened it, so C, which
+    /// could otherwise open one to A through two relays first, has a limit
+    /// of one: every link between A and C is one A opens.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_hop_limit_bounds_the_relays_on_a_path() {
         // A links only to B, B to A and D, D to B and C: the path from A
         // to C passes through two relays.
         let [ka, kb, kd, kc] = keys();
-        forbid_direct(ka.peer_id(), kc.peer_id());
-        forbid_direct(ka.peer_id(), kd.peer_id());
-        forbid_direct(kb.peer_id(), kc.peer_id());
+        let (pa, pc) = (ka.peer_id(), kc.peer_id());
+        forbid_direct(pa, pc);
+        forbid_direct(pa, kd.peer_id());
+        forbid_direct(kb.peer_id(), pc);
+        set_hop_limit(pa, 0);
+        set_hop_limit(pc, 1);
         let a = start(ka, None).await;
-        a.worker.mesh().relays.set_hop_limit(0);
         let b = start(kb, Some(&a.worker)).await;
         let d = start(kd, Some(&b.worker)).await;
         let c = start(kc, Some(&d.worker)).await;
         all_see(&[&a, &b, &d, &c]).await;
 
+        // C cannot reach A through one relay.
+        let got = whoami(&c, &a).await;
+        assert!(got.is_err(), "{got:?}");
         // With no relay allowed, every relay refuses the stream.
         let got = whoami(&a, &c).await;
         assert!(
@@ -1947,18 +1985,16 @@ mod tests {
             "{got:?}"
         );
         // With one, B cannot pass it on to D.
-        a.worker.mesh().relays.set_hop_limit(1);
+        set_hop_limit(pa, 1);
         a.worker.mesh().forget_direct_failures();
         let got = whoami(&a, &c).await;
         assert!(got.is_err(), "{got:?}");
         // With two, the stream goes through B and D.
-        a.worker.mesh().relays.set_hop_limit(2);
-        let expected = Value::Int(c.worker.id() as i64);
-        until("a reaches c through two relays", async || {
-            whoami(&a, &c).await.ok() == Some(expected.clone())
-        })
-        .await;
-        assert!(pooled(&a, &c).unwrap().relayed);
+        set_hop_limit(pa, 2);
+        let got = whoami(&a, &c).await;
+        assert_eq!(got.ok(), Some(Value::Int(c.worker.id() as i64)));
+        let link = pooled(&a, &c).unwrap();
+        assert!(link.relayed && link.opened, "a did not open its link to c");
         assert!(b.worker.mesh().relays.streams.lock().unwrap().bridges >= 1);
         assert!(d.worker.mesh().relays.streams.lock().unwrap().bridges >= 1);
 

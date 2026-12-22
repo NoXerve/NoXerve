@@ -431,6 +431,13 @@ impl Connection for ShmConnection {
             let _ = rustix::net::shutdown(&self.frame_bell, rustix::net::Shutdown::Write);
         }
     }
+
+    /// A send that waits for room sleeps on the space bell: shut down, it
+    /// reads the end and fails. The peer reads the end on the frame bell.
+    fn abort(&self) {
+        let _ = rustix::net::shutdown(&self.space_bell, rustix::net::Shutdown::Both);
+        let _ = rustix::net::shutdown(&self.frame_bell, rustix::net::Shutdown::Both);
+    }
 }
 
 /// Polls `ready` for up to [`SPIN`], yielding to the executor between
@@ -452,8 +459,13 @@ async fn spin(mut ready: impl FnMut() -> bool) -> bool {
 }
 
 /// Wakes the peer: writes one byte, unless bytes are already waiting.
+///
+/// The byte is written straight to the socket, which is non-blocking. The
+/// executor's `try_write` is not used: it writes only once the executor has
+/// seen the socket become writable, and fails without writing before that,
+/// as it does for a socket registered moments ago.
 fn ring_bell(bell: &UnixStream) -> Result<(), LinkError> {
-    match bell.try_write(&[1]) {
+    match rustix::io::write(bell, &[1]).map_err(std::io::Error::from) {
         Ok(_) => Ok(()),
         // The socket's buffer is full of unread bytes: the peer wakes anyway.
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
@@ -483,4 +495,24 @@ async fn wait_for_bell(bell: &UnixStream) -> Result<bool, LinkError> {
 fn peer_gone(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
     matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    /// A bell rung as soon as it is registered with the executor, before
+    /// the executor has looked at the socket, still wakes the peer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_bell_rings() {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        let ours = UnixStream::from_std(ours).unwrap();
+        ring_bell(&ours).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(theirs.read(&mut byte).unwrap(), 1, "the peer was not woken");
+    }
 }

@@ -7,7 +7,7 @@ use super::probe::{CHECKS, tries};
 use super::record::{FRESH_ROUNDS, First, Lost, Record, Suspicion};
 use super::rumors::Class;
 use super::{Event, Membership, Outgoing, mix};
-use crate::wire::{Message, Status, Update};
+use crate::wire::{Message, START_KEY, Status, Update};
 
 impl Membership {
     /// Moves a known member to `status` at `incarnation`, keeping the view
@@ -129,6 +129,7 @@ impl Membership {
         };
         if fresh {
             self.set_status(id, incarnation, Status::Suspect);
+            self.out.suspicions.push((id, incarnation));
             let mut s = Suspicion::new(accuser);
             s.inherited = !self.joined;
             self.suspects.insert(id, s);
@@ -479,17 +480,50 @@ impl Membership {
             return;
         };
         let (old_status, old_incarnation) = (r.status, r.incarnation);
+        // A raise of the same start; its other metadata may be new.
+        let raise =
+            u.status == Status::Alive && u.incarnation > old_incarnation && same_start(r, &u);
+        if matches!(u.status, Status::Suspect | Status::Dead) {
+            let end = self.round + self.config.suspicion_rounds(self.len());
+            let at = self.accused.entry(u.id).or_default();
+            *at = (*at).max(end);
+        }
         if u.status == Status::Suspect {
             if self.accuse(u.id, u.incarnation, u.accuser) {
                 self.rumors.push(u, Class::Failure);
+            } else {
+                self.answer_stale(&u);
             }
             return;
         }
         let wins = u.incarnation > old_incarnation
             || (u.incarnation == old_incarnation && u.status.rank() > old_status.rank());
         if !wins {
+            if u.status == Status::Dead {
+                self.answer_stale(&u);
+            }
             return;
         }
+        // A raise over a suspicion held refutes it, whatever its metadata or
+        // start: the worker refutes with what it holds now, and a change of
+        // its metadata may not have reached this member yet; a new start
+        // ends the suspicion as well. A death held is refuted only by the
+        // same start: a new one after a real crash is a rejoin, and goes
+        // with the rest. Where this member heard a suspicion or a death
+        // lately, a raise of the same start refutes it too. Elsewhere it is
+        // news, so that a member that raises its incarnation at will gains
+        // no room in others' messages. Lately is one suspicion period, as
+        // long as this member's view was when it heard it: a suspicion that
+        // waits longer for confirmations is still passed on by the members
+        // that hold it, and those correct their peers' stale copies
+        // (`answer_stale`).
+        let refutes = old_status == Status::Suspect
+            || (raise
+                && (old_status == Status::Dead
+                    || self
+                        .accused
+                        .get(&u.id)
+                        .is_some_and(|&end| end >= self.round)));
         let was_in = old_status.in_view();
         match u.status {
             Status::Alive => {
@@ -524,12 +558,33 @@ impl Membership {
             }
         }
         let class = match u.status {
-            Status::Alive if old_status == Status::Suspect => Class::Refutation,
+            Status::Alive if refutes => Class::Refutation,
             Status::Alive => Class::News,
             _ => Class::Failure,
         };
         if class != Class::News || !self.quiet {
             self.rumors.push(u, class);
+        }
+    }
+
+    /// A suspicion or a death of `u.id` older than the alive record this
+    /// member holds, of the same start, is still spreading: the record goes
+    /// ahead of failure news again, so that the refutation catches up with
+    /// it. Once per incarnation: it is then sent as often as any rumor,
+    /// however many stale copies come.
+    fn answer_stale(&mut self, u: &Update) {
+        let Some(r) = self.members.get(&u.id) else {
+            return;
+        };
+        if r.status == Status::Alive
+            && r.incarnation > u.incarnation
+            && same_start(r, u)
+            && self.rumors.class_of(u.id) != Some(Class::Refutation)
+            && self.renewed.get(&u.id) != Some(&r.incarnation)
+        {
+            self.renewed.insert(u.id, r.incarnation);
+            let update = self.update_of(u.id, r);
+            self.rumors.push(update, Class::Refutation);
         }
     }
 
@@ -566,6 +621,11 @@ impl Membership {
     /// Forgets dead and left members once this member has observed
     /// `tombstone_heartbeats` fresh heartbeats since their burial.
     pub(super) fn collect_graves(&mut self) {
+        let round = self.round;
+        self.accused.retain(|_, &mut end| end >= round);
+        let members = &self.members;
+        self.renewed
+            .retain(|id, i| members.get(id).is_some_and(|r| r.incarnation == *i));
         while let Some(&(at, id, incarnation)) = self.graves.front() {
             if self.progress < at + self.config.tombstone_heartbeats {
                 break;
@@ -581,4 +641,10 @@ impl Membership {
             }
         }
     }
+}
+
+/// Whether `u` is of the start this member holds in `r`: the same address,
+/// and the same [`START_KEY`] entry or none.
+fn same_start(r: &Record, u: &Update) -> bool {
+    r.addr == u.addr && r.meta.get(START_KEY) == u.meta.get(START_KEY)
 }

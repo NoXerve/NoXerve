@@ -167,6 +167,20 @@ pub struct Stats {
     pub false_deaths_of: BTreeMap<WorkerId, u64>,
 }
 
+/// A suspicion one member began: when, by whom, of whom and of which
+/// incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Suspicion {
+    /// Virtual time.
+    pub at: Duration,
+    /// The member that suspects.
+    pub observer: WorkerId,
+    /// The member suspected.
+    pub suspect: WorkerId,
+    /// Its incarnation suspected.
+    pub incarnation: u64,
+}
+
 /// A recorded event: when, who noticed, and what.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -273,6 +287,7 @@ pub struct Sim {
     seq: u64,
     stats: Stats,
     records: Vec<Record>,
+    suspicions: Vec<Suspicion>,
 }
 
 impl Sim {
@@ -292,6 +307,7 @@ impl Sim {
             seq: 0,
             stats: Stats::default(),
             records: Vec::new(),
+            suspicions: Vec::new(),
         }
     }
 
@@ -535,6 +551,12 @@ impl Sim {
         &self.records
     }
 
+    /// Every suspicion a member began, also one of a member it already
+    /// suspected at a lower incarnation.
+    pub fn suspicions(&self) -> &[Suspicion] {
+        &self.suspicions
+    }
+
     /// Whether every running worker's view holds exactly the running
     /// workers.
     pub fn converged(&self) -> bool {
@@ -684,6 +706,14 @@ impl Sim {
     fn handle(&mut self, id: WorkerId, out: crate::Output) {
         for o in out.messages {
             self.send(id, o);
+        }
+        for (suspect, incarnation) in out.suspicions {
+            self.suspicions.push(Suspicion {
+                at: self.now,
+                observer: id,
+                suspect,
+                incarnation,
+            });
         }
         for event in out.events {
             match event {

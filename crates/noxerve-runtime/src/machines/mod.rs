@@ -16,11 +16,11 @@ pub(crate) mod view;
 #[cfg(test)]
 mod sim;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::Machine;
 use noxerve_membership::Status;
-use noxerve_placement::View;
+use noxerve_placement::{View, WorkerId};
 
 use crate::worker::Event;
 
@@ -191,6 +191,41 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Starts this worker's leave with the other members of its view as of
+    /// this step, in the order `order` puts them: a member that the view
+    /// takes in before the step is asked, and one it takes in after it
+    /// reaches the running leave as it joins.
+    pub(crate) fn start_leave(
+        &mut self,
+        maps: BTreeSet<String>,
+        width: usize,
+        order: impl FnOnce(Vec<WorkerId>) -> Vec<WorkerId>,
+        out: &mut Vec<Output>,
+    ) {
+        let others = match &self.view {
+            Some(view) => {
+                let me = view.membership().id();
+                let members = view.membership().view();
+                members
+                    .members()
+                    .iter()
+                    .copied()
+                    .filter(|&w| w != me)
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let workers = order(others);
+        self.leave(
+            leave::Input::Start {
+                maps,
+                workers,
+                width,
+            },
+            out,
+        );
     }
 
     fn leave(&mut self, input: leave::Input, out: &mut Vec<Output>) {

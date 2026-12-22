@@ -75,7 +75,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: costs
-          save-if: ${{ github.event_name != 'pull_request' && inputs.planted == '' }}
+          save-if: ${{ github.ref == 'refs/heads/master' && inputs.planted == '' }}
       - name: Plant
         if: ${{ inputs.planted != '' }}
         env:
@@ -117,7 +117,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: costs-check
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - uses: actions/download-artifact@v4
         with:
           pattern: runs-*

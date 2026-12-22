@@ -391,15 +391,9 @@ impl Mesh {
                 }
             }
         };
-        if why.kind != FailureKind::Unavailable {
-            return Err(why);
-        }
-        // The link closes: once it is gone, a new one is opened.
-        link.gone().await;
-        let link = self.member_link(to).await?;
-        link.post(frame)?;
+        let _took = follow(frame, why, link, || self.member_link(to)).await?;
         #[cfg(test)]
-        self.sent_hold(frame, &link);
+        self.sent_hold(frame, &_took);
         Ok(())
     }
 
@@ -414,6 +408,45 @@ impl Mesh {
             self.hold_links.lock().expect("hold links lock").push(seen);
         }
     }
+}
+
+/// A link that takes frames, and that closes.
+trait Way {
+    fn post(&self, frame: &Frame) -> Result<(), Failure>;
+    fn gone(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl Way for Arc<Link> {
+    fn post(&self, frame: &Frame) -> Result<(), Failure> {
+        Link::post(self, frame)
+    }
+
+    fn gone(&self) -> impl Future<Output = ()> + Send {
+        Link::gone(self)
+    }
+}
+
+/// `link` refused `frame` for `why`. If it refused as it closes, the frame
+/// goes over the link that `next` gives once it is gone. That one may be
+/// closing too, as another link to the same worker that broke with it:
+/// each that refuses the frame as it closes is followed by the next, until
+/// one takes it, or `next` fails, as when no link opens. Returns the link
+/// that took it.
+async fn follow<W: Way, N: Future<Output = Result<W, Failure>>>(
+    frame: &Frame,
+    mut why: Failure,
+    mut link: W,
+    mut next: impl FnMut() -> N,
+) -> Result<W, Failure> {
+    while why.kind == FailureKind::Unavailable {
+        link.gone().await;
+        let to = next().await?;
+        match to.post(frame) {
+            Ok(()) => return Ok(to),
+            Err(refused) => (why, link) = (refused, to),
+        }
+    }
+    Err(why)
 }
 
 impl Link {
@@ -506,6 +539,56 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link that takes frames or refuses them as it closes, and is gone.
+    struct Fake {
+        takes: bool,
+        took: Arc<AtomicUsize>,
+    }
+
+    impl Way for Fake {
+        fn post(&self, _: &Frame) -> Result<(), Failure> {
+            if !self.takes {
+                return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
+            }
+            self.took.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        async fn gone(&self) {}
+    }
+
+    /// Two links that broke at once both refuse a frame as they close: it
+    /// goes over a third. When no link opens, the request ends with that
+    /// failure.
+    #[tokio::test]
+    async fn a_frame_follows_the_links_that_close_until_one_takes_it() {
+        let frame = Frame::Release(crate::wire::Release {
+            export: 1,
+            count: 1,
+        });
+        let closing = || Failure::new(FailureKind::Unavailable, "the link closed");
+        let took = Arc::new(AtomicUsize::new(0));
+        let fake = |takes| Fake {
+            takes,
+            took: took.clone(),
+        };
+        let mut links = VecDeque::from([fake(false), fake(true)]);
+        let next = || std::future::ready(links.pop_front().ok_or_else(closing));
+        let sent = follow(&frame, closing(), fake(false), next).await;
+        assert_eq!(sent.map(|_| ()).map_err(|f| f.message), Ok(()));
+        assert_eq!(took.load(Ordering::Relaxed), 1);
+
+        let none = || Failure::new(FailureKind::Timeout, "no link opened");
+        let mut links = VecDeque::from([fake(false)]);
+        let next = || std::future::ready(links.pop_front().ok_or_else(none));
+        let sent = follow(&frame, closing(), fake(false), next).await;
+        assert_eq!(
+            sent.map(|_| ()).map_err(|f| f.message),
+            Err("no link opened".to_string())
+        );
+        assert_eq!(took.load(Ordering::Relaxed), 1);
+    }
     use crate::wire::{
         MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest,
         RegisterTag,

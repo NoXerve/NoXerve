@@ -21,6 +21,8 @@ const SIZES: [u64; 3] = [3, 30, 300];
 pub const IDLE: &str = "idle worker, each round";
 /// The same while every worker waits for one hold.
 pub const CONTESTED: &str = "idle worker, hold contested, each round";
+/// A group from the start of its first worker until it is quiet.
+pub const FORMS: &str = "a group forms";
 
 /// What became of a promise.
 pub enum Verdict {
@@ -97,6 +99,7 @@ pub fn tables(
         ("operations", operations(counts)),
         ("idle", idle(counts)),
         ("idle-kinds", idle_kinds(counts)),
+        ("forms", forms(counts)),
         ("growths", growths(judged)),
         ("limits", limits(judged)),
         ("excesses", known(counts, judged)),
@@ -175,7 +178,7 @@ pub(crate) fn cells(series: &Series) -> String {
 fn named(counts: &Counts) -> Vec<&str> {
     let names = counts.costs.keys().map(String::as_str);
     names
-        .filter(|cost| ![IDLE, CONTESTED].contains(cost) && !cost.starts_with(REPLACED))
+        .filter(|cost| ![IDLE, CONTESTED, FORMS].contains(cost) && !cost.starts_with(REPLACED))
         .filter(|cost| !counts.series(cost, "frames").is_empty())
         .collect()
 }
@@ -344,6 +347,30 @@ fn idle(counts: &Counts) -> String {
             cell(CONTESTED, metric),
             cell(CONTESTED, &busiest),
         );
+    }
+    s
+}
+
+/// What one worker of a group that forms sends, and how long it takes.
+fn forms(counts: &Counts) -> String {
+    let mut s =
+        String::from("| Until the group is quiet | At 3, 30 and 300 workers |\n|---|---|\n");
+    let rows = [
+        ("new records that a worker announced of itself", "rumors"),
+        ("frames sent by a worker", "frames"),
+        ("bytes sent by a worker", "bytes"),
+        ("bytes sent by the busiest worker", "busiest/bytes"),
+        (
+            "rounds until every worker sees every other",
+            "rounds until whole",
+        ),
+        (
+            "rounds from then until the group is quiet",
+            "rounds after whole",
+        ),
+    ];
+    for (name, metric) in rows {
+        let _ = writeln!(s, "| {name} | {} |", cells(&counts.series(FORMS, metric)));
     }
     s
 }

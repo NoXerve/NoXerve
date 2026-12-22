@@ -944,6 +944,10 @@ impl Connection for End {
     async fn close(&self) {
         self.shut();
     }
+
+    fn abort(&self) {
+        self.shut();
+    }
 }
 
 impl Drop for End {

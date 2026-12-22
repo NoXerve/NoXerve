@@ -54,7 +54,12 @@
 //!   then other failure news, then the rest, least-sent first within each
 //!   class, so the gossip per message stays bounded however large the
 //!   cluster, a burst of joins cannot delay a suspicion, and a burst of
-//!   failures cannot delay a refutation.
+//!   failures cannot delay a refutation. A raise of incarnation is a
+//!   refutation where the member is held suspected, whatever its metadata
+//!   or start; a raise of the same start ([`START_KEY`]) is one where it is
+//!   held dead, or a suspicion or death of it was heard within one
+//!   suspicion period; it is plain news elsewhere. A stale suspicion or death of the same start
+//!   sends the newer record first again, once for each incarnation.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
 //!   `repair_rounds` rounds exchanges full lists with a peer; this is how a
@@ -139,6 +144,7 @@
 
 mod config;
 mod exchange;
+pub mod list;
 pub mod machine;
 mod probe;
 mod reach;
@@ -147,9 +153,10 @@ mod rng;
 mod rumors;
 pub mod sim;
 mod verdict;
+mod watch;
 mod wire;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_placement::draw::{NodeDraws, Purpose};
 use noxerve_placement::{Profile, View, WorkerId};
@@ -161,7 +168,9 @@ use rumors::Rumors;
 pub use config::Config;
 pub use machine::Input;
 pub use rng::Rng;
-pub use wire::{CLUSTER_KEY, DecodeError, Message, Meta, Status, Update, decode, encode};
+pub use wire::{
+    CLUSTER_KEY, DecodeError, Message, Meta, START_KEY, Status, Update, decode, encode,
+};
 
 /// The metadata a worker announces for its node: the cluster of the node
 /// profile, under [`CLUSTER_KEY`]. Callers may add keys of their own.
@@ -215,14 +224,27 @@ pub enum Event {
     Reach,
 }
 
-/// What a call produced: messages to send and events to handle.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a call produced: messages to send and events to handle. Two are
+/// equal when they send and report the same.
+#[derive(Clone, Debug, Default)]
 pub struct Output {
     /// Messages to send, in order.
     pub messages: Vec<Outgoing>,
     /// Events, in the order they happened.
     pub events: Vec<Event>,
+    /// The suspicions the call began, with the incarnation suspected: also
+    /// one of a member already suspected at a lower incarnation, which
+    /// raises no event. For the simulator's measurements.
+    pub(crate) suspicions: Vec<(WorkerId, u64)>,
 }
+
+impl PartialEq for Output {
+    fn eq(&self, other: &Self) -> bool {
+        self.messages == other.messages && self.events == other.events
+    }
+}
+
+impl Eq for Output {}
 
 /// A read-only look at one known member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +338,11 @@ pub struct Membership {
     confirm: VecDeque<WorkerId>,
     /// Direct probes missed in a row, by target, when no helper exists.
     alone: BTreeMap<WorkerId, u32>,
+    /// Once this member left: the members it still has messages for, whose
+    /// failures it keeps detecting ([`watch`](Self::watch)).
+    watching: BTreeSet<WorkerId>,
+    /// The watched member probed last in turn.
+    watched_last: Option<WorkerId>,
     forwards: BTreeMap<u64, Forward>,
     rumors: Rumors,
     /// Dead and left members: the progress when they were buried.
@@ -326,6 +353,13 @@ pub struct Membership {
     next_sync: u64,
     next_repair: u64,
     mismatch_since: Option<u64>,
+    /// Members this member heard suspected or declared dead, and the last
+    /// round of one suspicion period since it last did, taken when it did:
+    /// until then, a raise of theirs is passed on as a refutation.
+    accused: BTreeMap<WorkerId, u64>,
+    /// Members whose alive record this member sent ahead of failure news
+    /// again on a stale accusation, and at which incarnation.
+    renewed: BTreeMap<WorkerId, u64>,
     quiet: bool,
     digest: u64,
     out: Output,
@@ -404,6 +438,8 @@ impl Membership {
             urgent: VecDeque::new(),
             confirm: VecDeque::new(),
             alone: BTreeMap::new(),
+            watching: BTreeSet::new(),
+            watched_last: None,
             forwards: BTreeMap::new(),
             rumors: Rumors::default(),
             graves: VecDeque::new(),
@@ -412,6 +448,8 @@ impl Membership {
             next_sync: 0,
             next_repair: 0,
             mismatch_since: None,
+            accused: BTreeMap::new(),
+            renewed: BTreeMap::new(),
             quiet: false,
             digest: mix(id),
             out: Output::default(),

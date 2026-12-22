@@ -10,7 +10,8 @@
 //! link are delivered as one, as their union is what the receiver keeps.
 //! [`random`] keeps the frames apart, with more workers, several crashes,
 //! and workers that are admitted but not in the group yet; [`raised`] has
-//! members refuse a worker as an earlier start of itself.
+//! members come to know a later start of a worker, one or two past the one
+//! that asked, and refuse it, crash and come back, or answer late.
 //!
 //! A crash is checked with one founder alone: when a worker between two of
 //! them stops, one may found by what it settled meanwhile, and the other by
@@ -41,13 +42,19 @@ pub(crate) enum Rule {
     /// Planted: a worker that goes on as a later start leaves what it asked
     /// as the start before.
     Unasked,
+    /// Planted: a worker that goes on as a later start takes an admission
+    /// before every request made as the start before has been answered.
+    Unwaited,
+    /// Planted: a worker counts an address that the start before asked,
+    /// whose answer it waits for, as settled, as it counts any other.
+    Unawaited,
 }
 
 impl Rule {
     pub(crate) fn closed(self, closed: bool, me: Start, known: &Reports) -> bool {
         let on = |s: Start| known.get(&s).and_then(|r| r.on.clone());
         match self {
-            Rule::Closed | Rule::Unasked => closed,
+            Rule::Closed | Rule::Unasked | Rule::Unwaited | Rule::Unawaited => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -104,9 +111,13 @@ struct Setting {
     attempts: u32,
     /// The crashes of joining workers, each followed by a restart.
     crashes: u32,
-    /// The members that turn out to know a later start of a worker that
-    /// asks them.
+    /// The times a member that a worker asks comes to know a later start
+    /// of it, one or two past the start that asked.
     raises: u32,
+    /// The crashes of members, each followed by a restart.
+    falls: u32,
+    /// The requests that are late: past [`ASK_TICKS`] without an answer.
+    lates: u32,
     /// Whether an admitted worker is in the group only after a while.
     limbo: bool,
     /// Whether the frames that wait on a link are delivered one by one.
@@ -126,6 +137,8 @@ enum Worker {
     Failed,
     /// It crashed, and will start again.
     Down,
+    /// A member that crashed, and will start again.
+    Fallen,
 }
 
 /// The link of a worker that asks to one it asks.
@@ -152,10 +165,21 @@ struct World {
     paused: BTreeSet<(usize, usize)>,
     crashes: u32,
     raises: u32,
+    falls: u32,
+    lates: u32,
+    /// The newest start of each joining worker that each member knows, by
+    /// the member, then the worker.
+    known: BTreeMap<(usize, usize), u64>,
+    /// The admissions of its start that each worker has in hand, by the
+    /// worker, then the member.
+    held: BTreeSet<(usize, usize)>,
     /// The workers an address answered after they had settled it, and told
     /// the others so, and those they admitted: only a crash brings that
     /// about.
     revived: BTreeSet<usize>,
+    /// While an admission of a start before is handed over: the worker and
+    /// the address. `None` at rest.
+    stale: Option<(usize, usize)>,
     /// The inputs the first join of worker 0 took, if frames are kept
     /// apart.
     taken: Vec<Input>,
@@ -173,9 +197,15 @@ enum Event {
     Enters(usize),
     Crash(usize),
     Restart(usize),
-    /// The second worker, a member, refuses the first, of which it knows a
-    /// later start.
-    Raise(usize, usize),
+    /// The second worker, a member, comes to know the start of the first
+    /// that is this many past the one that asked it.
+    Raise(usize, usize, u64),
+    /// A member crashes.
+    Fall(usize),
+    /// A member that crashed is back.
+    Rise(usize),
+    /// The request of the first worker to the second is late.
+    Late(usize, usize),
 }
 
 impl Setting {
@@ -213,9 +243,14 @@ impl Setting {
             incarnations: vec![1; n],
             links: BTreeMap::new(),
             askers: BTreeMap::new(),
+            stale: None,
             paused: BTreeSet::new(),
             crashes: self.crashes,
             raises: self.raises,
+            falls: self.falls,
+            lates: self.lates,
+            known: BTreeMap::new(),
+            held: BTreeSet::new(),
             revived: BTreeSet::new(),
             taken: Vec::new(),
             restarted: false,
@@ -231,7 +266,10 @@ impl Setting {
 
 impl World {
     fn is_up(&self, i: usize) -> bool {
-        !matches!(self.workers[i], Worker::Failed | Worker::Down)
+        !matches!(
+            self.workers[i],
+            Worker::Failed | Worker::Down | Worker::Fallen
+        )
     }
 
     /// The workers that could still admit `i`, directly or through others
@@ -339,6 +377,21 @@ impl World {
                     }
                 }
                 Output::Joined(_) | Output::Found => {
+                    if let Output::Joined(place) = o
+                        && self.stale == Some((i, place))
+                    {
+                        let j = to(place);
+                        let now = self.incarnations[i];
+                        return Err(format!("{j} admits the start before of {i}, now {now}"));
+                    }
+                    match o {
+                        Output::Found => self.in_hand(i, "founds")?,
+                        _ => self.unpassed(s, i)?,
+                    }
+                    if o == Output::Found {
+                        self.unawaited(i, "founds")?;
+                    }
+                    self.held.retain(|&(w, _)| w != i);
                     if o == Output::Found {
                         let others = self.admitters(s, i, false);
                         if let Some(m) = self.in_a_group(&others) {
@@ -368,6 +421,8 @@ impl World {
                     }
                 }
                 Output::Refused(_) | Output::Unreachable(_) => {
+                    self.in_hand(i, "fails")?;
+                    self.unawaited(i, "fails")?;
                     let others = self.admitters(s, i, false);
                     if let Some(m) = self
                         .in_a_group(&others)
@@ -414,7 +469,10 @@ impl World {
                     Link::Closed => false,
                 }
             {
-                events.push(Event::Raise(i, j));
+                events.extend([Event::Raise(i, j, 1), Event::Raise(i, j, 2)]);
+            }
+            if self.lates > 0 && *link == Link::Asked {
+                events.push(Event::Late(i, j));
             }
         }
         for &(i, j) in &self.paused {
@@ -433,6 +491,10 @@ impl World {
                 Worker::Joining(_) if self.crashes > 0 => events.push(Event::Crash(i)),
                 Worker::Admitted(_) => events.push(Event::Enters(i)),
                 Worker::Down => events.push(Event::Restart(i)),
+                Worker::Member if self.falls > 0 && s.founding[i].is_none() => {
+                    events.push(Event::Fall(i));
+                }
+                Worker::Fallen => events.push(Event::Rise(i)),
                 _ => {}
             }
         }
@@ -452,6 +514,7 @@ impl World {
             Event::Crash(i) => {
                 self.restarted |= i == 0;
                 self.crashes -= 1;
+                self.held.retain(|&(w, _)| w != i);
                 self.workers[i] = Worker::Down;
                 self.close(i);
                 Ok(())
@@ -462,14 +525,26 @@ impl World {
                 self.workers[i] = Worker::Joining(s.join(i, self.incarnations[i]));
                 self.input(s, i, Input::Start)
             }
-            Event::Raise(i, j) => {
-                let at = s.place(i, j);
+            Event::Raise(i, j, past) => {
                 self.raises -= 1;
-                self.links.remove(&(i, j));
-                self.answered(i, at);
-                self.incarnations[i] += 1;
-                let incarnation = self.incarnations[i];
-                self.input(s, i, Input::Raised { at, incarnation })
+                let start = self.askers[&(i, j)] + past;
+                let known = self.known.entry((j, i)).or_default();
+                *known = start.max(*known);
+                Ok(())
+            }
+            Event::Fall(j) => {
+                self.falls -= 1;
+                self.workers[j] = Worker::Fallen;
+                self.close(j);
+                Ok(())
+            }
+            Event::Rise(j) => {
+                self.workers[j] = Worker::Member;
+                Ok(())
+            }
+            Event::Late(i, j) => {
+                self.lates -= 1;
+                self.input(s, i, Input::Late(s.place(i, j)))
             }
             Event::Link(i, j) => {
                 let at = s.place(i, j);
@@ -492,13 +567,21 @@ impl World {
                     self.input(s, i, Input::Unanswered(at, String::new()))
                 } else {
                     let (asked, now) = (self.askers[&(i, j)], self.incarnations[i]);
+                    if let Some(&known) = self.known.get(&(j, i)).filter(|&&k| k >= asked) {
+                        return self.refuse(s, i, j, known);
+                    }
                     if asked != now {
-                        return Err(format!("{j} admits the start {asked} of {i}, now {now}"));
+                        // It must not take that admission.
+                        self.stale = Some((i, at));
+                        let taken = self.input(s, i, Input::Admitted(at));
+                        self.stale = None;
+                        return taken;
                     }
                     self.answered(i, at);
                     if self.revived.contains(&j) {
                         self.revived.insert(i);
                     }
+                    self.held.insert((i, j));
                     self.input(s, i, Input::Admitted(at))
                 }
             }
@@ -578,130 +661,6 @@ impl World {
     }
 }
 
-/// A fast hash of 128 bits.
-struct Fingerprint(u64, u64);
-
-impl Hasher for Fingerprint {
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_u64(u64::from_le_bytes(word));
-        }
-    }
-
-    fn write_u64(&mut self, word: u64) {
-        self.0 = (self.0 ^ word)
-            .wrapping_mul(0xFF51_AFD7_ED55_8CCD)
-            .rotate_left(31);
-        self.1 = (self.1.rotate_left(27) ^ word).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
-        self.1 ^= self.1 >> 29;
-    }
-
-    fn write_u8(&mut self, n: u8) {
-        self.write_u64(n.into());
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(n.into());
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.1
-    }
-}
-
-/// Runs `s` through every order of events: the states, or the first law
-/// that broke, with the events that led there.
-fn explore(s: &Setting) -> Result<usize, String> {
-    walk(s, false).map_err(|_| walk(s, true).expect_err("the same order of events"))
-}
-
-/// Walks the states of `s`, with the events that led to each if `paths`.
-fn walk(s: &Setting, paths: bool) -> Result<usize, String> {
-    let first = s.world();
-    let mut seen = HashSet::from([first.fingerprint()]);
-    let mut todo = vec![(first, Vec::new())];
-    while let Some((world, path)) = todo.pop() {
-        let events = world.events(s);
-        if events.is_empty() {
-            world
-                .settled(s)
-                .map_err(|e| format!("{e}\n{s:?}\n{path:?}"))?;
-        }
-        for event in events {
-            let mut next = world.clone();
-            let mut path = path.clone();
-            if paths {
-                path.push(event);
-            }
-            next.take(s, event)
-                .and_then(|()| next.agree(s))
-                .map_err(|e| format!("{e}\n{s:?}\n{path:?}"))?;
-            next.renumber();
-            if seen.insert(next.fingerprint()) {
-                todo.push((next, path));
-            }
-        }
-    }
-    Ok(seen.len())
-}
-
-/// Every way to give each of `n` workers but the members up to `most` of
-/// the others' addresses.
-fn graphs(founding: &[Option<Founding>], most: usize) -> Vec<Vec<BTreeSet<usize>>> {
-    let n = founding.len();
-    let mut graphs = vec![Vec::new()];
-    for (i, f) in founding.iter().enumerate() {
-        let sets: Vec<BTreeSet<usize>> = (0..1usize << n)
-            .map(|bits| (0..n).filter(|j| bits >> j & 1 == 1).collect())
-            .filter(|set: &BTreeSet<usize>| {
-                !set.contains(&i) && set.len() <= most && (f.is_some() || set.is_empty())
-            })
-            .collect();
-        graphs = graphs
-            .into_iter()
-            .flat_map(|g| {
-                sets.iter().map(move |set| {
-                    let mut g = g.clone();
-                    g.push(set.clone());
-                    g
-                })
-            })
-            .collect();
-    }
-    graphs
-}
-
-/// Whether `g` comes first among the graphs that differ from it only in
-/// which of the workers with one setting is which.
-fn is_canonical(g: &[BTreeSet<usize>], founding: &[Option<Founding>]) -> bool {
-    let n = g.len();
-    let mut orders: Vec<Vec<usize>> = vec![Vec::new()];
-    for i in 0..n {
-        orders = orders
-            .into_iter()
-            .flat_map(|o| {
-                (0..n)
-                    .filter(|&j| !o.contains(&j) && founding[i] == founding[j])
-                    .map(|j| [o.clone(), vec![j]].concat())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-    }
-    orders.iter().all(|order| {
-        let mut renamed = vec![BTreeSet::new(); n];
-        for (i, set) in g.iter().enumerate() {
-            renamed[order[i]] = set.iter().map(|&j| order[j]).collect();
-        }
-        g <= &renamed[..]
-    })
-}
-
 const WAIT: Option<Founding> = Some(Founding::Wait);
 const FOUND: Option<Founding> = Some(Founding::Found);
 const FAIL: Option<Founding> = Some(Founding::Fail);
@@ -745,10 +704,20 @@ fn sweep(
             attempts: 1,
             crashes,
             raises,
+            falls: 0,
+            lates: 0,
             limbo: false,
             frames: false,
         }));
     }
+    let label = format!(
+        "{founding:?}, up to {most} addresses, cut {cut}, {crashes} crashes, {raises} raises, {rule:?}"
+    );
+    run(&settings, &label)
+}
+
+/// Explores each of `settings`, side by side.
+fn run(settings: &[Setting], label: &str) -> Swept {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let swept = std::sync::Mutex::new(Swept {
         settings: settings.len(),
@@ -773,8 +742,7 @@ fn sweep(
     });
     let swept = swept.into_inner().unwrap();
     eprintln!(
-        "{founding:?}, up to {most} addresses, cut {cut}, {crashes} crashes, {raises} raises, {rule:?}: \
-         {} settings, {} states, {} broken",
+        "{label}: {} settings, {} states, {} broken",
         swept.settings,
         swept.states,
         swept.broken.len()
@@ -857,6 +825,9 @@ fn a_crash_of_a_joining_worker_starts_no_second_group() {
 
 mod raised;
 mod random;
+mod search;
+
+use search::*;
 
 /// The sweeps of protocol.yml.
 #[test]

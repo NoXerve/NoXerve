@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 
-use super::message::{Ask, Body, Claim, Cover, ENTRY, Message, Reply, least, weight_of};
+use super::message::{Body, Claim, Cover, ENTRY, Message, Reply};
 use super::{Content, Digest, Item, Limits, Name, Range, Ranges};
+
+mod answer;
+mod ask;
 
 /// One input of a [`Reconciler`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -19,21 +22,33 @@ pub enum Input<N, I> {
     /// ([`Item::counts`]).
     Forget(N),
     /// Takes the content from the members that were listed as this worker
-    /// was admitted, in the order in which it ranks them. Given once, to a
-    /// copy that does not start whole.
+    /// was admitted, in the order in which it ranks them: those whose copy
+    /// is whole first, each part in a drawn order. Given once, to a copy that
+    /// does not start whole.
     CatchUp(Vec<WorkerId>),
-    /// A worker entered the view.
+    /// A worker entered the view, or entered it again.
     Entered(WorkerId),
     /// A worker left the view, was declared dead, or was passed by a later
     /// start of the same worker. It is no source any more.
     Left(WorkerId),
-    /// The link to a worker closed, with what was under way on it. The next
-    /// [`Input::Round`] may open another.
+    /// The link to a worker closed, with what was under way on it. What is
+    /// asked of that worker, and a comparison with it, wait until a link to
+    /// it opens again ([`Input::Opened`]), a message comes from it, or it
+    /// enters the view again: events, never a time. A comparison with a
+    /// worker outside the view ends then, unfinished.
     Closed(WorkerId),
-    /// A round of the worker's loop.
-    Round,
-    /// Compares a range with another worker's copy. Ignored while an
-    /// exchange with it is under way.
+    /// A link to this worker opened.
+    Opened(WorkerId),
+    /// Compares a range with another worker's copy. It waits while an
+    /// exchange that this copy asks in is under way with any, as two at once
+    /// could bring the same item twice, or while the link to that worker
+    /// rests ([`Input::Closed`]); answering others doesn't count. Waiting
+    /// comparisons start one at a time, in the order they were asked for, at
+    /// the step that ends the exchange before. Comparisons with one worker
+    /// that wait become one, of the span of their ranges, which knows that
+    /// the copies differ if any of them did, and keeps the place of the
+    /// first. [`Output::Compared`] says when they ended. A comparison with a
+    /// worker outside the view ([`Input::Entered`]) ends at once, unfinished.
     Compare {
         /// The other worker.
         with: WorkerId,
@@ -87,6 +102,18 @@ pub enum Output<N, I> {
     Broken(WorkerId),
     /// The copy is whole. Given once, to a copy that did not start so.
     Whole,
+    /// Every comparison with this worker that was asked for
+    /// ([`Input::Compare`]) has ended, and none waits. If `completed`, the
+    /// copy holds what that worker held, then, in each range compared. If
+    /// not, the worker left the view first, or was not in it. A link that
+    /// closes ends no comparison with a worker in the view: it is asked
+    /// again once the link may work again ([`Input::Closed`]).
+    Compared {
+        /// The other worker.
+        with: WorkerId,
+        /// Whether the comparisons ran to their end.
+        completed: bool,
+    },
 }
 
 /// Why a copy may lack items of names it covers.
@@ -107,6 +134,24 @@ struct Task<N> {
     theirs: Option<Digest>,
     /// The sources that keep this question.
     kept_by: BTreeSet<WorkerId>,
+    /// The question that follows an answer by rank, if it is one.
+    follows: Option<Follow<N>>,
+}
+
+/// A question that follows an answer by rank. It is asked only of the copy
+/// that gave that answer: what it claims says nothing of the names which
+/// that copy did not name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Follow<N> {
+    /// The names that the other copy named, and of which this one claims
+    /// the ranks of what it holds; or none, if every rank was equal to one
+    /// it holds, though the copies differ: then it claims its items.
+    names: Option<Vec<N>>,
+    /// What the answer by rank covered: the next answer covers no more,
+    /// since what this copy takes is what that copy held then.
+    covers: Cover,
+    /// Whether the range is to be covered by it, as by a source.
+    cover: bool,
 }
 
 impl<N> Task<N> {
@@ -115,6 +160,26 @@ impl<N> Task<N> {
             range,
             theirs,
             kept_by: BTreeSet::new(),
+            follows: None,
+        }
+    }
+}
+
+/// What a question knew of its answer.
+#[derive(Clone, Debug)]
+struct Known<N> {
+    /// The most that the answer may cover.
+    most: Option<Cover>,
+    /// The names it claimed the ranks of, if it followed an answer by rank:
+    /// its answer speaks of them alone.
+    named: Option<Vec<N>>,
+}
+
+impl<N> Default for Known<N> {
+    fn default() -> Self {
+        Self {
+            most: None,
+            named: None,
         }
     }
 }
@@ -127,8 +192,12 @@ struct Peer<N> {
     /// The question it has not answered yet: its ranges, and whether each
     /// is a task for any source.
     open: Vec<(Task<N>, bool)>,
-    /// Its link closed, and no round came since.
+    /// Its link closed, and since then no link to it opened, no message came
+    /// from it, and it did not enter the view again.
     resting: bool,
+    /// The comparison that this exchange runs, if it runs one: its range,
+    /// and whether the copies were known to differ there.
+    comparing: Option<(Range<N>, bool)>,
 }
 
 impl<N> Default for Peer<N> {
@@ -137,6 +206,7 @@ impl<N> Default for Peer<N> {
             tasks: VecDeque::new(),
             open: Vec::new(),
             resting: false,
+            comparing: None,
         }
     }
 }
@@ -186,15 +256,16 @@ where
     /// Ranges to ask any source about.
     shared: VecDeque<Task<N>>,
     peers: BTreeMap<WorkerId, Peer<N>>,
+    /// Comparisons that wait, in the order they were asked for: the other
+    /// copy, the range, and whether the copies are known to differ there.
+    /// One for each other copy at most.
+    later: VecDeque<(WorkerId, Range<N>, bool)>,
     /// Per asker, ranges to answer once this copy covers them.
     kept: BTreeMap<WorkerId, Ranges<N>>,
     waits: BTreeMap<u64, Range<N>>,
     degraded: bool,
     stopped: bool,
 }
-
-/// A range to answer about, with the asker's claim if it is known.
-type Asked<'a, N, I> = (Range<N>, Option<&'a Claim<N, I>>);
 
 impl<N: Name, I: Item<N>> Reconciler<N, I> {
     /// The copy of the worker that founds the group: whole from the start.
@@ -211,10 +282,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     pub fn joining(limits: Limits) -> Self {
         Self {
             content: Content::new(),
-            limits: Limits {
-                parts: limits.parts.max(2),
-                ..limits
-            },
+            limits: limits.bounded(),
             covered: Ranges::none(),
             doubtful: Ranges::none(),
             named: BTreeMap::new(),
@@ -225,6 +293,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             gone: Vec::new(),
             shared: VecDeque::new(),
             peers: BTreeMap::new(),
+            later: VecDeque::new(),
             kept: BTreeMap::new(),
             waits: BTreeMap::new(),
             degraded: false,
@@ -287,14 +356,26 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     fn unsure(&mut self, with: WorkerId, range: &Range<N>) -> Vec<Range<N>> {
         let mut unsure = self.sure(range).missing(range);
         let last = self.named.remove(&with);
-        if unsure.len() > self.limits.parts {
+        let mut room = self.limits.piece;
+        room = room.saturating_sub(ENTRY + range.weight() + Digest::WEIGHT);
+        let all: u64 = unsure.iter().map(Range::weight).sum();
+        if unsure.len() > self.limits.parts || all > room {
             if let Some(last) = last {
                 let next = unsure.partition_point(|r| r.from <= last) % unsure.len();
                 unsure.rotate_left(next);
             }
-            unsure.truncate(self.limits.parts);
+            let fits = unsure.iter().take(self.limits.parts).take_while(|r| {
+                let fits = r.weight() <= room;
+                room = room.saturating_sub(r.weight());
+                fits
+            });
+            // One goes even if it fills more than a piece by itself.
+            let fit = fits.count().max(1);
+            unsure.truncate(fit);
             let last = unsure.last().and_then(|r| r.from.clone());
             self.named.insert(with, last);
+            // In the message, in order.
+            unsure.sort_by(|a, b| a.from.cmp(&b.from));
         }
         unsure
     }
@@ -341,393 +422,6 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
-    // ----- answering -------------------------------------------------------
-
-    /// What it holds in `range` that `theirs` lacks: all of it, or what
-    /// fits in `room`, at least one item, and the first name left out.
-    fn lacks(&self, range: &Range<N>, theirs: &[(N, I)], room: u64) -> (Vec<(N, I)>, Option<N>) {
-        let theirs: BTreeMap<&N, &I> = theirs.iter().map(|(n, i)| (n, i)).collect();
-        let mut lacks = Vec::new();
-        let mut weight = 0;
-        for (name, item) in self.content.iter(range) {
-            if theirs.get(name).is_some_and(|t| !(*t).clone().join(item)) {
-                continue;
-            }
-            weight += item.weight(name);
-            if weight > room && !lacks.is_empty() {
-                return (lacks, Some(name.clone()));
-            }
-            lacks.push((name.clone(), item.clone()));
-        }
-        (lacks, None)
-    }
-
-    /// The answer about `range` to an asker that claims `claim`, in `room`
-    /// bytes. The first of an answer takes what it needs for one item, so
-    /// that every question is answered in some part.
-    fn body(
-        &self,
-        range: &Range<N>,
-        claim: Option<&Claim<N, I>>,
-        room: u64,
-        first: bool,
-    ) -> Body<N, I> {
-        let digest = self.content.digest(range);
-        let (held, weight) = self.content.size(range);
-        match claim {
-            Some(Claim::Digest(theirs)) if *theirs == digest => return Body::Equal,
-            Some(Claim::Items(theirs)) => {
-                let (lacks, left) = self.lacks(range, theirs, room);
-                if left.is_none() && (first || weight_of(&lacks) <= room) {
-                    return Body::Lacks(lacks);
-                }
-            }
-            _ if (held <= 1 || weight <= self.limits.eager) && (first || weight <= room) => {
-                let items = self.content.iter(range);
-                return Body::Items(items.map(|(n, i)| (n.clone(), i.clone())).collect());
-            }
-            _ => {}
-        }
-        let mut parts = self.limits.parts;
-        loop {
-            let cut = self.content.cut(range, parts);
-            let cut = Body::Parts(cut.into_iter().map(|(r, d)| (r.from, d)).collect());
-            if cut.weight() <= room || (first && parts == 2) {
-                return cut;
-            }
-            if parts == 2 {
-                // Asked again, this range comes first.
-                return Body::Parts(vec![(range.from.clone(), digest)]);
-            }
-            parts = (parts / 2).max(2);
-        }
-    }
-
-    /// The answers about `asked`, which fit one message.
-    fn replies(&self, asked: Vec<Asked<'_, N, I>>, later: Vec<Range<N>>) -> Vec<Reply<N, I>> {
-        // Each answer has room for at least a digest.
-        let frame = |r: &Range<N>| ENTRY + r.weight();
-        let mut reserved: u64 =
-            asked.iter().map(|(r, _)| least(r)).sum::<u64>() + later.iter().map(frame).sum::<u64>();
-        let mut used = 0;
-        let mut replies = Vec::with_capacity(asked.len() + later.len());
-        for (range, claim) in asked {
-            reserved -= least(&range);
-            let taken = used + reserved + frame(&range);
-            let room = self.limits.piece.saturating_sub(taken);
-            let body = self.body(&range, claim, room, replies.is_empty());
-            used += frame(&range) + body.weight();
-            replies.push(Reply {
-                covers: self.covers(&range),
-                range,
-                body,
-            });
-        }
-        replies.extend(later.into_iter().map(|range| Reply {
-            range,
-            body: Body::Later,
-            covers: Cover::No,
-        }));
-        replies
-    }
-
-    fn answer(&mut self, from: WorkerId, asks: &[Ask<N, I>]) -> Vec<Reply<N, I>> {
-        let mut asked = Vec::new();
-        let mut later = Vec::new();
-        for a in asks.iter().filter(|a| !a.range.is_empty()) {
-            if !a.cover || self.covered.covers(&a.range) {
-                asked.push((a.range.clone(), Some(&a.claim)));
-                continue;
-            }
-            // What the asker claimed of the whole range says nothing of a
-            // part of it, unless it named its items.
-            let claim = Some(&a.claim).filter(|c| matches!(c, Claim::Items(_)));
-            let within = self.covered.within(&a.range);
-            asked.extend(within.into_iter().map(|r| (r, claim)));
-            later.extend(self.covered.missing(&a.range));
-        }
-        if !later.is_empty() {
-            let kept = self.kept.entry(from).or_default();
-            for r in &later {
-                kept.insert(r.clone());
-            }
-            if kept.len() > self.limits.kept
-                && let Some(span) = kept.span()
-            {
-                kept.insert(span);
-            }
-        }
-        self.replies(asked, later)
-    }
-
-    /// Answers the questions it kept, as far as it covers them now.
-    fn answer_kept(&mut self, out: &mut Vec<Output<N, I>>) {
-        for (to, mut kept) in std::mem::take(&mut self.kept) {
-            let ready: Vec<_> = kept.iter().flat_map(|r| self.covered.within(r)).collect();
-            if !ready.is_empty() {
-                for r in &ready {
-                    kept.remove(r);
-                }
-                let asked = ready.into_iter().map(|r| (r, None)).collect();
-                let replies = self.replies(asked, Vec::new());
-                out.push(Output::Send(to, Message::Answer(replies)));
-            }
-            if !kept.is_empty() {
-                self.kept.insert(to, kept);
-            }
-        }
-    }
-
-    // ----- asking ----------------------------------------------------------
-
-    /// Takes `range` from the question that `from` has not answered yet. If
-    /// it keeps it for later, other sources are asked meanwhile.
-    fn answered(&mut self, from: WorkerId, range: &Range<N>, later: bool) {
-        let Some(peer) = self.peers.get_mut(&from) else {
-            return;
-        };
-        for (task, shared) in std::mem::take(&mut peer.open) {
-            let met = task.range.meet(range);
-            if met.is_empty() {
-                peer.open.push((task, shared));
-                continue;
-            }
-            let mut rest = Ranges::none();
-            rest.insert(task.range.clone());
-            rest.remove(range);
-            for r in rest.iter() {
-                let mut rest = task.clone();
-                (rest.range, rest.theirs) = (r.clone(), None);
-                peer.open.push((rest, shared));
-            }
-            if later && shared {
-                let mut kept = task;
-                kept.theirs = kept.theirs.filter(|_| met == kept.range);
-                kept.range = met;
-                kept.kept_by.insert(from);
-                self.shared.push_back(kept);
-            }
-        }
-    }
-
-    /// The parts of `range` that an answer named, if they are in order.
-    fn parts_of(range: &Range<N>, parts: &[(Option<N>, Digest)]) -> Option<Vec<Task<N>>> {
-        let mut tasks: Vec<Task<N>> = Vec::with_capacity(parts.len());
-        for (at, (from, digest)) in parts.iter().enumerate() {
-            let from = if at == 0 { &range.from } else { from }.clone();
-            if let Some(last) = tasks.last_mut() {
-                last.range.to = Some(from.clone()?);
-            }
-            let part = Range::new(from, range.to.clone());
-            tasks.push(Task::new(part, Some(*digest)));
-        }
-        let placed = |t: &Task<N>| !t.range.is_empty() && range.covers(&t.range);
-        (!tasks.is_empty() && tasks.iter().all(placed)).then_some(tasks)
-    }
-
-    fn take_answer(
-        &mut self,
-        from: WorkerId,
-        replies: Vec<Reply<N, I>>,
-        changed: &mut Vec<(N, I)>,
-        out: &mut Vec<Output<N, I>>,
-    ) {
-        let cause = || Cause::Source(from);
-        let mut give = Vec::new();
-        let mut rest = Ranges::none();
-        let mut room = self.limits.piece;
-        for Reply {
-            range,
-            body,
-            covers,
-        } in replies
-        {
-            let parts = match &body {
-                Body::Parts(parts) => {
-                    let Some(parts) = Self::parts_of(&range, parts) else {
-                        out.push(Output::Broken(from));
-                        break;
-                    };
-                    parts
-                }
-                _ => Vec::new(),
-            };
-            self.answered(from, &range, body == Body::Later);
-            match body {
-                Body::Later => continue,
-                Body::Equal => {}
-                Body::Lacks(items) => self.take(items, changed),
-                Body::Items(theirs) => {
-                    self.take(theirs.clone(), changed);
-                    let (lacks, left) = self.lacks(&range, &theirs, room);
-                    let weight = weight_of(&lacks);
-                    if weight > room && !give.is_empty() {
-                        rest.insert(range.clone());
-                    } else {
-                        room = room.saturating_sub(weight);
-                        give.extend(lacks);
-                        if let Some(left) = left {
-                            rest.insert(Range::new(Some(left), range.to.clone()));
-                        }
-                    }
-                }
-                Body::Parts(_) => {
-                    // The first of them is asked first: what is left to ask
-                    // stays small.
-                    for part in parts.into_iter().rev() {
-                        if part.theirs == Some(self.content.digest(&part.range)) {
-                            self.cover(part.range, covers, cause, out);
-                        } else if covers != Cover::No
-                            && self.phase == Phase::Listed
-                            && !self.covered.covers(&part.range)
-                        {
-                            self.shared.push_front(part);
-                        } else {
-                            self.peers.entry(from).or_default().tasks.push_front(part);
-                        }
-                    }
-                    continue;
-                }
-            }
-            self.cover(range, covers, cause, out);
-        }
-        let rest = rest.span();
-        if !give.is_empty() || rest.is_some() {
-            out.push(Output::Send(from, Message::Give(give, rest)));
-        }
-    }
-
-    /// The next range to ask `of` about, and whether any source could be
-    /// asked instead.
-    fn next_task(&mut self, of: WorkerId, source: bool) -> Option<(Task<N>, bool)> {
-        if let Some(peer) = self.peers.get_mut(&of) {
-            while let Some(task) = peer.tasks.pop_front() {
-                if task.theirs != Some(self.content.digest(&task.range)) {
-                    return Some((task, false));
-                }
-            }
-        }
-        if !source {
-            return None;
-        }
-        loop {
-            let at = self.shared.iter().position(|t| !t.kept_by.contains(&of))?;
-            let task = self.shared.remove(at)?;
-            let mut missing = self.covered.missing(&task.range);
-            if missing.is_empty() {
-                continue;
-            }
-            let next = missing.remove(0);
-            let part = |range: Range<N>| Task {
-                theirs: task.theirs.filter(|_| range == task.range),
-                range,
-                kept_by: task.kept_by.clone(),
-            };
-            for r in missing.into_iter().rev() {
-                self.shared.push_front(part(r));
-            }
-            return Some((part(next), true));
-        }
-    }
-
-    /// Asks `of` as much as it can answer in one message.
-    fn ask(&mut self, of: WorkerId, source: bool, out: &mut Vec<Output<N, I>>) {
-        let (mut asks, mut open) = (Vec::new(), Vec::new());
-        let (mut question, mut answer) = (0, 0);
-        while asks.len() < self.limits.parts
-            && let Some((task, cover)) = self.next_task(of, source)
-        {
-            let (_, weight) = self.content.size(&task.range);
-            let claim = if weight <= self.limits.eager {
-                let items = self.content.iter(&task.range);
-                Claim::Items(items.map(|(n, i)| (n.clone(), i.clone())).collect())
-            } else {
-                Claim::Digest(self.content.digest(&task.range))
-            };
-            let piece = self.limits.piece;
-            question +=
-                ENTRY + task.range.weight() + weight.min(self.limits.eager).max(Digest::WEIGHT);
-            // To a copy that holds nothing here comes all there is, and to
-            // another one a few items, or the digests of the parts.
-            let most = if weight == 0 {
-                piece
-            } else {
-                let part = task.range.weight() + Digest::WEIGHT;
-                self.limits.eager.max(self.limits.parts as u64 * part)
-            };
-            answer += least(&task.range) + task.theirs.map_or(most, |d| d.length.min(most));
-            if !asks.is_empty() && (question > piece || answer > piece) {
-                if cover {
-                    self.shared.push_front(task);
-                } else {
-                    self.peers.entry(of).or_default().tasks.push_front(task);
-                }
-                break;
-            }
-            asks.push(Ask {
-                range: task.range.clone(),
-                claim,
-                cover,
-            });
-            open.push((task, cover));
-        }
-        if !asks.is_empty() {
-            self.peers.entry(of).or_default().open = open;
-            out.push(Output::Send(of, Message::Question(asks)));
-        }
-    }
-
-    /// Asks every copy that has no question under way and is to be asked.
-    fn ask_all(&mut self, out: &mut Vec<Output<N, I>>) {
-        let free = |p: &Peer<N>| !p.resting && p.open.is_empty();
-        let mut sources = Vec::new();
-        if self.phase == Phase::Listed {
-            let up = |w: &WorkerId| self.peers.get(w).is_none_or(|p| !p.resting);
-            sources.extend(self.sources.iter().copied().filter(up));
-            sources.truncate(self.limits.sources);
-        }
-        let with_tasks = self.peers.iter().filter(|(_, p)| !p.tasks.is_empty());
-        let mut all: Vec<WorkerId> = with_tasks.map(|(w, _)| *w).collect();
-        all.extend(
-            sources
-                .iter()
-                .filter(|w| !all.contains(w))
-                .copied()
-                .collect::<Vec<_>>(),
-        );
-        for w in all {
-            if self.peers.get(&w).is_none_or(free) {
-                self.ask(w, sources.contains(&w), out);
-            }
-        }
-        self.peers.retain(|_, p| p.resting || !p.is_idle());
-    }
-
-    /// Asks `of` for whatever this copy does not cover, when nobody who
-    /// must cover it is left.
-    fn ask_remaining(&mut self, of: WorkerId) {
-        let missing = self.covered.missing(&Range::all());
-        let tasks = missing.into_iter().map(|r| Task::new(r, None));
-        self.peers.entry(of).or_default().tasks.extend(tasks);
-    }
-
-    /// The link to `w` closed. What any source can answer goes to another.
-    fn close(&mut self, w: WorkerId) {
-        self.kept.remove(&w);
-        if let Some(peer) = self.peers.remove(&w) {
-            for (task, shared) in peer.open.into_iter().rev() {
-                if shared {
-                    self.shared.push_front(task);
-                }
-            }
-        }
-        // It keeps no question any more, whoever was asked meanwhile.
-        let open = self.peers.values_mut().flat_map(|p| &mut p.open);
-        for t in self.shared.iter_mut().chain(open.map(|(t, _)| t)) {
-            t.kept_by.remove(&w);
-        }
-    }
-
     // ----- what follows from a step ----------------------------------------
 
     /// Moves on to the next phase if this one is over.
@@ -761,6 +455,82 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
+    /// Lets a comparison with `with` wait, or joins it to the one that
+    /// waits for that copy.
+    fn wait(&mut self, with: WorkerId, range: Range<N>, differs: bool) {
+        if let Some((_, waits, known)) = self.later.iter_mut().find(|(w, ..)| *w == with) {
+            let mut both = Ranges::none();
+            both.insert(waits.clone());
+            both.insert(range);
+            if let Some(span) = both.span() {
+                *waits = span;
+            }
+            *known |= differs;
+        } else {
+            self.later.push_back((with, range, differs));
+        }
+    }
+
+    /// The link to `w` may work again: what waits for it may start.
+    fn wake(&mut self, w: WorkerId) {
+        if let Some(peer) = self.peers.get_mut(&w) {
+            peer.resting = false;
+        }
+    }
+
+    /// Whether a comparison with `with` waits.
+    fn waits_for(&self, with: WorkerId) -> bool {
+        self.later.iter().any(|(w, ..)| *w == with)
+    }
+
+    /// Starts the first comparison that waits, while this copy asks
+    /// nothing: one at a time.
+    fn start_later(&mut self, out: &mut Vec<Output<N, I>>) {
+        if !self.is_idle() {
+            return;
+        }
+        let free = |(w, ..): &(WorkerId, Range<N>, bool)| !self.peers.contains_key(w);
+        let Some(at) = self.later.iter().position(free) else {
+            return;
+        };
+        let Some((with, range, differs)) = self.later.remove(at) else {
+            return;
+        };
+        let peer = self.peers.entry(with).or_default();
+        peer.comparing = Some((range.clone(), differs));
+        if differs {
+            peer.tasks.push_back(Task::new(range, None));
+            self.ask_all(out);
+        } else {
+            // The other copy always answers: until then, this one asks.
+            peer.open = vec![(Task::new(range.clone(), None), false)];
+            let digest = self.content.digest(&range);
+            let unsure = self.unsure(with, &range);
+            out.push(Output::Send(with, Message::Compare(range, digest, unsure)));
+        }
+    }
+
+    /// The digest of the items it holds under `names`, those that digests
+    /// leave out included: what a comparison by rank checks.
+    fn check<'a>(&self, names: impl IntoIterator<Item = &'a N>) -> Digest
+    where
+        N: 'a,
+    {
+        let held = names
+            .into_iter()
+            .filter_map(|n| Some(Digest::of(n, self.content.get(n)?)));
+        held.fold(Digest::default(), Digest::plus)
+    }
+
+    /// The same of what it holds in `range`, but under `except`.
+    fn check_range(&self, range: &Range<N>, except: &BTreeSet<&N>) -> Digest {
+        let held = self
+            .content
+            .iter(range)
+            .filter(|(n, _)| !except.contains(n));
+        held.fold(Digest::default(), |d, (n, i)| d.plus(Digest::of(n, i)))
+    }
+
     fn fail_waits(&mut self, out: &mut Vec<Output<N, I>>) {
         let waits = std::mem::take(&mut self.waits);
         out.extend(waits.into_keys().map(Output::Unavailable));
@@ -776,18 +546,31 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         match message {
             Message::Compare(range, digest, unsure) => {
                 if self.content.digest(&range) == digest {
+                    // It always answers, so that the other copy knows when
+                    // the comparison ended.
+                    let covers = self.covers(&range);
+                    let mut replies = vec![Reply {
+                        range: range.clone(),
+                        body: Body::Equal,
+                        covers,
+                    }];
                     if unsure.is_empty() {
                         self.cover(range, Cover::Yes, || Cause::Source(from), out);
+                        out.push(Output::Send(from, Message::Answer(replies)));
                         return;
                     }
                     // Each of them is news to the sender, so what does not
                     // fit one message comes after a later comparison.
-                    let mut room = self.limits.piece;
-                    let mut replies: Vec<Reply<N, I>> = Vec::new();
+                    let mut room = self.limits.piece.saturating_sub(ENTRY + range.weight());
+                    let unsure = if covers == Cover::Yes {
+                        Vec::new()
+                    } else {
+                        unsure
+                    };
                     for u in &unsure {
                         for r in self.sure(&u.meet(&range)).iter() {
                             let weight = ENTRY + r.weight();
-                            if weight > room && !replies.is_empty() {
+                            if weight > room {
                                 break;
                             }
                             room = room.saturating_sub(weight);
@@ -798,9 +581,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                             });
                         }
                     }
-                    if !replies.is_empty() {
-                        out.push(Output::Send(from, Message::Answer(replies)));
-                    }
+                    out.push(Output::Send(from, Message::Answer(replies)));
                 } else {
                     let claim = Claim::Digest(digest);
                     let replies = self.replies(vec![(range, Some(&claim))], Vec::new());
@@ -819,11 +600,24 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 }
             }
             Message::Answer(replies) => self.take_answer(from, replies, changed, out),
-            Message::Give(items, rest) => {
+            Message::Give(items, rest, checks) => {
                 self.take(items, changed);
+                // A range whose items are not what the sender holds, now
+                // that this copy took them, holds items of equal rank that
+                // differ; and where the sender holds more, it is to be
+                // asked. Both are comparisons that wait, as others do.
+                // Not with a worker outside the view, which can't be compared
+                // with.
+                if !self.view.contains(&from) {
+                    return;
+                }
+                for (range, theirs) in checks {
+                    if self.check_range(&range, &BTreeSet::new()) != theirs {
+                        self.wait(from, range, true);
+                    }
+                }
                 if let Some(rest) = rest {
-                    let peer = self.peers.entry(from).or_default();
-                    peer.tasks.push_back(Task::new(rest, None));
+                    self.wait(from, rest, true);
                 }
             }
         }
@@ -864,45 +658,65 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
             }
             Input::Entered(w) => {
                 self.view.insert(w);
+                self.wake(w);
             }
             Input::Left(w) => {
                 self.view.remove(&w);
                 self.named.remove(&w);
+                let comparing = self.peers.get(&w).is_some_and(|p| p.comparing.is_some());
+                let ended = comparing || self.waits_for(w);
                 self.close(w);
+                self.later.retain(|(x, ..)| *x != w);
+                if ended {
+                    out.push(Output::Compared {
+                        with: w,
+                        completed: false,
+                    });
+                }
                 if let Some(at) = self.sources.iter().position(|s| *s == w) {
                     self.gone.push(self.sources.remove(at));
                 }
             }
             Input::Closed(w) => {
+                // A worker outside the view can't be compared with: what was
+                // to be compared with it ends here.
+                let outside = !self.view.contains(&w);
+                let comparing = self.peers.get(&w).is_some_and(|p| p.comparing.is_some());
+                let ended = outside && (comparing || self.waits_for(w));
                 self.close(w);
+                if outside {
+                    self.later.retain(|(x, ..)| *x != w);
+                }
+                if ended {
+                    out.push(Output::Compared {
+                        with: w,
+                        completed: false,
+                    });
+                }
                 self.peers.entry(w).or_default().resting = true;
                 if matches!(&self.phase, Phase::Remaining(left) if left.contains(&w)) {
                     self.ask_remaining(w);
                 }
             }
-            Input::Round => {
-                for p in self.peers.values_mut() {
-                    p.resting = false;
-                }
-            }
+            Input::Opened(w) => self.wake(w),
             Input::Compare {
                 with,
                 range,
                 differs,
             } => {
-                if !self.peers.contains_key(&with) {
-                    if differs {
-                        let peer = self.peers.entry(with).or_default();
-                        peer.tasks.push_back(Task::new(range, None));
-                    } else {
-                        let digest = self.content.digest(&range);
-                        let unsure = self.unsure(with, &range);
-                        let compare = Message::Compare(range, digest, unsure);
-                        out.push(Output::Send(with, compare));
-                    }
+                if self.view.contains(&with) {
+                    self.wait(with, range, differs);
+                } else {
+                    out.push(Output::Compared {
+                        with,
+                        completed: false,
+                    });
                 }
             }
-            Input::Received(from, message) => self.receive(from, message, &mut changed, out),
+            Input::Received(from, message) => {
+                self.wake(from);
+                self.receive(from, message, &mut changed, out);
+            }
             Input::Need(id, range) => {
                 if !self.covered.covers(&range) {
                     self.shared.push_front(Task::new(range.clone(), None));
@@ -940,5 +754,6 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
                 self.waits.insert(id, range);
             }
         }
+        self.start_later(out);
     }
 }

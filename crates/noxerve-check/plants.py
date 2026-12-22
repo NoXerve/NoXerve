@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Plants the bugs that the simulation bus once found, for CI.
 
-Each bug names the test in noxerve-replication that finds it for sure. CI
-plants the bugs again and checks that those tests fail, each on its bug. A
+Each bug names the test in noxerve-replication that finds it for sure, or
+a check of its own that ends well only if it finds the bug. CI plants the
+bugs again and checks that those tests fail, and those checks end well,
+each on its bug. A
 stored seed of the bus tests something only as long as the code draws the
 same numbers under it, so CI also checks that the seeds in `tests/bus.rs`
 still find theirs.
@@ -14,6 +16,7 @@ still find theirs.
                         plants only the bugs named
     plants.py --tests   prints each bug with the package and the test
                         that find it
+    plants.py --checks  prints each bug with the check that finds it
     plants.py --seeded  prints the bugs that the bus has seeds for
     plants.py --models  prints each bug that a model finds, with the
                         model's test target
@@ -43,6 +46,9 @@ NAMED = REPLICATION + "hold/named.rs"
 VOTES = REPLICATION + "hold/votes.rs"
 REGISTER = REPLICATION + "register.rs"
 REACH = "crates/noxerve-runtime/src/mesh/reach.rs"
+MEMBERSHIP = "crates/noxerve-membership/src/"
+VERDICT = MEMBERSHIP + "verdict.rs"
+RUNTIME = "crates/noxerve-runtime/src/"
 
 
 def on(name):
@@ -645,8 +651,77 @@ COSTS = {
     "attempt-deadline": "hold, replaced after a crash: asked after/frames",
 }
 
+# Membership: the bugs that the guards of a refutation's priority are
+# there for (crates/noxerve-sim/src/joins.rs and tests/laws.rs).
+PLANTS |= {
+    "refutation-as-news": [
+        (
+            MEMBERSHIP + "rumors.rs",
+            "    pub(super) fn push(&mut self, update: Update, class: Class) {\n",
+            "    pub(super) fn push(&mut self, update: Update, class: Class) {\n"
+            f"let class = if {on('refutation-as-news')} && class == Class::Refutation "
+            "{ Class::News } else { class };\n",
+        )
+    ],
+    "every-raise-ahead": [
+        (
+            VERDICT,
+            "let refutes = old_status == Status::Suspect\n",
+            f"let refutes = old_status == Status::Suspect || ({on('every-raise-ahead')} && raise)\n",
+        )
+    ],
+    "longer-window": [
+        (
+            VERDICT,
+            "let end = self.round + self.config.suspicion_rounds(self.len());",
+            "let end = self.round + self.config.suspicion_rounds(self.len())"
+            f" + u64::from({on('longer-window')});",
+        )
+    ],
+}
+
+# Links: a peer whose send finds the link closed reads what is left, and a
+# refusal there is its answer (docs/protocol.md, section 9.7).
+PLANTS |= {
+    "client-unread-refusal": [
+        (
+            RUNTIME + "client.rs",
+            "Err(refused @ ClientError::Refused { .. }) => return Err(refused),",
+            "Err(refused @ ClientError::Refused { .. }) "
+            f"if !{on('client-unread-refusal')} => return Err(refused),",
+        )
+    ],
+    "ask-unread-refusal": [
+        (
+            RUNTIME + "joining.rs",
+            "&& !matches!(first, Ok(Answer::Refused(_)))",
+            f"&& ({on('ask-unread-refusal')} || !matches!(first, Ok(Answer::Refused(_))))",
+        )
+    ],
+}
+
+# A run where a plant of membership shows: 1,000 members, one in eight
+# starved; the check ends well if the metric named failed its limit. The
+# run itself fails then, so only its summary counts.
+SIM = (
+    "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
+    "--only joins-starved --summary planted.md; grep -q '{}.*❌' planted.md"
+)
+
+# By name: a check that ends well only if it finds the bug.
+CHECKS = {
+    "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
+    "every-raise-ahead": SIM.format("dropped by all, slowest"),
+    "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
+    "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
+    "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
+    "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+}
+
 # By name: the test that finds the bug, a library test of
-# noxerve-replication unless RUNTIME names it.
+# noxerve-replication unless IN_RUNTIME names it.
 TESTS = {
     "a-late-release-takes-a-newer-place": "hold::tests::place::a_late_release_leaves_a_newer_pre_vote_of_its_member_waiting",
     "reads-its-own-via-from-membership": "mesh::relay::tests::a_worker_sees_a_path_through_a_relay_its_own_via_names",
@@ -715,7 +790,7 @@ TESTS = {
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
 # The bugs whose test is a library test of noxerve-runtime.
-RUNTIME = {"reads-its-own-via-from-membership"}
+IN_RUNTIME = {"reads-its-own-via-from-membership"}
 
 SEEDED = [
     "ignores-claims",
@@ -745,21 +820,25 @@ pub fn planted(name: &str) -> bool {
 
 
 def main():
-    found = TESTS.keys() | MODELS.keys()
-    if PLANTS.keys() != found:
+    found = TESTS.keys() | MODELS.keys() | CHECKS.keys()
+    if PLANTS.keys() != found or TESTS.keys() & CHECKS.keys():
         sys.exit(f"without a test or a place: {PLANTS.keys() ^ found}")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     what = parser.add_mutually_exclusive_group(required=True)
     what.add_argument("--plant", nargs="+", metavar="NAME", help="the bugs to plant, or all")
     what.add_argument("--tests", action="store_true", help="print each bug, its package and its test")
     what.add_argument("--seeded", action="store_true", help="print the bugs the bus has seeds for")
+    what.add_argument("--checks", action="store_true", help="print each bug and the check that finds it")
     what.add_argument("--models", action="store_true", help="print each bug and its model")
     what.add_argument("--costs", action="store_true", help="print each bug and the promise it breaks")
     args = parser.parse_args()
     if args.tests:
         for name, test in TESTS.items():
-            package = "noxerve-runtime" if name in RUNTIME else "noxerve-replication"
+            package = "noxerve-runtime" if name in IN_RUNTIME else "noxerve-replication"
             print(f"{name} {package} {test}")
+        return
+    if args.checks:
+        print("\n".join(f"{name} {check}" for name, check in CHECKS.items()))
         return
     if args.seeded:
         print("\n".join(SEEDED))
@@ -781,8 +860,9 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    lib = REPLICATION + "lib.rs"
-    texts[lib] = (ROOT / lib).read_text() + SWITCH
+    for crate in (REPLICATION, MEMBERSHIP, RUNTIME):
+        lib = crate + "lib.rs"
+        texts[lib] = (ROOT / lib).read_text() + SWITCH
     for file, text in texts.items():
         (ROOT / file).write_text(text)
 

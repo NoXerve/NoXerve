@@ -236,7 +236,16 @@ class Client:
     def _send(self, frame: dict) -> None:
         if self._error is not None:
             raise self._error
-        self._link.send(datatype.dumps(frame))
+        try:
+            self._link.send(datatype.dumps(frame))
+        except ConnectionClosed:
+            # A worker that refuses this client closes the connection only
+            # once this end has the refusal (protocol.md, section 9.7): the
+            # reader reads what is left, and a refusal there is the answer.
+            self._reader.join()
+            if isinstance(self._error, Refused):
+                raise self._error from None
+            raise
 
     def _new_id(self) -> int:
         with self._lock:

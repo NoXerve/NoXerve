@@ -88,6 +88,15 @@ def membership():
     write("membership", bytes([1, 0, 0, 100, 2, 0, 3, 1, 0, 200, 5, 1, 0, 200]))
 
 
+def reconcile():
+    # Scripts: the copies exchange, and a message changes in flight, for the
+    # texts (first byte even) and for the member list (odd).
+    for kind in (0, 1):
+        deliver = [0, 0] * 30
+        write("reconcile", bytes([kind] + deliver + [4 | 128, 1, 1, 0, 3, 0] + deliver))
+        write("reconcile", bytes([kind, 7, 0, 3, 2, 120] + deliver + [5, 0, 6, 0] + deliver))
+
+
 def unix_handshake():
     unix = load("net.json")["unix"]
     m = unix["messages"]
@@ -100,6 +109,9 @@ def unix_handshake():
     # An honest peer with the vectors' key, both sides admitting.
     for flags in (4, 5, 4 | 1 | 8 | 32, 1 | 4 | 32):
         write("unix_handshake", bytes([flags, 0xff, 0xff, 0]) + seed)
+    # The accepting side refuses, and the unsigned status byte is changed to
+    # admitted: that side's answer, so the handshake completes.
+    write("unix_handshake", bytes([1 | 4 | 8, 0, 132, 1]) + seed)
 
 
 def manifest():
@@ -164,6 +176,7 @@ for make in (
     frame,
     datatype,
     membership,
+    reconcile,
     unix_handshake,
     manifest,
     nox_unpack,

@@ -665,7 +665,7 @@ pub struct WorkerBuilder {
     key_file: Option<PathBuf>,
     digest: String,
     seed: Option<Vec<u8>>,
-    listen: Vec<String>,
+    listen: Vec<joining::Listen>,
     advertise: Option<String>,
     node: Option<String>,
     join: Vec<String>,
@@ -730,7 +730,18 @@ impl WorkerBuilder {
     /// free port) or `unix:///run/greeter.sock`. Repeat for several; the
     /// first is the member address. By default, `quic://127.0.0.1:0`.
     pub fn listen(mut self, addr: impl Into<String>) -> Self {
-        self.listen.push(addr.into());
+        self.listen.push(joining::Listen::Addr(addr.into()));
+        self
+    }
+
+    /// Listens with QUIC on `socket`, a UDP socket the program bound
+    /// itself, in turn with the addresses of [`listen`](Self::listen). A
+    /// program that binds port 0 and passes the address on before the
+    /// worker starts, so that other workers can join through it, keeps the
+    /// port from the bind on: another socket can take an address that was
+    /// free a moment ago. Only on the operating system's driver.
+    pub fn listen_socket(mut self, socket: std::net::UdpSocket) -> Self {
+        self.listen.push(joining::Listen::Socket(socket));
         self
     }
 
@@ -1124,9 +1135,10 @@ impl WorkerBuilder {
         let starts = Arc::new(KnownStarts::open(data_dir.as_ref())?);
 
         if self.listen.is_empty() {
-            self.listen.push("quic://127.0.0.1:0".into());
+            self.listen
+                .push(joining::Listen::Addr("quic://127.0.0.1:0".into()));
         }
-        let listeners = joining::listen(&driver, &self.listen).await?;
+        let listeners = joining::listen(&driver, std::mem::take(&mut self.listen)).await?;
         let addr = member_address(&listeners[0].local_addr(), self.advertise.as_deref());
         let member_addr = match addr {
             Ok(addr) => addr,
@@ -1169,6 +1181,7 @@ impl WorkerBuilder {
                 },
                 addrs: std::mem::take(&mut self.join),
                 draw,
+                starts: starts.clone(),
             },
             taken,
             listeners,
@@ -1309,9 +1322,7 @@ impl WorkerBuilder {
         }
         // A start whose recovery a replica here recorded is known, also if
         // the list of starts missed it.
-        for (worker, start) in mesh.state.recoveries() {
-            let _ = starts.hear(worker, start);
-        }
+        mesh.hear_all(mesh.state.recoveries());
         let (stop, stopped) = oneshot::channel();
         let claim = claim.take().expect("claimed by this start");
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());
@@ -1524,13 +1535,30 @@ impl Worker {
     }
 
     /// Whether this worker lost its state (it was a member before this
-    /// start, and has no data directory, or one without its state) and has
-    /// not caught up yet: until then its replicas of keyed state with
+    /// start, and has no data directory, or one without its state) and
+    /// catches up: until it has, its replicas of keyed state with
     /// `linearizable` consistency recover before they answer, and a second
     /// worker of a replica set that loses its state meanwhile exceeds the
-    /// fault bound.
+    /// fault bound. False once it caught up, and once this start ended
+    /// before it did; [`caught_up`](Self::caught_up) tells which.
     pub fn is_catching_up(&self) -> bool {
-        self.mesh().state.is_amnesic()
+        self.mesh().state.is_catching_up()
+    }
+
+    /// Waits until this worker no longer [catches
+    /// up](Self::is_catching_up), and says how that ended.
+    ///
+    /// `true`: it caught up, or it lost nothing and had nothing to catch up
+    /// on; that comes at once.
+    ///
+    /// `false`: this start ended before it caught up. Another worker knows
+    /// a later start of this worker id ([`Event::Superseded`]), or this
+    /// start left or could not store what it recovered. It takes no more
+    /// work and will not catch up. Shut it down and start the worker again
+    /// with its data directory: the next start takes a later incarnation
+    /// and catches up as a worker that lost its state.
+    pub async fn caught_up(&self) -> bool {
+        self.mesh().state.caught_up().await
     }
 
     /// The service it runs.
