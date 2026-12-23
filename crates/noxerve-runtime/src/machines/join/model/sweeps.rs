@@ -83,4 +83,29 @@ fn the_nightly_sweeps_hold() {
     holds(&sweep(&two, 3, false, (0, 1), Rule::Closed, true));
     let alone = [FOUND, WAIT, WAIT, WAIT];
     holds(&sweep(&alone, 2, true, (0, 0), Rule::Closed, true));
+    // Two founders, and a crash of either or of the worker between them,
+    // which comes back or stays down; planted, the rule before giving way.
+    let two = [FOUND, FOUND, WAIT];
+    holds(&sweep(&two, 2, true, (1, 0), Rule::Closed, true));
+    holds(&downs(&two, Rule::Closed));
+    let eager = sweep(&two, 2, true, (1, 0), Rule::Eager, true);
+    assert!(
+        eager.broken.iter().any(|(_, e)| e.contains("founds, and")),
+        "{:?}",
+        eager.broken.first()
+    );
+}
+
+/// Every way to hand out up to two addresses each to `founding`, with
+/// each link cut or not, and one joining worker that crashes and stays
+/// down.
+fn downs(founding: &[Option<Founding>], rule: Rule) -> Swept {
+    let settings: Vec<Setting> = sweep_settings(founding, 2, true, (0, 0), rule, true)
+        .into_iter()
+        .map(|s| Setting { downs: 1, ..s })
+        .collect();
+    run(
+        &settings,
+        &format!("{founding:?}, one crash that stays down, {rule:?}"),
+    )
 }
