@@ -100,27 +100,6 @@ impl Component {
         self.reply(got)
     }
 
-    /// `peer.call-key` of `function` for `key`, or `peer.call-any` without
-    /// a key.
-    pub(crate) async fn call_routed(
-        &mut self,
-        key: Option<&[u8]>,
-        function: &str,
-        args: Vec<Value>,
-    ) -> Result<Value, String> {
-        use bindings::noxerve::platform::peer::Host;
-        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
-        let got = match key {
-            Some(key) => {
-                self.0
-                    .call_key(key.to_vec(), 0, function.into(), args)
-                    .await
-            }
-            None => self.0.call_any(function.into(), args).await,
-        };
-        self.reply(got.unwrap())
-    }
-
     /// `function` with `args` through `peer.call-within`, `call-any-within`
     /// or `call-key-within`, as `to` says, ending `within` nanoseconds from
     /// now.

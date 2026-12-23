@@ -1633,6 +1633,7 @@ impl Mesh {
     /// `peer.call`: calls `function` on worker `target` of this service,
     /// on behalf of `caller` if the call is made for one, as the call
     /// `pedigree` names, until `deadline`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn peer_call(
         self: &Arc<Self>,
         target: WorkerId,

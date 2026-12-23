@@ -178,7 +178,7 @@ impl WorkerState {
         let within = Duration::from_nanos(within);
         if within > MAX_WITHIN {
             return Err(WitError::Invalid(format!(
-                "a deadline {within:?} away is longer than the host takes, {MAX_WITHIN:?}"
+                "a deadline {within:?} away is past the host's limit of a day, {MAX_WITHIN:?}"
             )));
         }
         Ok(within)
