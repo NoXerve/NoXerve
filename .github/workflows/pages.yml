@@ -1,0 +1,59 @@
+# The website: the homepage in site/ and the SDK's rustdoc under sdk/,
+# styled by site/rustdoc.css. Built on every push to master and deployed
+# to GitHub Pages; a dispatch on another branch builds without deploying.
+name: pages
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/noxerve-sdk
+      - name: SDK docs
+        env:
+          RUSTDOCFLAGS: >-
+            -D warnings
+            --extend-css ${{ github.workspace }}/site/rustdoc.css
+            --html-in-header ${{ github.workspace }}/site/rustdoc-head.html
+        run: cargo doc --manifest-path crates/noxerve-sdk/Cargo.toml --no-deps --target wasm32-wasip2
+      - name: Assemble
+        run: |
+          mkdir -p _site
+          cp site/index.html site/noxerve.png site/icon.svg _site/
+          cp -R crates/noxerve-sdk/target/wasm32-wasip2/doc _site/sdk
+          touch _site/.nojekyll
+          test -f _site/sdk/noxerve/index.html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
