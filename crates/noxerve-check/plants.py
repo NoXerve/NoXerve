@@ -31,6 +31,7 @@ REGISTER = REPLICATION + "register.rs"
 MEMBERSHIP = "crates/noxerve-membership/src/"
 VERDICT = MEMBERSHIP + "verdict.rs"
 RUNTIME = "crates/noxerve-runtime/src/"
+PLACEMENT = "crates/noxerve-placement/src/"
 
 
 def on(name):
@@ -342,6 +343,132 @@ PLANTS |= {
     ],
 }
 
+# Relays: a worker tries the paths through links it holds before any it
+# would dial, and one that accepted none of its links lists them all; a
+# mark only demotes a relay, and a list leaves no member out
+# (docs/placement.md, "Relays").
+PLANTS |= {
+    "no-mark": [
+        (
+            PLACEMENT + "relays.rs",
+            ".partition(|&w| !links.no_path(w, to));",
+            f".partition(|&w| {on('no-mark')} || !links.no_path(w, to));",
+        )
+    ],
+    "marks-leave-out": [
+        (
+            PLACEMENT + "relays.rs",
+            "(fresh.into_iter().chain(marked))",
+            f"(fresh.into_iter().chain(marked.into_iter().filter(|_| !{on('marks-leave-out')})))",
+        )
+    ],
+    "via-alone-cuts": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([lists, to_dial, rest]);",
+            f"if {on('via-alone-cuts')} {{ classes.extend([lists, to_dial]); }} else {{ classes.extend([lists, to_dial, rest]); }}",
+        )
+    ],
+    "list-bounds-the-last-relay": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([lists, rest, to_dial]);",
+            f"if {on('list-bounds-the-last-relay')} && links.via(to).len() > VIA_COUNT {{ classes.push(to_dial); }} "
+            "else { classes.extend([lists, rest, to_dial]); }",
+        )
+    ],
+    "lists-a-subset": [
+        (
+            PLACEMENT + "relays.rs",
+            "let most = if accepted {",
+            f"let most = if accepted || {on('lists-a-subset')} {{",
+        )
+    ],
+    "dial-before-held": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([two, three, to_dial]);",
+            f"classes.extend(if {on('dial-before-held')} "
+            "{ [two, to_dial, three] } else { [two, three, to_dial] });",
+        )
+    ],
+}
+
+# Admission: the side that accepts a link says hello only once it has
+# admitted the peer's, directly, through a relay and at a joining worker's
+# door; no hello carries a shared secret; a proof of one is good on its own
+# connection and for its own side only; and only an admitted worker can
+# say that a later start passed this one (docs/protocol.md, section 9.7).
+PLANTS |= {
+    "hello-before-admission": [
+        (
+            RUNTIME + "mesh.rs",
+            "if link.opened {\n            self.greet(&link);",
+            f"if link.opened || {on('hello-before-admission')} {{\n            self.greet(&link);",
+        )
+    ],
+    "raw-secret": [
+        (
+            RUNTIME + "secret.rs",
+            "let message = self.bound(conn, side, prover)?;",
+            f"if {on('raw-secret')} {{ return Ok(self.0.to_vec()); }}\n"
+            "let message = self.bound(conn, side, prover)?;",
+        )
+    ],
+    "replayable-proof": [
+        (
+            RUNTIME + "secret.rs",
+            "let exporter = conn.export(PROOF_LABEL)?;",
+            f"let exporter = if {on('replayable-proof')} {{ [0; 32] }} "
+            "else { conn.export(PROOF_LABEL)? };",
+        )
+    ],
+    "hello-before-admission-door": [
+        (
+            RUNTIME + "joining.rs",
+            "        self.read(link);\n    }\n\n    /// Reads the next frame of a link",
+            f"        self.read(link);\n        if {on('hello-before-admission-door')} {{\n"
+            "            self.greet(link);\n        }\n    }\n\n    /// Reads the next frame of a link",
+        )
+    ],
+    "hello-before-admission-relayed": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "let _ = self.adopt_with(conn, hop.opened, Some(hop));",
+            "let link = self.adopt_with(conn, hop.opened, Some(hop));\n"
+            f"if {on('hello-before-admission-relayed')} {{ self.greet(&link); }}",
+        )
+    ],
+    "superseded-from-anyone": [
+        (
+            RUNTIME + "joining.rs",
+            "RefusedReason::Superseded && from.is_none() =>",
+            f"RefusedReason::Superseded && from.is_none() && !{on('superseded-from-anyone')} =>",
+        )
+    ],
+    "start-gone-from-anyone": [
+        (
+            RUNTIME + "joining.rs",
+            "Frame::StartGone(_) if from.is_none() =>",
+            f"Frame::StartGone(_) if from.is_none() && !{on('start-gone-from-anyone')} =>",
+        )
+    ],
+    "proof-without-side": [
+        (
+            RUNTIME + "secret.rs",
+            "    let side = side.label();",
+            f"    let side: &[u8] = if {on('proof-without-side')} {{ b\"\" }} else {{ side.label() }};",
+        )
+    ],
+    "proof-without-prover": [
+        (
+            RUNTIME + "secret.rs",
+            "    let prover = &prover.0[..];",
+            f"    let prover: &[u8] = if {on('proof-without-prover')} {{ &[] }} else {{ &prover.0[..] }};",
+        )
+    ],
+}
+
 # Depth: a module that only passes a peer call on to the mesh is a layer
 # more on the hot path of a call (docs/foundations.md, "Depth and span"):
 # one in no layer yet, and one of a declared layer, which takes the call
@@ -486,6 +613,13 @@ SIM = (
     "--only joins-starved --summary planted.md; grep -q '{}.*❌' planted.md"
 )
 
+# A run where a plant of relays shows: 1,000 members, of which some accept
+# no links and some are fenced.
+RELAYS = (
+    "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
+    "--nodes 1000 --keys 1000 --only relays --summary planted.md; grep -q '{}.*❌' planted.md"
+)
+
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
@@ -520,8 +654,40 @@ CHECKS = {
     "tests::a_member_not_in_the_group_yet_gives_no_list",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
+    "dial-before-held": RELAYS.format("dials made while a held link that can still lead to the end was untried"),
+    "no-mark": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::a_relay_that_answered_it_has_no_path_comes_last -- --exact",
+    "marks-leave-out": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "mesh::relay::listed::a_relay_whose_path_came_back_is_tried_again -- --exact",
+    "via-alone-cuts": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::a_stale_dialled_flag_still_reaches_the_member_through_a_link_it_leaves_out -- --exact",
+    "list-bounds-the-last-relay": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::the_last_relay_tries_the_members_a_full_list_leaves_out -- --exact",
+    "lists-a-subset": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::a_member_that_accepted_no_link_lists_every_link_it_holds -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_peer_that_is_not_admitted_learns_nothing_of_the_worker -- --exact",
+    "raw-secret": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "the_secret_never_crosses_the_link -- --exact",
+    "replayable-proof": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_proof_replayed_on_another_connection_is_refused -- --exact",
+    "hello-before-admission-door": "! cargo test --release --locked -p noxerve-runtime "
+    "--test proofs a_peer_that_is_not_admitted_learns_nothing_of_a_joining_worker -- --exact",
+    "hello-before-admission-relayed": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "mesh::relay::tests::admission::the_end_of_a_relayed_link_greets_only_a_peer_it_admits "
+    "-- --exact",
+    "superseded-from-anyone": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "only_an_admitted_worker_can_say_that_a_later_start_passed_this_one -- --exact",
+    "start-gone-from-anyone": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "joining::tests::only_an_admitted_worker_can_say_that_a_start_left -- --exact",
+    "proof-without-side": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_proof_sent_back_as_the_other_side_is_refused -- --exact",
+    # The side alone keeps a proof from being sent back, so no reflection
+    # finds this one: the proof's binding to its prover does.
+    "proof-without-prover": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "secret::tests::a_proof_is_bound_to_its_connection_and_its_prover -- --exact",
     # In the dev profile, whose line tables the depth check reads.
     "pass-on-layer": "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
@@ -602,7 +768,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    for crate in (REPLICATION, MEMBERSHIP, RUNTIME):
+    for crate in (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT):
         lib = crate + "lib.rs"
         texts[lib] = (ROOT / lib).read_text() + SWITCH
     for file, text in texts.items():

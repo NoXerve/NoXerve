@@ -179,6 +179,8 @@ A side that refuses its peer this way closes the QUIC connection with applicatio
 
 The admission hook is a filter on peer IDs, and the reference implementation's admits every proven peer. Admission by credential is decided on the peer's hello (section 9.7), and so is which peers take part in membership (section 9.1).
 
+**Exporter.** What a connection **exports** under a label `L` is the TLS 1.3 exporter of RFC 8446, section 7.5, with the label `L`, an empty context and a length of 32 bytes. Both sides derive the same bytes, and nobody else can: they come from the handshake's secrets. A value bound to them, such as the proof of a shared secret (section 9.7), is good on this connection only.
+
 #### 4.2.4 The frame stream
 
 After the QUIC handshake:
@@ -310,6 +312,18 @@ After message 4 with status `0x00`, the socket carries frames in both directions
 
 A receiver that reads a length greater than its maximum (section 3.2) MUST NOT read further frames from the connection and reports an error. The link has no way to tell the peer why.
 
+#### 4.3.6 Exporter
+
+What a Unix-socket connection exports under a label `L` (section 4.2.3) is
+
+```text
+L_X = "noxerve unix link v1: exporter"           (30 bytes)
+
+export(L) = SHA-256(L_X || c || a || C_pub || A_pub || L)
+```
+
+with the challenges and keys of the connection's handshake, the connecting side's first on both sides. The challenges are fresh, so every connection exports other bytes. The link does not encrypt, so a process that reads the socket's traffic also sees them; the threat model trusts such a process (section 11).
+
 ### 4.4 The relayed link
 
 A relayed link connects two workers of a group that cannot open a link of their own: one behind a NAT, one reachable only over a serial or radio link to another worker, a small device that talks only to its hub, or a partition that separates some pairs and not others. It runs through one or two **relays**, workers that hold links to the workers on either side, over a **relayed stream** (section 9.8). It provides reliable, ordered, encrypted and mutually authenticated frames, end to end, as the QUIC link does. The relays carry ciphertext only: they can delay or drop the stream, which ends the link, but they cannot read a frame or change one unnoticed.
@@ -334,7 +348,7 @@ The bytes of the session, TLS records, travel as the `data` of `relay-data` fram
 
 #### 4.4.2 Peer checks and admission
 
-As on the QUIC link (section 4.2.3), an end acts on the peer ID of the other end's certificate only once the TLS handshake has completed, `CertificateVerify` included. Then the opening end MUST close the session unless the proven peer ID is the accepting end's, which it names as its expected peer; the accepting end MUST close the session unless it is the peer ID named as `from` in the stream's `relay-open` frame (section 9.8). Each end then asks its admission hook. An end that refuses the other closes the session without writing the stream header of section 4.4.3. The program's admission decision follows on the hello, inside the session, as on every link (section 9.7): the relays play no part in it.
+As on the QUIC link (section 4.2.3), an end acts on the peer ID of the other end's certificate only once the TLS handshake has completed, `CertificateVerify` included. Then the opening end MUST close the session unless the proven peer ID is the accepting end's, which it names as its expected peer; the accepting end MUST close the session unless it is the peer ID named as `from` in the stream's `relay-open` frame (section 9.8). Each end then asks its admission hook. An end that refuses the other closes the session without writing the stream header of section 4.4.3. The program's admission decision follows on the hello, inside the session, as on every link (section 9.7): the relays play no part in it. The session exports as the QUIC link does (section 4.2.3), from its own TLS handshake; the opening end is the one that opened the link (section 9.1).
 
 #### 4.4.3 The frame stream
 
@@ -1316,11 +1330,11 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Kind | Fields | Sent by |
 |---|---|---|
-| `hello` | `version`, `service`, `digest`, `listen`, `credential`, `detail`, `incarnation` | each side, as its first frame |
+| `hello` | `version`, `service`, `digest`, `listen`, `credential`, `proof`, `detail`, `incarnation` | each side, as its first frame: the side that opened the link first, the other once it has admitted that hello |
 | `join` | `id` (section 9.7) | a newcomer, to the worker it contacts |
 | `joining` | `id`, `reports` (section 9.7) | a worker that is joining itself, to one that asks it |
 | `admitted` | `id`, `worker`, `epoch`, `members`, `seed`, `earlier` (section 9.7) | the worker, admitting the newcomer |
-| `refused` | `id`, `reason`, `message`, `incarnation` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
+| `refused` | `id`, `reason`, `message`, `incarnation` (section 9.7) | a side that refuses a hello or a join, before it closes the link; the only frame a refused peer receives from the side that accepted the link |
 | `watch-start` | `id`, `start` (section 9.7) | a worker in limbo, to a worker at another of its addresses |
 | `start-gone` | `id`, `start`, `later` (section 9.7) | the worker asked, answering a `watch-start` |
 | `membership` | one membership message (section 9.2) | workers of the same group |
@@ -1342,21 +1356,22 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `effect-wait` | `key`, `claim` (section 9.11) | a worker whose attempt waits for an attempt of another worker |
 | `effect-done` | `key`, `claim` (section 9.11) | the claim's worker, once no attempt runs under the claim there |
 
-**Hello.** Each side sends a hello as its first frame, without waiting for the other's. A worker that is still joining is the exception: it sends its hello to a peer that asks to join (section 9.7), before its answer, and on any other link once it runs, so that until then such a link does not open, and it sends another if it goes on as a later start meanwhile. Any other receiver ignores a later hello on the link.
+**Hello.** The side that opened the link (the connecting side of section 4, the opening end of a relayed link) sends its hello as its first frame. The side that accepted the link sends nothing until it has admitted that hello (section 9.7): then its own hello, as its first frame, and if it refuses the peer, only `refused`. So a peer that the accepting side does not admit learns nothing of it from the link but its peer ID, which the handshake proves, and the envelope version, which a refusal for another version names. A worker that is still joining also waits for a peer that it has admitted: it sends its hello to one that asks to join (section 9.7), before its answer, and to one whose watch it answers as a later start, and on any other link once it runs, so that until then such a link does not open, and it sends another if it goes on as a later start meanwhile. Any other receiver ignores a later hello on the link.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 9. It is not the version of this document |
+| `version` | unsigned integer | the envelope version: 10. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
-| `credential` | byte string, optional | what the sender presents for admission (section 9.7), such as an admission credential (section 14.8); absent means empty |
+| `credential` | byte string, optional | the sender's admission credential (section 14.8), bound to its peer ID; absent means empty. It is never a shared secret: a secret is proven, in `proof` |
+| `proof` | byte string, optional | 32 bytes: the proof that the sender holds the group's shared secret, bound to this connection and to the sender (section 9.7); absent means none |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 | `incarnation` | unsigned integer, optional | the sending worker's incarnation (section 2.5); absent for a client |
 
 On receiving a hello with another `version` than its own, the receiver MUST answer with a `refused` frame of reason `denied`, close the link, and take nothing else from that peer: an answer's fields and what they allow, such as which pin an `unpin` ends (section 9.5), hold only between peers of one version. Otherwise it decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hellos of both ends name the same `service` and `digest` and each a `listen` address, and the peer is not the receiver itself. Both ends read the same two hellos, so they agree on it; neither its view nor the other's plays a part. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
-**Opening a link.** The end that opens a link sends nothing but its hello until the other end's hello has come, because what a frame may carry depends on who the peer is (`root`, `mark` and `caller-peer` in section 9.3). Until then the link is not open: no request waits on it but the one that opens it, and a peer that takes the connection and sends no hello counts as one that did not answer. The count is the same as for the connection itself, 300 ticks of the pacer for both in the reference implementation; then the opener closes the connection, and tries the address again only after the ticks any failed attempt costs. An end that accepts a link uses it for nothing before the opener's hello. The exception is a newcomer's join (section 9.7), whose `join` follows its hello at once: it is the same for every peer.
+**Opening a link.** The end that opens a link sends nothing but its hello until the other end's hello has come, because what a frame may carry depends on who the peer is (`root`, `mark` and `caller-peer` in section 9.3). Until then the link is not open: no request waits on it but the one that opens it, and a peer that takes the connection and sends no hello counts as one that did not answer. The opener waits for it until a whole round of membership (section 9.2) passes in which its connection took no frame from it, as for a refused link; then it closes the connection, and tries the address again only after the ticks any failed attempt costs. An end that accepts a link sends nothing before it has admitted the opener's hello, and then its own hello first. The exception is a newcomer's join (section 9.7), whose `join` follows its hello at once: it is the same for every peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -1375,7 +1390,7 @@ Each worker runs one membership state machine (`noxerve-membership`, described i
 
 - The worker id is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
 - The worker address is the address at which other workers reach the worker, in the text form of section 4.1. It is the address the worker advertises, if it advertises one, and otherwise its first listener's address as the listener reports it (with a port of 0 resolved). A worker whose first listener is bound to an unspecified address (`0.0.0.0` or `[::]`) MUST advertise another address, since no peer can dial an unspecified one; the reference implementation refuses to start without one. An advertised address uses the first listener's link, and the worker must be reachable there: it may differ from the bound address because of the unspecified address, a NAT or a published port. The hello's `listen` field carries the same worker address.
-- The membership metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three workers that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, one entry `hold.<name>` for each hold whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5), `node` (the node the worker runs on, as its host names it, when the host says), `start` (the worker's incarnation in decimal, section 2.5), and `health` (`degraded` or `draining`; absent while the worker serves as usual). A reader MUST treat a `health` value it does not know as `degraded`. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update. A change to `via` or `hold.<name>` spreads the same way, but is not reported as an update.
+- The membership metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three workers that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), `via-dialled` (`1` while the worker accepted none of its direct links; absent otherwise; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, one entry `hold.<name>` for each hold whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5), `node` (the node the worker runs on, as its host names it, when the host says), `start` (the worker's incarnation in decimal, section 2.5), and `health` (`degraded` or `draining`; absent while the worker serves as usual). A reader MUST treat a `health` value it does not know as `degraded`, and MUST ignore a key it does not know. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update. A change to `via` or `hold.<name>` spreads the same way, but is not reported as an update.
 
 The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Nack`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`heartbeat`, `seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. Every variant has `heartbeat` first: the sender's round count, an unsigned integer that it raises by one every round. No field carries a time or a duration. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it. [`spec/vectors/membership.json`](../spec/vectors/membership.json) lists sequences of messages and rounds with the verdicts they lead to.
 
@@ -1846,7 +1861,21 @@ This section will define the link between two worker processes on the same node 
 
 ### 9.7 Admission and joining
 
-**Admission.** When a peer's hello arrives, the receiver decides whether the peer may talk to it, from the peer ID the link proved, the hello's `credential` and `detail`, and whether the peer is a worker (its hello has `service` and `listen`) or a client. The decision is the program's. A worker that holds a trust set (section 14.5) checks a non-empty `credential` as an admission credential first (section 14.8) and gives the result to the decision; a program may admit exactly the peers whose admission credential passed, and the reference implementation offers that decision (`admit_credentials`). A refused peer gets
+**Admission.** When a peer's hello arrives, the receiver decides whether the peer may talk to it, from the peer ID the link proved, the hello's `credential`, `proof` and `detail`, and whether the peer is a worker (its hello has `service` and `listen`) or a client. The decision is the program's. A worker that holds a trust set (section 14.5) checks a non-empty `credential` as an admission credential first (section 14.8) and gives the result to the decision; a program may admit exactly the peers whose admission credential passed, and the reference implementation offers that decision (`admit_credentials`). The side that accepted the link sends its own hello only once it has admitted the peer's (section 9.1).
+
+**Shared secret.** A group may admit the holders of a secret it shares with its clients instead, or as well. The secret never crosses a link. A side that holds it proves it in its hello, on every link:
+
+```text
+E     = export("EXPORTER-noxerve hello proof")      (sections 4.2.3, 4.3.6, 4.4.2)
+R     = "dial" (4 bytes) from the side that opened the link, "accept" (6 bytes) from the other
+proof = HMAC-SHA256(secret, E || R || P)             (32 bytes)
+```
+
+where `P` is the sender's own 32-byte peer ID. The receiver computes the proof it expects from the same `E`, the peer's side and the peer ID the link proved, and compares the two in constant time; an absent or other `proof` proves nothing. `E` binds the proof to the connection, so a proof taken from one link is worth nothing on another, even from the same peer key; `R` and `P` bind it to its sender, so a side cannot send the other's proof back as its own, even if both hold one peer key. Whoever receives a proof can test guesses of the secret against it, offline, so the secret MUST be drawn at random, at least 16 bytes (the reference implementation refuses a shorter one). The receiver gives the result to the decision, and the reference implementation offers the decision that admits exactly the peers that proved it (`admit_shared_secret`). A client that holds the secret waits for the worker's hello and goes on only if the worker proves the secret in turn. The opening side's hello goes to whoever answers at the address before that side knows who it is: a client or a newcomer that names the expected peer ID (section 4.2.3) sends it to that worker only.
+
+Example (vector `state.json`, `proof`): the secret of 32 bytes `5a`, `E` of 32 bytes `11`, `R` = `"dial"` and the prover of 32 bytes `22` give the proof in the vector; the hello frame that carries it is among the frames there.
+
+A refused peer gets
 
 ```text
 {"refused": {"id": 0, "reason": "denied", "message": <why>}}
@@ -1869,6 +1898,8 @@ and waits for the first answer for a count of its own ticks (section 9.2), 500 i
 | `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the worker's view; `seed`: the group's placement seed, a byte string (section 6.2); `earlier`: if the worker knew the newcomer's worker id before this start, the last earlier incarnation it has taken in (section 2.5), 0 if it only saw the worker id in a view or a replica set; left out otherwise | the newcomer may join |
 | `joining` | `id`; `reports`: an array of reports, below | the worker is joining itself: it will send `admitted` or close the link once its own join has ended, and another `joining` whenever the reports change |
 | `refused` | `id`; `reason`; `message`: text for people; `incarnation`: with the reason `superseded`, the newest incarnation of the newcomer that the sender knows, absent otherwise | the newcomer may not join through this worker; `denied` ends its join, `superseded` has it start over as a later start, below, and any other reason settles this address |
+
+The worker sends its own hello before `admitted` or `joining`, once it has admitted the newcomer's (section 9.1). The newcomer takes `admitted`, `joining`, a `refused` with `superseded` and `start-gone` only from a worker whose hello it has admitted in turn; from any other they count as no answer, so that whoever answers at an address it joins through can neither move its state aside nor teach it a later start.
 
 The reasons:
 
@@ -1950,15 +1981,23 @@ Credit is counted in bytes per stream, so a stream never waits for another strea
 | `busy` | the receiver passes on as many streams as it allows |
 | `invalid` | `to` or `from` is not 32 bytes |
 
-**Reachability.** A worker learns that it cannot link to a worker when opening a direct link to it fails (section 9.2) or times out. It then reaches that worker through relays, and tries a direct link again only after 30 seconds, when it next needs a link. Each worker lists in its membership metadata, under `via`, up to three workers that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), 3)`, and announces a change at most once a second. This is the only reachability state that travels: a few worker ids per worker, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing.
+**Reachability.** A worker learns that it cannot link to a worker when opening a direct link to it opens no connection (section 9.2), or none in time, also when the attempt it served gave up on it first, whether it wanted the worker as an end or as a relay. A worker that answered and turned the link down is not one it cannot link to. That worker is then **unlinked** for `unlinked-rounds` of the worker's own membership rounds (section 9.2), 30 in the reference implementation, or until a direct link with it opens, whichever side opens it: meanwhile the worker reaches it through relays, and does not dial it as a relay. Each worker lists in its membership metadata, under `via`, up to three workers that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), n)` with `n` the smaller of 3 and the number of those links; a worker that opened every one of those links itself uses 8 for 3, since every path to a worker that accepts no links runs through a link it holds, and announces a change at most once a second. Such a worker, which accepted none of the direct links it holds, also sets the metadata key `via-dialled` to `1`, and drops it in the same announcement that lists a link it accepted: the flag says that only the workers it dialled can reach it, a fact only it knows. Its list then names as many of them as fit, at most 8. Another worker never infers the flag from the length of a list, and reads a worker that sends none as one that accepted a link; workers of earlier versions send none, so a last relay orders the candidates to them as it would without the flag: less precisely, never wrongly. This is the only reachability state that travels: a few worker ids per worker, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing. A worker whose `relay-open` for `d` with `hops` set to `h` a relay refused with `unreachable` marks that relay for `d` over `h` relays: it tries it after every candidate that is not marked, so the next attempt moves on to the next candidates first, and never leaves it out. The mark holds until `d`'s `via` differs from what it was when the mark was made, a link to the relay or to `d` opens, or membership gives its verdict on either; no count of rounds ends it. No other refusal marks a relay, nor does a link that closed or a `relay-open` that got no answer in time.
 
-**Path choice.** The opening end ranks candidate relays for the worker `d` it wants to reach: the workers of its view other than itself and `d`, those that `d` lists in `via` first, each of the two parts ranked by
+**Path choice.** The opening end orders candidate relays for the worker `d` it wants to reach in five classes, leaving out itself, `d` and unlinked workers that it would have to dial ([placement.md, "Relays"](placement.md#relays), which also defines a listed path):
+
+1. the workers that `d` lists in `via` that it holds an open direct link to;
+2. the workers it holds an open direct link to that a listed link joins to a worker `d` lists: one lists the other in `via`;
+3. the other workers it holds an open direct link to;
+4. the other workers that `d` lists;
+5. the rest of its view.
+
+Classes 1 to 3 need no dial and come before every class that does; among them the listed paths come first. Classes 2 and 3 come apart only while the stream may still pass through two relays. For the last relay, the candidates are only the workers it holds a link to and the workers `d` lists, never the rest of its view: class 1; then the workers it holds a link to whose own `via` lists `d`; then its other links; then class 4. If `d` sets `via-dialled`, class 4 comes right after the held workers that list `d` instead, before the relay's other links: by `d`'s word, only the workers it dialled lead to it. A `via` list and its flag are hints, never filters: no worker the relay holds a link to is left out for not being on the list, so a flag that went stale only makes a path come later. Each class is ranked by
 
 ```text
-place(salt, part, service_id || "/relay", u64be(d), len(part))
+place(salt, class, service_id || "/relay", u64be(s) || u64be(d), len(class))
 ```
 
-so that every worker ranks them alike, without messages. It tries up to three candidates in that order, each over its own direct link to the candidate, and sends `relay-open` with `to` and `from` set to the two ends' peer IDs (`to` from `d`'s `peer` metadata, which MUST hash to `d`'s worker id, section 2.4), `hops` set to its hop limit (2 by default), and the time it waits, 5 seconds in the reference implementation, as `deadline-ms`.
+where `s` is the worker that orders them, so that the workers that need a relay to one worker spread over the relays it lists. Marked relays then go last, in the same order. It tries the candidates in that order, each over its own direct link, opening at most three streams and dialing at most six candidates in one attempt, and sends `relay-open` with `to` and `from` set to the two ends' peer IDs (`to` from `d`'s `peer` metadata, which MUST hash to `d`'s worker id, section 2.4), `hops` set to its hop limit (2 by default), and the time it waits, 5 seconds in the reference implementation, as `deadline-ms`. With current records, whenever a listed path to `d` exists, the first stream goes along one.
 
 **At a relay.** A worker that receives `relay-open` for another worker:
 
@@ -1966,7 +2005,7 @@ so that every worker ranks them alike, without messages. It tries up to three ca
 2. refuses with `unreachable` while it is leaving its group, and when `to` names no worker of its view;
 3. refuses with `hop-limit` if `hops` is 0;
 4. refuses with `busy` when it already passes on its maximum of streams (256 in the reference implementation), or of streams that came in on that connection (32), or when the two windows of a new stream would not fit in its total; otherwise it reserves them;
-5. otherwise opens a stream to the worker `to` over a direct link, with `hops - 1` and the time left; if it has none, and `hops - 1` is at least 1, it tries its own candidate relays for `to` (as above, without the sender and `from`) instead;
+5. otherwise opens a stream to the worker `to`, with `hops - 1` and the time left: over a direct link it holds to `to`; else, while `hops - 1` is at least 1, through its own candidate relays for `to` (as above, for a path of `hops - 1` relays, without the sender and `from`), those it holds links to before any it would dial; else over a direct link it dials to `to`, unless `to` is unlinked for it. The end comes last: the stream came because its sender could not link to `to`, which may accept no links;
 6. answers `relay-opened` with its first credit once the next hop did, grants the next hop its first credit, and then passes the bytes of every `relay-data` of either stream on to the other as the other's credit allows, and every `relay-close`; or answers `relay-refused` with the last reason it got.
 
 A stream therefore passes through at most as many relays as the opening end's hop limit. A relay reads only these routing fields and the credit: `data` is the TLS session of section 4.4, which a relay passes on unchanged, though not necessarily cut into the same frames.
@@ -2113,14 +2152,15 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Unix header | `"NXU1"` | the Unix handshake and frames (sections 3, 4.3) |
 | Relay ALPN | `"noxerve-relay/1"` | the session of a relayed link (section 4.4) |
 | Relay stream header | `"NXR1"` | the frames inside that session (sections 3, 4.4.3) |
-| Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) |
+| Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) and the exporter (section 4.3.6) |
+| Proof labels | `"EXPORTER-noxerve hello proof"`, `"dial"`, `"accept"` | the proof of a shared secret in a hello (section 9.7) |
 | Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
 | Platform WIT | `noxerve:platform@0.1.0` | the contract between a hosted service and its host (sections 8.4, 8.5) |
 | Signature file | `"NXS1"` and the label `"noxerve package v1: signature"` | package signatures (section 8.7) |
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 9 in the hello | the frames of section 9 |
+| Envelope | `version` 10 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:
@@ -2139,6 +2179,8 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 
 - The QUIC link authenticates both sides by their peer keys and encrypts every frame. The expected peer ID and the admission hook apply only once TLS has verified the peer's `CertificateVerify` (section 4.2.3), so neither ever acts on a peer ID that was not proven. A peer can open no stream besides the link's own (section 4.2.1).
 - Every worker has an admission decision on the hello of every link (section 9.7); admitting every peer is an explicit choice of the program, never a default.
+- The side that accepts a link tells a peer nothing of itself before it has admitted the peer's hello (section 9.1): a peer it refuses gets only the refusal. The side that opens a link sends its hello to whoever answers at the address; naming the expected peer ID limits it to that peer.
+- No hello carries a shared secret. A secret is proven with an HMAC bound to the connection and to the sender (section 9.7), which another connection, or the other side, cannot reuse. A receiver of a proof can test guesses of the secret offline, so the secret is drawn at random. An admission credential in a hello is bound to the sender's peer ID (section 14.8): whoever receives it reads its claims, but cannot present it from another peer.
 - A relayed link (section 4.4) authenticates both ends to each other and encrypts every frame end to end, whatever links its stream crosses: the relays in between see the routing fields of section 9.8, the sizes and timing of the stream, and ciphertext. A relay can delay or drop a stream, which ends the link; a byte it changes fails the receiver's record check and ends it too. Admission stays with the ends. A worker relays only for admitted workers of its group, towards workers of its view, within a cap on streams.
 - A relay holds at most a window of bytes for each direction of each stream it passes on, and a total for all of them (section 9.8): senders wait for credit, and a sender that sends more than its credit loses the stream. An end likewise holds at most a window it has not read.
 - The Unix-socket link authenticates both sides but does not encrypt. Any process that can reach the socket can attempt a handshake, and a process that can bind the socket path can relay one; both are processes on the node, which the threat model trusts.
@@ -2158,16 +2200,17 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 
 | File | Covers |
 |---|---|
-| `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the parameters of the relayed link's session, the Unix handshake byte by byte, link addresses (sections 2 to 4) |
+| `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the parameters of the relayed link's session, the Unix handshake byte by byte and what it exports, link addresses (sections 2 to 4) |
 | `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_cluster` results, the last under the key `prefer_site` (section 6) |
+| `relays.json` | the order of candidate relays, for the first relay and the last, with and without `via-dialled`, with a marked relay, and with a list that names members outside the view (section 9.8) |
 | `draw.json` | draw keys, draws at every kind of pedigree and label with their indices, two-choices candidates by attempt (sections 6.9 and 6.10) |
 | `select.json` | distances, balls, heights and covers of a declared and a measured cost table; selections at every kind of scope, order and count; sampled decisions; exact sizes (sections 6.11 and 6.12) |
 | `fencing.json` | tag order, stamped writes, freshest reads, quorum validity (section 7) |
 | `effects.json` | effect key and argument hashes, slots and their register keys, root and child request ids, slot values byte for byte (sections 9.3 and 9.11) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
 | `epoch.json` | epoch order, an epoch counter replica's answers and the claims they name, recoveries recorded and answers while recovering (section 7.8) |
-| `state.json` | `hello` frames with an incarnation, `map` entries with their digests, `register`, `epoch`, `effect-wait`, `effect-done`, `invoke`, `watch-start` and `start-gone` frames byte for byte (sections 2.5, 9.1, 9.4, 9.5, 9.7 and 9.11) |
+| `state.json` | `hello` frames with an incarnation and with the proof of a shared secret, the proof for a fixed exporter (section 9.7), `map` entries with their digests, `register`, `epoch`, `effect-wait`, `effect-done`, `invoke`, `watch-start` and `start-gone` frames byte for byte (sections 2.5, 9.1, 9.4, 9.5, 9.7 and 9.11) |
 | `map.json` | `map` entries that name a premise, with their buckets and hashes and the digest of a map that holds them; which of two entries of one key a merge keeps; and the outcomes of writes that name a premise or none, written or superseded (section 9.5) |
 | `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
 | `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |

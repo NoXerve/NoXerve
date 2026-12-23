@@ -167,8 +167,18 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
                 let token = hold.acquire().await;
                 *told.lock().unwrap() = Some(token);
             });
+            // The attempt ends without a majority. A release takes a majority
+            // of the voters, so the first-ranked worker, a voter itself, may
+            // have been cut off before the release reached it: then its own
+            // vote still names the worker that released, and refuses.
             let got = lead(first).try_acquire().await;
-            assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
+            let released = group.worker(1).unwrap().id();
+            let ended = match got {
+                Err(HoldError::NoMajority) => true,
+                Err(HoldError::Refused(Refusal::Held { holder })) => holder == released,
+                _ => false,
+            };
+            assert!(ended, "seed {seed}: {got:?}");
             let other = lead(others[0]).acquire().await.unwrap();
             assert!(acquired.lock().unwrap().is_none());
 

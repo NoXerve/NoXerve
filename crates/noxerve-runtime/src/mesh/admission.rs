@@ -171,6 +171,7 @@ mod tests {
             ),
             peer: mesh.key.peer_id(),
             admit: mesh.admit.clone(),
+            secret: None,
             credentials: None,
             founding: crate::Founding::Wait,
             addrs: vec![addr.clone()],

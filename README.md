@@ -97,18 +97,15 @@ Each node is a machine. Each worker on it is one process: the worker's code on t
 Embedding the runtime library, as a worker with one function:
 
 ```rust
-use noxerve_runtime::{Decision, Functions, Reply, Worker};
+use noxerve_runtime::{Functions, Reply, SharedSecret, Worker};
 
+let secret = SharedSecret::new(std::fs::read("echo.secret")?)?; // 16 random bytes or more
 let worker = Worker::builder("org.example.echo")
     .key_file("echo.key")
     .listen("quic://0.0.0.0:43100")
     .advertise("quic://192.168.1.11:43100") // the address the others dial
     .join("quic://192.168.1.10:43100")    // any worker; leave out to start a group
-    .credential(b"s3cret".to_vec())
-    .admit(|peer| match peer.credential {
-        b"s3cret" => Decision::Allow,
-        _ => Decision::Deny("wrong secret".into()),
-    })
+    .admit_shared_secret(secret)          // peers prove the secret; it never crosses a link
     .functions(Functions::new().add("echo.say", |req| async move {
         Ok(Reply::new(req.arg(0)?.clone()))
     }))

@@ -4,15 +4,16 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 
 | File | Specification | Covers |
 |---|---|---|
-| [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes, stream limits), the parameters of a relayed link's end-to-end session (ALPN, stream header, chunk size), the Unix-socket handshake byte by byte with fixed keys and challenges, a message 2 under a key of small order that a verifier must refuse, link addresses |
+| [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes, stream limits), the parameters of a relayed link's end-to-end session (ALPN, stream header, chunk size), the Unix-socket handshake byte by byte with fixed keys and challenges and what it exports, a message 2 under a key of small order that a verifier must refuse, link addresses |
 | [`datatype.json`](datatype.json) | section 5 | NoxDataType payloads: every kind, nested and repeated callables, map key order, float widths; decoding of non-canonical and invalid inputs; dangling callable indices |
 | [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
+| [`relays.json`](relays.json) | section 9.8 | the order of candidate relays: for the first relay and for the last, with and without `via-dialled`, with a relay that answered it has no path, and with a list that names members outside the view |
 | [`draw.json`](draw.json) | sections 6.9 and 6.10 | draw keys from placement seeds; draws at a call's request id, a worker's loop and a broadcast message, with every label, as values and as indices for `n` from 2 to 16; the two-choices candidates of several attempts of one call |
 | [`select.json`](select.json) | sections 6.11 and 6.12 | the hierarchy of a declared and of a measured cost table (a pair given twice, a missing pair, an unlisted node): distances, balls with their heights, and `cover(k)`; selections by `N(n)`, exact shares and sampled shares, at the root, around a node at a radius or at `cover(k)`, and at a key's home, in the global and the local order; sampled decisions with `h`, `h_p` and `L(h_p)`; the sizes of exact shares |
 | [`fencing.json`](fencing.json) | section 7 | tag order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
 | [`register.json`](register.json) | section 9.5 | a register replica's answers to queries, prepares and stores: promises, rejections, fencing; tags carry the writer's incarnation |
 | [`epoch.json`](epoch.json) | section 7.8 | epoch order; an epoch counter replica's answers to queries, prepares and stores, the claims they name, the recoveries it records and names in its replies, and a replica without its state answering `recovering` |
-| [`state.json`](state.json) | sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11 | a `hello` with its incarnation; `map` entries with Lamport tags and the digest of a map that holds them; `register`, `epoch` and hold frames byte for byte: grant, confirm and release requests, signed replies, the holder's epoch with its certificate, `back`, `take-over` and `proof`, and a local client's `confirm`, its certified answer, and the `voters` a sink pins; `effect-wait` and `effect-done`; `invoke` between two workers of a group, and from a client; `watch-start` and `start-gone` |
+| [`state.json`](state.json) | sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11 | a `hello` with its incarnation, and a client's with the proof of a shared secret; the proof for a fixed exporter; `map` entries with Lamport tags and the digest of a map that holds them; `register`, `epoch` and hold frames byte for byte: grant, confirm and release requests, signed replies, the holder's epoch with its certificate, `back`, `take-over` and `proof`, and a local client's `confirm`, its certified answer, and the `voters` a sink pins; `effect-wait` and `effect-done`; `invoke` between two workers of a group, and from a client; `watch-start` and `start-gone` |
 | [`map.json`](map.json) | section 9.5 | `map` entries that name a premise (the register tag of the value a write was made from): their buckets and hashes, and the digest of a map that holds them; which of two entries of one key a merge keeps; writes that name a premise or none on a replica, with each outcome, written or superseded, and the entries at the end |
 | [`hold.json`](hold.json) | sections 2.1 and 7.5 | a hold's signed statements: voters' Ed25519 keys from fixed seeds and their worker ids, the bytes that name instances, votes and answers with the bytes signed; certificates checked against a voter set, one for every result; proofs that a voter lied; a sink's fence over raises and effects, with an equivocation it refuses |
 | [`blob.json`](blob.json) | sections 7.7 and 9.5 | chunk hashes, manifests and blob ids of fixed blobs; manifests a reader must refuse; `blob` frames byte for byte; how an item is cut into pieces |
@@ -32,13 +33,14 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `net.json` | `crates/noxerve-net/tests/vectors.rs` |
 | `datatype.json` | `crates/noxerve-datatype/tests/vectors.rs` |
 | `placement.json` | `crates/noxerve-placement/tests/vectors.rs` |
+| `relays.json` | `crates/noxerve-placement/tests/relay_vectors.rs` |
 | `draw.json` | `crates/noxerve-placement/tests/draw_vectors.rs` |
 | `select.json` | `crates/noxerve-placement/tests/select_vectors.rs` |
 | `fencing.json` | `crates/noxerve-replication/tests/fencing_vectors.rs` |
 | `effects.json` | `crates/noxerve-replication/tests/effect_vectors.rs` |
 | `register.json` | `crates/noxerve-replication/tests/register_vectors.rs` |
 | `epoch.json` | `crates/noxerve-replication/tests/epoch_vectors.rs` |
-| `state.json` | `crates/noxerve-runtime/tests/state_vectors.rs`; its `invoke` frames also `clients/python/tests/test_vectors.py` |
+| `state.json` | `crates/noxerve-runtime/tests/state_vectors.rs`; its `invoke` frames and its proof also `clients/python/tests/test_vectors.py` |
 | `map.json` | `crates/noxerve-replication/tests/map_vectors.rs` |
 | `hold.json` | `crates/noxerve-replication/tests/hold_vectors.rs`; also `clients/python/tests/test_hold_vectors.py` |
 | `blob.json` | `crates/noxerve-runtime/tests/blob_vectors.rs` |

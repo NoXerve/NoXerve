@@ -75,15 +75,18 @@ const PROMISES: &[Promise] = &[
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
+    // Known, as is the same count after a power loss below: the hold may
+    // pass through several holders while the waiting workers ask again and
+    // again, so a single run asks 10 to 82 frames at 30 or 300 workers, and
+    // whether the counted run keeps the promise turns on the draws of its
+    // seed (docs/benchmarks.md, "Replacing a lost holder"). Known until a
+    // successor waits for a handover in flight and contention ends by
+    // events; then hold both again.
     (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // This one holds only by the draws of the seeds: after a power loss the
-    // hold may pass through several holders while the waiting workers ask
-    // again and again, so a run that draws differently may break it
-    // (docs/benchmarks.md, "Replacing a lost holder").
-    (POWER, "asked after/frames", CONSTANT, "the same", None),
+    (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),

@@ -20,7 +20,7 @@ me = c.call("org.example.jobs", "jobs.whoami")   # the service, the function, th
 c.close()
 ```
 
-`connect_unix` runs the link's handshake (protocol.md, section 4.3) with a peer key: the one in `key_file`, created there if missing, or `key=PeerKey(...)`, or a new key per connection. With `peer=`, the worker must prove that peer ID. `credential=` and `detail=` go in the hello for the worker's admission decision; it raises `Refused` if the worker does not admit this program.
+`connect_unix` runs the link's handshake (protocol.md, section 4.3) with a peer key: the one in `key_file`, created there if missing, or `key=PeerKey(...)`, or a new key per connection. With `peer=`, the worker must prove that peer ID. `credential=` (an admission credential) and `detail=` go in the hello for the worker's admission decision. With `secret=`, the secret the worker's group shares, the hello carries a proof that the program holds it, good on this connection only, and the worker must prove it in turn; the secret itself is never sent. It raises `Refused` if the worker does not admit this program.
 
 A call can present a caller credential (protocol.md, section 14), such as one that NoxIdentity issued: pass `call_credential=` to `connect_unix`, or call `client.present(credential)` (`None` to present none). Its bytes cross the connection once; later calls name it by number. The worker checks it before the function runs, and refuses with `CallFailed` of kind `denied`.
 

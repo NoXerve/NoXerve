@@ -6,12 +6,13 @@
 //! specification with versioning and size limits will replace it.
 //!
 //! Every frame is one CBOR data item: a [`Frame`], in serde's externally
-//! tagged form (`{"call": {...}}`). Each side sends [`Hello`] first. The
+//! tagged form (`{"call": {...}}`). The side that opened the connection
+//! sends [`Hello`] first, the other its own once it has admitted that one. The
 //! kinds of frame share one connection:
 //!
 //! | Frame | Purpose |
 //! |---|---|
-//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential and detail |
+//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential, proof and detail |
 //! | [`Frame::Join`] | a newcomer asks the member it contacted to let it into the group |
 //! | [`Frame::Joining`] | the answer of a worker that is joining itself: wait on this link; what it and the workers it waits for depend on |
 //! | [`Frame::Admitted`] | the member's yes to a [`Frame::Join`]: what the newcomer needs to start |
@@ -47,10 +48,12 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+mod hello;
 mod invoke;
 mod join;
 mod relay;
 
+pub use hello::Hello;
 pub use invoke::{Invoke, Target};
 pub use join::{
     Admitted, Join, Joining, MAX_JOIN_ADDRESSES, MAX_REPORTS, Report, Start, StartGone, WatchStart,
@@ -62,7 +65,7 @@ pub use relay::{
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -141,36 +144,6 @@ pub enum Frame {
     EffectWait(EffectWait),
     /// No attempt runs under the claim on the sender any more.
     EffectDone(EffectDone),
-}
-
-/// Who the sender is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Hello {
-    /// The envelope version, [`VERSION`].
-    pub version: u32,
-    /// The service the sending worker runs; `None` for a client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
-    /// The digest of the sending worker's package (hex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
-    /// The sending worker's listen address, its member address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listen: Option<String>,
-    /// The sending worker's incarnation: names this start of its process
-    /// (protocol.md, section 2.5). Absent for a client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incarnation: Option<u64>,
-    /// What the sender presents for admission, such as a token. Its meaning
-    /// is up to the programs on both sides; the protocol only carries it.
-    /// Links are encrypted and authenticated, so it travels to the peer
-    /// that proved its peer ID and to no one else.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "plain_bytes")]
-    pub credential: Vec<u8>,
-    /// Facts about the sender for people and programs, such as a name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub detail: BTreeMap<String, String>,
 }
 
 /// A refusal, and why.
@@ -1561,6 +1534,10 @@ pub(crate) const META_PEER: &str = "peer";
 /// a worker, at most three, by worker id in decimal, separated by spaces:
 /// the relays others try first when they cannot link to it.
 pub(crate) const META_VIA: &str = "via";
+/// The membership metadata key a worker sets to `1` when it dialled every
+/// direct link it holds: it accepted none, so only the members it dialled,
+/// which its `via` lists as many as fit, can reach it.
+pub(crate) const META_VIA_DIALLED: &str = "via-dialled";
 
 /// A metadata map for membership: the service, the package digest, the
 /// other addresses and the detail.
