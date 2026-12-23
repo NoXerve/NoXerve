@@ -250,7 +250,7 @@ Counted on whole workers in the simulated world, by its own links and disks: the
 
 - a call is a request and its reply;
 - a `register` read is one round trip to a majority of three replicas; a write or a compare-and-set takes two, one to learn the newest value and one to store;
-- a call with an effect key is the call, and a majority once for the claim, before the function runs, and once for the outcome;
+- a call with an effect key is the call, and a majority once for the claim, before the function runs, and once for the outcome, while no rival claims the key. A claim that races a rival is a compare-and-set among rivals, which takes two round trips, as a `register` compare-and-set does ([L21](facts.md#layer-4-state)); the limit of 6 below holds only without one;
 - a `map` write is one copy for each other worker, and the writer waits for none;
 - a hold asks each of its voters twice for a grant and once for a confirm or a handover; a group has five voters, or three if it has three workers;
 - a blob is one copy for each other replica, in pieces of 64 KiB.

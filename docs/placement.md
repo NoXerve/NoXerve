@@ -88,7 +88,7 @@ Without load, the hot key's worker and the slow worker receive more than they ca
 | keyed calls, busiest worker / mean: bounded loads | 1.25 | 1.25 | c = 1.25 |
 | keyed calls placed off their first rank | 65% | 68% | – |
 | calls without a key, busiest worker above the mean: one random choice | 12 | 12 | – |
-| calls without a key, busiest worker above the mean: two choices | 2 | 2 | ln ln n / ln 2 + 2: 4.8 and 5.1 |
+| calls without a key, busiest worker above the mean: two choices | 2 | 3 | ln ln n / ln 2 + 2: 4.8 and 5.1 |
 
 ### Broadcast trees
 
