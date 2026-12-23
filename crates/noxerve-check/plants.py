@@ -467,10 +467,10 @@ PLANTS |= {
     ],
 }
 
-# Depth: a module that only passes a peer call on to the mesh is a layer
+# Depth: a module that only passes a peer call on to the mesh is a module
 # more on the hot path of a call (docs/foundations.md, "Depth and span"):
-# one in no layer yet, and one of a declared layer, which takes the call
-# over the limit.
+# one that the check does not know yet, and one that it knows, which takes
+# the call over the limit.
 PASSES_ON = (
     "\n"
     "pub(crate) mod passes_on {\n"
@@ -507,7 +507,7 @@ def passed_on(module):
 
 
 PLANTS |= {
-    "pass-on-layer": [
+    "pass-on-module": [
         (
             RUNTIME + "callables.rs",
             "use crate::serve::Job;\n",
@@ -516,9 +516,9 @@ PLANTS |= {
         (
             RUNTIME + "host/guest.rs",
             "        let answer = self\n            .mesh\n            .peer_call(\n",
-            f"        let answer = if {on('pass-on-layer')} {{\n"
+            f"        let answer = if {on('pass-on-module')} {{\n"
             "            " + passed_on("callables") +
-            f"        }} else if {on('pass-on-declared-layer')} {{\n"
+            f"        }} else if {on('pass-on-declared-module')} {{\n"
             "            " + passed_on("replicas") +
             "        } else {\n"
             "            self\n            .mesh\n            .peer_call(\n",
@@ -529,7 +529,7 @@ PLANTS |= {
             "                pedigree,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    async fn call_any(",
         ),
     ],
-    "pass-on-declared-layer": [
+    "pass-on-declared-module": [
         (
             RUNTIME + "replicas.rs",
             "use std::time::Duration;\n",
@@ -722,10 +722,10 @@ CHECKS = {
     "proof-without-prover": "! cargo test --release --locked -p noxerve-runtime --lib "
     "secret::tests::a_proof_is_bound_to_its_connection_and_its_prover -- --exact",
     # In the dev profile, whose line tables the depth check reads.
-    "pass-on-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "pass-on-module": "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
-    "| grep 'call: callables.rs:[0-9]* is on the path and in no layer'",
-    "pass-on-declared-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "| grep 'call: callables.rs:[0-9]* is on the path and in no module'",
+    "pass-on-declared-module": "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
     "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
     "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",

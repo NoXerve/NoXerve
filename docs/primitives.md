@@ -15,7 +15,7 @@ Every service primitive and pattern is described the same way:
 - **Limits**: what it does not do, and what it costs.
 - **Laws it asks of you**: what the service must declare, and keep true, to use it.
 - **What the runtime library may do**: the freedoms those laws give, by [principle 2](README.md#design-principles).
-- **Rules it enforces**: the service rules (S1 to S8 in [contract.md](contract.md#the-contract)) that it makes hard or impossible to break.
+- **Rules it enforces**: the service rules (S1 to S10 in [contract.md](contract.md#the-contract)) that it makes hard or impossible to break.
 - **Built from**: the runtime primitives under it.
 - **Today**: what exists.
 

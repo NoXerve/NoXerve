@@ -1,6 +1,6 @@
 # Roadmap
 
-Priorities: build the part that is new (the capability layer) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
+Priorities: build the part that is new (callables that cross nodes as capabilities) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
 
 ## Done
 
@@ -197,6 +197,6 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] Labels in the SDK (M1, M2, M4 to M7): reads labelled with their rung, sinks that accept only values at or above theirs, the three ways up, folds of gathers bounded by their combiners' laws, and a marker for predicates that stay true under merge
 - [ ] Merge reads carried into quorum writes (M8): a quorum or consensus write fed by merge reads carries the writes those reads saw, and is not exposed before they are merged
 - [ ] A CI check that the workspace builds no program of NoXerve's own: only build tools, test harnesses and examples
-- [x] A depth limit on the hot paths: CI counts the layers between a hosted service's call and the frames it causes ([foundations.md](foundations.md#depth-and-span)) and fails above four, or above the depth that `.github/deep-paths.txt` lists
-- [ ] The hot paths in fewer layers, with the SDK restructured: the `register` and `map` paths within four, and the target of three, the SDK, the runtime library's interface and the state machine; and the same limit for the calls of program workers and for the path from an arriving frame to the function it runs
+- [x] A depth limit on the hot paths: CI counts the modules of code between a hosted service's call and the frames it causes ([foundations.md](foundations.md#depth-and-span)) and fails above four, or above the depth that `.github/deep-paths.txt` lists
+- [ ] The hot paths through fewer modules, with the SDK restructured: the `register` and `map` paths within four, and the target of three, the SDK, the runtime library's interface and the state machine; and the same limit for the calls of program workers and for the path from an arriving frame to the function it runs
 - [ ] The checks checked: one module of generic law checks shared by the runtime primitives and the SDK, and planted bugs that each check must catch, such as a combiner declared commutative that is not and an increment declared idempotent
