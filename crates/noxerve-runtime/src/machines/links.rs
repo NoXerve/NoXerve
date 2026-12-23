@@ -31,7 +31,11 @@
 //!   meanwhile, and never waits for this dial. A dial ends on events only:
 //!   a link that opens or fails, membership suspecting the member, or its
 //!   verdict. One that failed is asked again at the next membership round,
-//!   not before. A contender wants at most as many as it has voters.
+//!   not before. A direct link that closes is dialed again at once, once
+//!   in a round: if that link closes too, the member waits for the next
+//!   round, as after a failed dial. So a wanted member is dialed at most
+//!   twice in a round, however often its links open and close. A contender
+//!   wants at most as many as it has voters.
 //!
 //! The rest of the link table moves here next (docs/architecture.md, "The
 //! deterministic core").
@@ -138,6 +142,9 @@ pub(crate) struct LinksMachine {
     dialling: BTreeSet<WorkerId>,
     /// The members whose asked-for dial failed this round.
     barred: BTreeSet<WorkerId>,
+    /// The members dialed again this round because their direct link
+    /// closed.
+    redialed: BTreeSet<WorkerId>,
 }
 
 /// The relays marked for one member.
@@ -204,6 +211,7 @@ impl Machine for LinksMachine {
                 let now = self.rounds;
                 self.direct.retain(|_, &mut at| now - at < UNLINKED_ROUNDS);
                 self.barred.clear();
+                self.redialed.clear();
                 self.link_wanted(out);
             }
             Input::Dial(addr) => match self.failed.get(&addr) {
@@ -274,6 +282,9 @@ impl Machine for LinksMachine {
             }
             Input::DirectClosed(id) => {
                 self.direct_up.remove(&id);
+                if !self.redialed.insert(id) {
+                    self.barred.insert(id);
+                }
                 self.link_wanted(out);
             }
             Input::Suspected(id) => {
@@ -384,7 +395,8 @@ mod tests {
 
     /// A wanted member is dialed once, whatever the rounds, while the dial
     /// is under way or a direct link serves it; once more after a failure
-    /// only at the next round, and at once when its direct link closes.
+    /// only at the next round, and at once when its direct link closes,
+    /// once in a round.
     #[test]
     fn a_voter_is_dialed_once_until_an_event_ends_the_dial() {
         let mut m = LinksMachine::default();
@@ -405,6 +417,15 @@ mod tests {
         m.step(Input::DirectFailed(8, false), &mut Vec::new());
         assert_eq!(run(&mut m, [Input::Dialled(9, false)])[0], []);
         assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(9)]);
+        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], [Output::Link(7)]);
+        // A link that opens and closes again in the same round waits for
+        // the next round: two dials in a round at most.
+        m.step(Input::Dialled(7, true), &mut Vec::new());
+        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
+        m.step(Input::DirectFailed(7, false), &mut Vec::new());
+        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7)]);
+        m.step(Input::Dialled(7, true), &mut Vec::new());
         assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], [Output::Link(7)]);
         // Suspicion ends a dial that hangs; the next round asks again.
         m.step(Input::Suspected(7), &mut Vec::new());
