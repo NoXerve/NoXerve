@@ -1175,7 +1175,6 @@ impl Mesh {
                 view::Output::Gone(id) => {
                     self.leaving.gone.notify_waiters();
                     self.relays.list(id, Vec::new());
-                    self.relays.gates.lock().expect("gates lock").remove(&id);
                     self.step_links(links::Input::Gone(id));
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();

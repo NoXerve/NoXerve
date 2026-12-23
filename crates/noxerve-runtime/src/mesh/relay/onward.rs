@@ -130,6 +130,10 @@ impl Mesh {
         let mut end = Some(held);
         let mut budget = Budget::default();
         loop {
+            // Once the open has ended, no candidate is asked any more.
+            if self.ended(&ends) {
+                break;
+            }
             let next = if let Some(held) =
                 end.take_if(|held| held.is_some() || candidates.peek().is_none())
             {
@@ -161,7 +165,15 @@ impl Mesh {
                 budget.opened += 1;
                 next
             };
+            // A link held already comes at once, even after the end.
+            if self.ended(&ends) {
+                break;
+            }
             let through = ends.and(Some(&next), next.worker);
+            // Nor is a candidate asked that is given up already.
+            if self.ended(&through) {
+                continue;
+            }
             match self.open_stream(&next, &to, &from, hops, &through).await {
                 Ok((next_key, credit)) => {
                     opened = Some((next, next_key, credit));
@@ -224,7 +236,10 @@ impl Mesh {
                         opener: true,
                     }));
                 }
-                refuse(last.0, last.1);
+                // A sender that gave up gets no answer.
+                if !given.is_up() {
+                    refuse(last.0, last.1);
+                }
             }
         }
     }

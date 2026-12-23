@@ -1,7 +1,8 @@
 //! Relayed streams end on events, never after a deadline: a member that
 //! could not be dialled is worth a dial again from the next round of
-//! membership, and a relay that stands still is given up once membership
-//! suspects it.
+//! membership, a relay that stands still is given up once membership
+//! suspects it, an open that ended asks no candidate any more, and callers
+//! to one member share one open.
 
 use super::*;
 use crate::Failure;
@@ -81,7 +82,9 @@ fn a_member_that_could_not_be_dialled_is_dialled_again_from_the_next_round() {
             assert_eq!(who.unwrap(), five, "seed {seed}");
             let relayed = one.mesh().pooled_link(five).unwrap();
             assert!(relayed.via.is_some(), "seed {seed}");
-            assert!(one.mesh().unlinked().contains(&five), "seed {seed}");
+            // The direct dial failed: the event, not the mark, which the
+            // next round may have cleared already.
+            assert!(one.mesh().was_unlinked(five), "seed {seed}");
 
             group.world.heal(1, 5);
             group.rounds_of(1, 1).await;
@@ -125,13 +128,78 @@ fn a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected() {
                 "seed {seed}: {via:?}"
             );
             assert_eq!(link.unwrap().worker, five, "seed {seed}");
-            // No wait for a doubt outlives its open.
-            assert_eq!(one.mesh().relays.doubts.waiting(), 0, "seed {seed}");
             // The relay goes on, and has read what came meanwhile once two
             // of its own rounds are over.
             group.rounds_of(relay, 2).await;
+            // No wait for a doubt outlives its open. Other opens to and
+            // through 1 may still wait until then.
+            assert_eq!(one.mesh().relays.doubts.waiting(), 0, "seed {seed}");
             let streams = group.worker(relay).unwrap().mesh().relay_streams();
             assert_eq!(streams, 0, "seed {seed}: the relay kept a stream given up");
+        });
+    }
+}
+
+/// Machine 1 cannot reach machine 5, and both 5 and the relay 1 tries first
+/// stand still. 1's open waits on that relay until membership suspects the
+/// relay or 5; once it suspects 5, the open has ended, and no worker sends
+/// a `relay-open` for it any more, neither 1 to its other relays nor a
+/// relay to its own candidates. Nor does a worker send one to a candidate
+/// that it has given up already.
+#[test]
+fn an_open_that_ended_asks_no_candidate_any_more() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.five().await;
+            let (one, five) = (group.worker(1).unwrap(), group.worker(5).unwrap().id());
+            group.cut_one_from_five().await;
+            let first = one.mesh().relay_order(five)[0];
+            group.stands_still(group.machine_with(first), millis(20_000));
+            group.stands_still(5, millis(20_000));
+            let link = one.mesh().relay_to(five).await;
+            assert!(link.is_err(), "seed {seed}: {:?}", link.map(|l| l.via));
+            for machine in 1..=4 {
+                let (opens, late) = group.worker(machine).unwrap().mesh().opens();
+                group.befell(&format!("machine {machine}: {opens} opens, {late} late"));
+                assert_eq!(
+                    late, 0,
+                    "seed {seed}: machine {machine} asked after the end"
+                );
+            }
+        });
+    }
+}
+
+/// Machine 1 cannot dial machine 5, and its relays refuse every stream it
+/// opens, at once: its hop limit is 0. Two callers want a link to 5 at the
+/// same time. They share one open: both get its outcome as it ends, and 1
+/// opens no more streams than one open does. Neither waits for the other's
+/// turn, however long the open takes.
+#[test]
+fn callers_to_one_member_share_one_open() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.five().await;
+            let (one, five) = (group.worker(1).unwrap(), group.worker(5).unwrap().id());
+            group.cut_one_from_five().await;
+            one.mesh().set_hops(0);
+            let open = || async {
+                let got = one.mesh().relay_to(five).await;
+                (got.map(|l| l.via), group.world.now())
+            };
+            let ((a, at_a), (b, at_b)) = tokio::join!(open(), open());
+            assert!(a.is_err() && a == b, "seed {seed}: {a:?}, {b:?}");
+            assert_eq!(at_a, at_b, "seed {seed}: one caller waited for the other");
+            let (opens, _) = one.mesh().opens();
+            let one_open = noxerve_placement::relays::RELAY_TRIES as u64;
+            assert!(
+                opens <= one_open,
+                "seed {seed}: {opens} streams for one open"
+            );
         });
     }
 }

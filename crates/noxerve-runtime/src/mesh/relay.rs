@@ -337,9 +337,9 @@ pub(crate) struct Relays {
     next_stream: AtomicU64,
     streams: Mutex<Streams>,
     limits: RelayLimits,
-    /// One relayed open at a time per destination, until membership's
-    /// verdict on it.
-    pub(super) gates: Mutex<BTreeMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
+    /// The relayed open under way to each destination: every caller that
+    /// wants a link to it meanwhile waits for its outcome.
+    pub(super) attempts: Mutex<BTreeMap<WorkerId, attempt::Outcome>>,
     /// The `via` list last announced, whether it names all of this
     /// worker's direct links, and when.
     via: Mutex<(String, bool, Option<u64>)>,
@@ -356,6 +356,8 @@ pub(crate) struct Relays {
     /// to test that relays refuse it.
     #[cfg(test)]
     greedy: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) probes: probes::Probes,
 }
 
 impl Relays {
@@ -364,7 +366,7 @@ impl Relays {
             next_stream: AtomicU64::new(0),
             streams: Mutex::new(Streams::new(limits)),
             limits,
-            gates: Mutex::new(BTreeMap::new()),
+            attempts: Mutex::new(BTreeMap::new()),
             via: Mutex::new((String::new(), false, None)),
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
@@ -373,6 +375,8 @@ impl Relays {
             tamper: AtomicBool::new(false),
             #[cfg(test)]
             greedy: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            probes: probes::Probes::default(),
         }
     }
 
@@ -496,6 +500,10 @@ impl Mesh {
     /// How many relays the streams this worker opens may pass through.
     fn hop_limit(&self) -> u8 {
         #[cfg(test)]
+        if let Some(hops) = *self.relays.probes.hops.lock().expect("hops lock") {
+            return hops;
+        }
+        #[cfg(test)]
         {
             let me = self.key.peer_id();
             let limits = HOP_LIMITS.lock().expect("hop limits lock");
@@ -569,7 +577,7 @@ impl Mesh {
                 Err(u) if u.failure.kind == FailureKind::NotFound => return Err(u.failure),
                 Err(u) => {
                     if u.unreachable {
-                        self.step_links(links::Input::DirectFailed(id, true));
+                        self.unlink(id);
                     }
                     u.failure
                 }
@@ -743,13 +751,20 @@ impl Mesh {
             Some(Ok(link)) => Some(Ok(link)),
             Some(Err(u)) => {
                 if u.unreachable {
-                    self.step_links(links::Input::DirectFailed(relay, true));
+                    self.unlink(relay);
                 }
                 Some(Err(u.failure))
             }
             None if self.ended(ends) => None,
             None => Some(Err(doubted(relay))),
         }
+    }
+
+    /// A direct link to worker `id` failed: it is unlinked.
+    fn unlink(&self, id: WorkerId) {
+        #[cfg(test)]
+        self.relays.probes.unlinked(id);
+        self.step_links(links::Input::DirectFailed(id, true));
     }
 
     /// An open direct link to worker `id`, pooled or not: never a relayed
@@ -812,114 +827,6 @@ impl Mesh {
             .session
             .get_or_init(|| Arc::new(session))
             .clone())
-    }
-
-    /// Opens a relayed link to worker `to`; `direct` is why no direct link
-    /// could be opened.
-    async fn relayed_link(
-        self: &Arc<Self>,
-        to: WorkerId,
-        direct: Failure,
-    ) -> Result<Arc<Link>, Failure> {
-        let Some(peer) = self.member_peer(to) else {
-            return Err(direct);
-        };
-        let gate = self
-            .relays
-            .gates
-            .lock()
-            .expect("gates lock")
-            .entry(to)
-            .or_default()
-            .clone();
-        let _turn = gate.lock().await;
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&to)
-            && !link.is_closed()
-        {
-            return Ok(link.clone());
-        }
-        let session = self.relay_session()?;
-        let hops = self.hop_limit();
-        let me = self.key.peer_id();
-        // Each candidate in turn, until its link or stream closes, or
-        // membership doubts it or the end: no deadline is shared.
-        let ends = Ends {
-            doubts: vec![to],
-            ..Ends::default()
-        };
-        // A relay's answer tells more than a relay that cannot be reached.
-        let (mut answered, mut last) = (None, direct);
-        let mut budget = Budget::default();
-        for c in self.relay_candidates(to, &[], hops) {
-            if !budget.admits(&c) {
-                continue;
-            }
-            let relay = c.worker;
-            let first = match self.relay_link(relay, &ends).await {
-                Some(Ok(link)) => link,
-                Some(Err(f)) => {
-                    last = f;
-                    continue;
-                }
-                None => {
-                    last = doubted(to);
-                    break;
-                }
-            };
-            budget.opened += 1;
-            let through = ends.and(Some(&first), relay);
-            let (key, credit) = match self.open_stream(&first, &peer, &me, hops, &through).await {
-                Ok(opened) => opened,
-                Err((refusal, sent)) => {
-                    if sent {
-                        self.no_path_through(relay, to, hops, &refusal);
-                    }
-                    answered = Some(refusal_failure(refusal, relay));
-                    continue;
-                }
-            };
-            let carrier = self.stream_end(&first, key, credit);
-            let _ = first.post(&Frame::RelayCredit(RelayCredit {
-                stream: key.1,
-                opener: key.2,
-                bytes: self.relays.limits.window as u64,
-            }));
-            let handshake = session.connect(Box::new(carrier), peer);
-            match self.shake(handshake, &through).await {
-                Ok(conn) => {
-                    let hop = Hop {
-                        via: relay,
-                        opened: true,
-                    };
-                    // Pooled at the peer's hello, which ends on events too.
-                    let link = self.adopt_with(conn, hop.opened, Some(hop));
-                    match self.greeted(&link).await {
-                        Ok(()) => return Ok(link),
-                        Err(f) => answered = Some(f),
-                    }
-                }
-                Err(e) => {
-                    answered = Some(Failure::new(
-                        FailureKind::Unavailable,
-                        format!("no session with worker {to} through worker {relay}: {e}"),
-                    ));
-                }
-            }
-        }
-        Err(answered.unwrap_or(last))
-    }
-
-    /// Runs a session's handshake until it is over, or one of `ends` comes
-    /// first: ended before it is over, it ends the stream.
-    async fn shake(
-        &self,
-        handshake: impl Future<Output = Result<Box<dyn Connection>, LinkError>>,
-        ends: &Ends<'_>,
-    ) -> Result<Box<dyn Connection>, LinkError> {
-        match self.unless(ends, handshake).await {
-            Some(result) => result,
-            None => Err(LinkError::Handshake(given_up(ends.given))),
-        }
     }
 
     /// Pools `link` as the link to its member. Of two relayed links
@@ -1027,6 +934,8 @@ impl Mesh {
             from: from.as_bytes().to_vec(),
             hops,
         });
+        #[cfg(test)]
+        self.relays.probes.opened(self.ended(ends));
         let mut opening = Opening {
             mesh: self,
             link,
@@ -1614,12 +1523,13 @@ impl Drop for StreamEnd {
     }
 }
 
+mod attempt;
 mod ends;
 #[cfg(test)]
 mod listed;
 mod onward;
 #[cfg(test)]
-mod probes;
+pub(super) mod probes;
 
 #[cfg(test)]
 // The tests act as programs do: they start tasks and wait on the clock.

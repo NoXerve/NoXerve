@@ -396,8 +396,9 @@ PLANTS |= {
 # that did not answer, are worth a dial again from the next membership
 # round, the member also on news of it; a leaver asks a worker whose link
 # failed again from its next round; a relayed open gives up a worker that
-# membership doubts, and a relay hears its opener give up
-# (docs/protocol.md, sections 9.2, 9.5 and 9.8).
+# membership doubts, and a relay hears its opener give up; an open that
+# ended asks no candidate any more, and callers to one member share one
+# open (docs/protocol.md, sections 9.2, 9.5 and 9.8).
 PLANTS |= {
     "unlinked-past-the-round": [
         (
@@ -442,6 +443,52 @@ PLANTS |= {
             "    pub(crate) fn up(&self) {\n",
             "    pub(crate) fn up(&self) {\n"
             f"        if {on('opener-unheard')} {{ return; }}\n",
+        )
+    ],
+    "asks-after-the-end": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // Once the attempt has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
+            "            // Once the attempt has ended, no candidate is asked any more.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // Once the open has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
+            "            // Once the open has ended, no candidate is asked any more.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // Nor is a relay asked that is given up already.\n            if self.ended(&through) {",
+            "            // Nor is a relay asked that is given up already.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // Nor is a candidate asked that is given up already.\n            if self.ended(&through) {",
+            "            // Nor is a candidate asked that is given up already.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+        ),
+    ],
+    "a-turn-each": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "        let mut outcome = {",
+            f"        if {on('a-turn-each')} {{ return self.relay_attempt(to, peer, direct).await; }}\n"
+            "        let mut outcome = {",
         )
     ],
 }
@@ -781,6 +828,12 @@ CHECKS = {
     "opener-unheard": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected",
+    "asks-after-the-end": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::an_open_that_ended_asks_no_candidate_any_more",
+    "a-turn-each": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::callers_to_one_member_share_one_open",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "
