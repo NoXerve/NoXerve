@@ -127,6 +127,7 @@ impl Task {
                 biased;
                 () = woken => {}
                 Some(heard) = heard.recv() => self.take(mesh, heard),
+                () = self.config.founder.forced() => self.step(mesh, join::Input::Force),
                 Ok(()) = rounds.changed() => self.round(mesh),
             }
         }
@@ -341,7 +342,7 @@ impl Task {
                     let (admitted, by) = self.admitted.remove(&at).expect("the answer");
                     self.entered(mesh, at, admitted, by);
                 }
-                join::Output::Waits(_) => {}
+                join::Output::Waits(on) => self.config.founder.tell(on, Some(&mesh.events)),
                 join::Output::Found => {
                     self.stop();
                     mesh.relist(None);

@@ -50,6 +50,12 @@ impl World {
         self.lock().files.insert(machine, files);
     }
 
+    /// An attempt to open a link to `port` gets no answer, until a worker
+    /// listens there.
+    pub(crate) fn darken(&self, port: u16) {
+        self.lock().dark.insert(port);
+    }
+
     /// From now on, work on a machine's disk takes up to `most`.
     pub(crate) fn slow_disks(&self, most: Duration) {
         self.lock().disk = most;

@@ -18,7 +18,9 @@
 //! only joining starts: then no admission can reach any of them, and none
 //! will. What the worker then does is its [`Founding`]. If a member of a
 //! group can still admit any worker of the set, some report in it names no
-//! starts, and nobody founds.
+//! starts, and nobody founds. Of the workers set to found whose sets meet,
+//! all but one give way, for good, and one whose founding waits says on
+//! what, so that the program may force it ([`Input::Force`]).
 //!
 //! A member that knows a later start of the worker refuses it
 //! (protocol.md, section 2.5). The worker then goes on as a start after
@@ -105,8 +107,8 @@ pub(crate) enum Input {
     /// The worker cannot go on with its start.
     Stopped,
     /// The program has this worker, set to found, start a group whatever
-    /// its founding waits on.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// its founding waits on. If that start founded a group that this
+    /// worker cannot reach, this is a second group, on purpose.
     Force,
     /// The start that admitted this worker is gone, and this worker is not
     /// in the group yet: nobody gives it the group's list. It joins again,
@@ -142,7 +144,9 @@ pub(crate) enum Output {
     /// address.
     Unreachable(Vec<(usize, String)>),
     /// The founding of this worker waits on this start, or on none any
-    /// more: the program may force it ([`Input::Force`]).
+    /// more: until that start answers again, or the program forces it
+    /// ([`Input::Force`]), which forms a second group if that start founded
+    /// one this worker cannot reach.
     Waits(Option<Start>),
 }
 
