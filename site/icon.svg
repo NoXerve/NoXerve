@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="95 59.13 322 322.74" role="img" aria-label="NoXerve"><title>NoXerve</title><defs>
+<linearGradient id="nx-o" gradientUnits="userSpaceOnUse" x1="0" y1="173.5" x2="0" y2="381.87">
+<stop offset="0.0240" stop-color="#FE880D"/><stop offset="0.0624" stop-color="#FE890E"/><stop offset="0.1008" stop-color="#FE8A0F"/><stop offset="0.1392" stop-color="#FE8C10"/><stop offset="0.1776" stop-color="#FE8D11"/><stop offset="0.2160" stop-color="#FD9012"/><stop offset="0.2544" stop-color="#FD9213"/><stop offset="0.2927" stop-color="#FD9314"/><stop offset="0.3311" stop-color="#FD9515"/><stop offset="0.3695" stop-color="#FD9817"/><stop offset="0.4079" stop-color="#FD9A18"/><stop offset="0.4463" stop-color="#FC9C19"/><stop offset="0.4847" stop-color="#FC9F1B"/><stop offset="0.5231" stop-color="#FCA21C"/><stop offset="0.5615" stop-color="#FCA41E"/><stop offset="0.5999" stop-color="#FCA71F"/><stop offset="0.6383" stop-color="#FCA920"/><stop offset="0.6767" stop-color="#FCAB21"/><stop offset="0.7151" stop-color="#FCAE22"/><stop offset="0.7535" stop-color="#FCB024"/><stop offset="0.7919" stop-color="#FCB325"/><stop offset="0.8303" stop-color="#FCB527"/><stop offset="0.8686" stop-color="#FCB627"/><stop offset="0.9070" stop-color="#FCB829"/><stop offset="0.9454" stop-color="#FBBA29"/><stop offset="0.9838" stop-color="#FBBC2B"/><stop offset="0.9886" stop-color="#FBBC2B"/></linearGradient>
+<linearGradient id="nx-d" gradientUnits="userSpaceOnUse" x1="0" y1="297" x2="0" y2="386">
+<stop offset="0" stop-color="#313535"/><stop offset="1" stop-color="#2C3437"/></linearGradient>
+</defs>
+<polygon points="322.71,59.13 417.00,59.13 417.00,269.43 322.71,175.14" fill="#FBC02D"/>
+<polygon points="95.00,171.50 193.96,270.46 193.96,381.87 95.00,381.87" fill="url(#nx-o)"/>
+<polygon points="95.00,283.40 193.47,381.87 95.00,381.87" fill="#FBC02D"/>
+<polygon points="95.00,59.13 208.70,59.13 417.00,267.43 417.00,381.87 303.37,381.87 95.00,173.50" fill="url(#nx-d)"/>
+<g fill="#263238" opacity="0.75">
+<polygon points="207.57,59.13 208.70,59.13 417.00,267.43 417.00,268.56"/>
+<polygon points="95.00,173.50 303.37,381.87 304.50,381.87 95.00,172.37"/></g></svg>

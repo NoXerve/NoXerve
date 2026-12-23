@@ -1,0 +1,74 @@
+/* rustdoc in the homepage's look: white, charcoal ink, Avenir, hairlines. */
+:root[data-theme="light"], :root:not([data-theme]) {
+  --main-background-color: #fff;
+  --main-color: #263238;
+  --sidebar-background-color: #fff;
+  --sidebar-background-color-hover: #f3f4f4;
+  --sidebar-border-color: #e4e6e7;
+  --sidebar-current-link-background-color: #f3f4f4;
+  --code-block-background-color: #f6f7f7;
+  --headings-border-bottom-color: #e4e6e7;
+  --border-color: #e4e6e7;
+  --right-side-color: #9aa0a3;
+  --link-color: #263238;
+  --sidebar-link-color: #263238;
+  --mod-link-color: #263238;
+  --keyword-link-color: #263238;
+  --attribute-link-color: #263238;
+  --search-input-focused-border-color: #263238;
+  --search-tab-button-selected-border-top-color: #263238;
+  --target-background-color: #eef0f1;
+  --target-border-color: #9aa0a3;
+  --stab-background-color: #f3f4f4;
+  --sidebar-resizer-hover: #c9cdcf;
+  --sidebar-resizer-active: #9aa0a3;
+  /* Item kinds and code in the blue greys of the logo's charcoal, no amber. */
+  --type-link-color: #263238;
+  --trait-link-color: #263238;
+  --function-link-color: #263238;
+  --macro-link-color: #263238;
+  --assoc-item-link-color: #263238;
+  --code-highlight-kw-color: #263238;
+  --code-highlight-kw-2-color: #455a64;
+  --code-highlight-lifetime-color: #607d8b;
+  --code-highlight-prelude-color: #455a64;
+  --code-highlight-prelude-val-color: #455a64;
+  --code-highlight-number-color: #546e7a;
+  --code-highlight-string-color: #546e7a;
+  --code-highlight-literal-color: #546e7a;
+  --code-highlight-attribute-color: #78909c;
+  --code-highlight-self-color: #455a64;
+  --code-highlight-macro-color: #455a64;
+  --code-highlight-question-mark-color: #263238;
+  --code-highlight-comment-color: #9aa0a3;
+  --code-highlight-doc-comment-color: #78909c;
+  --src-line-numbers-span-color: #9aa0a3;
+  --src-line-number-highlighted-background-color: #eef0f1;
+  --warning-border-color: #9aa0a3;
+  --codeblock-ignore-color: #c9cdcf;
+  --codeblock-ignore-hover-color: #9aa0a3;
+  --codeblock-error-color: #c9cdcf;
+  --codeblock-error-hover-color: #9aa0a3;
+  --font-family: Avenir, "Avenir Next", "Nunito Sans", "Segoe UI", system-ui, sans-serif;
+}
+body, .sidebar, .mobile-topbar, h1, h2, h3, h4, h5, h6, .search-input, button, summary,
+.sub-heading, .item-table, .rustdoc-breadcrumbs, .stab, .docblock, .docblock-short, .version {
+  font-family: Avenir, "Avenir Next", "Nunito Sans", "Segoe UI", system-ui, sans-serif;
+}
+body { font-weight: 500; -webkit-font-smoothing: antialiased; }
+h1, h2, h3, h4, .sidebar-crate h2 a { font-weight: 800; color: #263238; }
+.main-heading h1 { font-size: 2.1rem; letter-spacing: -0.005em; }
+.docblock p, .docblock li { line-height: 1.6; }
+.sidebar { border-right: 1px solid #e4e6e7; }
+/* Crate header: mark and name left-aligned like the homepage, one line each. */
+.sidebar-crate { display: block; margin: 28px 16px 18px 24px; padding-bottom: 20px; border-bottom: 1px solid #e4e6e7; }
+.sidebar-crate .logo-container { display: block; margin: 0 0 18px; padding: 0; text-align: left; }
+.sidebar-crate .logo-container img { width: 40px; height: 40px; margin: 0; border: 0; }
+.sidebar-crate h2 { margin: 0; }
+.sidebar-crate h2 a { margin: 0; padding: 0; border: 0; font-size: 15px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sidebar-crate h2 a:hover, .sidebar-crate a.logo-container:hover + h2 a { background: none; text-decoration: none; }
+.sidebar-crate h2 a wbr { display: none; }
+.sidebar-crate h2 .version { font-size: 14px; font-weight: 500; color: #9aa0a3; margin-top: 4px; }
+.docblock a:not(.scrape-help):not(.tooltip):hover, .item-table a:hover, .sidebar a:hover { text-decoration: underline; text-decoration-color: #9aa0a3; text-decoration-thickness: 2px; }
+.search-input { border: 1.5px solid #263238; border-radius: 0; }
+#settings-menu > a, #help-button > a, button#toggle-all-docs, #sidebar-button > a { border-radius: 0; }
