@@ -992,12 +992,7 @@ impl Mesh {
     /// A link closed: forget it, and everything it lent or borrowed.
     fn closed(self: &Arc<Self>, link: &Arc<Link>) {
         self.links.lock().expect("links lock").remove(&link.id);
-        {
-            let mut pool = self.pool.lock().expect("pool lock");
-            if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
-                pool.remove(&link.worker);
-            }
-        }
+        self.unpool(link);
         link.shut();
         link.held.close();
         self.drop_watches(link.id);

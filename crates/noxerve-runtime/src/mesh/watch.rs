@@ -119,16 +119,9 @@ impl Mesh {
         self.pool_member(link);
     }
 
-    /// A worker asks on `link` to hear once `watch.start` leaves this
-    /// worker's view.
-    pub(super) fn watch_start(self: &Arc<Self>, link: &Arc<Link>, watch: wire::WatchStart) {
-        if !link.is_member() {
-            let why = "it is not of this worker's group".to_string();
-            return self.refuse(link, watch.id, RefusedReason::Denied, why);
-        }
-        // A link that carries a watch serves no other purpose, as the asker
-        // reads no other frame on it: the link it took the place of at
-        // hello, if still open, serves the worker again.
+    /// Takes `link` out of the pool, if it serves its worker there: the link
+    /// it took the place of at hello, if still open, serves the worker again.
+    pub(super) fn unpool(&self, link: &Arc<Link>) {
         let displaced = link.displaced.lock().expect("displaced lock").take();
         let displaced = displaced
             .and_then(|l| l.upgrade())
@@ -140,7 +133,18 @@ impl Mesh {
                 None => pool.remove(&link.worker),
             };
         }
-        drop(pool);
+    }
+
+    /// A worker asks on `link` to hear once `watch.start` leaves this
+    /// worker's view.
+    pub(super) fn watch_start(self: &Arc<Self>, link: &Arc<Link>, watch: wire::WatchStart) {
+        if !link.is_member() {
+            let why = "it is not of this worker's group".to_string();
+            return self.refuse(link, watch.id, RefusedReason::Denied, why);
+        }
+        // A link that carries a watch serves no other purpose, as the asker
+        // reads no other frame on it.
+        self.unpool(link);
         // The start watched is this one, which runs.
         if watch.start.worker == self.me && watch.start.incarnation == self.incarnation {
             let why = "this worker is that start, and runs".to_string();

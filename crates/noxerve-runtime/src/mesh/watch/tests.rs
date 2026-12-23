@@ -297,3 +297,29 @@ async fn a_link_opened_again_by_the_same_start_serves_it_at_once() {
     assert_eq!(gone(&old.sent), []);
     mesh.leave().await;
 }
+
+/// A link that took the place of another of the same start at hello, and
+/// then closes, gives the place back: the old link serves the worker again,
+/// and no new one has to be opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_closes_gives_back_the_place_it_took_at_hello() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let worker = worker_id(&peer);
+    let serving = || mesh.pool.lock().unwrap().get(&worker).map(|l| l.id);
+    let (_old, _old_tx) = link_from(&mesh, peer, 1);
+    until("the first link serves the worker", || serving().is_some()).await;
+    let first = serving();
+    let (_new, new_tx) = link_from(&mesh, peer, 1);
+    until("the new link serves the worker", || {
+        serving().is_some_and(|id| Some(id) != first)
+    })
+    .await;
+    drop(new_tx);
+    until("the first link serves the worker again", || {
+        serving() == first
+    })
+    .await;
+    mesh.leave().await;
+}
