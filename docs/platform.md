@@ -11,13 +11,13 @@ This document lists what the runtime library needs from the node and the program
 | A task executor | run many calls and timers at once | Any async executor; threads are not required. |
 | Frames to a neighbour | everything between workers | Send and receive bounded byte frames over some link. |
 | Memory | everything | Bounded; no assumption of 64-bit pointers. |
-| Storage | packages, `/data`, replicated state on disk | **Optional.** On a node without storage, workers keep state in memory and rely on their replicas. |
+| Storage | packages, `/data`, replicated state on disk | **Optional** for `map`, `log` and `blob` copies, which recover from their replicas. A worker that votes for a hold needs it, since without a data directory it never votes. So does `register` state that must survive a restart of every replica of its key. |
 
 The design assumes no operating system (the code does, today; see [below](#where-the-code-is-today)).
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
+Every transport is an optional **link driver**: today QUIC, Unix sockets and shared memory, and later TCP, Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
 
 A driver declares what it provides:
 
@@ -37,7 +37,7 @@ flowchart TD
     core["NoXerve runtime library<br/>membership, placement, state, calls"]
     adapt["links layer<br/>adds framing, retries, fragmentation,<br/>encryption only where a driver lacks them"]
     quic["QUIC<br/>reliable, ordered, encrypted"]
-    tcp["TCP<br/>reliable, ordered"]
+    tcp["TCP (planned)<br/>reliable, ordered"]
     shm["shared memory<br/>reliable, ordered, same node"]
     lora["LoRa (later)<br/>small frames, lossy"]
     core --> adapt
@@ -173,7 +173,7 @@ The region holds two single-producer, single-consumer rings, one per direction. 
 
 Each side chooses the capacity of the ring it sends on (2 MiB by default, a power of two between 4 KiB and 1 GiB), and its `max_frame_size` is at most that capacity less 4 bytes, so every frame it agrees to send fits. As on the other links, a larger frame is refused by the sender, and a frame above the receiver's own maximum is refused by the receiver before it reads it.
 
-**Wake-ups.** A side that finds its ring empty (or full, when sending) polls it for up to 50 µs, yielding to the executor between bursts. Then it sets a waiting flag in the region, checks the ring once more, and sleeps reading a socket. The other side checks that flag after each frame it writes or frees, and only when it was set writes one byte to the socket. So frames cost no system call while both sides keep up, and a sleeping side is woken by one byte per batch. There are two doorbells, so that sending and receiving never read each other's bytes: the handshake socket says "a frame is in your ring", and the socket pair says "there is room in your ring". Sockets rather than a futex or an eventfd: they plug into the async executor on Linux and macOS alike, need no thread blocked in the kernel, and tell when the peer is gone.
+**Wake-ups.** A side that finds its ring empty (or full, when sending) spins on it for up to 50 µs, yielding to the executor between bursts. Then it sets a waiting flag in the region, checks the ring once more, and sleeps reading a socket. The other side checks that flag after each frame it writes or frees, and only when it was set writes one byte to the socket. So frames cost no system call while both sides keep up, and a sleeping side is woken by one byte per batch. There are two doorbells, so that sending and receiving never read each other's bytes: the handshake socket says "a frame is in your ring", and the socket pair says "there is room in your ring". Sockets rather than a futex or an eventfd: they plug into the async executor on Linux and macOS alike, need no thread blocked in the kernel, and tell when the peer is gone.
 
 **A peer that dies** closes its sockets, whatever the cause. The sleeping side wakes on end of file: `recv` returns the frames still in the ring, then `Ok(None)`, and a `send` waiting for room fails with `Closed`. `close` shuts down the sending half of the handshake socket, which the peer's `recv` sees the same way.
 
@@ -206,13 +206,11 @@ The runtime library is designed not to assume:
 
 ## How NoXerve ships
 
-**Supported now: on an operating system.** Each worker is an ordinary process on Linux, macOS or Windows. CI runs the tests on all three. One copy of the library and one engine per worker process costs memory; compiled components are cached on disk and shared between processes through the OS page cache.
+**Supported now: on an operating system.** Each worker is an ordinary process on Linux, macOS or Windows. CI runs the tests on all three. What one process per worker costs is in [architecture.md](architecture.md#why-one-worker-per-process).
 
-**Future possibilities, not planned work:**
+**Planned through the hardening list:** a build of the runtime library without an operating system (principle 12; [hardening list](security.md#principles-not-yet-enforced)).
 
-- an appliance OS image that boots straight into a program that embeds the runtime library;
-- a unikernel build;
-- bare-metal and embedded builds.
+**Not planned:** an appliance OS image that boots straight into a program that embeds the runtime library, and a unikernel build.
 
 The node's own kernel handling interrupts, devices and scheduling is fine. So is the operating system's service manager (systemd, launchd) starting a NoXerve service manager's daemon at boot. Both are local to one node, not a center of the network.
 
