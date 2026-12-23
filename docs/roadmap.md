@@ -168,6 +168,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Moving a relayed link back to a direct one once a direct link opens again
 - [ ] Store and forward for workers that are offline: a per-recipient `log` placed by rendezvous, kept until the recipient has taken it, within a declared size
 - [ ] WASI 0.3 streams for yielding data
+- [ ] A merge of two groups that formed apart, such as one that a forced founding started next to another: one view, and the state of both reconciled
 - [ ] Recursive groups, following Astrolabe's zones
 - [ ] Optional OCI publishing of packages
 - [ ] Embedded nodes (see [platform.md](platform.md)); a possibility, not yet designed
