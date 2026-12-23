@@ -649,7 +649,8 @@ CHECKS = {
     "relays::tests::a_stale_dialled_flag_still_reaches_the_member_through_a_link_it_leaves_out -- --exact",
     "list-bounds-the-last-relay": "! cargo test --release --locked -p noxerve-placement --lib "
     "relays::tests::the_last_relay_tries_the_members_a_full_list_leaves_out -- --exact",
-    "lists-a-subset": RELAYS.format("over links they hold .* that 3 attempts miss"),
+    "lists-a-subset": "! cargo test --release --locked -p noxerve-placement --lib "
+    "relays::tests::a_member_that_accepted_no_link_lists_every_link_it_holds -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "

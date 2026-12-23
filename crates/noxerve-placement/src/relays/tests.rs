@@ -332,6 +332,27 @@ fn the_order_that_dials_first_is_found() {
     assert!(broken.contains("Hangs"), "{broken}");
 }
 
+/// A member that accepted none of its links may accept none, so every path
+/// to it runs through a link it holds: it lists them all, up to
+/// [`VIA_ALONE`], and a path through any of them is a listed one. A member
+/// that accepted a link lists [`VIA_COUNT`].
+#[test]
+fn a_member_that_accepted_no_link_lists_every_link_it_holds() {
+    assert_eq!(via_count(VIA_ALONE + 2, false), VIA_ALONE);
+    assert_eq!(via_count(VIA_ALONE + 2, true), VIA_COUNT);
+    // `t` (9) dialled 1 to 8 and accepted no link; `s` (0) links to one of
+    // them.
+    let ends = View::new(0, 1..=8);
+    let k = via_count(ends.members().len(), false);
+    let listed = place(&salt(), &ends, b"via", &9u64.to_be_bytes(), k);
+    for d in 1..=8 {
+        let mut g = Graph::new(10, (1..=8).map(|w| (w, 9)).chain([(0, d)]));
+        g.via.insert(9, listed.clone());
+        g.dialled.insert(9);
+        assert!(g.listed_path(0, 9), "the path through {d} is not listed: {listed:?}");
+    }
+}
+
 /// What a member lists is a hint: a list is cut at [`VIA_ALONE`] and may
 /// be stale. A member that dialled ten lists eight, and says it dialled
 /// every link it holds; when only the ninth and the tenth still link to
