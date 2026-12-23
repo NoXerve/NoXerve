@@ -2600,10 +2600,15 @@ impl HoldCandidate {
     /// Releases the token an idle member kept after an attempt that ended
     /// in a `back`, for a member that knows the holder will not hand it
     /// the hold: one that ranks before it. Does nothing unless idle with
-    /// such a token.
+    /// such a token. The voters where it made way are left out, as they
+    /// keep nothing for it, and its pre-vote waits there.
     pub fn release_kept(&mut self) -> Vec<Output> {
         match (&self.state, self.stray) {
-            (State::Idle, Some(stray)) => self.start_release(stray, None),
+            (State::Idle, Some(stray)) => {
+                let mut out = self.start_release(stray, None);
+                self.release_past_made_way(&mut out);
+                out
+            }
             _ => Vec::new(),
         }
     }

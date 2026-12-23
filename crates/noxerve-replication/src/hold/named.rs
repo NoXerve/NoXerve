@@ -63,6 +63,23 @@ impl HoldCandidate {
         let mut out = self.fail_attempt(false);
         out.retain(|o| !matches!(o, Output::Withdraw(v, _) if at.contains(v)));
         self.open.extend(at.iter().copied());
+        self.release_past_made_way(&mut out);
+        out
+    }
+
+    /// Leaves the voters where this member made way out of the release
+    /// round under way, which `out` begins: each stored nothing for it,
+    /// and counts as one that keeps nothing for it. Taken there, the
+    /// release would end the pre-vote that waits there for this member's
+    /// turn, as a release ends each older attempt of its member, and the
+    /// member would wait for a word that never comes. So also when the
+    /// epoch asked for is kept after the attempt, and released later
+    /// ([`release_kept`](Self::release_kept)).
+    pub(super) fn release_past_made_way(&mut self, out: &mut Vec<Output>) {
+        let at = self.made_way_at.clone();
+        if at.is_empty() {
+            return;
+        }
         if let State::Releasing {
             round,
             successor: None,
@@ -75,7 +92,6 @@ impl HoldCandidate {
             round.yes.extend(at);
             out.extend(self.tally(false));
         }
-        out
     }
 
     /// A pre-vote reply from `voter`, where this member made way: the
