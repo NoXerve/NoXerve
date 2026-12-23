@@ -475,7 +475,7 @@ PLANTS |= {
     ],
     "hello-before-admission-relayed": [
         (
-            RUNTIME + "mesh/relay.rs",
+            RUNTIME + "mesh/relay/onward.rs",
             "let _ = self.adopt_with(conn, hop.opened, Some(hop));",
             "let link = self.adopt_with(conn, hop.opened, Some(hop));\n"
             f"if {on('hello-before-admission-relayed')} {{ self.greet(&link); }}",
