@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Plants the bugs that the simulation bus once found, for CI.
+"""Plants the bugs that the simulation bus once found, and others that a
+test must find, for CI.
 
 Each bug names the test in noxerve-replication that finds it for sure, or
 a check of its own that ends well only if it finds the bug. CI plants the
@@ -32,6 +33,8 @@ MEMBERSHIP = "crates/noxerve-membership/src/"
 VERDICT = MEMBERSHIP + "verdict.rs"
 RUNTIME = "crates/noxerve-runtime/src/"
 PLACEMENT = "crates/noxerve-placement/src/"
+ISOLATION = RUNTIME + "host/isolation.rs"
+TOOL = "crates/cargo-noxerve/src/"
 
 
 def on(name):
@@ -654,6 +657,41 @@ PLANTS |= {
     ],
 }
 
+# The host: compiled code private to its account, one service per
+# process, and coarse clocks for its guests (docs/security.md). The tool: nonces used once (the same).
+PLANTS |= {
+    "shared-cache-dir": [
+        (
+            RUNTIME + "host.rs",
+            "noxerve_net::create_private_dir(dir)?;",
+            f"if {on('shared-cache-dir')} {{ std::fs::create_dir_all(dir)?; }} "
+            "else { noxerve_net::create_private_dir(dir)?; }",
+        )
+    ],
+    "two-services-one-host": [
+        (
+            ISOLATION,
+            "if held != service {",
+            f"if held != service && !{on('two-services-one-host')} {{",
+        )
+    ],
+    "fine-clock": [
+        (
+            ISOLATION,
+            "let nanos = d.as_nanos() / step * step;",
+            f"let nanos = if {on('fine-clock')} {{ d.as_nanos() }} "
+            "else { d.as_nanos() / step * step };",
+        )
+    ],
+    "nonce-reuse": [
+        (
+            TOOL + "used.rs",
+            "let seen = text.lines()",
+            f"let seen = !{on('nonce-reuse')} && text.lines()",
+        )
+    ],
+}
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
@@ -769,6 +807,14 @@ CHECKS = {
     "tests::an_attempt_that_never_went_out_leaves_the_last_one_not_due -- --exact",
     "waits-past-deadline": "! cargo test --release --locked -p noxerve-runtime --lib machines::sim::"
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
+    "shared-cache-dir": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "host::isolation::tests::the_compiled_code_is_this_accounts_alone -- --exact",
+    "two-services-one-host": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "host::isolation::tests::a_host_runs_workers_of_one_service_only -- --exact",
+    "fine-clock": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "host::isolation::tests::a_guest_reads_time_in_steps -- --exact",
+    "nonce-reuse": "! cargo test --release --locked -p cargo-noxerve --test nonces "
+    "nonces_that_come_back_are_refused_after_a_restart -- --exact",
 }
 
 # By name: the test that finds the bug.
@@ -831,9 +877,9 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    for crate in (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT):
-        lib = crate + "lib.rs"
-        texts[lib] = (ROOT / lib).read_text() + SWITCH
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT)
+    for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
+        texts[root] = (ROOT / root).read_text() + SWITCH
     for file, text in texts.items():
         (ROOT / file).write_text(text)
 

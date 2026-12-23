@@ -25,10 +25,12 @@
 //! before it sets up its memory region (see `shm`).
 //!
 //! The link does not encrypt. It relies on the operating system: only
-//! processes on the node can reach the socket, and the socket's directory
-//! should be readable by the worker's account only. A process that can
-//! bind the socket path could relay a handshake; that is a process on the
-//! node, which the threat model trusts (see `docs/security.md`).
+//! processes on the node can reach the socket, and only the worker's
+//! account can connect to it: the socket file has mode `0600` before the
+//! socket listens. Its directory should be the account's alone too. A
+//! process that can bind the socket path could relay a handshake; that is
+//! a process on the node, which the threat model trusts (see
+//! `docs/security.md`).
 //!
 //! # Frames
 //!
@@ -201,7 +203,7 @@ where
     F: Fn(UnixStream, Shaken) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Box<dyn Connection>, LinkError>> + Send + 'static,
 {
-    let listener = UnixListener::bind(&path)?;
+    let listener = bind_private(&path)?;
     let (tx, rx) = mpsc::channel(16);
     let task = tokio::spawn(accept_loop(
         listener,
@@ -217,6 +219,38 @@ where
         incoming: tokio::sync::Mutex::new(rx),
         task,
     }))
+}
+
+/// Binds a listening Unix socket at `path` that only this account can
+/// connect to. The socket file gets mode `0600` between `bind` and
+/// `listen`, so no connection is taken while another account could make
+/// one, whatever the umask.
+fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.bind(&SockAddr::unix(path)?)?;
+    let private = (|| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() || meta.permissions().mode() & 0o777 != 0o600 {
+            let message = format!("{} is not this socket, private", path.display());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                message,
+            ));
+        }
+        socket.listen(1024)?;
+        socket.set_nonblocking(true)
+    })();
+    if let Err(e) = private {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    UnixListener::from_std(std::os::unix::net::UnixListener::from(OwnedFd::from(
+        socket,
+    )))
 }
 
 async fn accept_loop<F, Fut>(

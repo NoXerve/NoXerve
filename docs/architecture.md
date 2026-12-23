@@ -51,6 +51,7 @@ In both cases the runtime library does the same work for the worker: links, admi
 
 - **A crash takes down one worker only.** A fault in wasmtime, in the runtime library or in the platform interfaces serving one worker does not stop any other.
 - **Every worker is a full peer.** It has its own peer key, its own links and its own view, so the distributed protocols treat all workers alike, whether they share a node or not.
+- **A service's secrets stay its own.** Speculative execution can let a guest read its process outside the sandbox, so a process holds one service only: a host refuses a component of a second service (see [security.md](security.md#inside-a-worker-process)).
 
 The cost is memory: one copy of the library and one engine per worker process. Compiled components are cached on disk and mapped from there, so worker processes that run the same service share the compiled code through the operating system's page cache. A host that runs several workers on a node starts a worker process for each.
 

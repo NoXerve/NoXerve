@@ -31,6 +31,7 @@
 //! embed the runtime library, such as a service manager and a shell.
 
 mod threshold;
+mod used;
 
 use clap::{Parser, Subcommand};
 use noxerve_pkg::signing::{
