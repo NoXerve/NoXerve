@@ -53,7 +53,7 @@ on:
         description: "Only these jobs, separated by commas, such as: check, scale. Of fmt, check, msrv, example, scale, scale-nightly, bench"
         default: ""
       os:
-        description: "Only these systems for the check job, separated by commas, such as: ubuntu-latest. Of ubuntu-latest, macos-latest, windows-latest"
+        description: "Only these systems for the check job, separated by commas, such as: ubuntu-latest. Of ubuntu-latest, macos-latest, macos-15-intel, windows-latest"
         default: ""
       packages:
         description: "Only these crates in the lints and tests of the check and msrv jobs, without the end-to-end tests, separated by commas, such as: noxerve-membership"
@@ -95,7 +95,7 @@ jobs:
           set -f
           list() { jq -cn --arg s "$1" '$s | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))'; }
           jobs='["fmt", "check", "msrv", "example", "scale", "scale-nightly", "bench"]'
-          systems='["ubuntu-latest", "macos-latest", "windows-latest"]'
+          systems='["ubuntu-latest", "macos-latest", "macos-15-intel", "windows-latest"]'
           only=$(list "$ONLY"); os=$(list "$OS")
           [ "$only" != "[]" ] || only=$jobs
           [ "$os" != "[]" ] || os=$systems
@@ -181,12 +181,17 @@ jobs:
     needs: pick
     if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'check')) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Intel Mac runners are slower: their first run reached 30 minutes
+    # during the tests, after 7 minutes of clippy.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || 30 }}
     strategy:
       # One OS failing should not hide the others' results.
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.pick.outputs.os || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        # Branches test macOS on Intel runners: GitHub often has no
+        # Apple-silicon runner free for a branch run, and cancels the job
+        # unstarted. Master and the nightly run keep Apple silicon.
+        os: ${{ fromJSON(needs.pick.outputs.os || ((github.ref == 'refs/heads/master' || github.event_name == 'schedule') && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest", "macos-15-intel", "windows-latest"]')) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
