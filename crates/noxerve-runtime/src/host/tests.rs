@@ -64,6 +64,17 @@ pub(crate) struct Component(
     )>,
 );
 
+/// Which worker a component's call with a deadline goes to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Peer<'a> {
+    /// This one: `peer.call-within`.
+    One(WorkerId),
+    /// One the host chooses by load: `peer.call-any-within`.
+    Any,
+    /// The one responsible for this key: `peer.call-key-within`.
+    Key(&'a [u8]),
+}
+
 impl Component {
     pub(crate) fn on(mesh: &Arc<Mesh>, state: &[(&str, StateKind)]) -> Self {
         let mut s = state_on(mesh);
@@ -89,25 +100,44 @@ impl Component {
         self.reply(got)
     }
 
-    /// `peer.call-key` of `function` for `key`, or `peer.call-any` without
-    /// a key.
-    pub(crate) async fn call_routed(
+    /// `function` with `args` through `peer.call-within`, `call-any-within`
+    /// or `call-key-within`, as `to` says, ending `within` nanoseconds from
+    /// now.
+    pub(crate) async fn call_within(
         &mut self,
-        key: Option<&[u8]>,
+        to: Peer<'_>,
         function: &str,
         args: Vec<Value>,
+        within: u64,
     ) -> Result<Value, String> {
         use bindings::noxerve::platform::peer::Host;
         let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
-        let got = match key {
-            Some(key) => {
+        let f = function.to_string();
+        let got = match to {
+            Peer::One(target) => self.0.call_within(target, f, args, within).await,
+            Peer::Any => self.0.call_any_within(f, args, within).await,
+            Peer::Key(key) => {
                 self.0
-                    .call_key(key.to_vec(), 0, function.into(), args)
+                    .call_key_within(key.to_vec(), 0, f, args, within)
                     .await
             }
-            None => self.0.call_any(function.into(), args).await,
         };
         self.reply(got.unwrap())
+    }
+
+    /// `peer.broadcast-within` of `function`, ending `within` nanoseconds
+    /// from now: each other worker's answer.
+    pub(crate) async fn broadcast_within(
+        &mut self,
+        function: &str,
+        args: Vec<Value>,
+        within: u64,
+    ) -> Vec<(WorkerId, Result<Value, String>)> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let got = self.0.broadcast_within(function.into(), args, within).await;
+        let got = got.unwrap().into_iter();
+        got.map(|(w, answer)| (w, self.reply(answer))).collect()
     }
 
     fn store(&mut self, name: &str) -> wasmtime::component::Resource<StoreRef> {

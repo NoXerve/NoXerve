@@ -256,7 +256,9 @@ let refund = functions::billing::REFUND
 
 The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.
 
-Today a hosted component runs one call at a time. A hedge's second copy therefore goes out when the first attempt fails, as one more retry. The host ends each call to another worker by its own deadline of 10 seconds, and the SDK checks a shorter deadline only before each attempt and when the reply arrives, so a call with a deadline of 200 ms may block for 10 seconds. Guarantee G4 therefore does not yet hold for calls from a hosted component. Carrying the deadline into the platform interface, and concurrent calls, are [planned](#planned).
+Each attempt hands the host the time left until the call's deadline, through the `-within` forms of the `peer` calls (`peer.call-within`, `peer.call-any-within`, `peer.call-key-within` and `peer.broadcast-within`), and the host ends the attempt by it, however short or long; the SDK also checks the deadline before each attempt and when the reply arrives. The host takes deadlines up to a day away: a call whose deadline is further away fails with `invalid`, which names that limit, and is not shortened.
+
+In this version a hosted component runs one call at a time. A hedge's second copy therefore goes out when the first attempt fails, as one more retry; sending it while the first runs is [planned](#planned).
 
 ### Task groups and gathers
 
@@ -475,7 +477,7 @@ Exclusive effects need a hold's token ([Holds](#holds)), whose epoch a fenced si
 
 ## Planned
 
-- **Deadlines in the platform interface.** `peer.call`, `peer.broadcast`, callable invocations and `dynamic` calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
+- **Deadlines for callables and kernel calls.** Callable invocations and `dynamic` calls will carry the caller's deadline to the host, as the `peer` calls do; today the host gives each its own deadline of 10 seconds.
 - **Concurrent calls.** An asynchronous platform interface, so that the calls of a task group run at once, a hedge's second copy goes out while the first is running, and an error in one call of a task group cancels the others.
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.

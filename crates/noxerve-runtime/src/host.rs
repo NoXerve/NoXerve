@@ -49,6 +49,8 @@ mod holds;
 mod isolation;
 mod kernel;
 
+#[cfg(test)]
+pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
 pub use kernel::SessionRef;
