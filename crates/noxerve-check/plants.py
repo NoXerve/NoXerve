@@ -81,6 +81,7 @@ MODELS = {
     "tells-a-holder-once": "waits_model",
     "keeps-a-way-made-when-granted": "hold_model",
     "makes-way-where-withdrawn": "waits_model",
+    "releases-kept-where-made-way": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
 }
@@ -705,6 +706,7 @@ TESTS = {
     "stores-a-refused-release": "hold::tests::told::a_voter_that_names_a_member_grants_only_that_one",
     "makes-way-where-withdrawn": "hold::tests::told::a_candidate_makes_no_way_at_a_voter_that_spoke_again",
     "keeps-a-way-made-when-granted": "hold::tests::told::a_candidate_granted_despite_a_naming_does_not_make_way",
+    "releases-kept-where-made-way": "hold::tests::told::a_kept_epoch_is_released_past_the_voters_where_its_member_made_way",
     "releases-where-refused-named": "hold::tests::told::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
     "tells-a-holder-again-never": "hold::tests::a_candidate_tells_a_holder_again_when_a_voter_keeps_an_epoch_it_let_go",
     "tells-a-holder-once": "hold::tests::told::a_waiter_hears_of_a_holder_again_under_each_epoch",

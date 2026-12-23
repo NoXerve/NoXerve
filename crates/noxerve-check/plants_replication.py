@@ -469,6 +469,16 @@ PLANTS = {
             f"        if !{on('keeps-a-way-made-when-granted')} {{\n            self.made_way_at.clear();\n        }}\n        self.state = State::Holding {{",
         )
     ],
+    "releases-kept-where-made-way": [
+        (
+            HOLD,
+            "                let mut out = self.start_release(stray, None);\n                self.release_past_made_way(&mut out);",
+            "                let mut out = self.start_release(stray, None);\n"
+            f"                if !{on('releases-kept-where-made-way')} {{\n"
+            "                    self.release_past_made_way(&mut out);\n"
+            "                }",
+        )
+    ],
     "releases-where-refused-named": [
         (
             NAMED,

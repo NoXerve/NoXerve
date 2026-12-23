@@ -62,6 +62,10 @@ impl WaitsModel {
                 |_, w: &World| w.waits_kept(),
             ),
             Property::always(
+                "a candidate waits for the word of a voter where it made way only while the voter keeps its pre-vote or that word is on its way",
+                |_, w: &World| w.made_way_kept(),
+            ),
+            Property::always(
                 "a waiter that ranks before a voter's holder heard last that it holds there",
                 |_, w: &World| w.waiters_told(),
             ),
@@ -106,6 +110,10 @@ impl WaitsModel {
             Property::sometimes(
                 "a waiting candidate makes way for a better-ranked claim",
                 |_, w: &World| w.made_way != 0,
+            ),
+            Property::sometimes(
+                "a candidate releases a kept epoch while it waits where it made way",
+                |_, w: &World| w.released_past_way,
             ),
             Property::sometimes("20 and 30 make way for each other", |_, w: &World| {
                 // 20 for 30, and 30 for 20.
@@ -154,6 +162,28 @@ impl World {
                 self.voters[i].kept_round(c) == Some(round)
                     || on_its_way
                     || !matches!(self.said.get(&(v, c)), Some(&(r, refusal)) if r == round && super::makes_wait(c, refusal))
+            })
+        })
+    }
+
+    /// The made-way law: a candidate that made way at voter `v` starts no
+    /// attempt until `v` says more of its pre-vote, so `v` keeps that
+    /// pre-vote, waiting or named, or its word is on its way to the
+    /// candidate, or the close of the link that took it is yet to come to
+    /// `v`. A release that ended the pre-vote there would leave the
+    /// candidate waiting for a word that never comes.
+    pub fn made_way_kept(&self) -> bool {
+        (CANDIDATES.iter().zip(&self.candidates)).all(|(&c, cand)| {
+            cand.made_way_at().iter().all(|&v| {
+                let Some(i) = VOTERS.iter().position(|&x| x == v) else {
+                    return true;
+                };
+                let word = self.links.get(&(v, c)).is_some_and(|queue| {
+                    queue.iter().any(|m| matches!(m, Msg::Reply(r) if matches!(r.reply, HoldReply::PreVote { .. })))
+                });
+                self.voters[i].kept_round(c).is_some()
+                    || word
+                    || self.closes.iter().any(|&(a, b, _)| a == c && b == v)
             })
         })
     }
