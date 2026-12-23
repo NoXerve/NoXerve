@@ -31,6 +31,7 @@ const DEEP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/deep-path
 /// What a component asks of the host on a hot path.
 #[derive(Clone, Copy)]
 enum Op {
+    Call,
     CallKey,
     CallAny,
     RegisterRead,
@@ -42,8 +43,11 @@ enum Op {
 /// The hot paths: each with its name, and the modules that the service
 /// crosses before the host. A service calls the SDK's `Function`s and
 /// `State`, which wrap the bindings, and a hold's binding itself; the WIT
-/// boundary is one module.
+/// boundary is one module. `call` is a call sent straight to each other
+/// worker, as `peer.broadcast-within` sends it: since no call names one
+/// worker, it is the path a call to a named worker took.
 const PATHS: &[(&str, &[&str], Op)] = &[
+    ("call", &["sdk", "wit"], Op::Call),
     ("call-key", &["sdk", "wit"], Op::CallKey),
     ("call-any", &["sdk", "wit"], Op::CallAny),
     ("register-read", &["sdk", "wit"], Op::RegisterRead),
@@ -55,20 +59,27 @@ const PATHS: &[(&str, &[&str], Op)] = &[
 /// Runs `op` as the component `c` on worker 1. Calls give their deadline,
 /// as the SDK's do.
 async fn run(c: &mut Component, op: Op) -> Result<(), String> {
+    let ten_seconds = 10_000_000_000;
+    if let Op::Call = op {
+        let all = c.broadcast_within("w.where", vec![], ten_seconds).await;
+        return match all.into_iter().find_map(|(_, got)| got.err()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+    }
     let to = match op {
         Op::CallKey => Some(Peer::Key(b"k")),
         Op::CallAny => Some(Peer::Any),
         _ => None,
     };
     if let Some(to) = to {
-        let ten_seconds = 10_000_000_000;
         return c
             .call_within(to, "w.where", vec![], ten_seconds)
             .await
             .map(drop);
     }
     match op {
-        Op::CallKey | Op::CallAny => unreachable!("sent above"),
+        Op::Call | Op::CallKey | Op::CallAny => unreachable!("sent above"),
         Op::RegisterRead => c.get("sum", b"n").await.map(drop),
         Op::RegisterWrite => c.put("sum", b"n", &Value::Int(2)).await,
         Op::MapWrite => c.put("notes", b"depth", &Value::Int(1)).await,
