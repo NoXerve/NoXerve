@@ -1634,8 +1634,8 @@ impl Worker {
         self.mesh().takes_writes()?;
         let handles = callables.into_iter().map(|c| c.0).collect();
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
+        let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
         let answer = if worker == self.id() {
-            let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
             self.mesh()
                 .call_local(
                     function.to_string(),
@@ -1650,7 +1650,7 @@ impl Worker {
                 .await
         } else {
             self.mesh()
-                .peer_call(worker, function, args, handles, None, pedigree)
+                .peer_call(worker, function, args, handles, None, pedigree, deadline)
                 .await
         };
         answer.map(Reply::from_answer)
@@ -1730,7 +1730,7 @@ impl Worker {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
         self.mesh()
-            .broadcast(function, args, handles, None, pedigree)
+            .broadcast(function, args, handles, None, pedigree, CALL_DEADLINE)
             .await
             .into_iter()
             .map(|(w, a)| (w, a.map(Reply::from_answer)))

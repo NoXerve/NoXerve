@@ -142,7 +142,7 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 
 | Gap | What can go wrong today | Task |
 |---|---|---|
-| Timers still bound some waits outside the state machines: link dials, the first answer to a join (5 seconds), the deadline a call carries on the wire, `drain(grace)`, and the host's 10 seconds for a component's calls | A pause or a slow clock ends such a wait early or late. None of them decides an epoch, a tag or a verdict; each can fail an operation that would have succeeded | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, calls; Hardening: the deterministic core |
+| Timers still bound some waits outside the state machines: link dials, the first answer to a join (5 seconds), the deadline a call carries on the wire, `drain(grace)`, and the deadline of a component's call, its own or the host's 10 seconds for a call that gives none | A pause or a slow clock ends such a wait early or late. None of them decides an epoch, a tag or a verdict; each can fail an operation that would have succeeded | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, calls; Hardening: the deterministic core |
 | Operations that wait for a contended key ask again at intervals | A wait ends up to one interval later than it could, and a wait in which nothing changes still costs messages | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, calls; Hardening: the deterministic core |
 | `blob` collection waits a grace period counted in ticks | Whether a blob that no pinner pins on a worker is still there depends on how many ticks passed, not on any count of pins or reads | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, blob collection by pin version |
 

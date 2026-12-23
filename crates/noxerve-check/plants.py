@@ -474,8 +474,9 @@ PASSES_ON = (
     "        handles: Vec<crate::callables::Handle>,\n"
     "        caller: Option<&crate::credentials::Caller>,\n"
     "        pedigree: crate::pedigree::Pedigree,\n"
+    "        deadline: crate::driver::Deadline,\n"
     "    ) -> crate::mesh::Answer {\n"
-    "        mesh.peer_call(target, function, args, handles, caller, pedigree).await\n"
+    "        mesh.peer_call(target, function, args, handles, caller, pedigree, deadline).await\n"
     "    }\n"
     "}\n"
 )
@@ -491,6 +492,7 @@ def passed_on(module):
         "                handles,\n"
         "                self.caller.as_deref(),\n"
         "                pedigree,\n"
+        "                deadline,\n"
         "            )\n"
         "            .await\n"
     )
@@ -515,8 +517,8 @@ PLANTS |= {
         ),
         (
             RUNTIME + "host/guest.rs",
-            "                pedigree,\n            )\n            .await;\n        self.answer(answer)\n    }\n\n    async fn call_any(",
-            "                pedigree,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    async fn call_any(",
+            "                pedigree,\n                deadline,\n            )\n            .await;\n        self.answer(answer)\n    }\n\n    /// `peer.broadcast`",
+            "                pedigree,\n                deadline,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    /// `peer.broadcast`",
         ),
     ],
     "pass-on-declared-layer": [
@@ -589,6 +591,19 @@ PLANTS |= {
             RUNTIME + "machines/calls.rs",
             "route.open.is_empty() && now >= route.deadline",
             f"route.open.is_empty() && now >= route.deadline && !{on('waits-past-deadline')}",
+        ),
+    ],
+}
+
+# A component's calls to other workers end by the deadline it gives, not
+# by the host's own.
+PLANTS |= {
+    "ignores-call-deadline": [
+        (
+            RUNTIME + "host/guest.rs",
+            "let within = Duration::from_nanos(within);",
+            f"let within = if {on('ignores-call-deadline')} {{ CALL_DEADLINE }} "
+            "else { Duration::from_nanos(within) };",
         ),
     ],
 }
@@ -690,6 +705,9 @@ CHECKS = {
     "tests::the_last_attempt_takes_news_from_when_it_became_due -- --exact",
     "due-after-unsent": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
     "tests::an_attempt_that_never_went_out_leaves_the_last_one_not_due -- --exact",
+    "ignores-call-deadline": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::deadlines::a_component_call_ends_by_the_deadline_the_component_gives",
     "waits-past-deadline": "! cargo test --release --locked -p noxerve-runtime --lib machines::sim::"
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
 }

@@ -46,6 +46,8 @@ mod guest;
 mod holds;
 mod kernel;
 
+#[cfg(test)]
+pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use kernel::SessionRef;
 
