@@ -62,8 +62,7 @@ const fn relinks(n: usize) -> u32 {
 const RELINKS: &str = "back from a cut, a contender links directly to each of its v voters once, so that each sees a path from it; it waits for none of these links: v";
 const ONE_OTHER: &str = "a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it";
 const AFTER: &str = "once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers";
-const DRAWN: &str = "in some draws the next and a voter compete for the hold, and attempts are measured, not bounded: over seeds 1 to 6 with two draws each, a power loss asks a median of 12.5 frames at 300 workers and 10 at 1,000, and a mean of 25.3 and 17.1, and once the loss is known a median of 5 and 3.5, and a mean of 9.67 and 8.08; until the nightly states these rows over seeds";
-const RACED: &str = "the successor, whose pre-vote waits at the voters, is answered when they vote for its handover, and asks for that epoch itself while the take-over is on its way";
+const DRAWN: &str = "in some draws the next and a voter compete for the hold, and attempts are measured, not bounded: over seeds 1 to 6 with two draws each, a power loss asks a median of 12.5 frames at 300 workers and 10 at 1,000, and a mean of 25.3 and 17.1, and once the loss is known a median of 5 and 3.5, and a mean of 9.67 and 8.08; over seeds 1 to 3, a crash asks a median of 23.8 frames at 300 workers, and a mean of 20.2; until the nightly states these rows over seeds";
 // Before stage B of #126 a lost holder was replaced out of order in 0.33 to
 // 1.0 of the draws (crash and power loss, 30 to 1,000 workers); this one
 // draw is what is left.
@@ -103,7 +102,7 @@ const PROMISES: &[Promise] = &[
     ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", None),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
-    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
+    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(DRAWN)),
     (CRASH, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
     (CRASH, "asked after/frames", AtMostFrom(asked_after(5), 5), AFTER, None),
     (CRASH, "asked until known by one other/frames", AtMostUpTo(one_other(3), 4), ONE_OTHER, None),
@@ -119,7 +118,7 @@ const PROMISES: &[Promise] = &[
     (CUT, "links to voters once back", AtMostUpTo(relinks(3), 4), RELINKS, None),
     (CUT, "links to voters once back", AtMostFrom(relinks(5), 5), RELINKS, None),
     (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)", None),
-    (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(RACED)),
+    (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
     ("blob, put of 4 KiB", "frames", AtMost(12), "each of three replicas is pinned, says so, asks once for the item and gets it", Some(ASKS)),
