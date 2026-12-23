@@ -64,6 +64,16 @@ pub(crate) struct Component(
     )>,
 );
 
+/// Which worker a component's call with a deadline goes to. None names
+/// a worker (rule G1).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Peer<'a> {
+    /// One the host chooses by load: `peer.call-any-within`.
+    Any,
+    /// The one responsible for this key: `peer.call-key-within`.
+    Key(&'a [u8]),
+}
+
 impl Component {
     pub(crate) fn on(mesh: &Arc<Mesh>, state: &[(&str, StateKind)]) -> Self {
         let mut s = state_on(mesh);
@@ -76,25 +86,55 @@ impl Component {
         Ok(self.0.take(payload).unwrap().unwrap().0)
     }
 
-    /// `peer.call-key` of `function` for `key`, or `peer.call-any` without
-    /// a key.
-    pub(crate) async fn call_routed(
+    /// `peer.call-any` of `function`, ending by the host's own deadline.
+    pub(crate) async fn call_any(
         &mut self,
-        key: Option<&[u8]>,
         function: &str,
         args: Vec<Value>,
     ) -> Result<Value, String> {
         use bindings::noxerve::platform::peer::Host;
         let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
-        let got = match key {
-            Some(key) => {
+        let got = self.0.call_any(function.into(), args).await.unwrap();
+        self.reply(got)
+    }
+
+    /// `function` with `args` through `peer.call-any-within` or
+    /// `call-key-within`, as `to` says, ending `within` nanoseconds from
+    /// now.
+    pub(crate) async fn call_within(
+        &mut self,
+        to: Peer<'_>,
+        function: &str,
+        args: Vec<Value>,
+        within: u64,
+    ) -> Result<Value, String> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let f = function.to_string();
+        let got = match to {
+            Peer::Any => self.0.call_any_within(f, args, within).await,
+            Peer::Key(key) => {
                 self.0
-                    .call_key(key.to_vec(), 0, function.into(), args)
+                    .call_key_within(key.to_vec(), 0, f, args, within)
                     .await
             }
-            None => self.0.call_any(function.into(), args).await,
         };
         self.reply(got.unwrap())
+    }
+
+    /// `peer.broadcast-within` of `function`, ending `within` nanoseconds
+    /// from now: each other worker's answer.
+    pub(crate) async fn broadcast_within(
+        &mut self,
+        function: &str,
+        args: Vec<Value>,
+        within: u64,
+    ) -> Vec<(WorkerId, Result<Value, String>)> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let got = self.0.broadcast_within(function.into(), args, within).await;
+        let got = got.unwrap().into_iter();
+        got.map(|(w, answer)| (w, self.reply(answer))).collect()
     }
 
     fn store(&mut self, name: &str) -> wasmtime::component::Resource<StoreRef> {
@@ -292,12 +332,15 @@ async fn a_component_cannot_call_its_own_worker() {
     let dir = tempfile::tempdir().unwrap();
     let w = hello(dir.path()).await;
     let mut c = Component::on(w.mesh(), &[]);
-    for key in [None, Some(&b"ada"[..])] {
+    for to in [Peer::Any, Peer::Key(b"ada")] {
         let hi = vec![Value::Text("hi".into())];
-        let err = c.call_routed(key, "greet.echo", hi).await.unwrap_err();
+        let err = c
+            .call_within(to, "greet.echo", hi, 10_000_000_000)
+            .await
+            .unwrap_err();
         assert!(
             err.starts_with("Error::Invalid(") && err.contains("its own functions directly"),
-            "{err}"
+            "{to:?}: {err}"
         );
     }
 }
@@ -776,6 +819,7 @@ fn the_user_world_names_no_worker() {
         ("group.my-id", "this worker's id, for logs and status"),
         ("group.peers", "the view, for logs and status"),
         ("peer.broadcast", "which worker gave each reply"),
+        ("peer.broadcast-within", "which worker gave each reply"),
         (
             "hold.[method]token.holder",
             "the holder a certificate names, which a sink checks",

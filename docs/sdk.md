@@ -4,7 +4,7 @@ The `noxerve-sdk` crate is what a service written in Rust builds on. Services im
 
 This SDK is for services shipped as WebAssembly packages. A program written in Rust can also be a worker itself, a program worker, with no WebAssembly: it embeds the runtime library and registers its functions directly. See [architecture.md](architecture.md#the-runtime-library).
 
-A service author writes three things: the service's API, as a WIT interface; the law of each exported function, in the manifest; and plain Rust that implements the API. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that follow the [service rules](contract.md#the-contract) by construction: code that would break a rule does not compile.
+A service author writes three things: the service's API, as a WIT interface; the law of each exported function, in the manifest; and plain Rust that implements the API. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that help a service follow the [service rules](contract.md#the-contract); it refuses at compile time the code listed in [What does not compile](#what-does-not-compile).
 
 ## A complete service
 
@@ -126,7 +126,7 @@ The macro lives in `noxerve-sdk-macros`, because procedural macros need a crate 
 
 ## Declaring laws
 
-Every function a service exports states what running it twice does. That is its **law**, one of three:
+Every function a service exports states what running it twice does. That is its **law**, one of `read-only`, `idempotent` or `once`, with or without an effect key.
 
 | Law | Means | What the runtime library may do |
 |---|---|---|
@@ -249,7 +249,7 @@ let refund = functions::billing::REFUND
 | `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn for the call and the attempt, by calls in flight and latency; the host goes on to others as for a call with a key; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
 | `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#task-groups-and-gathers) |
 | `.within(duration)`, `.by(deadline)` | the deadline; `send` exists only after one of them |
-| `.retry(n)` | after an `unavailable` or `timeout` failure, sends the call up to `n` more times while the deadline allows. The host has tried up to three workers by then for `call_any` and `call_key`, so this is for a failure that passes, such as a group that is just starting; only for `read-only` and `idempotent` functions, and `once` functions with an effect key |
+| `.retry(n)` | after an `unavailable` or `timeout` failure, sends the call up to `n` more times while the deadline allows, on top of the host's own tries (up to three workers for `call_any` and `call_key`); only for `read-only` and `idempotent` functions, and `once` functions with an effect key |
 | `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for the same functions |
 | `.send()` | sends the call and waits for the result, until the deadline at most |
 
@@ -257,7 +257,9 @@ No call names its worker. The runtime library picks it, by key or by load, and a
 
 The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.
 
-In this version a hosted component runs one call at a time. A hedge's second copy therefore goes out when the first attempt fails, as one more retry, and the host caps each call to another worker at its own deadline of 10 seconds; a shorter deadline is checked by the SDK before each attempt and when the reply arrives. Both are [planned](#planned) to move into the platform interface.
+Each attempt hands the host the time left until the call's deadline, through the `-within` forms of the `peer` calls (`peer.call-any-within`, `peer.call-key-within` and `peer.broadcast-within`), and the host ends the attempt by it, however short or long; the SDK also checks the deadline before each attempt and when the reply arrives. The host takes deadlines up to a day away: a call whose deadline is further away fails with `invalid`, which names that limit, and is not shortened.
+
+In this version a hosted component runs one call at a time. A hedge's second copy therefore goes out when the first attempt fails, as one more retry; sending it while the first runs is [planned](#planned).
 
 ### Task groups and gathers
 
@@ -284,7 +286,7 @@ let total: Sum<u64> = parts
 
 A `Gather<T, O>` holds the parts that came back and the failures. `all()` and `at_least(k)` check how many answered, `first()` takes one part, `map` and `try_map` change each part. The parts of a broadcast or a task group are `Unordered`: they arrive in any order. `reduce()` combines them, and asks the parts' type for the laws the order needs: unordered parts need a `CommutativeMonoid`; `.ordered()` puts the parts in the order the calls were made, and then a `Monoid` is enough. `reduce` takes no closure: a closure states no laws.
 
-The runtime library chooses how many calls of a task group run at once. A hosted component runs one call at a time, so in this version the calls of a task group run one after another, each as it is made, which is one of the schedules a task group allows.
+The runtime library chooses how many calls of a task group run at once. A hosted component runs one call at a time, so today the calls of a task group run one after another, each as it is made, which is one of the schedules a task group allows.
 
 ### Combiners and their laws
 
@@ -297,7 +299,7 @@ A combiner is a type with `Combine::combine(self, other) -> Self`. Its laws are 
 | `Commutative` | `a ⊕ b == b ⊕ a` | combining parts in arrival order |
 | `Idempotent` | `a ⊕ a == a` | parts that arrive more than once |
 
-`Monoid` is associative with an identity, `CommutativeMonoid` adds commutativity, and `Lattice` adds idempotence. The laws hold by construction for `Max`, `Min`, `Sum` (of integers, wrapping; there is no `Sum` of floating-point numbers, whose addition is not associative), `SetUnion`, `MapUnion` (with the laws of its values) and tuples of combiners. A combiner of your own declares its laws with an attribute that also tests them:
+`Monoid` is associative with an identity, `CommutativeMonoid` adds commutativity, and `Lattice` adds idempotence. The laws hold by construction for `Max`, `Min`, `Sum` (of integers, wrapping; there is no `Sum` of floating-point numbers, whose addition is not associative: [L44](facts.md#layer-5-calls)), `SetUnion`, `MapUnion` (with the laws of its values) and tuples of combiners. A combiner of your own declares its laws with an attribute that also tests them:
 
 ```rust
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -381,6 +383,10 @@ let ui = noxerve::storage::assets()?;  // /assets, read-only
 
 Each function returns the fixed path of a space (see [packages.md](packages.md)). If the manifest does not declare the space, or the package has no `assets/` directory, it returns `Error::Denied` with the line to add. A missing declaration then shows up at the first use, not as a file error later. Use `std::fs` for the files themselves.
 
+### Holds
+
+A hold declared as `[holds.<name>]` in the manifest lets one worker act at a time ([primitives.md](primitives.md#hold)). `noxerve::hold::Holding::open(name, key)` opens it. `acquire` contends until this worker holds it, and `try_acquire` takes it only if it is free; both give a `Token`, whose `stamp()` (the epoch) and `certificate()` go with every effect the holder sends to a fenced sink. `confirm` asks a majority of the voters whether the epoch is still this worker's, and `release` gives it up. For a hold declared with `assign = "runtime"`, the runtime library keeps the hold on one worker at a time; the service exports `noxerve:platform/holds` and implements the `Holds` trait, whose `held` and `lost` tell the worker when it holds the hold and when it lost it.
+
 ### Logging
 
 `info!`, `warn!`, `error!`, `debug!` and `trace!` take `format!` arguments and write one line through the platform's `log` interface:
@@ -401,7 +407,7 @@ No call or hold takes a worker id, so a service may not route by these. A call r
 
 ### Everything else
 
-`noxerve::platform` holds the raw bindings of the platform imports `types`, `group` (this worker's id, its peers), `state` and `log`. The raw `peer` import is not part of the SDK's API, because its calls carry neither a deadline nor a law: calls to other workers go through [function handles](#calls).
+`noxerve::platform` holds the raw bindings of the platform imports `types`, `group` (this worker's id, its peers), `state`, `hold` and `log`. The raw `peer` import is not part of the SDK's API, because its calls carry neither a deadline nor a law: calls to other workers go through [function handles](#calls).
 
 ### Kernel mode
 
@@ -432,7 +438,7 @@ A call made while the service runs a call for a caller presents that caller's cr
 
 ## What you decide, and what you don't
 
-You declare **what** the service is: its interfaces, its state, its `[needs]` and how far it may grow (`[workers] min` and `max`). You never decide **who, where, when or how**: which worker answers a call, which node a worker runs on, when more workers start, or how they reach each other. The SDK has no way to name a node, and you need to know nothing about the nodes: it has no node type, no address and no per-node placement. The runtime library makes those choices and keeps the service running and scaled under any node conditions, as long as the service follows the rules below.
+You declare **what** the service is: its interfaces, its state, its `[needs]` and how far it may grow (`[workers] min` and `max`). You never decide **who, where, when or how**: which worker answers a call, which node a worker runs on, when more workers start, or how they reach each other. The SDK has no way to name a node, and you need to know nothing about the nodes: it has no node type, no address and no per-node placement. The runtime library makes those choices and keeps the service running while enough eligible nodes are up and connected ([contract.md](contract.md#the-contract)), as long as the service follows the rules below; scaling the service between `min` and `max` is planned (G10). How often a call is repeated is still partly the caller's choice (`retry`, `hedge_after`), although principle 2 gives it to the runtime library (not yet enforced).
 
 ## The service rules
 
@@ -440,19 +446,20 @@ The [contract](contract.md#the-contract) lists the rules a service follows so th
 
 | Rule | How the SDK helps |
 |---|---|
-| **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | `State` and `storage::data()` are the two places to keep data, and both refuse what the manifest does not declare. Memory, sessions and callables last only as long as the worker. |
-| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo noxerve pack --previous` refuses a version that breaks the previous one's callers or state without a new major version ([packages.md](packages.md#evolution)). |
-| **Idempotent by default.** | Every exported function declares its law in `[laws]`; a service with a function that has none does not compile, and does not pack. `retry` and `hedge_after` exist only on handles to `read-only` and `idempotent` functions, and the runtime library repeats a call only when the callee's law allows it. State takes whole values: `put`, and no read-modify-write. |
-| **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
-| **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A task group ends its calls by its own deadline. |
-| **No singletons.** | `call_key` reaches the worker responsible for a key, which the runtime library picks. `peers()` is the current view, which changes. Use declared holds and linearizable keyed state for anything exclusive. |
-| **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
-| **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. Answers gathered from several workers are unordered, and reducing them needs a combiner whose result does not depend on which answered first. |
-| **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo noxerve pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
+| S1. **No hidden state.** Durable data lives only in declared state. | `State` opens only what the manifest declares, and is the place for data other workers need. `storage::data()` (`/data`) survives a restart or an upgrade on the same node, not a move to another node, so keep there only what the worker can rebuild ([packages.md](packages.md)). Memory, sessions and callables last only as long as the worker. |
+| S2. **Idempotent by default.** | Every exported function declares its law in `[laws]`; a service with a function that has none does not compile, and does not pack. `retry` and `hedge_after` exist only on handles to `read-only` and `idempotent` functions, and `once` functions with an effect key, and the runtime library repeats a call only when the callee's law allows it. State takes whole values: `put`, and no read-modify-write. |
+| S3. **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A task group ends its calls by its own deadline. The host does not yet end a hosted component's call by it ([Calls](#calls)). |
+| S4. **No singletons.** | Use declared holds ([Holds](#holds)) for anything exclusive, and linearizable keyed state for a single value. `call_key` reaches the worker responsible for a key, which the runtime library picks, and `peers()` is the current view, which changes, so neither is a lock. |
+| S5. **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
+| S6. **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. Answers gathered from several workers are unordered, and reducing them needs a combiner whose result does not depend on which answered first. |
+| S7. **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo noxerve pack --previous` refuses a version that breaks the previous one's callers or state without a new major version ([packages.md](packages.md#evolution)). |
+| S8. **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo noxerve pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
+| S9. **One mechanism each.** | The SDK offers declared state, holds and deadlines for copies, agreement and rhythm. It does not check that a service runs no replication or heartbeat of its own over calls. |
+| S10. **Granted interfaces only.** | The host and the sandbox enforce it. `service!` binds only the interfaces the service's world imports, and the kernel interfaces only for a world that includes `kernel-worker` ([Kernel mode](#kernel-mode)). |
 
 ## What does not compile
 
-Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) that checks the code is refused, with the error it gives.
+Each case below is a test that checks the code is refused, with the error it gives. Each is a compile-fail case in `crates/noxerve-sdk/tests/ui`, run with `trybuild`, except the last row, which is the macro's unit test `every_function_needs_a_law`.
 
 | Code | Error |
 |---|---|
@@ -466,18 +473,19 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | a law trait implemented by hand | `the laws of ... are not declared` |
 | a call to a named worker | ``no method named `call` found`` (guarantee G1) |
 | asking which workers placement gives a key | ``cannot find function `place` `` (guarantee G1) |
-| a raw call through `peer` | ``could not find `peer` in `platform` `` |
+| a raw call through `peer` | ``cannot find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 
-Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are not in the platform interface yet, so that rule has no case here. Epochs grow, but not always by one: a sink compares them, and nothing may count on the next number.
+Exclusive effects need a hold's token ([Holds](#holds)), whose epoch a fenced sink checks; a token type per declared hold, so that only its token reaches its sink, is planned, so that rule has no case here. Epochs grow, but not always by one: a sink compares them, and nothing may count on the next number.
 
 ## Planned
 
-- **Deadlines in the platform interface.** `peer.call-key`, `peer.call-any`, `peer.broadcast`, callable invocations and `dynamic` calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
+- **Deadlines for callables and kernel calls.** Callable invocations and `dynamic` calls will carry the caller's deadline to the host, as the `peer` calls do; today the host gives each its own deadline of 10 seconds.
 - **Concurrent calls.** An asynchronous platform interface, so that the calls of a task group run at once, a hedge's second copy goes out while the first is running, and an error in one call of a task group cancels the others.
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.
-- **Holds and fenced effects.** A hold handle whose epoch is the only way to write to a fenced sink.
+- **Typed holds.** A token type per declared hold, the only way to write to its fenced sink.
+- **`health` and `drain`.** Two more `Service` hooks with defaults, once the platform WIT has them, which `service!` exports like `start` and `stop`.
 - **Generated law tests by property.** `tested_by` naming a generator of random values, besides a list of samples, and `#[derive(Lattice)]` for structs of lattices.
 
 ## How the SDK is built

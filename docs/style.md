@@ -46,7 +46,7 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
 ## docs/
 
 - `docs/README.md` is the index: a table of `Document | What it covers`, then anything that applies to all documents (such as principles).
-- Every document starts with `# Title`. A document about something not built yet starts with a line `Status: planned.` and marks planned parts as "(planned)".
+- Every document starts with `# Title`. A document whose subject is not all built starts with a line `Status: planned.` or `Status: partly built.`, and marks planned parts as "(planned)".
 - **Every concept is a defined mathematical object, or is built from defined ones, with its laws; a term that cannot be defined this way is not used.** The definitions are the [ontology](foundations.md#ontology) in foundations.md.
 - **The ontology is categorical.** Every object and every runtime primitive is stated in the language of category theory, each definition followed by its unfolding in elementary terms, so that every law can be checked by a property test named after it. Where an object is not exactly categorical, the ontology says what it is instead. Plain words appear only in the glossary, [concepts.md](concepts.md), and in user-facing guides.
 - **One term per object, one object per term.** Terms follow [concepts.md](concepts.md), each in its one meaning: a **process** speaks the protocol; a **cluster** is a set of processes within some cost of each other, and the **root cluster** is everything one operator runs; a **node** is the cluster of one machine; a **scope** is the cluster an operation is limited to; a **group** is one service's workers, and a **worker** is one of them, in its own process, which embeds the **runtime library**; a **program worker** answers calls with functions its own program registers, a **hosted worker** is a component a **host** runs; a **peer** is the other end of a link, and **identity** is for users; an **epoch** is a value of a counter that orders authority, and a **version** is only a package's or a service's; **deployment** is only the service manager's file; **kernel mode** is a mode a host gives a hosted service, not a user. NoXerve itself never runs: the programs that embed it do. Say who acts: the protocol, the runtime library, the program or host, or the service.
@@ -55,7 +55,7 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
   2. Is it a guarantee? State it as a law, in the language of the ontology.
   3. Is it NoXerve's own, with no established name? Biology is the first place to look: chimera, stem set. The word is taken only if the likeness helps a reader guess how the thing works, the word means nothing else in NoXerve, and it has a definition with a law in the ontology.
 
-  The behaviours of the whole system (differentiation, homeostasis, regeneration, immune response) are named in the ontology, the glossary and [architecture.md](architecture.md#how-the-whole-behaves), each next to its law and its mechanism. Code, commands, messages and the protocol name the mechanism: placement, reconciliation, recovery, eviction. Where a name and its definition disagree, the definition holds. **Enforced by:** the CI step "Words kept out of code".
+  The behaviours of the whole system (differentiation, homeostasis, regeneration, immune response) are named in the ontology, the glossary and [architecture.md](architecture.md#how-the-whole-behaves), each next to its law and its mechanism. Code, commands, messages and the protocol name the mechanism: placement, reconciliation, recovery, eviction. Where a name and its definition disagree, the definition holds. **Enforced by:** the CI step "Words kept out of code", for the four behaviours; other biology words by review.
 - Say runtime primitive or service primitive; never a bare primitive. Runtime primitives are in [foundations.md](foundations.md), service primitives and patterns in [primitives.md](primitives.md).
 - **Every principle names its enforcer**: the test, lint, type, check or protocol rule that keeps it true, in a sentence that starts with **Enforced by:** right after the principle. A principle, or a part of one, that nothing keeps true yet says **Not yet enforced**, and is listed in the [hardening list](security.md#hardening-list) with the task that closes it. A law names its test, and a guarantee the mechanism and the check behind it.
 - **Say what is not built.** What NoXerve deliberately does not do is stated, with the reason and what keeps it out, in [decisions.md](decisions.md#what-noxerve-does-not-build), in final-design wording: what NoXerve does instead, never how the choice was reached. A document whose subject invites one of those mechanisms links there.
@@ -90,3 +90,9 @@ The palette comes from the logo:
 ## Writing
 
 Plain, precise technical English. Name things by what they do. Never say a planned feature works.
+
+- A sentence that can do without a colon does; no buzzwords.
+- NoXerve software is never an "agent"; avoid "native".
+- Write "noxerve", never "nox", for the project. A "core" is only a worker's deterministic core, a part of each worker, never something of NoXerve's own.
+- No issue or task numbers in documents, code comments or commit messages.
+- Each mechanism is described in full in one document; the others say it in a sentence and link there.

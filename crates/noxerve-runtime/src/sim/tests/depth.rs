@@ -13,7 +13,7 @@ use noxerve_pkg::StateKind;
 
 use super::*;
 use crate::depth::{self, Entry, Stack, Walk};
-use crate::host::tests::Component;
+use crate::host::tests::{Component, Peer};
 
 /// The most modules a hot path crosses: its SDK, the WIT boundary, the host,
 /// and one module of the runtime library that does the work and sends the
@@ -52,11 +52,23 @@ const PATHS: &[(&str, &[&str], Op)] = &[
     ("hold", &["wit"], Op::Hold),
 ];
 
-/// Runs `op` as the component `c` on worker 1.
+/// Runs `op` as the component `c` on worker 1. Calls give their deadline,
+/// as the SDK's do.
 async fn run(c: &mut Component, op: Op) -> Result<(), String> {
+    let to = match op {
+        Op::CallKey => Some(Peer::Key(b"k")),
+        Op::CallAny => Some(Peer::Any),
+        _ => None,
+    };
+    if let Some(to) = to {
+        let ten_seconds = 10_000_000_000;
+        return c
+            .call_within(to, "w.where", vec![], ten_seconds)
+            .await
+            .map(drop);
+    }
     match op {
-        Op::CallKey => c.call_routed(Some(b"k"), "w.where", vec![]).await.map(drop),
-        Op::CallAny => c.call_routed(None, "w.where", vec![]).await.map(drop),
+        Op::CallKey | Op::CallAny => unreachable!("sent above"),
         Op::RegisterRead => c.get("sum", b"n").await.map(drop),
         Op::RegisterWrite => c.put("sum", b"n", &Value::Int(2)).await,
         Op::MapWrite => c.put("notes", b"depth", &Value::Int(1)).await,

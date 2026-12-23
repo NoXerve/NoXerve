@@ -29,7 +29,8 @@
 //! load (rule G1).
 //!
 //! There is no call without a deadline: `send` exists only once `within` or
-//! `by` has set one (rule S3).
+//! `by` has set one (rule S3). Each attempt hands the host the time left
+//! until it, and the host ends the attempt by it.
 
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
@@ -56,6 +57,12 @@ impl Deadline {
     /// The time left, zero once it has passed.
     pub fn remaining(&self) -> Duration {
         self.at.saturating_duration_since(Instant::now())
+    }
+
+    /// The time left in nanoseconds, as the host's `-within` calls take
+    /// it.
+    pub(crate) fn nanos_left(&self) -> u64 {
+        u64::try_from(self.remaining().as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// Whether it has passed.
@@ -277,9 +284,11 @@ impl<L: Law, D: DeadlineState> Call<L, D> {
     }
 
     /// Sends the call and waits for its result, until the deadline at
-    /// most. A result that comes back after the deadline is dropped, and
-    /// the call fails with `timeout`; a call that fails may or may not
-    /// have run.
+    /// most: the host ends each attempt by it. A result that comes back
+    /// after the deadline is dropped, and the call fails with `timeout`; a
+    /// call that fails may or may not have run. A deadline more than a day
+    /// away is refused with [`Error::Invalid`], which names the host's
+    /// limit.
     pub fn send(self) -> Result<Payload, Error>
     where
         D: HasDeadline,
@@ -301,24 +310,25 @@ pub(crate) struct Outgoing {
 }
 
 impl Outgoing {
-    /// Sends the call through the host's `peer.call-any` or
-    /// `peer.call-key`. The host refuses a call with no other worker to run
-    /// on.
+    /// Sends the call through the host's `peer.call-any-within` or
+    /// `peer.call-key-within`, with the time left until the deadline. The
+    /// host refuses a call with no other worker to run on.
     pub(crate) fn send(self) -> Result<Payload, Error> {
         use crate::__private::platform::peer;
-        self.send_through(|key, n, function, args| match key {
-            Some(key) => peer::call_key(key, n, function, args),
-            None => peer::call_any(function, args),
+        self.send_through(|key, n, function, args, within| match key {
+            Some(key) => peer::call_key_within(key, n, function, args, within),
+            None => peer::call_any_within(function, args, within),
         })
     }
 
     /// [`Outgoing::send`], with `host` as the host's calls to other
-    /// workers (the `peer` interface): it gets the key, if any, and the
+    /// workers (the `peer` interface): it gets the key, if any, the
     /// attempt's number, with which attempt n of a call by key begins at
-    /// the n-th worker of the runtime library's order.
+    /// the n-th worker of the runtime library's order, and the nanoseconds
+    /// left.
     pub(crate) fn send_through(
         self,
-        mut host: impl FnMut(Option<&[u8]>, u32, &str, Payload) -> Result<Payload, Error>,
+        mut host: impl FnMut(Option<&[u8]>, u32, &str, Payload, u64) -> Result<Payload, Error>,
     ) -> Result<Payload, Error> {
         // Arguments that carry callables cannot be copied, so such a call
         // is sent once.
@@ -336,7 +346,13 @@ impl Outgoing {
                 data: data.clone(),
                 callables: Vec::new(),
             });
-            match host(self.key.as_deref(), attempt, self.function, payload) {
+            match host(
+                self.key.as_deref(),
+                attempt,
+                self.function,
+                payload,
+                self.deadline.nanos_left(),
+            ) {
                 Ok(_) if self.deadline.has_passed() => return Err(Error::Timeout),
                 Ok(reply) => return Ok(reply),
                 Err(e @ (Error::Unavailable(_) | Error::Timeout)) => last = e,
@@ -374,14 +390,16 @@ impl Broadcast<NoDeadline> {
 
 impl<D: DeadlineState> Broadcast<D> {
     /// Sends the call to every other worker, all at once, and gathers the
-    /// replies, in no order. Replies that come back after the deadline are
-    /// dropped and count as `timeout` failures.
+    /// replies, in no order. The host ends the broadcast by the deadline;
+    /// a worker that has not answered by then counts as a `timeout`
+    /// failure, as does a reply that comes back after it.
     pub fn send(self) -> Gather<Payload, Unordered>
     where
         D: HasDeadline,
     {
+        use crate::__private::platform::peer;
         let deadline = self.deadline.deadline().expect("HasDeadline");
-        let replies = crate::__private::platform::peer::broadcast(self.function, self.args);
+        let replies = peer::broadcast_within(self.function, self.args, deadline.nanos_left());
         let late = deadline.has_passed();
         Gather::from_results(replies.into_iter().map(|(_, reply)| match reply {
             Ok(_) if late => Err(Error::Timeout),
@@ -403,7 +421,7 @@ mod tests {
     impl<L: Law> Call<L, Deadline> {
         fn send_through(
             self,
-            host: impl FnMut(Option<&[u8]>, u32, &str, Payload) -> Result<Payload, Error>,
+            host: impl FnMut(Option<&[u8]>, u32, &str, Payload, u64) -> Result<Payload, Error>,
         ) -> Result<Payload, Error> {
             let deadline = self.deadline;
             self.bounded(deadline).send_through(host)
@@ -435,7 +453,7 @@ mod tests {
             sent.clear();
             let err = call
                 .within(Duration::from_secs(5))
-                .send_through(|key, _, f, _| {
+                .send_through(|key, _, f, _, _| {
                     sent.push((format!("{key:?}"), f.to_string()));
                     Err(Error::Unavailable("down".into()))
                 })
@@ -454,7 +472,7 @@ mod tests {
             .call_key("ada", args())
             .within(Duration::from_secs(5))
             .retry(2)
-            .send_through(|key, n, _, payload| {
+            .send_through(|key, n, _, payload, _| {
                 assert_eq!(payload.decode().unwrap(), args().decode().unwrap());
                 assert_eq!(key, Some(&b"ada"[..]));
                 sent.push(n);
@@ -474,7 +492,7 @@ mod tests {
         PUT.call_any(args())
             .within(Duration::from_secs(5))
             .retry(1)
-            .send_through(|key, _, _, _| {
+            .send_through(|key, _, _, _, _| {
                 assert_eq!(key, None);
                 any += 1;
                 if any < 2 {
@@ -496,7 +514,7 @@ mod tests {
             .within(Duration::from_secs(5))
             .retry(3)
             .hedge_after(Duration::from_millis(5))
-            .send_through(|_, _, _, _| {
+            .send_through(|_, _, _, _, _| {
                 sent += 1;
                 Err(Error::Invalid("bad arguments".into()))
             })
@@ -513,7 +531,7 @@ mod tests {
             .call_any(args())
             .by(Deadline::after(Duration::ZERO))
             .retry(3)
-            .send_through(|_, _, _, _| {
+            .send_through(|_, _, _, _, _| {
                 sent += 1;
                 ok()
             })
@@ -525,12 +543,35 @@ mod tests {
         let err = GET
             .call_any(args())
             .within(Duration::from_millis(20))
-            .send_through(|_, _, _, _| {
+            .send_through(|_, _, _, _, _| {
                 std::thread::sleep(Duration::from_millis(30));
                 ok()
             })
             .unwrap_err();
         assert!(matches!(err, Error::Timeout));
+    }
+
+    #[test]
+    fn each_attempt_hands_the_host_the_time_left() {
+        const GET: Function<ReadOnly> = Function::new("notes.get");
+        let mut left = Vec::new();
+        let err = GET
+            .call_any(args())
+            .within(Duration::from_secs(30))
+            .retry(1)
+            .send_through(|_, _, _, _, within| {
+                left.push(Duration::from_nanos(within));
+                std::thread::sleep(Duration::from_millis(20));
+                Err(Error::Timeout)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout));
+        // Each attempt gets what is left then: neither more than the
+        // deadline, nor a fixed span of the host's.
+        assert_eq!(left.len(), 2);
+        assert!(left[0] <= Duration::from_secs(30), "{left:?}");
+        assert!(left[0] > Duration::from_secs(29), "{left:?}");
+        assert!(left[1] + Duration::from_millis(20) <= left[0], "{left:?}");
     }
 
     #[test]
