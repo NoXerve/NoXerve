@@ -53,7 +53,7 @@ See [replication.md](replication.md) for the state kinds and the checks the code
 
 ## What physics allows
 
-Some limits are not design choices:
+Some limits are not design choices ([facts.md](facts.md#part-a-proven-results) states them by id: L1, L3 and L18):
 
 - **Strong agreement needs a reachable majority.** Holds, compare-and-set, linearizable keyed state and queues (rungs 3 and 4) need a majority of their replicas, so they tolerate fewer than half of them failing ([foundations.md, section 15](foundations.md#15-faults)). This follows from FLP (Fischer, Lynch and Paterson, 1985) and CAP (Brewer 2000; Gilbert and Lynch 2002). During a partition, the minority side cannot take a hold. It can still use rungs 1 and 2: compute placement and read and write keyed state with `merge`, which merges when the partition heals.
 - **Strong agreement needs at least three voters.** With two voters, neither can tell a dead peer from a broken link, so neither can safely decide alone. A service that wants holds or linearizable keyed state should have three or more workers that hold replicated state, on different nodes.

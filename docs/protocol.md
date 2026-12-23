@@ -70,7 +70,7 @@ worker_id = u64be-decode(peer_id[0..8]) & 0x7fffffffffffffff
 
 That is, the first 8 bytes of the peer ID read as a big-endian unsigned integer, with the most significant bit cleared, so that every worker id also fits a signed 64-bit integer (the NoxDataType `Int` of section 5.1, and the integers of most languages). The peer ID above has the worker id `0x6c31041268f47160`, in decimal `7796016907071811936`.
 
-A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any size of root cluster.
+A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any size of root cluster ([L9](facts.md#layer-1-links)).
 
 ### 2.5 Incarnation
 

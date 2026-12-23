@@ -134,13 +134,13 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 
 **Not guaranteed.**
 
-- Exactly-once execution: a call that failed by its deadline may or may not have taken effect. S2 makes retries safe, and an effect key makes the retries of a `once` call safe while its record is kept (G12).
+- Exactly-once execution ([L4](facts.md#beneath-the-stack-the-environment)): a call that failed by its deadline may or may not have taken effect. S2 makes retries safe, and an effect key makes the retries of a `once` call safe while its record is kept (G12).
 - Progress for quorum state on the side of a network split that holds less than a majority: those calls fail by their deadline.
 - Any response time while the links are unstable.
-- Failure detection without mistakes: a slow worker can be taken for a stopped one. S4 and S6 make this safe.
+- Failure detection without mistakes ([L2](facts.md#beneath-the-stack-the-environment)): a slow worker can be taken for a stopped one. S4 and S6 make this safe.
 - `[workers] min` when fewer eligible nodes exist than it needs.
 - Behaviour under workers that do not follow the protocol.
-- A speed-up in proportion to the number of workers: work that waits for every part runs at the pace of the slowest part, and coordination costs grow with the number of workers that take part.
+- A speed-up in proportion to the number of workers ([L42](facts.md#layer-5-calls)): work that waits for every part runs at the pace of the slowest part, and coordination costs grow with the number of workers that take part.
 
 ## References
 
