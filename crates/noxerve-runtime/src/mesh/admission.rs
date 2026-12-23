@@ -5,7 +5,9 @@ use super::*;
 impl Mesh {
     /// Answers the `join` with this id that came on `link`.
     pub(super) fn answer(self: &Arc<Self>, link: &Arc<Link>, id: u64) {
-        self.asked_on(link);
+        if self.asked_on_another(link, id, wire::Asks::Join) {
+            return;
+        }
         let (mesh, link) = (self.clone(), link.clone());
         self.driver.spawn(async move {
             match mesh.answer_join(&link, id).await {
@@ -119,7 +121,7 @@ impl Mesh {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{alone, alone_admitting, link_from, until};
+    use super::super::tests::{Fed, alone, alone_admitting, link_asking, until};
     use super::*;
 
     /// Runs the membership of `mesh`, through `seeds`: alone, a group of
@@ -188,6 +190,16 @@ mod tests {
         });
     }
 
+    /// Opens a link to `mesh` from `peer`'s start `incarnation`, to ask to
+    /// join.
+    fn joining(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        incarnation: u64,
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        link_asking(mesh, peer, incarnation, Some(wire::Asks::Join))
+    }
+
     fn join(id: u64) -> Bytes {
         wire::encode(&Frame::Join(wire::Join { id })).unwrap()
     }
@@ -198,7 +210,7 @@ mod tests {
     async fn a_worker_in_limbo_admits_nobody_and_says_it_is_joining() {
         let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
         in_limbo(&mesh);
-        let (newcomer, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+        let (newcomer, tx) = joining(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
         tx.send(join(3)).unwrap();
         let joining = || {
             let sent = newcomer.sent.lock().unwrap();
@@ -233,7 +245,7 @@ mod tests {
         let key = Arc::new(PeerKey::generate().unwrap());
         let (mesh, _jobs) = alone_admitting(key, Arc::new(|_| crate::Decision::Deny("no".into())));
         in_limbo(&mesh);
-        let (refused, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+        let (refused, tx) = joining(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
         tx.send(join(3)).unwrap();
         until("the link closes", || refused.closed.load(Ordering::Relaxed)).await;
         let sent = refused.sent.lock().unwrap().clone();
@@ -257,7 +269,7 @@ mod tests {
         let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
         membership(&mesh, Vec::new());
         let peer = PeerKey::generate().unwrap().peer_id();
-        let (older, tx) = link_from(&mesh, peer, 8 << 32);
+        let (older, tx) = joining(&mesh, peer, 8 << 32);
         until("the older start is a member", || {
             let links = mesh.links.lock().unwrap();
             links
@@ -275,13 +287,14 @@ mod tests {
             older.sent.lock().unwrap().iter().any(superseded)
         })
         .await;
-        assert!(!older.closed.load(Ordering::Relaxed));
         drop(tx);
         let open = |l: &Arc<Link>| l.worker == worker_id(&peer) && l.incarnation() == Some(8 << 32);
         until("the link ends", || {
             !mesh.links.lock().unwrap().values().any(open)
         })
         .await;
+        // It ended as the peer closed it: this side never did, nor later.
+        assert!(!older.closed.load(Ordering::Relaxed));
         assert!(older.sent.lock().unwrap().iter().any(|f| matches!(
             f,
             Frame::Refused(r) if r.id == 4

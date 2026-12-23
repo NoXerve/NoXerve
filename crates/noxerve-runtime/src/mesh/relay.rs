@@ -535,10 +535,8 @@ impl Mesh {
     /// at once for a worker that membership declared dead or gone: nobody
     /// is asked for a way to it.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
-            && !link.is_closed()
-        {
-            return Ok(link.clone());
+        if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
+            return Ok(link);
         }
         let status = self.with_membership(|m| m.status(id)).flatten();
         if status.is_some_and(|s| !s.in_view()) {
@@ -746,10 +744,10 @@ impl Mesh {
     /// one, and no dial.
     fn held_link(&self, id: WorkerId) -> Option<Arc<Link>> {
         let open = |l: &Arc<Link>| l.worker == id && !l.relayed && !l.is_closed();
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
-            && open(link)
+        if let Some(link) = self.pool.lock().expect("pool lock").open(id)
+            && open(&link)
         {
-            return Some(link.clone());
+            return Some(link);
         }
         (self.links.lock().expect("links lock").values())
             .find(|l| open(l) && l.is_member())
@@ -823,10 +821,8 @@ impl Mesh {
             .or_default()
             .clone();
         let _turn = gate.lock().await;
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&to)
-            && !link.is_closed()
-        {
-            return Ok(link.clone());
+        if let Some(link) = self.pool.lock().expect("pool lock").open(to) {
+            return Ok(link);
         }
         let session = self.relay_session()?;
         let hops = self.hop_limit();
@@ -932,7 +928,7 @@ impl Mesh {
             _ => true,
         };
         if replace {
-            let old = pool.insert(link.worker, link.clone());
+            let old = pool.serve(link);
             drop(pool);
             // An old link from another start of the worker leads to a
             // process that is gone, after a restart with the same key: it

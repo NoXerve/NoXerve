@@ -199,6 +199,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 credential: Vec::new(),
                 proof: Vec::new(),
                 detail: BTreeMap::new(),
+                asks: None,
             }),
         ),
         (
@@ -212,6 +213,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 credential: Vec::new(),
                 proof: proof().to_vec(),
                 detail: BTreeMap::new(),
+                asks: None,
             }),
         ),
         (

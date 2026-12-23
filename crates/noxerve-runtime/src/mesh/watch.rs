@@ -103,60 +103,6 @@ impl Watches {
 }
 
 impl Mesh {
-    /// Pools `link`, a member's that has just said hello: the newest link
-    /// of a start serves its worker at once, as one that the worker opened
-    /// again while the old one is half open must. It keeps the open link of
-    /// the same start it takes the place of, to give the place back if it
-    /// only carries a watch.
-    pub(super) fn pool_greeted(&self, link: &Arc<Link>) {
-        let pool = self.pool.lock().expect("pool lock");
-        let serving = pool.get(&link.worker).filter(|l| {
-            !Arc::ptr_eq(l, link) && !l.is_closed() && l.incarnation() == link.incarnation()
-        });
-        let serving = serving.map(|l| (Arc::downgrade(l), l.queues.read.load(Ordering::Relaxed)));
-        drop(pool);
-        *link.displaced.lock().expect("displaced lock") = serving;
-        self.pool_member(link);
-    }
-
-    /// Takes `link` out of the pool, if it serves its worker there: the link
-    /// it took the place of at hello, if still open, serves the worker again.
-    /// Once `link` has closed, only if the peer has written on that one
-    /// since: the worker may have opened `link` because that one was half
-    /// open, and a link that is open here may lead nowhere.
-    pub(super) fn unpool(&self, link: &Arc<Link>, closed: bool) {
-        let displaced = link.displaced.lock().expect("displaced lock").take();
-        let heard = |l: &Arc<Link>, read| !closed || l.queues.read.load(Ordering::Relaxed) > read;
-        let displaced = displaced
-            .and_then(|(l, read)| l.upgrade().map(|l| (l, read)))
-            .filter(|(l, read)| !l.is_closed() && heard(l, *read))
-            .map(|(l, _)| l);
-        let mut pool = self.pool.lock().expect("pool lock");
-        if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
-            match displaced {
-                Some(displaced) => pool.insert(link.worker, displaced),
-                None => pool.remove(&link.worker),
-            };
-        }
-    }
-
-    /// The worker at the other end of `link` asks on it, to join or to watch
-    /// a start, and reads nothing but the answers there: the link serves the
-    /// worker no more, nor again once a later link that took its place
-    /// closes.
-    pub(super) fn asked_on(&self, link: &Arc<Link>) {
-        self.unpool(link, false);
-        for other in self.links.lock().expect("links lock").values() {
-            let mut displaced = other.displaced.lock().expect("displaced lock");
-            if displaced
-                .as_ref()
-                .is_some_and(|(l, _)| l.as_ptr() == Arc::as_ptr(link))
-            {
-                *displaced = None;
-            }
-        }
-    }
-
     /// A worker asks on `link` to hear once `watch.start` leaves this
     /// worker's view.
     pub(super) fn watch_start(self: &Arc<Self>, link: &Arc<Link>, watch: wire::WatchStart) {
@@ -164,7 +110,9 @@ impl Mesh {
             let why = "it is not of this worker's group".to_string();
             return self.refuse(link, watch.id, RefusedReason::Denied, why);
         }
-        self.asked_on(link);
+        if self.asked_on_another(link, watch.id, wire::Asks::Watch) {
+            return;
+        }
         // The start watched is this one, which runs.
         if watch.start.worker == self.me && watch.start.incarnation == self.incarnation {
             let why = "this worker is that start, and runs".to_string();

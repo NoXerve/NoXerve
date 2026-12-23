@@ -111,12 +111,24 @@ impl Mesh {
         });
     }
 
-    /// Worker `id` is gone, and so is every start of it: no link of one
-    /// outlives the verdict, pooled or not, such as one refused as passed.
+    /// Worker `id` is gone, and so is the start membership knew and every
+    /// earlier one: no link of one outlives the verdict, pooled or not,
+    /// such as one refused as passed. A later start, which may be joining
+    /// already, keeps its links.
     pub(super) fn end_links_of(&self, id: WorkerId) {
-        self.pool.lock().expect("pool lock").remove(&id);
+        let gone: Option<Incarnation> = self
+            .with_membership(|m| m.member(id)?.meta.get(wire::META_START)?.parse().ok())
+            .flatten();
+        let of = |l: &Link| {
+            l.worker == id
+                && !l
+                    .incarnation()
+                    .zip(gone)
+                    .is_some_and(|(start, gone)| crate::incarnation::succeeds(start, gone))
+        };
+        self.pool.lock().expect("pool lock").forget(id, of);
         let links = self.links.lock().expect("links lock");
-        let of = links.values().filter(|l| l.worker == id).cloned();
+        let of = links.values().filter(|l| of(l)).cloned();
         let of: Vec<Arc<Link>> = of.collect();
         drop(links);
         for link in of {
@@ -266,13 +278,14 @@ mod tests {
             older.sent.lock().unwrap().iter().any(superseded)
         })
         .await;
-        assert!(!older.closed.load(Ordering::Relaxed));
         drop(tx);
         let open = |l: &Arc<Link>| l.worker == worker_id(&peer) && l.incarnation() == Some(8 << 32);
         until("the link ends", || {
             !mesh.links.lock().unwrap().values().any(open)
         })
         .await;
+        // It ended as the peer closed it: this side never did, nor later.
+        assert!(!older.closed.load(Ordering::Relaxed));
         assert!(older.sent.lock().unwrap().iter().any(|f| matches!(
             f,
             Frame::Refused(r) if r.reason == RefusedReason::Superseded && r.incarnation == Some(9 << 32)
@@ -303,8 +316,11 @@ mod tests {
             older.sent.lock().unwrap().iter().any(superseded)
         })
         .await;
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
+        // A cut would come after a whole round in which the link wrote
+        // nothing: none comes in three.
+        let mut rounds = mesh.leaving.rounds.subscribe();
+        for _ in 0..3 {
+            rounds.changed().await.unwrap();
         }
         assert!(
             !older.closed.load(Ordering::Relaxed),
@@ -449,13 +465,14 @@ mod tests {
             older.sent.lock().unwrap().iter().any(superseded)
         })
         .await;
-        assert!(!older.closed.load(Ordering::Relaxed));
         drop(tx);
         let open = |l: &Arc<Link>| l.worker == worker_id(&peer) && l.incarnation() == Some(8 << 32);
         until("the link ends", || {
             !mesh.links.lock().unwrap().values().any(open)
         })
         .await;
+        // It ended as the peer closed it: this side never did, nor later.
+        assert!(!older.closed.load(Ordering::Relaxed));
         assert!(!leaving(2));
         let refused = |f: &Frame| matches!(f, Frame::Refused(r) if r.incarnation == Some(9 << 32));
         assert!(older.sent.lock().unwrap().iter().any(refused));

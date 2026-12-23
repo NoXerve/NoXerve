@@ -258,6 +258,7 @@ fn kind_of(frame: &Frame) -> String {
         | Frame::RelayClose(_) => ("relay", "any"),
         Frame::EffectWait(_) => ("effects", "wait"),
         Frame::EffectDone(_) => ("effects", "done"),
+        Frame::Echo(_) | Frame::Echoed(_) => ("link", "echo"),
     };
     format!("{of}.{says}")
 }

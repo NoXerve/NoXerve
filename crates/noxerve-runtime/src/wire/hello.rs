@@ -41,6 +41,21 @@ pub struct Hello {
     /// Facts about the sender for people and programs, such as a name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub detail: BTreeMap<String, String>,
+    /// What the sender opened the link to ask, if it opened it for one
+    /// question: the link then carries that question and its answers, and
+    /// serves the sender for nothing else. Absent for a link that serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Asks>,
+}
+
+/// The one question a link is opened for (protocol.md, section 9.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Asks {
+    /// To be let into the group: `join`.
+    Join,
+    /// To hear once a start leaves: `watch-start`.
+    Watch,
 }
 
 impl Hello {
@@ -55,6 +70,7 @@ impl Hello {
             credential: Vec::new(),
             proof: Vec::new(),
             detail: BTreeMap::new(),
+            asks: None,
         }
     }
 }
@@ -71,6 +87,7 @@ impl std::fmt::Debug for Hello {
             .field("credential", &Redacted(&self.credential))
             .field("proof", &Redacted(&self.proof))
             .field("detail", &self.detail)
+            .field("asks", &self.asks)
             .finish()
     }
 }
