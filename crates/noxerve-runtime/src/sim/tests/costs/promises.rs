@@ -77,7 +77,7 @@ const PROMISES: &[Promise] = &[
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     // Known, as is the same count after a power loss below: the hold may
     // pass through several holders while the waiting workers ask again and
-    // again, so a single run asks 10 to 82 frames at 30 or 300 workers, and
+    // again, so a single run asks 12 to 88 frames at 30 or 300 workers, and
     // whether the counted run keeps the promise turns on the draws of its
     // seed (docs/benchmarks.md, "Replacing a lost holder"). Known until a
     // successor waits for a handover in flight and contention ends by
