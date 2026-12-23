@@ -431,11 +431,13 @@ fn the_next_in_order_replaces_a_lost_holder() {
 /// next and the voters makes way and asks again at most once: a candidate
 /// whose rank changes as the loss reaches its view tells a member it named
 /// its new rank only if the rank it told before did not rank before that
-/// member, not at each view that changes. Without that, one worker makes
-/// way twice here, and seven times in a group of 300.
+/// member, not at each view that changes. Without that, the worker asks
+/// 36 frames here instead of 12, and in a group of 300 one makes way seven
+/// times. Seed 7 draws views that change the ranks while the loss spreads;
+/// under most seeds they change too little to tell.
 #[test]
 fn a_crashed_holder_costs_little_until_the_voters_know() {
-    let world = World::new(1);
+    let world = World::new(7);
     world.lean();
     let group = Counted {
         world: world.clone(),
