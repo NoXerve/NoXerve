@@ -1360,7 +1360,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 10. It is not the version of this document |
+| `version` | unsigned integer | the envelope version: 11. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -2164,7 +2164,7 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 10 in the hello | the frames of section 9 |
+| Envelope | `version` 11 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:
