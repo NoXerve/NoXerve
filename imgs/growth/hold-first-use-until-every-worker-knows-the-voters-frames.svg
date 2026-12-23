@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 330" width="480" height="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8c959f">
-<title>hold, first use until every worker knows the voters: frames: 18 at 3, 325 at 30, 3,050 at 300, 10.1 k at 1,000 workers. Declared growth: n.</title>
+<title>hold, first use until every worker knows the voters: frames: 18 at 3, 318 at 30, 3,045 at 300, 10.1 k at 1,000 workers. Declared growth: n.</title>
 <text x="10" y="22" font-size="13" font-weight="600">hold, first use until every worker knows the voters: frames</text>
 <path d="M10.0,44.0 L34.0,44.0" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
 <circle cx="22.0" cy="44.0" r="4.5" fill="#f8c02c"/>
@@ -16,13 +16,13 @@
 <text x="84.0" y="121.0" text-anchor="end">10 k</text>
 <path d="M92,70.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
 <text x="84.0" y="74.0" text-anchor="end">100 k</text>
-<path d="M237.3,186.9 L358.6,139.9 L422.0,115.4" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
-<path d="M116.0,246.0 L237.3,186.9" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
-<path d="M237.3,186.9 L358.6,141.2" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
-<path d="M358.6,141.2 L422.0,116.9" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M237.3,187.4 L358.6,140.4 L422.0,115.8" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
+<path d="M116.0,246.0 L237.3,187.4" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M237.3,187.4 L358.6,141.3" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M358.6,141.3 L422.0,116.9" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
 <circle cx="116.0" cy="246.0" r="4.5" fill="#f8c02c"/>
-<circle cx="237.3" cy="186.9" r="4.5" fill="#f8c02c"/>
-<circle cx="358.6" cy="141.2" r="4.5" fill="#f8c02c"/>
+<circle cx="237.3" cy="187.4" r="4.5" fill="#f8c02c"/>
+<circle cx="358.6" cy="141.3" r="4.5" fill="#f8c02c"/>
 <circle cx="422.0" cy="116.9" r="4.5" fill="#f8c02c"/>
 <text x="10.0" y="282.0" text-anchor="start">workers</text>
 <text x="116.0" y="282.0" text-anchor="middle">3</text>
@@ -31,12 +31,12 @@
 <text x="422.0" y="282.0" text-anchor="middle">1,000</text>
 <text x="10.0" y="300.0" text-anchor="start">measured</text>
 <text x="116.0" y="300.0" text-anchor="middle">18</text>
-<text x="237.3" y="300.0" text-anchor="middle">325</text>
-<text x="358.6" y="300.0" text-anchor="middle">3,050</text>
+<text x="237.3" y="300.0" text-anchor="middle">318</text>
+<text x="358.6" y="300.0" text-anchor="middle">3,045</text>
 <text x="422.0" y="300.0" text-anchor="middle">10.1 k</text>
 <text x="10.0" y="318.0" text-anchor="start">declared</text>
 <text x="116.0" y="318.0" text-anchor="middle">–</text>
-<text x="237.3" y="318.0" text-anchor="middle">325</text>
-<text x="358.6" y="318.0" text-anchor="middle">3,250</text>
-<text x="422.0" y="318.0" text-anchor="middle">10.8 k</text>
+<text x="237.3" y="318.0" text-anchor="middle">318</text>
+<text x="358.6" y="318.0" text-anchor="middle">3,180</text>
+<text x="422.0" y="318.0" text-anchor="middle">10.6 k</text>
 </svg>
