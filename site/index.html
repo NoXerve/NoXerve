@@ -1,68 +1,15 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NoXerve by TapiocaFox</title>
-<meta name="description" content="Self-organizing services on clusters of any size.">
-<link rel="icon" href="icon.svg">
-<style>
-  /* After the NoXerve poster, kept clinical: one left edge, white, colour only
-     in the logo, Avenir Heavy for the statement and Medium for the rest.
-     Everything scales from --h, the headline size, which follows the width
-     the text has, so every line keeps its break and nothing runs off the page.
-     The longest headline line is 11.0 times --h wide and the longest grey line
-     23.9 times the grey size (Avenir); 12 leaves room for wider fonts. */
-  :root { --ink: #263238; --grey: #9aa0a3; --pad: 32px; --side: 268px;
-          --w: min(960px, 100vw - 2 * var(--pad));
-          --h: min(44px, (var(--w) - var(--side)) / 12); }
-  html, body { margin: 0; background: #fff; }
-  body {
-    min-height: 100vh; min-height: 100svh; display: grid; place-items: center;
-    padding: 64px var(--pad); box-sizing: border-box;
-    font-family: Avenir, "Avenir Next", "Nunito Sans", "Segoe UI", system-ui, sans-serif;
-    font-weight: 500; color: var(--ink); -webkit-font-smoothing: antialiased;
-  }
-  main { width: var(--w); }
-  .logo { display: block; width: calc(var(--h) * 6.364); height: auto; }
-  .row { display: flex; justify-content: space-between; align-items: center; gap: 48px; margin-top: calc(var(--h) * 2); }
-  h1 { font-weight: 800; font-size: var(--h); line-height: 1.18; letter-spacing: -0.005em; margin: 0 0 calc(var(--h) * 0.32); white-space: nowrap; }
-  .lead { font-size: calc(var(--h) * 0.4545); line-height: 1.5; color: var(--grey); margin: 0; white-space: nowrap; }
-  .lead a { color: inherit; text-decoration: none; }
-  .lead a:hover { color: var(--ink); }
-  /* The two buttons are always one above the other. */
-  .top { display: flex; flex-direction: column; gap: 16px; flex: none; }
-  .top a { display: block; width: 220px; box-sizing: border-box; padding: 18px 0; text-align: center; line-height: 1;
-           font-weight: 800; font-size: 22px; color: var(--ink); text-decoration: none;
-           border: 3px solid var(--ink); transition: background .15s ease, color .15s ease; }
-  .top a:hover { background: var(--ink); color: #fff; }
-
-  /* Narrow screens: the buttons move under the text and span its full width,
-     so the text has the whole width and the buttons line up with it. */
-  @media (max-width: 760px) {
-    :root { --side: 0px; }
-    body { place-items: start center; }
-    .row { flex-direction: column; align-items: flex-start; gap: calc(var(--h) * 1.2); }
-    .top { gap: 12px; align-self: stretch; }
-    .top a { width: auto; font-size: max(16px, var(--h) * 0.55); padding: 15px 0; border-width: 2.5px; }
-  }
-  @media (max-width: 560px) { :root { --pad: 24px; } body { padding-top: 48px; } }
-</style>
+<!-- The homepage lives at noxerve.github.io, from the NoXerve/noxerve.github.io
+     repository. This address only serves the SDK docs under sdk/ and sends
+     everything else there. -->
+<title>NoXerve</title>
+<link rel="canonical" href="https://noxerve.github.io/">
+<meta http-equiv="refresh" content="0; url=https://noxerve.github.io/">
 </head>
 <body>
-<main>
-  <img class="logo" src="noxerve.png" alt="NoXerve" width="280" height="329">
-  <div class="row">
-    <div>
-      <h1>Self-organizing services<br>on clusters of any size.</h1>
-      <p class="lead">Check it out on GitHub repo <a href="https://github.com/NoXerve/NoXerve">NoXerve/NoXerve</a></p>
-      <p class="lead">© 2017–2026 The NoXerve Authors. <span>Apache-2.0.</span></p>
-    </div>
-    <nav class="top">
-      <a href="sdk/noxerve/index.html">SDK Docs</a>
-      <a href="https://github.com/NoXerve/NoXerve">GitHub</a>
-    </nav>
-  </div>
-</main>
+<p><a href="https://noxerve.github.io/">noxerve.github.io</a></p>
 </body>
 </html>

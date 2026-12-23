@@ -1,6 +1,8 @@
-# The website: the homepage in site/ and the SDK's rustdoc under sdk/,
-# styled by site/rustdoc.css. Built on every push to master and deployed
-# to GitHub Pages; a dispatch on another branch builds without deploying.
+# The SDK's rustdoc under sdk/, styled by site/rustdoc.css, served at
+# noxerve.github.io/NoXerve/; its index sends visitors to the homepage at
+# noxerve.github.io (repository NoXerve/noxerve.github.io). Built on every
+# push to master and deployed to GitHub Pages; a dispatch on another branch
+# builds without deploying.
 name: pages
 
 on:
@@ -36,7 +38,7 @@ jobs:
       - name: Assemble
         run: |
           mkdir -p _site
-          cp site/index.html site/noxerve.png site/icon.svg _site/
+          cp site/index.html _site/
           cp -R crates/noxerve-sdk/target/wasm32-wasip2/doc _site/sdk
           touch _site/.nojekyll
           test -f _site/sdk/noxerve/index.html
