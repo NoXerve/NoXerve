@@ -431,13 +431,14 @@ fn the_next_in_order_replaces_a_lost_holder() {
 /// next and the voters makes way and asks again at most once: a candidate
 /// whose rank changes as the loss reaches its view tells a member it named
 /// its new rank only if the rank it told before did not rank before that
-/// member, not at each view that changes. Without that, the worker asks
-/// 36 frames here instead of 12, and in a group of 300 one makes way seven
-/// times. Seed 7 draws views that change the ranks while the loss spreads;
-/// under most seeds they change too little to tell.
+/// member, not at each view that changes. The frames tell that rule's
+/// absence apart only where views change the ranks while the loss spreads:
+/// over seeds 1 to 8, the worker asks the same with and without it on
+/// seven, and 36 frames instead of 12 under seed 7. So this test bounds the
+/// cost, and the rule's own test is `told::tests`.
 #[test]
 fn a_crashed_holder_costs_little_until_the_voters_know() {
-    let world = World::new(7);
+    let world = World::new(1);
     world.lean();
     let group = Counted {
         world: world.clone(),

@@ -733,7 +733,7 @@ TESTS = {
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
     "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
     "releases-once-past-its-quorum": "hold::tests::waits::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
-    "tells-every-new-rank": "sim::tests::costs::lost::a_crashed_holder_costs_little_until_the_voters_know",
+    "tells-every-new-rank": "hold::told::tests::a_member_that_took_a_rank_before_it_needs_no_new_one",
     "keeps-what-it-told-across-a-reopen": "hold::told::tests::a_back_lost_on_a_link_that_closed_is_told_again",
     "dials-no-voter": "sim::tests::voters::a_worker_cut_off_and_back_is_handed_the_hold",
 }
