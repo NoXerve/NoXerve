@@ -1,19 +1,32 @@
 //! The `links` state machine: what this worker decides about its links.
 //!
-//! Today it holds two gates, both counted in ticks of the pacer:
+//! Today it holds three gates:
 //!
 //! - **Dials.** After an attempt to open a link to an address fails, the
-//!   address is not dialed again for [`BACKOFF_TICKS`], and what was meant
-//!   for it is dropped meanwhile (membership and every other sender
-//!   tolerate lost messages).
-//! - **Direct links.** After a direct link to a member fails, the worker
-//!   goes through relays for [`DIRECT_TICKS`] before it tries a direct link
-//!   again.
+//!   address is not dialed again for [`BACKOFF_TICKS`] ticks of the pacer,
+//!   and what was meant for it is dropped meanwhile (membership and every
+//!   other sender tolerate lost messages).
+//! - **Direct links.** After a direct link to a member fails, the member is
+//!   **unlinked**: for [`UNLINKED_ROUNDS`] membership rounds the worker
+//!   reaches it through relays, and does not dial it as a relay either. A
+//!   direct link to it that opens, from either side, ends that at once.
+//! - **Relays with no path.** A relay that answered a relayed stream for a
+//!   member that it has no path to it, within the relays the stream
+//!   allowed after it, is tried for that member with as many again only
+//!   after every other relay, so the next attempt moves on to the next
+//!   relays first. A mark demotes and never leaves a relay out: the path
+//!   may come back without any event this worker sees. Only the relay's
+//!   own answer marks it; a link that closed or an answer that did not
+//!   come in time does not. One attempt marks at most as many relays as it
+//!   opens streams. A mark ends on events, never on a count: when the
+//!   member lists other members than when it was marked, when a link to
+//!   the relay or to the member opens, and with the membership verdict on
+//!   either.
 //!
 //! The rest of the link table moves here next (docs/architecture.md, "The
 //! deterministic core").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
@@ -22,15 +35,17 @@ use noxerve_placement::WorkerId;
 /// again.
 pub(crate) const BACKOFF_TICKS: u64 = 50;
 
-/// After a direct link to a member failed, the ticks the worker goes
-/// through relays before it tries a direct link again.
-pub(crate) const DIRECT_TICKS: u64 = 3_000;
+/// After a direct link to a member failed, the membership rounds the
+/// member stays unlinked, unless a direct link to it opens first.
+pub(crate) const UNLINKED_ROUNDS: u64 = 30;
 
 /// One input to the `links` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
     /// A tick of the pacer.
     Tick,
+    /// A membership round.
+    Round,
     /// A link to this address is wanted, and none is pooled.
     Dial(String),
     /// An attempt to open a link to this address failed.
@@ -39,8 +54,27 @@ pub(crate) enum Input {
     Opened(String),
     /// A link to this member is wanted: directly, or through relays?
     Direct(WorkerId),
-    /// A direct link to this member failed (`true`) or opened (`false`).
+    /// A direct link to this member failed (`true`) or opened (`false`),
+    /// whichever side opened it.
     DirectFailed(WorkerId, bool),
+    /// This relay answered that it has no path to this member.
+    NoPath {
+        /// The relay.
+        relay: WorkerId,
+        /// The member it has no path to.
+        to: WorkerId,
+        /// The relays the path could pass through, the relay's own place
+        /// included.
+        hops: u8,
+        /// The members `to` lists now.
+        via: Vec<WorkerId>,
+    },
+    /// Membership says this member lists these members.
+    Via(WorkerId, Vec<WorkerId>),
+    /// A link to this member opened, direct or relayed.
+    Linked(WorkerId),
+    /// The membership verdict: this member left the view.
+    Gone(WorkerId),
 }
 
 /// One output of the `links` state machine.
@@ -64,10 +98,50 @@ pub(crate) enum Output {
 pub(crate) struct LinksMachine {
     /// Ticks so far.
     now: u64,
+    /// Membership rounds so far.
+    rounds: u64,
     /// The tick of the last failed attempt, by address, while it counts.
     failed: BTreeMap<String, u64>,
-    /// The tick a direct link to a member last failed, while it counts.
+    /// The round a direct link to a member last failed, while it counts.
     direct: BTreeMap<WorkerId, u64>,
+    /// The relays that answered they have no path to a member, by the
+    /// member.
+    no_path: BTreeMap<WorkerId, Marks>,
+}
+
+/// The relays marked for one member.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Marks {
+    /// What the member listed when the first of them was marked.
+    via: Vec<WorkerId>,
+    /// The relays, by the hops the path could pass through.
+    relays: BTreeSet<(WorkerId, u8)>,
+}
+
+impl LinksMachine {
+    /// The members that are unlinked now.
+    pub(crate) fn unlinked(&self) -> impl Iterator<Item = WorkerId> + '_ {
+        self.direct.keys().copied()
+    }
+
+    /// The relays that answered that they have no path to `to` over `hops`
+    /// relays, and whose mark holds.
+    pub(crate) fn no_path(&self, to: WorkerId, hops: u8) -> BTreeSet<WorkerId> {
+        (self.no_path.get(&to).into_iter())
+            .flat_map(|m| m.relays.iter())
+            .filter(|&&(_, h)| h == hops)
+            .map(|&(relay, _)| relay)
+            .collect()
+    }
+
+    /// Ends the marks that name `id`, as the relay or as the member.
+    fn unmark(&mut self, id: WorkerId) {
+        self.no_path.remove(&id);
+        self.no_path.retain(|_, m| {
+            m.relays.retain(|&(relay, _)| relay != id);
+            !m.relays.is_empty()
+        });
+    }
 }
 
 impl Machine for LinksMachine {
@@ -80,7 +154,11 @@ impl Machine for LinksMachine {
                 self.now += 1;
                 let now = self.now;
                 self.failed.retain(|_, &mut at| now - at < BACKOFF_TICKS);
-                self.direct.retain(|_, &mut at| now - at < DIRECT_TICKS);
+            }
+            Input::Round => {
+                self.rounds += 1;
+                let now = self.rounds;
+                self.direct.retain(|_, &mut at| now - at < UNLINKED_ROUNDS);
             }
             Input::Dial(addr) => match self.failed.get(&addr) {
                 Some(&at) => out.push(Output::Refuse {
@@ -97,10 +175,36 @@ impl Machine for LinksMachine {
             }
             Input::Direct(id) => out.push(Output::Direct(id, !self.direct.contains_key(&id))),
             Input::DirectFailed(id, true) => {
-                self.direct.insert(id, self.now);
+                self.direct.insert(id, self.rounds);
             }
             Input::DirectFailed(id, false) => {
                 self.direct.remove(&id);
+            }
+            Input::NoPath {
+                relay,
+                to,
+                hops,
+                via,
+            } => {
+                let marks = self.no_path.entry(to).or_default();
+                if marks.via != via {
+                    // Marks made while it listed others no longer hold.
+                    *marks = Marks {
+                        via,
+                        relays: BTreeSet::new(),
+                    };
+                }
+                marks.relays.insert((relay, hops));
+            }
+            Input::Via(to, via) => {
+                if self.no_path.get(&to).is_some_and(|m| m.via != via) {
+                    self.no_path.remove(&to);
+                }
+            }
+            Input::Linked(id) => self.unmark(id),
+            Input::Gone(id) => {
+                self.direct.remove(&id);
+                self.unmark(id);
             }
         }
     }
@@ -133,6 +237,78 @@ mod tests {
         assert_eq!(out, [Output::Dial(a())]);
     }
 
+    /// A relay with no path to a member stays marked whatever the rounds,
+    /// until the member lists others, a link to either opens, or the
+    /// verdict on either.
+    #[test]
+    fn a_relay_with_no_path_stays_marked_until_an_event_ends_it() {
+        let mut m = LinksMachine::default();
+        let mut out = Vec::new();
+        let no_path = |relay, to, hops| Input::NoPath {
+            relay,
+            to,
+            hops,
+            via: vec![2, 3],
+        };
+        m.step(no_path(2, 9, 2), &mut out);
+        m.step(no_path(3, 9, 2), &mut out);
+        m.step(no_path(3, 8, 2), &mut out);
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2, 3]));
+        // A path over more relays may still exist.
+        m.step(no_path(4, 9, 1), &mut out);
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2, 3]));
+        for _ in 0..100 * UNLINKED_ROUNDS {
+            m.step(Input::Round, &mut out);
+        }
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2, 3]));
+        // The same list ends nothing; another ends the marks for 9 only.
+        m.step(Input::Via(9, vec![2, 3]), &mut out);
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2, 3]));
+        m.step(Input::Via(9, vec![2, 5]), &mut out);
+        assert!(m.no_path(9, 2).is_empty() && m.no_path(9, 1).is_empty());
+        assert_eq!(m.no_path(8, 2), BTreeSet::from([3]));
+        // A link to the relay, or to the member, ends them.
+        m.step(no_path(2, 9, 2), &mut out);
+        m.step(no_path(3, 9, 2), &mut out);
+        m.step(Input::Linked(3), &mut out);
+        assert_eq!(m.no_path(9, 2), BTreeSet::from([2]));
+        assert!(m.no_path(8, 2).is_empty());
+        m.step(Input::Linked(9), &mut out);
+        assert!(m.no_path(9, 2).is_empty());
+        // So does a verdict.
+        m.step(no_path(2, 9, 2), &mut out);
+        m.step(Input::Gone(2), &mut out);
+        assert!(m.no_path(9, 2).is_empty());
+        m.step(no_path(2, 9, 2), &mut out);
+        m.step(Input::Gone(9), &mut out);
+        assert!(m.no_path(9, 2).is_empty());
+        assert!(out.is_empty());
+        assert!(m.no_path.is_empty());
+    }
+
+    /// A member stays unlinked for its rounds, however many ticks pass,
+    /// and no longer once a direct link to it opens.
+    #[test]
+    fn a_member_stays_unlinked_for_its_rounds_or_until_a_link_opens() {
+        let mut m = LinksMachine::default();
+        let direct = |m: &mut LinksMachine| run(m, [Input::Direct(7)])[0].clone();
+        m.step(Input::DirectFailed(7, true), &mut Vec::new());
+        for _ in 0..100 * UNLINKED_ROUNDS {
+            m.step(Input::Tick, &mut Vec::new());
+        }
+        assert_eq!(direct(&mut m), [Output::Direct(7, false)]);
+        for _ in 0..UNLINKED_ROUNDS - 1 {
+            m.step(Input::Round, &mut Vec::new());
+        }
+        assert_eq!(direct(&mut m), [Output::Direct(7, false)]);
+        m.step(Input::Round, &mut Vec::new());
+        assert_eq!(direct(&mut m), [Output::Direct(7, true)]);
+
+        m.step(Input::DirectFailed(7, true), &mut Vec::new());
+        m.step(Input::DirectFailed(7, false), &mut Vec::new());
+        assert_eq!(direct(&mut m), [Output::Direct(7, true)]);
+    }
+
     #[test]
     fn the_links_machine_obeys_the_laws_of_state_machines() {
         let mut x = 7u64;
@@ -140,13 +316,24 @@ mod tests {
             .map(|_| {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let addr = format!("quic://10.0.0.{}:1", (x >> 61) % 4);
-                match (x >> 40) % 11 {
+                let (w, v) = ((x >> 61) % 4, (x >> 58) % 4);
+                match (x >> 40) % 15 {
+                    11 => Input::NoPath {
+                        relay: w,
+                        to: v,
+                        hops: 1 + (x >> 20) as u8 % 2,
+                        via: vec![(x >> 30) % 2],
+                    },
+                    12 => Input::Via(v, vec![(x >> 30) % 2]),
+                    13 => Input::Linked(w),
+                    14 => Input::Gone(w),
                     8 => Input::Direct((x >> 61) % 4),
                     9 => Input::DirectFailed((x >> 61) % 4, true),
                     10 => Input::DirectFailed((x >> 61) % 4, false),
                     0 => Input::Failed(addr),
                     1 => Input::Opened(addr),
                     2 | 3 => Input::Dial(addr),
+                    4 => Input::Round,
                     _ => Input::Tick,
                 }
             })
