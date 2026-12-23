@@ -147,10 +147,6 @@ impl group::Host for WorkerState {
     async fn peers(&mut self) -> wasmtime::Result<Vec<WorkerId>> {
         Ok(self.mesh.view().members().to_vec())
     }
-
-    async fn place(&mut self, key: Vec<u8>, k: u32) -> wasmtime::Result<Vec<WorkerId>> {
-        Ok(self.mesh.place(&key, k as usize))
-    }
 }
 
 /// The arguments of a peer call: the payload's value is the list of
@@ -246,45 +242,6 @@ impl WorkerState {
         self.answer(answer)
     }
 
-    /// `peer.call` of `function` on `target`, ending `within` nanoseconds
-    /// from now, or by the host's own deadline.
-    async fn call_one(
-        &mut self,
-        target: WorkerId,
-        function: String,
-        args: WitPayload,
-        within: Option<u64>,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let (value, handles) = match self.take(args)? {
-            Ok(taken) => taken,
-            Err(e) => return Ok(Err(e)),
-        };
-        if target == self.me {
-            return Ok(Err(WitError::Invalid(format!(
-                "`{function}` is this worker's own function; call it directly"
-            ))));
-        }
-        let (args, wait) = match arguments(value).and_then(|a| Ok((a, Self::wait(within)?))) {
-            Ok(both) => both,
-            Err(e) => return Ok(Err(e)),
-        };
-        let (pedigree, _root, _) = self.begin(&function, &args);
-        let deadline = self.mesh.driver.deadline(wait);
-        let answer = self
-            .mesh
-            .peer_call(
-                target,
-                &function,
-                args,
-                handles,
-                self.caller.as_deref(),
-                pedigree,
-                deadline,
-            )
-            .await;
-        self.answer(answer)
-    }
-
     /// `peer.broadcast` of `function`, ending `within` nanoseconds from
     /// now, or by the host's own deadline.
     async fn broadcast_by(
@@ -324,25 +281,6 @@ impl WorkerState {
 }
 
 impl peer::Host for WorkerState {
-    async fn call(
-        &mut self,
-        target: WorkerId,
-        function: String,
-        args: WitPayload,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.call_one(target, function, args, None).await
-    }
-
-    async fn call_within(
-        &mut self,
-        target: WorkerId,
-        function: String,
-        args: WitPayload,
-        within: u64,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.call_one(target, function, args, Some(within)).await
-    }
-
     async fn call_any(
         &mut self,
         function: String,

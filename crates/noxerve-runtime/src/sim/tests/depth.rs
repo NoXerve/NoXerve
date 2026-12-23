@@ -43,7 +43,9 @@ enum Op {
 /// The hot paths: each with its name, and the modules that the service
 /// crosses before the host. A service calls the SDK's `Function`s and
 /// `State`, which wrap the bindings, and a hold's binding itself; the WIT
-/// boundary is one module.
+/// boundary is one module. `call` is a call sent straight to each other
+/// worker, as `peer.broadcast-within` sends it: since no call names one
+/// worker, it is the path a call to a named worker took.
 const PATHS: &[(&str, &[&str], Op)] = &[
     ("call", &["sdk", "wit"], Op::Call),
     ("call-key", &["sdk", "wit"], Op::CallKey),
@@ -54,17 +56,23 @@ const PATHS: &[(&str, &[&str], Op)] = &[
     ("hold", &["wit"], Op::Hold),
 ];
 
-/// Runs `op` as the component `c` on worker 1, with `other` a worker of
-/// the group. Calls give their deadline, as the SDK's do.
-async fn run(c: &mut Component, op: Op, other: WorkerId) -> Result<(), String> {
+/// Runs `op` as the component `c` on worker 1. Calls give their deadline,
+/// as the SDK's do.
+async fn run(c: &mut Component, op: Op) -> Result<(), String> {
+    let ten_seconds = 10_000_000_000;
+    if let Op::Call = op {
+        let all = c.broadcast_within("w.where", vec![], ten_seconds).await;
+        return match all.into_iter().find_map(|(_, got)| got.err()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+    }
     let to = match op {
-        Op::Call => Some(Peer::One(other)),
         Op::CallKey => Some(Peer::Key(b"k")),
         Op::CallAny => Some(Peer::Any),
         _ => None,
     };
     if let Some(to) = to {
-        let ten_seconds = 10_000_000_000;
         return c
             .call_within(to, "w.where", vec![], ten_seconds)
             .await
@@ -96,20 +104,19 @@ fn measured() -> Vec<Vec<Stack>> {
         let mut c = Component::on(me.mesh(), &state);
         // Steady state: links to every worker, a fenced key, chosen voters.
         for w in me.peers().into_iter().filter(|&w| w != me.id()) {
-            c.call(w, "w.where", vec![]).await.unwrap();
+            me.call(w, "w.where", vec![], vec![]).await.unwrap();
         }
         c.put("sum", b"n", &Value::Int(1)).await.unwrap();
         let lead = me.hold("lead").unwrap();
         lead.acquire().await.unwrap();
         lead.release().await.unwrap();
         group.world.sleep(millis(500)).await;
-        let other = group.worker(2).unwrap().id();
         let mut all = Vec::new();
         for &(name, _, op) in PATHS {
             // The tasks it started run on after it returns.
             let world = group.world.clone();
             let operation = async {
-                let done = run(&mut c, op, other).await;
+                let done = run(&mut c, op).await;
                 world.sleep(millis(100)).await;
                 done
             };

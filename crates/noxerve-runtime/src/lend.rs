@@ -107,8 +107,8 @@ impl Lending {
                 Ok(self.answer(mesh, &mut st, link.id))
             }
             LocalHoldOp::Confirm => self.confirm(mesh, link.id).await,
-            LocalHoldOp::Release => self.give_up(mesh, link.id, None).await,
-            LocalHoldOp::Handover { to } => self.give_up(mesh, link.id, Some(to)).await,
+            LocalHoldOp::Release => self.give_up(mesh, link.id, false).await,
+            LocalHoldOp::Handover => self.give_up(mesh, link.id, true).await,
             LocalHoldOp::Holder => {
                 let st = self.lock();
                 let holder = self.hold(mesh).holder().map(|(worker, token)| {
@@ -311,18 +311,19 @@ impl Lending {
     }
 
     /// The client stops acting and releases the hold, or hands it over to
-    /// worker `to`; a client still waiting gives up.
+    /// the worker the runtime library places next for it, or releases it
+    /// if no other worker is known; a client still waiting gives up.
     async fn give_up(
         self: &Arc<Self>,
         mesh: &Arc<Mesh>,
         link: u64,
-        to: Option<WorkerId>,
+        handover: bool,
     ) -> Result<LocalHoldAnswer, Failure> {
         {
             let mut st = self.lock();
             let waiting =
                 st.queue.contains(&link) || (st.lessee == Some(link) && st.lent.is_none());
-            if waiting && to.is_none() {
+            if waiting && !handover {
                 st.cancelled.push(link);
                 drop(st);
                 self.changed.notify_waiters();
@@ -336,9 +337,12 @@ impl Lending {
             self.rt.set_lent(false);
         }
         let hold = self.hold(mesh);
-        let result = match to {
-            Some(to) => hold.handover(to).await,
-            None => hold.release().await,
+        let result = match handover {
+            true => match hold.handover_next().await {
+                Err(HoldError::UnknownSuccessor) => hold.release().await,
+                handed => handed,
+            },
+            false => hold.release().await,
         };
         self.end();
         match result {
@@ -347,7 +351,7 @@ impl Lending {
             Err(HoldError::NotHeld) => Ok(LocalHoldAnswer::NotHeld),
             // It stopped acting either way, and the release goes on until
             // a majority took it.
-            Err(_) if to.is_none() => Ok(LocalHoldAnswer::Done),
+            Err(_) if !handover => Ok(LocalHoldAnswer::Done),
             Err(e) => Err(Failure::new(FailureKind::Unavailable, e.to_string())),
         }
     }

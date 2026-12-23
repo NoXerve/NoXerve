@@ -42,7 +42,8 @@
 //! * [`storage`]: the fixed paths of the declared storage spaces;
 //! * [`info!`], [`warn!`], [`error!`], [`debug!`], [`trace!`]: logging
 //!   through the host;
-//! * [`my_id`], [`peers`], [`place`]: this worker and where things live;
+//! * [`my_id`], [`peers`]: this worker and its group, for logs and
+//!   status;
 //! * [`caller`]: who made the call this worker is running, as the
 //!   runtime library checked the caller's credential;
 //! * [`platform`]: the raw `noxerve:platform` bindings of `types`, `group`,
@@ -51,8 +52,8 @@
 //! * [`kernel`]: the kernel interfaces, `dynamic` and `manage`, for a
 //!   service in kernel mode only.
 //!
-//! The SDK has no way to name a node: placement is the runtime library's
-//! (rule G1).
+//! The SDK has no way to name a node, or a worker to run a call or take a
+//! hold. Placement is the runtime library's (rule G1).
 
 #![deny(unsafe_code)]
 
@@ -181,20 +182,17 @@ pub trait Service {
     fn stop() {}
 }
 
-/// This worker's id.
+/// This worker's id, for logs and status. No call takes a worker id. A
+/// service reaches other workers by key, by load or all at once (rule G1).
 pub fn my_id() -> WorkerId {
     platform::group::my_id()
 }
 
-/// The workers of this service in the current view, this one included.
+/// The workers of this service in the current view, this one included,
+/// for logs and status. The view changes, and no call takes a worker id
+/// (rule G1).
 pub fn peers() -> Vec<WorkerId> {
     platform::group::peers()
-}
-
-/// The `k` distinct workers of this service responsible for `key`. Every
-/// worker computes the same answer without communicating.
-pub fn place(key: impl AsRef<[u8]>, k: u32) -> Vec<WorkerId> {
-    platform::group::place(key.as_ref(), k)
 }
 
 /// Who made the call this worker is running, as the caller's credential
