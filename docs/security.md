@@ -144,6 +144,7 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 | A stored `blob` item is checked only when it is read, sent or written again | Damage on a replica's disk that nobody reads goes unseen, and the blob is lost if its other copies go first | Hardening: stored items read back |
 | A worker that lost its state no longer knows the `blob`s it pinned, and a replica does not ask about a pin again | Such a pin, or one whose last `unpin` was lost after the worker forgot it, stays on its replica with the blob for good | Hardening: bounded memory |
 | A `SinkFence` keeps every effect id; effect records keep floors of workers that never return | Memory grows without bound (item 36) | Hardening: bounded memory |
+| Availability (G8) is not checked end to end | The calls bus checks that every root call ends once the faults end, but nothing checks that a call that can reach an eligible worker is answered within its deadline | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): chaos tests for services |
 
 ### Zero time
 
@@ -182,7 +183,7 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 | `health` and `drain` are not required exports | A cutover cannot tell when a new version is ready or an old one is done | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): lifecycle exports |
 | Majority cutover is not built or tested | Nothing checks that an update keeps a majority of every quorum answering, so updating is not yet without downtime | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): a majority-cutover test on the simulator |
 | Routing is not fenced by a serving epoch | During an update, new calls can reach workers of either version | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): routing fenced by the serving epoch |
-| Rules S4 (no singletons) and S6 (any worker may vanish) are checked by review | A service that assumes it is alone, or that a worker survives, passes every check | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): chaos tests for services |
+| Rules S4 (no singletons), S6 (any worker may vanish) and S9 (one mechanism each) are checked by review | A service that assumes it is alone, or that a worker survives, or runs its own failure detector, passes every check | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): chaos tests for services |
 | A function's declared law is trusted | A function declared `idempotent` that is not is retried as if it were (rule S8) | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): service primitives that ask for laws; Hardening: the checks checked |
 
 ### Mixing rungs
@@ -209,6 +210,6 @@ The [design principles](README.md#design-principles) each name their enforcer. T
 | 12. Platform independence | The driver's interfaces run whole workers on tokio and in a simulation; the engine is not yet behind one, and no build without an operating system is checked | Hardening: the deterministic core |
 | 13. Use published mechanisms | Review only, against the [decision checklist](decisions.md#the-decision-checklist) | none: a method, not a property |
 | 15. A protocol and a library, no program | Nothing checks that the workspace builds no program of NoXerve's own | Hardening: a CI check |
-| 16. Shallow nesting, deep modules | The [depth](foundations.md#depth-and-span) of the hot paths of hosted services is held to four layers, but not that of the calls of program workers, nor that of the path from an arriving frame to the function it runs; the SDK's own layers are counted by rule, not measured; the `register` and `map` paths cross five | Hardening: the hot paths in fewer layers, with the SDK restructured |
+| 16. Shallow nesting, deep modules | The [depth](foundations.md#depth-and-span) of the hot paths of hosted services is held to four modules, but not that of the calls of program workers, nor that of the path from an arriving frame to the function it runs; the SDK's own modules are counted by rule, not measured; the `register` and `map` paths cross five | Hardening: the hot paths through fewer modules, with the SDK restructured |
 | 17. Each kind of guarantee in its own mathematics | The laws of [adaptation](foundations.md#correctness-data-and-adaptation) are checked for gossip, failure detection and balancing, but not for scaling: nothing checks that the worker count converges within its bound, never oscillates and overshoots by a bounded amount | [M2](roadmap.md#m2-many-nodes): scaling |
 | Minimal coordination ([foundations.md](foundations.md#the-principle-stated-formally), clause 4) | Checked for queries by the label laws of R13; elsewhere by review, against question 2 of the [decision checklist](decisions.md#the-decision-checklist) | none: review |

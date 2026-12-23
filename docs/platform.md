@@ -35,7 +35,7 @@ The runtime library adds only what is missing (planned): framing, retries, fragm
 ```mermaid
 flowchart TD
     core["NoXerve runtime library<br/>membership, placement, state, calls"]
-    adapt["link layer<br/>adds framing, retries, fragmentation,<br/>encryption only where a driver lacks them"]
+    adapt["links layer<br/>adds framing, retries, fragmentation,<br/>encryption only where a driver lacks them"]
     quic["QUIC<br/>reliable, ordered, encrypted"]
     tcp["TCP<br/>reliable, ordered"]
     shm["shared memory<br/>reliable, ordered, same node"]
