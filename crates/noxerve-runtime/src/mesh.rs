@@ -271,6 +271,9 @@ pub(crate) struct Mesh {
     /// the conformance test of the links machine (tests only).
     #[cfg(test)]
     pub(crate) hold_links: Mutex<Vec<HoldLinkSeen>>,
+    /// The direct links that dials for holds' voters opened (tests only).
+    #[cfg(test)]
+    pub(crate) voter_links: AtomicU64,
 }
 
 /// What a member link did, as the conformance test of the links machine
@@ -386,6 +389,8 @@ impl Mesh {
             relays: relay::Relays::new(config.relay_limits),
             #[cfg(test)]
             hold_links: Mutex::default(),
+            #[cfg(test)]
+            voter_links: AtomicU64::new(0),
         });
         (mesh, inbox)
     }

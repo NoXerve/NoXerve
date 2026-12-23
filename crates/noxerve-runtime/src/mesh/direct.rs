@@ -34,7 +34,11 @@ impl Mesh {
         let mesh = self.clone();
         self.driver.spawn(async move {
             let opened = match mesh.reach_member(id).await {
-                Ok(_) => true,
+                Ok(_) => {
+                    #[cfg(test)]
+                    (mesh.voter_links).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
                 Err(u) => {
                     if u.unreachable {
                         mesh.step_links(links::Input::DirectFailed(id, true));

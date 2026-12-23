@@ -11,6 +11,8 @@
 //! stands apart from what is asked of the voters. Membership's own messages
 //! are not in it: they are in what an idle worker sends.
 
+use std::sync::atomic::Ordering;
+
 use noxerve_replication::hold::succession;
 
 use super::*;
@@ -203,7 +205,23 @@ impl Counted {
         // Until the announcement is sent.
         self.world.sleep(millis(100)).await;
         let count = self.world.counted();
+        let opened = || holder.mesh().voter_links.load(Ordering::Relaxed);
+        let before = opened();
         self.restore(loss, &home, &holder).await;
+        // Back from a cut, the lost holder links directly to its voters
+        // again, once to each.
+        let relinked = if loss == Loss::Cut {
+            let linked = || {
+                let others = voters.iter().filter(|&&v| v != holder.id());
+                others
+                    .into_iter()
+                    .all(|&v| holder.mesh().holds_direct_link(v))
+            };
+            self.until(linked).await;
+            Some(opened() - before)
+        } else {
+            None
+        };
 
         let homes: BTreeMap<u64, WorkerId> = (self.workers().into_iter())
             .map(|(h, w)| (h.id, w.id()))
@@ -279,6 +297,9 @@ impl Counted {
             "share": {"out of order": u64::from(next != order[1])},
             "kinds": kinds(&count, 1.0),
         });
+        if let Some(relinked) = relinked {
+            cost["links to voters once back"] = json!(relinked);
+        }
         if let Some((stopped, both)) = both {
             cost["rounds"]["stopped"] = json!(stopped);
             cost["rounds"]["both"] = json!(both);
