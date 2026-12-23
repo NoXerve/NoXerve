@@ -99,12 +99,14 @@ use crate::wire::{self, Admitted, Failure, FailureKind, Stored};
 mod admission;
 mod callable;
 mod error;
+mod founder;
 mod stop;
 
 pub(crate) use admission::Admit;
 pub use admission::{Decision, Presented, Role, admit_by_credential, admit_by_shared_secret};
 pub use callable::Callable;
 pub use error::{JoinError, WorkerError};
+pub use founder::{Founder, Founding};
 pub use stop::Drained;
 
 /// Facts about a worker for people and programs, such as its name. The
@@ -199,22 +201,15 @@ pub enum Event {
         /// Why, as [`JoinError`] says it.
         reason: String,
     },
-}
-
-/// What a worker does when nobody can admit it: every address it joins
-/// through refused, did not answer, or leads to workers that are joining
-/// themselves and that nobody can admit either. See
-/// [`WorkerBuilder::founding`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Founding {
-    /// It fails with [`JoinError`], unless a worker it waits for starts a
-    /// group.
-    #[default]
-    Fail,
-    /// It waits, and keeps asking, until a worker admits it.
-    Wait,
-    /// It starts a group of its own.
-    Found,
+    /// This worker, set to found, waits to start a group on this start: see
+    /// [`Founder`]. It comes again when what it waits on changes, before
+    /// the worker runs through [`WorkerBuilder::on_event`] alone.
+    FoundingWaits {
+        /// Its worker id.
+        worker: WorkerId,
+        /// Its incarnation.
+        incarnation: noxerve_replication::Incarnation,
+    },
 }
 
 /// A call or an invocation that a native function answers.
@@ -590,6 +585,7 @@ pub struct WorkerBuilder {
     node: Option<String>,
     join: Vec<String>,
     founding: Founding,
+    founder: Founder,
     credential: Vec<u8>,
     secret: Option<SharedSecret>,
     detail: Detail,
@@ -703,9 +699,9 @@ impl WorkerBuilder {
     /// Workers that start together with each other's addresses tell each
     /// other what they wait for, and a worker takes none of these steps
     /// while a member of a group may still admit one of those it waits
-    /// for. Set [`Founding::Found`] on one worker of a group at most: of
-    /// two, one starts the group if it can reach the other, or the other
-    /// it; if neither can, each starts its own.
+    /// for. Of several set to [`Founding::Found`] that reach each other,
+    /// one starts the group, and one that gives way may wait: see
+    /// [`Founder`]. If none reaches another, each starts its own.
     pub fn founding(mut self, founding: Founding) -> Self {
         self.founding = founding;
         self
@@ -1128,6 +1124,7 @@ impl WorkerBuilder {
                     self.founding
                 },
                 addrs: std::mem::take(&mut self.join),
+                founder: self.tell_founder(),
                 draw,
                 starts: starts.clone(),
             },
@@ -1460,6 +1457,7 @@ impl Worker {
             node: None,
             join: Vec::new(),
             founding: Founding::default(),
+            founder: Founder::default(),
             credential: Vec::new(),
             secret: None,
             detail: Detail::new(),

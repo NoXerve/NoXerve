@@ -123,9 +123,9 @@ pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use watch::{Cursor, Watch};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
-    Callable, Decision, Detail, Drained, Event, Founding, Functions, Gone, Health, JoinError, Keys,
-    PeerInfo, Presented, Reply, Request, Role, Store, Swap, Wasm, Worker, WorkerBuilder,
-    WorkerError, admit_by_credential,
+    Callable, Decision, Detail, Drained, Event, Founder, Founding, Functions, Gone, Health,
+    JoinError, Keys, PeerInfo, Presented, Reply, Request, Role, Store, Swap, Wasm, Worker,
+    WorkerBuilder, WorkerError, admit_by_credential,
 };
 
 pub use noxerve_credential as credential;
