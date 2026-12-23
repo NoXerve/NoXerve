@@ -1,7 +1,8 @@
 //! Checks `hello` frames and the proof of a shared secret, `map` entries and digests, `register` and `epoch`
 //! frames, hold frames, between workers and lent to local clients, the
 //! frames of effect records' waits, `invoke` frames and the frames of a
-//! worker in limbo's watch,
+//! worker in limbo's watch, the hellos of links opened to ask, and the
+//! echo that gives a replaced link its place back,
 //! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
@@ -17,12 +18,12 @@ use noxerve_runtime::replication::hold::{
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim, EpochReply, EpochRequest,
-    EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
-    HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal, HoldToken,
-    HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered,
-    RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, Start,
-    StartGone, StateFrame, StateMessage, Target, WatchStart,
+    self, Asks, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim, EpochReply,
+    EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder, HoldKey,
+    HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
+    HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
+    Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root,
+    Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
 };
 use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
@@ -673,6 +674,34 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "a newcomer's hello on the link it opens to ask to join",
+            Frame::Hello(Hello {
+                version: wire::VERSION,
+                service: Some("org.noxerve.example.hello".into()),
+                digest: Some("ab".repeat(32)),
+                listen: Some("quic://127.0.0.1:4001".into()),
+                incarnation: Some(0x8000_0000_0000_0002),
+                credential: Vec::new(),
+                proof: Vec::new(),
+                detail: BTreeMap::new(),
+                asks: Some(Asks::Join),
+            }),
+        ),
+        (
+            "the hello of a worker in limbo on the link it opens to watch",
+            Frame::Hello(Hello {
+                version: wire::VERSION,
+                service: Some("org.noxerve.example.hello".into()),
+                digest: Some("ab".repeat(32)),
+                listen: Some("quic://127.0.0.1:4001".into()),
+                incarnation: Some(0x8000_0000_0000_0002),
+                credential: Vec::new(),
+                proof: Vec::new(),
+                detail: BTreeMap::new(),
+                asks: Some(Asks::Watch),
+            }),
+        ),
+        (
             "start-gone for that start, passed by a later one",
             Frame::StartGone(StartGone {
                 id: 1,
@@ -681,6 +710,18 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     incarnation: 0x8000_0000_0000_0001,
                 },
                 later: Some(0x8000_0000_0000_0002),
+            }),
+        ),
+        (
+            "echo on a link that another of the same start replaced",
+            Frame::Echo(Echo {
+                id: 0xfedc_ba98_7654_3210,
+            }),
+        ),
+        (
+            "echoed, its answer",
+            Frame::Echoed(Echo {
+                id: 0xfedc_ba98_7654_3210,
             }),
         ),
         (

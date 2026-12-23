@@ -216,6 +216,20 @@ async fn a_link_that_has_closed_never_serves_again() {
     drop(old_tx);
     until("the old link closes", || link_closed(&mesh, first)).await;
     assert_eq!(serving(&mesh, worker), None);
+    // Its close, replayed step by step in the order `closed()` takes them,
+    // with the new link's close in between: it is shut as its close
+    // begins, and leaves the pool after.
+    let (first, old, _old_tx) = served(&mesh, peer).await;
+    let (second, _new, new_tx) = served(&mesh, peer).await;
+    let link = mesh.links.lock().unwrap()[&first].clone();
+    mesh.links.lock().unwrap().remove(&first);
+    link.shut();
+    drop(new_tx);
+    until("the new link closes", || link_closed(&mesh, second)).await;
+    assert_eq!(serving(&mesh, worker), None);
+    assert!(asked(&old).is_empty());
+    mesh.unpool(&link);
+    assert_eq!(serving(&mesh, worker), None);
     // Both close at once, many times.
     for _ in 0..20 {
         let (first, _old, old_tx) = served(&mesh, peer).await;
@@ -236,7 +250,7 @@ async fn a_link_that_has_closed_never_serves_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watch_link_is_never_a_replaced_one() {
     let (mesh, _jobs, peer, worker) = member();
-    let (watching, _watch_tx) = link_asking(&mesh, peer, 1, Some(wire::Asks::Watch));
+    let (watching, watch_tx) = link_asking(&mesh, peer, 1, Some(wire::Asks::Watch));
     until("the watch link is admitted", || {
         let links = mesh.links.lock().unwrap();
         links
@@ -245,6 +259,18 @@ async fn a_watch_link_is_never_a_replaced_one() {
     })
     .await;
     let (id, _fed, tx) = served(&mesh, peer).await;
+    // The watch comes after the later link took the place.
+    let watch = wire::WatchStart {
+        id: 1,
+        start: wire::Start {
+            worker: 7,
+            incarnation: 1,
+        },
+    };
+    watch_tx
+        .send(wire::encode(&Frame::WatchStart(watch)).unwrap())
+        .unwrap();
+    round_trip(&watching, &watch_tx, 2).await;
     drop(tx);
     until("the serving link closes", || link_closed(&mesh, id)).await;
     assert_eq!(serving(&mesh, worker), None);
@@ -257,7 +283,13 @@ async fn a_watch_link_is_never_a_replaced_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gone_start_ends_its_own_links_only() {
     let (mesh, _jobs, peer, worker) = member();
+    // The gone start's link first: a link of a start that a later one
+    // passed is refused at its hello.
     let (gone, _gone_tx) = link_from(&mesh, peer, 8 << 32);
+    until("the gone start's link is admitted", || {
+        mesh.links.lock().unwrap().values().any(|l| l.is_admitted())
+    })
+    .await;
     let (later, later_tx) = link_asking(&mesh, peer, 9 << 32, Some(wire::Asks::Join));
     until("both are admitted", || {
         let links = mesh.links.lock().unwrap();
