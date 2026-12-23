@@ -2294,7 +2294,7 @@
     {
       "at most": 2.0,
       "cost": "idle worker, hold contested, each round",
-      "known": "the holder tells every worker of each confirm itself",
+      "known": "workers exchange whole member lists",
       "metric": "balance/bytes",
       "why": "the same"
     },

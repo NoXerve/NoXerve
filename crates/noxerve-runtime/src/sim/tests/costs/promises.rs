@@ -37,7 +37,6 @@ const CUT: &str = Loss::Cut.cost();
 const PLAN: &str = Loss::Plan.cost();
 
 /// What has to change before a promise holds.
-const ANNOUNCED: &str = "the holder tells every worker of each confirm itself";
 const LISTS: &str = "workers exchange whole member lists";
 const LINKS: &str = "a worker links to every other, and closes no link";
 const BUCKETS: &str =
@@ -137,7 +136,7 @@ const PROMISES: &[Promise] = &[
     (CONTESTED, "bytes", LOG, "as without a hold", Some(LISTS)),
     (CONTESTED, "busiest/frames", CONSTANT, "the holder asks five voters", None),
     (CONTESTED, "balance/frames", AtMost(2), "the holder does little more than the others", None),
-    (CONTESTED, "balance/bytes", AtMost(2), "the same", Some(ANNOUNCED)),
+    (CONTESTED, "balance/bytes", AtMost(2), "the same", Some(LISTS)),
 ];
 
 /// The promises, as they stand in the file of the runs.
