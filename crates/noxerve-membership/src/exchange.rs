@@ -56,8 +56,8 @@ impl Membership {
 
     /// Leaves the cluster: tells `indirect_checks` members directly and
     /// lets the announcement spread with gossip. The member stops probing,
-    /// but keeps answering probes (which carry the announcement) until the
-    /// caller stops driving it.
+    /// but those it [`watch`](Self::watch)es, and keeps answering probes
+    /// (which carry the announcement) until the caller stops driving it.
     pub fn leave(&mut self) -> Output {
         self.init();
         if self.left {
@@ -126,7 +126,9 @@ impl Membership {
             self.run_probes();
             self.start_probes();
             self.rejoin();
-            if self.round >= self.next_sync {
+            // Only a member in the group gives its list: one that is not
+            // has none to give, and its list would make a group of its own.
+            if self.joined && self.round >= self.next_sync {
                 self.next_sync = self.round + u64::from(self.config.sync_rounds_for(self.len()));
                 if let Some(peer) = self.pick_alive(1, None).pop() {
                     let members = self.full_state();
@@ -140,6 +142,8 @@ impl Membership {
                     );
                 }
             }
+        } else if !self.watching.is_empty() {
+            self.watch_round();
         }
         let round = self.round;
         self.forwards
@@ -250,7 +254,7 @@ impl Membership {
             } => {
                 let was_in = self.in_view(from);
                 self.apply_all(gossip);
-                if !was_in && self.in_view(from) && !self.left {
+                if !was_in && self.in_view(from) && !self.left && self.joined {
                     // An ack brought its sender back: it answered an
                     // attempt at a lost member. The two lists may differ
                     // in many members, as after a partition: exchange
@@ -303,8 +307,11 @@ impl Membership {
                     self.miss(target, check);
                 }
             }
+            // A member not in the group yet answers no join: its answer
+            // would put the newcomer in a group that nobody else knows.
             Message::Join { member, .. } => {
-                if !self.left && member.id == from && member.status == Status::Alive {
+                if !self.left && self.joined && member.id == from && member.status == Status::Alive
+                {
                     let addr = member.addr.clone();
                     self.apply(member);
                     let members = self.full_state();
@@ -381,7 +388,7 @@ impl Membership {
         Ok(self.receive(from, message))
     }
 
-    fn init(&mut self) {
+    pub(super) fn init(&mut self) {
         if !self.started {
             self.started = true;
             self.last_fresh = self.round;
@@ -394,7 +401,7 @@ impl Membership {
 
     /// Ends a call: hands out what it produced, every message stamped with
     /// this member's heartbeat.
-    fn take_output(&mut self) -> Output {
+    pub(super) fn take_output(&mut self) -> Output {
         self.settle_first();
         let mut out = std::mem::take(&mut self.out);
         for o in &mut out.messages {

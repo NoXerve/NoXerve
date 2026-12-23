@@ -144,3 +144,102 @@ def test_a_call_credential_crosses_the_connection_once():
         (None, 1),
         (None, None),
     ]
+
+
+class _RefusingLink:
+    """A link whose worker refuses the hello and closes the connection, so
+    that the next send fails before the reader has read the refusal."""
+
+    peer_id = bytes(32)
+
+    def __init__(self):
+        import threading
+
+        self.sends = 0
+        self.closed = threading.Event()
+        self.read = False
+
+    def send(self, payload: bytes) -> None:
+        from noxerve import ConnectionClosed
+
+        self.sends += 1
+        if self.sends > 1:
+            self.closed.set()
+            raise ConnectionClosed("[Errno 32] Broken pipe")
+
+    def recv(self):
+        from noxerve import datatype
+
+        # The refusal arrived before the close; it is read only once the
+        # send found the connection closed.
+        self.closed.wait()
+        if not self.read:
+            self.read = True
+            return datatype.dumps({"refused": {"id": 0, "reason": "denied", "message": "no"}})
+        return None
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def test_a_send_that_finds_the_connection_closed_raises_the_refusal_before_it():
+    from noxerve import Refused
+    from noxerve.client import Client
+
+    client = Client(_RefusingLink())
+    with pytest.raises(Refused) as refused:
+        client._call("jobs.whoami")
+    assert refused.value.reason == "denied"
+    client.close()
+
+
+class _ProvingLink(_EchoLink):
+    """An echo link that exports fixed bytes, as a handshake would."""
+
+    def export(self, label: bytes) -> bytes:
+        return bytes([len(label)]) * 32
+
+
+def test_a_hello_carries_the_proof_of_the_secret_never_the_secret():
+    from noxerve import PeerKey
+    from noxerve.client import DIAL, PROOF_LABEL, Client, proof
+
+    secret = b"the secret this group shares"
+    key = PeerKey.generate()
+    link = _ProvingLink()
+    client = Client(link, secret=secret, key=key)
+    (hello,) = [f["hello"] for f in link.sent if "hello" in f]
+    assert hello["proof"] == proof(secret, link.export(PROOF_LABEL), DIAL, key.peer_id)
+    assert secret not in datatype_dumps({"hello": hello})
+    client.close()
+
+
+def test_a_short_secret_is_refused():
+    from noxerve.client import Client
+
+    with pytest.raises(ValueError):
+        Client(_ProvingLink(), secret=b"too short")
+
+
+def datatype_dumps(frame) -> bytes:
+    from noxerve import datatype
+
+    return datatype.dumps(frame)
+
+
+def test_a_credential_that_is_no_admission_credential_is_refused():
+    import json
+    import pathlib
+
+    from noxerve.client import Client, _is_credential
+
+    vectors = pathlib.Path(__file__).parents[3] / "spec" / "vectors" / "credentials.json"
+    for made in json.loads(vectors.read_text())["credentials"]:
+        well_formed = made["name"] != "garbage"
+        assert _is_credential(bytes.fromhex(made["bytes"])) == well_formed, made["name"]
+    for raw in (b"the secret this group shares", bytes(range(32)), b"\x12\x05abc"):
+        assert not _is_credential(raw)
+        with pytest.raises(ValueError):
+            Client(_ProvingLink(), credential=raw)
+        with pytest.raises(ValueError):
+            Client.connect_unix("/nonexistent/socket", credential=raw)

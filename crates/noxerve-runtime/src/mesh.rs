@@ -6,11 +6,11 @@
 //! other workers of the service are kept in a pool, one per worker, and are
 //! opened again when needed.
 //!
-//! Admission comes first. Each side of a link sends a [`Hello`] with its
-//! credential and detail, and each side asks its program's admission
-//! decision about the other's (see [`crate::Admission`]). A refused peer
-//! gets [`Frame::Refused`] and the link closes; nothing else it sends is
-//! read.
+//! Admission comes first. The side that opened a link sends its [`Hello`]
+//! first, the other side its own only once its program's admission
+//! decision admitted that one (see [`greet`]), so a peer it refuses learns
+//! nothing of it. A refused peer gets [`Frame::Refused`] and the link
+//! closes; nothing else it sends is read.
 //!
 //! Membership (`noxerve-membership`) runs over these links: the mesh drives
 //! it with the pacer's ticks, sends its messages as
@@ -33,15 +33,19 @@
 //! A member that this worker cannot link to directly is reached through
 //! other members: see [`relay`].
 
+mod admission;
 mod gossip;
+mod greet;
 mod invoke;
 pub(crate) mod leave;
+pub(crate) mod limbo;
 mod lineage;
 pub(crate) mod post;
 mod ranking;
 pub(crate) mod relay;
 mod routing;
-mod starts;
+pub(crate) mod starts;
+mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -64,7 +68,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
-use crate::driver::{DIAL_TICKS, Deadline, DialError, Driver, Moment};
+use crate::driver::{Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::incarnation::KnownStarts;
@@ -75,6 +79,7 @@ use crate::machines::view::{self, ViewMachine};
 use crate::machines::{self, calls, links};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
+use crate::secret::SharedSecret;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, BlobFrame, Call, DESCRIBE, DROP_SESSION, Desc, FUNCTIONS, Failure, FailureKind,
@@ -150,6 +155,8 @@ pub(crate) struct MeshConfig {
     pub lending: BTreeMap<String, Arc<Lending>>,
     /// What this worker presents for admission.
     pub credential: Vec<u8>,
+    /// The secret the group shares, if it admits by one.
+    pub secret: Option<SharedSecret>,
     /// Facts about this worker, gossiped to the group.
     pub detail: Detail,
     /// Metadata the runtime library announces besides the fixed entries,
@@ -194,6 +201,7 @@ pub(crate) struct Mesh {
     /// The effect records this worker wrote.
     pub(crate) effects: Effects,
     credential: Vec<u8>,
+    secret: Option<SharedSecret>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
     /// The calls and invocations this worker is running.
@@ -226,6 +234,10 @@ pub(crate) struct Mesh {
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,
+    /// What a worker in limbo hears of, until it is in its group.
+    limbo: Mutex<Option<mpsc::UnboundedSender<limbo::Heard>>>,
+    /// The watches workers in limbo keep here.
+    watches: Mutex<watch::Watches>,
     pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
     /// Set, under the `links` lock, once this worker has left: from then on
@@ -293,6 +305,7 @@ impl Mesh {
             roots: Roots::new(me, config.incarnation),
             effects: Effects::default(),
             credential: config.credential,
+            secret: config.secret,
             detail: Mutex::new(config.detail),
             announced: Mutex::new(config.announced),
             in_flight: Default::default(),
@@ -317,6 +330,8 @@ impl Mesh {
             routed: routing::Routed::default(),
             complete: OnceLock::new(),
             in_group: Notify::new(),
+            limbo: Mutex::new(None),
+            watches: Mutex::default(),
             pool: Mutex::new(BTreeMap::new()),
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
@@ -447,39 +462,6 @@ impl Mesh {
         self.driver.since(self.started)
     }
 
-    fn hello(&self) -> Hello {
-        Hello {
-            version: wire::VERSION,
-            service: Some(self.service.clone()),
-            digest: Some(self.digest.clone()),
-            listen: self.listen.get().cloned(),
-            incarnation: Some(self.incarnation),
-            credential: self.credential.clone(),
-            detail: self.detail.lock().expect("detail lock").clone(),
-        }
-    }
-
-    /// The hello this worker sends, for a join handshake before the mesh
-    /// starts.
-    pub(crate) fn hello_from(
-        service: &str,
-        digest: &str,
-        listen: &str,
-        incarnation: Incarnation,
-        credential: &[u8],
-        detail: &Detail,
-    ) -> Hello {
-        Hello {
-            version: wire::VERSION,
-            service: Some(service.to_string()),
-            digest: Some(digest.to_string()),
-            listen: Some(listen.to_string()),
-            incarnation: Some(incarnation),
-            credential: credential.to_vec(),
-            detail: detail.clone(),
-        }
-    }
-
     pub(crate) fn meta(&self) -> BTreeMap<String, String> {
         let mut meta = wire::member_meta(
             &self.service,
@@ -490,9 +472,12 @@ impl Mesh {
         meta.extend(self.holds.values().filter_map(|l| l.advert()));
         meta.insert(wire::META_PEER.into(), self.key.peer_id().to_string());
         meta.insert(wire::META_START.into(), self.incarnation.to_string());
-        let via = self.relays.via();
+        let (via, all) = self.relays.via();
         if !via.is_empty() {
             meta.insert(wire::META_VIA.into(), via);
+        }
+        if all {
+            meta.insert(wire::META_VIA_DIALLED.into(), "1".into());
         }
         meta.extend(self.announced.lock().expect("announced lock").clone());
         meta
@@ -603,7 +588,7 @@ impl Mesh {
         self: &Arc<Self>,
         listeners: Vec<Box<dyn Listener>>,
         addr: String,
-        join: Vec<String>,
+        (join, limbo): (Vec<String>, Option<limbo::Limbo>),
         listed: Option<Vec<WorkerId>>,
         complete: Arc<tokio::sync::watch::Sender<bool>>,
     ) {
@@ -625,6 +610,9 @@ impl Mesh {
             NodeDraws::new(self.draw_key.clone(), self.me, self.incarnation),
         );
         self.core.lock().expect("core lock").view = Some(ViewMachine::new(membership, listed));
+        if let Some(limbo) = limbo {
+            self.enter_limbo(limbo);
+        }
         self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
         for listener in listeners {
@@ -635,10 +623,10 @@ impl Mesh {
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
                         Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
-                            m.driver.spawn(async move { conn.close().await });
+                            conn.abort();
                         }
                         Ok(conn) => {
-                            m.adopt(conn);
+                            m.accept(conn);
                         }
                         Err(LinkError::Closed) => break,
                         Err(_) => {}
@@ -681,7 +669,7 @@ impl Mesh {
             let Some(m) = mesh.upgrade() else {
                 return false;
             };
-            m.step_core_then(machines::Input::Tick, || {});
+            m.step_core_then(machines::Input::Tick(m.driver.now()), || {});
             if entropy.tick() {
                 m.anti_entropy();
             }
@@ -715,6 +703,19 @@ impl Mesh {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The members that are unlinked now: a direct link to them failed
+    /// lately ([`links::UNLINKED_ROUNDS`]).
+    pub(crate) fn unlinked(&self) -> BTreeSet<WorkerId> {
+        let core = self.core.lock().expect("core lock");
+        core.links.unlinked().collect()
+    }
+
+    /// The relays that answered lately that they have no path to `to`
+    /// over `hops` relays.
+    pub(crate) fn no_path(&self, to: WorkerId, hops: u8) -> BTreeSet<WorkerId> {
+        self.core.lock().expect("core lock").links.no_path(to, hops)
     }
 
     /// Feeds `input` to the `effects` state machine, and gives what it
@@ -867,15 +868,24 @@ impl Mesh {
         queue(outputs);
     }
 
-    /// Takes in a new connection: hello first, then frames until it closes.
+    /// Takes in a connection this worker opened: its hello first, then
+    /// frames until it closes.
     pub(crate) fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
-        self.adopt_with(conn, None)
+        self.adopt_with(conn, true, None)
     }
 
-    /// Takes in a new connection: direct, or relayed through `hop`.
+    /// Takes in a connection a peer opened: its hello once the peer's is
+    /// admitted.
+    pub(crate) fn accept(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
+        self.adopt_with(conn, false, None)
+    }
+
+    /// Takes in a new connection, `opened` by this worker or not: direct,
+    /// or relayed through `hop`.
     fn adopt_with(
         self: &Arc<Self>,
         conn: Box<dyn Connection>,
+        opened: bool,
         hop: Option<relay::Hop>,
     ) -> Arc<Link> {
         let conn: Arc<dyn Connection> = Arc::from(conn);
@@ -891,7 +901,7 @@ impl Mesh {
             worker: worker_id(&peer),
             local: conn.local_peer(),
             relayed: hop.is_some(),
-            opened: hop.is_some_and(|h| h.opened),
+            opened,
             via: hop.map(|h| h.via),
             gone: Notify::new(),
             named: self.listen.get().is_some(),
@@ -900,6 +910,7 @@ impl Mesh {
             dialed: OnceLock::new(),
             admitted: AtomicBool::new(false),
             member: AtomicBool::new(false),
+            unpooled: AtomicBool::new(false),
             out,
             bulk,
             queues: queues.clone(),
@@ -920,16 +931,14 @@ impl Mesh {
             if self.is_over() {
                 drop(links);
                 link.shut();
-                self.driver.spawn(async move { conn.close().await });
+                conn.abort();
                 return link;
             }
             links.insert(id, link.clone());
         }
-        let mut hello = self.hello();
-        if !link.named {
-            hello.listen = None;
+        if link.opened {
+            self.greet(&link);
         }
-        let _ = link.post(&Frame::Hello(hello));
 
         // On a relayed link, bulk frames wait for the direct link they
         // travel over.
@@ -991,12 +1000,17 @@ impl Mesh {
         }
         link.shut();
         link.held.close();
+        self.drop_watches(link.id);
         leave::lost(self, link.id);
         self.relay_closed(link.id);
         // A wait for an effect record sent over the link may be lost: the
         // attempts that wait read their record again, and ask again.
         if link.is_member() {
             self.effects.done.notify_waiters();
+            // Requests for items sent over it may be lost.
+            for blob in self.blobs.values() {
+                blob.closed(link.worker);
+            }
         }
         for lending in self.lending.values() {
             lending.closed(self, link.id);
@@ -1009,11 +1023,25 @@ impl Mesh {
     /// kernel-mode worker calls.
     ///
     /// A link is open once the peer's hello has come: what a frame carries
-    /// depends on who the peer is. The ticks a dial may take count for the
-    /// hello too, so a peer that takes the connection and stays silent is
-    /// one that did not answer.
+    /// depends on who the peer is. A peer that takes the connection and
+    /// says nothing for a whole round of membership after this worker's
+    /// hello went out is one that did not answer.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
+        self.reach(addr).await.map_err(|u| u.failure)
+    }
+
+    /// As [`dial`](Self::dial), and says whether a failure means that the
+    /// address cannot be reached.
+    pub(crate) async fn reach(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Unreached> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
+        let not_now = |failure| Unreached {
+            failure,
+            unreachable: false,
+        };
+        let unreachable = |failure| Unreached {
+            failure,
+            unreachable: true,
+        };
         let gate = self
             .dials
             .lock()
@@ -1023,42 +1051,53 @@ impl Mesh {
             .clone();
         let _turn = gate.lock().await;
         // It may have left while it waited for its turn.
-        self.may_dial()?;
+        self.may_dial().map_err(not_now)?;
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
         if let [links::Output::Refuse { .. }] = self.step_links(links::Input::Dial(addr.into()))[..]
         {
-            return Err(unavailable(format!("{addr} did not answer just now")));
+            return Err(not_now(unavailable(format!(
+                "{addr} did not answer just now"
+            ))));
         }
         let parsed: LinkAddr = addr
             .parse()
-            .map_err(|e| unavailable(format!("{addr}: {e}")))?;
-        let limit = self.driver.after(DIAL_TICKS);
+            .map_err(|e| unreachable(unavailable(format!("{addr}: {e}"))))?;
         let conn = match self.driver.dial(&parsed).await {
+            Ok(conn) if self.hangs_direct(&conn.peer_id()) => {
+                // Hangs until the worker leaves, or whoever waits gives up.
+                conn.abort();
+                while self.ticks(1_000).await {}
+                return Err(not_now(unavailable(format!("{addr}: no answer"))));
+            }
             Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
-                conn.close().await;
+                conn.abort();
                 self.step_links(links::Input::Failed(addr.into()));
-                return Err(unavailable(format!("{addr}: no direct link")));
+                return Err(unreachable(unavailable(format!("{addr}: no direct link"))));
             }
             Ok(conn) => conn,
             Err(DialError::Link(e)) => {
                 self.step_links(links::Input::Failed(addr.into()));
-                return Err(unavailable(format!("{addr}: {e}")));
+                return Err(unreachable(unavailable(format!("{addr}: {e}"))));
             }
             Err(DialError::Timeout) => {
                 self.step_links(links::Input::Failed(addr.into()));
-                return Err(Failure::new(
+                return Err(unreachable(Failure::new(
                     FailureKind::Timeout,
                     format!("{addr} did not answer"),
-                ));
+                )));
             }
         };
         let link = self.adopt(conn);
         link.dialed.set(addr.to_string()).ok();
-        if let Err(f) = self.greeted(&link, limit).await {
+        // The peer answered: it can be reached, whatever it says.
+        if let Err(f) = self.greeted(&link).await {
             self.step_links(links::Input::Failed(addr.into()));
-            return Err(Failure::new(f.kind, format!("{addr}: {}", f.message)));
+            return Err(not_now(Failure::new(
+                f.kind,
+                format!("{addr}: {}", f.message),
+            )));
         }
         self.step_links(links::Input::Opened(addr.into()));
         let mut pool = self.pool.lock().expect("pool lock");
@@ -1069,25 +1108,24 @@ impl Mesh {
         Ok(link)
     }
 
-    /// Waits until the peer of `link`, which this worker opened, has said
-    /// hello and is admitted. A link that closes first, or whose peer says
-    /// nothing until `limit`, fails, and is closed.
-    async fn greeted(&self, link: &Arc<Link>, limit: Deadline) -> Result<(), Failure> {
+    /// Waits until the peer of `link`, which this worker opened, has said hello and is admitted.
+    /// A link that closes first, or writes no frame for a whole round of membership, fails.
+    async fn greeted(&self, link: &Arc<Link>) -> Result<(), Failure> {
         let mut greeted = link.greeted.subscribe();
-        let failure = match self
-            .driver
-            .within(limit, greeted.wait_for(Option::is_some))
-            .await
-        {
-            Ok(Ok(answer)) if *answer == Some(true) => return Ok(()),
-            Ok(_) => Failure::new(
-                FailureKind::Unavailable,
-                "the link closed before the peer was admitted",
-            ),
-            Err(_) => Failure::new(FailureKind::Timeout, "the peer did not say hello"),
+        let rounds = self.leaving.rounds.subscribe();
+        let failure = tokio::select! {
+            answer = greeted.wait_for(Option::is_some) => match answer {
+                Ok(answer) if *answer == Some(true) => return Ok(()),
+                _ => Failure::new(
+                    FailureKind::Unavailable,
+                    "the link closed before the peer was admitted",
+                ),
+            },
+            () = link.stalls(rounds) => {
+                Failure::new(FailureKind::Timeout, "the peer did not say hello")
+            }
         };
-        let conn = link.conn.clone();
-        self.driver.spawn(async move { conn.close().await });
+        link.conn.abort();
         Err(failure)
     }
 
@@ -1116,6 +1154,14 @@ impl Mesh {
                 view::Output::ViewChanged(_) => {}
                 view::Output::Member(event) => {
                     self.hear_of(&event);
+                    use noxerve_membership::Event as E;
+                    match event {
+                        E::Joined(id) | E::Updated(id) | E::Recovered(id) => {
+                            self.relay_member_news(id);
+                        }
+                        E::Died(id) | E::Left(id) => self.check_watches(Some(id)),
+                        _ => {}
+                    }
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
                     }
@@ -1124,16 +1170,26 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                 }
                 view::Output::Gone(id) => {
+                    self.leaving.gone.notify_waiters();
+                    self.relays.list(id, Vec::new());
+                    self.relays.gates.lock().expect("gates lock").remove(&id);
+                    self.step_links(links::Input::Gone(id));
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
-                        self.driver.spawn(async move { link.conn.close().await });
+                        link.conn.abort();
                     }
                 }
                 view::Output::Event(e) => self.events.emit(e),
-                view::Output::InGroup => self.in_group.notify_waiters(),
-                view::Output::Round => self.refresh_via(),
+                view::Output::InGroup => {
+                    self.in_group.notify_waiters();
+                    self.check_watches(None);
+                }
+                view::Output::Round => {
+                    self.leaving.rounds.send_modify(|n| *n += 1);
+                    self.refresh_via();
+                }
                 // Every few rounds, collect the effect records this worker
                 // wrote.
                 view::Output::Sweep => effects::sweep(self),
@@ -1150,6 +1206,7 @@ impl Mesh {
     // ----- frames ----------------------------------------------------------
 
     fn dispatch(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
+        self.pool_used(link, &frame);
         match frame {
             Frame::Hello(hello) => {
                 if link.hello.get().is_some() {
@@ -1165,14 +1222,22 @@ impl Mesh {
                     digest: &self.digest,
                     admit: &self.admit,
                     credentials: self.credentials.as_ref(),
+                    secret: self.secret.as_ref(),
+                    peer_side: crate::secret::Side::of(link.opened).other(),
                     named: link.named,
                 };
-                let (member, decision) = gate.decide(link.peer, link.local, &hello);
+                let (member, decision) = gate.decide(&*link.conn, &hello);
                 let incarnation = hello.incarnation.filter(|_| member);
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
                     self.refuse(link, 0, RefusedReason::Denied, why);
                     return;
+                }
+                // Only now does a peer that opened the link learn who
+                // this worker is: also a start that is over, which takes
+                // the refusal below only from a worker it admitted.
+                if !link.opened {
+                    self.greet(link);
                 }
                 // A start that another one this worker knows passes is over.
                 if let Some(incarnation) = incarnation {
@@ -1190,7 +1255,7 @@ impl Mesh {
                 link.admitted.store(true, Ordering::Relaxed);
                 link.member.store(member, Ordering::Relaxed);
                 if member {
-                    self.pool_member(link);
+                    self.pool_greeted(link);
                 }
                 link.greeted.send_replace(Some(true));
             }
@@ -1206,30 +1271,12 @@ impl Mesh {
                     self.superseded(newest);
                 }
                 link.shut();
-                let conn = link.conn.clone();
-                self.driver.spawn(async move { conn.close().await });
+                link.conn.abort();
             }
             _ if !link.is_admitted() => {}
-            Frame::Join(join) => {
-                let mesh = self.clone();
-                let link = link.clone();
-                self.driver.spawn(async move {
-                    let frame = match mesh.answer_join(&link, join.id).await {
-                        Ok(mut admitted) => {
-                            admitted.id = join.id;
-                            Frame::Admitted(admitted)
-                        }
-                        Err((reason, message)) => Frame::Refused(Refused {
-                            id: join.id,
-                            reason,
-                            message,
-                            incarnation: None,
-                        }),
-                    };
-                    let _ = link.post(&frame);
-                });
-            }
-            Frame::Admitted(_) | Frame::Joining(_) => {}
+            Frame::Join(join) => self.answer(link, join.id),
+            Frame::WatchStart(watch) => self.watch_start(link, watch),
+            Frame::Admitted(_) | Frame::Joining(_) | Frame::StartGone(_) => {}
             Frame::Membership(message) => {
                 if !link.is_member() {
                     return;
@@ -1344,10 +1391,11 @@ impl Mesh {
                 }
             }
             Frame::Blob(BlobFrame { name, message }) => {
-                if link.is_member()
-                    && let Some(blob) = self.blobs.get(&name)
-                {
-                    blob.receive(self, link, message);
+                if link.is_member() {
+                    match self.blobs.get(&name) {
+                        Some(blob) => blob.receive(self, link, message),
+                        None => crate::blob::undeclared(link, name, message),
+                    }
                 }
             }
             Frame::LocalHold(request) => {
@@ -1408,110 +1456,13 @@ impl Mesh {
         let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
-        let conn = link.conn.clone();
-        let driver = self.driver.clone();
-        self.driver.spawn(async move {
-            // Let the refusal go out first.
-            driver.platform().sleep(Duration::from_millis(200)).await;
-            conn.close().await;
-        });
-    }
-
-    /// Whether the newcomer on `link` may join, and if so what it needs.
-    async fn answer_join(
-        &self,
-        link: &Arc<Link>,
-        id: u64,
-    ) -> Result<Admitted, (RefusedReason, String)> {
-        if !link.is_member() {
-            return Err((
-                RefusedReason::Denied,
-                format!(
-                    "this group runs {} with package {}",
-                    self.service, self.digest
-                ),
-            ));
-        }
-        // Between a worker's own admission and its group's list of workers,
-        // it says that it is joining, and that a member may admit it, so
-        // that the newcomer waits on this link. It is the last report of
-        // this start.
-        let mut told = false;
-        loop {
-            let woken = self.in_group.notified();
-            tokio::pin!(woken);
-            woken.as_mut().enable();
-            let joined = self.with_membership(|m| (m.is_joined(), m.has_left()));
-            match joined {
-                Some((true, false)) => break,
-                Some((_, true)) => {
-                    return Err((
-                        RefusedReason::NotAnnounced,
-                        "this worker has left its group".into(),
-                    ));
-                }
-                _ if !told => {
-                    told = true;
-                    let _ = link.post(&Frame::Joining(wire::Joining {
-                        id,
-                        reports: vec![wire::Report {
-                            of: wire::Start {
-                                worker: self.me,
-                                incarnation: self.incarnation,
-                            },
-                            number: u64::MAX,
-                            founds: false,
-                            on: None,
-                        }],
-                    }));
-                }
-                _ => {}
-            }
-            tokio::select! {
-                biased;
-                () = woken => {}
-                () = link.gone() => {
-                    return Err((
-                        RefusedReason::NotAnnounced,
-                        "this worker is not in a group yet".into(),
-                    ));
-                }
-            }
-        }
-        // A start of a worker joins once, when it starts: links from the
-        // same worker id with another incarnation lead to an earlier start,
-        // which is gone. They close at once; links of this start stay.
-        let start = link.incarnation();
-        let earlier: Vec<Arc<Link>> = self
-            .links
-            .lock()
-            .expect("links lock")
-            .values()
-            .filter(|l| {
-                l.id != link.id
-                    && l.worker == link.worker
-                    && l.is_member()
-                    && !l.is_closed()
-                    && l.incarnation() != start
-            })
-            .cloned()
-            .collect();
-        for other in earlier {
-            self.driver.spawn(async move { other.conn.close().await });
-        }
-        let fits = self.list_fits(link.worker);
-        // Every member's answer, so the newcomer's join ends: it starts no
-        // group of its own beside this one.
-        fits.map_err(|why| (RefusedReason::Denied, why))?;
-        let view = self.view();
-        Ok(Admitted {
-            id: 0,
-            worker: link.worker,
-            epoch: view.epoch(),
-            members: view.members().to_vec(),
-            seed: self.seed.clone(),
-            earlier: self.known_before(link),
-        })
+        // The refusal goes out first: the link closes once the peer has
+        // it, or once the connection failed and will take nothing. A peer
+        // that takes nothing for a whole round of membership is cut.
+        let link = link.clone();
+        let rounds = self.leaving.rounds.subscribe();
+        self.driver
+            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
     // ----- calls -----------------------------------------------------------
@@ -1857,7 +1808,7 @@ pub(crate) struct Link {
     pub(crate) local: Option<LocalPeer>,
     /// The link runs through relays.
     pub(crate) relayed: bool,
-    /// This worker opened the relayed link.
+    /// This worker opened the link, so its hello went first.
     opened: bool,
     /// The member at the other end of the direct link a relayed link runs
     /// over.
@@ -1874,6 +1825,9 @@ pub(crate) struct Link {
     dialed: OnceLock<String>,
     admitted: AtomicBool,
     member: AtomicBool,
+    /// A member's link that waits to serve its worker for a frame that is
+    /// not a watch, as another link of the same start does.
+    unpooled: AtomicBool,
     out: mpsc::UnboundedSender<Outgoing>,
     /// Large items, sent a frame at a time whenever `out` is empty.
     bulk: mpsc::UnboundedSender<Bulk>,
@@ -2175,14 +2129,13 @@ pub(crate) struct Queues {
     pub(crate) main: AtomicUsize,
     /// In the bulk queue.
     pub(crate) bulk: AtomicUsize,
+    /// Frames the connection has taken, of both queues.
+    pub(crate) written: AtomicU64,
 }
 
 /// One large item on a link's bulk queue, as frames.
 pub(crate) struct Bulk {
     pieces: VecDeque<Bytes>,
-    /// Dropped if its first frame cannot go out by then.
-    start_by: Deadline,
-    bytes: usize,
 }
 
 /// Whether bulk frames should wait: the link they travel over is busy.
@@ -2236,11 +2189,7 @@ async fn write_loop(
                     },
                     item = bulk.recv() => {
                         let Some(item) = item else { break };
-                        if driver.passed(item.start_by) {
-                            queues.bulk.fetch_sub(item.bytes, Ordering::Relaxed);
-                        } else {
-                            current = item.pieces;
-                        }
+                        current = item.pieces;
                         continue;
                     }
                 }
@@ -2264,14 +2213,26 @@ async fn write_loop(
         // A mark behind other frames carries none of its own.
         // Closing the connection ends the link's reader, and with it the
         // link: one that takes no frame is not left open.
-        if !frame.bytes.is_empty() && conn.send(frame.bytes).await.is_err() {
-            conn.close().await;
-            break;
+        if !frame.bytes.is_empty() {
+            if conn.send(frame.bytes).await.is_err() {
+                conn.abort();
+                break;
+            }
+            queues.written.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(written) = frame.written {
             written();
         }
     }
+}
+
+/// Why a dial opened no link.
+pub(crate) struct Unreached {
+    pub(crate) failure: Failure,
+    /// Whether it means that the address cannot be reached: no connection
+    /// opened, or none in time. A peer that answered and turned the link
+    /// down, or a dial not tried just now, is not.
+    pub(crate) unreachable: bool,
 }
 
 fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {
@@ -2312,6 +2273,10 @@ mod tests {
             std::future::pending().await
         }
         async fn close(&self) {}
+        fn abort(&self) {}
+        fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+            Ok([0; 32])
+        }
     }
 
     #[tokio::test]
@@ -2325,17 +2290,11 @@ mod tests {
         let queues = Arc::new(Queues::default());
         let piece = Bytes::from_static(b"piece");
         let driver = Driver::os(Arc::new(PeerKey::generate().unwrap()));
-        let item = |n: usize, start_by: Deadline| Bulk {
+        let item = |n: usize| Bulk {
             pieces: std::iter::repeat_n(piece.clone(), n).collect(),
-            start_by,
-            bytes: n * piece.len(),
         };
-        let soon = driver.deadline(Duration::from_secs(5));
-        // One item that is too late to start, then one of 40 pieces.
-        bulk.send(item(10, driver.deadline(Duration::ZERO)))
-            .unwrap();
-        bulk.send(item(40, soon)).unwrap();
-        queues.bulk.store(50 * piece.len(), Ordering::Relaxed);
+        bulk.send(item(40)).unwrap();
+        queues.bulk.store(40 * piece.len(), Ordering::Relaxed);
         let writer = tokio::spawn(write_loop(
             driver.clone(),
             conn.clone(),
@@ -2354,11 +2313,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let sent = conn.sent.lock().unwrap().clone();
-        assert_eq!(
-            sent.len(),
-            41,
-            "the late item was sent, or a frame is missing"
-        );
+        assert_eq!(sent.len(), 41, "a frame is missing");
         let at = sent.iter().position(|f| f.as_ref() == b"call").unwrap();
         assert!(at < 30, "the call waited behind {at} pieces");
         assert_eq!(queues.main.load(Ordering::Relaxed), 0);
@@ -2436,8 +2391,14 @@ mod tests {
             }
         }
         async fn close(&self) {
+            self.abort();
+        }
+        fn abort(&self) {
             self.closed.store(true, Ordering::Relaxed);
             self.closing.notify_one();
+        }
+        fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+            Ok([0; 32])
         }
     }
 
@@ -2480,6 +2441,38 @@ mod tests {
         state: BTreeMap<String, noxerve_pkg::StateKind>,
         driver: Arc<Driver>,
     ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        alone_full(key, state, Arc::default(), (driver, allow()))
+    }
+
+    /// The same, with these starts of other workers.
+    pub(super) fn alone_storing(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        starts: Arc<KnownStarts>,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        let driver = crate::driver::Driver::os(key.clone());
+        alone_full(key, state, starts, (driver, allow()))
+    }
+
+    fn allow() -> Admit {
+        Arc::new(|_| crate::Decision::Allow)
+    }
+
+    /// The same, with this admission decision.
+    pub(super) fn alone_admitting(
+        key: Arc<PeerKey>,
+        admit: Admit,
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        let driver = crate::driver::Driver::os(key.clone());
+        alone_full(key, BTreeMap::new(), Arc::default(), (driver, admit))
+    }
+
+    fn alone_full(
+        key: Arc<PeerKey>,
+        state: BTreeMap<String, noxerve_pkg::StateKind>,
+        starts: Arc<KnownStarts>,
+        (driver, admit): (Arc<Driver>, Admit),
+    ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
             key: key.clone(),
             service: "org.example.starts".into(),
@@ -2492,9 +2485,10 @@ mod tests {
             blobs: Default::default(),
             lending: Default::default(),
             credential: Vec::new(),
+            secret: None,
             detail: Default::default(),
             announced: Default::default(),
-            admit: Arc::new(|_| crate::Decision::Allow),
+            admit,
             credentials: None,
             relay_limits: Default::default(),
             events: Events {
@@ -2502,7 +2496,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
-            starts: Arc::default(),
+            starts,
             driver,
         })
     }
@@ -2530,6 +2524,7 @@ mod tests {
                 listen: None,
                 incarnation: None,
                 credential: vec![],
+                proof: vec![],
                 detail: Detail::default(),
             },
         )
@@ -2582,6 +2577,12 @@ mod tests {
             async fn close(&self) {
                 self.0.close().await
             }
+            fn abort(&self) {
+                self.0.abort();
+            }
+            fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+                self.0.export(label)
+            }
         }
         mesh.adopt(Box::new(Shared(fed.clone())));
         tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
@@ -2602,7 +2603,7 @@ mod tests {
         .await
         .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at, vec![], None, Default::default());
+        mesh.start(vec![listener], at, (vec![], None), None, Default::default());
         let peer = PeerKey::generate().unwrap().peer_id();
         let (first, _a) = link_from(&mesh, peer, 7 << 32);
         // A second link of the same start does not replace the first.
@@ -2653,7 +2654,7 @@ mod tests {
         .await
         .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at, vec![], None, Default::default());
+        mesh.start(vec![listener], at, (vec![], None), None, Default::default());
         for version in [wire::VERSION - 1, wire::VERSION + 1] {
             let peer = PeerKey::generate().unwrap().peer_id();
             let (link, tx) = link_of_version(&mesh, peer, 7, version);
@@ -2691,7 +2692,7 @@ mod tests {
         .await
         .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at, vec![], None, Default::default());
+        mesh.start(vec![listener], at, (vec![], None), None, Default::default());
         let peer = PeerKey::generate().unwrap().peer_id();
         let root = wire::Root {
             worker: worker_id(&peer),
@@ -2793,7 +2794,13 @@ mod tests {
             let any = "quic://127.0.0.1:0".parse().unwrap();
             let listener = crate::serve::listen(mesh.key.clone(), &any).await.unwrap();
             let at = listener.local_addr().to_string();
-            mesh.start(vec![listener], at.clone(), vec![], None, Default::default());
+            mesh.start(
+                vec![listener],
+                at.clone(),
+                (vec![], None),
+                None,
+                Default::default(),
+            );
             at
         };
         let (a, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
@@ -2840,6 +2847,7 @@ mod tests {
             blobs: Default::default(),
             lending: Default::default(),
             credential: Vec::new(),
+            secret: None,
             detail: Default::default(),
             announced: Default::default(),
             admit: Arc::new(|_| crate::Decision::Allow),
@@ -2858,7 +2866,13 @@ mod tests {
             .await
             .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at.clone(), vec![], None, Default::default());
+        mesh.start(
+            vec![listener],
+            at.clone(),
+            (vec![], None),
+            None,
+            Default::default(),
+        );
         let mut c = client(&at).await;
         let refused = c.call("notes.get", vec![]).await.unwrap_err();
         assert!(

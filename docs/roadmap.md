@@ -76,7 +76,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"` in the manifest; the host names each worker's node, the group gossips it, and a client finds the worker of a per-node service on its own node through `members`, or calls one picked by key
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`, for kernel-mode service managers
 - [ ] Hosts that offer their node: a host states its node's profile and starts worker processes when the runtime library asks (the protocol for starting a worker on another node)
-- [ ] Scaling: the runtime library keeps each service between `[workers] min` and `max` from load, on nodes that meet `[needs]`, decided by computed choice
+- [ ] Scaling: the runtime library keeps each service between `[workers] min` and `max` from load, on nodes that meet `[needs]`, decided by computed choice, with the laws of [adaptation](foundations.md#correctness-data-and-adaptation) checked in `noxerve-sim`: the worker count converges within a stated number of rounds, never oscillates and overshoots by a bounded amount
 - [ ] The `workers` interface (`spawn(count, args)`, `stop`, `list`), respecting `[workers] max`; no way to name a node
 - [ ] End-to-end test with three nodes
 
@@ -195,4 +195,6 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] Labels in the SDK (M1, M2, M4 to M7): reads labelled with their rung, sinks that accept only values at or above theirs, the three ways up, folds of gathers bounded by their combiners' laws, and a marker for predicates that stay true under merge
 - [ ] Merge reads carried into quorum writes (M8): a quorum or consensus write fed by merge reads carries the writes those reads saw, and is not exposed before they are merged
 - [ ] A CI check that the workspace builds no program of NoXerve's own: only build tools, test harnesses and examples
+- [x] A depth limit on the hot paths: CI counts the layers between a hosted service's call and the frames it causes ([foundations.md](foundations.md#depth-and-span)) and fails above four, or above the depth that `.github/deep-paths.txt` lists
+- [ ] The hot paths in fewer layers, with the SDK restructured: the `register` and `map` paths within four, and the target of three, the SDK, the runtime library's interface and the state machine; and the same limit for the calls of program workers and for the path from an arriving frame to the function it runs
 - [ ] The checks checked: one module of generic law checks shared by the runtime primitives and the SDK, and planted bugs that each check must catch, such as a combiner declared commutative that is not and an increment declared idempotent

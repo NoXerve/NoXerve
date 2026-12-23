@@ -31,6 +31,8 @@ use crate::wire::{Failure, FailureKind, Stored};
 use crate::worker::Health;
 
 mod blobs;
+#[cfg(test)]
+mod tests;
 
 /// The effect keys the workers' calls use.
 const KEYS: u8 = 6;
@@ -767,7 +769,8 @@ impl Bus {
                 let (up, pace) = (w.up, w.pace);
                 if up {
                     w.ticks += 1;
-                    self.input(id, Input::Tick);
+                    let now = w.ticks;
+                    self.input(id, Input::Tick(now));
                     self.use_blobs(id);
                     // Calls, until a while after the faults end; the keys
                     // change with time, so that some are new.
@@ -801,7 +804,7 @@ impl Bus {
                     // Up again when the faults end, at the latest.
                     let after = (50 + self.rng.below(500)).min(self.calm - self.now);
                     self.at(after, Event::Restart(id));
-                    self.blobs.reset(id);
+                    self.blobs_crashed(id);
                 }
             }
             Event::Restart(id) => {
@@ -941,82 +944,5 @@ impl Bus {
                 (id, m.view().members().to_vec())
             })
             .collect()
-    }
-}
-
-#[test]
-fn one_seed_gives_one_trace_of_every_step_of_every_core() {
-    for seed in 0..6 {
-        let run = || {
-            let mut bus = Bus::new(seed, 5, 20_000);
-            bus.run(25_000);
-            bus.trace()
-        };
-        let (a, b) = (run(), run());
-        assert!(a.len() > 10_000, "seed {seed}: {} lines", a.len());
-        if let Some(i) = (0..a.len().min(b.len())).find(|&i| a[i] != b[i]) {
-            panic!("seed {seed}: line {i} differs:\n{}\n{}", a[i], b[i]);
-        }
-        assert_eq!(a.len(), b.len(), "seed {seed}");
-    }
-}
-
-#[test]
-fn after_the_faults_every_view_holds_every_worker() {
-    for seed in 0..6 {
-        let mut bus = Bus::new(seed, 5, 20_000);
-        // Fifty membership rounds of calm, at the slowest pace.
-        bus.run(20_000 + 3 * 50 * view::ROUND_TICKS);
-        for (id, members) in bus.views() {
-            assert_eq!(members, [1, 2, 3, 4, 5], "seed {seed}: worker {id}");
-        }
-    }
-}
-
-#[test]
-fn an_effect_runs_once_while_its_callers_need_it_and_every_answer_agrees() {
-    for seed in 0..6 {
-        let calm = 20_000;
-        let mut bus = Bus::new(seed, 5, calm);
-        // The calls end 2,000 after the faults; let the last ones finish.
-        bus.run(calm + 6_000);
-        assert_eq!(bus.broken, Vec::<String>::new(), "seed {seed}");
-        let mut answered = 0;
-        let mut ran = 0;
-        for (key, answers) in &bus.answers {
-            let runs = bus.ran.get(key).map_or(&[][..], Vec::as_slice);
-            ran += runs.len();
-            let mut roots: Vec<Root> = runs.iter().map(|&(_, r)| r).collect();
-            roots.sort();
-            roots.dedup();
-            assert_eq!(
-                roots.len(),
-                runs.len(),
-                "seed {seed}: key {key} ran {runs:?}"
-            );
-            let outcomes: Vec<Vec<u8>> = runs
-                .iter()
-                .map(|(c, _)| format!("{}/{}/{}", c.worker, c.incarnation, c.run).into_bytes())
-                .collect();
-            for (began, answer) in answers {
-                match answer {
-                    Ok(o) => assert!(outcomes.contains(o), "seed {seed}: key {key}"),
-                    // Once the faults are over, a call answers with the
-                    // outcome, or with the record of a run that stopped.
-                    Err(f) => assert!(
-                        *began < calm || f.message == "uncertain",
-                        "seed {seed}: key {key} at {began}: {f:?}"
-                    ),
-                }
-                if *began >= calm {
-                    answered += 1;
-                }
-            }
-        }
-        assert!(ran > 10, "seed {seed}: {ran} runs");
-        assert_eq!(
-            answered, bus.calm_calls,
-            "seed {seed}: calls left unanswered"
-        );
     }
 }

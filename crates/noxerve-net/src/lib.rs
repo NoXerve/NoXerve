@@ -57,7 +57,9 @@ pub mod fuzzing {
         expected: Option<PeerId>,
         admission: &dyn Admission,
     ) -> Result<PeerId, LinkError> {
-        crate::unix::handshake_connecting(stream, *b"NXU1", key, expected, admission).await
+        crate::unix::handshake_connecting(stream, *b"NXU1", key, expected, admission)
+            .await
+            .map(|shaken| shaken.peer)
     }
 
     /// The accepting side of the Unix-socket handshake (section 4.3).
@@ -66,7 +68,9 @@ pub mod fuzzing {
         key: &PeerKey,
         admission: &dyn Admission,
     ) -> Result<PeerId, LinkError> {
-        crate::unix::handshake_accepting(stream, *b"NXU1", key, admission).await
+        crate::unix::handshake_accepting(stream, *b"NXU1", key, admission)
+            .await
+            .map(|shaken| shaken.peer)
     }
 }
 
@@ -200,10 +204,30 @@ pub trait Connection: Send + Sync {
     /// connection. Cancel-safe: a frame is never half read.
     async fn recv(&self) -> Result<Option<Bytes>, LinkError>;
 
-    /// Closes the connection. Frames already sent are still delivered (on
-    /// QUIC, within a grace period of two seconds), then the peer's `recv`
-    /// returns `Ok(None)`. Sending after `close` fails.
+    /// Closes the connection once the peer has every frame already sent
+    /// (on QUIC, once it acknowledged them), then the peer's `recv` returns
+    /// `Ok(None)`. Sending after `close` fails. It waits as long as that
+    /// takes, also for a peer that stopped: a caller that cannot wait
+    /// races it with an event of its own, and calls
+    /// [`abort`](Self::abort) on that event.
     async fn close(&self);
+
+    /// Ends the connection at once, without waiting for the peer: a send
+    /// that waits for room fails, frames the peer has not taken yet may be
+    /// lost, and both ends' `recv` end. For a link with nothing left to
+    /// deliver, and for a peer that takes no frame, where
+    /// [`close`](Self::close) would wait.
+    fn abort(&self);
+
+    /// 32 bytes of this connection, from its handshake and `label`: on the
+    /// QUIC and relayed links the TLS exporter (RFC 8446, section 7.5, with
+    /// an empty context), which only the two ends can derive; on the
+    /// Unix-socket and shared-memory links a hash of the handshake's fresh
+    /// challenges and keys, which is new for every connection but which a
+    /// process that reads the traffic can derive as well (docs/protocol.md,
+    /// sections 4.2.3, 4.3.6 and 4.4.2). A value bound to it is good for
+    /// this connection only.
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError>;
 
     /// The operating-system identity of the process at the other end, as
     /// the kernel reported it when the connection was set up: only on links

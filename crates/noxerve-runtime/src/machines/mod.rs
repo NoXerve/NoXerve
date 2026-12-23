@@ -15,6 +15,8 @@ pub(crate) mod view;
 
 #[cfg(test)]
 mod sim;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,19 +41,27 @@ pub(crate) struct Core {
     pub(crate) calls: calls::Calls,
     /// Whether this worker heard nobody after the last step of the view.
     quiet: bool,
+    /// The count of the pacer's ticks, as the last tick gave it.
+    now: u64,
     pub(crate) effects: effects::Effects,
     pub(crate) leave: leave::Leave,
     /// The declared `blob` objects, by name.
     pub(crate) blobs: BTreeMap<String, blobs::Blobs>,
     /// When their rounds come.
     blob_round: pacer::Every,
+    /// The members membership suspected at the last of those rounds.
+    suspected: BTreeSet<WorkerId>,
+    /// A planted fault: report every suspect at every round, not only
+    /// those newly suspected.
+    #[cfg(test)]
+    every_round: bool,
 }
 
 /// One input to the core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
-    /// A tick of the pacer, for every machine.
-    Tick,
+    /// A tick of the pacer, for every machine: the count of its ticks.
+    Tick(u64),
     /// An input for `links`.
     Links(links::Input),
     /// An input for `view`.
@@ -91,10 +101,14 @@ impl Core {
             view: None,
             calls,
             quiet: false,
+            now: 0,
             effects: effects::Effects::default(),
             leave: leave::Leave::default(),
             blobs,
             blob_round: pacer::Every::pace(blobs::ROUND),
+            suspected: BTreeSet::new(),
+            #[cfg(test)]
+            every_round: false,
         }
     }
 
@@ -158,6 +172,7 @@ impl Core {
             true => view.membership().heard_lately().collect(),
             false => Vec::new(),
         };
+        let now = view.membership().round();
         let quiet = view.membership().hears_nobody();
         let news = quiet != self.quiet || o.iter().any(|o| matches!(o, view::Output::Member(_)));
         self.quiet = quiet;
@@ -182,8 +197,14 @@ impl Core {
             self.calls(calls::Input::Doubted(doubted), out);
         }
         if round {
+            self.links(links::Input::Round, out);
             let mut overdue = Vec::new();
-            self.calls.step(calls::Input::Round(heard), &mut overdue);
+            let round = calls::Input::Round {
+                round: now,
+                heard,
+                now: self.now,
+            };
+            self.calls.step(round, &mut overdue);
             for o in overdue {
                 match o {
                     calls::Output::CheckOn(w) => self.view(view::Input::CheckOn(w), out),
@@ -252,13 +273,17 @@ impl Core {
     }
 
     /// A tick for the `blobs` machines: their round, if one falls on it.
-    /// Requests out to a member that membership suspects go elsewhere at
-    /// once.
+    /// Requests out to a member that membership began to suspect are
+    /// asked again, of the source that is best then: one not yet asked
+    /// for the item if there is one, otherwise possibly the same; pins it
+    /// has not confirmed are sent to it again. A suspicion does
+    /// not lose the member: it may refute it, and only a verdict, or a
+    /// request that cannot be sent, does.
     fn tick_blobs(&mut self, out: &mut Vec<Output>) {
         if !self.blob_round.tick() || self.blobs.is_empty() {
             return;
         }
-        let mut suspects = Vec::new();
+        let mut suspects = BTreeSet::new();
         if let Some(view) = &self.view {
             let membership = view.membership();
             if membership.status(membership.id()) == Some(Status::Left) {
@@ -271,8 +296,14 @@ impl Core {
                     .map(|m| m.id),
             );
         }
-        if !suspects.is_empty() {
-            self.every_blob(&blobs::Input::Unreachable(suspects), out);
+        #[cfg(test)]
+        if self.every_round {
+            self.suspected.clear();
+        }
+        let new: Vec<WorkerId> = suspects.difference(&self.suspected).copied().collect();
+        self.suspected = suspects;
+        if !new.is_empty() {
+            self.every_blob(&blobs::Input::Closed(new), out);
         }
         self.every_blob(&blobs::Input::Tick, out);
     }
@@ -284,7 +315,8 @@ impl Machine for Core {
 
     fn step(&mut self, input: Input, out: &mut Vec<Output>) {
         match input {
-            Input::Tick => {
+            Input::Tick(now) => {
+                self.now = now;
                 self.links(links::Input::Tick, out);
                 self.view(view::Input::Tick, out);
                 self.leave(leave::Input::Tick, out);

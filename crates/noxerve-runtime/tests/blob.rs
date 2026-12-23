@@ -1,7 +1,7 @@
 //! Blobs between workers in one process: a write read on the other
-//! workers and after its writer stops, a replica that joins later, a
-//! damaged chunk, pins and garbage collection, and a restart with a data
-//! directory.
+//! workers and after its writer stops, reads right after writes in a
+//! larger group, a replica that joins later, a damaged chunk, pins and
+//! garbage collection, and a restart with a data directory.
 
 // The tests act as programs do: they wait on the clock.
 #![allow(clippy::disallowed_methods)]
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use noxerve_runtime::replication::blob::chunk_hash;
-use noxerve_runtime::{BlobId, BlobOptions, Worker};
+use noxerve_runtime::{BlobId, BlobOptions, Worker, Written};
 use tokio::io::AsyncReadExt;
 
 const SERVICE: &str = "org.example.blob";
@@ -112,7 +112,9 @@ async fn a_blob_written_on_one_worker_is_read_on_the_others_and_outlives_its_wri
     let (b, c) = (workers.remove(0), workers.remove(0));
 
     let files = a.blob(FILES).unwrap();
-    let id = files.put(&d).await.unwrap();
+    let written = files.put(&d).await.unwrap();
+    assert!(matches!(written, Written::Replicated(_)), "{written:?}");
+    let id = written.id();
     assert!(holds(&a, id), "the writer holds what it wrote");
     assert_eq!(files.manifest(id).unwrap().chunks().len(), 6);
 
@@ -138,11 +140,10 @@ async fn a_blob_written_on_one_worker_is_read_on_the_others_and_outlives_its_wri
     assert!(read(&c, id).await == d);
     assert_eq!(b.blob(FILES).unwrap().corrupt(), 0);
 
-    // An id nobody holds is not found.
-    let nobody = BlobOptions::new().wait(Duration::from_millis(300));
+    // An id nobody holds is not found: a worker alone has nobody to ask.
     let lone = Worker::builder("org.example.lone")
         .admit_any()
-        .blob_with(FILES, nobody)
+        .blob(FILES)
         .start()
         .await
         .unwrap();
@@ -153,7 +154,29 @@ async fn a_blob_written_on_one_worker_is_read_on_the_others_and_outlives_its_wri
         .await
         .unwrap_err();
     assert_eq!(err.kind, noxerve_runtime::FailureKind::NotFound);
+    // What it writes is on itself only, and says so.
+    let written = lone.blob(FILES).unwrap().put(b"alone").await.unwrap();
+    assert!(matches!(written, Written::WriterOnly(_)), "{written:?}");
     for w in [lone, b, c] {
+        w.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_right_after_a_write_finds_the_blob_in_a_group_of_five() {
+    // One replica and two spares are three of the five workers: the
+    // writer is outside them for some of the blobs, which a read then
+    // finds through what the replica names.
+    let dir = tempfile::tempdir().unwrap();
+    let opts = BlobOptions::new().replicas(1).chunk_size(64 << 10);
+    let workers = group(dir.path(), 5, &opts).await;
+    for i in 0..8u64 {
+        let (writer, reader) = (&workers[i as usize % 5], &workers[(i as usize + 2) % 5]);
+        let d = data((200 << 10) + i as usize, 20 + i);
+        let id = writer.blob(FILES).unwrap().put(&d).await.unwrap().id();
+        assert!(read(reader, id).await == d, "blob {i}");
+    }
+    for w in workers {
         w.shutdown().await;
     }
 }
@@ -164,7 +187,7 @@ async fn a_replica_that_joins_later_is_repaired() {
     let opts = BlobOptions::new().replicas(3);
     let mut workers = group(dir.path(), 2, &opts).await;
     let d = data(3 << 20, 2);
-    let id = workers[0].blob(FILES).unwrap().put(&d).await.unwrap();
+    let id = workers[0].blob(FILES).unwrap().put(&d).await.unwrap().id();
     until("the second worker holds the blob", || {
         holds(&workers[1], id)
     })
@@ -188,7 +211,7 @@ async fn a_damaged_chunk_is_found_by_its_hash_and_fetched_again() {
     let opts = BlobOptions::new().replicas(2).chunk_size(64 << 10);
     let workers = group(dir.path(), 2, &opts).await;
     let d = data(300 << 10, 3);
-    let id = workers[0].blob(FILES).unwrap().put(&d).await.unwrap();
+    let id = workers[0].blob(FILES).unwrap().put(&d).await.unwrap().id();
     until("the replica holds the blob", || holds(&workers[1], id)).await;
 
     // Damage the second chunk on the replica's disk.
@@ -228,8 +251,8 @@ async fn pinned_blobs_stay_and_unpinned_ones_go_after_the_grace_period() {
     let x = [shared.clone(), data(1024, 5)].concat();
     let y = [shared, data(1000, 6)].concat();
     let files = a.blob(FILES).unwrap();
-    let xid = files.put(&x).await.unwrap();
-    let yid = files.put(&y).await.unwrap();
+    let xid = files.put(&x).await.unwrap().id();
+    let yid = files.put(&y).await.unwrap().id();
     until("both workers hold both blobs", || {
         [a, b].iter().all(|w| holds(w, xid) && holds(w, yid))
     })
@@ -280,8 +303,8 @@ async fn blobs_and_pins_survive_a_restart_with_the_data_directory() {
     let e = data(1000, 8);
     let w = worker(dir.path(), 0, None, &opts).await;
     let files = w.blob(FILES).unwrap();
-    let kept = files.put(&d).await.unwrap();
-    let dropped = files.put(&e).await.unwrap();
+    let kept = files.put(&d).await.unwrap().id();
+    let dropped = files.put(&e).await.unwrap().id();
     files.unpin(dropped).unwrap();
     w.shutdown().await;
 

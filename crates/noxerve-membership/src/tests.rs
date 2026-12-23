@@ -9,6 +9,7 @@ mod corrections;
 mod joins;
 mod merge;
 mod questions;
+mod watch;
 
 fn test_draws(id: WorkerId, seed: u64) -> NodeDraws {
     NodeDraws::new(
@@ -123,6 +124,50 @@ fn join_through_any_member_returns_the_list() {
     assert_eq!(out.events.len(), 2);
     assert_eq!(b.view().members(), &[1, 2, 3]);
     assert_eq!(a.view().members(), &[1, 2, 3]);
+}
+
+/// A member that is not in the group yet has no list to give: it answers
+/// no join and sends no list, so that nobody counts it as in a group from
+/// what it says.
+#[test]
+fn a_member_not_in_the_group_yet_gives_no_list() {
+    let mut b = new(2);
+    b.join(["test://1".to_string()]);
+    // It knows 3 from gossip, which is no list.
+    b.receive(3, gossip(0, vec![alive(3, 0)]));
+    let join = Message::Join {
+        heartbeat: 0,
+        member: alive(4, 0),
+    };
+    let out = b.receive(4, join);
+    assert!(out.messages.is_empty(), "{:?}", out.messages);
+    let mut sent = Vec::new();
+    drive(&mut b, 40, |round, o| {
+        sent.push(o.message.clone());
+        everyone_answers(round, o)
+    });
+    let list = |m: &Message| matches!(m, Message::Sync { .. });
+    assert!(!sent.iter().any(list), "{sent:?}");
+    assert!(!b.is_joined());
+    // Its admitter's list puts it in the group, and from then on it gives
+    // its own.
+    let mut a = new(1);
+    a.join([]);
+    let out = a.receive(
+        2,
+        Message::Join {
+            heartbeat: 0,
+            member: alive(2, 0),
+        },
+    );
+    b.receive(1, out.messages[0].message.clone());
+    assert!(b.is_joined());
+    let join = Message::Join {
+        heartbeat: 0,
+        member: alive(4, 0),
+    };
+    let out = b.receive(4, join);
+    assert!(out.messages.iter().any(|o| list(&o.message)));
 }
 
 #[test]

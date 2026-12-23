@@ -31,23 +31,21 @@
 //! * [`worker_home`]: a directory and peer key per worker, for hosts that
 //!   run several workers on one machine.
 //!
-//! A native worker with one function, admitting only peers that present
-//! the shared secret:
+//! A native worker with one function, admitting only peers that prove
+//! they hold the group's shared secret (the secret never crosses a link):
 //!
 //! ```no_run
-//! use noxerve_runtime::{Decision, Event, Functions, Reply, Worker};
+//! use noxerve_runtime::{Event, Functions, Reply, SharedSecret, Worker};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! // At least 16 random bytes, the same in every worker of the group.
+//! let secret = SharedSecret::new(std::fs::read("echo.secret")?)?;
 //! let worker = Worker::builder("org.example.echo")
 //!     .key_file("echo.key")
 //!     .listen("quic://0.0.0.0:43100")
 //!     .advertise("quic://192.168.1.11:43100") // the address the others dial
 //!     .join("quic://192.168.1.10:43100") // any member; leave out to start a group
-//!     .credential(b"s3cret".to_vec())
-//!     .admit(|peer| match peer.credential {
-//!         b"s3cret" => Decision::Allow,
-//!         _ => Decision::Deny("wrong secret".into()),
-//!     })
+//!     .admit_shared_secret(secret)
 //!     .on_event(|event| {
 //!         if let Event::Joined(peer) = event {
 //!             println!("{} joined", peer.worker);
@@ -77,6 +75,8 @@ mod callables;
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub mod client;
 pub mod credentials;
+#[cfg(test)]
+mod depth;
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod driver;
 mod effects;
@@ -94,6 +94,7 @@ mod nodes;
 pub mod packages;
 mod pedigree;
 mod replicas;
+mod secret;
 mod serve;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -107,7 +108,7 @@ pub mod watch;
 pub mod wire;
 pub mod worker;
 
-pub use blob::{Blob, BlobOptions, BlobReader};
+pub use blob::{Blob, BlobOptions, BlobReader, Written};
 pub use callables::CallableRef;
 pub use credentials::{Caller, Credentials};
 pub use hold::{
@@ -117,6 +118,7 @@ pub use hold::{
 };
 pub use mesh::leave::Handover;
 pub use mesh::relay::RelayLimits;
+pub use secret::{MIN_SECRET, PROOF_LABEL, SharedSecret, ShortSecret, Side};
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use watch::{Cursor, Watch};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};

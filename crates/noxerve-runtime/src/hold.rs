@@ -467,6 +467,8 @@ impl Hold {
             }
             Waiting::begin(&self.rt, &mut st.calls, false)
         };
+        #[cfg(test)]
+        self.rt.woken_by.give();
         self.rt.wake.notify_one();
         self.wait_until(waiting, |_| None).await
     }
@@ -502,6 +504,8 @@ impl Hold {
             self.rt.kick(&self.mesh, &mut st);
             (waiting, st.failures)
         };
+        #[cfg(test)]
+        self.rt.woken_by.give();
         self.rt.wake.notify_one();
         self.wait_until(waiting, move |st| {
             (st.failures > failures).then_some(match st.last_failure {
@@ -811,9 +815,9 @@ pub(crate) struct HoldRt {
     evidence: Option<StoragePath>,
     /// The voter.
     desk: Desk,
-    /// The members the join answer listed: the voter set is not chosen
-    /// before they are in the view.
-    admitted: Vec<WorkerId>,
+    /// The members the join answer listed, the last if it joined again:
+    /// the voter set is not chosen before they are in the view.
+    admitted: Mutex<Vec<WorkerId>>,
     state: Mutex<RtState>,
     /// The members in scope, as last ranked.
     ranked: Mutex<Option<Arc<order::Ranked>>>,
@@ -826,6 +830,9 @@ pub(crate) struct HoldRt {
     ticked: Notify,
     changed: Notify,
     wake: Notify,
+    /// What woke the hold through `wake`, for the depth check.
+    #[cfg(test)]
+    woken_by: crate::depth::Handoff,
     events: broadcast::Sender<HoldEvent>,
 }
 
@@ -966,7 +973,7 @@ impl HoldRt {
             incarnation,
             evidence,
             desk,
-            admitted,
+            admitted: Mutex::new(admitted),
             ranked: Mutex::default(),
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
@@ -1000,6 +1007,8 @@ impl HoldRt {
             ticked: Notify::new(),
             changed: Notify::new(),
             wake: Notify::new(),
+            #[cfg(test)]
+            woken_by: Default::default(),
             events,
         }))
     }
@@ -1177,6 +1186,11 @@ impl HoldRt {
         loop {
             self.wake.notified().await;
             let Some(m) = mesh.upgrade() else { break };
+            // In test builds, what an operation hands on to this task
+            // continues its stack, for the depth check.
+            #[cfg(test)]
+            self.woken_by.run(|| self.look(&m));
+            #[cfg(not(test))]
             self.look(&m);
         }
     }
@@ -1341,7 +1355,7 @@ impl HoldRt {
     /// or to take a worker it does not hold for gone.
     fn settled(&self, mesh: &Mesh) -> bool {
         let view = mesh.view();
-        let listed = self.admitted.iter().all(|w| view.contains(*w));
+        let listed = self.listed().iter().all(|w| view.contains(*w));
         let enough = self.scoped(mesh).members().len() >= self.options.voters.unwrap_or(1);
         enough && (listed || self.rounds() >= SETTLE_ROUNDS)
     }

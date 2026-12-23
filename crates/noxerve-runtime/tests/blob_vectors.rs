@@ -120,19 +120,27 @@ fn frames() -> Vec<(&'static str, Frame)> {
             "get",
             blob(BlobMessage::Get {
                 hash: id.clone(),
-                deadline_ms: 2000,
+                request: 12,
             }),
         ),
         (
             "item, second piece",
             blob(BlobMessage::Item {
                 hash: id.clone(),
+                request: 12,
                 offset: PIECE as u64,
                 size: (PIECE + 3) as u64,
                 data: vec![1, 2, 3],
             }),
         ),
-        ("missing", blob(BlobMessage::Missing(id))),
+        (
+            "missing",
+            blob(BlobMessage::Missing {
+                hash: id,
+                request: 12,
+                sources: vec![3, 4],
+            }),
+        ),
     ]
 }
 

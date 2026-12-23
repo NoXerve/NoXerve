@@ -33,14 +33,18 @@ fn update() -> impl Strategy<Value = Update> {
         })
 }
 
+/// A member in a group it founded, so that it gives its list as any member
+/// in the group does.
 fn member() -> Membership {
-    Membership::new(
+    let mut m = Membership::new(
         ME,
         "quic://10.0.0.1:43100",
         Meta::new(),
         Config::default(),
         NodeDraws::new(DrawKey::derive(b"laws"), ME, 1),
-    )
+    );
+    m.join(Vec::<String>::new());
+    m
 }
 
 /// A member that has received `batches` of updates, in that order.
