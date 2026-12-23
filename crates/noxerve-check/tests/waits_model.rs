@@ -156,7 +156,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             true => HasDiscoveries::AnyOf(
                 [
                     HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-                    WAITING, TOLD,
+                    WAITING, TOLD, MADE_WAY,
                 ]
                 .into(),
             ),
@@ -201,7 +201,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
             &c,
             &[
                 HOLDER, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER, WAITING,
-                TOLD,
+                TOLD, MADE_WAY,
             ],
         );
         return;
@@ -217,7 +217,7 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         c,
         &[
             HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-            WAITING, TOLD,
+            WAITING, TOLD, MADE_WAY,
         ],
     );
 }
@@ -525,6 +525,47 @@ fn reopened() -> WaitsModel {
 #[test]
 fn a_late_grant_leaves_no_stall() {
     sampled(&delayed(), &[DELAYED], 2);
+}
+
+/// A candidate that made way waits for a voter's word only while the
+/// voter keeps its pre-vote, whatever releases it sends meanwhile: of the
+/// epoch it asked for, of one it kept and releases on a `back` it sends,
+/// and of one that a `back` it receives names. 10 and 20 reach every
+/// voter; 30 none, and never asks.
+///
+/// A sample, not a search: depth first, up to [`made_way_states`] states,
+/// which reach the runs where 20 makes way at voters that name 10, and
+/// 10, asking at a voter that keeps 20's epoch still, tells 20 that it
+/// claims the hold. Its full search is that of
+/// [`a_late_grant_leaves_no_stall`] without delays, too large to end on
+/// every run.
+#[test]
+fn a_candidate_that_made_way_waits_only_where_its_pre_vote_stays() {
+    let c = (made_way().checker().threads(threads()))
+        .finish_when(HasDiscoveries::AnyFailures)
+        .target_state_count(made_way_states())
+        .spawn_dfs()
+        .join();
+    eprintln!(
+        "a sample, not a search: {} states depth first",
+        c.state_count()
+    );
+    failures(&made_way(), &c);
+}
+
+/// The model of [`a_candidate_that_made_way_waits_only_where_its_pre_vote_stays`].
+fn made_way() -> WaitsModel {
+    WaitsModel::pattern(0b0_0011_1111)
+}
+
+/// How many states [`a_candidate_that_made_way_waits_only_where_its_pre_vote_stays`]
+/// visits: `WAITS_MADE_WAY_STATES`, two million by default.
+fn made_way_states() -> usize {
+    std::env::var("WAITS_MADE_WAY_STATES")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse().expect("WAITS_MADE_WAY_STATES is a number"))
+        .unwrap_or(2_000_000)
 }
 
 /// The model of [`a_late_grant_leaves_no_stall`].
@@ -843,7 +884,12 @@ fn missed_without_a_path() -> WaitsModel {
 ///   voter, 20 makes way at a voter that names 10, keeps the epoch it
 ///   asked for as 10 holds elsewhere, and releases it on telling 10 that
 ///   it is back also at that voter, which ends the pre-vote that waits
-///   there for 20's turn.
+///   there for 20's turn;
+/// - `releases-where-made-way-on-a-back`: on the same links, 20 makes way
+///   at voters that name 10, and 10, asking at a voter that keeps 20's
+///   epoch still, tells 20 that it claims the hold; 20 releases that
+///   epoch also where it made way, which ends the pre-votes that wait
+///   there.
 ///
 /// Two plants of the same kind are for the bus and their unit tests alone:
 /// `keeps-a-behind-waiter-silent` needs a voter whose state version moves,
@@ -902,7 +948,9 @@ fn a_planted_bug_is_found() {
         "names-past-a-holder-alive-again" => (revived(), NAMING),
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
-        "releases-kept-where-made-way" => (WaitsModel::pattern(0b0_0011_1111), MADE_WAY),
+        "releases-kept-where-made-way" | "releases-where-made-way-on-a-back" => {
+            (made_way(), MADE_WAY)
+        }
         other => panic!("no model finds {other}"),
     };
     // Depth first, for three minutes or 60 million states: a search

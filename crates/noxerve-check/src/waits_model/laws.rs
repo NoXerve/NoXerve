@@ -167,14 +167,19 @@ impl World {
     }
 
     /// The made-way law: a candidate that made way at voter `v` starts no
-    /// attempt until `v` says more of its pre-vote, so `v` keeps that
+    /// attempt until `v` says more of its pre-vote, so, once its grant
+    /// round has failed and while it asks nothing, `v` keeps that
     /// pre-vote, waiting or named, or its word is on its way to the
     /// candidate, or the close of the link that took it is yet to come to
     /// `v`. A release that ended the pre-vote there would leave the
     /// candidate waiting for a word that never comes.
     pub fn made_way_kept(&self) -> bool {
         (CANDIDATES.iter().zip(&self.candidates)).all(|(&c, cand)| {
-            cand.made_way_at().iter().all(|&v| {
+            // Within the grant round, a refusal `named` only notes where it
+            // may make way: a voter that spoke again meanwhile makes it
+            // make way nowhere once the round fails.
+            cand.is_attempting()
+                || cand.made_way_at().iter().all(|&v| {
                 let Some(i) = VOTERS.iter().position(|&x| x == v) else {
                     return true;
                 };
