@@ -462,7 +462,7 @@ fn an_accuser_asks_until_it_is_refuted() {
     // The target holds X alive at incarnation 2.
     let mut n = Membership::new(
         target,
-        &format!("quic://10.0.0.{target}:43100"),
+        format!("quic://10.0.0.{target}:43100"),
         Meta::new(),
         Config::default(),
         NodeDraws::new(DrawKey::derive(b"laws"), target, 1),
@@ -507,7 +507,7 @@ fn an_accuser_asks_until_it_is_refuted() {
 fn answerer(id: WorkerId, records: &[Update]) -> Membership {
     let mut n = Membership::new(
         id,
-        &format!("quic://10.0.0.{id}:43100"),
+        format!("quic://10.0.0.{id}:43100"),
         Meta::new(),
         Config::default(),
         NodeDraws::new(DrawKey::derive(b"laws"), id, 1),
