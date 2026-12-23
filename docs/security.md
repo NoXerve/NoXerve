@@ -168,7 +168,7 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 
 | Gap | What can go wrong today | Task |
 |---|---|---|
-| How trust sets and policies reach each runtime is not specified | Two workers of a group that hold trust sets of different epochs disagree about a credential (item 22) | [M1](roadmap.md#m1-the-runtime-library): trust sets and policies that the identity service publishes |
+| How trust sets and policies reach each runtime is not specified | Two workers of a group that hold trust sets of different epochs disagree about a credential (item 22) | [M1](roadmap.md#m1-the-runtime-library): trust sets and policies that a program hands its runtime library |
 | Publishers are unlimited | A trusted publisher can sign a package that claims another publisher's service id (item 12) | [M3](roadmap.md#m3-declarative-install): limits on publishers |
 | Revocation lists reach a host only as it is given them | A host admits what the newest list it holds admits until it receives a newer one | [M3](roadmap.md#m3-declarative-install): revocation lists passed on between hosts |
 | The bounds on evaluating a credential are the reference library's | A credential near them passes on one runtime and fails on another (item 24) | Hardening: bounds fixed by the protocol |
