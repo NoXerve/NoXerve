@@ -181,7 +181,9 @@ jobs:
     needs: pick
     if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'check')) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Intel Mac runners are slower: their first run reached 30 minutes
+    # during the tests, after 7 minutes of clippy.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || 30 }}
     strategy:
       # One OS failing should not hide the others' results.
       fail-fast: false
