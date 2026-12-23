@@ -349,7 +349,10 @@ fn a_member_that_accepted_no_link_lists_every_link_it_holds() {
         let mut g = Graph::new(10, (1..=8).map(|w| (w, 9)).chain([(0, d)]));
         g.via.insert(9, listed.clone());
         g.dialled.insert(9);
-        assert!(g.listed_path(0, 9), "the path through {d} is not listed: {listed:?}");
+        assert!(
+            g.listed_path(0, 9),
+            "the path through {d} is not listed: {listed:?}"
+        );
     }
 }
 
