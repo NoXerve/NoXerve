@@ -155,6 +155,18 @@ fn count(incarnation: Incarnation) -> u64 {
     incarnation >> 32
 }
 
+/// Whether the start `later` of a worker is shown to come after its start
+/// `earlier`: it counts more starts.
+pub(crate) fn succeeds(later: Incarnation, earlier: Incarnation) -> bool {
+    count(later) > count(earlier)
+}
+
+/// Whether two starts of a worker count as many starts, and are not the
+/// same one: neither is shown to come after the other, and each passes it.
+pub(crate) fn ties(a: Incarnation, b: Incarnation) -> bool {
+    a != b && count(a) == count(b)
+}
+
 /// Whether the start `known` passes `other`, a start of the same worker: it
 /// is another one, and began as late or later, so `other` cannot have the
 /// last state of the worker, or not alone.
@@ -448,6 +460,36 @@ mod tests {
             let stored = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
             assert_eq!(stored.trim(), taken.to_string());
         }
+    }
+
+    /// Only a start that counts more is shown to come after another; two
+    /// that count as many, as a start without its state and the one before
+    /// it, tie.
+    #[test]
+    fn only_a_start_that_counts_more_succeeds_another() {
+        assert!(succeeds(at(3, 1), at(2, 9)));
+        assert!(!succeeds(at(2, 9), at(3, 1)));
+        assert!(!succeeds(at(3, 1), at(3, 1)) && !ties(at(3, 1), at(3, 1)));
+        assert!(!succeeds(at(3, 1), at(3, 9)) && ties(at(3, 1), at(3, 9)));
+        assert!(!ties(at(3, 1), at(2, 1)));
+    }
+
+    /// A start that learns of a start of its worker it ties with goes on as
+    /// the one after both, and stores it before it is used: a start after a
+    /// crash right then counts more still, and never the count of either.
+    #[test]
+    fn a_start_that_learns_of_one_it_ties_with_stores_the_next_count_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut taken = start(dir.path()).unwrap();
+        let tie = at(count(taken.get()), taken.get() as u32 as u64 ^ 1);
+        taken.raise(&OsPlatform, tie).unwrap();
+        let raised = taken.get();
+        assert!(succeeds(raised, tie) && count(raised) == count(tie) + 1);
+        let stored = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(stored.starts_with(&raised.to_string()), "{stored}");
+        drop(taken);
+        let after = start(dir.path()).unwrap().get();
+        assert!(succeeds(after, raised), "{after} after {raised}");
     }
 
     /// Two starts from one state both count one more than it: each passes

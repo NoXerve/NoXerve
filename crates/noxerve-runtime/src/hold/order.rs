@@ -97,3 +97,16 @@ impl HoldRt {
         })
     }
 }
+
+impl HoldRt {
+    /// The members the answer that admitted this worker listed.
+    pub(super) fn listed(&self) -> Vec<WorkerId> {
+        self.admitted.lock().expect("admitted lock").clone()
+    }
+
+    /// A worker in limbo was admitted again, by an answer that listed
+    /// `members`.
+    pub(crate) fn relist(&self, members: Vec<WorkerId>) {
+        *self.admitted.lock().expect("admitted lock") = members;
+    }
+}

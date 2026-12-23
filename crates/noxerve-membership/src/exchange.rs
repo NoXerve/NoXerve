@@ -126,7 +126,9 @@ impl Membership {
             self.run_probes();
             self.start_probes();
             self.rejoin();
-            if self.round >= self.next_sync {
+            // Only a member in the group gives its list: one that is not
+            // has none to give, and its list would make a group of its own.
+            if self.joined && self.round >= self.next_sync {
                 self.next_sync = self.round + u64::from(self.config.sync_rounds_for(self.len()));
                 if let Some(peer) = self.pick_alive(1, None).pop() {
                     let members = self.full_state();
@@ -252,7 +254,7 @@ impl Membership {
             } => {
                 let was_in = self.in_view(from);
                 self.apply_all(gossip);
-                if !was_in && self.in_view(from) && !self.left {
+                if !was_in && self.in_view(from) && !self.left && self.joined {
                     // An ack brought its sender back: it answered an
                     // attempt at a lost member. The two lists may differ
                     // in many members, as after a partition: exchange
@@ -305,8 +307,11 @@ impl Membership {
                     self.miss(target, check);
                 }
             }
+            // A member not in the group yet answers no join: its answer
+            // would put the newcomer in a group that nobody else knows.
             Message::Join { member, .. } => {
-                if !self.left && member.id == from && member.status == Status::Alive {
+                if !self.left && self.joined && member.id == from && member.status == Status::Alive
+                {
                     let addr = member.addr.clone();
                     self.apply(member);
                     let members = self.full_state();

@@ -1,6 +1,7 @@
-//! Checks `hello` frames, `map` entries and digests, `register` and `epoch`
+//! Checks `hello` frames and the proof of a shared secret, `map` entries and digests, `register` and `epoch`
 //! frames, hold frames, between workers and lent to local clients, the
-//! frames of effect records' waits and `invoke` frames,
+//! frames of effect records' waits, `invoke` frames and the frames of a
+//! worker in limbo's watch,
 //! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
@@ -10,7 +11,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ed25519_dalek::SigningKey;
-use noxerve_runtime::Value;
 use noxerve_runtime::replication::Stamp;
 use noxerve_runtime::replication::hold::{
     self as machine, Holder, Instance, RoundId, SignedReply, SignedVote, Signer,
@@ -21,9 +21,10 @@ use noxerve_runtime::wire::{
     EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
     HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal, HoldToken,
     HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered,
-    RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, StateFrame,
-    StateMessage, Target,
+    RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, Start,
+    StartGone, StateFrame, StateMessage, Target, WatchStart,
 };
+use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
 
 fn vectors_path() -> PathBuf {
@@ -196,6 +197,20 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 listen: Some("quic://127.0.0.1:4000".into()),
                 incarnation: Some(42),
                 credential: Vec::new(),
+                proof: Vec::new(),
+                detail: BTreeMap::new(),
+            }),
+        ),
+        (
+            "a client's hello with the proof of a shared secret",
+            Frame::Hello(Hello {
+                version: wire::VERSION,
+                service: None,
+                digest: None,
+                listen: None,
+                incarnation: None,
+                credential: Vec::new(),
+                proof: proof().to_vec(),
                 detail: BTreeMap::new(),
             }),
         ),
@@ -718,6 +733,27 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "watch-start of a worker in limbo on the start that admitted it",
+            Frame::WatchStart(WatchStart {
+                id: 1,
+                start: Start {
+                    worker: 0xfedc_ba98_7654_3210,
+                    incarnation: 0x8000_0000_0000_0001,
+                },
+            }),
+        ),
+        (
+            "start-gone for that start, passed by a later one",
+            Frame::StartGone(StartGone {
+                id: 1,
+                start: Start {
+                    worker: 0xfedc_ba98_7654_3210,
+                    incarnation: 0x8000_0000_0000_0001,
+                },
+                later: Some(0x8000_0000_0000_0002),
+            }),
+        ),
+        (
             "effect-wait for a claim with 64-bit worker and incarnation",
             Frame::EffectWait(EffectWait {
                 key: (0..32).collect(),
@@ -799,9 +835,22 @@ fn digest() -> Vec<Json> {
         .collect()
 }
 
+/// The secret, exporter and prover of the proof vector.
+const SECRET: [u8; 32] = [0x5a; 32];
+const EXPORTER: [u8; 32] = [0x11; 32];
+const PROVER: [u8; 32] = [0x22; 32];
+
+/// The proof that `PROVER`, which opened a link that exports `EXPORTER`,
+/// holds `SECRET` (docs/protocol.md, section 9.7).
+fn proof() -> [u8; 32] {
+    SharedSecret::new(SECRET)
+        .unwrap()
+        .proof(&EXPORTER, Side::Opened, &PeerId(PROVER))
+}
+
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1 and 9.11). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))
@@ -815,6 +864,15 @@ fn generated() -> Json {
                 "value": e.value.as_deref().map(hex),
             })).collect::<Vec<_>>(),
             "digest": digest(),
+        },
+        "proof": {
+            "label": hex(PROOF_LABEL),
+            "secret": hex(&SECRET),
+            "exporter": hex(&EXPORTER),
+            "side": hex(Side::Opened.label()),
+            "side_accepted": hex(Side::Accepted.label()),
+            "prover": hex(&PROVER),
+            "proof": hex(&proof()),
         },
     })
 }

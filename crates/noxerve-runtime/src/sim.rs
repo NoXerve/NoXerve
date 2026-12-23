@@ -948,6 +948,16 @@ impl Connection for End {
     fn abort(&self) {
         self.shut();
     }
+
+    /// The same at both ends of a pipe pair, and another for every pair.
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+        let pair = [self.out.min(self.into), self.out.max(self.into)];
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(&pair[0].to_be_bytes());
+        hash.update(&pair[1].to_be_bytes());
+        hash.update(label);
+        Ok(hash.finish().as_ref().try_into().expect("32 bytes"))
+    }
 }
 
 impl Drop for End {

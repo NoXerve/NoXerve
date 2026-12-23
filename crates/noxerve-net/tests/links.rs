@@ -34,9 +34,19 @@ async fn pair(
 }
 
 async fn frames_both_ways(a: &dyn Link, a_id: PeerId, b: &dyn Link, b_id: PeerId, addr: &LinkAddr) {
-    let (_listener, a_end, b_end) = pair(a, b, addr, Some(a_id)).await;
+    let (listener, a_end, b_end) = pair(a, b, addr, Some(a_id)).await;
     assert_eq!(a_end.peer_id(), b_id);
     assert_eq!(b_end.peer_id(), a_id);
+
+    // Both ends export the same bytes for a label, other bytes for another
+    // label, and another connection between the same two exports others.
+    let exported = a_end.export(b"label").unwrap();
+    assert_eq!(b_end.export(b"label").unwrap(), exported);
+    assert_ne!(a_end.export(b"other").unwrap(), exported);
+    let target = listener.local_addr();
+    let (again, _) =
+        within(async { tokio::join!(b.connect(&target, Some(a_id)), listener.accept()) }).await;
+    assert_ne!(again.unwrap().export(b"label").unwrap(), exported);
 
     within(async {
         b_end.send(Bytes::from_static(b"ping")).await.unwrap();

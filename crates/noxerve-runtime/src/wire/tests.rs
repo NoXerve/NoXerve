@@ -38,7 +38,8 @@ fn frames_round_trip() {
         digest: Some("ab".into()),
         listen: Some("quic://127.0.0.1:1".into()),
         incarnation: Some(3),
-        credential: b"secret".to_vec(),
+        credential: b"credential".to_vec(),
+        proof: vec![7; 32],
         detail: [("name".to_string(), "a".to_string())].into(),
     }));
     round_trip(Frame::Hello(Hello {
@@ -48,6 +49,7 @@ fn frames_round_trip() {
         listen: None,
         incarnation: None,
         credential: vec![],
+        proof: vec![],
         detail: BTreeMap::new(),
     }));
     round_trip(Frame::Join(Join { id: 1 }));

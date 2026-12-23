@@ -82,9 +82,12 @@ fn about(frame: &Frame) -> About {
     use Tells::{Caller, Part, Program};
     let (what, which, tells) = match frame {
         Frame::Hello(_) => ("this worker's hello".into(), vec![], Program),
-        Frame::Join(_) | Frame::Joining(_) | Frame::Admitted(_) | Frame::Refused(_) => {
-            ("a message of a join".into(), vec![], Program)
-        }
+        Frame::Join(_)
+        | Frame::Joining(_)
+        | Frame::Admitted(_)
+        | Frame::Refused(_)
+        | Frame::WatchStart(_)
+        | Frame::StartGone(_) => ("a message of a join".into(), vec![], Program),
         Frame::Membership(Message::Sync { .. }) => ("the list of members".into(), vec![], Program),
         Frame::Membership(m) => (
             format!("the membership message {}", m.kind()),

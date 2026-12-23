@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use async_trait::async_trait;
 use noxerve_net::PeerKey;
 
 use super::*;
@@ -38,6 +39,9 @@ impl Connection for Fed {
     fn abort(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
 }
 
 fn hello(incarnation: u64) -> Hello {
@@ -57,6 +61,7 @@ async fn a_member_that_is_a_passed_start_is_told() {
         hello: hello(1 << 32),
         peer: key.peer_id(),
         admit: Arc::new(|_| Decision::Allow),
+        secret: None,
         credentials: None,
         founding: Founding::Fail,
         addrs: Vec::new(),
@@ -116,6 +121,9 @@ impl Connection for Refusing {
     }
     async fn close(&self) {}
     fn abort(&self) {}
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
 }
 
 /// Opens [`Refusing`] links.
@@ -164,6 +172,7 @@ async fn a_refusal_that_closed_the_link_before_the_request_is_the_answer() {
         hello: hello(1 << 32),
         peer: key.peer_id(),
         admit: Arc::new(|_| Decision::Allow),
+        secret: None,
         credentials: None,
         founding: Founding::Fail,
         addrs: Vec::new(),
@@ -180,4 +189,47 @@ async fn a_refusal_that_closed_the_link_before_the_request_is_the_answer() {
     })
     .await;
     assert_eq!(*answers.lock().unwrap(), ["refused Denied"]);
+}
+
+/// A watch's answer that a start left counts only from a worker this one
+/// admitted: whoever else answers at the address cannot teach it a later
+/// start of the worker it watches.
+#[tokio::test]
+async fn only_an_admitted_worker_can_say_that_a_start_left() {
+    let key = Arc::new(PeerKey::generate().unwrap());
+    let config = Config {
+        driver: Driver::os(key.clone()),
+        hello: hello(1 << 32),
+        peer: key.peer_id(),
+        admit: Arc::new(|_| Decision::Allow),
+        secret: None,
+        credentials: None,
+        founding: Founding::Fail,
+        addrs: Vec::new(),
+        draw: 0,
+        starts: Arc::new(KnownStarts::default()),
+    };
+    let gone = Frame::StartGone(wire::StartGone {
+        id: 1,
+        start: Start {
+            worker: 7,
+            incarnation: 2 << 32,
+        },
+        later: Some(9 << 32),
+    });
+    let fed = |frames: Vec<Frame>| Fed {
+        peer: PeerKey::generate().unwrap().peer_id(),
+        incoming: Mutex::new(frames.iter().map(|f| wire::encode(f).unwrap()).collect()),
+        sent: Mutex::default(),
+        closed: AtomicBool::new(false),
+    };
+
+    let unadmitted = fed(vec![gone.clone()]);
+    let answer = next_answer(&config, &unadmitted, &mut None).await;
+    let why = answer.err().expect("an answer from one not admitted").why;
+    assert!(why.contains("does not admit"), "{why}");
+
+    let admitted = fed(vec![Frame::Hello(hello(3 << 32)), gone]);
+    let answer = next_answer(&config, &admitted, &mut None).await;
+    assert!(matches!(answer, Ok(Answer::Gone(Some(l))) if l == 9 << 32));
 }

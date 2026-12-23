@@ -56,6 +56,10 @@ def on(name):
     return f'crate::planted("{name}")'
 
 
+def on_runtime(name):
+    return f'noxerve_replication::planted("{name}")'
+
+
 # By name: the file, the text there, and the text that plants the bug.
 PLANTS = {
     "never-yield": [
@@ -702,6 +706,114 @@ PLANTS |= {
     ],
 }
 
+# The runtime (crates/noxerve-runtime/src/): a worker in limbo, admitted
+# and not in the group yet, that admits whoever asks; one that keeps
+# waiting for the start that admitted it once that start is gone, takes no
+# member's word that it is, or asks no member again whose watch ended
+# without one; a later start of the worker that admitted it that does not
+# answer its watch, or that a watch naming the start before it teaches
+# nothing; and a catch-up that waits no more for a listed worker that
+# membership declared dead, which may come back with a write. And membership
+# (crates/noxerve-membership/src/): a member not in the group yet that
+# gives its list.
+PLANTS |= {
+    "admits-in-limbo": [
+        (
+            RUNTIME + "mesh/admission.rs",
+            "Some((true, false)) => break,",
+            f"Some((joined, false)) if joined || {on_runtime('admits-in-limbo')} => break,",
+        )
+    ],
+    "waits-in-limbo": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
+            f"        if matches!(input, join::Input::Again(_)) && {on_runtime('waits-in-limbo')} {{\n"
+            "            return;\n        }\n"
+            "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
+        )
+    ],
+    "drops-the-dead": [
+        (
+            RUNTIME + "replicas/catch_up.rs",
+            "            while !pending.is_empty() {\n",
+            "            while !pending.is_empty() {\n"
+            f"                if {on_runtime('drops-the-dead')} {{\n"
+            "                    let dead = |w: WorkerId| {\n"
+            "                        let status = mesh.with_membership(|m| m.status(w)).flatten();\n"
+            "                        status.is_some_and(|s| !s.in_view())\n"
+            "                    };\n"
+            "                    pending.retain(|(_, w)| !dead(*w));\n"
+            "                }\n",
+        )
+    ],
+    "drops-lost-lists": [
+        (
+            RUNTIME + "replicas/catch_up.rs",
+            "                            if pending.remove(&(name.clone(), from)) {\n",
+            "                            if pending.remove(&(name.clone(), from))\n"
+            f"                                && (_complete || !{on_runtime('drops-lost-lists')})\n"
+            "                            {\n",
+        )
+    ],
+    "no-rewatch": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "                    self.turns.ended(at);\n",
+            f"                    if !{on_runtime('no-rewatch')} {{\n"
+            "                        self.turns.ended(at);\n"
+            "                    }\n",
+        )
+    ],
+    "no-successor-answer": [
+        (
+            RUNTIME + "joining/watch.rs",
+            "    let later = start.worker == me && incarnation::succeeds(own, start.incarnation);\n",
+            "    let later = start.worker == me && incarnation::succeeds(own, start.incarnation)\n"
+            f"        && !{on_runtime('no-successor-answer')};\n",
+        )
+    ],
+    "watch-teaches-nothing": [
+        (
+            RUNTIME + "joining/watch.rs",
+            "            && incarnation::ties(watch.start.incarnation, now)\n",
+            "            && incarnation::ties(watch.start.incarnation, now)\n"
+            f"            && !{on_runtime('watch-teaches-nothing')}\n",
+        )
+    ],
+    "deaf-in-limbo": [
+        (
+            RUNTIME + "mesh/limbo.rs",
+            "                let Answer::Gone(later) = answer else {\n",
+            "                let (Answer::Gone(later), false) =\n"
+            f"                    (answer, {on_runtime('deaf-in-limbo')})\n"
+            "                else {\n",
+        )
+    ],
+    "lists-in-limbo": [
+        (
+            MEMBERSHIP + "exchange.rs",
+            "if self.joined && self.round >= self.next_sync {",
+            f"if (self.joined || {on('lists-in-limbo')}) && self.round >= self.next_sync {{",
+        ),
+        (
+            MEMBERSHIP + "exchange.rs",
+            "&& !self.left && self.joined {",
+            f"&& !self.left && (self.joined || {on('lists-in-limbo')}) {{",
+        ),
+        (
+            MEMBERSHIP + "exchange.rs",
+            "if !self.left && self.joined && member.id == from",
+            f"if !self.left && (self.joined || {on('lists-in-limbo')}) && member.id == from",
+        ),
+        (
+            MEMBERSHIP + "lib.rs",
+            "if self.left || !self.joined || digest == self.digest {",
+            f"if self.left || (!self.joined && !{on('lists-in-limbo')}) || digest == self.digest {{",
+        ),
+    ],
+}
+
 # Links: a peer whose send finds the link closed reads what is left, and a
 # refusal there is its answer (docs/protocol.md, section 9.7).
 PLANTS |= {
@@ -718,6 +830,81 @@ PLANTS |= {
             RUNTIME + "joining.rs",
             "&& !matches!(first, Ok(Answer::Refused(_)))",
             f"&& ({on('ask-unread-refusal')} || !matches!(first, Ok(Answer::Refused(_))))",
+        )
+    ],
+}
+
+# Admission: the side that accepts a link says hello only once it has
+# admitted the peer's, directly, through a relay and at a joining worker's
+# door; no hello carries a shared secret; a proof of one is good on its own
+# connection and for its own side only; and only an admitted worker can
+# say that a later start passed this one (docs/protocol.md, section 9.7).
+PLANTS |= {
+    "hello-before-admission": [
+        (
+            RUNTIME + "mesh.rs",
+            "if link.opened {\n            self.greet(&link);",
+            f"if link.opened || {on('hello-before-admission')} {{\n            self.greet(&link);",
+        )
+    ],
+    "raw-secret": [
+        (
+            RUNTIME + "secret.rs",
+            "let message = self.bound(conn, side, prover)?;",
+            f"if {on('raw-secret')} {{ return Ok(self.0.to_vec()); }}\n"
+            "let message = self.bound(conn, side, prover)?;",
+        )
+    ],
+    "replayable-proof": [
+        (
+            RUNTIME + "secret.rs",
+            "let exporter = conn.export(PROOF_LABEL)?;",
+            f"let exporter = if {on('replayable-proof')} {{ [0; 32] }} "
+            "else { conn.export(PROOF_LABEL)? };",
+        )
+    ],
+    "hello-before-admission-door": [
+        (
+            RUNTIME + "joining.rs",
+            "        self.read(link);\n    }\n\n    /// Reads the next frame of a link",
+            f"        self.read(link);\n        if {on('hello-before-admission-door')} {{\n"
+            "            self.greet(link);\n        }\n    }\n\n    /// Reads the next frame of a link",
+        )
+    ],
+    "hello-before-admission-relayed": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "let _ = self.adopt_with(conn, hop.opened, Some(hop));",
+            "let link = self.adopt_with(conn, hop.opened, Some(hop));\n"
+            f"if {on('hello-before-admission-relayed')} {{ self.greet(&link); }}",
+        )
+    ],
+    "superseded-from-anyone": [
+        (
+            RUNTIME + "joining.rs",
+            "RefusedReason::Superseded && from.is_none() =>",
+            f"RefusedReason::Superseded && from.is_none() && !{on('superseded-from-anyone')} =>",
+        )
+    ],
+    "start-gone-from-anyone": [
+        (
+            RUNTIME + "joining.rs",
+            "Frame::StartGone(_) if from.is_none() =>",
+            f"Frame::StartGone(_) if from.is_none() && !{on('start-gone-from-anyone')} =>",
+        )
+    ],
+    "proof-without-side": [
+        (
+            RUNTIME + "secret.rs",
+            "    let side = side.label();",
+            f"    let side: &[u8] = if {on('proof-without-side')} {{ b\"\" }} else {{ side.label() }};",
+        )
+    ],
+    "proof-without-prover": [
+        (
+            RUNTIME + "secret.rs",
+            "    let prover = &prover.0[..];",
+            f"    let prover: &[u8] = if {on('proof-without-prover')} {{ &[] }} else {{ &prover.0[..] }};",
         )
     ],
 }
@@ -872,10 +1059,55 @@ CHECKS = {
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
+    "admits-in-limbo": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::admission::tests::a_worker_in_limbo_admits_nobody_and_says_it_is_joining",
+    "waits-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",
+    "drops-the-dead": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::catch_up::a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write",
+    "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::leave::tests::a_catch_up_takes_the_keys_of_a_worker_that_lost_its_state_too",
+    "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
+    "no-successor-answer": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
+    "watch-teaches-nothing": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
+    "deaf-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_worker_whose_admitter_is_gone_for_good_enters_through_a_member",
+    "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::a_member_not_in_the_group_yet_gives_no_list",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
+    "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_peer_that_is_not_admitted_learns_nothing_of_the_worker -- --exact",
+    "raw-secret": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "the_secret_never_crosses_the_link -- --exact",
+    "replayable-proof": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_proof_replayed_on_another_connection_is_refused -- --exact",
+    "hello-before-admission-door": "! cargo test --release --locked -p noxerve-runtime "
+    "--test proofs a_peer_that_is_not_admitted_learns_nothing_of_a_joining_worker -- --exact",
+    "hello-before-admission-relayed": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "mesh::relay::tests::admission::the_end_of_a_relayed_link_greets_only_a_peer_it_admits "
+    "-- --exact",
+    "superseded-from-anyone": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "only_an_admitted_worker_can_say_that_a_later_start_passed_this_one -- --exact",
+    "start-gone-from-anyone": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "joining::tests::only_an_admitted_worker_can_say_that_a_start_left -- --exact",
+    "proof-without-side": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "a_proof_sent_back_as_the_other_side_is_refused -- --exact",
+    # The side alone keeps a proof from being sent back, so no reflection
+    # finds this one: the proof's binding to its prover does.
+    "proof-without-prover": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "secret::tests::a_proof_is_bound_to_its_connection_and_its_prover -- --exact",
     # In the dev profile, whose line tables the depth check reads.
     "pass-on-layer": "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "

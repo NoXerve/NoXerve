@@ -235,6 +235,8 @@ fn kind_of(frame: &Frame) -> String {
         Frame::Joining(_) => ("link", "joining"),
         Frame::Admitted(_) => ("link", "admitted"),
         Frame::Refused(_) => ("link", "refused"),
+        Frame::WatchStart(_) => ("link", "watch-start"),
+        Frame::StartGone(_) => ("link", "start-gone"),
         Frame::Membership(m) => ("membership", membership(m)),
         Frame::Call(_) => ("call", "request"),
         Frame::Invoke(_) => ("call", "invoke"),

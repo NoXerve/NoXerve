@@ -146,6 +146,12 @@ impl ViewMachine {
         &self.membership
     }
 
+    /// Takes `listed` for the members the join answer named, as a worker
+    /// in limbo that joined again does; `None` if it starts the group.
+    pub(crate) fn relist(&mut self, listed: Option<Vec<WorkerId>>) {
+        self.listed = listed;
+    }
+
     /// The other members of the view that do not serve as usual, by id.
     pub(crate) fn unwell(&self) -> Vec<(WorkerId, Health)> {
         (self.membership.members())

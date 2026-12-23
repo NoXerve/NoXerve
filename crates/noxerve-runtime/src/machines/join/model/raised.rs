@@ -26,9 +26,16 @@ impl World {
             return self.input(s, i, Input::Refused { at, denied: false });
         }
         self.incarnations[i] = known + 1;
-        self.held.retain(|&(w, _)| w != i);
+        self.held.retain(|&(w, _), _| w != i);
         let incarnation = known + 1;
-        self.input(s, i, Input::Raised { at, incarnation })
+        self.input(
+            s,
+            i,
+            Input::Raised {
+                at: Some(at),
+                incarnation,
+            },
+        )
     }
 
     /// Worker `i` joins: no member that a start before this one asked,
@@ -58,7 +65,7 @@ impl World {
     /// the start it is in hand.
     pub(super) fn in_hand(&self, i: usize, does: &str) -> Result<(), String> {
         match self.held.range((i, 0)..(i + 1, 0)).next() {
-            Some((_, j)) => Err(format!("{i} {does} with an admission of {j} in hand")),
+            Some(((_, j), _)) => Err(format!("{i} {does} with an admission of {j} in hand")),
             None => Ok(()),
         }
     }
@@ -83,7 +90,7 @@ impl World {
     /// are kept apart, as each end forgets some after each frame.
     pub(super) fn agree(&self, s: &Setting) -> Result<(), String> {
         for (&(i, j), link) in &self.links {
-            let (Worker::Joining(asks), Worker::Joining(asked) | Worker::Admitted(asked)) =
+            let (Worker::Joining(asks), Worker::Joining(asked) | Worker::Admitted(asked, ..)) =
                 (&self.workers[i], &self.workers[j])
             else {
                 continue;
@@ -147,7 +154,10 @@ fn members_that_crash(founding: Option<Founding>, rule: Rule) -> Vec<Setting> {
         falls: 3,
         lates,
         limbo: false,
+        rising: None,
+        amnesia: false,
         frames: false,
+        losses: 0,
     };
     let mut settings = vec![setting(1, 0)];
     if full() {

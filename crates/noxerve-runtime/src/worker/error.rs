@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use noxerve_placement::WorkerId;
 
-use super::JoinError;
 use crate::host::HostError;
 use crate::serve;
+use crate::wire::RefusedReason;
 
 /// What can go wrong while starting a worker.
 #[derive(Debug, thiserror::Error)]
@@ -48,4 +48,27 @@ impl From<serve::ServeError> for WorkerError {
             serve::ServeError::Invalid(e) => WorkerError::Invalid(e),
         }
     }
+}
+
+/// Why a worker could not join a group.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError {
+    /// A member answered and refused, and no other admits the worker.
+    #[error("{addr} refused the join ({reason}): {message}")]
+    Refused {
+        /// The member's address.
+        addr: String,
+        /// Why.
+        reason: RefusedReason,
+        /// Its message.
+        message: String,
+    },
+    /// Nobody can admit the worker: no address answered, or those that did
+    /// lead to workers that are joining themselves, none of which starts a
+    /// group.
+    #[error("no member answered: {}", .tried.iter().map(|(a, e)| format!("{a}: {e}")).collect::<Vec<_>>().join("; "))]
+    Unreachable {
+        /// Each address, and why it did not admit the worker.
+        tried: Vec<(String, String)>,
+    },
 }

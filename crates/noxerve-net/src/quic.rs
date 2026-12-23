@@ -582,6 +582,14 @@ impl Connection for QuicConnection {
     fn abort(&self) {
         self.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"");
     }
+
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+        let mut out = [0; 32];
+        self.conn
+            .export_keying_material(&mut out, label, b"")
+            .map_err(|_| LinkError::Handshake("no keying material to export".into()))?;
+        Ok(out)
+    }
 }
 
 /// The self-signed certificate made from a peer key, and the key in the
