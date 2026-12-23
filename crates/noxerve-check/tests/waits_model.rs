@@ -825,10 +825,11 @@ fn missed_without_a_path() -> WaitsModel {
 ///   while that holder holds there;
 /// - `ignores-members-apart`: a candidate goes on waiting at voters that
 ///   name a member that membership has out of its reach, which no claim
-///   tells to make way, and nobody gets the hold. It is searched for
-///   without the release of kept epochs on a `back`: with it, the search
-///   within its limits reaches no such stall, and the unit test finds the
-///   bug;
+///   tells to make way, and nobody gets the hold. With releases of kept
+///   epochs on, the waits model does not reach this stall within its
+///   bound: a gap of the model, on the hardening list. It is searched for
+///   with releases off, which the runtime does not run, and its unit test
+///   finds the bug;
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
 ///   voter answered it without naming that member;

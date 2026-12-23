@@ -149,6 +149,7 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 | A worker that lost its state no longer knows the `blob`s it pinned, and a replica does not ask about a pin again | Such a pin, or one whose last `unpin` was lost after the worker forgot it, stays on its replica with the blob for good | Hardening: bounded memory |
 | A `SinkFence` keeps every effect id; effect records keep floors of workers that never return | Memory grows without bound (item 36) | Hardening: bounded memory |
 | Availability (G8) is not checked end to end | The calls bus checks that every root call ends once the faults end, but nothing checks that a call that can reach an eligible worker is answered within its deadline | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): chaos tests for services |
+| The waits model with releases of kept epochs on does not find one stall | With releases on, the waits model does not reach the stall of `ignores-members-apart` (a candidate that waits at voters naming a member out of its reach) within its bound. The rule against it is checked by its unit test, and by the model with releases off, which the runtime does not run | Hardening: the waits model with releases on |
 
 ### Zero time
 
