@@ -126,3 +126,56 @@ pub(super) fn is_canonical(g: &[BTreeSet<usize>], founding: &[Option<Founding>])
         g <= &renamed[..]
     })
 }
+
+/// What a sweep found.
+#[derive(Debug, Default)]
+pub(super) struct Swept {
+    pub(super) settings: usize,
+    pub(super) states: usize,
+    pub(super) broken: Vec<(Setting, String)>,
+}
+
+/// Explores each of `settings`, side by side.
+pub(super) fn run(settings: &[Setting], label: &str) -> Swept {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let swept = std::sync::Mutex::new(Swept {
+        settings: settings.len(),
+        ..Swept::default()
+    });
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(s) =
+                    settings.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let result = explore(s);
+                    let mut swept = swept.lock().unwrap();
+                    match result {
+                        Ok(states) => swept.states += states,
+                        Err(e) => swept.broken.push((s.clone(), e)),
+                    }
+                }
+            });
+        }
+    });
+    let swept = swept.into_inner().unwrap();
+    eprintln!(
+        "{label}: {} settings, {} states, {} broken",
+        swept.settings,
+        swept.states,
+        swept.broken.len()
+    );
+    swept
+}
+
+pub(super) fn holds(swept: &Swept) {
+    if let Some((_, e)) = swept.broken.iter().min_by_key(|(_, e)| e.len()) {
+        panic!("{} settings break the laws; {e}", swept.broken.len());
+    }
+}
+
+/// Whether the sweeps of the nightly run are asked for.
+pub(super) fn full() -> bool {
+    std::env::var("NOXERVE_JOIN_SWEEP").is_ok_and(|v| v == "full")
+}

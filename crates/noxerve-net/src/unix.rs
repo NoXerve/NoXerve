@@ -69,6 +69,7 @@ const HEADER: [u8; 4] = *b"NXU1";
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LABEL_ACCEPTING: &[u8] = b"noxerve unix link v1: accepting side";
 const LABEL_CONNECTING: &[u8] = b"noxerve unix link v1: connecting side";
+const LABEL_EXPORTER: &[u8] = b"noxerve unix link v1: exporter";
 const ADMITTED: u8 = 0;
 const NOT_ADMITTED: u8 = 1;
 
@@ -150,9 +151,9 @@ impl Link for UnixLink {
             HEADER,
             self.key.clone(),
             self.admission.clone(),
-            move |stream, peer| async move {
+            move |stream, shaken| async move {
                 let conn: Box<dyn Connection> =
-                    Box::new(UnixConnection::new(stream, peer, max_frame_size));
+                    Box::new(UnixConnection::new(stream, shaken, max_frame_size));
                 Ok(conn)
             },
         )
@@ -166,7 +167,7 @@ impl Link for UnixLink {
         let path = self.path_of(addr)?;
         let attempt = async {
             let mut stream = UnixStream::connect(path).await?;
-            let peer = handshake_connecting(
+            let shaken = handshake_connecting(
                 &mut stream,
                 HEADER,
                 &self.key,
@@ -174,7 +175,7 @@ impl Link for UnixLink {
                 &*self.admission,
             )
             .await?;
-            Ok::<_, LinkError>(UnixConnection::new(stream, peer, self.max_frame_size))
+            Ok::<_, LinkError>(UnixConnection::new(stream, shaken, self.max_frame_size))
         };
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
             Ok(result) => Ok(Box::new(result?)),
@@ -197,7 +198,7 @@ pub(crate) fn listen_authenticated<F, Fut>(
     upgrade: F,
 ) -> Result<Box<dyn Listener>, LinkError>
 where
-    F: Fn(UnixStream, PeerId) -> Fut + Send + Sync + 'static,
+    F: Fn(UnixStream, Shaken) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Box<dyn Connection>, LinkError>> + Send + 'static,
 {
     let listener = UnixListener::bind(&path)?;
@@ -226,7 +227,7 @@ async fn accept_loop<F, Fut>(
     admission: SharedAdmission,
     upgrade: Arc<F>,
 ) where
-    F: Fn(UnixStream, PeerId) -> Fut + Send + Sync + 'static,
+    F: Fn(UnixStream, Shaken) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Box<dyn Connection>, LinkError>> + Send + 'static,
 {
     loop {
@@ -242,8 +243,8 @@ async fn accept_loop<F, Fut>(
             (tx.clone(), key.clone(), admission.clone(), upgrade.clone());
         tokio::spawn(async move {
             let attempt = async {
-                let peer = handshake_accepting(&mut stream, header, &key, &*admission).await?;
-                upgrade(stream, peer).await
+                let shaken = handshake_accepting(&mut stream, header, &key, &*admission).await?;
+                upgrade(stream, shaken).await
             };
             // A failed or slow handshake only drops that one connection.
             if let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
@@ -259,6 +260,42 @@ fn challenge() -> Result<[u8; 32], LinkError> {
         .fill(&mut bytes)
         .map_err(|_| LinkError::Handshake("random source failed".into()))?;
     Ok(bytes)
+}
+
+/// An authenticated, admitted peer, and what the two sides' first
+/// messages held: what the connection exports from.
+pub(crate) struct Shaken {
+    pub(crate) peer: PeerId,
+    /// `c || a || C_pub || A_pub`: the connecting side's challenge and key
+    /// first.
+    material: [u8; 128],
+}
+
+impl Shaken {
+    fn new(
+        peer: PeerId,
+        connecting: (&[u8; 32], &[u8; 32]),
+        accepting: (&[u8; 32], &[u8; 32]),
+    ) -> Self {
+        let mut material = [0; 128];
+        for (i, part) in [connecting.1, accepting.1, connecting.0, accepting.0]
+            .iter()
+            .enumerate()
+        {
+            material[i * 32..][..32].copy_from_slice(&part[..]);
+        }
+        Shaken { peer, material }
+    }
+
+    /// SHA-256 over the exporter label, the challenges and keys, and
+    /// `label` (docs/protocol.md, section 4.3.6).
+    pub(crate) fn export(&self, label: &[u8]) -> [u8; 32] {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        for part in [LABEL_EXPORTER, &self.material, label] {
+            hash.update(part);
+        }
+        hash.finish().as_ref().try_into().expect("32 bytes")
+    }
 }
 
 /// What a side signs: its role, both challenges and both keys, its own first.
@@ -299,7 +336,7 @@ pub(crate) async fn handshake_connecting<S: AsyncRead + AsyncWrite + Unpin>(
     key: &PeerKey,
     expected: Option<PeerId>,
     admission: &dyn Admission,
-) -> Result<PeerId, LinkError> {
+) -> Result<Shaken, LinkError> {
     let own_key = key.public_key();
     let own_challenge = challenge()?;
     stream
@@ -341,7 +378,11 @@ pub(crate) async fn handshake_connecting<S: AsyncRead + AsyncWrite + Unpin>(
     ));
     stream.write_all(&signature).await?;
     match stream.read_u8().await? {
-        ADMITTED => Ok(peer),
+        ADMITTED => Ok(Shaken::new(
+            peer,
+            (&own_key, &own_challenge),
+            (&their_key, &their_challenge),
+        )),
         NOT_ADMITTED => Err(LinkError::NotAdmitted(key.peer_id())),
         _ => Err(LinkError::Handshake("bad status byte".into())),
     }
@@ -354,7 +395,7 @@ pub(crate) async fn handshake_accepting<S: AsyncRead + AsyncWrite + Unpin>(
     header: [u8; 4],
     key: &PeerKey,
     admission: &dyn Admission,
-) -> Result<PeerId, LinkError> {
+) -> Result<Shaken, LinkError> {
     let own_key = key.public_key();
     let own_challenge = challenge()?;
     let (their_key, their_challenge) = read_hello(stream, header).await?;
@@ -388,7 +429,11 @@ pub(crate) async fn handshake_accepting<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(LinkError::NotAdmitted(peer));
     }
     stream.write_u8(ADMITTED).await?;
-    Ok(peer)
+    Ok(Shaken::new(
+        peer,
+        (&their_key, &their_challenge),
+        (&own_key, &own_challenge),
+    ))
 }
 
 /// A listening Unix socket. Dropping it removes the socket file.
@@ -424,7 +469,7 @@ impl Drop for UnixLinkListener {
 
 /// An authenticated Unix-socket connection.
 struct UnixConnection {
-    peer: PeerId,
+    shaken: Shaken,
     local: Option<LocalPeer>,
     framed: Framed<OwnedReadHalf, OwnedWriteHalf>,
     /// The socket once more, to shut down while a send waits with the
@@ -433,12 +478,12 @@ struct UnixConnection {
 }
 
 impl UnixConnection {
-    fn new(stream: UnixStream, peer: PeerId, max_frame_size: usize) -> Self {
+    fn new(stream: UnixStream, shaken: Shaken, max_frame_size: usize) -> Self {
         let local = local_peer(&stream);
         let socket = stream.as_fd().try_clone_to_owned().ok();
         let (read, write) = stream.into_split();
         UnixConnection {
-            peer,
+            shaken,
             local,
             framed: Framed::new(read, write, max_frame_size),
             socket,
@@ -459,7 +504,7 @@ pub(crate) fn local_peer(stream: &UnixStream) -> Option<LocalPeer> {
 #[async_trait]
 impl Connection for UnixConnection {
     fn peer_id(&self) -> PeerId {
-        self.peer
+        self.shaken.peer
     }
 
     async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
@@ -482,5 +527,9 @@ impl Connection for UnixConnection {
 
     fn local_peer(&self) -> Option<LocalPeer> {
         self.local
+    }
+
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok(self.shaken.export(label))
     }
 }

@@ -86,7 +86,12 @@ const PROMISES: &[Promise] = &[
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
+    // This one holds or breaks by the draws of the seeds: after a power loss
+    // the hold may pass through several holders while the waiting workers
+    // ask again and again (docs/benchmarks.md, "Replacing a lost holder").
+    // It holds on these draws; when they break it, it is a known excess
+    // again, until the nightly run states these rows over seeds.
+    (POWER, "asked after/frames", CONSTANT, "the same", None),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),

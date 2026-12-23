@@ -8,26 +8,23 @@
 //! ([`Functions`]) or by a hosted WebAssembly component ([`Wasm`]).
 //!
 //! ```no_run
-//! use noxerve_runtime::{Decision, Event, Functions, Worker, Reply, Role, Value};
+//! use noxerve_runtime::{Event, Functions, SharedSecret, Worker, Reply, Value};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let functions = Functions::new().add("greet.echo", |req| async move {
 //!     Ok(Reply::new(req.arg(0)?.clone()))
 //! });
+//! // 32 random bytes that every worker of the group, and each client it
+//! // admits, has in this file.
+//! let secret = SharedSecret::new(std::fs::read("greeter.secret")?)?;
 //! let worker = Worker::builder("org.example.greeter")
 //!     .key_file("greeter.key")
 //!     .listen("quic://0.0.0.0:43100")
 //!     .advertise("quic://192.168.1.11:43100")
 //!     .join("quic://192.168.1.10:43100")
-//!     .credential(b"the shared secret".to_vec())
+//!     .admit_shared_secret(secret)
 //!     .detail("name", "office")
 //!     .map("visitors")
-//!     .admit(|p| match p.role {
-//!         Role::Worker { .. } | Role::Client if p.credential == b"the shared secret" => {
-//!             Decision::Allow
-//!         }
-//!         _ => Decision::Deny("wrong secret".into()),
-//!     })
 //!     .on_event(|e| {
 //!         if let Event::Joined(peer) = e {
 //!             println!("{} joined", peer.worker);
@@ -71,9 +68,8 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
-use noxerve_credential::{Allowed, Refusal};
 use noxerve_datatype::{CallableIndex, Value};
-use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
+use noxerve_net::{LinkAddr, LocalPeer, PeerKey};
 use noxerve_pkg::{Law, Manifest, StateKind, Who};
 use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::{View, WorkerId};
@@ -93,90 +89,27 @@ use crate::mesh::leave::Handover;
 use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
+use crate::secret::SharedSecret;
 use crate::serve::{self, Job};
 use crate::starts::{self, Claim, Kept};
 use crate::storage::{OfStart, StoragePath};
 use crate::watch::{Cursor, Watch};
-use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
+use crate::wire::{self, Admitted, Failure, FailureKind, Stored};
 
+mod admission;
 mod callable;
 mod error;
 mod stop;
 
+pub(crate) use admission::Admit;
+pub use admission::{Decision, Presented, Role, admit_by_credential, admit_by_shared_secret};
 pub use callable::Callable;
-pub use error::WorkerError;
+pub use error::{JoinError, WorkerError};
 pub use stop::Drained;
 
 /// Facts about a worker for people and programs, such as its name. The
 /// group gossips them; every member sees them in [`PeerInfo::detail`].
 pub type Detail = BTreeMap<String, String>;
-
-/// A program's admission decision about a peer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Decision {
-    /// The peer may talk to this worker.
-    Allow,
-    /// The peer may not; the reason goes back to it.
-    Deny(String),
-}
-
-/// What a peer presented on a link, for the admission decision.
-#[derive(Clone, Copy, Debug)]
-pub struct Presented<'a> {
-    /// Its peer ID, which the link proved.
-    pub peer: PeerId,
-    /// Its worker id, derived from the peer ID.
-    pub worker: WorkerId,
-    /// What it says it is.
-    pub role: &'a Role,
-    /// The credential it presented; empty if none.
-    pub credential: &'a [u8],
-    /// The credential, checked as an admission credential against the
-    /// worker's [`Credentials`]: for the action `admit`, the service the
-    /// peer runs (for a client, this worker's service) and the peer ID the
-    /// link proved (docs/protocol.md, section 14.8). `None` when the worker
-    /// has no credentials, or the peer presented none.
-    pub admission: Option<&'a Result<Allowed, Refusal>>,
-    /// The detail it presented.
-    pub detail: &'a Detail,
-    /// Who its process is, according to the kernel, when it is on this
-    /// node and connected over a Unix socket (on Linux, macOS and the
-    /// BSDs); `None` on every other link. The peer cannot forge it: unlike
-    /// the credential and the detail, it is not something the peer sent.
-    pub local: Option<LocalPeer>,
-}
-
-/// What a peer says it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Role {
-    /// A worker, of this service or of another one.
-    Worker {
-        /// The service it runs.
-        service: String,
-        /// Whether it runs this service, with the same package digest, so
-        /// that it can be a member of this worker's group.
-        same_group: bool,
-    },
-    /// A client: a program that calls workers but is not one.
-    Client,
-}
-
-/// The admission decision a program gives a worker.
-pub(crate) type Admit = Arc<dyn Fn(&Presented<'_>) -> Decision + Send + Sync>;
-
-/// Admits a peer that presented a valid admission credential: one the
-/// trust set vouches for, bound to the peer's ID, for the action `admit`
-/// on the peer's service (a client's on this worker's), and that the
-/// deployment's policy allows. Refuses every other peer. It is the
-/// decision of [`WorkerBuilder::admit_credentials`], and a part a program
-/// can combine with its own.
-pub fn admit_by_credential(peer: &Presented<'_>) -> Decision {
-    match peer.admission {
-        Some(Ok(_)) => Decision::Allow,
-        Some(Err(refusal)) => Decision::Deny(format!("the admission credential: {refusal}")),
-        None => Decision::Deny("this worker admits holders of an admission credential only".into()),
-    }
-}
 
 /// The event callback a program gives a worker.
 pub(crate) type OnEvent = Arc<dyn Fn(&Event) + Send + Sync>;
@@ -257,28 +190,14 @@ pub enum Event {
         /// The incarnation of the later start.
         incarnation: noxerve_replication::Incarnation,
     },
-}
-
-/// Why a worker could not join a group.
-#[derive(Debug, thiserror::Error)]
-pub enum JoinError {
-    /// A member answered and refused, and no other admits the worker.
-    #[error("{addr} refused the join ({reason}): {message}")]
-    Refused {
-        /// The member's address.
-        addr: String,
-        /// Why.
-        reason: RefusedReason,
-        /// Its message.
-        message: String,
-    },
-    /// Nobody can admit the worker: no address answered, or those that did
-    /// lead to workers that are joining themselves, none of which starts a
-    /// group.
-    #[error("no member answered: {}", .tried.iter().map(|(a, e)| format!("{a}: {e}")).collect::<Vec<_>>().join("; "))]
-    Unreachable {
-        /// Each address, and why it did not admit the worker.
-        tried: Vec<(String, String)>,
+    /// The start that admitted this worker went away before the worker had
+    /// its group's list, which only a worker in the group gives, and the
+    /// worker could not join again: no member admits it, and its
+    /// [`Founding`] says to fail, or a member refused it. This start has
+    /// stopped: shut it down, and start the worker again.
+    JoinFailed {
+        /// Why, as [`JoinError`] says it.
+        reason: String,
     },
 }
 
@@ -671,6 +590,7 @@ pub struct WorkerBuilder {
     join: Vec<String>,
     founding: Founding,
     credential: Vec<u8>,
+    secret: Option<SharedSecret>,
     detail: Detail,
     replicas: usize,
     loads: LoadConfig,
@@ -790,8 +710,12 @@ impl WorkerBuilder {
         self
     }
 
-    /// What the worker presents for admission to every peer, such as a
-    /// token. The bytes mean what the programs on both sides agree on.
+    /// The admission credential the worker presents to every peer
+    /// (docs/protocol.md, section 14.8): bound to its peer ID, so that a
+    /// copy is refused from any other peer. A peer reads its claims before
+    /// it is admitted. A secret the group shares goes to
+    /// [`admit_shared_secret`](Self::admit_shared_secret) instead: the
+    /// worker does not start with bytes that are no credential here.
     pub fn credential(mut self, credential: impl Into<Vec<u8>>) -> Self {
         self.credential = credential.into();
         self
@@ -930,6 +854,19 @@ impl WorkerBuilder {
         b
     }
 
+    /// Admits the peers that prove they hold `secret`, the secret the
+    /// group and its clients share, and no others: see
+    /// [`admit_by_shared_secret`]. The worker proves it to its peers in
+    /// turn. Only proofs cross the links, each good for one connection
+    /// (docs/protocol.md, section 9.7). A decision given later with
+    /// [`admit`](Self::admit) replaces this one and still sees
+    /// [`Presented::shared_secret`].
+    pub fn admit_shared_secret(self, secret: SharedSecret) -> Self {
+        let mut b = self.admit(admit_by_shared_secret);
+        b.secret = Some(secret);
+        b
+    }
+
     /// Admits every peer that proves a peer key, whatever it presents:
     /// any process that can reach a listen address can join the group and
     /// call its functions. Only for tests, examples, and closed networks
@@ -1053,6 +990,15 @@ impl WorkerBuilder {
                     .into(),
             ));
         };
+        if !self.credential.is_empty()
+            && noxerve_credential::Credential::from_bytes(&self.credential).is_err()
+        {
+            return Err(WorkerError::Invalid(
+                "the credential is no admission credential: a shared secret goes to \
+                 WorkerBuilder::admit_shared_secret, and never in a hello"
+                    .into(),
+            ));
+        }
         if self.admit_credentials && self.credentials.is_none() {
             return Err(WorkerError::Invalid(
                 "admitting by admission credential needs WorkerBuilder::credentials".into(),
@@ -1172,6 +1118,7 @@ impl WorkerBuilder {
                 ),
                 peer: key.peer_id(),
                 admit: admit.clone(),
+                secret: self.secret.clone(),
                 credentials: self.credentials.clone(),
                 // Without an address, nobody can admit it.
                 founding: if self.join.is_empty() {
@@ -1217,7 +1164,11 @@ impl WorkerBuilder {
     ) -> Result<Worker, WorkerError> {
         // Join through a member before starting: it admits this worker and
         // gives it the group's seed.
-        let Joined { taken, through } = door.joined().await?;
+        let Joined {
+            taken,
+            through,
+            limbo,
+        } = door.joined().await?;
         let incarnation = taken.get();
         let (seeds, admitted) = match through {
             Some((addr, answer)) => (vec![addr], Some(answer)),
@@ -1285,6 +1236,7 @@ impl WorkerBuilder {
             blobs,
             lending,
             credential: self.credential.clone(),
+            secret: self.secret.clone(),
             detail: self.detail.clone(),
             announced: self
                 .node
@@ -1307,6 +1259,7 @@ impl WorkerBuilder {
             Some(dir) => mesh.state.open_dir(dir)?,
             None => true,
         };
+        let limbo = limbo.map(|l| crate::mesh::limbo::Limbo { fresh, ..l });
         let known = |a: &Admitted| a.earlier.is_some() || a.members.contains(&me);
         if taken.is_passed() || (fresh && admitted.as_ref().is_some_and(known)) {
             mesh.state.lost_state()?;
@@ -1402,9 +1355,9 @@ impl WorkerBuilder {
         }
         // The mesh serves from here on, and answers those that asked.
         let (listeners, links) = door.close().await;
-        mesh.start(listeners, member_addr, seeds, listed, complete);
+        mesh.start(listeners, member_addr, (seeds, limbo), listed, complete);
         for link in links {
-            mesh.adopt(link);
+            mesh.accept(link);
         }
         Ok(worker)
     }
@@ -1507,6 +1460,7 @@ impl Worker {
             join: Vec::new(),
             founding: Founding::default(),
             credential: Vec::new(),
+            secret: None,
             detail: Detail::new(),
             replicas: 3,
             loads: LoadConfig::default(),
@@ -1571,8 +1525,10 @@ impl Worker {
         self.mesh().addrs()
     }
 
-    /// The answer of the member that admitted it, if it joined through
-    /// one.
+    /// The first answer of a member that admitted it, if it joined through
+    /// one. A worker admitted while its admitter's start ended, before it
+    /// had the group's list, is admitted again: the members that answer
+    /// lists are those its holds and its catch-up go by, not these.
     pub fn admitted(&self) -> Option<&Admitted> {
         self.inner.admitted.as_ref()
     }
@@ -2178,7 +2134,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::wire::Frame;
+    use crate::wire::{Frame, RefusedReason};
     use noxerve_net::Link as _;
 
     /// A member at a Unix socket under `dir` that refuses every join with

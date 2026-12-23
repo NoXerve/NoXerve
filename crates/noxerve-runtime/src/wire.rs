@@ -6,12 +6,13 @@
 //! specification with versioning and size limits will replace it.
 //!
 //! Every frame is one CBOR data item: a [`Frame`], in serde's externally
-//! tagged form (`{"call": {...}}`). Each side sends [`Hello`] first. The
+//! tagged form (`{"call": {...}}`). The side that opened the connection
+//! sends [`Hello`] first, the other its own once it has admitted that one. The
 //! kinds of frame share one connection:
 //!
 //! | Frame | Purpose |
 //! |---|---|
-//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential and detail |
+//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential, proof and detail |
 //! | [`Frame::Join`] | a newcomer asks the member it contacted to let it into the group |
 //! | [`Frame::Joining`] | the answer of a worker that is joining itself: wait on this link; what it and the workers it waits for depend on |
 //! | [`Frame::Admitted`] | the member's yes to a [`Frame::Join`]: what the newcomer needs to start |
@@ -47,10 +48,16 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+mod hello;
 mod invoke;
+mod join;
 mod relay;
 
+pub use hello::Hello;
 pub use invoke::{Invoke, Target};
+pub use join::{
+    Admitted, Join, Joining, MAX_JOIN_ADDRESSES, MAX_REPORTS, Report, Start, StartGone, WatchStart,
+};
 pub use relay::{
     RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
 };
@@ -58,7 +65,7 @@ pub use relay::{
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -92,6 +99,10 @@ pub enum Frame {
     /// The receiver refused the sender's hello or join. The sender closes
     /// the link after it.
     Refused(Refused),
+    /// A worker in limbo asks a member to say when a start leaves its view.
+    WatchStart(WatchStart),
+    /// The answer to a [`WatchStart`]: that start left the sender's view.
+    StartGone(StartGone),
     /// A membership message, accepted only between workers of the same
     /// service and package.
     Membership(noxerve_membership::Message),
@@ -133,118 +144,6 @@ pub enum Frame {
     EffectWait(EffectWait),
     /// No attempt runs under the claim on the sender any more.
     EffectDone(EffectDone),
-}
-
-/// Who the sender is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Hello {
-    /// The envelope version, [`VERSION`].
-    pub version: u32,
-    /// The service the sending worker runs; `None` for a client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
-    /// The digest of the sending worker's package (hex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
-    /// The sending worker's listen address, its member address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listen: Option<String>,
-    /// The sending worker's incarnation: names this start of its process
-    /// (protocol.md, section 2.5). Absent for a client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incarnation: Option<u64>,
-    /// What the sender presents for admission, such as a token. Its meaning
-    /// is up to the programs on both sides; the protocol only carries it.
-    /// Links are encrypted and authenticated, so it travels to the peer
-    /// that proved its peer ID and to no one else.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "plain_bytes")]
-    pub credential: Vec<u8>,
-    /// Facts about the sender for people and programs, such as a name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub detail: BTreeMap<String, String>,
-}
-
-/// A newcomer's request to join the receiver's group. The receiver has
-/// already admitted the newcomer's [`Hello`]; it answers with
-/// [`Frame::Admitted`] or [`Frame::Refused`], or first with
-/// [`Frame::Joining`] if it is joining a group itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Join {
-    /// Matches the answer.
-    pub id: u64,
-}
-
-/// The most addresses a worker may join through, and so the most starts a
-/// [`Report`] names (protocol.md, section 9.7).
-pub const MAX_JOIN_ADDRESSES: usize = 64;
-
-/// The most reports a [`Joining`] frame carries, and the most a newcomer
-/// keeps from one link (protocol.md, section 9.7).
-pub const MAX_REPORTS: usize = 256;
-
-/// One start of a worker: its id and the incarnation of that start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Start {
-    /// The worker.
-    pub worker: WorkerId,
-    /// Its incarnation.
-    pub incarnation: u64,
-}
-
-/// What one start of a worker that is joining says of its join: which
-/// starts it waits for. Of two reports of one start, the one with the
-/// larger number holds.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Report {
-    /// The start the report is of.
-    pub of: Start,
-    /// Grows with every change of the report.
-    pub number: u64,
-    /// Whether it starts a group when no admission can reach it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub founds: bool,
-    /// The starts that can still admit it, all of them joining themselves;
-    /// `None` while anyone else can.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on: Option<Vec<Start>>,
-}
-
-/// The answer to a [`Join`] of a worker that is joining itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Joining {
-    /// The request's id.
-    pub id: u64,
-    /// The sender's own report and those of the starts it depends on, as
-    /// far as they changed since it last sent them on this link.
-    pub reports: Vec<Report>,
-}
-
-/// What a newcomer needs to start: the answer to a [`Join`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Admitted {
-    /// The request's id.
-    pub id: u64,
-    /// The newcomer's worker id, as the group knows it.
-    pub worker: WorkerId,
-    /// The epoch of the member's view.
-    pub epoch: u64,
-    /// The workers in the member's view.
-    pub members: Vec<WorkerId>,
-    /// The group's placement seed, from which every member derives the
-    /// same placement salt.
-    #[serde(with = "plain_bytes")]
-    pub seed: Vec<u8>,
-    /// If the member has heard of the newcomer's worker id before this
-    /// start, the newest start it knows of; 0 if it knows none. A newcomer
-    /// without state then lost what it had.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub earlier: Option<noxerve_replication::Incarnation>,
 }
 
 /// A refusal, and why.

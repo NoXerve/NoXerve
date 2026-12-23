@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import socket
 import threading
@@ -12,6 +13,7 @@ from .keys import PeerKey, peer_id, verify
 HEADER = b"NXU1"
 LABEL_ACCEPTING = b"noxerve unix link v1: accepting side"
 LABEL_CONNECTING = b"noxerve unix link v1: connecting side"
+LABEL_EXPORTER = b"noxerve unix link v1: exporter"
 ADMITTED = 0x00
 NOT_ADMITTED = 0x01
 #: The default largest frame, 1 MiB (section 3.2).
@@ -61,6 +63,13 @@ def connecting_signature(key: PeerKey, challenge: bytes, their_challenge: bytes,
     return key.sign(transcript(LABEL_CONNECTING, challenge, their_challenge, key.public_key, their_key))
 
 
+def export(challenge: bytes, their_challenge: bytes, key: bytes, their_key: bytes, label: bytes) -> bytes:
+    """What a link exports under `label` (section 4.3.6): SHA-256 over the
+    exporter label, both challenges and both keys, the connecting side's
+    first, and `label`."""
+    return hashlib.sha256(LABEL_EXPORTER + challenge + their_challenge + key + their_key + label).digest()
+
+
 def encode_frame(payload: bytes, max_frame: int = MAX_FRAME) -> bytes:
     """A frame on a byte stream: a 4-byte big-endian length, then the payload."""
     if len(payload) > max_frame:
@@ -86,10 +95,19 @@ def _read_exact(sock: socket.socket, n: int) -> bytes | None:
 class UnixLink:
     """An authenticated Unix-socket connection to a worker on this node."""
 
-    def __init__(self, sock: socket.socket, peer: bytes, peer_key: bytes, max_frame: int = MAX_FRAME):
+    def __init__(
+        self,
+        sock: socket.socket,
+        peer: bytes,
+        peer_key: bytes,
+        material: bytes = b"",
+        max_frame: int = MAX_FRAME,
+    ):
         self._sock = sock
         self.peer_id = peer
         self.peer_key = peer_key
+        # c || a || C_pub || A_pub: what the link exports from.
+        self._material = material
         self.max_frame = max_frame
         self._send_lock = threading.Lock()
         self._closed = False
@@ -122,13 +140,21 @@ class UnixLink:
             if status[0] != ADMITTED:
                 raise HandshakeError("bad status byte")
             sock.settimeout(None)
-            return cls(sock, peer_id(their_key), their_key)
+            material = challenge + their_challenge + key.public_key + their_key
+            return cls(sock, peer_id(their_key), their_key, material)
         except socket.timeout as e:
             sock.close()
             raise HandshakeError("timed out") from e
         except BaseException:
             sock.close()
             raise
+
+    def export(self, label: bytes) -> bytes:
+        """32 bytes that only the two ends of this connection derive (section 4.3.6)."""
+        m = self._material
+        if len(m) != 128:
+            raise HandshakeError("the link has no handshake to export from")
+        return export(m[:32], m[32:64], m[64:96], m[96:], label)
 
     def send(self, payload: bytes) -> None:
         """Sends one frame."""

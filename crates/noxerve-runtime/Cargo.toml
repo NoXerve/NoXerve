@@ -32,6 +32,7 @@ wasmtime = { version = "51", default-features = false, features = ["runtime", "c
 wasmtime-wasi = "51"
 wasmtime-wasi-io = "51"
 ring = "0.17"
+zeroize = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
 
 [target.'cfg(unix)'.dependencies]

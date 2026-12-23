@@ -12,12 +12,12 @@
 <text x="84.0" y="168.0" text-anchor="end">10</text>
 <path d="M92,70.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
 <text x="84.0" y="74.0" text-anchor="end">100</text>
-<path d="M237.3,167.9 L358.6,167.9 L422.0,167.9" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
-<path d="M116.0,160.8 L237.3,167.9" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
-<path d="M237.3,167.9 L358.6,189.3" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M237.3,167.8 L358.6,167.8 L422.0,167.8" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
+<path d="M116.0,160.8 L237.3,167.8" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M237.3,167.8 L358.6,189.3" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
 <path d="M358.6,189.3 L422.0,193.6" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
 <circle cx="116.0" cy="160.8" r="4.5" fill="#f8c02c"/>
-<circle cx="237.3" cy="167.9" r="4.5" fill="#f8c02c"/>
+<circle cx="237.3" cy="167.8" r="4.5" fill="#f8c02c"/>
 <circle cx="358.6" cy="189.3" r="4.5" fill="#f8c02c"/>
 <circle cx="422.0" cy="193.6" r="4.5" fill="#f8c02c"/>
 <text x="10.0" y="282.0" text-anchor="start">workers</text>

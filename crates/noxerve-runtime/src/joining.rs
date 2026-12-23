@@ -23,9 +23,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use bytes::Bytes;
-use noxerve_net::{Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId};
+use noxerve_net::{Connection, LinkAddr, LinkError, Listener, PeerId};
 use noxerve_placement::WorkerId;
 use tokio::sync::{mpsc, oneshot};
 
@@ -33,14 +32,22 @@ use crate::credentials::Credentials;
 use crate::driver::{DialError, Driver, Running};
 use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
+use crate::mesh::limbo::Limbo;
 use crate::mesh::starts;
+use crate::secret::{SharedSecret, Side};
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
 use crate::worker::{Admit, Decision, Founding, JoinError, Presented, Role, WorkerError};
 
+mod replayed;
+use replayed::Replayed;
+
 /// The frames that may wait for one worker that asked before its link is
 /// closed: it reads nothing.
 const UNREAD: usize = 64;
+
+/// Why a hello whose credential is no admission credential is refused.
+pub(crate) const NO_CREDENTIAL: &str = "the credential is no admission credential";
 
 /// What a worker checks a hello by.
 pub(crate) struct Gate<'a> {
@@ -49,20 +56,19 @@ pub(crate) struct Gate<'a> {
     pub(crate) digest: &'a str,
     pub(crate) admit: &'a Admit,
     pub(crate) credentials: Option<&'a Credentials>,
+    pub(crate) secret: Option<&'a SharedSecret>,
+    /// The peer's side of the link, which its proof names.
+    pub(crate) peer_side: Side,
     /// Whether this worker's own hello on the link names its address: else
     /// it spoke as a client.
     pub(crate) named: bool,
 }
 
 impl Gate<'_> {
-    /// Whether the peer is a worker of this worker's group, and what the
-    /// program decides about it.
-    pub(crate) fn decide(
-        &self,
-        peer: PeerId,
-        local: Option<LocalPeer>,
-        hello: &Hello,
-    ) -> (bool, Decision) {
+    /// Whether the peer at the other end of `conn` is a worker of this
+    /// worker's group, and what the program decides about it.
+    pub(crate) fn decide(&self, conn: &dyn Connection, hello: &Hello) -> (bool, Decision) {
+        let (peer, local) = (conn.peer_id(), conn.local_peer());
         let worker = worker_id(&peer);
         let member = self.named
             && hello.service.as_deref() == Some(self.service)
@@ -90,12 +96,22 @@ impl Gate<'_> {
             }
             _ => None,
         };
+        // A hello carries an admission credential or none: other bytes,
+        // such as a secret sent by mistake, are refused unread.
+        let unparsed = !hello.credential.is_empty()
+            && noxerve_credential::Credential::from_bytes(&hello.credential).is_err();
+        if unparsed {
+            return (member, Decision::Deny(NO_CREDENTIAL.into()));
+        }
         let decision = (self.admit)(&Presented {
             peer,
             worker,
             role: &role,
             credential: &hello.credential,
             admission: admission.as_ref(),
+            shared_secret: self
+                .secret
+                .map(|s| s.verify(conn, self.peer_side, &hello.proof)),
             detail: &hello.detail,
             local,
         });
@@ -123,6 +139,7 @@ pub(crate) struct Config {
     pub(crate) hello: Hello,
     pub(crate) peer: PeerId,
     pub(crate) admit: Admit,
+    pub(crate) secret: Option<SharedSecret>,
     pub(crate) credentials: Option<Credentials>,
     pub(crate) founding: Founding,
     /// The addresses to join through.
@@ -135,15 +152,28 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    fn gate(&self) -> Gate<'_> {
+    /// What a link checks a hello by, from a peer on `peer_side` of it.
+    fn gate(&self, peer_side: Side) -> Gate<'_> {
         Gate {
             me: worker_id(&self.peer),
             service: self.hello.service.as_deref().unwrap_or_default(),
             digest: self.hello.digest.as_deref().unwrap_or_default(),
             admit: &self.admit,
             credentials: self.credentials.as_ref(),
+            secret: self.secret.as_ref(),
+            peer_side,
             named: true,
         }
+    }
+
+    /// The worker's hello on `side` of `conn`: with the proof of its
+    /// shared secret, if it has one, which is good on that connection only.
+    fn hello_on(&self, conn: &dyn Connection, side: Side) -> Result<Hello, LinkError> {
+        let mut hello = self.hello.clone();
+        if let Some(secret) = &self.secret {
+            hello.proof = secret.prove(conn, side, &self.peer)?;
+        }
+        Ok(hello)
     }
 }
 
@@ -154,6 +184,9 @@ pub(crate) struct Joined {
     /// The address that admitted the worker and its answer, `None` if the
     /// worker starts a group.
     pub(crate) through: Option<(String, Admitted)>,
+    /// Admitted, the worker is in limbo until a worker of the group gives
+    /// it the list: the mesh goes on with this join meanwhile.
+    pub(crate) limbo: Option<Limbo>,
 }
 
 /// How a join ended, or why it did not end well.
@@ -258,15 +291,19 @@ pub(crate) async fn release(driver: &Arc<Driver>, listeners: Vec<Box<dyn Listene
 }
 
 /// What a worker asked answered.
-enum Answer {
+pub(crate) enum Answer {
     /// It is joining itself: its start, and the reports it sent.
     Joining(Start, Vec<Report>),
-    Admitted(Admitted),
+    /// Admitted, by this start if its hello named one.
+    Admitted(Admitted, Option<Start>),
     Refused(wire::Refused),
     /// Nothing, or the link closed.
     None(String),
     /// Nothing within [`ASK_TICKS`]; the request goes on.
     Late,
+    /// The start watched left the view of the worker asked, with the later
+    /// start it knows, if one: [`wire::StartGone`].
+    Gone(Option<u64>),
 }
 
 /// What happened to the door.
@@ -321,8 +358,9 @@ struct Task {
     links: BTreeMap<u64, Taken>,
     /// The number of the next request or link.
     next: u64,
-    /// The admissions this start has, by address, until one counts.
-    admitted: BTreeMap<usize, Admitted>,
+    /// The admissions this start has, by address, until one counts, with
+    /// the start that admitted it.
+    admitted: BTreeMap<usize, (Admitted, Option<Start>)>,
     refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
     /// Dropped with the task, when the door closes: a refusal still
@@ -448,15 +486,18 @@ impl Task {
                 }
                 let input = match answer {
                     Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
-                    Answer::Admitted(admitted) => {
+                    Answer::Admitted(admitted, from) => {
                         // One of a start before this one counts for nothing.
                         if by == self.config.hello.incarnation {
-                            self.admitted.insert(at, admitted);
+                            self.admitted.insert(at, (admitted, from));
                         }
                         join::Input::Admitted(at)
                     }
                     Answer::Refused(refused) => match self.raise(&refused) {
-                        Ok(Some(incarnation)) => join::Input::Raised { at, incarnation },
+                        Ok(Some(incarnation)) => join::Input::Raised {
+                            at: Some(at),
+                            incarnation,
+                        },
                         Ok(None) => {
                             let denied = refused.reason == RefusedReason::Denied;
                             self.refusals.insert(at, refused);
@@ -469,6 +510,7 @@ impl Task {
                     },
                     Answer::None(why) => join::Input::Unanswered(at, why),
                     Answer::Late => join::Input::Late(at),
+                    Answer::Gone(_) => join::Input::Unanswered(at, "no answer to a join".into()),
                 };
                 self.step(input);
             }
@@ -490,6 +532,16 @@ impl Task {
         if refused.reason != RefusedReason::Superseded || !passes(known, taken.get()) {
             return Ok(None);
         }
+        self.raise_past(known).map(Some)
+    }
+
+    /// Goes on as the start after `known`, a start of this worker that
+    /// another worker knows and this one does not pass, and greets those
+    /// that asked as that start.
+    fn raise_past(&mut self, known: u64) -> std::io::Result<u64> {
+        let Some(taken) = &mut self.taken else {
+            return Ok(self.config.hello.incarnation.unwrap_or_default());
+        };
         // It blocks, as taking the first one did: until it is stored, this
         // worker has nothing to say.
         taken.raise(self.config.driver.platform(), known)?;
@@ -500,9 +552,9 @@ impl Task {
         let asked = |l: &Taken| matches!(l.stage, Stage::Asked(_));
         let links = self.links.iter().filter(|(_, l)| asked(l));
         for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
-            self.post(link, &Frame::Hello(self.config.hello.clone()));
+            self.greet(link);
         }
-        Ok(Some(incarnation))
+        Ok(incarnation)
     }
 
     /// Feeds the join, and carries out what it gives.
@@ -542,10 +594,10 @@ impl Task {
                     }
                 }
                 join::Output::Joined(at) => {
-                    let admitted = self.admitted.remove(&at).expect("the answer");
-                    self.ended(Some((self.config.addrs[at].clone(), admitted)));
+                    let (admitted, from) = self.admitted.remove(&at).expect("the answer");
+                    self.ended(Some((self.config.addrs[at].clone(), admitted)), from);
                 }
-                join::Output::Found => self.ended(None),
+                join::Output::Found => self.ended(None, None),
                 join::Output::Refused(at) => {
                     let refused = self.refusals.remove(&at).expect("the refusal");
                     self.end(Err(WorkerError::Join(JoinError::Refused {
@@ -566,9 +618,20 @@ impl Task {
     }
 
     /// The worker is in a group, through this address or as its founder.
-    fn ended(&mut self, through: Option<(String, Admitted)>) {
+    fn ended(&mut self, through: Option<(String, Admitted)>, admitter: Option<Start>) {
         let taken = self.taken.take().expect("a join ends once");
-        self.end(Ok(Joined { taken, through }));
+        let limbo = through.as_ref().map(|(addr, _)| Limbo {
+            join: self.join.clone().handed(),
+            config: self.config.clone(),
+            admitter: (addr.clone(), admitter),
+            // Known once the data directory is open.
+            fresh: false,
+        });
+        self.end(Ok(Joined {
+            taken,
+            through,
+            limbo,
+        }));
     }
 
     /// The join is over: nothing is asked any more.
@@ -621,6 +684,17 @@ impl Task {
                 _ => Event::Closed(link),
             });
         }));
+    }
+
+    /// Sends the worker's hello on a link whose peer it has admitted.
+    fn greet(&mut self, link: u64) {
+        let Some(l) = self.links.get(&link) else {
+            return;
+        };
+        match self.config.hello_on(&*l.conn, Side::Accepted) {
+            Ok(hello) => self.post(link, &Frame::Hello(hello)),
+            Err(_) => self.hang_up(link),
+        }
     }
 
     fn post(&mut self, link: u64, frame: &Frame) {
@@ -687,8 +761,7 @@ impl Task {
                     self.refuse(link, 0, RefusedReason::Denied, message);
                     return;
                 }
-                let (peer, local) = (l.conn.peer_id(), l.conn.local_peer());
-                match self.config.gate().decide(peer, local, &hello) {
+                match self.config.gate(Side::Opened).decide(&*l.conn, &hello) {
                     (_, Decision::Deny(why)) => {
                         self.refuse(link, 0, RefusedReason::Denied, why);
                     }
@@ -703,7 +776,7 @@ impl Task {
             }
             (Stage::Admitted(true), Frame::Join(join)) => {
                 l.stage = Stage::Asked(join.id);
-                self.post(link, &Frame::Hello(self.config.hello.clone()));
+                self.greet(link);
                 self.step(join::Input::Asked(link));
                 // Nothing follows but the end of the link.
                 self.read(link);
@@ -711,11 +784,12 @@ impl Task {
             (Stage::Admitted(false), Frame::Join(join)) => {
                 let message = format!(
                     "this group runs {} with package {}",
-                    self.config.gate().service,
-                    self.config.gate().digest
+                    self.config.gate(Side::Opened).service,
+                    self.config.gate(Side::Opened).digest
                 );
                 self.refuse(link, join.id, RefusedReason::Denied, message);
             }
+            (Stage::Admitted(true), Frame::WatchStart(watch)) => self.watched(link, watch),
             (Stage::Asked(_), _) => {}
             _ => l.stage = Stage::Held,
         }
@@ -749,7 +823,7 @@ async fn accept(
 /// [`ASK_TICKS`], it says so ([`Answer::Late`]) and goes on waiting, until
 /// the link closes; a worker that is joining itself gives the next when it
 /// has one, however long that takes.
-async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
+pub(crate) async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
     let driver = &config.driver;
     let open = async {
         let parsed: LinkAddr = addr.parse().map_err(|e| format!("{e}"))?;
@@ -767,10 +841,8 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
             return Ok((conn, None, Ok(own)));
         }
         let mut unsent = None;
-        for frame in [
-            Frame::Hello(config.hello.clone()),
-            Frame::Join(wire::Join { id: 1 }),
-        ] {
+        let hello = (config.hello_on(&*conn, Side::Opened)).map_err(|e| e.to_string())?;
+        for frame in [Frame::Hello(hello), Frame::Join(wire::Join { id: 1 })] {
             let bytes = wire::encode(&frame).map_err(|f| f.message)?;
             if let Err(e) = conn.send(bytes).await {
                 unsent = Some(e.to_string());
@@ -855,9 +927,7 @@ async fn next_answer(
         };
         match wire::decode(&bytes).map_err(|f| f.message)? {
             Frame::Hello(hello) if other_version(&hello).is_none() => {
-                let decided = config
-                    .gate()
-                    .decide(conn.peer_id(), conn.local_peer(), &hello);
+                let decided = config.gate(Side::Accepted).decide(conn, &hello);
                 if let ((true, Decision::Allow), Some(incarnation)) = (decided, hello.incarnation) {
                     let worker = worker_id(&conn.peer_id());
                     // So that it refuses an earlier start of that worker
@@ -902,57 +972,29 @@ async fn next_answer(
                 }
                 return Ok(Answer::Joining(from, joining.reports));
             }
-            Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted)),
+            // Only a worker this one admitted may let it in, move its state
+            // aside or teach it a start: whoever else answers is no member.
+            Frame::Admitted(_) if from.is_none() => {
+                return Err("this worker does not admit the one that answered".into());
+            }
+            Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted, *from)),
+            Frame::Refused(refused)
+                if refused.reason == RefusedReason::Superseded && from.is_none() =>
+            {
+                return Err("one it does not admit says it was passed".into());
+            }
+            Frame::StartGone(_) if from.is_none() => {
+                return Err("one it does not admit says a start left".into());
+            }
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
+            Frame::StartGone(gone) => return Ok(Answer::Gone(gone.later)),
             _ => {}
         }
     }
 }
 
-/// A link the door took in: the frames it carried come again first.
-struct Replayed {
-    conn: Arc<dyn Connection>,
-    seen: Mutex<VecDeque<Bytes>>,
-    /// The door's writer, until it has sent what the door gave it.
-    unsent: tokio::sync::Mutex<Option<Running<()>>>,
-}
-
-#[async_trait]
-impl Connection for Replayed {
-    fn peer_id(&self) -> PeerId {
-        self.conn.peer_id()
-    }
-
-    async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
-        let mut unsent = self.unsent.lock().await;
-        if let Some(writer) = unsent.as_mut() {
-            writer.ended().await;
-            *unsent = None;
-        }
-        drop(unsent);
-        self.conn.send(frame).await
-    }
-
-    async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
-        let seen = self.seen.lock().expect("seen lock").pop_front();
-        match seen {
-            Some(frame) => Ok(Some(frame)),
-            None => self.conn.recv().await,
-        }
-    }
-
-    async fn close(&self) {
-        self.conn.close().await;
-    }
-
-    fn abort(&self) {
-        self.conn.abort();
-    }
-
-    fn local_peer(&self) -> Option<LocalPeer> {
-        self.conn.local_peer()
-    }
-}
-
 #[cfg(test)]
 mod tests;
+mod watch;
+
+pub(crate) use watch::{successor, watch};

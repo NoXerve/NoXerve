@@ -31,7 +31,7 @@ fn started() -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     mesh.start(
         vec![],
         "quic://127.0.0.1:1".into(),
-        vec![],
+        (vec![], None),
         None,
         Default::default(),
     );
