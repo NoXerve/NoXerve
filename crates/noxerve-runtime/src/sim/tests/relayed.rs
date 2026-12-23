@@ -16,10 +16,13 @@ impl Group {
         self.whole().await;
     }
 
-    /// The rounds of membership of machine 1 so far.
-    fn rounds_of_one(&self) -> u64 {
-        let one = self.worker(1).unwrap();
-        one.mesh().with_membership(|m| m.round()).unwrap_or(0)
+    /// Waits until `n` more rounds of membership of `machine` are over.
+    async fn rounds_of(&self, machine: u64, n: usize) {
+        let mut rounds = self.worker(machine).unwrap().mesh().rounds();
+        rounds.borrow_and_update();
+        for _ in 0..n {
+            rounds.changed().await.unwrap();
+        }
     }
 
     /// The process of `machine` stands still for `how_long`.
@@ -54,11 +57,11 @@ impl Group {
     /// between them is gone.
     async fn cut_one_from_five(&self) {
         let (one, five) = (self.worker(1).unwrap(), self.worker(5).unwrap().id());
+        let link = one.mesh().pooled_link(five);
         self.world.cut(1, 5);
-        self.until("the link from 1 to 5 is gone", || {
-            one.mesh().pooled_link(five).is_none()
-        })
-        .await;
+        if let Some(link) = link {
+            link.gone().await;
+        }
     }
 }
 
@@ -81,15 +84,10 @@ fn a_member_that_could_not_be_dialled_is_dialled_again_from_the_next_round() {
             assert!(one.mesh().unlinked().contains(&five), "seed {seed}");
 
             group.world.heal(1, 5);
-            let from = group.rounds_of_one();
-            group
-                .until("two rounds pass", || group.rounds_of_one() >= from + 2)
-                .await;
+            group.rounds_of(1, 1).await;
             assert!(!one.mesh().unlinked().contains(&five), "seed {seed}");
             one.mesh().abort_pooled(five);
-            group
-                .until("the relayed link is gone", || relayed.is_closed())
-                .await;
+            relayed.gone().await;
             let (who, _) = group.one_calls(5).await;
             assert_eq!(who.unwrap(), five, "seed {seed}");
             let link = one.mesh().pooled_link(five).unwrap();
@@ -129,15 +127,9 @@ fn a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected() {
             assert_eq!(link.unwrap().worker, five, "seed {seed}");
             // No wait for a doubt outlives its open.
             assert_eq!(one.mesh().relays.doubts.waiting(), 0, "seed {seed}");
-            group
-                .until("the relay is no longer suspected", || {
-                    one.mesh().doubted().is_empty()
-                })
-                .await;
-            let from = group.rounds_of_one();
-            group
-                .until("two rounds pass", || group.rounds_of_one() >= from + 2)
-                .await;
+            // The relay goes on, and has read what came meanwhile once two
+            // of its own rounds are over.
+            group.rounds_of(relay, 2).await;
             let streams = group.worker(relay).unwrap().mesh().relay_streams();
             assert_eq!(streams, 0, "seed {seed}: the relay kept a stream given up");
         });

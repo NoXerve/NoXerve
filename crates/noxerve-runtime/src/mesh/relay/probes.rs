@@ -8,6 +8,12 @@ use super::{Link, Mesh};
 use crate::{Failure, FailureKind};
 
 impl Mesh {
+    /// This worker's rounds of membership so far, which change as each
+    /// round is over and the links machine has had it (tests only).
+    pub(crate) fn rounds(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.leaving.rounds.subscribe()
+    }
+
     /// The relays a stream to `to` would try, best first (tests only).
     pub(crate) fn relay_order(&self, to: WorkerId) -> Vec<WorkerId> {
         let hops = self.hop_limit();
