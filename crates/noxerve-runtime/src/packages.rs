@@ -167,7 +167,8 @@ impl PackageStore {
         package: &Path,
         signature: Option<&[u8]>,
     ) -> Result<(Installed, bool), StoreError> {
-        std::fs::create_dir_all(&self.root)?;
+        // The account's own: another could put packages, or links, in it.
+        noxerve_net::create_private_dir(&self.root)?;
         // Work on a private copy, so the verified bytes are the stored ones.
         let staging = tempdir_in(&self.root)?;
         let copy = staging.join(PACKAGE);
@@ -485,6 +486,40 @@ mod tests {
 
     fn digest(installed: &Installed) -> Digest {
         from_hex(&installed.digest).unwrap()
+    }
+
+    /// The store is the account's alone: one that others may open is made
+    /// private, and a symbolic link in its place is refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_is_this_accounts_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let package = pack(dir.path(), "0.1.0");
+        let open = dir.path().join("open");
+        std::fs::create_dir_all(open.join("packages")).unwrap();
+        let mode = |path: &Path| {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        std::fs::set_permissions(
+            open.join("packages"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        PackageStore::new(&open, InstallPolicy::AllowUnsigned)
+            .install(&package)
+            .unwrap();
+        assert_eq!(mode(&open.join("packages")), 0o700);
+
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(open.join("packages"), linked.join("packages")).unwrap();
+        let store = PackageStore::new(&linked, InstallPolicy::AllowUnsigned);
+        let Err(StoreError::Io(e)) = store.install(&package) else {
+            panic!("a link to the store is taken");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     }
 
     #[test]

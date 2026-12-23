@@ -8,6 +8,7 @@ The parts below come in this order. A section with nothing to say yet is left ou
 
 1. **Header**, centred:
    - the logo, `imgs/NoXerveDark.png` (other repos link the raw file from NoXerve), with `width` only: with both width and height, GitHub paints a grey placeholder behind the transparent logo;
+   - the logo's sources are SVG: `imgs/NoXerve.svg` (mark and name), `imgs/NoXerve-icon.svg` (mark) and `imgs/NoXerve-wordmark.svg` (name). The name is Montserrat Bold thickened by 2.3 units at 512, drawn as outlines. The PNG is the SVG rendered at 2048 px: browsers draw an SVG at screen size with few edge samples, a large PNG scales down smoothly;
    - no `<h1>`: GitHub already shows the repository's name above the README, and a heading makes the logo look smaller than in the other repositories;
    - the tagline in bold, starting with the repository's name (`NoxSystem: the service manager of NoXerve.`), then one plain sentence;
    - in NoXerve itself only, the platform's property line (**Fully distributed** · **Zero center** · **Zero time** · **No planned downtime**); services inherit these properties and do not repeat them;
