@@ -17,12 +17,16 @@
 //!     .retry(2)
 //!     .send()?;
 //!
-//! // `once`: sent once; `.retry(..)` here does not compile.
+//! // `once`: sent once; `.retry(..)` here does not compile. The
+//! // worker responsible for the order's key runs it.
 //! let receipt = functions::billing::CHARGE
-//!     .call(worker, order)
+//!     .call_key(order_id, order)
 //!     .within(Duration::from_secs(2))
 //!     .send()?;
 //! ```
+//!
+//! No call names its worker. The runtime library chooses it, by key or by
+//! load (rule G1).
 //!
 //! There is no call without a deadline: `send` exists only once `within` or
 //! `by` has set one (rule S3). Each attempt hands the host the time left
@@ -33,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::gather::{Gather, Unordered};
 use crate::law::{Law, MayRepeat};
-use crate::{Error, Payload, WorkerId};
+use crate::{Error, Payload};
 
 /// The time by which a call returns a result or fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -156,23 +160,16 @@ impl<L: Law> Function<L> {
         L::NAME
     }
 
-    /// A call of this function on another worker of the service, with
-    /// `args`, whose value is the list of arguments, one per parameter.
-    /// A retry goes to the same worker. A call to this worker itself fails
-    /// with [`Error::Invalid`], from the host: "`function` is this worker's
-    /// own function; call it directly".
-    pub fn call(&self, worker: WorkerId, args: Payload) -> Call<L> {
-        self.to(To::Worker(worker), args)
-    }
-
-    /// A call of this function on any other worker of the service, which
-    /// the runtime library chooses by load for each attempt: the cheaper of
-    /// two workers drawn from the view, by calls in flight and latency. A
+    /// A call of this function on any other worker of the service, with
+    /// `args`, whose value is the list of arguments, one per parameter. The
+    /// runtime library chooses the worker by load for each attempt: the
+    /// cheaper of two workers drawn from the view, by calls in flight and
+    /// latency. A
     /// worker that failed costs more afterwards, so a retry or a hedge
     /// usually goes elsewhere. The host goes on to others as for
     /// [`call_key`](Self::call_key).
     pub fn call_any(&self, args: Payload) -> Call<L> {
-        self.to(To::Any, args)
+        self.to(None, args)
     }
 
     /// A call of this function on the other worker responsible for `key`:
@@ -183,13 +180,15 @@ impl<L: Law> Function<L> {
     /// Each retry or hedge begins with the next worker of that order. This
     /// worker is left out: it cannot call its own exports through the host.
     pub fn call_key(&self, key: impl AsRef<[u8]>, args: Payload) -> Call<L> {
-        self.to(To::Key(key.as_ref().to_vec()), args)
+        self.to(Some(key.as_ref().to_vec()), args)
     }
 
-    fn to(&self, to: To, args: Payload) -> Call<L> {
+    /// A call by `key`, or to any worker by load without one. No call
+    /// names a worker (rule G1).
+    fn to(&self, key: Option<Vec<u8>>, args: Payload) -> Call<L> {
         Call {
             function: self.name,
-            to,
+            key,
             args,
             deadline: NoDeadline,
             retries: 0,
@@ -209,35 +208,13 @@ impl<L: Law> Function<L> {
     }
 }
 
-/// Where a call goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum To {
-    /// This worker, every attempt.
-    Worker(WorkerId),
-    /// A worker the runtime library chooses by load, for each attempt.
-    Any,
-    /// The worker responsible for the key, by load; attempt n takes the
-    /// n-th of the runtime library's order.
-    Key(Vec<u8>),
-}
-
-/// One attempt, as the host is asked for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Attempt<'a> {
-    /// `peer.call`.
-    Worker(WorkerId),
-    /// `peer.call-any`.
-    Any,
-    /// `peer.call-key`, with the attempt's number.
-    Key(&'a [u8], u32),
-}
-
 /// A call being built. It is sent by [`Call::send`], which exists only once
 /// the call has a deadline.
 #[must_use = "a call does nothing until it is sent"]
 pub struct Call<L, D = NoDeadline> {
     function: &'static str,
-    to: To,
+    /// The key, for `peer.call-key`; none for `peer.call-any`.
+    key: Option<Vec<u8>>,
     args: Payload,
     deadline: D,
     retries: u32,
@@ -255,7 +232,7 @@ impl<L: Law> Call<L, NoDeadline> {
     pub fn by(self, deadline: Deadline) -> Call<L, Deadline> {
         Call {
             function: self.function,
-            to: self.to,
+            key: self.key,
             args: self.args,
             deadline,
             retries: self.retries,
@@ -299,7 +276,7 @@ impl<L: Law, D: DeadlineState> Call<L, D> {
         Outgoing {
             deadline: self.deadline.deadline().map_or(bound, |d| d.min(bound)),
             function: self.function,
-            to: self.to,
+            key: self.key,
             args: self.args,
             retries: self.retries,
             hedge: self.hedge,
@@ -326,30 +303,32 @@ impl<L: Law, D: DeadlineState> Call<L, D> {
 pub(crate) struct Outgoing {
     pub(crate) function: &'static str,
     pub(crate) deadline: Deadline,
-    to: To,
+    key: Option<Vec<u8>>,
     args: Payload,
     retries: u32,
     hedge: Option<Duration>,
 }
 
 impl Outgoing {
-    /// Sends the call through the host's `peer.call-within`,
-    /// `peer.call-any-within` or `peer.call-key-within`, with the time left
-    /// until the deadline. The host refuses a call to this worker itself.
+    /// Sends the call through the host's `peer.call-any-within` or
+    /// `peer.call-key-within`, with the time left until the deadline. The
+    /// host refuses a call with no other worker to run on.
     pub(crate) fn send(self) -> Result<Payload, Error> {
         use crate::__private::platform::peer;
-        self.send_through(|to, function, args, within| match to {
-            Attempt::Worker(worker) => peer::call_within(worker, function, args, within),
-            Attempt::Any => peer::call_any_within(function, args, within),
-            Attempt::Key(key, n) => peer::call_key_within(key, n, function, args, within),
+        self.send_through(|key, n, function, args, within| match key {
+            Some(key) => peer::call_key_within(key, n, function, args, within),
+            None => peer::call_any_within(function, args, within),
         })
     }
 
     /// [`Outgoing::send`], with `host` as the host's calls to other
-    /// workers (the `peer` interface), each given the nanoseconds left.
+    /// workers (the `peer` interface): it gets the key, if any, the
+    /// attempt's number, with which attempt n of a call by key begins at
+    /// the n-th worker of the runtime library's order, and the nanoseconds
+    /// left.
     pub(crate) fn send_through(
         self,
-        mut host: impl FnMut(Attempt<'_>, &str, Payload, u64) -> Result<Payload, Error>,
+        mut host: impl FnMut(Option<&[u8]>, u32, &str, Payload, u64) -> Result<Payload, Error>,
     ) -> Result<Payload, Error> {
         // Arguments that carry callables cannot be copied, so such a call
         // is sent once.
@@ -363,16 +342,17 @@ impl Outgoing {
             if self.deadline.has_passed() {
                 return Err(last);
             }
-            let to = match &self.to {
-                To::Worker(w) => Attempt::Worker(*w),
-                To::Any => Attempt::Any,
-                To::Key(key) => Attempt::Key(key, attempt),
-            };
             let payload = args.take().unwrap_or_else(|| Payload {
                 data: data.clone(),
                 callables: Vec::new(),
             });
-            match host(to, self.function, payload, self.deadline.nanos_left()) {
+            match host(
+                self.key.as_deref(),
+                attempt,
+                self.function,
+                payload,
+                self.deadline.nanos_left(),
+            ) {
                 Ok(_) if self.deadline.has_passed() => return Err(Error::Timeout),
                 Ok(reply) => return Ok(reply),
                 Err(e @ (Error::Unavailable(_) | Error::Timeout)) => last = e,
@@ -441,7 +421,7 @@ mod tests {
     impl<L: Law> Call<L, Deadline> {
         fn send_through(
             self,
-            host: impl FnMut(Attempt<'_>, &str, Payload, u64) -> Result<Payload, Error>,
+            host: impl FnMut(Option<&[u8]>, u32, &str, Payload, u64) -> Result<Payload, Error>,
         ) -> Result<Payload, Error> {
             let deadline = self.deadline;
             self.bounded(deadline).send_through(host)
@@ -473,8 +453,8 @@ mod tests {
             sent.clear();
             let err = call
                 .within(Duration::from_secs(5))
-                .send_through(|to, f, _, _| {
-                    sent.push((format!("{to:?}"), f.to_string()));
+                .send_through(|key, _, f, _, _| {
+                    sent.push((format!("{key:?}"), f.to_string()));
                     Err(Error::Unavailable("down".into()))
                 })
                 .unwrap_err();
@@ -492,12 +472,9 @@ mod tests {
             .call_key("ada", args())
             .within(Duration::from_secs(5))
             .retry(2)
-            .send_through(|to, _, payload, _| {
+            .send_through(|key, n, _, payload, _| {
                 assert_eq!(payload.decode().unwrap(), args().decode().unwrap());
-                let Attempt::Key(key, n) = to else {
-                    panic!("{to:?}");
-                };
-                assert_eq!(key, b"ada");
+                assert_eq!(key, Some(&b"ada"[..]));
                 sent.push(n);
                 if sent.len() < 3 {
                     Err(Error::Timeout)
@@ -515,8 +492,8 @@ mod tests {
         PUT.call_any(args())
             .within(Duration::from_secs(5))
             .retry(1)
-            .send_through(|to, _, _, _| {
-                assert_eq!(to, Attempt::Any);
+            .send_through(|key, _, _, _, _| {
+                assert_eq!(key, None);
                 any += 1;
                 if any < 2 {
                     Err(Error::Unavailable("gone".into()))
@@ -533,11 +510,11 @@ mod tests {
         const GET: Function<ReadOnly> = Function::new("notes.get");
         let mut sent = 0;
         let err = GET
-            .call(1, args())
+            .call_any(args())
             .within(Duration::from_secs(5))
             .retry(3)
             .hedge_after(Duration::from_millis(5))
-            .send_through(|_, _, _, _| {
+            .send_through(|_, _, _, _, _| {
                 sent += 1;
                 Err(Error::Invalid("bad arguments".into()))
             })
@@ -551,10 +528,10 @@ mod tests {
         const GET: Function<ReadOnly> = Function::new("notes.get");
         let mut sent = 0;
         let err = GET
-            .call(1, args())
+            .call_any(args())
             .by(Deadline::after(Duration::ZERO))
             .retry(3)
-            .send_through(|_, _, _, _| {
+            .send_through(|_, _, _, _, _| {
                 sent += 1;
                 ok()
             })
@@ -564,9 +541,9 @@ mod tests {
 
         // A reply after the deadline is dropped.
         let err = GET
-            .call(1, args())
+            .call_any(args())
             .within(Duration::from_millis(20))
-            .send_through(|_, _, _, _| {
+            .send_through(|_, _, _, _, _| {
                 std::thread::sleep(Duration::from_millis(30));
                 ok()
             })
@@ -579,10 +556,10 @@ mod tests {
         const GET: Function<ReadOnly> = Function::new("notes.get");
         let mut left = Vec::new();
         let err = GET
-            .call(1, args())
+            .call_any(args())
             .within(Duration::from_secs(30))
             .retry(1)
-            .send_through(|_, _, _, within| {
+            .send_through(|_, _, _, _, within| {
                 left.push(Duration::from_nanos(within));
                 std::thread::sleep(Duration::from_millis(20));
                 Err(Error::Timeout)
@@ -608,12 +585,12 @@ mod tests {
     fn a_scope_bounds_its_calls() {
         const GET: Function<ReadOnly> = Function::new("notes.get");
         let scope = Deadline::after(Duration::from_millis(5));
-        let own = GET.call(1, args()).within(Duration::from_secs(5));
+        let own = GET.call_any(args()).within(Duration::from_secs(5));
         assert_eq!(own.bounded(scope).deadline, scope);
         let sooner = Deadline::after(Duration::from_millis(1));
-        let own = GET.call(1, args()).by(sooner);
+        let own = GET.call_any(args()).by(sooner);
         assert_eq!(own.bounded(scope).deadline, sooner);
-        let none = GET.call(1, args());
+        let none = GET.call_any(args());
         assert_eq!(none.bounded(scope).deadline, scope);
     }
 }

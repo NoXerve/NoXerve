@@ -699,6 +699,24 @@ impl Hold {
         self.give_up(Some(successor)).await
     }
 
+    /// Stops acting under the hold and hands it over to the worker the
+    /// runtime library places next for it: the first candidate of its
+    /// succession order, this worker left out, whose lifetime a link has
+    /// told this worker. Otherwise as [`handover`](Self::handover): no gap,
+    /// no overlap, and the successor contends from then on.
+    ///
+    /// Fails with [`HoldError::UnknownSuccessor`] if no other candidate's
+    /// lifetime is known yet.
+    pub async fn handover_next(&self) -> Result<(), HoldError> {
+        let successor = {
+            let st = self.rt.lock();
+            self.rt
+                .successor(&self.mesh, &st)
+                .ok_or(HoldError::UnknownSuccessor)?
+        };
+        self.give_up(Some(successor)).await
+    }
+
     /// Whether an attempt for the hold is under way.
     #[cfg(test)]
     pub(crate) fn attempts(&self) -> bool {

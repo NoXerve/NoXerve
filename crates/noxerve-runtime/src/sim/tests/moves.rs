@@ -180,9 +180,11 @@ impl Ranked {
 #[test]
 fn a_late_word_to_ask_for_the_hold_changes_nothing() {
     Ranked::each(async |r| {
-        let (first, second) = (r.workers[0].id(), r.workers[1].id());
+        let second = r.workers[1].id();
         let before = r.lead(1).acquire().await.unwrap();
-        assert_eq!(r.lead(1).handover(first).await, Ok(()));
+        // The runtime library hands it to the worker of rank 0, the first
+        // other one of the succession order.
+        assert_eq!(r.lead(1).handover_next().await, Ok(()));
         r.has_it(0).await;
         assert_eq!(r.lead(0).handover(second).await, Ok(()));
         r.has_it(1).await;

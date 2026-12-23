@@ -42,8 +42,8 @@ class AsyncHold:
     async def release(self) -> bool:
         return await asyncio.to_thread(self.hold.release)
 
-    async def handover(self, worker: int) -> None:
-        await asyncio.to_thread(self.hold.handover, worker)
+    async def handover(self) -> None:
+        await asyncio.to_thread(self.hold.handover)
 
     async def watch(self) -> AsyncWatch:
         return AsyncWatch(await asyncio.to_thread(self.hold.watch))

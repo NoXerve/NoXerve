@@ -568,26 +568,25 @@ PLANTS |= {
     ],
 }
 
-# Depth: a module that only passes a peer call on to the mesh is a module
-# more on the hot path of a call (docs/foundations.md, "Depth and span"):
-# one that the check does not know yet, and one that it knows, which takes
-# the call over the limit.
+# Depth: a module that only passes a call on to the mesh is a module more
+# on the hot path of a call (docs/foundations.md, "Depth and span"): one
+# that the check does not know yet, and one that it knows, which takes the
+# call over the limit. The call is `peer.broadcast`, the path on which a
+# component's call goes straight to each other worker.
 PASSES_ON = (
     "\n"
     "pub(crate) mod passes_on {\n"
     "    use std::sync::Arc;\n\n"
-    "    #[allow(clippy::too_many_arguments)]\n"
-    "    pub(crate) async fn peer_call(\n"
+    "    pub(crate) async fn broadcast(\n"
     "        mesh: &Arc<crate::mesh::Mesh>,\n"
-    "        target: noxerve_placement::WorkerId,\n"
     "        function: &str,\n"
     "        args: Vec<noxerve_datatype::Value>,\n"
     "        handles: Vec<crate::callables::Handle>,\n"
-    "        caller: Option<&crate::credentials::Caller>,\n"
+    "        caller: Option<Arc<crate::credentials::Caller>>,\n"
     "        pedigree: crate::pedigree::Pedigree,\n"
-    "        deadline: crate::driver::Deadline,\n"
-    "    ) -> crate::mesh::Answer {\n"
-    "        mesh.peer_call(target, function, args, handles, caller, pedigree, deadline).await\n"
+    "        wait: std::time::Duration,\n"
+    "    ) -> Vec<(noxerve_placement::WorkerId, crate::mesh::Answer)> {\n"
+    "        mesh.broadcast(function, args, handles, caller, pedigree, wait).await\n"
     "    }\n"
     "}\n"
 )
@@ -595,15 +594,14 @@ PASSES_ON = (
 
 def passed_on(module):
     return (
-        f"crate::{module}::passes_on::peer_call(\n"
+        f"crate::{module}::passes_on::broadcast(\n"
         "                &self.mesh,\n"
-        "                target,\n"
         "                &function,\n"
         "                args,\n"
         "                handles,\n"
-        "                self.caller.as_deref(),\n"
+        "                caller,\n"
         "                pedigree,\n"
-        "                deadline,\n"
+        "                wait,\n"
         "            )\n"
         "            .await\n"
     )
@@ -618,18 +616,19 @@ PLANTS |= {
         ),
         (
             RUNTIME + "host/guest.rs",
-            "        let answer = self\n            .mesh\n            .peer_call(\n",
-            f"        let answer = if {on('pass-on-module')} {{\n"
+            "        let answers = self\n"
+            "            .mesh\n"
+            "            .broadcast(&function, args, handles, caller, pedigree, wait)\n"
+            "            .await;\n",
+            f"        let answers = if {on('pass-on-module')} {{\n"
             "            " + passed_on("callables") +
             f"        }} else if {on('pass-on-declared-module')} {{\n"
             "            " + passed_on("replicas") +
             "        } else {\n"
-            "            self\n            .mesh\n            .peer_call(\n",
-        ),
-        (
-            RUNTIME + "host/guest.rs",
-            "                pedigree,\n                deadline,\n            )\n            .await;\n        self.answer(answer)\n    }\n\n    /// `peer.broadcast`",
-            "                pedigree,\n                deadline,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    /// `peer.broadcast`",
+            "            self.mesh\n"
+            "                .broadcast(&function, args, handles, caller, pedigree, wait)\n"
+            "                .await\n"
+            "        };\n",
         ),
     ],
     "pass-on-declared-module": [

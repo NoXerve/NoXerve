@@ -99,7 +99,7 @@ impl Mesh {
         place(&self.salt, &View::new(0, members), domain, key, k)
     }
 
-    /// The `k` workers responsible for `key`, as `group.place` answers.
+    /// The `k` workers responsible for `key`, as `Worker::place` answers.
     pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
         self.place_in(self.service.as_bytes(), key, k)
     }
