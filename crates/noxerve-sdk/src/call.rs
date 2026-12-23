@@ -162,7 +162,7 @@ impl<L: Law> Function<L> {
     /// usually goes elsewhere. The host goes on to others as for
     /// [`call_key`](Self::call_key).
     pub fn call_any(&self, args: Payload) -> Call<L> {
-        self.to(To::Any, args)
+        self.to(None, args)
     }
 
     /// A call of this function on the other worker responsible for `key`:
@@ -173,13 +173,15 @@ impl<L: Law> Function<L> {
     /// Each retry or hedge begins with the next worker of that order. This
     /// worker is left out: it cannot call its own exports through the host.
     pub fn call_key(&self, key: impl AsRef<[u8]>, args: Payload) -> Call<L> {
-        self.to(To::Key(key.as_ref().to_vec()), args)
+        self.to(Some(key.as_ref().to_vec()), args)
     }
 
-    fn to(&self, to: To, args: Payload) -> Call<L> {
+    /// A call by `key`, or to any worker by load without one. No call
+    /// names a worker (rule G1).
+    fn to(&self, key: Option<Vec<u8>>, args: Payload) -> Call<L> {
         Call {
             function: self.name,
-            to,
+            key,
             args,
             deadline: NoDeadline,
             retries: 0,
@@ -199,31 +201,13 @@ impl<L: Law> Function<L> {
     }
 }
 
-/// Where a call goes. No variant names a worker (rule G1).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum To {
-    /// A worker the runtime library chooses by load, for each attempt.
-    Any,
-    /// The worker responsible for the key, by load; attempt n takes the
-    /// n-th of the runtime library's order.
-    Key(Vec<u8>),
-}
-
-/// One attempt, as the host is asked for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Attempt<'a> {
-    /// `peer.call-any`.
-    Any,
-    /// `peer.call-key`, with the attempt's number.
-    Key(&'a [u8], u32),
-}
-
 /// A call being built. It is sent by [`Call::send`], which exists only once
 /// the call has a deadline.
 #[must_use = "a call does nothing until it is sent"]
 pub struct Call<L, D = NoDeadline> {
     function: &'static str,
-    to: To,
+    /// The key, for `peer.call-key`; none for `peer.call-any`.
+    key: Option<Vec<u8>>,
     args: Payload,
     deadline: D,
     retries: u32,
@@ -241,7 +225,7 @@ impl<L: Law> Call<L, NoDeadline> {
     pub fn by(self, deadline: Deadline) -> Call<L, Deadline> {
         Call {
             function: self.function,
-            to: self.to,
+            key: self.key,
             args: self.args,
             deadline,
             retries: self.retries,
@@ -285,7 +269,7 @@ impl<L: Law, D: DeadlineState> Call<L, D> {
         Outgoing {
             deadline: self.deadline.deadline().map_or(bound, |d| d.min(bound)),
             function: self.function,
-            to: self.to,
+            key: self.key,
             args: self.args,
             retries: self.retries,
             hedge: self.hedge,
@@ -310,7 +294,7 @@ impl<L: Law, D: DeadlineState> Call<L, D> {
 pub(crate) struct Outgoing {
     pub(crate) function: &'static str,
     pub(crate) deadline: Deadline,
-    to: To,
+    key: Option<Vec<u8>>,
     args: Payload,
     retries: u32,
     hedge: Option<Duration>,
@@ -322,17 +306,19 @@ impl Outgoing {
     /// on.
     pub(crate) fn send(self) -> Result<Payload, Error> {
         use crate::__private::platform::peer;
-        self.send_through(|to, function, args| match to {
-            Attempt::Any => peer::call_any(function, args),
-            Attempt::Key(key, n) => peer::call_key(key, n, function, args),
+        self.send_through(|key, n, function, args| match key {
+            Some(key) => peer::call_key(key, n, function, args),
+            None => peer::call_any(function, args),
         })
     }
 
     /// [`Outgoing::send`], with `host` as the host's calls to other
-    /// workers (the `peer` interface).
+    /// workers (the `peer` interface): it gets the key, if any, and the
+    /// attempt's number, with which attempt n of a call by key begins at
+    /// the n-th worker of the runtime library's order.
     pub(crate) fn send_through(
         self,
-        mut host: impl FnMut(Attempt<'_>, &str, Payload) -> Result<Payload, Error>,
+        mut host: impl FnMut(Option<&[u8]>, u32, &str, Payload) -> Result<Payload, Error>,
     ) -> Result<Payload, Error> {
         // Arguments that carry callables cannot be copied, so such a call
         // is sent once.
@@ -346,15 +332,11 @@ impl Outgoing {
             if self.deadline.has_passed() {
                 return Err(last);
             }
-            let to = match &self.to {
-                To::Any => Attempt::Any,
-                To::Key(key) => Attempt::Key(key, attempt),
-            };
             let payload = args.take().unwrap_or_else(|| Payload {
                 data: data.clone(),
                 callables: Vec::new(),
             });
-            match host(to, self.function, payload) {
+            match host(self.key.as_deref(), attempt, self.function, payload) {
                 Ok(_) if self.deadline.has_passed() => return Err(Error::Timeout),
                 Ok(reply) => return Ok(reply),
                 Err(e @ (Error::Unavailable(_) | Error::Timeout)) => last = e,
@@ -421,7 +403,7 @@ mod tests {
     impl<L: Law> Call<L, Deadline> {
         fn send_through(
             self,
-            host: impl FnMut(Attempt<'_>, &str, Payload) -> Result<Payload, Error>,
+            host: impl FnMut(Option<&[u8]>, u32, &str, Payload) -> Result<Payload, Error>,
         ) -> Result<Payload, Error> {
             let deadline = self.deadline;
             self.bounded(deadline).send_through(host)
@@ -453,8 +435,8 @@ mod tests {
             sent.clear();
             let err = call
                 .within(Duration::from_secs(5))
-                .send_through(|to, f, _| {
-                    sent.push((format!("{to:?}"), f.to_string()));
+                .send_through(|key, _, f, _| {
+                    sent.push((format!("{key:?}"), f.to_string()));
                     Err(Error::Unavailable("down".into()))
                 })
                 .unwrap_err();
@@ -472,12 +454,9 @@ mod tests {
             .call_key("ada", args())
             .within(Duration::from_secs(5))
             .retry(2)
-            .send_through(|to, _, payload| {
+            .send_through(|key, n, _, payload| {
                 assert_eq!(payload.decode().unwrap(), args().decode().unwrap());
-                let Attempt::Key(key, n) = to else {
-                    panic!("{to:?}");
-                };
-                assert_eq!(key, b"ada");
+                assert_eq!(key, Some(&b"ada"[..]));
                 sent.push(n);
                 if sent.len() < 3 {
                     Err(Error::Timeout)
@@ -495,8 +474,8 @@ mod tests {
         PUT.call_any(args())
             .within(Duration::from_secs(5))
             .retry(1)
-            .send_through(|to, _, _| {
-                assert_eq!(to, Attempt::Any);
+            .send_through(|key, _, _, _| {
+                assert_eq!(key, None);
                 any += 1;
                 if any < 2 {
                     Err(Error::Unavailable("gone".into()))
@@ -517,7 +496,7 @@ mod tests {
             .within(Duration::from_secs(5))
             .retry(3)
             .hedge_after(Duration::from_millis(5))
-            .send_through(|_, _, _| {
+            .send_through(|_, _, _, _| {
                 sent += 1;
                 Err(Error::Invalid("bad arguments".into()))
             })
@@ -534,7 +513,7 @@ mod tests {
             .call_any(args())
             .by(Deadline::after(Duration::ZERO))
             .retry(3)
-            .send_through(|_, _, _| {
+            .send_through(|_, _, _, _| {
                 sent += 1;
                 ok()
             })
@@ -546,7 +525,7 @@ mod tests {
         let err = GET
             .call_any(args())
             .within(Duration::from_millis(20))
-            .send_through(|_, _, _| {
+            .send_through(|_, _, _, _| {
                 std::thread::sleep(Duration::from_millis(30));
                 ok()
             })

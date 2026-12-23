@@ -1401,7 +1401,7 @@ Sending:
 - A message that answers a worker not yet in the membership (the `Sync` that answers a `Join`) goes back over the link the request came in on.
 - If a link does not open within a count of the worker's own ticks (300 in the reference implementation, whose ticks come every 10 ms), the message is dropped, and the worker does not dial that address again for 50 more ticks. Membership tolerates lost messages. A membership join request that cannot be sent is sent again in a later round.
 
-The worker runs membership in **rounds**: it calls the state machine's `tick`, which carries no value, once per round of its own loop, by default every second. Before each tick it hands the state machine every membership message that has arrived. The pace decides no outcome: every wait in membership counts the worker's own rounds or fresh heartbeats of other workers, so a worker that runs slower or stalls delays its own verdicts and never hastens one. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every worker that is alive or suspected. Its epoch is local to each worker (section 6.1). When a worker is declared dead or leaves, the worker closes its pooled link to it.
+The worker runs membership in **rounds**: it calls the state machine's `tick`, which carries no value, once per round of its own loop, by default every second. Before each tick it hands the state machine every membership message that has arrived. The pace decides no outcome: every wait in membership counts the worker's own rounds or fresh heartbeats of other workers, so a worker that runs slower or stalls delays its own verdicts and never hastens one. The **view** that placement and the platform interface use (`group.peers`) is the state machine's view: every worker that is alive or suspected. Its epoch is local to each worker (section 6.1). When a worker is declared dead or leaves, the worker closes its pooled link to it.
 
 **Verdicts.** A worker suspects another one that missed a probe, or on the word of an accuser, and declares it dead by a count. In a view of `n` workers, the verdict needs
 
@@ -1804,7 +1804,7 @@ The worker is the hold's candidate (section 7.5); the voters see only the worker
 | `"held"` | whether this client has the hold | `held`; `"not-held"` |
 | `"confirm"` | whether this client has the hold, after a confirm round of the worker (section 7.5, candidate rule 4) | `held`; `"not-held"` |
 | `"release"` | this client has stopped acting under the hold, or stops waiting for it; release it | `"done"`; `"not-held"` |
-| `{"handover": {"to": id}}` | this client has stopped acting; hand the hold over to worker `id` of the same group (section 7.5, candidate rule 7) | `"done"`; `"not-held"`; the failure `unavailable` |
+| `"handover"` | this client has stopped acting; hand the hold over to the worker the runtime library places next for it, the first other candidate of its succession order whose lifetime the worker knows (section 7.5, candidate rule 7), or release it if it knows none | `"done"`; `"not-held"`; the failure `unavailable` |
 | `"holder"` | who has the hold, as the worker knows it | `holder` |
 | `"watch"` | send this connection the hold's news | `"done"`, then `local-hold-event` frames until the connection closes |
 | `"voters"` | the voters a sink pins to check certificates | `voters`; the failure `unavailable` while the worker does not know every voter's key |

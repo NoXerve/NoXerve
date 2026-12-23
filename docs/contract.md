@@ -25,7 +25,7 @@ Above the six layers run services. NoXerve treats every service alike: one that 
 
 | | Layer | Enforced by |
 |---|---|---|
-| G1 | 6. Service interface | The WIT user world `service-worker`, none of whose functions takes a worker or a node (`the_user_world_names_no_worker`); the SDK, which has no call to a named worker, no placement query and no handover to a named worker (compile-fail tests `call_a_worker`, `place_a_key` and `hand_a_hold_to_a_worker`) |
+| G1 | 6. Service interface | The WIT user world `service-worker`, none of whose functions takes or returns a worker or a node, but for a fixed list of read-only ones, such as this worker's id and its view (`the_user_world_names_no_worker`); the SDK, which has no call to a named worker and no placement query (compile-fail tests `call_a_worker` and `place_a_key`) |
 | G2 | 3. Placement | Not yet enforced: starting workers by placement is planned. The ranking of nodes it will use keeps only eligible ones (`place_on_respects_needs`) |
 | G3 | 5. Calls | `balancing_chooses_the_worker_never_the_number_of_runs`; the SDK's compile-fail tests `retry_once` and `hedge_once` |
 | G4 | 5. Calls | The tests of the `calls` state machine `a_call_that_waits_ends_at_its_deadline` and `a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline`; the SDK's compile-fail tests `call_without_deadline` and `broadcast_without_deadline` |

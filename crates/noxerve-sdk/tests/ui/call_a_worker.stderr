@@ -1,9 +1,3 @@
-error[E0425]: cannot find function `call` in module `noxerve::__private::platform::peer`
-  --> tests/ui/call_a_worker.rs:16:49
-   |
-16 |     let _ = noxerve::__private::platform::peer::call(worker, "notes.get", args);
-   |                                                 ^^^^ not found in `noxerve::__private::platform::peer`
-
 error[E0599]: no method named `call` found for struct `Function<L>` in the current scope
   --> tests/ui/call_a_worker.rs:14:17
    |

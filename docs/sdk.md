@@ -401,7 +401,7 @@ No call or hold takes a worker id, so a service may not route by these. A call r
 
 ### Everything else
 
-`noxerve::platform` holds the raw bindings of the platform imports `types`, `group` (this worker's id, its peers, placement), `state` and `log`. The raw `peer` import is not part of the SDK's API, because its calls carry neither a deadline nor a law: calls to other workers go through [function handles](#calls).
+`noxerve::platform` holds the raw bindings of the platform imports `types`, `group` (this worker's id, its peers), `state` and `log`. The raw `peer` import is not part of the SDK's API, because its calls carry neither a deadline nor a law: calls to other workers go through [function handles](#calls).
 
 ### Kernel mode
 
@@ -464,9 +464,8 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | a task group's task kept after the task group | `borrowed data escapes outside of closure` |
 | `#[noxerve::laws(..)]` without `tested_by` | `` `#[noxerve::laws]` needs `tested_by = <function>` `` |
 | a law trait implemented by hand | `the laws of ... are not declared` |
-| a call to a named worker, through a handle or the raw bindings | ``no method named `call` found``, ``cannot find function `call` in module `peer` `` (guarantee G1) |
+| a call to a named worker | ``no method named `call` found`` (guarantee G1) |
 | asking which workers placement gives a key | ``cannot find function `place` `` (guarantee G1) |
-| handing a hold to a named worker | `this method takes 1 argument but 2 arguments were supplied` (guarantee G1) |
 | a raw call through `peer` | ``could not find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 

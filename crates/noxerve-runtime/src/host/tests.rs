@@ -756,14 +756,35 @@ async fn a_component_cannot_pass_the_size_of_its_space() {
     );
 }
 
-/// Rule G1: no function of the user world takes a worker or a node, so a
-/// service cannot pick the worker that runs a call or takes a hold, nor
-/// the node one runs on. Every function the world `service-worker`
-/// imports is checked, resource methods included, and each type a
-/// parameter holds, however deep.
+/// Rule G1: no function of the user world takes or returns a worker or a
+/// node, but those listed here, which only show this worker, its view or a
+/// holder, and which no call takes back. Every function the world
+/// `service-worker` imports is checked, resource methods included, through
+/// each type its parameters and result hold, however deep. A function that
+/// names a worker or a node and is not listed fails the test, and so does
+/// one listed that no longer does.
+///
+/// The walk matches types by name: `worker-id` is an alias of `u64`, so a
+/// bare `u64` that carries a worker id would pass unseen.
 #[test]
 fn the_user_world_names_no_worker() {
+    use std::collections::BTreeSet;
     use wit_parser::{Resolve, Type, TypeDefKind, WorldItem};
+
+    /// The functions that may show a worker, each with why.
+    const READ_ONLY: &[(&str, &str)] = &[
+        ("group.my-id", "this worker's id, for logs and status"),
+        ("group.peers", "the view, for logs and status"),
+        ("peer.broadcast", "which worker gave each reply"),
+        (
+            "hold.[method]token.holder",
+            "the holder a certificate names, which a sink checks",
+        ),
+        (
+            "hold.[method]holding.try-acquire",
+            "a refusal names the holder",
+        ),
+    ];
 
     /// Whether `ty` is, or holds, a worker id or something named a node.
     fn names_a_worker(resolve: &Resolve, ty: &Type) -> bool {
@@ -805,21 +826,33 @@ fn the_user_world_names_no_worker() {
     for item in resolve.worlds[world].imports.values() {
         match item {
             WorldItem::Interface { id, .. } => {
-                functions.extend(resolve.interfaces[*id].functions.values())
+                let interface = &resolve.interfaces[*id];
+                let name = interface.name.clone().unwrap_or_default();
+                functions.extend(
+                    interface
+                        .functions
+                        .values()
+                        .map(|f| (format!("{name}.{}", f.name), f)),
+                );
             }
-            WorldItem::Function(f) => functions.push(f),
+            WorldItem::Function(f) => functions.push((f.name.clone(), f)),
             WorldItem::Type { .. } => {}
         }
     }
     assert!(functions.len() > 10, "{} functions", functions.len());
-    let naming: Vec<String> = functions
+    let naming: BTreeSet<String> = functions
         .iter()
-        .flat_map(|f| f.params.iter().map(move |p| (f, p)))
-        .filter(|(_, p)| p.name.contains("node") || names_a_worker(&resolve, &p.ty))
-        .map(|(f, p)| format!("{}({})", f.name, p.name))
+        .filter(|(_, f)| {
+            let params = f.params.iter();
+            let named = params.clone().any(|p| p.name.contains("node"));
+            let types = params.map(|p| &p.ty).chain(f.result.iter());
+            named || types.into_iter().any(|t| names_a_worker(&resolve, t))
+        })
+        .map(|(name, _)| name.clone())
         .collect();
-    assert!(
-        naming.is_empty(),
-        "these name a worker or a node: {naming:?}"
+    let allowed: BTreeSet<String> = READ_ONLY.iter().map(|(f, _)| f.to_string()).collect();
+    assert_eq!(
+        naming, allowed,
+        "the functions that name a worker or a node"
     );
 }
