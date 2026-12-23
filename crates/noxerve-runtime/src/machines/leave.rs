@@ -19,8 +19,8 @@
 //! - A worker that leaves too says so and counts for nothing: two workers
 //!   that leave at once never take each other for the one that stays.
 //! - A worker whose link closes, or to which no link opens, is asked again
-//!   after [`REST_TICKS`], [`TRIES`] times in all; meanwhile the next one is
-//!   asked.
+//!   from the next membership round, when the links machine dials it again,
+//!   [`TRIES`] times in all; meanwhile the next one is asked.
 //!
 //! The leave is **over** once one worker holds every map, or once no worker
 //! is left to ask: none is in the view, each said that it leaves, or every
@@ -42,10 +42,6 @@ use noxerve_placement::WorkerId;
 /// How often a worker is tried whose link closes or does not open.
 pub(crate) const TRIES: u32 = 3;
 
-/// The ticks before such a worker is tried again: the links machine
-/// refuses an address that failed for that long.
-pub(crate) const REST_TICKS: u64 = super::links::BACKOFF_TICKS;
-
 /// One input to the `leave` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
@@ -58,8 +54,8 @@ pub(crate) enum Input {
         /// How many to ask at once, at least 1.
         width: usize,
     },
-    /// A tick of the pacer.
-    Tick,
+    /// A membership round.
+    Round,
     /// This worker answered a question; `equal`: its digest shows that it
     /// holds every entry of the map.
     Answer {
@@ -136,15 +132,13 @@ pub(crate) struct Leave {
     running: bool,
     maps: BTreeSet<String>,
     width: usize,
-    /// Ticks since the start.
-    now: u64,
     /// Not asked yet, in order.
     next: VecDeque<WorkerId>,
     asked: BTreeMap<WorkerId, Attempt>,
     /// The last number given to a question or an attempt.
     last: u64,
-    /// Tried without success, with the tick to try them again at.
-    resting: BTreeMap<WorkerId, u64>,
+    /// Tried without success, to try again from the next round.
+    resting: BTreeSet<WorkerId>,
     /// How often each worker was tried.
     tries: BTreeMap<WorkerId, u32>,
     /// While the worker joins a group: how many requests a leave still
@@ -251,15 +245,8 @@ impl Machine for Leave {
                 self.joining = self.joining.and_then(|left| left.checked_sub(1));
                 self.ask(out);
             }
-            Input::Tick => {
-                self.now += 1;
-                let due = |&(_, &at): &(&WorkerId, &u64)| at <= self.now;
-                let again: Vec<WorkerId> =
-                    self.resting.iter().filter(due).map(|(&w, _)| w).collect();
-                for w in again {
-                    self.resting.remove(&w);
-                    self.next.push_back(w);
-                }
+            Input::Round => {
+                self.next.extend(std::mem::take(&mut self.resting));
                 self.ask(out);
             }
             Input::Answer {
@@ -304,14 +291,14 @@ impl Machine for Leave {
                 };
                 self.asked.remove(&id);
                 if self.tries.get(&id).is_some_and(|&n| n < TRIES) {
-                    self.resting.insert(id, self.now + REST_TICKS);
+                    self.resting.insert(id);
                 }
                 self.ask(out);
             }
             Input::Joined(id) => {
                 let known = self.next.contains(&id)
                     || self.asked.contains_key(&id)
-                    || self.resting.contains_key(&id);
+                    || self.resting.contains(&id);
                 if !known {
                     self.tries.remove(&id);
                     self.next.push_back(id);

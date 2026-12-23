@@ -706,7 +706,7 @@ impl Mesh {
     }
 
     /// The members that are unlinked now: a direct link to them failed
-    /// lately ([`links::UNLINKED_ROUNDS`]).
+    /// since the last membership round, or since news of them.
     pub(crate) fn unlinked(&self) -> BTreeSet<WorkerId> {
         let core = self.core.lock().expect("core lock");
         core.links.unlinked().collect()
@@ -1055,8 +1055,7 @@ impl Mesh {
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
-        if let [links::Output::Refuse { .. }] = self.step_links(links::Input::Dial(addr.into()))[..]
-        {
+        if let [links::Output::Refuse(_)] = self.step_links(links::Input::Dial(addr.into()))[..] {
             return Err(not_now(unavailable(format!(
                 "{addr} did not answer just now"
             ))));
@@ -1159,7 +1158,11 @@ impl Mesh {
                         E::Joined(id) | E::Updated(id) | E::Recovered(id) => {
                             self.relay_member_news(id);
                         }
-                        E::Died(id) | E::Left(id) => self.check_watches(Some(id)),
+                        E::Died(id) | E::Left(id) => {
+                            self.relays.doubts.doubted(id);
+                            self.check_watches(Some(id));
+                        }
+                        E::Suspected(id) => self.relays.doubts.doubted(id),
                         _ => {}
                     }
                     for hold in self.holds.values() {

@@ -576,7 +576,6 @@ fn relay_frames_have_the_documented_form() {
                 to: vec![0xc; 32],
                 from: vec![0xa; 32],
                 hops: 2,
-                deadline_ms: 5000,
             }),
             map(
                 "relay-open",
@@ -585,7 +584,6 @@ fn relay_frames_have_the_documented_form() {
                     ("to", bytes(&[0xc; 32])),
                     ("from", bytes(&[0xa; 32])),
                     ("hops", 2.into()),
-                    ("deadline-ms", 5000.into()),
                 ],
             ),
         ),

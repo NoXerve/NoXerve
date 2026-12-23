@@ -24,9 +24,6 @@ pub struct RelayOpen {
     /// How many more relays the stream may pass through. A relay refuses
     /// a stream with 0, and passes it on with one less.
     pub hops: u8,
-    /// How long the sender waits for the answer, in milliseconds. Each
-    /// relay passes on what is left.
-    pub deadline_ms: u64,
 }
 
 /// The answer to a [`RelayOpen`]: the stream is open from here to its end.

@@ -149,7 +149,7 @@ async fn a_relay_whose_path_came_back_is_tried_again() {
 
     // It comes back.
     allow_direct(rp, dp);
-    // R dials D again once its back-off from the failed dial is over.
+    // R dials D again from its next membership round.
     until("r links to d again", async || {
         r.worker.mesh().direct_link(d.worker.id()).await.is_ok()
     })
