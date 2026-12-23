@@ -472,8 +472,8 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
     if liars.len() == 1 {
         // The holder's epoch stands: the lie names the same epoch, not a
         // newer one, and two honest voters confirm it. A slow host may
-        // still end it the ordinary way, by suspicion or by rounds with no
-        // confirm; never by the lie.
+        // still end it the ordinary way, on membership's word that the
+        // holder reaches too few voters; never by the lie.
         let held = holds[0].held();
         let ended = holds[0].ended();
         match held {
@@ -481,7 +481,7 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
             None => assert!(
                 matches!(
                     ended,
-                    Some((t, LostReason::Suspected | LostReason::Unconfirmed)) if t == token
+                    Some((t, LostReason::OutOfReach)) if t == token
                 ),
                 "the epoch ended by the lie: {ended:?}"
             ),
