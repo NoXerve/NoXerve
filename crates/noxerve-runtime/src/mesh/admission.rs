@@ -266,7 +266,21 @@ mod tests {
         .await;
         assert_eq!(mesh.hear(worker_id(&peer), 9 << 32), Ok(()));
         tx.send(join(4)).unwrap();
-        until("the link closes", || older.closed.load(Ordering::Relaxed)).await;
+        // The older start reads the refusal and closes the link, as a refused
+        // peer does: the link ends then, not before.
+        let superseded =
+            |f: &Frame| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Superseded);
+        until("it is refused", || {
+            older.sent.lock().unwrap().iter().any(superseded)
+        })
+        .await;
+        assert!(!older.closed.load(Ordering::Relaxed));
+        drop(tx);
+        let open = |l: &Arc<Link>| l.worker == worker_id(&peer) && l.incarnation() == Some(8 << 32);
+        until("the link ends", || {
+            !mesh.links.lock().unwrap().values().any(open)
+        })
+        .await;
         assert!(older.sent.lock().unwrap().iter().any(|f| matches!(
             f,
             Frame::Refused(r) if r.id == 4

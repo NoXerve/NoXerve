@@ -1176,10 +1176,7 @@ impl Mesh {
                     self.step_links(links::Input::Gone(id));
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();
-                    let gone = self.pool.lock().expect("pool lock").remove(&id);
-                    if let Some(link) = gone {
-                        link.conn.abort();
-                    }
+                    self.end_links_of(id);
                 }
                 view::Output::Event(e) => self.events.emit(e),
                 view::Output::InGroup => {
@@ -1449,19 +1446,19 @@ impl Mesh {
             incarnation: None,
         };
         self.refuse_with(link, refused);
+        // A peer outside the group holds nothing here: the link closes once
+        // the refusal is written, or is cut after a round that takes no frame.
+        let (link, rounds) = (link.clone(), self.leaving.rounds.subscribe());
+        self.driver
+            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
+    /// Refuses a start of the group, which closes the link once it has read it:
+    /// closing it here could lose it unread. Else missed answers or a verdict do.
     fn refuse_with(&self, link: &Arc<Link>, refused: Refused) {
         let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
-        // The refusal goes out first: the link closes once the peer has
-        // it, or once the connection failed and will take nothing. A peer
-        // that takes nothing for a whole round of membership is cut.
-        let link = link.clone();
-        let rounds = self.leaving.rounds.subscribe();
-        self.driver
-            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
     // ----- calls -----------------------------------------------------------
@@ -2209,15 +2206,18 @@ async fn write_loop(
                 piece.into()
             }
         };
-        // A mark behind other frames carries none of its own.
-        // Closing the connection ends the link's reader, and with it the
-        // link: one that takes no frame is not left open.
+        // A mark behind other frames carries none of its own. A link that
+        // takes no frame is aborted, which ends its reader, unless the peer
+        // closed it: the reader takes what came first, a refusal too. On QUIC
+        // a peer's close comes as an I/O error, and what it sent is lost with
+        // the connection: so a start of the group that is refused has the
+        // link closed by itself (`refuse_with`), not by the one refusing.
         if !frame.bytes.is_empty() {
-            if conn.send(frame.bytes).await.is_err() {
-                conn.abort();
-                break;
-            }
-            queues.written.fetch_add(1, Ordering::Relaxed);
+            match conn.send(frame.bytes).await {
+                Ok(()) => queues.written.fetch_add(1, Ordering::Relaxed),
+                Err(LinkError::Closed) => break,
+                Err(_) => break conn.abort(),
+            };
         }
         if let Some(written) = frame.written {
             written();
