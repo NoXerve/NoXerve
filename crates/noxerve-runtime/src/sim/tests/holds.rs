@@ -334,8 +334,14 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
             let mut met = 0;
             for _ in 0..20 {
                 // The direct link: after the breaks before, the worker may
-                // reach two through a relay for a while.
-                let link = one.mesh().direct_link(two).await.unwrap();
+                // reach two through a relay for a while, and dials its
+                // address again only from its next membership round.
+                let link = loop {
+                    match one.mesh().direct_link(two).await {
+                        Ok(link) => break link,
+                        Err(_) => group.world.sleep(millis(10)).await,
+                    }
+                };
                 group.world.break_way(1, 2);
                 // The link hears of it as it sends. Each frame is written or
                 // dropped as the link closes; the next is posted once that is
