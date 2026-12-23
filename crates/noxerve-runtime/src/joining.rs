@@ -908,7 +908,22 @@ async fn next_answer(
             }
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
             Frame::StartGone(gone) => return Ok(Answer::Gone(gone.later)),
-            _ => {}
+            // A hello of another version answers nothing.
+            Frame::Hello(_) => {}
+            // This link carries only answers: what else the peer sends
+            // here, this worker cannot take. The peer hears so, and closes
+            // the link (protocol.md, section 9.7).
+            _ => {
+                let refused = Frame::Refused(wire::Refused {
+                    id: 0,
+                    reason: RefusedReason::NotAnnounced,
+                    message: "this link carries only the answers to what this worker asked".into(),
+                    incarnation: None,
+                });
+                if let Ok(bytes) = wire::encode(&refused) {
+                    let _ = conn.send(bytes).await;
+                }
+            }
         }
     }
 }

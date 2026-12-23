@@ -5,6 +5,7 @@ use super::*;
 impl Mesh {
     /// Answers the `join` with this id that came on `link`.
     pub(super) fn answer(self: &Arc<Self>, link: &Arc<Link>, id: u64) {
+        self.asked_on(link);
         let (mesh, link) = (self.clone(), link.clone());
         self.driver.spawn(async move {
             match mesh.answer_join(&link, id).await {

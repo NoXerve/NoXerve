@@ -140,6 +140,23 @@ impl Mesh {
         }
     }
 
+    /// The worker at the other end of `link` asks on it, to join or to watch
+    /// a start, and reads nothing but the answers there: the link serves the
+    /// worker no more, nor again once a later link that took its place
+    /// closes.
+    pub(super) fn asked_on(&self, link: &Arc<Link>) {
+        self.unpool(link, false);
+        for other in self.links.lock().expect("links lock").values() {
+            let mut displaced = other.displaced.lock().expect("displaced lock");
+            if displaced
+                .as_ref()
+                .is_some_and(|(l, _)| l.as_ptr() == Arc::as_ptr(link))
+            {
+                *displaced = None;
+            }
+        }
+    }
+
     /// A worker asks on `link` to hear once `watch.start` leaves this
     /// worker's view.
     pub(super) fn watch_start(self: &Arc<Self>, link: &Arc<Link>, watch: wire::WatchStart) {
@@ -147,9 +164,7 @@ impl Mesh {
             let why = "it is not of this worker's group".to_string();
             return self.refuse(link, watch.id, RefusedReason::Denied, why);
         }
-        // A link that carries a watch serves no other purpose, as the asker
-        // reads no other frame on it.
-        self.unpool(link, false);
+        self.asked_on(link);
         // The start watched is this one, which runs.
         if watch.start.worker == self.me && watch.start.incarnation == self.incarnation {
             let why = "this worker is that start, and runs".to_string();

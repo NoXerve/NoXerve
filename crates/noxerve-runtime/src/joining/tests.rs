@@ -236,3 +236,51 @@ async fn only_an_admitted_worker_can_say_that_a_start_left() {
     let answer = next_answer(&config, &admitted, &mut None).await;
     assert!(matches!(answer, Ok(Answer::Gone(Some(l))) if l == 9 << 32));
 }
+
+/// A frame that is no answer, sent on a link this worker asked on, is
+/// refused, so that the peer closes the link and sends it elsewhere: here,
+/// a hold's, before the answer to a watch.
+#[tokio::test]
+async fn a_frame_that_is_no_answer_is_refused() {
+    let key = Arc::new(PeerKey::generate().unwrap());
+    let config = Config {
+        driver: Driver::os(key.clone()),
+        hello: hello(1 << 32),
+        peer: key.peer_id(),
+        admit: Arc::new(|_| Decision::Allow),
+        secret: None,
+        credentials: None,
+        founding: Founding::Fail,
+        addrs: Vec::new(),
+        founder: Default::default(),
+        draw: 0,
+        starts: Arc::new(KnownStarts::default()),
+    };
+    let hold = Frame::Hold(wire::HoldFrame {
+        name: "lock".into(),
+        key: None,
+        message: wire::HoldMessage::Voters(vec![7]),
+    });
+    let gone = Frame::StartGone(wire::StartGone {
+        id: 1,
+        start: Start {
+            worker: 7,
+            incarnation: 2 << 32,
+        },
+        later: Some(9 << 32),
+    });
+    let frames = [Frame::Hello(hello(3 << 32)), hold, gone];
+    let conn = Fed {
+        peer: PeerKey::generate().unwrap().peer_id(),
+        incoming: Mutex::new(frames.iter().map(|f| wire::encode(f).unwrap()).collect()),
+        sent: Mutex::default(),
+        closed: AtomicBool::new(false),
+    };
+
+    let answer = next_answer(&config, &conn, &mut None).await;
+    assert!(matches!(answer, Ok(Answer::Gone(Some(l))) if l == 9 << 32));
+    let sent = conn.sent.lock().unwrap();
+    let refused =
+        |f: &Frame| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::NotAnnounced);
+    assert_eq!(sent.iter().filter(|f| refused(f)).count(), 1, "{sent:?}");
+}

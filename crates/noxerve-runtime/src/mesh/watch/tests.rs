@@ -51,6 +51,23 @@ fn watch(id: u64, worker: WorkerId, incarnation: u64) -> Bytes {
     wire::encode(&Frame::WatchStart(wire::WatchStart { id, start })).unwrap()
 }
 
+/// A frame that a worker reads on any link of a member, and that asks for
+/// nothing: gossip with no news.
+fn gossip() -> Bytes {
+    let gossip = Message::Gossip {
+        heartbeat: 0,
+        gossip: Vec::new(),
+    };
+    wire::encode(&Frame::Membership(gossip)).unwrap()
+}
+
+/// The frames that the link `id` of `mesh` has read.
+fn read_on(mesh: &Arc<Mesh>, id: Option<u64>) -> u64 {
+    let links = mesh.links.lock().unwrap();
+    let link = links.values().find(|l| Some(l.id) == id);
+    link.map_or(0, |l| l.queues.read.load(Ordering::Relaxed))
+}
+
 /// The answers to watches sent on a link: their ids, and the later starts.
 fn gone(sent: &Mutex<Vec<Frame>>) -> Vec<(u64, Option<u64>)> {
     let sent = sent.lock().unwrap();
@@ -317,14 +334,12 @@ async fn a_link_that_closes_gives_back_the_place_it_took_at_hello() {
     })
     .await;
     // The peer writes on the first link after that: it leads somewhere.
-    let read = || {
-        let links = mesh.links.lock().unwrap();
-        let first = links.values().find(|l| Some(l.id) == first);
-        first.map_or(0, |l| l.queues.read.load(Ordering::Relaxed))
-    };
-    let before = read();
-    old_tx.send(watch(1, worker, 1)).unwrap();
-    until("the first link has read it", || read() > before).await;
+    let before = read_on(&mesh, first);
+    old_tx.send(gossip()).unwrap();
+    until("the first link has read it", || {
+        read_on(&mesh, first) > before
+    })
+    .await;
     drop(new_tx);
     until("the first link serves the worker again", || {
         serving() == first
@@ -352,6 +367,54 @@ async fn a_link_that_closes_gives_no_place_back_to_a_silent_link() {
     })
     .await;
     drop(new_tx);
+    until("no link serves the worker", || serving().is_none()).await;
+    mesh.leave().await;
+}
+
+/// A link that carries a watch is not given the place back once a later
+/// link of the same start that took it closes: the asker reads nothing else
+/// on it, so it would take frames for the worker that nobody reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_carries_a_watch_gets_no_place_back() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let worker = worker_id(&peer);
+    let serving = || mesh.pool.lock().unwrap().get(&worker).map(|l| l.id);
+    let (_watching, watching_tx) = link_from(&mesh, peer, 1);
+    until("the first link serves the worker", || serving().is_some()).await;
+    let first = serving();
+    let (_new, new_tx) = link_from(&mesh, peer, 1);
+    until("the new link serves the worker", || {
+        serving().is_some_and(|id| Some(id) != first)
+    })
+    .await;
+    // The first link carries a watch, which the peer writes after the new
+    // link took its place.
+    let before = read_on(&mesh, first);
+    watching_tx.send(watch(1, worker, 1)).unwrap();
+    until("the first link has read it", || {
+        read_on(&mesh, first) > before
+    })
+    .await;
+    drop(new_tx);
+    until("no link serves the worker", || serving().is_none()).await;
+    mesh.leave().await;
+}
+
+/// A link that asks to join serves its worker no more: the asker reads
+/// only the answers there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_asks_to_join_serves_its_worker_no_more() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let worker = worker_id(&peer);
+    let serving = || mesh.pool.lock().unwrap().get(&worker).map(|l| l.id);
+    let (_link, tx) = link_from(&mesh, peer, 1);
+    until("the link serves the worker", || serving().is_some()).await;
+    let join = wire::encode(&Frame::Join(wire::Join { id: 1 })).unwrap();
+    tx.send(join).unwrap();
     until("no link serves the worker", || serving().is_none()).await;
     mesh.leave().await;
 }
