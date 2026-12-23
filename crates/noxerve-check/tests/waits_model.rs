@@ -55,6 +55,7 @@ const SEEN: &str = "no voter keeps an epoch for a candidate that does not reach 
 const BETTER: &str = "a voter's naming moves from a member that still waits there only to a better-ranked one, within an epoch";
 const WAITING: &str =
     "a candidate waits at a voter only while the voter keeps its pre-vote or told it otherwise";
+const MADE_WAY: &str = "a candidate waits for the word of a voter where it made way only while the voter keeps its pre-vote or that word is on its way";
 const TOLD: &str = "a waiter that ranks before a voter's holder heard last that it holds there";
 const UNRELEASED: &str =
     "a voter counts out of reach on a report only until the candidate hears from it otherwise";
@@ -833,7 +834,12 @@ fn missed_without_a_path() -> WaitsModel {
 ///   candidate waits there for nothing;
 /// - `drops-any-pre-vote-on-a-close`: the voter takes in the close of a
 ///   link after a pre-vote that came on the next one, drops that one, and
-///   the candidate waits there for nothing.
+///   the candidate waits there for nothing;
+/// - `releases-kept-where-made-way`: with 10 and 20 linked to every
+///   voter, 20 makes way at a voter that names 10, keeps the epoch it
+///   asked for as 10 holds elsewhere, and releases it on telling 10 that
+///   it is back also at that voter, which ends the pre-vote that waits
+///   there for 20's turn.
 ///
 /// Two plants of the same kind are for the bus and their unit tests alone:
 /// `keeps-a-behind-waiter-silent` needs a voter whose state version moves,
@@ -886,6 +892,7 @@ fn a_planted_bug_is_found() {
         "names-past-a-holder-alive-again" => (revived(), NAMING),
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),
+        "releases-kept-where-made-way" => (WaitsModel::pattern(0b0_0011_1111), MADE_WAY),
         other => panic!("no model finds {other}"),
     };
     // Depth first, for three minutes or 60 million states: a search
