@@ -341,6 +341,7 @@ impl Task {
                     let (admitted, by) = self.admitted.remove(&at).expect("the answer");
                     self.entered(mesh, at, admitted, by);
                 }
+                join::Output::Waits(_) => {}
                 join::Output::Found => {
                     self.stop();
                     mesh.relist(None);

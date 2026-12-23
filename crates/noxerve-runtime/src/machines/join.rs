@@ -104,6 +104,10 @@ pub(crate) enum Input {
     Gone(u64),
     /// The worker cannot go on with its start.
     Stopped,
+    /// The program has this worker, set to found, start a group whatever
+    /// its founding waits on.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Force,
     /// The start that admitted this worker is gone, and this worker is not
     /// in the group yet: nobody gives it the group's list. It joins again,
     /// as the same start, through the same addresses, and goes on telling
@@ -137,6 +141,9 @@ pub(crate) enum Output {
     /// The join is over: nobody can admit this worker. Why, for each
     /// address.
     Unreachable(Vec<(usize, String)>),
+    /// The founding of this worker waits on this start, or on none any
+    /// more: the program may force it ([`Input::Force`]).
+    Waits(Option<Start>),
 }
 
 /// Where the join stands with one address.
@@ -204,6 +211,11 @@ pub(crate) struct Join {
     refused: Option<usize>,
     started: bool,
     end: Option<End>,
+    /// The smaller start, set to found, that this one gives way to: it
+    /// does not found while that start may.
+    yields: Option<Start>,
+    /// What this worker told the program its founding waits on.
+    waits: Option<Start>,
 }
 
 /// How a join ended.
@@ -277,6 +289,8 @@ impl Join {
             refused: None,
             started: false,
             end: None,
+            yields: None,
+            waits: None,
         }
     }
 
@@ -486,6 +500,9 @@ impl Join {
         let (set, closed) = closure(me, known);
         #[cfg(test)]
         let closed = self.config.rule.closed(closed, me, known);
+        if self.config.founding == Founding::Found {
+            return self.found(&set, closed, known, out);
+        }
         if !closed {
             return;
         }
@@ -493,15 +510,7 @@ impl Join {
             .iter()
             .filter(|&&s| s != me && known.get(&s).is_some_and(|r| r.founds));
         match self.config.founding {
-            // Of two founders that depend on each other, the smaller
-            // founds; one that depends on another in one direction alone
-            // waits for it.
-            Founding::Found => {
-                if founders.all(|&f| me < f && closure(f, known).0.contains(&me)) {
-                    self.end = Some(End::InGroup);
-                    out.push(Output::Found);
-                }
-            }
+            Founding::Found => {}
             Founding::Fail => {
                 if founders.next().is_none() {
                     self.end = Some(End::Failed);
@@ -512,6 +521,91 @@ impl Join {
                 }
             }
             Founding::Wait => {}
+        }
+    }
+
+    /// A worker set to found gives way to the smallest start of its set
+    /// that says it founds, if that start is smaller than its own, and
+    /// from then on says itself that it does not found: others may have
+    /// founded by that word, so it never takes it back, and it founds only
+    /// if the program forces it. A start no later start of its worker
+    /// passes, as far as this worker knows, is counted; its own earlier
+    /// ones are not. It founds once its set is closed, it gives way to
+    /// nobody, and no other start of the set says it founds. A start gives
+    /// way only to a smaller one, in the order of worker id, then
+    /// incarnation: no start gives way to itself through others, and the
+    /// smallest of a set gives way to none.
+    fn found(
+        &mut self,
+        set: &BTreeSet<Start>,
+        closed: bool,
+        known: &Reports,
+        out: &mut Vec<Output>,
+    ) {
+        let me = self.config.me;
+        let passed = |y: &Start| {
+            known
+                .keys()
+                .any(|s| s.worker == y.worker && s.incarnation > y.incarnation)
+        };
+        let others: BTreeSet<Start> = set
+            .iter()
+            .filter(|&s| s.worker != me.worker && !passed(s))
+            .filter(|s| known.get(s).is_some_and(|r| r.founds))
+            .copied()
+            .collect();
+        #[cfg(test)]
+        let rule = self.config.rule;
+        #[cfg(test)]
+        if rule == model::Rule::Eager {
+            // Planted: the rule before, by which of two founders that
+            // depend on each other the smaller founds, and one that
+            // depends on another in one direction alone waits for it.
+            if closed
+                && others
+                    .iter()
+                    .all(|&f| me < f && closure(f, known).0.contains(&me))
+            {
+                self.end = Some(End::InGroup);
+                out.push(Output::Found);
+            }
+            return;
+        }
+        if self.yields.is_none() {
+            let to = others.first().copied().filter(|&s| s < me);
+            #[cfg(test)]
+            let to = match rule {
+                model::Rule::Either => others.first().copied(),
+                _ => to,
+            };
+            self.yields = to;
+        }
+        if closed && self.yields.is_none() && others.is_empty() {
+            self.end = Some(End::InGroup);
+            out.push(Output::Found);
+            return;
+        }
+        let founds = self.yields.is_none();
+        #[cfg(test)]
+        let founds = founds || rule == model::Rule::Loud;
+        if founds != self.report.founds {
+            self.report.founds = founds;
+            self.report.number += 1;
+        }
+        let open = || {
+            set.iter()
+                .copied()
+                .find(|s| known.get(s).is_none_or(|r| r.on.is_none()) && *s != me)
+        };
+        let waits = self
+            .yields
+            .or_else(|| others.first().copied())
+            .or_else(open);
+        #[cfg(test)]
+        let waits = waits.filter(|_| rule != model::Rule::Untold);
+        if waits != self.waits {
+            self.waits = waits;
+            out.push(Output::Waits(waits));
         }
     }
 
@@ -620,6 +714,10 @@ impl Machine for Join {
                 self.raise(at, incarnation, out);
             }
             Input::Stopped => self.end = Some(End::Failed),
+            Input::Force if self.config.founding == Founding::Found => {
+                self.end = Some(End::InGroup);
+                out.push(Output::Found);
+            }
             Input::Joining { at, from, reports } if self.awaits(at) => {
                 let a = &mut self.addresses[at];
                 let mut known = match std::mem::replace(&mut a.at, At::Asked) {
@@ -661,6 +759,7 @@ impl Machine for Join {
             | Input::Joining { .. }
             | Input::Unanswered(..)
             | Input::Late(_)
+            | Input::Force
             | Input::Again(_) => {}
         }
         // An admission counts once no request made before a raise waits.

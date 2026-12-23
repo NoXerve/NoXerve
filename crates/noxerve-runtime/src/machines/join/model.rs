@@ -73,6 +73,17 @@ pub(crate) enum Rule {
     /// Planted: a joining start that a watch names an earlier start of its
     /// own with the same count takes no later one.
     Untaught,
+    /// Planted: the founding rule before giving way: of two founders that
+    /// depend on each other, the smaller founds, by what each knows.
+    Eager,
+    /// Planted: a founder that gives way says still that it founds.
+    Loud,
+    /// Planted: a founder gives way to the smallest other start that says
+    /// it founds, smaller than its own or not.
+    Either,
+    /// Planted: a founder does not tell the program what its founding
+    /// waits on.
+    Untold,
 }
 
 impl Rule {
@@ -89,7 +100,11 @@ impl Rule {
             | Rule::Deaf
             | Rule::NoRewatch
             | Rule::NoSuccessor
-            | Rule::Untaught => closed,
+            | Rule::Untaught
+            | Rule::Eager
+            | Rule::Loud
+            | Rule::Either
+            | Rule::Untold => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -167,6 +182,8 @@ struct Setting {
     /// The watches of workers in limbo that end without a word: the word
     /// is lost, or the link closes.
     losses: u32,
+    /// The crashes of joining workers that stay down.
+    downs: u32,
 }
 
 /// One worker of the composite.
@@ -185,6 +202,8 @@ enum Worker {
     Down,
     /// A member that crashed, and will start again.
     Fallen,
+    /// It crashed, and stays down.
+    Dead,
 }
 
 /// The link of a worker that asks to one it asks.
@@ -244,6 +263,7 @@ struct World {
     /// asked: whether it is under way, or ended without a word.
     watches: BTreeMap<(usize, usize), bool>,
     losses: u32,
+    downs: u32,
 }
 
 /// One event of the composite.
@@ -277,6 +297,12 @@ enum Event {
     Rise(usize),
     /// The request of the first worker to the second is late.
     Late(usize, usize),
+    /// A joining worker crashes, and stays down.
+    Dies(usize),
+    /// The program forces the founding of a worker set to found, which
+    /// told it what that founding waits on, once nothing else happens and
+    /// a worker is down for good.
+    Force(usize),
 }
 
 impl Setting {
@@ -341,6 +367,7 @@ impl Setting {
             learned: BTreeMap::new(),
             watches: BTreeMap::new(),
             losses: self.losses,
+            downs: self.downs,
         };
         for i in 0..n {
             if self.founding[i].is_some() {
@@ -355,7 +382,7 @@ impl World {
     fn is_up(&self, i: usize) -> bool {
         !matches!(
             self.workers[i],
-            Worker::Failed | Worker::Down | Worker::Fallen
+            Worker::Failed | Worker::Down | Worker::Fallen | Worker::Dead
         )
     }
 
@@ -541,6 +568,7 @@ impl World {
                         return Ok(());
                     }
                 }
+                Output::Waits(_) => {}
                 Output::Refused(_) | Output::Unreachable(_) => {
                     self.in_hand(i, "fails")?;
                     self.unawaited(i, "fails")?;
@@ -610,7 +638,14 @@ impl World {
         }
         for (i, w) in self.workers.iter().enumerate() {
             match w {
-                Worker::Joining(_) if self.crashes > 0 => events.push(Event::Crash(i)),
+                Worker::Joining(_) => {
+                    if self.crashes > 0 {
+                        events.push(Event::Crash(i));
+                    }
+                    if self.downs > 0 {
+                        events.push(Event::Dies(i));
+                    }
+                }
                 // Once the worker that admitted it answers its gossip with
                 // the group's list; once it knows that start is gone, it
                 // joins again.
@@ -631,6 +666,7 @@ impl World {
                 _ => {}
             }
         }
+        self.forcings(s, &mut events);
         events
     }
 
@@ -700,6 +736,14 @@ impl World {
                 self.lates -= 1;
                 self.input(s, i, Input::Late(s.place(i, j)))
             }
+            Event::Dies(i) => {
+                self.downs -= 1;
+                self.held.retain(|&(w, _), _| w != i);
+                self.workers[i] = Worker::Dead;
+                self.close(i);
+                Ok(())
+            }
+            Event::Force(i) => self.input(s, i, Input::Force),
             Event::Link(i, j) => {
                 let at = s.place(i, j);
                 let up = s.can_reach(i, j) && self.is_up(j);
@@ -846,6 +890,22 @@ fn sweep(
     rule: Rule,
     once: bool,
 ) -> Swept {
+    let settings = sweep_settings(founding, most, cut, (crashes, raises), rule, once);
+    let label = format!(
+        "{founding:?}, up to {most} addresses, cut {cut}, {crashes} crashes, {raises} raises, {rule:?}"
+    );
+    run(&settings, &label)
+}
+
+/// The settings [`sweep`] explores.
+fn sweep_settings(
+    founding: &[Option<Founding>],
+    most: usize,
+    cut: bool,
+    (crashes, raises): (u32, u32),
+    rule: Rule,
+    once: bool,
+) -> Vec<Setting> {
     let mut settings = Vec::new();
     for addresses in graphs(founding, most) {
         if once && !is_canonical(&addresses, founding) {
@@ -872,14 +932,13 @@ fn sweep(
             amnesia: false,
             frames: false,
             losses: 0,
+            downs: 0,
         }));
     }
-    let label = format!(
-        "{founding:?}, up to {most} addresses, cut {cut}, {crashes} crashes, {raises} raises, {rule:?}"
-    );
-    run(&settings, &label)
+    settings
 }
 
+mod found;
 mod raised;
 mod random;
 mod rejoin;

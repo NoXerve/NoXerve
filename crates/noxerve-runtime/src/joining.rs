@@ -598,6 +598,7 @@ impl Task {
                     self.ended(Some((self.config.addrs[at].clone(), admitted)), from);
                 }
                 join::Output::Found => self.ended(None, None),
+                join::Output::Waits(_) => {}
                 join::Output::Refused(at) => {
                     let refused = self.refusals.remove(&at).expect("the refusal");
                     self.end(Err(WorkerError::Join(JoinError::Refused {
