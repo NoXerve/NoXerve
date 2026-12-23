@@ -299,10 +299,45 @@ async fn a_link_opened_again_by_the_same_start_serves_it_at_once() {
 }
 
 /// A link that took the place of another of the same start at hello, and
-/// then closes, gives the place back: the old link serves the worker again,
-/// and no new one has to be opened.
+/// then closes, gives the place back to that one if the peer has written on
+/// it since: the old link serves the worker again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_closes_gives_back_the_place_it_took_at_hello() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    membership(&mesh, Vec::new());
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let worker = worker_id(&peer);
+    let serving = || mesh.pool.lock().unwrap().get(&worker).map(|l| l.id);
+    let (_old, old_tx) = link_from(&mesh, peer, 1);
+    until("the first link serves the worker", || serving().is_some()).await;
+    let first = serving();
+    let (_new, new_tx) = link_from(&mesh, peer, 1);
+    until("the new link serves the worker", || {
+        serving().is_some_and(|id| Some(id) != first)
+    })
+    .await;
+    // The peer writes on the first link after that: it leads somewhere.
+    let read = || {
+        let links = mesh.links.lock().unwrap();
+        let first = links.values().find(|l| Some(l.id) == first);
+        first.map_or(0, |l| l.queues.read.load(Ordering::Relaxed))
+    };
+    let before = read();
+    old_tx.send(watch(1, worker, 1)).unwrap();
+    until("the first link has read it", || read() > before).await;
+    drop(new_tx);
+    until("the first link serves the worker again", || {
+        serving() == first
+    })
+    .await;
+    mesh.leave().await;
+}
+
+/// The same, but the peer writes nothing on the old link after the new one
+/// took its place: it may be half open, which is why the worker opened
+/// another, so it does not serve the worker again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_closes_gives_no_place_back_to_a_silent_link() {
     let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
     membership(&mesh, Vec::new());
     let peer = PeerKey::generate().unwrap().peer_id();
@@ -317,9 +352,6 @@ async fn a_link_that_closes_gives_back_the_place_it_took_at_hello() {
     })
     .await;
     drop(new_tx);
-    until("the first link serves the worker again", || {
-        serving() == first
-    })
-    .await;
+    until("no link serves the worker", || serving().is_none()).await;
     mesh.leave().await;
 }

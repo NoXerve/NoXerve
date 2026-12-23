@@ -113,7 +113,7 @@ impl Mesh {
         let serving = pool.get(&link.worker).filter(|l| {
             !Arc::ptr_eq(l, link) && !l.is_closed() && l.incarnation() == link.incarnation()
         });
-        let serving = serving.map(Arc::downgrade);
+        let serving = serving.map(|l| (Arc::downgrade(l), l.queues.read.load(Ordering::Relaxed)));
         drop(pool);
         *link.displaced.lock().expect("displaced lock") = serving;
         self.pool_member(link);
@@ -121,11 +121,16 @@ impl Mesh {
 
     /// Takes `link` out of the pool, if it serves its worker there: the link
     /// it took the place of at hello, if still open, serves the worker again.
-    pub(super) fn unpool(&self, link: &Arc<Link>) {
+    /// Once `link` has closed, only if the peer has written on that one
+    /// since: the worker may have opened `link` because that one was half
+    /// open, and a link that is open here may lead nowhere.
+    pub(super) fn unpool(&self, link: &Arc<Link>, closed: bool) {
         let displaced = link.displaced.lock().expect("displaced lock").take();
+        let heard = |l: &Arc<Link>, read| !closed || l.queues.read.load(Ordering::Relaxed) > read;
         let displaced = displaced
-            .and_then(|l| l.upgrade())
-            .filter(|l| !l.is_closed());
+            .and_then(|(l, read)| l.upgrade().map(|l| (l, read)))
+            .filter(|(l, read)| !l.is_closed() && heard(l, *read))
+            .map(|(l, _)| l);
         let mut pool = self.pool.lock().expect("pool lock");
         if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
             match displaced {
@@ -144,7 +149,7 @@ impl Mesh {
         }
         // A link that carries a watch serves no other purpose, as the asker
         // reads no other frame on it.
-        self.unpool(link);
+        self.unpool(link, false);
         // The start watched is this one, which runs.
         if watch.start.worker == self.me && watch.start.incarnation == self.incarnation {
             let why = "this worker is that start, and runs".to_string();

@@ -966,6 +966,7 @@ impl Mesh {
         let reader = link.clone();
         self.driver.spawn(async move {
             while let Ok(Some(bytes)) = reader.conn.recv().await {
+                reader.queues.read.fetch_add(1, Ordering::Relaxed);
                 let Some(m) = mesh.upgrade() else {
                     break;
                 };
@@ -992,7 +993,7 @@ impl Mesh {
     /// A link closed: forget it, and everything it lent or borrowed.
     fn closed(self: &Arc<Self>, link: &Arc<Link>) {
         self.links.lock().expect("links lock").remove(&link.id);
-        self.unpool(link);
+        self.unpool(link, true);
         link.shut();
         link.held.close();
         self.drop_watches(link.id);
@@ -1817,8 +1818,8 @@ pub(crate) struct Link {
     admitted: AtomicBool,
     member: AtomicBool,
     /// The open link of the same start that this one took the place of at
-    /// hello, which takes it back if this one only carries a watch.
-    displaced: Mutex<Option<Weak<Link>>>,
+    /// hello, and the frames it had read by then (`Mesh::unpool`).
+    displaced: Mutex<Option<(Weak<Link>, u64)>>,
     out: mpsc::UnboundedSender<Outgoing>,
     /// Large items, sent a frame at a time whenever `out` is empty.
     bulk: mpsc::UnboundedSender<Bulk>,
@@ -2122,6 +2123,8 @@ pub(crate) struct Queues {
     pub(crate) bulk: AtomicUsize,
     /// Frames the connection has taken, of both queues.
     pub(crate) written: AtomicU64,
+    /// Frames read from the connection.
+    pub(crate) read: AtomicU64,
 }
 
 /// One large item on a link's bulk queue, as frames.
