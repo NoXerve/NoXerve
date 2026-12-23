@@ -7,6 +7,7 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes, stream limits), the parameters of a relayed link's end-to-end session (ALPN, stream header, chunk size), the Unix-socket handshake byte by byte with fixed keys and challenges and what it exports, a message 2 under a key of small order that a verifier must refuse, link addresses |
 | [`datatype.json`](datatype.json) | section 5 | NoxDataType payloads: every kind, nested and repeated callables, map key order, float widths; decoding of non-canonical and invalid inputs; dangling callable indices |
 | [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
+| [`relays.json`](relays.json) | section 9.8 | the order of candidate relays: for the first relay and for the last, with and without `via-dialled`, with a relay that answered it has no path, and with a list that names members outside the view |
 | [`draw.json`](draw.json) | sections 6.9 and 6.10 | draw keys from placement seeds; draws at a call's request id, a worker's loop and a broadcast message, with every label, as values and as indices for `n` from 2 to 16; the two-choices candidates of several attempts of one call |
 | [`select.json`](select.json) | sections 6.11 and 6.12 | the hierarchy of a declared and of a measured cost table (a pair given twice, a missing pair, an unlisted node): distances, balls with their heights, and `cover(k)`; selections by `N(n)`, exact shares and sampled shares, at the root, around a node at a radius or at `cover(k)`, and at a key's home, in the global and the local order; sampled decisions with `h`, `h_p` and `L(h_p)`; the sizes of exact shares |
 | [`fencing.json`](fencing.json) | section 7 | tag order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
@@ -32,6 +33,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `net.json` | `crates/noxerve-net/tests/vectors.rs` |
 | `datatype.json` | `crates/noxerve-datatype/tests/vectors.rs` |
 | `placement.json` | `crates/noxerve-placement/tests/vectors.rs` |
+| `relays.json` | `crates/noxerve-placement/tests/relay_vectors.rs` |
 | `draw.json` | `crates/noxerve-placement/tests/draw_vectors.rs` |
 | `select.json` | `crates/noxerve-placement/tests/select_vectors.rs` |
 | `fencing.json` | `crates/noxerve-replication/tests/fencing_vectors.rs` |

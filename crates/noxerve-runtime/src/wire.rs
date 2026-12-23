@@ -1566,6 +1566,10 @@ pub(crate) const META_PEER: &str = "peer";
 /// a worker, at most three, by worker id in decimal, separated by spaces:
 /// the relays others try first when they cannot link to it.
 pub(crate) const META_VIA: &str = "via";
+/// The membership metadata key a worker sets to `1` when it dialled every
+/// direct link it holds: it accepted none, so only the members it dialled,
+/// which its `via` lists as many as fit, can reach it.
+pub(crate) const META_VIA_DIALLED: &str = "via-dialled";
 
 /// A metadata map for membership: the service, the package digest, the
 /// other addresses and the detail.
