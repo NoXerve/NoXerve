@@ -63,8 +63,10 @@ pub use relay::{
 };
 
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
-/// versions refuse each other before any other frame: raise it with every
-/// change of a frame's fields, or of what an answer lets its receiver do.
+/// versions refuse each other before any other frame: raise it once for a
+/// release that changes a frame's fields, or what an answer lets its
+/// receiver do, since the release before; builds between two releases
+/// share it (docs/protocol.md).
 pub const VERSION: u32 = 11;
 
 /// The request name that lists a worker's functions.

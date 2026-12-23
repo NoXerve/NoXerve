@@ -1,6 +1,6 @@
 # NoXerve protocol, version 0 (draft)
 
-Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, and section 14, caller credentials, are version 0 and provisional: they describe the reference implementation and will change. Version 0 is the version of this document, the protocol as specified; the **envelope version** in a hello (section 9.1) is a separate number, which rises with every change that two builds of section 9 must not mix, also while the document stays at version 0. Sections marked "to be specified" are reserved.
+Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, and section 14, caller credentials, are version 0 and provisional: they describe the reference implementation and will change. Version 0 is the version of this document, the protocol as specified; the **envelope version** in a hello (section 9.1) is a separate number, which rises once for each release whose section 9 differs from the release before, also while the document stays at version 0. Builds between two releases can share a number and still differ: only released builds are meant to meet. Sections marked "to be specified" are reserved.
 
 ## 1. Introduction
 
