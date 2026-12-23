@@ -73,7 +73,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
-use crate::unix::{HANDSHAKE_TIMEOUT, handshake_connecting, listen_authenticated};
+use crate::unix::{HANDSHAKE_TIMEOUT, Shaken, handshake_connecting, listen_authenticated};
 use crate::{
     Admission, AdmitAll, Connection, DEFAULT_MAX_FRAME_SIZE, Link, LinkAddr, LinkError,
     LinkProperties, Listener, PeerId, PeerKey, SharedAdmission,
@@ -195,9 +195,9 @@ impl Link for ShmLink {
             HEADER,
             self.key.clone(),
             self.admission.clone(),
-            move |stream, peer| async move {
+            move |stream, shaken| async move {
                 let conn: Box<dyn Connection> =
-                    Box::new(setup_accepting(stream, peer, ring_size, max_frame_size).await?);
+                    Box::new(setup_accepting(stream, shaken, ring_size, max_frame_size).await?);
                 Ok(conn)
             },
         )
@@ -211,7 +211,7 @@ impl Link for ShmLink {
         let path = self.path_of(addr)?;
         let attempt = async {
             let mut stream = UnixStream::connect(path).await?;
-            let peer = handshake_connecting(
+            let shaken = handshake_connecting(
                 &mut stream,
                 HEADER,
                 &self.key,
@@ -219,7 +219,7 @@ impl Link for ShmLink {
                 &*self.admission,
             )
             .await?;
-            setup_connecting(stream, peer, self.ring_size, self.max_frame_size()).await
+            setup_connecting(stream, shaken, self.ring_size, self.max_frame_size()).await
         };
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
             Ok(result) => Ok(Box::new(result?)),
@@ -231,7 +231,7 @@ impl Link for ShmLink {
 /// The accepting side's setup, after `handshake_accepting`.
 async fn setup_accepting(
     mut stream: UnixStream,
-    peer: PeerId,
+    shaken: Shaken,
     ring_size: usize,
     max_frame_size: usize,
 ) -> Result<ShmConnection, LinkError> {
@@ -261,13 +261,20 @@ async fn setup_accepting(
     }
     // Now the peer alone holds its end, so its death closes it.
     drop((file, their_space_bell));
-    ShmConnection::new(peer, producer, consumer, stream, space_bell, max_frame_size)
+    ShmConnection::new(
+        shaken,
+        producer,
+        consumer,
+        stream,
+        space_bell,
+        max_frame_size,
+    )
 }
 
 /// The connecting side's setup, after `handshake_connecting`.
 async fn setup_connecting(
     mut stream: UnixStream,
-    peer: PeerId,
+    shaken: Shaken,
     ring_size: usize,
     max_frame_size: usize,
 ) -> Result<ShmConnection, LinkError> {
@@ -290,7 +297,14 @@ async fn setup_connecting(
     os::check_file(&file, region::region_len(capacities))?;
     let (producer, consumer) = region::open(&file, capacities)?;
     stream.write_u8(READY).await?;
-    ShmConnection::new(peer, producer, consumer, stream, space_bell, max_frame_size)
+    ShmConnection::new(
+        shaken,
+        producer,
+        consumer,
+        stream,
+        space_bell,
+        max_frame_size,
+    )
 }
 
 /// The sending half: the ring this side produces into.
@@ -307,7 +321,7 @@ struct Receiving {
 
 /// An authenticated shared-memory connection.
 struct ShmConnection {
-    peer: PeerId,
+    shaken: Shaken,
     max_frame_size: usize,
     sending: Mutex<Sending>,
     receiving: Mutex<Receiving>,
@@ -321,7 +335,7 @@ struct ShmConnection {
 
 impl ShmConnection {
     fn new(
-        peer: PeerId,
+        shaken: Shaken,
         producer: Producer,
         consumer: Consumer,
         frame_bell: UnixStream,
@@ -331,7 +345,7 @@ impl ShmConnection {
         debug_assert!(max_frame_size + FRAME_HEADER <= producer.capacity());
         space_bell.set_nonblocking(true)?;
         Ok(ShmConnection {
-            peer,
+            shaken,
             max_frame_size,
             sending: Mutex::new(Sending {
                 producer,
@@ -350,7 +364,7 @@ impl ShmConnection {
 #[async_trait]
 impl Connection for ShmConnection {
     fn peer_id(&self) -> PeerId {
-        self.peer
+        self.shaken.peer
     }
 
     async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
@@ -437,6 +451,10 @@ impl Connection for ShmConnection {
     fn abort(&self) {
         let _ = rustix::net::shutdown(&self.space_bell, rustix::net::Shutdown::Both);
         let _ = rustix::net::shutdown(&self.frame_bell, rustix::net::Shutdown::Both);
+    }
+
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok(self.shaken.export(label))
     }
 }
 

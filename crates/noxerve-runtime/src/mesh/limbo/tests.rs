@@ -36,6 +36,7 @@ fn in_limbo(mesh: &Arc<Mesh>, admitter: wire::Start) -> Task {
         ),
         peer: mesh.key.peer_id(),
         admit: Arc::new(|_| Decision::Allow),
+        secret: None,
         credentials: None,
         founding: Founding::Wait,
         addrs: addrs.clone(),

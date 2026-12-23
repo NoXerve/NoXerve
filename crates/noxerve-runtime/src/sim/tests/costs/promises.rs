@@ -41,7 +41,6 @@ const ORDER: &str = "once a holder is lost, the voters grant the hold to the wai
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
-const DRAWS: &str = "draws of the next and a voter competing; attempts are measured, not bounded; until the nightly states these rows over seeds";
 const RECORDS: &str =
     "each change of an effect record reads its slot first, then writes it with a compare-and-set";
 
@@ -83,7 +82,9 @@ const PROMISES: &[Promise] = &[
     // This one holds or breaks by the draws of the seeds: after a power loss
     // the hold may pass through several holders while the waiting workers
     // ask again and again (docs/benchmarks.md, "Replacing a lost holder").
-    (POWER, "asked after/frames", CONSTANT, "the same", Some(DRAWS)),
+    // It holds on these draws; when they break it, it is a known excess
+    // again, until the nightly run states these rows over seeds.
+    (POWER, "asked after/frames", CONSTANT, "the same", None),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),

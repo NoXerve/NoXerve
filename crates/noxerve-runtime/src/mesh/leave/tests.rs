@@ -91,6 +91,9 @@ impl Connection for End {
         self.out.lock().unwrap().take();
         self.cut.send_replace(true);
     }
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
 }
 
 /// Waits `n` ticks of `mesh`'s pacer, also once it stopped.

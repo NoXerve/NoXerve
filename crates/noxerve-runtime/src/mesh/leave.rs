@@ -323,7 +323,7 @@ impl Link {
     }
 
     /// Ends once a whole round passes in which this link wrote no frame.
-    async fn stalls(&self, mut rounds: tokio::sync::watch::Receiver<u64>) {
+    pub(super) async fn stalls(&self, mut rounds: tokio::sync::watch::Receiver<u64>) {
         // The round that begins next is the first whole one.
         let _ = rounds.changed().await;
         let mut seen = self.queues.written.load(Ordering::Relaxed);
