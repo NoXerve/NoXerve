@@ -63,6 +63,8 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 | **Quorum holders last.** Nodes that hold quorums for holds and registers are switched last, one at a time, and never while only a bare majority answers. | Losing one more voter mid-update would stop the quorum. | The service manager's wave order. |
 | **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | Chaos tests (planned). |
 | **Declared laws hold.** A function, combiner or state type declared with a law obeys it (see [foundations.md](foundations.md)). | The runtime library repeats, reorders, regroups and runs work at once on the strength of declared laws. | Law tests generated from each declaration, and simulation (planned). |
+| **One mechanism each.** The service keeps copies, agrees and detects failures only through declared state, holds and events, never with replication, consensus, a failure detector or a heartbeat of its own. | A failure detector or a consensus beside the runtime library's can disagree with it, so that workers act on different verdicts. | Review. |
+| **Granted interfaces only.** A hosted service reaches the node and other services only through the interfaces its host links. | What it reaches past them ties it to one node, and holds state that no other worker has. | The sandbox: nothing else is linked. |
 
 Chaos tests (planned) will run a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before release. Every rule that nothing enforces yet is in the [hardening list](security.md#hardening-list), with its task.
 
