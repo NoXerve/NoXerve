@@ -15,6 +15,7 @@ mod leaves;
 mod roots;
 
 mod catch_up;
+mod deadlines;
 mod failover;
 mod gone;
 mod holds;

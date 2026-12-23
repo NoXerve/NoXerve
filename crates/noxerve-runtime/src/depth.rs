@@ -1,12 +1,12 @@
 //! The depth of the hot paths (docs/foundations.md, "Depth and span"):
-//! the stacks from which an operation's frames are encoded, and the layers
+//! the stacks from which an operation's frames are encoded, and the modules
 //! of the runtime library that each one crosses. Only tests build it.
 //!
 //! [`measure`] runs an operation and keeps the stack of every frame that it
 //! encodes, from its own code or from a task that it starts: such a task
 //! continues the stack of the code that started it, and the path waits
-//! there. [`path`] reads one stack as layers, through a map from files to
-//! layers.
+//! there. [`path`] reads one stack as modules, through a map from files to
+//! modules.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -212,12 +212,12 @@ pub(crate) async fn measure<F: Future>(operation: F) -> (F::Output, Vec<Stack>) 
 /// What a file is on a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// A layer of the runtime library, by its name.
-    Layer(&'static str),
+    /// A module of the runtime library, by its name.
+    Module(&'static str),
     /// Where the path ends: the frame's encoding.
     End,
     /// Code that runs paths but is none of them, such as the driver, or
-    /// that belongs to no layer, such as the crates beneath the runtime
+    /// that belongs to no module, such as the crates beneath the runtime
     /// library.
     Aside,
 }
@@ -225,10 +225,10 @@ pub(crate) enum Role {
 /// One stack, read as a path from the operation down to its frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Walk {
-    /// The layers crossed, outermost first; a layer entered again counts
+    /// The modules crossed, outermost first; a module entered again counts
     /// again.
-    pub(crate) layers: Vec<&'static str>,
-    /// The functions of the layers, innermost first.
+    pub(crate) modules: Vec<&'static str>,
+    /// The functions of the modules, innermost first.
     pub(crate) functions: usize,
     /// The tasks started on the way.
     pub(crate) waits: usize,
@@ -270,15 +270,15 @@ pub(crate) fn path(stack: &Stack, role: impl Fn(&str) -> Option<Role>) -> Result
             None => unknown.push(entry.clone()),
             Some(Role::End) => ended = true,
             Some(Role::Aside) => {}
-            Some(Role::Layer(_)) if !ended => {}
-            Some(Role::Layer(layer)) => {
+            Some(Role::Module(_)) if !ended => {}
+            Some(Role::Module(module)) => {
                 // A closure or block belongs to the function around it,
                 // which follows it in the same file.
                 if !last.is_some_and(|l| l.file == entry.file && is_block(&l.name)) {
                     functions += 1;
                 }
-                if inner.last() != Some(&layer) {
-                    inner.push(layer);
+                if inner.last() != Some(&module) {
+                    inner.push(module);
                 }
                 last = Some(entry);
             }
@@ -289,16 +289,16 @@ pub(crate) fn path(stack: &Stack, role: impl Fn(&str) -> Option<Role>) -> Result
     }
     inner.reverse();
     Ok(Walk {
-        layers: inner,
+        modules: inner,
         functions,
         waits,
     })
 }
 
-/// The layers of the runtime library on the hot paths, by file. A file on a
+/// The modules of the runtime library on the hot paths, by file. A file on a
 /// path that is not here fails the check, so that a module that passes a
-/// call on is a layer as soon as a path crosses it.
-const LAYERS: &[(&str, &[&str])] = &[
+/// call on is a module as soon as a path crosses it.
+const MODULES: &[(&str, &[&str])] = &[
     ("host", &["host/guest.rs", "host/holds.rs"]),
     ("replicas", &["replicas.rs"]),
     ("hold", &["hold.rs", "hold/send.rs"]),
@@ -317,9 +317,9 @@ const LAYERS: &[(&str, &[&str])] = &[
 const SRC: &str = "crates/noxerve-runtime/src/";
 
 /// The crates of the workspace that the runtime library builds on: their
-/// state machines and libraries belong to no layer, as they are part of
+/// state machines and libraries belong to no module, as they are part of
 /// the module that drives them. A crate not named here fails the check
-/// when a path crosses it, until it is named or made a layer.
+/// when a path crosses it, until it is named or made a module.
 const BENEATH: &[&str] = &[
     "noxerve-credential",
     "noxerve-datatype",
@@ -341,10 +341,10 @@ pub(crate) fn role(file: &str) -> Option<Role> {
         "wire.rs" => Some(Role::End),
         // The executor, the clock and the world: they run every path.
         "driver.rs" | "sim.rs" => Some(Role::Aside),
-        _ => LAYERS
+        _ => MODULES
             .iter()
             .find(|(_, files)| files.contains(&local))
-            .map(|&(layer, _)| Role::Layer(layer)),
+            .map(|&(module, _)| Role::Module(module)),
     }
 }
 

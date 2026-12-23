@@ -141,7 +141,7 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 | Forwarding | copies forwarded by the busiest worker ÷ mean | no worker becomes the hub of broadcasts | `noxerve-sim --only fanout` | 1.2 | Each change |
 | A lone busy writer | bytes that the busiest worker sends ÷ mean, while one worker writes 100 B or 1 KiB writes and the others pass them on along [rotated trees](placement.md#broadcast-trees) | the writer does not carry its own writes alone | [`spread_costs`](../crates/noxerve-replication/tests/spread_costs.rs); 3, 5, 10, 30, 100, and 300, 3,000 in the protocol checks | 2 | Each change: 1.48, 1.21, 1.25, 1.13, 1.34 at 3, 5, 10, 30, 100 for 100 B writes, and 1.50, 1.25, 1.22, 1.26, 1.43 for 1 KiB |
 | A slow link under a busy writer | bytes that the busiest worker sends ÷ mean, while one worker takes no frames for 3,000 writes of 1 KiB, in frames of one write, and then takes them again; what waited for it is dropped and the workers below it catch up along the trees | catching up a subtree costs no worker more than passing the writes on would | [`spread_costs`](../crates/noxerve-replication/tests/spread_costs.rs); 5, 10, 30, 100, and 300, 3,000 in the protocol checks | 2 | Each change: 1.37, 1.23, 1.24, 1.27 at 5, 10, 30, 100; 1.42, 1.40 at 300, 3,000 |
-| Traffic | bytes and frames that the busiest worker sends ÷ mean, whole workers, with a contested hold | the holder, a relay or a replica of a hot key | `count_costs`; 3, 30, 300, nightly 1,000 | [2 at every size from 3 to 3,000](#limits) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
+| Traffic | bytes and frames that the busiest worker sends ÷ mean, whole workers, with a contested hold | the holder, a relay or a replica of a hot key | `count_costs`; 3, 30, 300, nightly 1,000 | [at most 2](#limits) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 | Links | open links of the busiest worker, and the mean | memory and keep-alives | the same | [with log n at most](#growth) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 
 ### Resilience
@@ -196,7 +196,7 @@ What a loss and a wait cost, at 30 workers:
 
 That the last attempts gather on the worker that holds the calls is meant: it is the one that surely lives as long as the calls themselves matter. Bounded loads keep their number down, since no caller leaves more than 1.25 times the mean of its calls with a key at one worker.
 
-**Known gap.** A client outside the group is connected to one worker. If that worker is lost, its calls fail, even those that another worker could answer.
+**Known gap.** A client outside the group is connected to one worker. If that worker is lost, its calls fail, even those that another worker could answer ([hardening list](security.md#faults-and-quorums)).
 
 ### Correctness under test
 
@@ -250,8 +250,8 @@ Counted on whole workers in the simulated world, by its own links and disks: the
 
 - a call is a request and its reply;
 - a `register` read is one round trip to a majority of three replicas; a write or a compare-and-set takes two, one to learn the newest value and one to store;
-- a call with an effect key is the call, and a majority once for the claim, before the function runs, and once for the outcome;
-- a `map` write is one copy for each other worker, and the writer waits for none;
+- a call with an effect key is the call, and a majority once for the claim, before the function runs, and once for the outcome, while no rival claims the key. A claim that races a rival is a compare-and-set among rivals, which takes two round trips, as a `register` compare-and-set does ([L21](facts.md#layer-4-state)); the limit of 6 below holds only without one;
+- a `map` write is one copy for each other worker, since every worker keeps a copy of every map today, and the writer waits for none; with copies only on the key's replica set it would be one for each other replica ([hardening list](security.md#faults-and-quorums));
 - a hold asks each of its voters twice for a grant and once for a confirm or a handover; a group has five voters, or three if it has three workers;
 - a blob is one copy for each other replica, in pieces of 64 KiB.
 
@@ -606,7 +606,7 @@ The scale checks of `noxerve-sim` keep two more known excesses, with one worker 
 
 | What has to change | Promises it breaks today |
 |---|---|
-| a refutation goes ahead of failure news only where an accusation was heard, so its relays to workers that heard none pass it on as plain news, and it reaches the last of the workers that suspected the incarnation it answers by chance | of the workers that keep up and suspected an incarnation, those that hold its refutation 16 rounds after it was made: 100%; 99%; 70% at 300; 1,000; 3,000 (50% at 3,000 when a raise goes ahead only where the worker was held suspected). Workers declared dead while they ran, in 200 rounds: 0; 0 to 1; 2 to 10 at 300; 1,000; 3,000, held below 15 at 3,000 as a regression guard |
+| a refutation goes ahead of failure news only where an accusation was heard, so its relays to workers that heard none pass it on as plain news, and it reaches the last of the workers that suspected the incarnation it answers by chance | of the workers that keep up and suspected an incarnation, those that hold its refutation 16 rounds after it was made: 100%; 99%; 70% at 300; 1,000; 3,000. Workers declared dead while they ran, in 200 rounds: 0; 0 to 1; 2 to 10 at 300; 1,000; 3,000, held below 15 at 3,000 as a regression guard |
 | each worker passes on only so much per round, and a starved suspect's own backlog delays its refutation by about 20 rounds | a crash, all others drop it: 49 rounds at 3,000, over the calm bound of 42, held to 63 |
 
 ## Balance as a curve
@@ -640,14 +640,14 @@ For the rest, improving one cost can worsen another. These are the pairs, the se
 | Fewer keys move | even load | none: placement by rendezvous hashing | 16.7% of replicas move when a tenth of the nodes is replaced; the least possible is 10% |
 | A broadcast arrives sooner | copies each worker sends | 8 children in a tree | tree: 99% have it after 2.7 rounds and the sender sends 8 copies; direct: 5.3 rounds and 999 copies |
 | A copied `map` is up to date sooner | idle traffic | digests with one random worker every 2 seconds | [half a frame in a round](#what-an-idle-worker-costs), and the rounds until every worker has a write [above](#declared-growths) |
-| First call without a wait | memory and keep-alives of open links | links stay open once used | every worker ends up with a link to every other |
+| First call without a wait | memory and keep-alives of open links | none: no link is ever closed | a [known excess](#what-breaks-its-promise-today): every worker ends up with a link to every other |
 | One sync for many writes | latency of the first of them | writes are not batched | not measured yet |
 | A cut-off holder stops sooner | messages | a confirm every 5 rounds of the hold, a stop after 20 without one | what a confirm costs is [above](#what-an-operation-costs) |
 | A relay reaches a worker that accepted no links without streams on links that lead nowhere | dials while a link that leads there, unlisted, is untried | the last relay takes the worker's word (`via-dialled`): the workers it lists before the relay's other links ([placement.md](placement.md#relays)) | where such workers dial ten and list eight, three attempts still reach every pair; 95, 785 and 1,262 dials come first at 1,000, 3,000 and 5,000 workers, none where they dial eight |
 
 **The method.** Sweep one setting, measure both costs at each size, and keep only the values that no other value beats on both: the Pareto front. A setting is chosen on that front. A design that is beaten on both sides is waste to remove, not a trade-off; direct broadcast to 1,000 workers is an example. There is no total score, because it would hide what was given up.
 
-**Who chooses.** The runtime library does, from what it knows, such as the size of the group, so the code of a service stays the same at every size. A service declares only what matters to it: the kind of its state, how many replicas it keeps, and the deadline of each call. It never names a setting of the runtime library.
+**Who chooses.** The runtime library does, from what it knows, such as the size of the group, so the code of a service stays the same at every size. A service declares only what matters to it: the kind of its state, how many replicas it keeps, and the deadline of each call. A program may still set some settings of the runtime library (`loads`, `relay_limits`, the options of `hold_with`); their defaults are chosen so that no program needs them, and they are in the [hardening list](security.md#principles-not-yet-enforced) until the runtime library chooses them itself.
 
 ## What is not measured yet
 
@@ -656,7 +656,7 @@ In the order in which they tell most about a running service:
 1. **Operations other than calls that fail or wait after a crash**, and the rounds and bytes until full redundancy is back.
 2. **Waste under contention** on one key, in rounds.
 3. **Memory for each worker, link, member and key**, and allocations for each operation.
-4. **Growth in keys, replicas and bytes**, and whole workers beyond 1,000: the simulated world needs more memory there than a CI machine has.
+4. **Growth in keys, replicas and bytes**, and whole workers beyond 1,000: the simulated world needs more memory there than a CI machine has. `noxerve-sim` runs 5,000 workers, but without real member records. In the runtime library the member list travels in one frame of 1 MiB, so a group stops admitting workers at about 2,200 with short records ([hardening list](security.md#links-and-the-wire)).
 5. **Latency and throughput under an open load**, cold start, speed-up from 1 to 30 workers, and COST, on a machine of their own with a clock. Which machine is not decided; nothing that can be counted waits for it.
 6. **`noxerve-sim` below 10 workers** for every scenario. Today only the scenarios `crashes` and `joins` run 3 and 5.
 

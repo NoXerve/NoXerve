@@ -1,6 +1,6 @@
 # Concepts
 
-This is the glossary. Every concept NoXerve uses is a defined mathematical object, or is built from defined ones, with its laws; a term that cannot be defined this way is not used. Each object has exactly one term, and each term below has one meaning, which the other documents use only in that meaning. Each entry says it in one plain sentence and links to its formal definition in the [ontology](foundations.md#ontology). The entries follow the ontology's order.
+This is the glossary. Every concept NoXerve uses is a defined mathematical object, or is built from defined ones, with its laws; a term that cannot be defined this way is not used. Each object has exactly one term, and each term below has one meaning, which the other documents use only in that meaning. Each entry says it in one plain sentence and links to its formal definition in the [ontology](foundations.md#ontology), or to the document that owns it. The entries follow the ontology's order.
 
 ## What NoXerve is
 
@@ -83,7 +83,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Deployment.** The service manager's file that lists the services a root cluster runs (planned, [packages.md](packages.md#planned)).
 
-**Shell.** A client for people, which calls any service by name and shows the results; NoXerve's own is NoxShell (`noxshell`).
+**Shell.** A client for people, which calls any service by name and shows the results; NoxShell (`noxshell`) is one.
 
 ## Counters, epochs, incarnations and tags
 
@@ -151,7 +151,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Replica sets and quorum systems
 
-**Replica set.** The workers that keep the copies of one key's state: the first ones of its ranking ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
+**Replica set.** The workers that keep the copies of one key's state: the first ones of its ranking, among the view for a `map`, and for a `register` among every worker this worker has seen, which only grows, pinned when the key is first used. In the runtime library a `map` key's replica set takes its writes first and answers its reads, and every worker also keeps a full copy of each `map` ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
 
 **Stem set.** The one agreed set of workers that a group takes the first replicas of every key and the first voters of every hold from; it starts as the worker that founded the group (planned) ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
 
@@ -164,6 +164,8 @@ The README names four properties. Each is a precise guarantee with conditions, n
 **State kind.** What a declared state object is: keyed state, `log`, `blob`, and later `counter`, `set` and `queue`, each on the cheapest rung that is correct for it ([replication.md](replication.md)).
 
 **Merge.** Combining two copies of a state into the least state that contains both, which gives the same result in any order, grouping or repetition ([R1](foundations.md#r1-merge)).
+
+**Reconciliation of copies.** Two copies of a state compare digests of ranges of their names and take what differs in pieces, so the cost follows what differs, not the size of the state; built as a runtime primitive, and not yet used by the runtime library, whose maps compare 64 buckets ([R14](foundations.md#r14-reconciliation)).
 
 **Blob.** An immutable byte string kept in a declared `blob` object, cut into chunks, listed by its **chunk list**, and named by the hash of that list ([replication.md](replication.md#blob-coordination-free)).
 
@@ -193,9 +195,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Holder.** The worker an epoch of a hold names ([definition](foundations.md#10-holds-and-fences)).
 
-**Certificate.** The signed votes of a quorum of a hold's voters for one epoch and one holder, which anyone who knows the voters' keys checks from them alone ([definition](foundations.md#10-holds-and-fences)).
-
-**Proof.** Two statements signed by one key that no correct process signs together, such as two votes for two holders of one epoch; it convicts the key's owner, and anyone checks it from the key alone ([definition](foundations.md#15-faults)).
+**Certificate.** The signed votes of a quorum of a hold's voters for one epoch and one holder, which anyone who knows the voters' keys checks from them alone; certificates of replicated writes are planned ([definition](foundations.md#10-holds-and-fences)).
 
 **Fence.** A sink's record of the largest epoch and the effect ids it has taken, by which it refuses a former holder's late effects and takes each effect once; a certified fence takes an epoch only with a valid certificate from the voters it pinned ([definition](foundations.md#10-holds-and-fences)).
 
@@ -271,9 +271,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Statement.** A replicated write, a quorum answer or a vote, signed by the process that makes it (planned) ([definition](foundations.md#15-faults)).
 
-**Certificate.** A quorum of signed votes or acknowledgements, which shows that a grant or a write completed (planned) ([definition](foundations.md#15-faults)).
-
-**Proof.** Two statements signed by one key that no correct process would sign together, which any process can check without trusting whoever passes them on ([definition](foundations.md#15-faults)).
+**Proof.** Two statements signed by one key that no correct process signs together, such as two votes for two holders of one epoch; it convicts the key's owner, and any process checks it from the key alone, without trusting whoever passes it on ([definition](foundations.md#15-faults)).
 
 **Eviction.** The removal of a worker's key from the trust set on a proof, by raising the root cluster's trust epoch, which also revokes its credentials and drops it from every agreed view (planned) ([definition](foundations.md#15-faults)).
 
@@ -291,9 +289,9 @@ What all the workers do together and none does alone. These four names describe 
 
 **Differentiation.** Workers that run the same code take different roles, each decided only by who the worker is and which workers it sees; the mechanism is placement ([definition](foundations.md#17-behaviours-of-the-whole)).
 
-**Homeostasis.** The system returns by itself to what was declared, and then changes nothing until something disturbs it; the mechanism is reconciliation ([definition](foundations.md#17-behaviours-of-the-whole)).
+**Homeostasis.** The system returns by itself to what was declared, and then changes nothing until something disturbs it; the mechanism is reconciliation of the deployment ([definition](foundations.md#17-behaviours-of-the-whole)).
 
-**Reconciliation.** Each node compares the services that are declared with the workers that run, computes the same assignment as every other node, and starts or stops its own ([definition](foundations.md#17-behaviours-of-the-whole)).
+**Reconciliation of the deployment** (planned). Each node compares the services that are declared with the workers that run, computes the same assignment as every other node, and starts or stops its own ([definition](foundations.md#17-behaviours-of-the-whole)).
 
 **Regeneration.** A replica that lost its state gets back every completed write from a quorum of the others before it answers again; the mechanism is recovery ([definition](foundations.md#17-behaviours-of-the-whole)).
 
@@ -305,12 +303,14 @@ What all the workers do together and none does alone. These four names describe 
 
 **Service primitive.** A building block that the SDK and the platform interfaces give services, built only from runtime primitives, which asks the service for the laws it relies on and refuses code that would break a service rule ([primitives.md](primitives.md)).
 
+**Deterministic core.** The state machines of one worker, which the driver steps and which reach each other only through their outputs; it is a part of each worker, not a process or program of NoXerve ([architecture.md](architecture.md#the-deterministic-core)).
+
 **Base services** (planned). Ordinary services that other services build on, such as a database, logging, identity and monitoring, each in its own repository.
 
 ## Guarantees and their measures
 
 **Kinds of guarantee.** Every guarantee is about correctness, what may and must happen, stated as invariants and temporal properties; about data, what combining values gives, stated as equations; or about adaptation, how fast and how steadily the whole follows a change, stated in membership rounds ([definition](foundations.md#correctness-data-and-adaptation)).
 
-**Depth.** The number of layers of code between a service's call and the system call or frame it causes ([definition](foundations.md#depth-and-span)).
+**Depth.** The number of modules of code between a service's call and the system call or frame it causes ([definition](foundations.md#depth-and-span)).
 
 **Span.** The longest chain of steps that a call waits through, counted in messages, syncs and instructions ([definition](foundations.md#depth-and-span)).

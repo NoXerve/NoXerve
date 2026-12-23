@@ -1635,7 +1635,8 @@ impl Mesh {
 
     /// `peer.call`: calls `function` on worker `target` of this service,
     /// on behalf of `caller` if the call is made for one, as the call
-    /// `pedigree` names.
+    /// `pedigree` names, until `deadline`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn peer_call(
         self: &Arc<Self>,
         target: WorkerId,
@@ -1644,6 +1645,7 @@ impl Mesh {
         handles: Vec<Handle>,
         caller: Option<&Caller>,
         pedigree: Pedigree,
+        deadline: Deadline,
     ) -> Answer {
         if !self.view().contains(target) {
             return Err(Failure::new(
@@ -1651,7 +1653,6 @@ impl Mesh {
                 format!("no worker {target}"),
             ));
         }
-        let deadline = self.driver.deadline(CALL_DEADLINE);
         let repeat = self.may_repeat(function);
         let presenting = caller.map(Caller::presenting);
         let mut sent = false;
@@ -1670,8 +1671,8 @@ impl Mesh {
     }
 
     /// Calls `function` on every other worker in the view, all at once, on
-    /// behalf of `caller` if the call is made for one. Every copy carries
-    /// the call's `pedigree`.
+    /// behalf of `caller` if the call is made for one, `wait` from now at
+    /// most. Every copy carries the call's `pedigree`.
     pub(crate) async fn broadcast(
         self: &Arc<Self>,
         function: &str,
@@ -1679,6 +1680,7 @@ impl Mesh {
         handles: Vec<Handle>,
         caller: Option<Arc<Caller>>,
         pedigree: Pedigree,
+        wait: Duration,
     ) -> Vec<(WorkerId, Answer)> {
         let others: Vec<WorkerId> = self
             .view()
@@ -1687,6 +1689,7 @@ impl Mesh {
             .copied()
             .filter(|&w| w != self.me)
             .collect();
+        let deadline = self.driver.deadline(wait);
         let mut calls = Vec::with_capacity(others.len());
         for &w in &others {
             let mesh = self.clone();
@@ -1695,7 +1698,8 @@ impl Mesh {
             let handles: Vec<Handle> = handles.iter().map(Handle::duplicate).collect();
             let caller = caller.clone();
             calls.push(self.driver.run(async move {
-                mesh.peer_call(w, &function, args, handles, caller.as_deref(), pedigree)
+                let caller = caller.as_deref();
+                mesh.peer_call(w, &function, args, handles, caller, pedigree, deadline)
                     .await
             }));
         }
@@ -1704,18 +1708,11 @@ impl Mesh {
         for call in calls {
             answers.push(call.join().await);
         }
+        let unfinished = Failure::new(FailureKind::Unavailable, "the call did not finish");
         others
             .into_iter()
             .zip(answers)
-            .map(|(w, a)| {
-                let a = a.unwrap_or_else(|| {
-                    Err(Failure::new(
-                        FailureKind::Unavailable,
-                        "the call did not finish",
-                    ))
-                });
-                (w, a)
-            })
+            .map(|(w, a)| (w, a.unwrap_or_else(|| Err(unfinished.clone()))))
             .collect()
     }
 

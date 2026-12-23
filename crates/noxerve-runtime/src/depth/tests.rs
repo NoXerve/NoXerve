@@ -1,5 +1,5 @@
 //! How a stack is read as a path, on fixed stacks: those of a call and of a
-//! `register` read as the hosted worker makes them, with a layer or a
+//! `register` read as the hosted worker makes them, with a module or a
 //! function more.
 
 use super::*;
@@ -58,58 +58,58 @@ fn walk(stack: &Stack) -> Walk {
 #[test]
 fn a_call_crosses_the_host_and_the_mesh() {
     let w = walk(&call());
-    assert_eq!(w.layers, ["host", "mesh"]);
+    assert_eq!(w.modules, ["host", "mesh"]);
     assert_eq!((w.functions, w.waits), (9, 0));
 }
 
 #[test]
-fn a_task_that_a_path_starts_is_a_wait_in_the_same_layer() {
+fn a_task_that_a_path_starts_is_a_wait_in_the_same_module() {
     let w = walk(&register_read());
-    assert_eq!(w.layers, ["host", "replicas", "mesh"]);
+    assert_eq!(w.modules, ["host", "replicas", "mesh"]);
     // The closure of `run_on` and the block of `send_frame` are theirs.
     assert_eq!((w.functions, w.waits), (10, 1));
 }
 
-/// A module that only passes the call on: a file in no layer fails, and as
-/// a layer of its own it is one more.
+/// A module that only passes the call on: a file in no module fails, and as
+/// a module of its own it is one more.
 #[test]
-fn a_layer_that_passes_a_call_on_is_counted() {
+fn a_module_that_passes_a_call_on_is_counted() {
     let mut planted = call();
     planted.insert(9, at("calls.rs", 12, "{async_fn#0}"));
     let unknown = path(&planted, role).unwrap_err();
     assert_eq!(unknown, [at("calls.rs", 12, "{async_fn#0}").unwrap()]);
 
     let declared = |file: &str| match short(file) {
-        "calls.rs" => Some(Role::Layer("calls")),
+        "calls.rs" => Some(Role::Module("calls")),
         _ => role(file),
     };
     let w = path(&planted, declared).unwrap();
-    assert_eq!(w.layers, ["host", "calls", "mesh"]);
+    assert_eq!(w.modules, ["host", "calls", "mesh"]);
 }
 
-/// A function that passes the call on inside a layer adds no layer.
+/// A function that passes the call on inside a module adds no module.
 #[test]
-fn a_function_that_passes_a_call_on_inside_its_layer_is_not() {
+fn a_function_that_passes_a_call_on_inside_its_module_is_not() {
     let mut planted = call();
     planted.insert(8, at("mesh.rs", 1700, "{async_fn#0}"));
     let w = walk(&planted);
-    assert_eq!(w.layers, ["host", "mesh"]);
+    assert_eq!(w.modules, ["host", "mesh"]);
     assert_eq!(w.functions, 10);
 }
 
-/// A path that goes back to a layer it came from counts it again.
+/// A path that goes back to a module it came from counts it again.
 #[test]
-fn a_layer_entered_again_counts_again() {
+fn a_module_entered_again_counts_again() {
     let mut back = call();
     back.insert(6, at("host/guest.rs", 100, "answer"));
-    assert_eq!(walk(&back).layers, ["host", "mesh", "host", "mesh"]);
+    assert_eq!(walk(&back).modules, ["host", "mesh", "host", "mesh"]);
 }
 
 /// The stack of a frame encoded under [`measure`] is kept, with its file
 /// and line, and so is that of a task the operation starts, and that of
 /// work it hands on to a task that already runs.
 #[test]
-fn a_function_of_another_crate_is_in_no_layer() {
+fn a_function_of_another_crate_is_in_no_module() {
     let mut stack = call();
     stack.insert(
         3,
@@ -119,12 +119,12 @@ fn a_function_of_another_crate_is_in_no_layer() {
             name: "write".into(),
         }),
     );
-    assert_eq!(walk(&stack).layers, ["host", "mesh"]);
+    assert_eq!(walk(&stack).modules, ["host", "mesh"]);
     assert_eq!(walk(&stack).functions, 9);
 }
 
 /// A crate that the check does not know of fails the path, until it is
-/// named beneath the runtime library or made a layer.
+/// named beneath the runtime library or made a module.
 #[test]
 fn a_function_of_an_unknown_crate_fails() {
     let mut stack = call();

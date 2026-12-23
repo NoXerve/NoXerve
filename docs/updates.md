@@ -1,6 +1,6 @@
 # Availability and updates without downtime
 
-Status: planned. Nothing in this document is built yet; it is the design that the platform, the SDK and any service manager implement.
+Status: partly built. Health in membership and the checks of `cargo noxerve pack --previous` are built; majority cutover, the serving epoch, the lifecycle exports `health` and `drain`, and supervision handoff are planned. This is the design that the platform, the SDK and any service manager implement.
 
 ## The goal
 
@@ -9,7 +9,7 @@ Status: planned. Nothing in this document is built yet; it is the design that th
 No distributed system can promise availability in every situation. A network partition leaves the minority side unable to reach a majority, and losing more workers than a service was sized for loses service. NoXerve's promise is precise:
 
 - **Planned operations** (updates, restarts, scaling, the service manager's own updates) never interrupt a service that follows the rules below.
-- **Unplanned failures:** a service with `n` workers keeps serving with up to `f` of them lost, where its state kinds decide `f`. Coordination-free state (maps, counters, sets) needs one live worker. Quorum state (registers, locks, queues) needs a majority, so `f = ⌊(n − 1) / 2⌋`.
+- **Unplanned failures:** a service with `n` workers keeps serving with up to `f` of them lost, where its state kinds decide `f`. Coordination-free state (maps, and later counters and sets) needs one live worker. Quorum state (registers, holds, and later queues) needs a majority, so `f = ⌊(n − 1) / 2⌋`.
 - **Recovery is automatic:** crashed workers restart, the work of dead nodes moves by placement, and no operator action is needed.
 
 ## Majority cutover
@@ -40,31 +40,20 @@ sequenceDiagram
 6. **Finish.** The remaining A workers are replaced with B.
 7. **Roll back by itself.** If B's health drops at any step, every worker of the service manager sees it in the replicated state and applies the previous epoch's content under a new epoch. Nobody has to decide.
 
+The service manager's waves replace workers that hold quorums for holds and registers last, one at a time, and never while only a bare majority answers, because losing one more voter mid-update would stop the quorum.
+
 ## The service manager updates itself
 
 A service manager is never in the data path: workers call each other directly. While it is restarting on a node, the workers there keep serving; only control actions on that node (start, stop, apply) wait.
 
-- **On one node:** version B of the service manager's daemon starts next to A and takes over supervision of the running worker processes. They are not children that exit with A, so nothing restarts. Then A exits. The operating system always starts the current epoch's daemon from a fixed path, and the previous epoch's daemon stays on disk for rollback.
+- **On one node:** version B of the service manager's daemon starts next to A and takes over supervision of the running worker processes. They are not children that exit with A, so nothing restarts. Then A exits. NoXerve provides only that worker processes outlive the daemon that started them (supervision handoff, planned); how a service manager installs and starts its daemon is that service's own design.
 - **Across nodes:** the same majority cutover, node by node in placement order. The deployment state lives in the service manager's own quorum, so B takes over the deployment only once B holds a majority. If B misbehaves, A's majority still holds the previous epoch.
 
 ## The rules every service follows
 
-Distributed behaviour comes from the framework, as long as services keep a few simple rules. The framework enforces as many as it can.
+The service rules are S1 to S10 of [contract.md](contract.md#the-contract); what nothing enforces yet is in the [hardening list](security.md#services-and-their-rules). Majority cutover leans on two of them in particular. S7 (compatible with the previous version) lets A and B run side by side; a change comes in two steps, expand then contract, and `cargo noxerve pack --previous` checks it ([packages.md](packages.md#evolution)). S5 (start and stop fast) matters because waves wait for workers. Cutover also needs every service to export `health` and `drain` (planned), so that cutover knows when B is ready and when A is done.
 
-| Rule | Why | Enforced by |
-|---|---|---|
-| **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | Any worker can be replaced at any time. | The sandbox: there is nowhere else to write. |
-| **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state; change in two steps (expand, then contract). | During cutover, A and B run side by side. | `cargo noxerve pack --previous` compares the WIT, the laws and the state declarations with the previous version, and refuses a breaking change without a new major version ([packages.md](packages.md#evolution)). |
-| **Idempotent by default.** Calls that are not idempotent are declared so: every exported function has a law in the manifest's `[laws]`. | Calls are retried on another worker when one dies. | The SDK retries only idempotent calls. |
-| **Export `health` and `drain`.** | Cutover needs to know when B is ready and when A is done. | Required exports, checked by `cargo noxerve pack` (planned). |
-| **Deadlines on every call.** | A stuck worker must not hold others. | SDK default. |
-| **No singletons.** Never assume this is the only worker; use declared holds and linearizable keyed state. | Workers come and go in parallel. | Review, and chaos tests (planned). |
-| **Start and stop fast,** within the limits the manifest declares. | Waves wait for them. | The service manager stops a worker that overruns. |
-| **Quorum holders last.** Nodes that hold quorums for holds and registers are switched last, one at a time, and never while only a bare majority answers. | Losing one more voter mid-update would stop the quorum. | The service manager's wave order. |
-| **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | Chaos tests (planned). |
-| **Declared laws hold.** A function, combiner or state type declared with a law obeys it (see [foundations.md](foundations.md)). | The runtime library repeats, reorders, regroups and runs work at once on the strength of declared laws. | Law tests generated from each declaration, and simulation (planned). |
-
-Chaos tests (planned) will run a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before release. Every rule that nothing enforces yet is in the [hardening list](security.md#hardening-list), with its task.
+Chaos tests (planned) will run a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so that a broken rule shows up before release.
 
 ## What this needs from the platform
 
@@ -73,5 +62,5 @@ Chaos tests (planned) will run a service's tests while killing, restarting and u
 - `health` and `drain` in the lifecycle exports;
 - session handoff, or automatic reconnect in the SDK;
 - `noxerve:platform/process` for a kernel-mode service manager, and supervision handoff: worker processes outlive the daemon that started them;
-- the service management interface, so shells and tools work with any service manager;
+- the service management interface `manage` (built), so shells and tools work with any service manager;
 - surge capacity: `[workers] surge` in the manifest.

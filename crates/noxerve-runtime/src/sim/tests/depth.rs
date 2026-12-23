@@ -1,4 +1,4 @@
-//! The depth of the hot paths: the layers that a hosted service's call
+//! The depth of the hot paths: the modules that a hosted service's call
 //! crosses on its way to the frames it causes, and the tasks it waits for
 //! on the way (docs/foundations.md, "Depth and span"; design principle 16).
 //!
@@ -13,9 +13,9 @@ use noxerve_pkg::StateKind;
 
 use super::*;
 use crate::depth::{self, Entry, Stack, Walk};
-use crate::host::tests::Component;
+use crate::host::tests::{Component, Peer};
 
-/// The most layers a hot path crosses: its SDK, the WIT boundary, the host,
+/// The most modules a hot path crosses: its SDK, the WIT boundary, the host,
 /// and one module of the runtime library that does the work and sends the
 /// frame.
 const LIMIT: usize = 4;
@@ -40,10 +40,10 @@ enum Op {
     Hold,
 }
 
-/// The hot paths: each with its name, and the layers that the service
+/// The hot paths: each with its name, and the modules that the service
 /// crosses before the host. A service calls the SDK's `Function`s and
 /// `State`, which wrap the bindings, and a hold's binding itself; the WIT
-/// boundary is one layer.
+/// boundary is one module.
 const PATHS: &[(&str, &[&str], Op)] = &[
     ("call", &["sdk", "wit"], Op::Call),
     ("call-key", &["sdk", "wit"], Op::CallKey),
@@ -55,12 +55,23 @@ const PATHS: &[(&str, &[&str], Op)] = &[
 ];
 
 /// Runs `op` as the component `c` on worker 1, with `other` a worker of
-/// the group.
+/// the group. Calls give their deadline, as the SDK's do.
 async fn run(c: &mut Component, op: Op, other: WorkerId) -> Result<(), String> {
+    let to = match op {
+        Op::Call => Some(Peer::One(other)),
+        Op::CallKey => Some(Peer::Key(b"k")),
+        Op::CallAny => Some(Peer::Any),
+        _ => None,
+    };
+    if let Some(to) = to {
+        let ten_seconds = 10_000_000_000;
+        return c
+            .call_within(to, "w.where", vec![], ten_seconds)
+            .await
+            .map(drop);
+    }
     match op {
-        Op::Call => c.call(other, "w.where", vec![]).await.map(drop),
-        Op::CallKey => c.call_routed(Some(b"k"), "w.where", vec![]).await.map(drop),
-        Op::CallAny => c.call_routed(None, "w.where", vec![]).await.map(drop),
+        Op::Call | Op::CallKey | Op::CallAny => unreachable!("sent above"),
         Op::RegisterRead => c.get("sum", b"n").await.map(drop),
         Op::RegisterWrite => c.put("sum", b"n", &Value::Int(2)).await,
         Op::MapWrite => c.put("notes", b"depth", &Value::Int(1)).await,
@@ -138,9 +149,9 @@ fn listed() -> BTreeMap<String, usize> {
         .collect()
 }
 
-/// Every hot path crosses at most [`LIMIT`] layers, or as many as
+/// Every hot path crosses at most [`LIMIT`] modules, or as many as
 /// `.github/deep-paths.txt` lists for it, and waits for at most [`WAITS`]
-/// tasks; every file on it belongs to a layer.
+/// tasks; every file on it belongs to a module.
 #[test]
 // Backtraces on Windows name the files of each crate relative to the
 // crate, so the stack cannot be placed in the workspace there. The test
@@ -157,7 +168,7 @@ fn hot_paths_are_shallow() {
         format!("Depth of the hot paths, limit {LIMIT} (docs/foundations.md, \"Depth and span\")"),
         format!(
             "{:<15} {:>5}  {:<36} {:>9}  {:>5}",
-            "path", "depth", "layers", "functions", "waits"
+            "path", "depth", "modules", "functions", "waits"
         ),
     ];
     let show_all = std::env::var_os("NOXERVE_DEPTH_STACKS").is_some();
@@ -184,7 +195,7 @@ fn hot_paths_are_shallow() {
                     waits = waits.max(walk.waits);
                     if deepest
                         .as_ref()
-                        .is_none_or(|(d, _)| walk.layers.len() > d.layers.len())
+                        .is_none_or(|(d, _)| walk.modules.len() > d.modules.len())
                     {
                         deepest = Some((walk, stack));
                     }
@@ -198,8 +209,8 @@ fn hot_paths_are_shallow() {
                             )
                         } else {
                             format!(
-                                "{name}: {}:{} is on the path and in no layer: add it to \
-                                 LAYERS in crates/noxerve-runtime/src/depth.rs",
+                                "{name}: {}:{} is on the path and in no module: add it to \
+                                 MODULES in crates/noxerve-runtime/src/depth.rs",
                                 depth::short(&e.file),
                                 e.line
                             )
@@ -212,13 +223,13 @@ fn hot_paths_are_shallow() {
         let Some((walk, stack)) = deepest else {
             continue;
         };
-        let layers: Vec<&str> = guest
+        let modules: Vec<&str> = guest
             .iter()
             .copied()
-            .chain(walk.layers.iter().copied())
+            .chain(walk.modules.iter().copied())
             .collect();
-        let depth = layers.len();
-        let shown = layers.join(" > ");
+        let depth = modules.len();
+        let shown = modules.join(" > ");
         let mut note = String::new();
         match deep.remove(name) {
             Some(d) => {
@@ -241,7 +252,7 @@ fn hot_paths_are_shallow() {
                 }
             }
             None if depth > LIMIT => failures.push(format!(
-                "{name}: depth {depth} is over the limit of {LIMIT}: {shown}. Merge the layer \
+                "{name}: depth {depth} is over the limit of {LIMIT}: {shown}. Merge the module \
                  into the one it calls, or into its caller (design principle 16)"
             )),
             None => {}

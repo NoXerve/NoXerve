@@ -1,6 +1,6 @@
 # Roadmap
 
-Priorities: build the part that is new (the capability layer) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
+Priorities: build the part that is new (callables that cross nodes as capabilities) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
 
 ## Done
 
@@ -35,7 +35,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] The client library (`client::Client`): connect to any worker of a service, present a credential, call it, hold callables and sessions, invoke callables
 - [x] Callables: closures of the program and a component's own callables, `callables.drop` when the last handle is gone
 - [x] Unix-socket and QUIC links between worker processes, with a pool of links that opens them again when needed
-- [x] Typed calls between worker processes, to a named worker, by key, by load and to all: a call with a key runs on the worker placement picks, forwarded once; deadlines; retries only for calls marked idempotent; broadcast to every other worker directly
+- [x] Typed calls between worker processes, to a named worker, by key, by load and to all: a call with a key runs on the worker placement picks, forwarded once; deadlines; retries only where the callee's law allows; broadcast to every other worker directly, one call per worker (not through the fan-out tree)
 - [x] Callable import and export tables between worker processes (proxying); release counting so that a release never overtakes a new loan
 - [x] Examples that pair: `examples/pair` (program workers, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
 - [ ] Grant declared `[capabilities]` (today no hosted component gets sockets, even with `network` declared)
@@ -50,7 +50,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation by id, issuer and epoch (no clocks), restrictions and policy against a trust set; admission credentials in the same format; test vectors
 - [x] Caller credentials on every call: the call frame carries the caller's credential once per connection, the runtime library checks it locally against the root cluster's trust set, then the function's `[access]` list or the policy, before the function runs, and passes it on with forwarded calls; `Request::caller` and `peer.caller` say who called; the Rust and Python clients present one
 - [x] Admission credentials on links: checked against the trust set for the peer ID the link proved, given to the program's decision, and `admit_credentials` to admit by them alone
-- [ ] Trust sets and policies that the root cluster's identity service publishes and every runtime follows
+- [ ] Trust sets and policies that a program hands its runtime library, such as those an identity service publishes, specified so that every worker of a group holds the same epoch (item 22)
 
 ## M2: many nodes
 
@@ -65,9 +65,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Relayed links: workers that cannot link directly reach each other through one or two workers that link to both, with TLS 1.3 end to end inside the relayed stream, admission at the ends, relays ranked by rendezvous score keyed by the destination after a small `via` hint in membership, a hop limit, caps on relayed streams, and failover to the next relay for calls whose law allows a repeat; tested with refused direct links, a killed relay, a relay that changes bytes and the hop limit
 - [x] Flow control on relayed streams: credit per stream on each hop (`relay-credit`), a window per direction of each stream a relay passes on and a total for all of them, reserved when the relay accepts a stream (`WorkerBuilder::relay_limits`; 128 KiB and 64 MiB by default); tested with large calls through a relay with a small window, a sender that ignores its credit, and the reservations
 - [ ] Load reported by workers in membership, so that a caller also sees the load other callers put on a worker
-- [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between workers by the runtime library
+- [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between workers by the runtime library; every worker keeps a full copy of each map, a write goes first to the key's replica set, and every 2 seconds each worker compares the digests of 64 buckets with one random worker
 - [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)
-- [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
+- [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library, which sends a phase again after 30 ticks and fails an operation with `timeout` after 5 seconds
 - [x] Register compare-and-set, as a round of single-value Paxos over the same replicas (checked for linearizability in the simulated network with reads and writes), and register replicas kept in the worker's data directory across restarts
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
 - [ ] Placement wired to node profiles and service needs, with the profile stated by the host
@@ -88,7 +88,6 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Every node converges on the deployment, with no control plane
 - [ ] Revocation lists passed on between hosts, with the packages they share
 - [ ] Limits on publishers: the service ids each publisher of the trust set may sign
-- [ ] The service management interface (WIT), implemented by any service manager and used by shells, AI tools and other services
 
 ## M4: no planned downtime ([updates.md](updates.md))
 
@@ -106,31 +105,32 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Session handoff, or automatic reconnect in the client library
 - [x] `cargo noxerve pack --previous` and `inspect --previous` check that a version may follow the previous one: the WIT of every exported interface (a preorder on types, functions and interfaces, property-tested for reflexivity, transitivity and soundness against the decoder), the laws and the state declarations, against the semantic versions of the service and of each interface
 - [ ] Chaos tests for services on the deterministic network simulator
-- [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
+- [x] Law tests: one property test per law of each runtime primitive (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [x] Protocol checks (`noxerve-check`): a Stateright model of the real hold voters and candidates under message faults, crashes, stalls and wrong verdicts, and a seeded simulation bus over the hold and `register` with a linearizability check and a liveness phase; on every change and in a nightly sweep (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [x] Performance checks: scale simulations in `noxerve-sim`, deterministic by seed and counted in rounds, ticks and hops, at 1,000 workers on every change and 5,000 nightly (placement and rebalance, bounded loads and two choices, fan-out, relays, membership, and the failure detector under starved observers, lossy and flapping links and a uniform slowdown); benchmarks counted in instructions in `noxerve-bench`, held nightly to a committed baseline; whole workers counted in frames, bytes and syncs in the simulated world, every cost held to a declared growth or limit ([benchmarks.md](benchmarks.md)) (see [foundations.md](foundations.md#how-performance-is-checked))
 - [x] Rules checked by `noxerve-check`: a hold voter that missed a grant takes the holder's confirm as that grant, and a holder ignores a refusal of its own older request; a register tag carries the writer's incarnation and operation, so a writer keeps its tags apart across restarts without a data directory
 - [x] Zero time, incarnations: every start of a worker has an incarnation, a count that passes every start it has heard of, and a random draw; a start whose state another start passed sets it aside and recovers; `hello` carries it, and register tags, request ids and hold rounds use it
 - [x] Zero time, Lamport counters: `map` tags are (counter, writer, incarnation) and `log` keys (counter, writer, sequence), with no wall clock in either; law tests for growth, unique tags and causally later writes
-- [x] Mixing rung 3 into rung 2 (M3): a `map` write names the tag of the register value it was made from as its premise, a key's writes are ordered by premise first, and a write made from an older value than the one held is superseded and says so; law tests, a regression run against real registers, `spec/vectors/map.json`
+- [x] Mixing rung 3 into rung 2 (mixing rule [M3](foundations.md#mixing-rungs)): a `map` write names the tag of the register value it was made from as its premise, a key's writes are ordered by premise first, and a write made from an older value than the one held is superseded and says so; law tests, a regression run against real registers, `spec/vectors/map.json`
 - [x] Zero time, the epoch counter (runtime primitive R10): read, increment and compare-and-set on a quorum, epochs that name their maker, its incarnation and its operation, recovery of a replica that lost its state, stored atomically in the data directory; seven law tests, a Stateright model with planted bugs, the simulation bus, `spec/vectors/epoch.json`; each `register` key is fenced by its own counter, shared by every worker
-- [x] Zero time, membership: a heartbeat on every message, rank probes, verdicts after fresh heartbeats of other workers and H-of-K confirmations, local health and joins counted in rounds, `spec/vectors/membership.json`; a paused worker accuses nobody, an isolated one accuses nobody and marks itself degraded (`Worker::is_degraded`), a worker up to eight times slower is never declared dead; after a partition heals, lost workers are tried again every few rounds and the views merge into one, in about 10 rounds at 50 workers and 26 at 1,000 (`noxerve-sim --only partition`)
+- [x] Zero time, membership: a heartbeat on every message, rank probes, verdicts after fresh heartbeats of other workers and H-of-K confirmations, local health and joins counted in rounds, `spec/vectors/membership.json`; a paused worker accuses nobody, an isolated one accuses nobody and marks itself degraded (`Worker::is_degraded`), a worker up to eight times slower is never declared dead; after a partition heals, lost workers are tried again every few rounds and the views merge into one, in about 10 rounds at 50 workers and 26 at 1,000 (`noxerve-sim --only partition`); a worker remembers a lost one for 3,600 of its rounds, so a longer partition heals only through a worker that remembers the other side longer, or a restart
 - [x] Zero time, ticks in the sans-IO machines: the fan-out relay, the blob store and watches count ticks, answers and heartbeats, with clocks and unseeded randomness denied by lint in the time-free crates
 - [x] Zero time, holds: a hold fenced by epoch, with no deadline and no clock drift bound: voters grant the next epoch only once the holder released or membership declared its lifetime over; the holder confirms in rounds of its own and stops when it learns of a newer epoch; voters store before they answer, off the async threads; a Stateright model of the three epoch properties and two calm-time liveness properties, the simulation bus with adversarial pacing and real-time overlap as a metric, `spec/vectors/state.json`
-- [x] Reconciliation (runtime primitive R14): contents compared by digests of ranges and taken in pieces, with covered ranges as the test for a whole copy, as a state machine; law tests, a Stateright model with ten planted bugs, and counted costs
-- [ ] Maps, the member list and joining workers on reconciliation, under one new envelope version
+- [x] Reconciliation of copies (runtime primitive R14): contents compared by digests of ranges and taken in pieces, with covered ranges as the test for a whole copy, as a state machine; law tests, a Stateright model with ten planted bugs, and counted costs
+- [ ] Maps, the member list and joining workers on reconciliation of copies, under one new envelope version
 - [ ] Zero time, fences everywhere: registers and `log` compaction refuse older hold epochs
 - [ ] Zero time, replica sets: moving a register or a hold to a new set by compare-and-set on the old set's epoch counter
 - [ ] Zero time, calls: a `cancel` frame instead of a deadline on the wire; a call ends with its answer, with the closing of its link or with membership's verdict on the callee, and a link closes after a count of missed answers; a newcomer's attempt to join through a member ends with its link, not after a count of the newcomer's own ticks, so that a member that answers and is still joining itself is waited for
 - [ ] Zero time, blob collection by pin version, not by a grace period
-- [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, task groups, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
+- [x] Service primitives that ask for laws, in the Rust SDK: required deadlines, retries and second copies only where the law allows, `scope` and gathers with `reduce`, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
+- [ ] Service primitives that ask for laws, the rest: task groups whose parts run at once (R7), scan, streams, and reduction that splits and regroups across workers (R2)
 
 ## M5: data and executables
 
 - [x] State kind `hold`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [replication.md](replication.md#hold-leaderless-quorum), and a sink fence for effects (sans-IO)
 - [x] Holds run by the runtime library: `Worker::builder(..).hold(name)` and `worker.hold(name)` (`acquire`, `try_acquire`, `held`, `confirm`, `observe`, `watch`, `holder`, `release`, `handover`), hold frames between workers, rounds paced by each worker's own loop, membership verdicts for the voters, a pinned voter set, and each voter's durable state stored atomically in the worker's data directory before it replies; tested in one process with 3 and 5 workers and with three processes and a killed holder (`examples/hold`)
 - [ ] Moving a hold's voter set safely when workers come and go (today the set is pinned when the hold is first used)
-- [ ] Holds in the manifest and the WIT, for hosted components
+- [x] Holds in the manifest (`[holds.<name>]`) and the WIT (`hold`, `holds`), for hosted components
 - [x] State kind `log`: one append-only log per writer, folded by readers in an order-independent way (sans-IO; wiring with routing)
 - [x] `log` compaction: entries below a cut, chosen by the holder of the hold from every replica's acks, folded into a snapshot; writers refuse to append below the cut (sans-IO; wiring with routing)
 - [x] State kind `blob`: large immutable objects addressed by hash, pulled in checked 1 MiB chunks from several sources, kept while pinned (sans-IO)
@@ -157,7 +157,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 
 - [ ] State kinds `counter` and `set` (CRDTs), and `queue` (leaderless consensus, fenced by epochs)
 - [ ] Replica placement spread across the clusters of the hierarchy, within each key's fault bound
-- [ ] Fast paths: a shared-memory link, pairwise between worker processes on one node, co-location by placement key
+- [ ] Fast paths: the shared-memory link driver of `noxerve-net` used by the runtime library, pairwise between worker processes on one node; co-location by placement key
 - [ ] Several QUIC streams per link, so that bulk traffic such as blob chunks also has its own flow control on the wire
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the runtime library where needed
 - [ ] UI services
@@ -182,21 +182,24 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] Hold voters that lost their state recover from a quorum before they vote, as `register` replicas do, also when their data directory is present but holds no state of an earlier start
 - [ ] One set per key and per hold whatever views the workers that first use it hold: no two replica sets pinned for one key across a partition, and no two voter sets chosen from different views ([protocol.md, section 13](protocol.md#13-open-questions), item 26)
 - [ ] A signal that a worker which lost its state has caught up on every key
+- [ ] No admission by a degraded worker: a worker cut off alone admits no newcomer, so that it never forms a second group with them
+- [ ] Partitions that heal whatever their length: two sides that were apart for more than `lost_rounds` (3,600 rounds) merge without a restart
 - [ ] Checks that the workers of a group decide admission alike and run each hold with the same parameters (items 18 and 28)
-- [ ] Bounded memory in the `SinkFence`, floors of workers that never return collected (item 36), and the pins of workers that lost their state ended
+- [ ] Settings the runtime library chooses itself: which worker founds a group, the replica count, load and relay limits and the timing of holds computed rather than set by the program
+- [ ] Bounded memory: the `SinkFence` bounded, floors of workers that never return collected (item 36), and the pins of workers that lost their state ended; `map` copies kept only on each key's replica set (item 21) and `map` tombstones collected; a worker's universe, the starts it knows of and its `register` client state bounded, and `passed/` removed once it is of no use; callables kept in replicated state counted and freed
 - [ ] Stored `blob` items read back and checked in bounded steps, so that a damaged copy is found and fetched again before it is needed
 - [x] The driver's interfaces: every task, listener, link, wait and stored file of a worker goes through them, denied elsewhere by lint, and a seeded world runs groups of whole workers in one thread
-- [ ] The deterministic core finished: `replicas`, `holds` and the rest of `links` and `calls` as state machines under the driver's single loop
+- [ ] The deterministic core finished: `replicas`, `holds` and the rest of `links` and `calls` as state machines under the driver's single loop; state operations that end by their caller's deadline or an event, not by fixed durations (the 5-second `register` timeout, the 1-second `map` read per replica); links closed by membership's verdicts, not by QUIC's own idle clock; a pacer that wakes a worker only for work, not about 115 times a second; periodic work on ticks replaced by events; and the driver's clock denied to the other modules by the time lint
 - [ ] Protocol version 1, the first stable wire format (not the envelope version in the hello, which only keeps builds that differ apart): a negotiated frame size, strict canonical decoding of NoxDataType, an envelope whose version is negotiated and that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)
 - [ ] The whole peer ID checked on relayed links, not 63 bits of it (item 30)
 - [ ] `quic://` link addresses without DNS names (item 16)
 - [ ] Bounds on the evaluation of credentials fixed by the protocol (item 24)
 - [x] One service per process: a host refuses a component of a second service, guests read clocks in steps of 1 ms and get no threads, and the engine's isolation settings are set explicitly
 - [ ] One worker per process, checked by the runtime library outside its own tests
-- [ ] Premises in the runtime library (M3): register calls that return the tag of the value they read or stored, `map` writes that name it and report a supersession, in the WIT and the SDK, the `premise` field of `map` entries in frames with its vectors, and a check that a key's premises come from one register
-- [ ] Labels in the SDK (M1, M2, M4 to M7): reads labelled with their rung, sinks that accept only values at or above theirs, the three ways up, folds of gathers bounded by their combiners' laws, and a marker for predicates that stay true under merge
-- [ ] Merge reads carried into quorum writes (M8): a quorum or consensus write fed by merge reads carries the writes those reads saw, and is not exposed before they are merged
+- [ ] Premises in the runtime library (mixing rule M3): register calls that return the tag of the value they read or stored, `map` writes that name it and report a supersession, in the WIT and the SDK, the `premise` field of `map` entries in frames with its vectors, and a check that a key's premises come from one register
+- [ ] Labels in the SDK (mixing rules M1, M2, M4 to M7): reads labelled with their rung, sinks that accept only values at or above theirs, the three ways up, folds of gathers bounded by their combiners' laws, and a marker for predicates that stay true under merge
+- [ ] Merge reads carried into quorum writes (mixing rule M8): a quorum or consensus write fed by merge reads carries the writes those reads saw, and is not exposed before they are merged
 - [ ] A CI check that the workspace builds no program of NoXerve's own: only build tools, test harnesses and examples
-- [x] A depth limit on the hot paths: CI counts the layers between a hosted service's call and the frames it causes ([foundations.md](foundations.md#depth-and-span)) and fails above four, or above the depth that `.github/deep-paths.txt` lists
-- [ ] The hot paths in fewer layers, with the SDK restructured: the `register` and `map` paths within four, and the target of three, the SDK, the runtime library's interface and the state machine; and the same limit for the calls of program workers and for the path from an arriving frame to the function it runs
+- [x] A depth limit on the hot paths: CI counts the modules of code between a hosted service's call and the frames it causes ([foundations.md](foundations.md#depth-and-span)) and fails above four, or above the depth that `.github/deep-paths.txt` lists
+- [ ] The hot paths through fewer modules, with the SDK restructured: the `register` and `map` paths within four, and the target of three, the SDK, the runtime library's interface and the state machine; and the same limit for the calls of program workers and for the path from an arriving frame to the function it runs
 - [ ] The checks checked: one module of generic law checks shared by the runtime primitives and the SDK, and planted bugs that each check must catch, such as a combiner declared commutative that is not and an increment declared idempotent
