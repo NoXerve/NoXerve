@@ -34,7 +34,7 @@ fn means() -> Vec<Mean> {
 
 #[allow(dead_code)]
 fn calls(args: fn() -> Payload) -> Result<(), Error> {
-    GET.call(1, args())
+    GET.call_key("ada", args())
         .within(Duration::from_millis(50))
         .hedge_after(Duration::from_millis(20))
         .send()?;
@@ -46,7 +46,7 @@ fn calls(args: fn() -> Payload) -> Result<(), Error> {
         .by(Deadline::after(Duration::from_millis(200)))
         .retry(3)
         .send()?;
-    CHARGE.call(1, args()).within(Duration::from_secs(2)).send()?;
+    CHARGE.call_key("order-7", args()).within(Duration::from_secs(2)).send()?;
     PAY.call_any(args())
         .within(Duration::from_secs(2))
         .retry(3)
@@ -61,8 +61,8 @@ fn calls(args: fn() -> Payload) -> Result<(), Error> {
         .reduce();
     let _ = total;
     let parts = noxerve::scope(Duration::from_millis(300), |s| {
-        let first = s.call(GET.call(1, args()));
-        s.call(CHARGE.call(2, args()).within(Duration::from_secs(1)));
+        let first = s.call(GET.call_key("ada", args()));
+        s.call(CHARGE.call_any(args()).within(Duration::from_secs(1)));
         let _ = first.join();
     });
     let _ = parts.all()?.ordered().into_vec();

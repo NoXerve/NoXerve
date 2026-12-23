@@ -211,14 +211,13 @@ impl hold::HostHolding for WorkerState {
         &mut self,
         h: Resource<HoldingRef>,
         token: Resource<TokenRef>,
-        to: WorkerId,
     ) -> wasmtime::Result<Result<(), WitError>> {
         let hold = self.holding(&h)?;
         let stamp = self.table.get(&token)?.stamp;
         if hold.held() != Some(stamp) {
             return Ok(Err(error(HoldError::NotHeld)));
         }
-        Ok(hold.handover(to).await.map_err(error))
+        Ok(hold.handover_next().await.map_err(error))
     }
 
     async fn voters(

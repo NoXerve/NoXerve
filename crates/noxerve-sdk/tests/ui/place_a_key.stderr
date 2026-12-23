@@ -1,0 +1,11 @@
+error[E0425]: cannot find function `place` in crate `noxerve`
+ --> tests/ui/place_a_key.rs:4:22
+  |
+4 |     let _ = noxerve::place(b"ada", 1);
+  |                      ^^^^^ not found in `noxerve`
+
+error[E0425]: cannot find function `place` in module `noxerve::__private::platform::group`
+ --> tests/ui/place_a_key.rs:5:50
+  |
+5 |     let _ = noxerve::__private::platform::group::place(b"ada", 1);
+  |                                                  ^^^^^ not found in `noxerve::__private::platform::group`

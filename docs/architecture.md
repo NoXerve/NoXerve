@@ -107,7 +107,7 @@ let worker = Worker::builder("org.example.greeter")
 | `broadcast(function, ...)` | calls every other worker at once |
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a callable of the program; invokes any callable, wherever its owner is |
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`, and streams the changes to the keys under a prefix with `watch(prefix, cursor)`, served by a replica the runtime library picks and resumed from any replica; a register also has `compare_and_set` |
-| `hold(name)` | opens a declared hold, then `acquire`, `try_acquire`, `held`, `confirm`, `observe`, `watch`, `holder`, `release`, `handover` |
+| `hold(name)` | opens a declared hold, then `acquire`, `try_acquire`, `held`, `confirm`, `observe`, `watch`, `holder`, `release`, `handover`, `handover_next` |
 | `blob(name)` | opens a declared `blob` object, then `put` or `put_reader` (streamed in chunks), `get` (a reader that fetches missing chunks from the replicas), `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`; see [replication.md](replication.md#running-blobs-between-workers) |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a worker (its addresses, detail, node and health), placement |
 | `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest worker on a node |
@@ -204,8 +204,8 @@ Imported by every hosted service:
 | Interface | Functions | Status |
 |---|---|---|
 | `types` | `payload`, `callable`, `error` | built |
-| `group` | `my-id`, `peers`, `place`, over its own group's view | built |
-| `peer` | `call`, `broadcast`, to the other workers of its group | built |
+| `group` | `my-id`, `peers`, over its own group's view, for logs and status | built |
+| `peer` | `call-key`, `call-any`, `broadcast`, to the other workers of its group, which the runtime library picks | built |
 | `state` | `store`: its own declared state (`map`, `register`, later `blob` with streams, `queue`) | built, replicated between workers |
 | `log` | structured logging | built |
 | `workers` | `spawn`, `stop`, `list`, its own workers | planned |
@@ -454,8 +454,8 @@ A hosted service has two contracts, both in WIT:
 
 | Imported by the service | Purpose |
 |---|---|
-| `group` | `my-id` (this worker's id), `peers`, `place` |
-| `peer` | `call` one worker, `broadcast` to all, by `interface.function` |
+| `group` | `my-id` (this worker's id), `peers`, for logs and status |
+| `peer` | `call-key` the worker responsible for a key, `call-any` one by load, `broadcast` to all, by `interface.function`; no call names its worker |
 | `state` | `store`: the replicated objects declared under `[state.<name>]` |
 | `log` | structured logging |
 | `types` | `payload`, `callable`, `error` |
@@ -498,7 +498,7 @@ Installing is planned to be declarative too: a deployment file pinned by hash, w
 
 Every call between processes is a frame on a link: a client's call to a worker, a worker's call to another worker of its group, and an invocation of a callable. The frames are defined in [protocol.md, section 9](protocol.md#9-frames-between-workers-and-clients-version-0-provisional).
 
-**The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The workers run gossip membership over their links, in rounds of each worker's own loop. The result is each worker's **view**: the workers it considers alive. `peers()` and `place()` (`group.peers` and `group.place` for a component) read it, and a crashed worker leaves every view within a number of rounds that grows with the logarithm of the group's size (12 rounds, 12 seconds at the default pace, for three workers).
+**The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The workers run gossip membership over their links, in rounds of each worker's own loop. The result is each worker's **view**: the workers it considers alive. `peers()` and `place()` read it (`group.peers` for a component, which has no `place`), and a crashed worker leaves every view within a number of rounds that grows with the logarithm of the group's size (12 rounds, 12 seconds at the default pace, for three workers).
 
 **Choosing the worker.** Every caller balances its own calls, from what it observes itself: there is no balancer and no message about load. For each worker it routes calls to, the runtime library keeps two numbers: the calls it has in flight there, and a peak EWMA of their latency, which jumps to a slow sample at once and comes down slowly. The worker itself is one of these workers, with no link in its latency.
 
@@ -534,7 +534,7 @@ sequenceDiagram
 
 **Sessions.** A function of a hosted component that returns a session to a client returns it as an opaque handle that stays valid while the client's connection is open; the session's methods run on the worker that holds it.
 
-**Calls within the group.** A worker calls another worker of its group with `call` (`peer.call` for a component), which sends the same call frame to that worker without a key, and `broadcast` (`peer.broadcast`), which sends it to every other worker in the view at once. A component that needs no particular worker calls `peer.call-any`, and one that needs the worker responsible for a key calls `peer.call-key`; the runtime library chooses by load as above, among the other workers.
+**Calls within the group.** A program worker calls another worker of its group with `call`, which sends the same call frame to that worker without a key, and `broadcast` (`peer.broadcast` for a component), which sends it to every other worker in the view at once. A component never names the worker: it calls `peer.call-any` when any worker will do, and `peer.call-key` for the worker responsible for a key; the runtime library chooses by load as above, among the other workers.
 
 **Relayed links.** When a worker cannot open a link to another worker of its group, because that worker is behind a NAT, on a link only its hub has, or across a partial partition, the runtime library reaches it through one or two workers that link to both. It picks the relay by a rendezvous score keyed by the destination, trying first the workers the destination lists in its metadata as holding a direct link to it. The two ends run TLS 1.3 inside the relayed stream and then exchange hellos, so admission and every frame are end to end; the relays pass on ciphertext. The relayed link is pooled like a direct one and carries calls, callables, sessions, state and membership. If a relay fails during a call, the call is sent again through the next relay only when its function may repeat. None of this reaches service code: a service never names a path or a relay.
 

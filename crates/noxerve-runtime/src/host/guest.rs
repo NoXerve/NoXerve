@@ -145,10 +145,6 @@ impl group::Host for WorkerState {
     async fn peers(&mut self) -> wasmtime::Result<Vec<WorkerId>> {
         Ok(self.mesh.view().members().to_vec())
     }
-
-    async fn place(&mut self, key: Vec<u8>, k: u32) -> wasmtime::Result<Vec<WorkerId>> {
-        Ok(self.mesh.place(&key, k as usize))
-    }
 }
 
 /// The arguments of a peer call: the payload's value is the list of
@@ -225,40 +221,6 @@ impl WorkerState {
 }
 
 impl peer::Host for WorkerState {
-    async fn call(
-        &mut self,
-        target: WorkerId,
-        function: String,
-        args: WitPayload,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let (value, handles) = match self.take(args)? {
-            Ok(taken) => taken,
-            Err(e) => return Ok(Err(e)),
-        };
-        if target == self.me {
-            return Ok(Err(WitError::Invalid(format!(
-                "`{function}` is this worker's own function; call it directly"
-            ))));
-        }
-        let args = match arguments(value) {
-            Ok(args) => args,
-            Err(e) => return Ok(Err(e)),
-        };
-        let (pedigree, _root, _) = self.begin(&function, &args);
-        let answer = self
-            .mesh
-            .peer_call(
-                target,
-                &function,
-                args,
-                handles,
-                self.caller.as_deref(),
-                pedigree,
-            )
-            .await;
-        self.answer(answer)
-    }
-
     async fn call_any(
         &mut self,
         function: String,

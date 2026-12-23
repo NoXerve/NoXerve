@@ -17,12 +17,16 @@
 //!     .retry(2)
 //!     .send()?;
 //!
-//! // `once`: sent once; `.retry(..)` here does not compile.
+//! // `once`: sent once; `.retry(..)` here does not compile. The
+//! // worker responsible for the order's key runs it.
 //! let receipt = functions::billing::CHARGE
-//!     .call(worker, order)
+//!     .call_key(order_id, order)
 //!     .within(Duration::from_secs(2))
 //!     .send()?;
 //! ```
+//!
+//! No call names its worker. The runtime library chooses it, by key or by
+//! load (rule G1).
 //!
 //! There is no call without a deadline: `send` exists only once `within` or
 //! `by` has set one (rule S3).
@@ -32,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use crate::gather::{Gather, Unordered};
 use crate::law::{Law, MayRepeat};
-use crate::{Error, Payload, WorkerId};
+use crate::{Error, Payload};
 
 /// The time by which a call returns a result or fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,18 +153,11 @@ impl<L: Law> Function<L> {
         L::NAME
     }
 
-    /// A call of this function on another worker of the service, with
-    /// `args`, whose value is the list of arguments, one per parameter.
-    /// A retry goes to the same worker. A call to this worker itself fails
-    /// with [`Error::Invalid`], from the host: "`function` is this worker's
-    /// own function; call it directly".
-    pub fn call(&self, worker: WorkerId, args: Payload) -> Call<L> {
-        self.to(To::Worker(worker), args)
-    }
-
-    /// A call of this function on any other worker of the service, which
-    /// the runtime library chooses by load for each attempt: the cheaper of
-    /// two workers drawn from the view, by calls in flight and latency. A
+    /// A call of this function on any other worker of the service, with
+    /// `args`, whose value is the list of arguments, one per parameter. The
+    /// runtime library chooses the worker by load for each attempt: the
+    /// cheaper of two workers drawn from the view, by calls in flight and
+    /// latency. A
     /// worker that failed costs more afterwards, so a retry or a hedge
     /// usually goes elsewhere. The host goes on to others as for
     /// [`call_key`](Self::call_key).
@@ -202,11 +199,9 @@ impl<L: Law> Function<L> {
     }
 }
 
-/// Where a call goes.
+/// Where a call goes. No variant names a worker (rule G1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum To {
-    /// This worker, every attempt.
-    Worker(WorkerId),
     /// A worker the runtime library chooses by load, for each attempt.
     Any,
     /// The worker responsible for the key, by load; attempt n takes the
@@ -217,8 +212,6 @@ pub(crate) enum To {
 /// One attempt, as the host is asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Attempt<'a> {
-    /// `peer.call`.
-    Worker(WorkerId),
     /// `peer.call-any`.
     Any,
     /// `peer.call-key`, with the attempt's number.
@@ -324,12 +317,12 @@ pub(crate) struct Outgoing {
 }
 
 impl Outgoing {
-    /// Sends the call through the host's `peer.call`, `peer.call-any` or
-    /// `peer.call-key`. The host refuses a call to this worker itself.
+    /// Sends the call through the host's `peer.call-any` or
+    /// `peer.call-key`. The host refuses a call with no other worker to run
+    /// on.
     pub(crate) fn send(self) -> Result<Payload, Error> {
         use crate::__private::platform::peer;
         self.send_through(|to, function, args| match to {
-            Attempt::Worker(worker) => peer::call(worker, function, args),
             Attempt::Any => peer::call_any(function, args),
             Attempt::Key(key, n) => peer::call_key(key, n, function, args),
         })
@@ -354,7 +347,6 @@ impl Outgoing {
                 return Err(last);
             }
             let to = match &self.to {
-                To::Worker(w) => Attempt::Worker(*w),
                 To::Any => Attempt::Any,
                 To::Key(key) => Attempt::Key(key, attempt),
             };
@@ -521,7 +513,7 @@ mod tests {
         const GET: Function<ReadOnly> = Function::new("notes.get");
         let mut sent = 0;
         let err = GET
-            .call(1, args())
+            .call_any(args())
             .within(Duration::from_secs(5))
             .retry(3)
             .hedge_after(Duration::from_millis(5))
@@ -539,7 +531,7 @@ mod tests {
         const GET: Function<ReadOnly> = Function::new("notes.get");
         let mut sent = 0;
         let err = GET
-            .call(1, args())
+            .call_any(args())
             .by(Deadline::after(Duration::ZERO))
             .retry(3)
             .send_through(|_, _, _| {
@@ -552,7 +544,7 @@ mod tests {
 
         // A reply after the deadline is dropped.
         let err = GET
-            .call(1, args())
+            .call_any(args())
             .within(Duration::from_millis(20))
             .send_through(|_, _, _| {
                 std::thread::sleep(Duration::from_millis(30));
@@ -573,12 +565,12 @@ mod tests {
     fn a_scope_bounds_its_calls() {
         const GET: Function<ReadOnly> = Function::new("notes.get");
         let scope = Deadline::after(Duration::from_millis(5));
-        let own = GET.call(1, args()).within(Duration::from_secs(5));
+        let own = GET.call_any(args()).within(Duration::from_secs(5));
         assert_eq!(own.bounded(scope).deadline, scope);
         let sooner = Deadline::after(Duration::from_millis(1));
-        let own = GET.call(1, args()).by(sooner);
+        let own = GET.call_any(args()).by(sooner);
         assert_eq!(own.bounded(scope).deadline, sooner);
-        let none = GET.call(1, args());
+        let none = GET.call_any(args());
         assert_eq!(none.bounded(scope).deadline, scope);
     }
 }

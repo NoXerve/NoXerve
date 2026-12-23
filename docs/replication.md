@@ -654,6 +654,7 @@ while let Some(epoch) = hold.held() {
 | `holder()` | the holder this worker knows of: itself, or the worker that last announced the newest epoch, until it announces that it stopped |
 | `release()` | stops contending, gives up an attempt under way, stops acting and releases the hold; the next contender is granted the next epoch at once |
 | `handover(worker)` | stops acting and has the voters grant the next epoch to `worker`'s current lifetime, which holds it at once and contends from then on |
+| `handover_next()` | as `handover`, to the worker the runtime library places next, the first other candidate of the succession order whose lifetime this worker knows. A hosted component's `handover` is this one, and names no worker |
 | `certificate()` | the certificate of the epoch this worker holds: send it with every effect |
 | `voter_set()` | the voters' keys and the instance, once this worker knows every voter's key: what a sink pins |
 | `observe_certified(certificate)` | takes in a certificate learned elsewhere: a newer epoch makes this worker stop, and a second holder of one epoch convicts the voters in both |

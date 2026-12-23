@@ -204,6 +204,20 @@ fn a_late_word_to_ask_for_the_hold_changes_nothing() {
     });
 }
 
+/// A holder that names no worker hands the hold to the one the runtime
+/// library places next: the first other candidate of the succession order.
+#[test]
+fn a_handover_goes_to_the_next_in_order() {
+    Ranked::each(async |r| {
+        r.lead(1).acquire().await.unwrap();
+        assert_eq!(r.lead(1).handover_next().await, Ok(()), "seed {}", r.seed);
+        r.has_it(0).await;
+        assert_eq!(r.lead(0).handover_next().await, Ok(()), "seed {}", r.seed);
+        r.has_it(1).await;
+        assert_eq!(r.lead(0).held(), None, "seed {}", r.seed);
+    });
+}
+
 /// A worker that ranks first asks for the hold, and its program gives up
 /// while the request travels. The hold ends with the one that wants it.
 #[test]

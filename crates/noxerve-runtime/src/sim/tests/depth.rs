@@ -31,7 +31,6 @@ const DEEP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/deep-path
 /// What a component asks of the host on a hot path.
 #[derive(Clone, Copy)]
 enum Op {
-    Call,
     CallKey,
     CallAny,
     RegisterRead,
@@ -45,7 +44,6 @@ enum Op {
 /// `State`, which wrap the bindings, and a hold's binding itself; the WIT
 /// boundary is one module.
 const PATHS: &[(&str, &[&str], Op)] = &[
-    ("call", &["sdk", "wit"], Op::Call),
     ("call-key", &["sdk", "wit"], Op::CallKey),
     ("call-any", &["sdk", "wit"], Op::CallAny),
     ("register-read", &["sdk", "wit"], Op::RegisterRead),
@@ -54,11 +52,9 @@ const PATHS: &[(&str, &[&str], Op)] = &[
     ("hold", &["wit"], Op::Hold),
 ];
 
-/// Runs `op` as the component `c` on worker 1, with `other` a worker of
-/// the group.
-async fn run(c: &mut Component, op: Op, other: WorkerId) -> Result<(), String> {
+/// Runs `op` as the component `c` on worker 1.
+async fn run(c: &mut Component, op: Op) -> Result<(), String> {
     match op {
-        Op::Call => c.call(other, "w.where", vec![]).await.map(drop),
         Op::CallKey => c.call_routed(Some(b"k"), "w.where", vec![]).await.map(drop),
         Op::CallAny => c.call_routed(None, "w.where", vec![]).await.map(drop),
         Op::RegisterRead => c.get("sum", b"n").await.map(drop),
@@ -85,20 +81,19 @@ fn measured() -> Vec<Vec<Stack>> {
         let mut c = Component::on(me.mesh(), &state);
         // Steady state: links to every worker, a fenced key, chosen voters.
         for w in me.peers().into_iter().filter(|&w| w != me.id()) {
-            c.call(w, "w.where", vec![]).await.unwrap();
+            me.call(w, "w.where", vec![], vec![]).await.unwrap();
         }
         c.put("sum", b"n", &Value::Int(1)).await.unwrap();
         let lead = me.hold("lead").unwrap();
         lead.acquire().await.unwrap();
         lead.release().await.unwrap();
         group.world.sleep(millis(500)).await;
-        let other = group.worker(2).unwrap().id();
         let mut all = Vec::new();
         for &(name, _, op) in PATHS {
             // The tasks it started run on after it returns.
             let world = group.world.clone();
             let operation = async {
-                let done = run(&mut c, op, other).await;
+                let done = run(&mut c, op).await;
                 world.sleep(millis(100)).await;
                 done
             };

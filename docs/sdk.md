@@ -235,17 +235,16 @@ let receipt = functions::billing::CHARGE
     .retry(2)
     .send()?;
 
-// once, without an effect key: sent once. `.retry(..)` or
-// `.hedge_after(..)` here does not compile.
+// once, without an effect key: sent once, to the worker responsible for
+// the order. `.retry(..)` or `.hedge_after(..)` here does not compile.
 let refund = functions::billing::REFUND
-    .call(worker, order)
+    .call_key(&order_id, order)
     .within(Duration::from_secs(2))
     .send()?;
 ```
 
 | Method | What it does |
 |---|---|
-| `F.call(worker, args)` | a call of `F` on one worker; a retry goes to the same worker |
 | `F.call_key(key, args)` | a call on the other worker responsible for `key`: the first placement ranks, unless the runtime library sees it overloaded (bounded loads), then the next in rank; if that one fails or is lost, the host goes on to others, up to three in all, where the function's law lets it run more than once; each retry or hedge begins with the next of that order, and this worker is left out |
 | `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn for the call and the attempt, by calls in flight and latency; the host goes on to others as for a call with a key; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
 | `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#task-groups-and-gathers) |
@@ -253,6 +252,8 @@ let refund = functions::billing::REFUND
 | `.retry(n)` | after an `unavailable` or `timeout` failure, sends the call up to `n` more times while the deadline allows. The host has tried up to three workers by then for `call_any` and `call_key`, so this is for a failure that passes, such as a group that is just starting; only for `read-only` and `idempotent` functions, and `once` functions with an effect key |
 | `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for the same functions |
 | `.send()` | sends the call and waits for the result, until the deadline at most |
+
+No call names its worker. The runtime library picks it, by key or by load, and a service cannot pick it instead (rule G1).
 
 The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.
 
@@ -266,9 +267,9 @@ In this version a hosted component runs one call at a time. A hedge's second cop
 use noxerve::algebra::Sum;
 
 let parts = noxerve::scope(Duration::from_millis(300), |s| {
-    for &worker in &shards {
+    for shard in &shards {
         if let Ok(args) = Payload::encode(&query) {
-            s.call(functions::index::COUNT.call(worker, args));
+            s.call(functions::index::COUNT.call_key(shard, args));
         }
     }
 });
@@ -392,10 +393,11 @@ noxerve::warn!("{} retries left", n);
 
 | Function | What it returns |
 |---|---|
-| `my_id()` | this worker's id |
-| `peers()` | the workers of this service in the current view |
-| `place(key, k)` | the `k` workers responsible for `key`; every worker computes the same answer without communicating |
+| `my_id()` | this worker's id, for logs and status |
+| `peers()` | the workers of this service in the current view, for logs and status |
 | `caller()` | who made the call this worker is running, as its credential says (see [Who may call](#who-may-call)) |
+
+No call or hold takes a worker id, so a service may not route by these. A call reaches the worker responsible for a key with `call_key`, and a hold's `handover` goes to the worker the runtime library places next for it.
 
 ### Everything else
 
@@ -443,7 +445,7 @@ The [contract](contract.md#the-contract) lists the rules a service follows so th
 | **Idempotent by default.** | Every exported function declares its law in `[laws]`; a service with a function that has none does not compile, and does not pack. `retry` and `hedge_after` exist only on handles to `read-only` and `idempotent` functions, and the runtime library repeats a call only when the callee's law allows it. State takes whole values: `put`, and no read-modify-write. |
 | **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
 | **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A task group ends its calls by its own deadline. |
-| **No singletons.** | `place(key, k)` picks the workers responsible for a key, and every worker gets the same answer. `peers()` is the current view, which changes. Use declared holds and linearizable keyed state for anything exclusive. |
+| **No singletons.** | `call_key` reaches the worker responsible for a key, which the runtime library picks. `peers()` is the current view, which changes. Use declared holds and linearizable keyed state for anything exclusive. |
 | **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
 | **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. Answers gathered from several workers are unordered, and reducing them needs a combiner whose result does not depend on which answered first. |
 | **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo noxerve pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
@@ -462,7 +464,9 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | a task group's task kept after the task group | `borrowed data escapes outside of closure` |
 | `#[noxerve::laws(..)]` without `tested_by` | `` `#[noxerve::laws]` needs `tested_by = <function>` `` |
 | a law trait implemented by hand | `the laws of ... are not declared` |
-| naming a node | ``cannot find type `Node` in crate `noxerve` `` (guarantee G1) |
+| a call to a named worker, through a handle or the raw bindings | ``no method named `call` found``, ``cannot find function `call` in module `peer` `` (guarantee G1) |
+| asking which workers placement gives a key | ``cannot find function `place` `` (guarantee G1) |
+| handing a hold to a named worker | `this method takes 1 argument but 2 arguments were supplied` (guarantee G1) |
 | a raw call through `peer` | ``could not find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 
@@ -470,7 +474,7 @@ Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are n
 
 ## Planned
 
-- **Deadlines in the platform interface.** `peer.call`, `peer.broadcast`, callable invocations and `dynamic` calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
+- **Deadlines in the platform interface.** `peer.call-key`, `peer.call-any`, `peer.broadcast`, callable invocations and `dynamic` calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
 - **Concurrent calls.** An asynchronous platform interface, so that the calls of a task group run at once, a hedge's second copy goes out while the first is running, and an error in one call of a task group cancels the others.
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.

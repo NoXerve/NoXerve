@@ -76,19 +76,6 @@ impl Component {
         Ok(self.0.take(payload).unwrap().unwrap().0)
     }
 
-    /// `peer.call` of `function` on `target`.
-    pub(crate) async fn call(
-        &mut self,
-        target: WorkerId,
-        function: &str,
-        args: Vec<Value>,
-    ) -> Result<Value, String> {
-        use bindings::noxerve::platform::peer::Host;
-        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
-        let got = self.0.call(target, function.into(), args).await.unwrap();
-        self.reply(got)
-    }
-
     /// `peer.call-key` of `function` for `key`, or `peer.call-any` without
     /// a key.
     pub(crate) async fn call_routed(
@@ -297,20 +284,22 @@ async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
     assert_eq!(seen.credential_id.len(), 64);
 }
 
-/// A component that calls its own worker through `peer.call` is told to
-/// call its function directly: the host refuses it, and the SDK leaves
-/// that to the host.
+/// A component alone in its group, whose call has no other worker to run
+/// on, is told to call its function directly: the host refuses it, and
+/// the SDK leaves that to the host.
 #[tokio::test]
 async fn a_component_cannot_call_its_own_worker() {
     let dir = tempfile::tempdir().unwrap();
     let w = hello(dir.path()).await;
     let mut c = Component::on(w.mesh(), &[]);
-    let hi = vec![Value::Text("hi".into())];
-    let err = c.call(w.id(), "greet.echo", hi).await.unwrap_err();
-    assert!(
-        err.starts_with("Error::Invalid(") && err.contains("own function"),
-        "{err}"
-    );
+    for key in [None, Some(&b"ada"[..])] {
+        let hi = vec![Value::Text("hi".into())];
+        let err = c.call_routed(key, "greet.echo", hi).await.unwrap_err();
+        assert!(
+            err.starts_with("Error::Invalid(") && err.contains("its own functions directly"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -436,9 +425,12 @@ async fn hosts_the_hello_service() {
             .unwrap(),
         vec![Val::Option(None)]
     );
-    // A peer call to this worker itself is refused: there is nobody
-    // else in its view.
-    let relayed = w.call("greet.relay", &[Val::U64(me)]).await.unwrap();
+    // A call by key has no other worker to run on: there is nobody else
+    // in its view.
+    let relayed = w
+        .call("greet.relay", &[Val::String("ada".into())])
+        .await
+        .unwrap();
     assert!(
         matches!(&relayed[..], [Val::Result(Err(Some(_)))]),
         "{relayed:?}"
@@ -761,5 +753,73 @@ async fn a_component_cannot_pass_the_size_of_its_space() {
     assert_eq!(
         fill(&mut w, "/cache/x", 1).await.map_err(|(kind, _)| kind),
         Err("NotFound".into())
+    );
+}
+
+/// Rule G1: no function of the user world takes a worker or a node, so a
+/// service cannot pick the worker that runs a call or takes a hold, nor
+/// the node one runs on. Every function the world `service-worker`
+/// imports is checked, resource methods included, and each type a
+/// parameter holds, however deep.
+#[test]
+fn the_user_world_names_no_worker() {
+    use wit_parser::{Resolve, Type, TypeDefKind, WorldItem};
+
+    /// Whether `ty` is, or holds, a worker id or something named a node.
+    fn names_a_worker(resolve: &Resolve, ty: &Type) -> bool {
+        let Type::Id(id) = ty else {
+            return false;
+        };
+        let def = &resolve.types[*id];
+        if def
+            .name
+            .as_deref()
+            .is_some_and(|n| n == "worker-id" || n.contains("node"))
+        {
+            return true;
+        }
+        let inner: Vec<&Type> = match &def.kind {
+            TypeDefKind::Record(r) => r.fields.iter().map(|f| &f.ty).collect(),
+            TypeDefKind::Tuple(t) => t.types.iter().collect(),
+            TypeDefKind::Variant(v) => v.cases.iter().filter_map(|c| c.ty.as_ref()).collect(),
+            TypeDefKind::Result(r) => r.ok.iter().chain(r.err.iter()).collect(),
+            TypeDefKind::Map(k, v) => vec![k, v],
+            TypeDefKind::Option(t)
+            | TypeDefKind::List(t)
+            | TypeDefKind::FixedLengthList(t, _)
+            | TypeDefKind::Type(t) => vec![t],
+            TypeDefKind::Future(t) | TypeDefKind::Stream(t) => t.iter().collect(),
+            _ => Vec::new(),
+        };
+        inner.into_iter().any(|t| names_a_worker(resolve, t))
+    }
+
+    let mut resolve = Resolve::default();
+    let (pkg, _) = resolve
+        .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
+        .unwrap();
+    let world = resolve
+        .select_world(&[pkg], Some("service-worker"))
+        .unwrap();
+    let mut functions = Vec::new();
+    for item in resolve.worlds[world].imports.values() {
+        match item {
+            WorldItem::Interface { id, .. } => {
+                functions.extend(resolve.interfaces[*id].functions.values())
+            }
+            WorldItem::Function(f) => functions.push(f),
+            WorldItem::Type { .. } => {}
+        }
+    }
+    assert!(functions.len() > 10, "{} functions", functions.len());
+    let naming: Vec<String> = functions
+        .iter()
+        .flat_map(|f| f.params.iter().map(move |p| (f, p)))
+        .filter(|(_, p)| p.name.contains("node") || names_a_worker(&resolve, &p.ty))
+        .map(|(f, p)| format!("{}({})", f.name, p.name))
+        .collect();
+    assert!(
+        naming.is_empty(),
+        "these name a worker or a node: {naming:?}"
     );
 }

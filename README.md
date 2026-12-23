@@ -34,11 +34,11 @@ A service declares what it is, and never how to run it. The runtime library deci
 | what a node must offer to run it (`[needs]`) | which nodes exist, and how they are configured |
 | how far it may scale (`[workers] min` and `max`) | how many workers run, on which nodes, and when they start, stop or move |
 
-No interface lets a service name a node, an address, a number of workers per node or a moment to act. Failure is not hidden: every call has a deadline, and returns a result or fails by then.
+No interface lets a service name a node, a worker, an address, a number of workers per node or a moment to act. Failure is not hidden: every call has a deadline, and returns a result or fails by then.
 
 The contract has two sides. The service follows the [service rules](docs/updates.md#the-rules-every-service-follows). In return, the runtime library guarantees that the service behaves the same wherever its workers run, and keeps it available and elastic while enough nodes that meet its needs are up and connected. This is NoXerve's first [design principle](docs/README.md#design-principles); its full contract is in [docs/contract.md](docs/contract.md).
 
-**Enforced by:** the WIT, whose user world has no interface that takes or returns a node; the SDK, which has no type for a node and sends no call without a deadline, each checked by a compile-fail test (`name_a_node`, `call_without_deadline`); and the runtime library, which ends every call by its deadline. Each design principle names its enforcer, and what none keeps true yet is in the [hardening list](docs/security.md#hardening-list).
+**Enforced by:** the WIT, whose user world has no function that takes a worker or a node (`the_user_world_names_no_worker`); the SDK, which has no call to a named worker, no placement query and no handover to a named worker, and sends no call without a deadline, each checked by a compile-fail test (`call_a_worker`, `place_a_key`, `hand_a_hold_to_a_worker`, `call_without_deadline`); and the runtime library, which ends every call by its deadline. Each design principle names its enforcer, and what none keeps true yet is in the [hardening list](docs/security.md#hardening-list).
 
 ## Parallel by default, coordinated only where correctness requires it
 
@@ -155,7 +155,7 @@ Each of these is left out on purpose; [docs/decisions.md](docs/decisions.md#what
 - **No state machine or simulation framework.** The runtime library's state machines implement its own `Machine` trait, whose laws are tested, and one seed replays a run.
 - **No files service.** Replicated files are a service primitive built from `log` and `blob` (planned).
 - **No assumption that any service is installed,** not even a service manager.
-- **No way to name a node** in a service.
+- **No way to name a node or a worker** in a service.
 
 ## Repository layout
 
