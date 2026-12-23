@@ -60,29 +60,24 @@ The cost is memory: one copy of the library and one engine per worker process. C
 A program builds a worker with `noxerve_runtime::Worker::builder` and starts it:
 
 ```rust
-use noxerve_runtime::{Decision, Event, Functions, Reply, Worker};
+use noxerve_runtime::{Event, Functions, Reply, SharedSecret, Worker};
 
 let functions = Functions::new().add("greet.echo", |req| async move {
     Ok(Reply::new(req.arg(0)?.clone()))
 });
+// At least 16 random bytes, the same in every worker of the group.
+let secret = SharedSecret::new(std::fs::read("greeter.secret")?)?;
 let worker = Worker::builder("org.example.greeter")
     .key_file("greeter.key")                 // its peer key, created if missing
     .listen("quic://0.0.0.0:43100")          // also unix:///path; repeat for more
     .advertise("quic://192.168.1.11:43100")  // the address the others dial
     .join("quic://192.168.1.10:43100")       // any worker will do
-    .credential(b"the shared secret".to_vec())
+    .admit_shared_secret(secret)              // only proofs of it cross a link
     .detail("name", "office")
     .map("visitors")                          // declared state
     .hold("scheduler")                       // a hold fenced by epoch, one holder per epoch
     .blob("files")                            // content-addressed blobs, in chunks
     .data_dir("greeter-data")                 // durable state: a hold voter's, blobs
-    .admit(|p| {
-        if p.credential == b"the shared secret" {
-            Decision::Allow
-        } else {
-            Decision::Deny("wrong secret".into())
-        }
-    })
     .on_event(|e| if let Event::Joined(peer) = e { println!("{} joined", peer.worker) })
     .functions(functions)                     // or .wasm(component) to host one
     .start()
@@ -97,8 +92,8 @@ let worker = Worker::builder("org.example.greeter")
 | a node name | the node the worker runs on, as its host names it; required for a per-node service |
 | an advertised address | the address the other workers dial, when it differs from the first listen address: a socket bound to `0.0.0.0` or `[::]`, a NAT, a published port |
 | join addresses | workers to join through; without any, the worker starts a group |
-| a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
-| an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link; required, and `admit_any` admits every peer for tests and closed networks |
+| a shared secret, an admission credential, a detail | what it proves or presents to every peer: of the secret only a proof bound to the link, of the credential one bound to its peer ID; the detail is gossiped to the group |
+| an admission decision | `(peer ID, role, credential, proof of the secret, detail) -> allow or deny`, asked on every link; required: `admit_shared_secret` admits the holders of the secret, `admit_credentials` those of an admission credential, and `admit_any` every peer, for tests and closed networks |
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete, superseded by a later start of the same worker |
 | the program's own functions, or a WebAssembly component | what answers calls |
 | declared state | `map`, `register` and `blob` objects, and holds; a component's manifest declares the objects |

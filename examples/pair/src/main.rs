@@ -6,12 +6,12 @@
 //! through the first:
 //!
 //! ```text
-//! pair --name ada --secret s3cret
-//! pair --name bob --secret s3cret --join quic://127.0.0.1:<port>
+//! pair --name ada --secret 'open sesame, the shared secret'
+//! pair --name bob --secret 'open sesame, the shared secret' --join quic://127.0.0.1:<port>
 //! ```
 //!
-//! Each process admits only peers that present the same secret, workers
-//! and clients alike, and prints the join, update and leave events it
+//! Each process admits only peers that prove they hold the same secret,
+//! workers and clients alike; the secret itself never leaves the process, and prints the join, update and leave events it
 //! sees. When a peer joins, each side calls the other, borrows the other's
 //! counter (a callable) and invokes it, writes to the shared map `notes`
 //! and the register `topic`, reads what the other wrote, and announces
@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use noxerve_runtime::{
-    Decision, Detail, Event, Failure, Functions, Gone, Reply, Request, Role, Value, Worker,
-    WorkerId,
+    Decision, Detail, Event, Failure, Functions, Gone, Reply, Request, Role, SharedSecret, Value,
+    Worker, WorkerId,
 };
 use tokio::io::AsyncBufReadExt;
 
@@ -50,7 +50,8 @@ struct Args {
     /// A name for this worker, in its detail.
     #[arg(long)]
     name: String,
-    /// The secret every worker and client must present.
+    /// The secret every worker and client must prove it holds: at least
+    /// 16 bytes, drawn at random outside an example.
     #[arg(long)]
     secret: String,
     /// Where to listen.
@@ -74,11 +75,10 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let secret = args.secret.into_bytes();
-    let expected = secret.clone();
+    let secret = SharedSecret::new(args.secret.into_bytes())?;
     let mut builder = Worker::builder(SERVICE)
         .listen(&args.listen)
-        .credential(secret)
+        .admit_shared_secret(secret)
         .detail("name", &args.name)
         .map("notes")
         .register("topic")
@@ -87,7 +87,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 Role::Client => "client",
                 Role::Worker { .. } => "worker",
             };
-            if p.credential == expected {
+            if p.shared_secret == Some(true) {
                 say!("admit {who} {}", p.worker);
                 Decision::Allow
             } else {
