@@ -207,8 +207,8 @@ jobs:
           cargo test --no-fail-fast --locked
           ${{ needs.pick.outputs.packages || '--workspace --exclude noxerve-example-pair --exclude noxerve-example-hold --exclude noxerve-example-host-wasm' }}
           ${{ !needs.pick.outputs.packages && runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
-      # Design principle 16: the layers and the waits of each hot path, read
-      # from the stack of the frames it causes, against a limit. The layers
+      # Design principle 16: the modules and the waits of each hot path, read
+      # from the stack of the frames it causes, against a limit. The modules
       # of the runtime library are measured; the SDK and the WIT boundary
       # are counted by rule, one each. The paths over the limit are listed
       # in .github/deep-paths.txt, and the list only gets shorter. It reuses

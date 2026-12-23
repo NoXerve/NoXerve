@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Plants the bugs that the simulation bus once found, for CI.
+"""Plants the bugs that the simulation bus once found, and others that a
+test must find, for CI.
 
 Each bug names the test in noxerve-replication that finds it for sure, or
 a check of its own that ends well only if it finds the bug. CI plants the
@@ -52,6 +53,8 @@ from plants_paths import (
     VERDICT,
     RUNTIME,
     PLACEMENT,
+    ISOLATION,
+    TOOL,
     on,
     on_runtime,
 )
@@ -379,10 +382,10 @@ PLANTS |= {
     ],
 }
 
-# Depth: a module that only passes a peer call on to the mesh is a layer
+# Depth: a module that only passes a peer call on to the mesh is a module
 # more on the hot path of a call (docs/foundations.md, "Depth and span"):
-# one in no layer yet, and one of a declared layer, which takes the call
-# over the limit.
+# one that the check does not know yet, and one that it knows, which takes
+# the call over the limit.
 PASSES_ON = (
     "\n"
     "pub(crate) mod passes_on {\n"
@@ -419,7 +422,7 @@ def passed_on(module):
 
 
 PLANTS |= {
-    "pass-on-layer": [
+    "pass-on-module": [
         (
             RUNTIME + "callables.rs",
             "use crate::serve::Job;\n",
@@ -428,9 +431,9 @@ PLANTS |= {
         (
             RUNTIME + "host/guest.rs",
             "        let answer = self\n            .mesh\n            .peer_call(\n",
-            f"        let answer = if {on('pass-on-layer')} {{\n"
+            f"        let answer = if {on('pass-on-module')} {{\n"
             "            " + passed_on("callables") +
-            f"        }} else if {on('pass-on-declared-layer')} {{\n"
+            f"        }} else if {on('pass-on-declared-module')} {{\n"
             "            " + passed_on("replicas") +
             "        } else {\n"
             "            self\n            .mesh\n            .peer_call(\n",
@@ -441,7 +444,7 @@ PLANTS |= {
             "                pedigree,\n            )\n            .await\n        };\n        self.answer(answer)\n    }\n\n    async fn call_any(",
         ),
     ],
-    "pass-on-declared-layer": [
+    "pass-on-declared-module": [
         (
             RUNTIME + "replicas.rs",
             "use std::time::Duration;\n",
@@ -512,6 +515,41 @@ PLANTS |= {
             "route.open.is_empty() && now >= route.deadline",
             f"route.open.is_empty() && now >= route.deadline && !{on('waits-past-deadline')}",
         ),
+    ],
+}
+
+# The host: compiled code private to its account, one service per
+# process, and coarse clocks for its guests (docs/security.md). The tool: nonces used once (the same).
+PLANTS |= {
+    "shared-cache-dir": [
+        (
+            RUNTIME + "host.rs",
+            "noxerve_net::create_private_dir(dir)?;",
+            f"if {on('shared-cache-dir')} {{ std::fs::create_dir_all(dir)?; }} "
+            "else { noxerve_net::create_private_dir(dir)?; }",
+        )
+    ],
+    "two-services-one-host": [
+        (
+            ISOLATION,
+            "if held != service {",
+            f"if held != service && !{on('two-services-one-host')} {{",
+        )
+    ],
+    "fine-clock": [
+        (
+            ISOLATION,
+            "let nanos = d.as_nanos() / step * step;",
+            f"let nanos = if {on('fine-clock')} {{ d.as_nanos() }} "
+            "else { d.as_nanos() / step * step };",
+        )
+    ],
+    "nonce-reuse": [
+        (
+            TOOL + "used.rs",
+            "let seen = text.lines()",
+            f"let seen = !{on('nonce-reuse')} && text.lines()",
+        )
     ],
 }
 
@@ -599,10 +637,10 @@ CHECKS = {
     "proof-without-prover": "! cargo test --release --locked -p noxerve-runtime --lib "
     "secret::tests::a_proof_is_bound_to_its_connection_and_its_prover -- --exact",
     # In the dev profile, whose line tables the depth check reads.
-    "pass-on-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "pass-on-module": "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
-    "| grep 'call: callables.rs:[0-9]* is on the path and in no layer'",
-    "pass-on-declared-layer": "cargo test --locked -p noxerve-runtime --lib "
+    "| grep 'call: callables.rs:[0-9]* is on the path and in no module'",
+    "pass-on-declared-module": "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
     "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
     "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",
@@ -616,6 +654,14 @@ CHECKS = {
     "tests::an_attempt_that_never_went_out_leaves_the_last_one_not_due -- --exact",
     "waits-past-deadline": "! cargo test --release --locked -p noxerve-runtime --lib machines::sim::"
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
+    "shared-cache-dir": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "host::isolation::tests::the_compiled_code_is_this_accounts_alone -- --exact",
+    "two-services-one-host": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "host::isolation::tests::a_host_runs_workers_of_one_service_only -- --exact",
+    "fine-clock": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "host::isolation::tests::a_guest_reads_time_in_steps -- --exact",
+    "nonce-reuse": "! cargo test --release --locked -p cargo-noxerve --test nonces "
+    "nonces_that_come_back_are_refused_after_a_restart -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of
@@ -767,9 +813,9 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    for crate in (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT):
-        lib = crate + "lib.rs"
-        texts[lib] = (ROOT / lib).read_text() + SWITCH
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT)
+    for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
+        texts[root] = (ROOT / root).read_text() + SWITCH
     for file, text in texts.items():
         (ROOT / file).write_text(text)
 

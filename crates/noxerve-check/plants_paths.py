@@ -18,6 +18,8 @@ MEMBERSHIP = "crates/noxerve-membership/src/"
 VERDICT = MEMBERSHIP + "verdict.rs"
 RUNTIME = "crates/noxerve-runtime/src/"
 PLACEMENT = "crates/noxerve-placement/src/"
+ISOLATION = RUNTIME + "host/isolation.rs"
+TOOL = "crates/cargo-noxerve/src/"
 
 
 def on(name):
