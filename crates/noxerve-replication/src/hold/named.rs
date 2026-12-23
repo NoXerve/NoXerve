@@ -30,9 +30,14 @@ impl HoldCandidate {
             refusal: Refusal::Named { .. },
             ..
         } = reply
-            && matches!(&self.state, State::Grant { round: r, .. } if r.id == *round)
+            && let State::Grant { round: r, token } = &self.state
+            && r.id == *round
         {
+            // It stored nothing of this grant, nor keeps an older epoch of
+            // this member, as it names only while nobody holds there.
+            let floor = self.last_token(*token);
             self.made_way_at.insert(voter);
+            self.stays.insert(voter, floor);
         }
     }
 
@@ -44,10 +49,12 @@ impl HoldCandidate {
     ///
     /// A voter that refused the grant `named` stored nothing, and keeps no
     /// epoch for this member, as it names only while nobody holds there:
-    /// the release of the epoch asked for skips it. Stored there, that
-    /// release would void a grant of the same epoch to the member it names,
-    /// which chose its epoch from what the same voters said, and the two
-    /// would go on voiding each other's.
+    /// the release of the epoch asked for skips it, as every release of an
+    /// epoch no newer does ([`release_past_stays`](Self::release_past_stays)).
+    /// Stored there, that release would void a grant of the same epoch to
+    /// the member it names, which chose its epoch from what the same voters
+    /// said, and the two would go on voiding each other's; and it would end
+    /// the pre-vote that waits there for this member's turn.
     ///
     /// A voter that refused it so, and answered its pre-vote again during
     /// the grant round, said more already, and that pre-vote is withdrawn:
@@ -63,23 +70,40 @@ impl HoldCandidate {
         let mut out = self.fail_attempt(false);
         out.retain(|o| !matches!(o, Output::Withdraw(v, _) if at.contains(v)));
         self.open.extend(at.iter().copied());
-        self.release_past_made_way(&mut out);
         out
     }
 
-    /// Leaves the voters where this member made way out of the release
-    /// round under way, which `out` begins: each stored nothing for it,
-    /// and counts as one that keeps nothing for it. Taken there, the
-    /// release would end the pre-vote that waits there for this member's
-    /// turn, as a release ends each older attempt of its member, and the
-    /// member would wait for a word that never comes. So also when the
-    /// epoch asked for is kept after the attempt, and released later
-    /// ([`release_kept`](Self::release_kept)).
-    pub(super) fn release_past_made_way(&mut self, out: &mut Vec<Output>) {
-        let at = self.made_way_at.clone();
-        if at.is_empty() {
+    /// Leaves out of the release round under way, which `out` begins, the
+    /// voters where a pre-vote of this member is to stay ([`stays`]) and
+    /// that keep nothing of it as new as `token`: each counts as one that
+    /// released. Taken there, the release would end the pre-vote that
+    /// waits there, as a release ends each older attempt of its member, and
+    /// the member would wait for a word that never comes. A voter that may
+    /// keep `token` takes the release, which ends the pre-vote there: the
+    /// member no longer waits for that voter's word, and asks again once
+    /// idle if it waits for no other.
+    ///
+    /// Every release round without a successor goes through here, from
+    /// [`start_release`](Self::start_release): a failed grant, an epoch
+    /// kept and released later, a `back` or a take-over that an idle
+    /// member releases, and one released again once a round ends.
+    ///
+    /// [`stays`]: Self::stays
+    pub(super) fn release_past_stays(&mut self, token: Stamp, out: &mut Vec<Output>) {
+        if self.stays.is_empty() {
             return;
         }
+        let (past, reached): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.stays)
+            .into_iter()
+            .partition(|&(_, floor)| token <= floor);
+        for v in reached.keys() {
+            self.made_way_at.remove(v);
+        }
+        self.stays = past;
+        if self.stays.is_empty() {
+            return;
+        }
+        let at: BTreeSet<WorkerId> = self.stays.keys().copied().collect();
         if let State::Releasing {
             round,
             successor: None,

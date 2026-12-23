@@ -1460,10 +1460,12 @@ fn a_candidate_leaves_its_pre_votes_at_every_voter_it_counts_out() {
 /// epoch it asked for. Its next attempt waits at voters 1 and 2, which
 /// name 20, with voter 3 out of reach, and 20 says that its release found
 /// no way to voter 1: 10 counts it out, makes way, and releases the epoch
-/// it kept. Voter 1 answers that release without naming 20, so it counts
-/// in reach again; once voter 2's answer ends the release, 10 asks anew.
+/// it kept, past voter 1, which keeps 20's epoch and not 10's, and where
+/// 10's pre-vote stays. Once voter 2's answer ends the release, 10 waits;
+/// voter 1 then answers that pre-vote without naming 20, so it counts in
+/// reach again, and 10 asks anew.
 #[test]
-fn a_candidate_whose_voter_counts_in_again_during_a_release_asks_anew_after_it() {
+fn a_candidate_whose_voter_counts_in_again_after_a_release_asks_anew() {
     let mut c = HoldCandidate::new(10, 1, config(), 1);
     let pre_vote = |round, refusal| HoldReply::PreVote {
         round,
@@ -1497,13 +1499,19 @@ fn a_candidate_whose_voter_counts_in_again_during_a_release_asks_anew_after_it()
     let out = c.handle_peer(20, unreleased);
     assert!(
         out.iter()
-            .any(|o| matches!(o, Output::Request(1, HoldRequest::Release { .. }))),
+            .any(|o| matches!(o, Output::Request(2, HoldRequest::Release { .. }))),
         "{out:?}"
     );
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Request(1, HoldRequest::Release { .. }))),
+        "its pre-vote stays at voter 1: {out:?}"
+    );
     assert!(!c.is_attempting());
-    c.handle(1, sign(1, 10, HoldReply::Released { round: r(4) }));
-    assert_eq!(c.unreleased().get(&1), None);
     let out = c.handle(2, sign(2, 10, HoldReply::Released { round: r(4) }));
+    assert!(c.is_idle(), "{out:?}");
+    let out = c.handle(1, sign(1, 10, pre_vote(r(3), None)));
+    assert_eq!(c.unreleased().get(&1), None);
     assert!(c.is_attempting(), "{out:?}");
     assert!(
         out.iter()

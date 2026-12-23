@@ -1229,6 +1229,16 @@ pub struct HoldCandidate {
     /// member: its pre-vote waits at each, and it asks again only once
     /// one of them says more of it.
     made_way_at: BTreeSet<WorkerId>,
+    /// The voters where a pre-vote of this member is to stay after its
+    /// attempt ended, those where it made way and those counted out for
+    /// a member that cannot release, each with the newest epoch that the
+    /// voter is known to keep nothing of this member at or below: it
+    /// named another member, or kept another's epoch, while it refused
+    /// this one. Every release goes past such a voter if its epoch is no
+    /// newer, as a release ends each older attempt of its member there;
+    /// a newer one, which the voter may keep, goes to it, and the pre-vote
+    /// there ends ([`release_past_stays`](Self::release_past_stays)).
+    stays: BTreeMap<WorkerId, Stamp>,
     /// The last attempt failed for a reason that no event announces: the
     /// next one waits for the heartbeat, or for a voter to come back.
     stalled: bool,
@@ -1275,6 +1285,7 @@ impl HoldCandidate {
             open: BTreeSet::new(),
             kept_place: false,
             made_way_at: BTreeSet::new(),
+            stays: BTreeMap::new(),
             stalled: false,
             unreached: BTreeSet::new(),
             next_round: 0,
@@ -1554,6 +1565,7 @@ impl HoldCandidate {
         self.state = State::PreVote { round };
         self.stalled = false;
         self.made_way_at.clear();
+        self.stays.clear();
         // Its pre-vote takes the place of each naming its release kept.
         self.kept_place = false;
         self.send_round()
@@ -1592,7 +1604,11 @@ impl HoldCandidate {
             token,
             successor,
         };
-        self.send_round()
+        let mut out = self.send_round();
+        if successor.is_none() {
+            self.release_past_stays(token, &mut out);
+        }
+        out
     }
 
     /// The newest token this candidate asked for or was handed, or
@@ -2600,15 +2616,11 @@ impl HoldCandidate {
     /// Releases the token an idle member kept after an attempt that ended
     /// in a `back`, for a member that knows the holder will not hand it
     /// the hold: one that ranks before it. Does nothing unless idle with
-    /// such a token. The voters where it made way are left out, as they
-    /// keep nothing for it, and its pre-vote waits there.
+    /// such a token. The voters where its pre-vote is to stay are left out
+    /// as every release leaves them out ([`release_past_stays`](Self::release_past_stays)).
     pub fn release_kept(&mut self) -> Vec<Output> {
         match (&self.state, self.stray) {
-            (State::Idle, Some(stray)) => {
-                let mut out = self.start_release(stray, None);
-                self.release_past_made_way(&mut out);
-                out
-            }
+            (State::Idle, Some(stray)) => self.start_release(stray, None),
             _ => Vec::new(),
         }
     }

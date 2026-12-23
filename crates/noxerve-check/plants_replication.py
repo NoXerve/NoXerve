@@ -472,11 +472,24 @@ PLANTS = {
     "releases-kept-where-made-way": [
         (
             HOLD,
-            "                let mut out = self.start_release(stray, None);\n                self.release_past_made_way(&mut out);",
-            "                let mut out = self.start_release(stray, None);\n"
-            f"                if !{on('releases-kept-where-made-way')} {{\n"
-            "                    self.release_past_made_way(&mut out);\n"
-            "                }",
+            "            (State::Idle, Some(stray)) => self.start_release(stray, None),",
+            "            (State::Idle, Some(stray)) => {\n"
+            f"                if {on('releases-kept-where-made-way')} {{\n"
+            "                    self.stays.clear();\n"
+            "                }\n"
+            "                self.start_release(stray, None)\n"
+            "            }",
+        )
+    ],
+    "releases-where-made-way-on-a-back": [
+        (
+            HOLD,
+            "                        self.stray = self.stray.max(Some(mine));\n                        self.start_release(mine, None)",
+            "                        self.stray = self.stray.max(Some(mine));\n"
+            f"                        if {on('releases-where-made-way-on-a-back')} {{\n"
+            "                            self.stays.clear();\n"
+            "                        }\n"
+            "                        self.start_release(mine, None)",
         )
     ],
     "releases-where-refused-named": [

@@ -250,6 +250,90 @@ fn a_kept_epoch_is_released_past_the_voters_where_its_member_made_way() {
     assert!(asks(&out), "voter 1 said more: {out:?}");
 }
 
+/// 20 asks with yes from voters 1 and 2; 10, which ranks before it, comes
+/// to wait at 1 and 3, which name 10. 20's grant is taken at 2 and refused
+/// `named` at 1 and 3: it makes way there, where its pre-vote waits for its
+/// turn, and releases its epoch at 2. Before that release comes, 10 asks
+/// at 2, which names 20 as holder, and 10 tells 20 that it claims the
+/// hold. 20 releases that epoch again, as it does not hold: past 1 and 3,
+/// as any release of an epoch that they refused it. Taken there, it would
+/// end the pre-votes that wait there, and once 10 held and let go, 20
+/// would wait for ever.
+#[test]
+fn a_back_from_a_better_member_releases_past_the_voters_where_it_made_way() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let pre_votes = c.resume();
+    let Some(Output::Request(_, HoldRequest::PreVote { round: asked, .. })) =
+        pre_votes.first().cloned()
+    else {
+        panic!("{pre_votes:?}");
+    };
+    let yes = HoldReply::PreVote {
+        round: asked,
+        refusal: None,
+        highest: token(0),
+    };
+    let mut out = c.handle(1, sign(1, 20, yes));
+    out.extend(c.handle(2, sign(2, 20, yes)));
+    let Some(Output::Request(
+        _,
+        HoldRequest::Grant {
+            round, token: t, ..
+        },
+    )) = out.last().cloned()
+    else {
+        panic!("{out:?}");
+    };
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    let granted = HoldReply::Granted {
+        round,
+        token: t,
+        holder: lifetime(20),
+    };
+    let mut out = c.handle(1, sign(1, 20, named));
+    out.extend(c.handle(2, sign(2, 20, granted)));
+    out.extend(c.handle(3, sign(3, 20, named)));
+    let releases = |out: &[Output]| -> Vec<WorkerId> {
+        (out.iter())
+            .filter_map(|o| match o {
+                Output::Request(v, HoldRequest::Release { .. }) => Some(*v),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(releases(&out), [2], "{out:?}");
+    assert_eq!(c.made_way_at(), &BTreeSet::from([1, 3]));
+    assert!(c.is_idle(), "{out:?}");
+    let back = PeerMessage::Back {
+        rank: 0,
+        version: 0,
+        incarnation: 1,
+        token: t,
+        claims: true,
+    };
+    let out = c.handle_peer(10, back);
+    assert!(
+        releases(&out).iter().all(|v| ![1, 3].contains(v)),
+        "the pre-votes at 1 and 3 stay: {out:?}"
+    );
+    assert_eq!(c.made_way_at(), &BTreeSet::from([1, 3]));
+    let free = HoldReply::PreVote {
+        round: asked,
+        refusal: None,
+        highest: t,
+    };
+    let out = c.handle(3, sign(3, 20, free));
+    assert!(
+        (out.iter()).any(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. })))
+            || !c.is_idle(),
+        "voter 3 said more: {out:?}"
+    );
+}
+
 /// 10 waits at a voter where 9 holds, and is told so; 9 releases, the
 /// voter names 10, and 9, which ranks before it, comes to hold there again
 /// under a newer epoch. 10 hears of it again: a member that holds again

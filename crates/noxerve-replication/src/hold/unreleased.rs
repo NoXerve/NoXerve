@@ -211,6 +211,8 @@ impl HoldCandidate {
         // are on their way: once such a voter can grant, as when membership
         // tells it the member it keeps the epoch for is dead, it answers,
         // and this candidate, hearing it, asks anew.
+        let floor = self.last_token(self.highest);
+        self.stays.extend(out.iter().map(|&v| (v, floor)));
         let mut made_way = self.fail_attempt(true);
         made_way.retain(|o| !matches!(o, Output::Withdraw(v, _) if out.contains(v)));
         self.open.extend(out);
