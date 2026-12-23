@@ -70,13 +70,13 @@ worker_id = u64be-decode(peer_id[0..8]) & 0x7fffffffffffffff
 
 That is, the first 8 bytes of the peer ID read as a big-endian unsigned integer, with the most significant bit cleared, so that every worker id also fits a signed 64-bit integer (the NoxDataType `Int` of section 5.1, and the integers of most languages). The peer ID above has the worker id `0x6c31041268f47160`, in decimal `7796016907071811936`.
 
-A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any size of root cluster.
+A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any size of root cluster ([L9](facts.md#layer-1-links)).
 
 ### 2.5 Incarnation
 
 An **incarnation** names one start of a worker's process: an unsigned 64-bit integer that differs from every incarnation an earlier start of the same worker id used. A worker takes its incarnation when it starts, before it sends anything:
 
-- It is `c · 2³² + x`. `c`, the **count**, numbers the starts of the worker from 1, and `x`, the **draw**, is a number below 2³² from a cryptographically secure random source.
+- It is `c · 2³² + x`. `c`, the **count**, numbers the starts of the worker from 1, and `x`, the **draw**, is a number below 2³² from a cryptographically secure random source. Two starts with the same count therefore share an incarnation with probability 2⁻³², and then nothing tells them apart ([L9](facts.md#layer-1-links)).
 - A start takes the count of the last start it knows of plus one: the one in its data directory, or a later one that a worker it joins through names. Without either, it takes the count 1.
 - It stores its incarnation on stable storage, synced, before it uses it, if it has a data directory. The reference implementation keeps it as decimal text in the file `incarnation`, and refuses to start if the file is damaged or no count is left.
 

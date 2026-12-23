@@ -298,7 +298,7 @@ A combiner is a type with `Combine::combine(self, other) -> Self`. Its laws are 
 | `Commutative` | `a ⊕ b == b ⊕ a` | combining parts in arrival order |
 | `Idempotent` | `a ⊕ a == a` | parts that arrive more than once |
 
-`Monoid` is associative with an identity, `CommutativeMonoid` adds commutativity, and `Lattice` adds idempotence. The laws hold by construction for `Max`, `Min`, `Sum` (of integers, wrapping; there is no `Sum` of floating-point numbers, whose addition is not associative), `SetUnion`, `MapUnion` (with the laws of its values) and tuples of combiners. A combiner of your own declares its laws with an attribute that also tests them:
+`Monoid` is associative with an identity, `CommutativeMonoid` adds commutativity, and `Lattice` adds idempotence. The laws hold by construction for `Max`, `Min`, `Sum` (of integers, wrapping; there is no `Sum` of floating-point numbers, whose addition is not associative: [L44](facts.md#layer-5-calls)), `SetUnion`, `MapUnion` (with the laws of its values) and tuples of combiners. A combiner of your own declares its laws with an attribute that also tests them:
 
 ```rust
 #[derive(Clone, Debug, Default, PartialEq)]

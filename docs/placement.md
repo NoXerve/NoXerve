@@ -88,7 +88,7 @@ Without load, the hot key's worker and the slow worker receive more than they ca
 | keyed calls, busiest worker / mean: bounded loads | 1.25 | 1.25 | c = 1.25 |
 | keyed calls placed off their first rank | 65% | 68% | – |
 | calls without a key, busiest worker above the mean: one random choice | 12 | 12 | – |
-| calls without a key, busiest worker above the mean: two choices | 2 | 2 | ln ln n / ln 2 + 2: 4.8 and 5.1 |
+| calls without a key, busiest worker above the mean: two choices | 2 | 3 | ln ln n / ln 2 + 2: 4.8 and 5.1 |
 
 ### Broadcast trees
 
@@ -268,7 +268,7 @@ Every worker runs one state machine. Workers are identified by their `WorkerId` 
   |---|---|---|---|---|---|---|---|
   | Workers that have to be left for a verdict | 1 | 2 | 3 | 3 | 4 | 4 | 4 |
 
-  With fewer left, the others stay suspected and in the view until enough of them are back. No rule can do better: for two workers of five, "the three others crashed" and "we two are cut off from three that live" look the same, and a rule that decides in the first case lets the two drop the three in the second. When a group of five splits into two and three, the three declare the two dead and go on as three; the two decide nothing and keep all five in their view; and once the split heals, the two refute the verdict and all hold one view again. A group of two has nobody to ask, so each of the two declares the other dead when it is cut off.
+  With fewer left, the others stay suspected and in the view until enough of them are back. No rule can do better ([L2](facts.md#beneath-the-stack-the-environment)): for two workers of five, "the three others crashed" and "we two are cut off from three that live" look the same, and a rule that decides in the first case lets the two drop the three in the second. When a group of five splits into two and three, the three declare the two dead and go on as three; the two decide nothing and keep all five in their view; and once the split heals, the two refute the verdict and all hold one view again. A group of two has nobody to ask, so each of the two declares the other dead when it is cut off.
 
   The majority is one of the view of now. The view shrinks only by verdicts that such a majority gave and by departures that were announced. So a side that was cut off goes on declaring workers dead only once it was a majority of an earlier view: the three of five that declared the two dead hold a view of three, and two of them that still hear each other are a majority of it. In a view of eight or more, any four decide, so two sides of four or more each declare the other dead, and they merge once the links work again.
 

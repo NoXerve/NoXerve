@@ -298,7 +298,7 @@ A read followed by a write is not idempotent in general: reading a counter and w
 | A: crash and crash-recovery, signed (the default) | 0: liars are detected, not masked | at least 1 replica | 2f + 1 | majority, ⌊n/2⌋ + 1 | f < n/2 |
 | B: `byzantine` (declared, planned) | f | at least f + 1 replicas, so one honest | 3f + 1, on pairwise distinct nodes | ⌈(n + f + 1)/2⌉, 2f + 1 when n = 3f + 1 | f < n/3 |
 
-**The fault model.** NoXerve's quorums are majorities, so an object keeps its laws while fewer than half of its replicas are faulty at once by crash or crash-recovery, amnesia included. A Byzantine worker is detected and evicted, not masked. Holds are built this way: their votes and answers are signed, their epochs carry certificates, and two votes of one key for two holders of one epoch are a proof that stops every worker of the hold from counting that voter. For the other objects, and for eviction through the trust epoch, this is planned:
+**The fault model.** NoXerve's quorums are majorities ([L18](facts.md#layer-4-state)), so an object keeps its laws while fewer than half of its replicas are faulty at once by crash or crash-recovery, amnesia included. A Byzantine worker is detected and evicted, not masked. Holds are built this way: their votes and answers are signed, their epochs carry certificates, and two votes of one key for two holders of one epoch are a proof that stops every worker of the hold from counting that voter. For the other objects, and for eviction through the trust epoch, this is planned:
 
 - **Statements.** Every replicated write (a delta, an append, a register write, a pin), every quorum answer (a read reply, an acknowledgement) and every vote (a grant, a promise, an acceptance, an epoch increment) is signed by the process that makes it, over its content, its object and the trust epoch it was made under. A correct process applies, counts or passes on no statement that does not verify, so a worker can write only as itself. Calls are not statements, and no reply to a call counts toward a quorum.
 - **Certificates.** A quorum of signed votes or acknowledgements is a certificate: a hold's epoch carries the certificate of its grant, and a completed linearizable write keeps its certificate of acknowledgements.
@@ -421,7 +421,7 @@ Principle 1 says a service's results do not depend on its placement: who runs it
 
 ## When coordination is needed
 
-Two theorems draw the line between work that needs no coordination and work that does.
+Two theorems draw the line between work that needs no coordination and work that does ([L28](facts.md#layer-4-state)).
 
 - **Monotone programs need none.** A program has a consistent, coordination-free distributed implementation if and only if it is monotone (Hellerstein and Alvaro; proved by Ameloot, Neven and Van den Bussche). Consistent here means confluent: the same output for every order and batching of the input.
 - **Invariant confluence is the exact condition.** A set of operations can run without coordination, stay available and converge while keeping an invariant I, if and only if it is invariant-confluent for I (Bailis et al.).
@@ -1037,7 +1037,7 @@ Both say the same thing: a rewrite that duplicates or merges calls is sound only
 
 ## Cost laws
 
-The laws above say what the runtime library may do. The cost laws say what it is worth, and why principle 2 promises no speed-up:
+The laws above say what the runtime library may do. The cost laws say what it is worth, and why principle 2 promises no speed-up ([L41 to L43](facts.md#layer-5-calls)):
 
 - **Fixed work.** With a serial fraction σ, the speed-up on p workers is 1 / (σ + (1 − σ) / p), never more than 1/σ.
 - **Scaled work.** If the work grows with the number of workers, the scaled speed-up is σ + (1 − σ)p.
@@ -1117,7 +1117,7 @@ The tests follow the tiers.
 - **Service primitives get refusal tests:** the compile-fail cases of `crates/noxerve-sdk/tests/ui` and `pack_refuses_a_function_without_a_law` check that the SDK and `cargo noxerve pack` refuse code that relies on a law it was not given. Simulations of services (planned) run them under every arrival order of small gathers, duplicated delivery of idempotent calls, a crash at every await point, forced second copies, and deadlines. See [primitives.md](primitives.md#declaring-laws).
 - **The checks are themselves checked** (planned): a combiner declared commutative that is not, and an increment declared idempotent, must each be caught, the first by a law test and the second by a simulation within a fixed number of seeds.
 
-Changing the code on purpose to break merge commutativity, quorum intersection, minimal disruption in placement or the sink fence's memory makes the matching law tests fail; so does, for select and the hierarchy, a ranking that depends on how many candidates there are, a sampled share that ignores weights, and single linkage that takes the costs in the wrong order. The hold checks are checked the same way: a planted bug, where a voter that never granted the holder's epoch refuses its confirm and the holder stops at once, is found by the model with a single fault and by the simulation bus on about one seed in seventeen; and a voter that answers a grant before it stores it makes the model find two holders of one epoch.
+Changing the code on purpose to break merge commutativity, quorum intersection, minimal disruption in placement or the sink fence's memory makes the matching law tests fail; so does, for select and the hierarchy, a ranking that depends on how many candidates there are, a sampled share that ignores weights, and single linkage that takes the costs in the wrong order. The hold checks are checked the same way: a planted bug, where a voter that never granted the holder's epoch refuses its confirm and the holder stops at once, is found by the model with a single fault and by the simulation bus on seeds 38, 47 and 58, which [`bus.rs`](../crates/noxerve-check/tests/bus.rs) keeps; and a voter that answers a grant before it stores it makes the model find two holders of one epoch.
 
 ## How performance is checked
 
