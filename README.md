@@ -4,9 +4,9 @@
 </p>
 
 <p align="center"><b>NoXerve: self-organizing services on clusters of any size.</b><br/>
-Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
+Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, divide the work among themselves and recover without a control plane.</p>
 
-<p align="center"><i>A self-organizing chimera of services: each service is an organ with its own WebAssembly DNA, its workers are cells that specialize by where they are, and they signal each other directly, with none of them in charge.</i></p>
+<p align="center"><i>A self-organizing chimera of services: the workers of many services live side by side on the same nodes, specialize by where they are, and signal each other directly, with none of them in charge.</i></p>
 
 <p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b></p>
 
@@ -21,7 +21,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced holds held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and has a hold through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its root cluster by name and calls the root cluster's service manager. Zero time is being finished: holds are fenced by epoch and membership counts rounds, with no clock; blob collection still waits a grace period counted in ticks, and moves to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows; zero time and no planned downtime are not finished. What is built and what is next is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -36,9 +36,9 @@ A service declares what it is, and never how to run it. The runtime library deci
 
 No interface lets a service name a node, an address, a number of workers per node or a moment to act. Failure is not hidden: every call has a deadline, and returns a result or fails by then.
 
-The contract has two sides. The service follows the [service rules](docs/updates.md#the-rules-every-service-follows). In return, the runtime library guarantees that the service behaves the same wherever its workers run, and keeps it available and elastic while enough nodes that meet its needs are up and connected. This is NoXerve's first [design principle](docs/README.md#design-principles); its full contract is in [docs/contract.md](docs/contract.md).
+The contract has two sides. The service follows the [service rules](docs/contract.md#the-contract). In return, the runtime library guarantees that the service behaves the same wherever its workers run, and keeps it available and elastic while enough nodes that meet its needs are up and connected. This is NoXerve's first [design principle](docs/README.md#design-principles); its full contract is in [docs/contract.md](docs/contract.md).
 
-**Enforced by:** the WIT, whose user world has no interface that takes or returns a node; the SDK, which has no type for a node and sends no call without a deadline, each checked by a compile-fail test (`name_a_node`, `call_without_deadline`); and the runtime library, which ends every call by its deadline. Each design principle names its enforcer, and what none keeps true yet is in the [hardening list](docs/security.md#hardening-list).
+**Enforced by:** the WIT, whose user world has no interface that takes or returns a node; the SDK, which has no type for a node and sends no call without a deadline, each checked by a compile-fail test (`name_a_node`, `call_without_deadline`); and the runtime library, which ends every call of a program worker by its deadline. Not yet enforced: starting workers on nodes that meet their needs and scaling them are planned, and a hosted component's calls to other workers end by the host's own deadline of 10 seconds. Each design principle names its enforcer, and what none keeps true yet is in the [hardening list](docs/security.md#hardening-list).
 
 ## Parallel by default, coordinated only where correctness requires it
 
@@ -48,15 +48,15 @@ Every operation a service writes states the laws it obeys, and each law lets the
 |---|---|
 | a function is `read-only` or `idempotent` | retry it on another worker, or send a second copy when the first is slow |
 | a function is `once` and names an effect key | retry it, because the effect is taken once per key |
-| a combiner is associative and has an identity | split the work anywhere, combine the parts in any grouping, and batch |
-| the combiner is also commutative | combine the parts in whatever order they arrive |
+| a combiner is associative and has an identity | split the work anywhere, combine the parts in any grouping, and batch (planned) |
+| the combiner is also commutative | combine the parts in whatever order they arrive (planned) |
 | state whose updates merge | apply each update on any copy, in any order, any number of times, with no agreement |
 
 Parts of a call may always run one after another or at once, on any worker. The runtime library takes these freedoms by default. It coordinates, by waiting for or agreeing with other workers, only where the declared laws cannot keep a result or a declared invariant correct, and then in the weakest form of the [coordination ladder](docs/zero-center.md#the-coordination-ladder) that is correct.
 
 Every exported function declares its law in the manifest, and packing refuses one that does not; the callee's law alone decides whether a call may be sent again. The Rust SDK refuses, at compile time, code that relies on a law it was not given: a call without a deadline, a retry of a `once` function without an effect key, a reduction over parts in arrival order with a combiner not declared commutative, a read-modify-write on state that merges. Streams and running the parts of a call at once are planned. Parallel work is never free: work that waits for every part runs at the pace of the slowest, so every wait says how many answers it needs and by when. This is NoXerve's second [design principle](docs/README.md#design-principles); the laws are in [docs/foundations.md](docs/foundations.md), and the building blocks that use them in [docs/primitives.md](docs/primitives.md).
 
-**Enforced by:** `service!` and `cargo noxerve pack`, which refuse a function without a law; the SDK's compile-fail tests, one for each refusal above; the law tests of every runtime primitive; and, for repetition, the runtime library's own law tests and the laws of effect keys. Restraint for every reordering and regrouping is not yet enforced ([hardening list](docs/security.md#hardening-list)).
+**Enforced by:** `service!` and `cargo noxerve pack`, which refuse a function without a law; the SDK's compile-fail tests, one for each refusal above; the law tests of the runtime primitives; and, for repetition, the runtime library's own law tests and the laws of effect keys. Restraint for every reordering and regrouping is not yet enforced ([hardening list](docs/security.md#hardening-list)).
 
 ## What it is
 
@@ -74,7 +74,7 @@ NoXerve ships no daemon and no command. Every program belongs to a service built
 The rest follows from the protocol:
 
 - A **service** is code that a group of **workers** runs, each in its own process with its own peer key and links. It ships as a `.nox` package (a WebAssembly component plus a manifest that declares its interfaces, its state and what it needs from a node) or is built into a program that embeds the runtime library.
-- Workers of one service form a **group**: a newcomer joins through any worker, whose program decides admission. Gossip membership keeps each worker's **view**, and placement computes from it which worker handles each key, taking node profiles (capacity, cluster, features such as a GPU) into account.
+- Workers of one service form a **group**: a newcomer joins through any worker, whose program decides admission. Gossip membership keeps each worker's **view**, and placement computes from it which worker handles each key. Node profiles (capacity, cluster, features such as a GPU) are built into the placement crate, and placement by them is planned in the runtime library.
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across processes and nodes.
 - Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services that others call like any service.
 - A host can run trusted WebAssembly services in **kernel mode**: it links the kernel interfaces only into them, `dynamic` to describe and call any service by name and `manage` to manage the deployment through its service manager (more, such as starting processes, are planned). The package asks for it; the host program grants it. They are still ordinary distributed packages.
@@ -87,12 +87,12 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 
 <p align="center">
   <!-- Width only, so GitHub adds no placeholder box. -->
-  <img width="1000" src="imgs/how-it-fits.svg" alt="Three nodes (machines) run services X and Y. Each service runs as many workers, each its own process that embeds the NoXerve runtime library; a stack is several workers of one service on one node. Workers talk peer-to-peer: shared memory on the same node, QUIC with mutual TLS between nodes."/>
+  <img width="1000" src="imgs/how-it-fits.svg" alt="Three nodes (machines) run services X and Y. Each service runs as many workers, each its own process that embeds the NoXerve runtime library; a stack is several workers of one service on one node. Workers talk peer-to-peer: a Unix socket on the same node (shared memory later), QUIC with mutual TLS between nodes."/>
 </p>
 
 A service scales by its workers: each stack in the graph is several workers of one service on one node, and every service has workers on more than one node, so losing a node loses no service. Every worker of a service is alike, and calls to the service go to whichever worker placement picks.
 
-Each node is a machine. Each worker on it is one process: the worker's code on top of the runtime library that its program embeds, with its own peer ID and links. A crash takes down one worker only. Workers of a service talk to each other directly, over whatever link they share: a Unix socket (later shared memory) on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
+Each node is a machine. Each worker on it is one process: the worker's code on top of the runtime library that its program embeds, with its own peer ID and links. A crash takes down one worker only. Workers of a service talk to each other directly, over whatever link they share: a Unix socket (later shared memory) on the same node, QUIC between nodes. A worker keeps its link to each worker it has talked to while both stay in the view, so in a long-running group every worker tends to hold a link to every other.
 
 Embedding the runtime library, as a worker with one function:
 
@@ -151,7 +151,7 @@ Each of these is left out on purpose; [docs/decisions.md](docs/decisions.md#what
 
 - **No daemon, no command, no process of its own.** Every program belongs to a service built on NoXerve.
 - **No central coordinator.** No scheduler, registry, broker, master or designated entry point, and no leader that correctness needs.
-- **No rule decided by time.** No timeout, grace period, expiry date or authority bounded by a clock decides correctness; counters do.
+- **No rule decided by time.** No timeout, grace period, expiry date or authority bounded by a clock decides correctness; counters do. The waits not yet moved to counters are in the [hardening list](docs/security.md#zero-time).
 - **No state machine or simulation framework.** The runtime library's state machines implement its own `Machine` trait, whose laws are tested, and one seed replays a run.
 - **No files service.** Replicated files are a service primitive built from `log` and `blob` (planned).
 - **No assumption that any service is installed,** not even a service manager.
@@ -175,7 +175,7 @@ crates/
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
   noxerve-sim             scale simulations, deterministic by seed: placement, balance, fan-out, relays, membership and failure detection under stress
   noxerve-bench           benchmarks of the hot paths, counted in instructions and held to a committed baseline
-  cargo-noxerve           `cargo noxerve`: build tools for service authors (pack, inspect, place)
+  cargo-noxerve           `cargo noxerve`: build tools for service authors: packing, inspecting, signing, threshold keys and placement
 clients/
   python                  the client library for Python: calls and holds through a worker on the same node
 examples/
@@ -286,7 +286,7 @@ Start with [docs/README.md](docs/README.md). Highlights:
 - [Replication](docs/replication.md): state kinds, from CRDTs to leaderless quorums
 - [Platform](docs/platform.md): what the runtime library needs from a node, and link drivers
 - [NoxDataType](docs/datatype.md): passing functions between processes, nodes and languages
-- [Availability and updates](docs/updates.md): no planned downtime; majority cutover; the rules services follow
+- [Availability and updates](docs/updates.md): no planned downtime and majority cutover (planned)
 - [Packages](docs/packages.md): the `.nox` format, the manifest, signatures and `cargo noxerve`
 - [Decisions](docs/decisions.md): the checklist every design decision answers, and what NoXerve does not build
 - [Runbook](docs/runbook.md): operating a group through joins, lost workers, partitions and amnesia
