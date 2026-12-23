@@ -1,0 +1,28 @@
+"""Where plants.py plants its bugs, and the switch that turns one on."""
+
+import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+REPLICATION = "crates/noxerve-replication/src/"
+EPOCH = REPLICATION + "epoch/operation.rs"
+HOLD = REPLICATION + "hold.rs"
+KEEP = REPLICATION + "hold/keep.rs"
+ATTEMPT = REPLICATION + "hold/attempt.rs"
+UNRELEASED = REPLICATION + "hold/unreleased.rs"
+WAIT = REPLICATION + "hold/wait.rs"
+NAMED = REPLICATION + "hold/named.rs"
+VOTES = REPLICATION + "hold/votes.rs"
+REGISTER = REPLICATION + "register.rs"
+REACH = "crates/noxerve-runtime/src/mesh/reach.rs"
+MEMBERSHIP = "crates/noxerve-membership/src/"
+VERDICT = MEMBERSHIP + "verdict.rs"
+RUNTIME = "crates/noxerve-runtime/src/"
+PLACEMENT = "crates/noxerve-placement/src/"
+
+
+def on(name):
+    return f'crate::planted("{name}")'
+
+
+def on_runtime(name):
+    return f'noxerve_replication::planted("{name}")'
