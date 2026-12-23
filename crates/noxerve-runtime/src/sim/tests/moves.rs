@@ -378,7 +378,8 @@ fn a_program_that_waits_and_tries_gets_the_hold() {
 
 /// Two voters keep an epoch for a worker that does not know of it. Who
 /// tries for the hold is refused, and tells that worker, which releases
-/// the epoch: a later try gets the hold.
+/// the epoch: a later try gets the hold, or the try itself, if the release
+/// reaches the voters while its pre-vote waits there.
 #[test]
 fn a_try_clears_an_epoch_kept_for_a_worker_that_does_not_hold() {
     Ranked::each(async |r| {
@@ -405,6 +406,13 @@ fn a_try_clears_an_epoch_kept_for_a_worker_that_does_not_hold() {
         }
         r.sleep(Duration::from_secs(1)).await;
         let refused = r.lead(0).try_acquire().await;
+        // The voters may hear that worker release the epoch before this try
+        // ends: its pre-vote, which waits at them, is then answered, and it
+        // gets the hold above that epoch.
+        let kept = next_token(next_token(before));
+        if refused.as_ref().is_ok_and(|&token| token > kept) {
+            return;
+        }
         let held = Err(HoldError::Refused(Refusal::Held {
             holder: r.workers[2].id(),
         }));
