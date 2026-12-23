@@ -65,6 +65,7 @@ async fn a_member_that_is_a_passed_start_is_told() {
         credentials: None,
         founding: Founding::Fail,
         addrs: Vec::new(),
+        founder: Default::default(),
         draw: 0,
         starts: starts.clone(),
     };
@@ -176,6 +177,7 @@ async fn a_refusal_that_closed_the_link_before_the_request_is_the_answer() {
         credentials: None,
         founding: Founding::Fail,
         addrs: Vec::new(),
+        founder: Default::default(),
         draw: 0,
         starts: Arc::default(),
     };
@@ -206,6 +208,7 @@ async fn only_an_admitted_worker_can_say_that_a_start_left() {
         credentials: None,
         founding: Founding::Fail,
         addrs: Vec::new(),
+        founder: Default::default(),
         draw: 0,
         starts: Arc::new(KnownStarts::default()),
     };

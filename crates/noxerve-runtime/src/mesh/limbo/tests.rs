@@ -40,6 +40,7 @@ fn in_limbo(mesh: &Arc<Mesh>, admitter: wire::Start) -> Task {
         credentials: None,
         founding: Founding::Wait,
         addrs: addrs.clone(),
+        founder: Default::default(),
         draw: 0,
         starts: mesh.starts.clone(),
     };

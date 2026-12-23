@@ -175,6 +175,7 @@ mod tests {
             credentials: None,
             founding: crate::Founding::Wait,
             addrs: vec![addr.clone()],
+            founder: Default::default(),
             draw: 0,
             starts: mesh.starts.clone(),
         };

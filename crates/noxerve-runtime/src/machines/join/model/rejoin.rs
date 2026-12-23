@@ -158,7 +158,7 @@ impl World {
                     said.push(format!("{at} is a member"));
                     None
                 }
-                Worker::Failed | Worker::Down | Worker::Fallen => {
+                Worker::Failed | Worker::Down | Worker::Fallen | Worker::Dead => {
                     said.push(format!("{at} is down"));
                     None
                 }
@@ -194,6 +194,7 @@ fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
                 amnesia,
                 frames,
                 losses: 0,
+                downs: 0,
             });
         }
     }
@@ -246,6 +247,7 @@ fn members_that_come_back(
                 amnesia,
                 frames: false,
                 losses: 0,
+                downs: 0,
             });
         }
     }
@@ -382,6 +384,7 @@ fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
                 amnesia: true,
                 frames: false,
                 losses: 1,
+                downs: 0,
             });
         }
     }
