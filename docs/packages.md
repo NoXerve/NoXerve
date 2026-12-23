@@ -50,6 +50,10 @@ key = "room-id"         # optional placement key for related work (not for a blo
 kind = "blob"
 replicas = 3            # optional, blob only: workers that keep each blob; default [workers].replicas
 
+[holds.scheduler]       # a hold: at most one holder per epoch, opened in code by name
+scope = "group"         # default; or "machine": one hold for each node
+assign = "contend"      # default: workers acquire it; or "runtime": the runtime library assigns it
+
 [needs]                 # what a node must offer to run a worker
 features = ["gpu"]
 at-least = { ram-mb = 4096 }
@@ -59,10 +63,10 @@ data = { size-mb = 256 }   # /data: private to the worker, kept across restarts
 cache = { size-mb = 512 }  # /cache: private, may be emptied at any time
 
 [capabilities]          # all default to "denied"
-network = ["api.example.com:443"] # outside destinations
-process = false                   # spawn processes on the node (privileged)
+network = ["api.example.com:443"] # outside destinations (planned: today a component gets no sockets)
+process = false                   # planned: spawn processes on the node (privileged)
 
-[workers]        # how far the service may grow; the runtime library decides how many run, and where
+[workers]        # how far the service may grow; the runtime library is to decide how many run (planned)
 min = 1          # default 1
 max = 8          # default unbounded
 replicas = 3     # replicas per replicated record, default 3
@@ -153,9 +157,9 @@ The manifest only asks. The host program that runs the service grants kernel mod
 
 ### Capabilities
 
-Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its host hands it the means, so the manifest is enforced, not advisory.
+Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its host hands it the means, so the manifest is enforced, not advisory. Today the host hands no component a socket or a process, whatever `network` and `process` say. Outbound reach and the `process` interface are planned.
 
-`process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it when a service manager installs it.
+`process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it is to declare `process = true`, and the operator to approve it when a service manager installs it (planned: nothing reads `process` yet).
 
 ## Signatures and revocation
 
