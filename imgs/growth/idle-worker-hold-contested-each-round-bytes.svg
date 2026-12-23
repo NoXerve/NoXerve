@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 330" width="480" height="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8c959f">
-<title>idle worker, hold contested, each round: bytes: 758 at 3, 1,421 at 30, 2,455 at 300, 5,410 at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000.</title>
+<title>idle worker, hold contested, each round: bytes: 759 at 3, 1,421 at 30, 2,455 at 300, 5,412 at 1,000 workers. Declared growth: log n, broken at 1,000 and 1,000.</title>
 <text x="10" y="22" font-size="13" font-weight="600">idle worker, hold contested, each round: bytes</text>
 <path d="M10.0,44.0 L34.0,44.0" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
 <circle cx="22.0" cy="44.0" r="4.5" fill="#f8c02c"/>
@@ -28,10 +28,10 @@
 <text x="358.6" y="282.0" text-anchor="middle">300</text>
 <text x="422.0" y="282.0" text-anchor="middle">1,000</text>
 <text x="10.0" y="300.0" text-anchor="start">measured</text>
-<text x="116.0" y="300.0" text-anchor="middle">758</text>
+<text x="116.0" y="300.0" text-anchor="middle">759</text>
 <text x="237.3" y="300.0" text-anchor="middle">1,421</text>
 <text x="358.6" y="300.0" text-anchor="middle">2,455</text>
-<text x="422.0" y="300.0" text-anchor="middle">5,410</text>
+<text x="422.0" y="300.0" text-anchor="middle">5,412</text>
 <text x="10.0" y="318.0" text-anchor="start">declared</text>
 <text x="116.0" y="318.0" text-anchor="middle">–</text>
 <text x="237.3" y="318.0" text-anchor="middle">1,421</text>
