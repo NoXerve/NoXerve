@@ -2,7 +2,7 @@
 //! it joins.
 
 use super::*;
-use crate::Founding;
+use crate::{Event, Founding};
 
 /// A worker that has started: its id, the workers it sees, and whether it
 /// founded the group.
@@ -420,6 +420,73 @@ fn members_that_come_back_without_state_through_a_worker_in_limbo_fail() {
             start_to_fail(g, 1, &[2], failed.clone());
             let both = || failed.lock().unwrap().len() == 2;
             group.until("the starts of 1 and 2 fail", both).await;
+        });
+    }
+}
+
+/// Two workers set to found reach each other: the one with the larger id
+/// gives way to the other, which crashes for good while an address of its
+/// own does not answer, before it founds. The program hears what the
+/// founding of the first waits on, forces it, and one group forms, with
+/// the worker that waited and a third that joins it.
+#[test]
+fn a_founding_that_waits_on_a_founder_down_for_good_is_forced() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let id = |machine: u64| crate::serve::worker_id(&World::key(machine).peer_id());
+            let (small, large) = if id(1) < id(2) { (1, 2) } else { (2, 1) };
+            group.world.darken(3);
+            let builder = |machine: u64, through: &[u64]| {
+                let key = World::key(machine);
+                let home = group.world.home(machine, &key);
+                let mut builder = Worker::builder(SERVICE)
+                    .key(key)
+                    .admit_any()
+                    .listen(format!("quic://127.0.0.1:{machine}"))
+                    .founding(Founding::Found)
+                    .driver(home.driver());
+                for through in through {
+                    builder = builder.join(format!("quic://127.0.0.1:{through}"));
+                }
+                (home, builder)
+            };
+            let (first, smaller) = builder(small, &[large, 3]);
+            first.driver().spawn(async move {
+                let _ = smaller.start().await;
+            });
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let (home, larger) = builder(large, &[small]);
+            let larger = larger.on_event({
+                let told = told.clone();
+                move |e| told.lock().unwrap().push(e.clone())
+            });
+            let founder = larger.founder();
+            let g = group.clone();
+            home.driver().clone().spawn(async move {
+                let worker = larger.start().await.expect("a start");
+                g.up.lock().unwrap().insert(large, (home, worker));
+                std::future::pending::<()>().await;
+            });
+            let waits = || founder.waits().is_some_and(|(w, _)| w == id(small));
+            group.until("the larger waits on the smaller", waits).await;
+            group.world.crash(&first);
+            founder.force().expect("a founding that waits");
+            let up = || group.worker(large).is_some();
+            group.until("the larger is up", up).await;
+            let worker = group.worker(large).unwrap();
+            assert!(worker.admitted().is_none(), "seed {seed}: it founded");
+            assert!(founder.force().is_err(), "seed {seed}: it forces once");
+            let heard = |e: &Event| matches!(e, Event::FoundingWaits { worker, .. } if *worker == id(small));
+            assert!(told.lock().unwrap().iter().any(heard), "seed {seed}");
+            start_in(&group, 3, (&[large], Founding::Wait), |_, _| {});
+            let both = || group.worker(large).is_some_and(|w| w.peers().len() == 2);
+            group.until("a third joins the group", both).await;
+            let mut ids = vec![id(large), id(3)];
+            ids.sort_unstable();
+            assert_eq!(group.worker(large).unwrap().peers(), ids, "seed {seed}");
         });
     }
 }
