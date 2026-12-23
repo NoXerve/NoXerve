@@ -1369,8 +1369,13 @@ impl HoldRt {
         while let Some(o) = queue.pop_front() {
             match o {
                 Output::Request(to, request) => {
-                    if let HoldRequest::PreVote { round, .. } | HoldRequest::Grant { round, .. } =
-                        request
+                    // An attempt begins with its pre-vote; its grant round,
+                    // and a probe for keys, begin none.
+                    if let HoldRequest::PreVote {
+                        round,
+                        probe: false,
+                        ..
+                    } = request
                     {
                         st.told.asks(round);
                     }

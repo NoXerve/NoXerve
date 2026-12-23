@@ -14,7 +14,7 @@ use noxerve_replication::hold::RoundId;
 /// The rank of the last `back` to each member, and the epoch it was about.
 #[derive(Debug, Default)]
 pub(super) struct Told {
-    /// The round of the candidate's attempt that the record is of.
+    /// The pre-vote round of the candidate's attempt that the record is of.
     round: Option<RoundId>,
     ranks: BTreeMap<WorkerId, (u32, Stamp)>,
 }
@@ -26,8 +26,9 @@ impl Told {
         self.ranks.insert(member, (rank, token));
     }
 
-    /// The candidate asks in round `round`: a `back` of another round says
-    /// nothing of this one.
+    /// The candidate starts an attempt with a pre-vote of round `round`: a
+    /// `back` of another attempt says nothing of this one. The grant round
+    /// of the same attempt keeps what its pre-vote round told.
     pub(super) fn asks(&mut self, round: RoundId) {
         if self.round != Some(round) {
             self.round = Some(round);
