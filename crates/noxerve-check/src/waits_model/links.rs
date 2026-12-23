@@ -66,6 +66,7 @@ impl WaitsModel {
             counts: true,
             cut: 0,
             dead_voters: false,
+            releases_kept: true,
         }
     }
 

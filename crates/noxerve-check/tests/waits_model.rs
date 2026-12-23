@@ -825,7 +825,10 @@ fn missed_without_a_path() -> WaitsModel {
 ///   while that holder holds there;
 /// - `ignores-members-apart`: a candidate goes on waiting at voters that
 ///   name a member that membership has out of its reach, which no claim
-///   tells to make way, and nobody gets the hold;
+///   tells to make way, and nobody gets the hold. It is searched for
+///   without the release of kept epochs on a `back`: with it, the search
+///   within its limits reaches no such stall, and the unit test finds the
+///   bug;
 /// - `keeps-a-voter-unreleased`: a candidate that heard a release found
 ///   no way to a voter keeps counting that voter out of reach after the
 ///   voter answered it without naming that member;
@@ -888,7 +891,13 @@ fn a_planted_bug_is_found() {
         "older-pre-vote-replaces" => (late(), NEWEST),
         "late-no-way-counts" => (reopened(), HOLDER),
         "keeps-a-voter-unreleased" => (missed(), UNRELEASED),
-        "ignores-members-apart" => (missed_without_a_path(), HOLDER),
+        "ignores-members-apart" => (
+            WaitsModel {
+                releases_kept: false,
+                ..missed_without_a_path()
+            },
+            HOLDER,
+        ),
         "names-past-a-holder-alive-again" => (revived(), NAMING),
         "votes-for-an-unseen-successor" => (missed_without_a_path(), SEEN),
         "withdrawn-pre-vote-waits" => (late(), NEWEST),

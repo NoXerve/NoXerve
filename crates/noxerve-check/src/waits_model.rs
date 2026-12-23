@@ -391,6 +391,10 @@ pub struct WaitsModel {
     /// The group has two voters more, dead from the start and known so
     /// ([`DEAD_VOTERS`]): no member links to them.
     pub dead_voters: bool,
+    /// A candidate that tells a better-ranked member that it is back
+    /// releases the epoch it kept at once, as the runtime does
+    /// ([`HoldCandidate::release_kept`]). On by default.
+    pub releases_kept: bool,
 }
 
 impl WaitsModel {
@@ -571,7 +575,7 @@ impl Model for WaitsModel {
             let mut out = w.candidates[c].voters_out_of_reach(self.gone(id));
             out.extend(w.candidates[c].members_apart(self.apart(id)));
             out.extend(w.candidates[c].resume());
-            Self::outputs(&mut w, c, out);
+            self.outputs(&mut w, c, out);
         }
         self.forget_counts(&mut w);
         vec![w]
@@ -687,7 +691,7 @@ impl WaitsModel {
                 w.opened.insert((from, to));
                 let c = Self::index(from)?;
                 let out = w.candidates[c].unreachable(to, request.round());
-                Self::outputs(&mut w, c, out);
+                self.outputs(&mut w, c, out);
             }
             Action::Rerank => {
                 w.reranks -= 1;
@@ -704,7 +708,7 @@ impl WaitsModel {
                             out.extend(w.candidates[c].tell_rank(holder));
                         }
                     }
-                    Self::outputs(&mut w, c, out);
+                    self.outputs(&mut w, c, out);
                 }
             }
             Action::Probe(id) => {
@@ -714,7 +718,7 @@ impl WaitsModel {
                     return None;
                 }
                 w.probes -= 1;
-                Self::outputs(&mut w, c, out);
+                self.outputs(&mut w, c, out);
             }
             Action::Late(from, to) => {
                 let request = w.older.remove(&(from, to))?;
@@ -741,7 +745,7 @@ impl WaitsModel {
                 let mut out = w.candidates[c].link_closed(to);
                 out.extend(w.candidates[c].voter_back(to));
                 out.extend(w.candidates[c].unreachable(to, round));
-                Self::outputs(&mut w, c, out);
+                self.outputs(&mut w, c, out);
             }
             Action::Closed(from, to, id) => {
                 w.closes.remove(&(from, to, id)).then_some(())?;
@@ -762,7 +766,7 @@ impl WaitsModel {
                 w.delayed.insert((from, to), request);
                 let c = Self::index(from)?;
                 let out = w.candidates[c].unreachable(to, round);
-                Self::outputs(&mut w, c, out);
+                self.outputs(&mut w, c, out);
             }
             Action::Arrive(from, to) => {
                 let request = w.delayed.remove(&(from, to))?;
@@ -781,14 +785,14 @@ impl WaitsModel {
                 w.opened.remove(&(from, to));
                 let c = Self::index(from)?;
                 let out = w.candidates[c].voter_back(to);
-                Self::outputs(&mut w, c, out);
+                self.outputs(&mut w, c, out);
             }
             Action::Heartbeat(id) => {
                 let c = Self::index(id)?;
                 w.beats[c] -= 1;
                 let mut out = w.candidates[c].heartbeat();
                 out.extend(w.candidates[c].resume());
-                Self::outputs(&mut w, c, out);
+                self.outputs(&mut w, c, out);
             }
         }
         for (old, new) in before.voters.iter().zip(&w.voters) {

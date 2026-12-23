@@ -5,7 +5,7 @@ use super::*;
 
 impl WaitsModel {
     /// Sends what candidate `c` asked for.
-    pub(super) fn outputs(w: &mut World, c: usize, out: Vec<Output>) {
+    pub(super) fn outputs(&self, w: &mut World, c: usize, out: Vec<Output>) {
         let from = CANDIDATES[c];
         let mut queue: VecDeque<Output> = out.into();
         while let Some(o) = queue.pop_front() {
@@ -13,7 +13,8 @@ impl WaitsModel {
             // knows that one will not hand it the hold: it releases the
             // epoch it kept at once, as the runtime does, past the voters
             // where it made way.
-            if let Output::Peer(to, PeerMessage::Back { .. }) = &o
+            if self.releases_kept
+                && let Output::Peer(to, PeerMessage::Back { .. }) = &o
                 && (Self::index(*to))
                     .is_some_and(|i| w.candidates[i].rank() < w.candidates[c].rank())
             {
@@ -77,7 +78,7 @@ impl WaitsModel {
                 let v = VOTERS.iter().position(|&v| v == to);
                 let Some(v) = v.filter(|_| self.reaches(from, to)) else {
                     let out = w.candidates[c].unreachable(to, request.round());
-                    Self::outputs(w, c, out);
+                    self.outputs(w, c, out);
                     return;
                 };
                 // Kept only when older pre-votes may come late, as each
@@ -136,7 +137,7 @@ impl WaitsModel {
                     });
                 }
                 let out = w.candidates[c].handle(from, reply);
-                Self::outputs(w, c, out);
+                self.outputs(w, c, out);
             }
             Msg::Peer(m) => {
                 // The dead holder takes nothing, and a member that no way
@@ -148,7 +149,7 @@ impl WaitsModel {
                         (&m, Self::index(from))
                     {
                         let out = w.candidates[s].back_lost(to);
-                        Self::outputs(w, s, out);
+                        self.outputs(w, s, out);
                     }
                     return;
                 };
@@ -163,7 +164,7 @@ impl WaitsModel {
                     let claimer = Self::index(from).expect("a candidate");
                     w.made_way |= 1 << (3 * c + claimer);
                 }
-                Self::outputs(w, c, out);
+                self.outputs(w, c, out);
             }
             Msg::Effect(_) => {}
         }
