@@ -848,4 +848,5 @@ def main():
         (ROOT / file).write_text(text)
 
 
-main()
+if __name__ == "__main__":
+    main()
