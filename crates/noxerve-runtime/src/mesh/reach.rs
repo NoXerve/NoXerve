@@ -40,7 +40,7 @@ impl Mesh {
 
     /// The members this worker's own `via` list names.
     fn own_via(&self) -> Vec<WorkerId> {
-        let via = self.relays.via();
+        let (via, _) = self.relays.via();
         via.split(' ').filter_map(|w| w.parse().ok()).collect()
     }
 }
