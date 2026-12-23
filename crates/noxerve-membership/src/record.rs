@@ -72,6 +72,9 @@ pub(super) struct Suspicion {
     pub(super) checks: u32,
     /// The witnesses were asked whether the suspect refuted the suspicion.
     pub(super) asked: bool,
+    /// The round this member last put the suspicion to a member it probed,
+    /// so that one that holds the suspect's newer record corrects it.
+    pub(super) put: u64,
 }
 
 /// The **first members** of a suspicion: those in the view when it began
