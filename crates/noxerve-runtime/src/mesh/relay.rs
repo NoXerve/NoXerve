@@ -37,9 +37,11 @@
 //! for the next, only on an event: its link or the stream closes, or
 //! membership suspects it, declares it dead or sees it leave; the whole
 //! attempt when membership does so of the destination, and, at a relay,
-//! when the opener sends `relay-close` or its link closes. An open given
-//! up before its answer sends `relay-close`, so the next hop gives up too
-//! (`ends`).
+//! when the opener sends `relay-close` or its link closes. A stream that
+//! comes in shows that its opener and its sender are alive: of them, only
+//! what membership says once it came counts, not a suspicion that stood
+//! before. An open given up before its answer sends `relay-close`, so the
+//! next hop gives up too (`ends`).
 //!
 //! **Failover.** When a relay fails, the streams through it end, and so
 //! does the relayed link: its open requests fail with `unavailable`. A call

@@ -69,10 +69,7 @@ impl Mesh {
         let me = self.key.peer_id();
         // Each candidate in turn, until its link or stream closes, or
         // membership doubts it or the end: no deadline is shared.
-        let ends = Ends {
-            doubts: vec![to],
-            ..Ends::default()
-        };
+        let ends = self.ends(Vec::new(), vec![to], Vec::new(), None);
         // A relay's answer tells more than a relay that cannot be reached.
         let (mut answered, mut last) = (None, direct);
         let mut budget = Budget::default();

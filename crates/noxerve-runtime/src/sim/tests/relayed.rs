@@ -1,12 +1,15 @@
 //! Relayed streams end on events, never after a deadline: a member that
 //! could not be dialled is worth a dial again from the next round of
 //! membership, a relay that stands still is given up once membership
-//! suspects it, an open that ended asks no candidate any more, and callers
-//! to one member share one open.
+//! suspects it, a stale suspicion of the worker that opened a stream ends
+//! nothing, an open that ended asks no candidate any more, and callers to
+//! one member share one open.
+
+use noxerve_membership::{Message, Status, Update};
 
 use super::*;
 use crate::Failure;
-use crate::machines::view::ROUND;
+use crate::machines::view::{self, ROUND};
 
 impl Group {
     /// Starts five workers, which all see each other.
@@ -52,6 +55,38 @@ impl Group {
             v => panic!("{v:?}"),
         });
         (who, rounds)
+    }
+
+    /// Membership on `machine` suspects worker `id` from now on, as it
+    /// suspects a worker that some members cannot probe directly: worker
+    /// `by` gossips that it missed a probe.
+    fn suspects(&self, machine: u64, id: WorkerId, by: WorkerId) {
+        let worker = self.worker(machine).unwrap();
+        let mesh = worker.mesh();
+        let (update, heartbeat) = mesh
+            .with_membership(|m| {
+                let r = m.member(id).unwrap();
+                let update = Update {
+                    id,
+                    incarnation: r.incarnation,
+                    status: Status::Suspect,
+                    addr: r.addr.to_string(),
+                    meta: r.meta.clone(),
+                    accuser: Some(by),
+                };
+                (update, m.heartbeat_of(by).unwrap_or(0))
+            })
+            .unwrap();
+        mesh.step_view(view::Input::Receive {
+            from: by,
+            link: 0,
+            message: Message::Gossip {
+                heartbeat,
+                gossip: vec![update],
+            },
+        });
+        let status = mesh.with_membership(|m| m.status(id)).flatten();
+        assert_eq!(status, Some(Status::Suspect), "machine {machine} of {id}");
     }
 
     /// Cuts machines 1 and 5 off from each other, and waits until the link
@@ -136,6 +171,37 @@ fn a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected() {
             assert_eq!(one.mesh().relays.doubts.waiting(), 0, "seed {seed}");
             let streams = group.worker(relay).unwrap().mesh().relay_streams();
             assert_eq!(streams, 0, "seed {seed}: the relay kept a stream given up");
+        });
+    }
+}
+
+/// Machine 1 cannot reach machine 5, and when 1 opens a stream to 5, its
+/// relays and 5 suspect 1 already, and 5 suspects the relays: membership
+/// suspects a worker that some members cannot probe directly from time to
+/// time, until it refutes that. The stream shows that 1 and the relay that
+/// passes it on are alive, so that suspicion is stale, and the stream
+/// opens.
+#[test]
+fn a_stale_suspicion_of_the_opener_ends_nothing() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.five().await;
+            let (one, five) = (group.worker(1).unwrap(), group.worker(5).unwrap().id());
+            let id = |machine| group.worker(machine).unwrap().id();
+            group.cut_one_from_five().await;
+            for relay in 2..=4 {
+                let by = id(if relay == 2 { 3 } else { 2 });
+                group.suspects(relay, id(1), by);
+                group.suspects(5, id(relay), by);
+            }
+            group.suspects(5, id(1), id(2));
+            let link = one.mesh().relay_to(five).await;
+            let via = link.as_ref().map(|l| l.via);
+            group.befell(&format!("through {via:?}"));
+            assert!(via.is_ok_and(|via| via.is_some()), "seed {seed}: {via:?}");
+            assert_eq!(link.unwrap().worker, five, "seed {seed}");
         });
     }
 }

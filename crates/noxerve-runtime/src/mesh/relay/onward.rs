@@ -62,11 +62,9 @@ impl Mesh {
                 credit: self.relays.limits.window as u64,
             }));
             let handshake = session.accept(Box::new(carrier), Some(from));
-            let ends = Ends {
-                links: vec![&link],
-                doubts: vec![worker_id(&from), link.worker],
-                given: Some(given),
-            };
+            // The stream shows that `from` and the sender are alive.
+            let shown = vec![worker_id(&from), link.worker];
+            let ends = self.ends(vec![&link], Vec::new(), shown, Some(given));
             if let Ok(conn) = self.shake(handshake, &ends).await {
                 let hop = Hop {
                     via: link.worker,
@@ -102,13 +100,14 @@ impl Mesh {
             return refuse(RelayRefusal::Busy, why);
         }
         // Each candidate in turn, until its link or stream closes, or
-        // membership doubts it, the end or the opener; or the opener gives
-        // up. No deadline decides it.
-        let ends = Ends {
-            links: vec![&link],
-            doubts: vec![worker_id(&from), to_worker],
-            given: Some(given),
-        };
+        // membership doubts it or the end, or the opener since the stream
+        // came; or the opener gives up. No deadline decides it.
+        let ends = self.ends(
+            vec![&link],
+            vec![to_worker],
+            vec![worker_id(&from)],
+            Some(given),
+        );
         let hops = open.hops - 1;
         let mut last = (
             RelayRefusal::Unreachable,
@@ -174,7 +173,10 @@ impl Mesh {
             if self.ended(&through) {
                 continue;
             }
-            match self.open_stream(&next, &to, &from, hops, &through).await {
+            let answer = self.open_stream(&next, &to, &from, hops, &through).await;
+            // It hears membership no longer.
+            drop(through);
+            match answer {
                 Ok((next_key, credit)) => {
                     opened = Some((next, next_key, credit));
                     break;
