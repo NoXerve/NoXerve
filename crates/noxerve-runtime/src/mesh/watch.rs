@@ -104,13 +104,19 @@ impl Watches {
 
 impl Mesh {
     /// Pools `link`, a member's that has just said hello, unless another
-    /// open link of the same start serves that worker: then it waits for a
-    /// frame that is not a watch, so that a link that only carries a watch
-    /// never takes the place of the worker's own.
+    /// open link of the same start serves that worker, and is direct if
+    /// `link` is: then it waits for a frame that is not a watch, so that a
+    /// link that only carries a watch never takes the place of the
+    /// worker's own.
     pub(super) fn pool_greeted(&self, link: &Arc<Link>) {
         let pool = self.pool.lock().expect("pool lock");
+        // A direct link takes the place of a relayed one at once: its
+        // frames take one hop.
         let kept = pool.get(&link.worker).is_some_and(|l| {
-            !Arc::ptr_eq(l, link) && !l.is_closed() && l.incarnation() == link.incarnation()
+            !Arc::ptr_eq(l, link)
+                && !l.is_closed()
+                && l.incarnation() == link.incarnation()
+                && (link.relayed || !l.relayed)
         });
         drop(pool);
         match kept {

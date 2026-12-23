@@ -34,6 +34,7 @@
 //! other members: see [`relay`].
 
 mod admission;
+mod direct;
 mod gossip;
 mod greet;
 mod invoke;
@@ -861,6 +862,7 @@ impl Mesh {
                 machines::Output::View(o) => view.push(o),
                 machines::Output::Leave(o) => leave.push(o),
                 machines::Output::Calls(o) => self.routed.tell(o),
+                machines::Output::Links(links::Output::Link(id)) => self.dial_direct(id),
                 _ => {}
             }
         }
@@ -1038,6 +1040,10 @@ impl Mesh {
                 pool.remove(&link.worker);
             }
         }
+        if link.is_member() && !link.relayed {
+            let out = self.step_links(links::Input::DirectClosed(link.worker));
+            self.dial_wanted(out);
+        }
         link.shut();
         link.held.close();
         self.drop_watches(link.id);
@@ -1212,6 +1218,9 @@ impl Mesh {
                             self.relay_member_news(id);
                         }
                         E::Died(id) | E::Left(id) => self.check_watches(Some(id)),
+                        E::Suspected(id) => {
+                            self.step_links(links::Input::Suspected(id));
+                        }
                         _ => {}
                     }
                     for hold in self.holds.values() {

@@ -826,6 +826,8 @@ struct RtState {
     cand_voters: Vec<WorkerId>,
     /// The rank that the last `back` to each member carried.
     told: told::Told,
+    /// The voters this worker last asked the mesh for direct links to.
+    linked: BTreeSet<WorkerId>,
     /// The program's calls that wait for the hold.
     calls: Calls,
     /// The worker leaves: it wants no hold any more.
@@ -980,6 +982,7 @@ impl HoldRt {
                 candidate: None,
                 cand_voters: Vec::new(),
                 told: told::Told::default(),
+                linked: BTreeSet::new(),
                 calls,
                 leaving: false,
                 lent: false,
@@ -1434,7 +1437,24 @@ impl HoldRt {
                 }
             }
         }
+        self.link_voters(mesh, st);
         self.after(st);
+    }
+
+    /// A contender wants a direct link to each of its voters, so that its
+    /// frames take one hop and each voter sees a path from it, as a
+    /// handover to it needs; the mesh's links machine dials them, and
+    /// nobody waits for that.
+    fn link_voters(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        let voters = st.voters.as_deref().unwrap_or_default();
+        let want: BTreeSet<WorkerId> = match st.contends() {
+            true => voters.iter().copied().filter(|&v| v != self.me).collect(),
+            false => BTreeSet::new(),
+        };
+        if want != st.linked {
+            st.linked = want.clone();
+            mesh.want_direct(&self.name, want);
+        }
     }
 
     /// Hands a request of this worker's candidate to its own voter, in a

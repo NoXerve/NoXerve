@@ -18,8 +18,7 @@ impl Mesh {
         if from == self.me {
             return true;
         }
-        let direct = (self.pool.lock().expect("pool lock").values())
-            .any(|l| l.worker == from && !l.relayed && !l.is_closed());
+        let direct = self.held_link(from).is_some();
         // Membership keeps no record of this worker itself: the last link
         // is one that its own `via` list names, as it announces it.
         let last = self.own_via();

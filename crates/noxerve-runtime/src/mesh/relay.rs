@@ -744,7 +744,7 @@ impl Mesh {
 
     /// An open direct link to worker `id`, pooled or not: never a relayed
     /// one, and no dial.
-    fn held_link(&self, id: WorkerId) -> Option<Arc<Link>> {
+    pub(super) fn held_link(&self, id: WorkerId) -> Option<Arc<Link>> {
         let open = |l: &Arc<Link>| l.worker == id && !l.relayed && !l.is_closed();
         if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
             && open(link)
@@ -756,6 +756,12 @@ impl Mesh {
             .cloned()
     }
 
+    /// Whether a direct link to worker `id` is open (tests only).
+    #[cfg(test)]
+    pub(crate) fn holds_direct_link(&self, id: WorkerId) -> bool {
+        self.held_link(id).is_some()
+    }
+
     /// A direct link to worker `id`: one that is open, or a new one, never
     /// a relayed one (tests only).
     #[cfg(test)]
@@ -765,7 +771,10 @@ impl Mesh {
 
     /// A direct link to worker `id`: one that is open, or a new one, never
     /// a relayed one. A failure says whether the member cannot be reached.
-    async fn reach_member(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Unreached> {
+    pub(super) async fn reach_member(
+        self: &Arc<Self>,
+        id: WorkerId,
+    ) -> Result<Arc<Link>, Unreached> {
         if let Some(link) = self.held_link(id) {
             return Ok(link);
         }

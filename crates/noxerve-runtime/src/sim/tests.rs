@@ -26,6 +26,7 @@ mod placing;
 mod sizes;
 mod starts;
 mod twice;
+mod voters;
 
 const SERVICE: &str = "org.example.world";
 
