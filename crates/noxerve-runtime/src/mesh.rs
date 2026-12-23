@@ -1630,7 +1630,7 @@ impl Mesh {
         wait(&self.driver, answer, deadline).await
     }
 
-    /// `peer.call`: calls `function` on worker `target` of this service,
+    /// `Worker::call`: calls `function` on worker `target` of this service,
     /// on behalf of `caller` if the call is made for one, as the call
     /// `pedigree` names, until `deadline`.
     #[allow(clippy::too_many_arguments)]
@@ -2939,9 +2939,10 @@ mod tests {
         let (_, a_exports, _) = a.table_sizes();
         assert_eq!((b_exports, b_imports, a_exports), (1, 1, 1));
 
-        // B's worker gets A's greeter with a peer call and invokes it.
+        // B's worker gets A's greeter with a call by key, which has no
+        // other worker to go to, and invokes it.
         let relayed = c
-            .call("greet.relay", vec![Value::Int(a.me() as i64)])
+            .call("greet.relay", vec![Value::Text("ada".into())])
             .await
             .unwrap();
         assert_eq!(

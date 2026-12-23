@@ -366,9 +366,10 @@ async fn three_hosts_form_hello_group() {
         .unwrap();
     assert_eq!(got.value, greeting);
     c.close().await;
-    // Worker 2 gets it with a call to worker 1 and invokes it itself.
+    // Worker 2 gets it with a call by the key, which reaches worker 1, and
+    // invokes it itself.
     assert_eq!(
-        call(&w2.addr, "greet.relay", vec![Value::Int(w1.worker as i64)]).await,
+        call(&w2.addr, "greet.relay", vec![Value::Text(key.clone())]).await,
         Value::Map([("ok".to_string(), greeting)].into())
     );
 
