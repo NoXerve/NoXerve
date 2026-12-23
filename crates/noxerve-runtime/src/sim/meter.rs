@@ -203,12 +203,17 @@ impl World {
         (count.total(), count.chain(home.id, s.now))
     }
 
-    /// What everybody but `home` sent until now.
-    pub(crate) fn so_far_without(&self, home: &Home) -> Sent {
+    /// What everybody but `home` sent until now: all of it, and the part
+    /// of it of `kind`.
+    pub(crate) fn so_far_without(&self, home: &Home, kind: &str) -> (Sent, Sent) {
         let s = self.lock();
         let (_, count) = s.meter.open.as_ref().expect("a count was started");
-        let others = count.sent.iter().filter(|(id, _)| **id != home.id);
-        others.map(|(_, sent)| all(sent)).fold(Sent::default(), add)
+        let others = || count.sent.iter().filter(|(id, _)| **id != home.id);
+        let sent = others()
+            .map(|(_, sent)| all(sent))
+            .fold(Sent::default(), add);
+        let of = others().filter_map(|(_, sent)| sent.get(kind).copied());
+        (sent, of.fold(Sent::default(), add))
     }
 
     /// Ends the count, and returns it.
