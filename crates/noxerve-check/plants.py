@@ -620,7 +620,7 @@ CHECKS = {
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "no-questions": "! cargo test --release --locked -p noxerve-membership --test laws "
-    "an_accuser_asks_until_it_is_refuted",
+    "an_accuser_learns_every_refutation_within_its_next_probes -- --exact",
     "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
     "admits-in-limbo": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "

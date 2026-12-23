@@ -501,3 +501,89 @@ fn an_accuser_asks_until_it_is_refuted() {
     assert_eq!(m.status(X), Some(Status::Alive));
     assert!(!m.suspects().any(|id| id == X));
 }
+
+/// What a member that holds every record of `records`, its rumors used up,
+/// answers when `id` is probed.
+fn answerer(id: WorkerId, records: &[Update]) -> Membership {
+    let mut n = Membership::new(
+        id,
+        &format!("quic://10.0.0.{id}:43100"),
+        Meta::new(),
+        Config::default(),
+        NodeDraws::new(DrawKey::derive(b"laws"), id, 1),
+    );
+    gossip(&mut n, records.to_vec());
+    loop {
+        let ping = Message::Ping {
+            heartbeat: 0,
+            seq: 1,
+            target: id,
+            digest: n.digest(),
+            gossip: vec![],
+        };
+        let out = n.receive(9, ping);
+        let spent = out.messages.iter().all(|o| match &o.message {
+            Message::Ack { gossip, .. } => gossip.is_empty(),
+            _ => true,
+        });
+        if spent {
+            return n;
+        }
+    }
+}
+
+/// A member that holds `k` suspicions, each passed on as often as any
+/// rumor, learns every refutation within `ceil(k / 2)` rounds once the
+/// members it probes hold them: each probe puts the two suspicions put
+/// longest ago to the member probed, which answers with the suspect's newer
+/// record. Without that, a suspicion runs until this member probes the
+/// suspect itself, which may take a whole pass over the view, or until its
+/// verdict.
+#[test]
+fn an_accuser_learns_every_refutation_within_its_next_probes() {
+    let suspects: Vec<WorkerId> = (2..7).collect();
+    let mut known: Vec<Update> = OTHERS.map(|id| record(id, 0, Status::Alive)).collect();
+    known.extend(suspects.iter().map(|&id| record(id, 1, Status::Alive)));
+    let mut m = after(&[known]);
+    while !acked(&mut m, vec![]).is_empty() {}
+    let accused = suspects.iter().map(|&id| record(id, 1, Status::Suspect));
+    gossip(&mut m, accused.collect());
+    // The rumors are spent, on members that knew no better.
+    while !acked(&mut m, vec![]).is_empty() {}
+    assert_eq!(m.suspects().count(), suspects.len());
+
+    // Every other member holds the refutations, and spreads them no more;
+    // a suspect holds its own record above them.
+    let mut refuted: Vec<Update> = OTHERS.map(|id| record(id, 0, Status::Alive)).collect();
+    refuted.push(record(ME, 0, Status::Alive));
+    refuted.extend(suspects.iter().map(|&id| record(id, 2, Status::Alive)));
+    let mut others: std::collections::BTreeMap<WorkerId, Membership> = (OTHERS.chain(2..7))
+        .map(|id| (id, answerer(id, &refuted)))
+        .collect();
+
+    let rounds = suspects.len().div_ceil(2);
+    for _ in 0..rounds {
+        for o in m.tick().messages {
+            let Some(n) = o.to.and_then(|to| others.get_mut(&to).map(|n| (to, n))) else {
+                continue;
+            };
+            if !matches!(o.message, Message::Ping { .. }) {
+                continue;
+            }
+            for answer in n.1.receive(ME, o.message).messages {
+                if matches!(answer.message, Message::Ack { .. }) {
+                    m.receive(n.0, answer.message);
+                }
+            }
+        }
+    }
+    for &id in &suspects {
+        let held = m.member(id).map(|r| r.incarnation);
+        assert!(
+            held >= Some(2) && m.status(id) == Some(Status::Alive),
+            "{id} is refuted within {rounds} rounds: {held:?}, {:?}",
+            m.status(id)
+        );
+    }
+    assert_eq!(m.suspects().count(), 0);
+}

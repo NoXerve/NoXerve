@@ -354,16 +354,17 @@ impl Membership {
     }
 
     /// The running suspicions that a probe of `target` puts to it, up to
-    /// [`QUESTIONS`], those put longest ago first. A suspicion that this
-    /// member passed on as often as any rumor, or that rumors crowd out of
-    /// its messages, still reaches one member a round this way, and one
-    /// that holds the suspect's newer record answers with it (`corrections`):
-    /// a refutation reaches those that accused, not only those it meets by
-    /// chance. Each carries an accuser of the suspicion, as its rumor does.
+    /// [`QUESTIONS`], those put longest ago first. Only those that this
+    /// member no longer passes on as a rumor: the rumor itself asks while
+    /// it runs. So with `k` of them, each is put to the member probed at
+    /// least once every `ceil(k / QUESTIONS)` probes, and one that holds the
+    /// suspect's newer record answers with it (`corrections`): a refutation
+    /// reaches those that accused, not only those it meets by chance. Each
+    /// carries an accuser of the suspicion, as its rumor does.
     fn questions(&mut self, target: WorkerId) -> Vec<Update> {
         let round = self.round;
         let mut running: Vec<(u64, WorkerId)> = (self.suspects.iter())
-            .filter(|&(&id, _)| id != target)
+            .filter(|&(&id, _)| id != target && self.rumors.class_of(id).is_none())
             .map(|(&id, s)| (s.put, id))
             .collect();
         running.sort_unstable();
