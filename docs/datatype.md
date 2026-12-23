@@ -53,4 +53,4 @@ Passing remote functions as values is old: E, Java RMI, CORBA, Jini, Cap'n Proto
 1. **storing such handles inside per-object replicated state** (Croquet forbids it; Agoric does it only through whole-chain consensus; Akka replicates actor references only for service discovery); and
 2. **WebAssembly component resources that cross nodes with capability semantics.** wRPC sends resources as opaque bytes and explicitly leaves distributed resource tables "to the application layer".
 
-That gap is where NoXerve's capability layer sits.
+That gap is what NoXerve's callables fill.

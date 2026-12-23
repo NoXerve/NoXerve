@@ -311,6 +311,6 @@ What all the workers do together and none does alone. These four names describe 
 
 **Kinds of guarantee.** Every guarantee is about correctness, what may and must happen, stated as invariants and temporal properties; about data, what combining values gives, stated as equations; or about adaptation, how fast and how steadily the whole follows a change, stated in membership rounds ([definition](foundations.md#correctness-data-and-adaptation)).
 
-**Depth.** The number of layers of code between a service's call and the system call or frame it causes ([definition](foundations.md#depth-and-span)).
+**Depth.** The number of modules of code between a service's call and the system call or frame it causes ([definition](foundations.md#depth-and-span)).
 
 **Span.** The longest chain of steps that a call waits through, counted in messages, syncs and instructions ([definition](foundations.md#depth-and-span)).

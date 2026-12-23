@@ -69,7 +69,7 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
 
 ## Diagrams
 
-- **Structure** (nodes, worker processes, layers): SVG files in `imgs/`, in the layered style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame; a worker process is one block, edge to edge, with the worker on top and the runtime library as its base layer; the operating system is a bar underneath; links are a dashed layer at the bottom.
+- **Structure** (nodes, worker processes, the stack of a worker): SVG files in `imgs/`, in the banded style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame; a worker process is one block, edge to edge, with the worker on top and the runtime library as its base band; the operating system is a bar underneath; links are a dashed band at the bottom.
 - **Behaviour over time** (calls, protocols, updates): Mermaid `sequenceDiagram`.
 - **Composition** (string diagrams of calls in the ontology): Mermaid `flowchart LR`, with values on the edges and calls as boxes.
 - Never ASCII art.
@@ -80,11 +80,11 @@ The palette comes from the logo:
 | Use | Colour |
 |---|---|
 | NoXerve runtime library | logo yellow `#f8c02c`, charcoal text |
-| kernel mode, links layer | logo orange `#fc9c18`, charcoal text |
+| kernel mode, links band | logo orange `#fc9c18`, charcoal text |
 | operating system | logo charcoal `#303434`, white text |
 | worker | white `#ffffff`, text `#1f2328` |
 | frames, lines and labels | grey `#8c959f`, readable on light and dark pages |
-| in-between layers | light yellows `#fdefc4`, `#fbd46a` |
+| in-between bands | light yellows `#fdefc4`, `#fbd46a` |
 
 ## Writing
 
