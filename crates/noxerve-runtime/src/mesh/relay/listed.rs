@@ -118,9 +118,9 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
 }
 
 /// S cannot link to D, and R is its only relay. R's link to D drops, and
-/// R answers S that it has no path to D; then the link comes back, with no
-/// verdict on anyone. S's next call goes through R: the mark of R only
-/// puts it after other relays, and there is none.
+/// R answers S that it has no path to D: while S marks R for it, R stays
+/// among S's relays to D, only after any other. Then the link comes back,
+/// with no verdict on anyone, and S's next call goes through R.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_whose_path_came_back_is_tried_again() {
     let [ks, kr, kd] = keys();
@@ -148,6 +148,17 @@ async fn a_relay_whose_path_came_back_is_tried_again() {
     })
     .await;
     assert!(whoami(&s, &d).await.is_err(), "s reached d with no path");
+    // News that D lists others ends the mark, which may come at any time:
+    // the order is read while the mark holds, with no wait between.
+    let (mesh, relay, to) = (s.worker.mesh(), r.worker.id(), d.worker.id());
+    let marked = || (0..=u8::MAX).any(|hops| mesh.no_path(to, hops).contains(&relay));
+    assert!(marked(), "s did not mark r, which has no path to d");
+    let order = mesh.relay_order(to);
+    assert!(marked(), "the mark of r ended as s read its order");
+    assert!(
+        order.contains(&relay),
+        "s left out r, which it marked: {order:?}"
+    );
 
     // It comes back.
     allow_direct(rp, dp);
