@@ -97,7 +97,7 @@ async fn one_acting_leader_through_crashes_and_partitions() {
     // learns that it lost the hold, and the fence keeps it out only once
     // the newer epoch reached the sink. Only in a group of three, where a
     // cut-off worker learns that it is degraded later than the others
-    // convict it (#165): until that is fixed, this case stays.
+    // convict it: until that is fixed, this case stays.
     for (effect, refusal) in &sink.refused {
         let first = |e: &&election::Effect| e.job == effect.job && e.by != effect.by;
         let done_before = sink.taken.iter().find(first);

@@ -2167,7 +2167,7 @@
       "cost": "hold, replaced after a cut",
       "from": 30,
       "metric": "rounds/both",
-      "why": "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)"
+      "why": "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it. 1,000: not counted"
     },
     {
       "cost": "hold, replaced by plan",

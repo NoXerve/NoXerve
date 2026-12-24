@@ -62,9 +62,6 @@ const RELINKS: &str = "back from a cut, a contender links directly to each of it
 const ONE_OTHER: &str = "a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it";
 const AFTER: &str = "once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers";
 const DRAWN: &str = "in some draws the next and a voter compete for the hold, and attempts are measured, not bounded: over seeds 1 to 6 with two draws each, a power loss asks a median of 12.5 frames at 300 workers and 10 at 1,000, and a mean of 25.3 and 17.1, and once the loss is known a median of 5 and 3.5, and a mean of 9.67 and 8.08; over seeds 1 to 3, a crash asks a median of 23.8 frames at 300 workers, and a mean of 20.2; until the nightly states these rows over seeds";
-// Before stage B of #126 a lost holder was replaced out of order in 0.33 to
-// 1.0 of the draws (crash and power loss, 30 to 1,000 workers); this one
-// draw is what is left.
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
@@ -116,7 +113,7 @@ const PROMISES: &[Promise] = &[
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (CUT, "links to voters once back", AtMostUpTo(relinks(3), 4), RELINKS, None),
     (CUT, "links to voters once back", AtMostFrom(relinks(5), 5), RELINKS, None),
-    (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it (#165). 1,000: not counted (#168)", None),
+    (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it. 1,000: not counted", None),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
