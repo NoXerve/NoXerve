@@ -44,7 +44,10 @@ fn print(w: &World) -> u64 {
 
 /// The fingerprint of a world, as FxHash takes it, with a last mix of its
 /// bits: fast, and no defence against chosen input, which a search does not
-/// need. Like the hasher of the standard library, it gives 64 bits.
+/// need. Like the hasher of the standard library, it gives 64 bits. Worlds
+/// are told apart by it alone, not compared in full: two that share it are
+/// taken for one, which a share of 100 million worlds does about once in
+/// 3,000. That chance is accepted, not ruled out.
 #[derive(Default)]
 struct Fx(u64);
 

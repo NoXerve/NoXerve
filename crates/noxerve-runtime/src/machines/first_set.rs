@@ -681,7 +681,12 @@ impl World {
                 n.asked.clear();
             }
             n.pins.forget_catch_up();
-            // Views count only while a worker catches up.
+            // Views count only while a worker catches up. That every view
+            // then holds everyone at once is argued, not tested against a
+            // search without it: done is reached by a step of one worker
+            // alone, which commutes with the steps of the others, and the
+            // views it gives are those that membership gives each worker in
+            // the end. No test compares the splits found with and without.
             if done && !n.down {
                 n.pins.step(Input::View(everyone.clone()), &mut Vec::new());
             }

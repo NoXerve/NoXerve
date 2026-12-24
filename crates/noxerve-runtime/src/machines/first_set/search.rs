@@ -27,7 +27,10 @@ pub(super) struct Found {
 }
 
 /// Every world seen, by its fingerprint: how it was first reached, and
-/// from which worlds.
+/// from which worlds. Worlds are told apart by a 64-bit hash alone, as
+/// Stateright does, not compared in full: two that share a hash are taken
+/// for one, which a search of 100 million worlds does about once in 3,000
+/// shares. That chance is accepted, not ruled out.
 struct Seen {
     by: BTreeMap<u64, u32>,
     /// The world before, and which of its steps led here.

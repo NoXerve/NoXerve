@@ -230,7 +230,10 @@ fn a_replica_that_stored_a_value_stays_on_its_set() {
 
 /// A planted bug: replica 3 goes over all the same. Its set keeps the write
 /// on one replica, and only the other set has a quorum: the key looks whole,
-/// and every operation misses the write.
+/// and every operation misses the write. A scripted run, not a search: no
+/// walk under the rules for joins reaches two first sets with a quorum
+/// each, so this shows what the check guards against, not that a search
+/// finds the plant.
 #[test]
 fn a_replica_that_leaves_a_value_hides_the_split() {
     let (mut w, rules) = split(true);
