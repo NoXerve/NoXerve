@@ -83,9 +83,12 @@ jobs:
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
     # The waits model's nightly searches take up to 15 minutes each. The
-    # planted bugs' jobs get 1.5 times what they took (10 minutes for the
-    # unit tests and bus seeds, at most 25 for a fourth of the models).
-    timeout-minutes: ${{ matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 15 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
+    # planted bugs' jobs get 1.5 times what they took (at most 25 minutes
+    # for a fourth of the models). The unit tests and checks of the
+    # planted bugs took 12.5 minutes before the checks of the depth of the
+    # hot paths, which build the runtime library again unoptimized, and
+    # each planted bug's seeds may take up to 10: that job gets 45.
+    timeout-minutes: ${{ matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 45 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
     strategy:
       fail-fast: false
       matrix:
