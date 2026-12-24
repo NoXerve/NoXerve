@@ -8,6 +8,12 @@
 //! an effect key. Only handles to functions that [`MayRepeat`] have `retry`
 //! and `hedge_after`, so code that would send a `once` call twice does not
 //! compile, unless the callee takes each of its effect keys once.
+//!
+//! In a service written with `#[noxerve::service]` on its `impl`, a
+//! function's law is also the grade of its `self`: the view of the service
+//! that the function runs with. [`MayMerge`], [`MayAct`] and
+//! [`CallableFrom`] bound what each grade may do, so a `read-only` function
+//! that writes, or that calls a function that may write, does not compile.
 
 /// A function law: [`ReadOnly`], [`Idempotent`], [`Once`] or [`Keyed`].
 pub trait Law: sealed::Sealed {
@@ -61,6 +67,48 @@ pub trait MayRepeat: Law {}
 impl MayRepeat for ReadOnly {}
 impl MayRepeat for Idempotent {}
 impl MayRepeat for Keyed {}
+
+/// The laws whose functions may write merge state and call functions that
+/// may write: [`Idempotent`], [`Keyed`] and [`Once`]. A function's law is
+/// the grade of its `self`, so a write or a call that needs this bound is
+/// refused in a `read-only` function at compile time.
+#[diagnostic::on_unimplemented(
+    message = "a `read-only` function changes nothing: this writes, or calls a function that may write, and needs an `idempotent` or `once` function",
+    label = "needs an `idempotent` or `once` function",
+    note = "a function's law is its grade: declare it `#[idempotent]` if a second copy of it changes nothing more than the first, or `#[once]`"
+)]
+pub trait MayMerge: Law {}
+
+impl MayMerge for Idempotent {}
+impl MayMerge for Keyed {}
+impl MayMerge for Once {}
+
+/// The laws whose functions may act once: write linearizable state,
+/// compare-and-set, use a hold, and call unkeyed `once` functions:
+/// [`Keyed`] and [`Once`].
+#[diagnostic::on_unimplemented(
+    message = "this needs a `once` function, and this function's law is `{Self}`",
+    label = "needs a `once` function",
+    note = "a second copy of an `idempotent` or `read-only` call may run after other writes: a linearizable write, a compare-and-set, a hold or an unkeyed `once` call would act twice; declare the function `#[once]`, or `#[once(key = ..)]`"
+)]
+pub trait MayAct: MayMerge {}
+
+impl MayAct for Keyed {}
+impl MayAct for Once {}
+
+/// `Self`, a callee's law, may be called from a function whose law is `G`:
+/// `read-only` from every function; `idempotent` and keyed `once` from
+/// `idempotent` and `once` ones; unkeyed `once` only from `once` ones.
+#[diagnostic::on_unimplemented(
+    message = "a `{G}` function cannot call a `{Self}` function",
+    label = "a `{Self}` function"
+)]
+pub trait CallableFrom<G: Law>: Law {}
+
+impl<G: Law> CallableFrom<G> for ReadOnly {}
+impl<G: MayMerge> CallableFrom<G> for Idempotent {}
+impl<G: MayMerge> CallableFrom<G> for Keyed {}
+impl<G: MayAct> CallableFrom<G> for Once {}
 
 mod sealed {
     pub trait Sealed {}

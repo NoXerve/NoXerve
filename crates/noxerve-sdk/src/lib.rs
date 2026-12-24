@@ -256,11 +256,18 @@ pub mod __private {
     use crate::Function;
     use crate::law::Law;
 
-    /// The value a service's exported functions run on: a service declared
-    /// with `#[noxerve::service]` on a struct without fields is its own.
-    pub trait View: 'static {
-        /// The service, as its functions see it.
-        fn view() -> &'static Self;
+    /// The call a service's view borrows: made by the generated export
+    /// for each call, and dropped when the call returns, so that the view,
+    /// and whatever borrows it, cannot be kept past the call.
+    #[derive(Debug)]
+    pub struct CallScope(());
+
+    impl CallScope {
+        /// The scope of a call that starts.
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            CallScope(())
+        }
     }
 
     /// Runs an exported function's future to its end. Every host import

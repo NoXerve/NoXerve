@@ -9,6 +9,4 @@ impl Pi {
     }
 }
 
-fn main() {
-    let _ = Pi.hello();
-}
+fn main() {}

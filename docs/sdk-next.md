@@ -321,18 +321,20 @@ The generated WIT includes each function's law as the first line of its document
 The grade is a type parameter of `self`, and every handle's methods carry bounds on it. A write in a `read-only` function is not a run-time check: the method does not exist on that handle's type. The bounds carry `#[diagnostic::on_unimplemented]` messages, so the error names the rule instead of a trait.
 
 ```rust
-pub enum ReadOnly {}
-pub enum Idempotent {}
-pub enum Keyed {}
-pub enum Once {}
+// noxerve::law
+pub struct ReadOnly;
+pub struct Idempotent;
+pub struct Keyed;
+pub struct Once;
 
-pub trait Grade: sealed::Sealed {}
+/// A law, which is also the grade of `self`.
+pub trait Law: sealed::Sealed {}
 /// May write merge state and make repeatable calls: Idempotent, Keyed, Once.
-pub trait MayMerge: Grade {}
+pub trait MayMerge: Law {}
 /// May act at rung 3 and above, and call unkeyed `once` functions: Keyed, Once.
 pub trait MayAct: MayMerge {}
 /// `Self` may be called from a function of grade `G`.
-pub trait CallableFrom<G: Grade> {}
+pub trait CallableFrom<G: Law>: Law {}
 ```
 
 `CallableFrom<G>` holds as follows:
@@ -378,9 +380,9 @@ For each exported function, and each function of an imported service, `self` has
 /// A call: a function, its typed arguments, a target and a scope.
 /// The only constructors are the generated stubs.
 #[must_use = "a call runs when it is awaited or spread"]
-pub struct Call<'call, L: Grade, R> { /* .. */ }
+pub struct Call<'call, L: Law, R> { /* .. */ }
 
-impl<'call, L: Grade, R> Call<'call, L, R> {
+impl<'call, L: Law, R> Call<'call, L, R> {
     /// The worker responsible for `key`, unless it is overloaded.
     pub fn by_key(self, key: impl AsKey) -> Self;
     /// Every worker in scope, each once; the answers are gathered.
@@ -389,7 +391,7 @@ impl<'call, L: Grade, R> Call<'call, L, R> {
     pub fn scope(self, scope: Scope) -> Self;
 }
 /// Awaiting a call runs it: on any worker, chosen by counted load, unless routed.
-impl<'call, L: Grade, R> IntoFuture for Call<'call, L, R> {
+impl<'call, L: Law, R> IntoFuture for Call<'call, L, R> {
     type Output = Result<R>;
 }
 
@@ -571,11 +573,11 @@ A keyed callee's stub takes its key parameter as an `EffectKey`, and the SDK enc
 A name has one kind (mixing rule M9), fixed by its declaration, so the handle's type is fixed too.
 
 ```rust
-impl<G: Grade, C, K, V> Table<'_, G, C, K, V> {                       // every table, every law
+impl<G: Law, C, K, V> Table<'_, G, C, K, V> {                       // every table, every law
     pub async fn keys(&self, prefix: &[u8], after: Option<&K>, limit: u32) -> Result<Page<K>>;
     pub fn watch(&self, prefix: &[u8], cursor: Option<Cursor>) -> Watch<K, V>;
 }
-impl<G: Grade, M, K, V> Table<'_, G, Merge<M>, K, V> {
+impl<G: Law, M, K, V> Table<'_, G, Merge<M>, K, V> {
     pub async fn get(&self, key: &K) -> Result<Read<Option<V>, Merge<M>>>;
 }
 impl<G: MayMerge, K, V> Table<'_, G, Merge<LastWriter>, K, V> {
@@ -588,7 +590,7 @@ impl<G: MayMerge, K> Table<'_, G, Merge<Counter>, K, u64> {
 impl<G: MayMerge, L: Lattice, K> Table<'_, G, Merge<L>, K, L> {
     pub async fn merge(&self, key: &K, delta: &L) -> Result<()>;
 }
-impl<G: Grade, K, V> Table<'_, G, Linearizable, K, V> {
+impl<G: Law, K, V> Table<'_, G, Linearizable, K, V> {
     pub async fn get(&self, key: &K) -> Result<Versioned<Option<V>>>;
 }
 impl<G: MayAct, K, V> Table<'_, G, Linearizable, K, V> {
@@ -652,7 +654,7 @@ struct Ledger {
     #[linearizable] #[fenced_by(writer)] entries: Keyed<u64, Entry>,
 }
 
-impl<G: Grade, H> Hold<'_, G, H> {
+impl<G: Law, H> Hold<'_, G, H> {
     /// What this worker knows. It sends no message.
     pub fn held(&self) -> Option<Token<H>>;
 }

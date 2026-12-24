@@ -18,6 +18,7 @@ const PLATFORM_IMPORTS: [&str; 8] = [
 /// The version of `noxerve:platform` this SDK is built for.
 const PLATFORM_VERSION: &str = "0.1.0";
 
+mod interface;
 mod service;
 mod wit;
 
