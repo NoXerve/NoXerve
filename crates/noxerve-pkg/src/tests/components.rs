@@ -47,6 +47,37 @@ fn pack_refuses_what_the_manifest_does_not_declare() {
 }
 
 #[test]
+fn pack_refuses_imports_above_min_level() {
+    let m = Manifest::parse(MANIFEST_TEXT).unwrap();
+    let today = ComponentInterfaces::of_component(&component("service")).unwrap();
+    today.check(&m).unwrap();
+    // The same component, as if built against another version of the
+    // platform.
+    let at = |version: &str| {
+        let mut i = today.clone();
+        for name in i.imports.iter_mut().chain(i.exports.iter_mut()) {
+            if name.starts_with(component::PLATFORM) {
+                let new = name.replace("@0.1.0", &format!("@{version}"));
+                *name = new;
+            }
+        }
+        i
+    };
+    let err = at("1.2.0").check(&m).unwrap_err().to_string();
+    assert!(err.contains("needs API level 2"), "{err}");
+    let raised = MANIFEST_TEXT.replace(
+        "version = \"0.1.0\"\n",
+        "version = \"0.1.0\"\nmin-level = 2\ntarget-level = 2\n",
+    );
+    at("1.2.0")
+        .check(&Manifest::parse(&raised).unwrap())
+        .unwrap();
+    at("1.1.0").check(&m).unwrap();
+    let err = at("1.0.0").check(&m).unwrap_err().to_string();
+    assert!(err.contains("no API level"), "{err}");
+}
+
+#[test]
 fn only_kernel_mode_imports_kernel_interfaces() {
     let out = tempfile::tempdir().unwrap();
     let i = ComponentInterfaces::of_component(&component("kernel-service")).unwrap();

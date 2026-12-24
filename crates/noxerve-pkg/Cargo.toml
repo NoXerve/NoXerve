@@ -15,6 +15,8 @@ workspace = true
 blake3 = "1.8.9"
 noxerve-credential.workspace = true
 noxerve-datatype.workspace = true
+noxerve-layout.workspace = true
+noxerve-version.workspace = true
 semver = "1"
 serde = { version = "1.0.230", features = ["derive"] }
 tar = "0.4.47"

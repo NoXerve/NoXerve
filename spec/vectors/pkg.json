@@ -24,8 +24,10 @@
           "component": "service.wasm",
           "description": "",
           "id": "org.example.x",
+          "min-level": 1,
           "mode": "user",
           "name": "X",
+          "target-level": 1,
           "version": "1.0.0",
           "world": "noxerve:platform/service-worker@0.1.0"
         },
@@ -93,8 +95,10 @@
           "component": "bin/x.wasm",
           "description": "d",
           "id": "org.example.x",
+          "min-level": 1,
           "mode": "user",
           "name": "X",
+          "target-level": 1,
           "version": "1.0.0",
           "world": "example:x/service@1.0.0"
         },
@@ -148,8 +152,10 @@
           "component": "service.wasm",
           "description": "",
           "id": "org.example.x",
+          "min-level": 1,
           "mode": "kernel",
           "name": "X",
+          "target-level": 1,
           "version": "1.0.0",
           "world": "noxerve:platform/service-worker@0.1.0"
         },
@@ -190,8 +196,10 @@
           "component": "service.wasm",
           "description": "",
           "id": "org.example.x",
+          "min-level": 1,
           "mode": "user",
           "name": "X",
+          "target-level": 1,
           "version": "1.0.0",
           "world": "noxerve:platform/service-worker@0.1.0"
         },
@@ -256,8 +264,10 @@
           "component": "service.wasm",
           "description": "",
           "id": "a",
+          "min-level": 1,
           "mode": "user",
           "name": "X",
+          "target-level": 1,
           "version": "banana",
           "world": "noxerve:platform/service-worker@0.1.0"
         },
@@ -312,8 +322,10 @@
           "component": "service.wasm",
           "description": "",
           "id": "org.example.x",
+          "min-level": 1,
           "mode": "user",
           "name": "X",
+          "target-level": 1,
           "version": "1.0.0",
           "world": "noxerve:platform/service-worker@0.1.0"
         },
@@ -366,8 +378,10 @@
           "component": "service.wasm",
           "description": "",
           "id": "org.example.x",
+          "min-level": 1,
           "mode": "user",
           "name": "X",
+          "target-level": 1,
           "version": "1.0.0",
           "world": "noxerve:platform/service-worker@0.1.0"
         },
@@ -442,8 +456,10 @@
           "component": "service.wasm",
           "description": "",
           "id": "org.example.x",
+          "min-level": 1,
           "mode": "user",
           "name": "X",
+          "target-level": 1,
           "version": "1.0.0",
           "world": "noxerve:platform/service-worker@0.1.0"
         },
@@ -488,6 +504,58 @@
     {
       "name": "unknown key in a law",
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[interfaces]\nexports = [\"example:x/api@1.0.0\"]\n[laws]\n\"example:x/api@1.0.0#put\" = { law = \"once\", retries = 3 }\n"
+    },
+    {
+      "name": "API levels",
+      "parsed": {
+        "capabilities": {
+          "network": [],
+          "process": false
+        },
+        "interfaces": {
+          "exports": [],
+          "imports": []
+        },
+        "laws": {},
+        "limits": {
+          "memory-mb": 64
+        },
+        "needs": {
+          "at-least": {},
+          "features": []
+        },
+        "service": {
+          "component": "service.wasm",
+          "description": "",
+          "id": "org.example.x",
+          "min-level": 2,
+          "mode": "user",
+          "name": "X",
+          "target-level": 3,
+          "version": "1.0.0",
+          "world": "noxerve:platform/service-worker@0.1.0"
+        },
+        "state": {},
+        "storage": {
+          "cache": null,
+          "data": null
+        },
+        "workers": {
+          "max": null,
+          "min": 1,
+          "placement": "distributed",
+          "replicas": 3
+        }
+      },
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin-level = 2\ntarget-level = 3\n"
+    },
+    {
+      "name": "target-level below min-level",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin-level = 3\ntarget-level = 2\n"
+    },
+    {
+      "name": "API level 0",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin-level = 0\n"
     }
   ],
   "package": {

@@ -1,0 +1,258 @@
+//! The file tree of a NoXerve node, as paths only: what each file is called
+//! and where it sits. Nothing here reads or writes a file.
+//!
+//! A node has one tree, in five classes ([`Class`]). The host maps each
+//! class to the operating system's place for it ([`Roots::of`]), or puts
+//! all five under one folder ([`Roots::under`]); below the five roots the
+//! tree is the same everywhere:
+//!
+//! ```text
+//! state/FORMAT                                   the layout's own version
+//! state/node/id                                  the node's id
+//! state/node/keys/                               keys of the node's own workers
+//! state/store/blake3/<digest>/package            a package, NoXerve's own included
+//! state/store/blake3/<digest>/package.sig        its signature
+//! state/store/blake3/<digest>/files/             its contents, unpacked, read-only
+//! state/store/revocations/<epoch>                revocation lists
+//! state/store/roots/                             why the store keeps what it keeps
+//! state/platform/generations/<n>                 a release of NoXerve, by digest
+//! state/platform/current, previous               the generation to load, and the one before
+//! state/services/<service-id>/<worker-id>/       one worker: its key, replicated state, spaces
+//! cache/compiled/<engine-hash>/<digest>.cwasm    compiled code
+//! cache/fetch/<digest>.part                      a package on its way
+//! cache/services/<service-id>/<worker-id>/       the worker's /cache and /tmp
+//! logs/node.log                                  the node's log
+//! logs/services/<service-id>/<worker-id>.log     a worker's log
+//! logs/crash/<service-id>/<worker-id>/<n>.txt    a worker's crash reports
+//! run/services/<service-id>/<worker-id>/         its lock, process id, control socket, stop request
+//! ```
+//!
+//! [`Store`] and [`Generations`] lay out the store and NoXerve's releases,
+//! [`Worker`] one worker's folders in every class. A service sees none of
+//! this: only the fixed folders of [`guest`], which the host backs with
+//! the worker's folders ([`Worker::backing`]).
+//!
+//! Every name from outside (a service id, a worker id, a digest, a space's
+//! name) must be one plain path segment, so no path leaves its folder.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+pub mod guest;
+mod roots;
+mod store;
+mod worker;
+
+pub use roots::{Mode, Os, Roots};
+pub use store::{Generations, HASH, Store};
+pub use worker::Worker;
+
+/// The version of this layout, which a node keeps in `state/FORMAT`.
+pub const FORMAT: u32 = 1;
+
+/// The five classes of a node's files, by what may happen to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    /// Written by people: the program's node file, the trust set, admission
+    /// secrets and credentials. NoXerve and the host only read it.
+    Config,
+    /// What must outlive everything: the store, NoXerve's generations, the
+    /// node's id, every worker's keys, replicated state and spaces. Never
+    /// deleted in part.
+    State,
+    /// What can be computed or fetched again: compiled code, each worker's
+    /// `/cache` and `/tmp`, partial fetches. May be deleted at any time.
+    Cache,
+    /// The node's and each worker's logs, and crash reports. May be deleted
+    /// at any time.
+    Logs,
+    /// Locks, process ids, control sockets and stop requests. Emptied when
+    /// no worker runs.
+    Run,
+}
+
+impl Class {
+    /// Every class, in order.
+    pub const ALL: [Class; 5] = [
+        Class::Config,
+        Class::State,
+        Class::Cache,
+        Class::Logs,
+        Class::Run,
+    ];
+
+    /// The class's name, which is also its folder under [`Roots::under`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Config => "config",
+            Class::State => "state",
+            Class::Cache => "cache",
+            Class::Logs => "logs",
+            Class::Run => "run",
+        }
+    }
+}
+
+/// A path could not be laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// A name that is not one plain path segment: letters, digits, `.`,
+    /// `-` and `_`, and not `.` or `..`.
+    Name {
+        /// What the name names, such as "service id".
+        what: &'static str,
+        /// The name.
+        name: String,
+    },
+    /// A space named `data`, which is the name of `/data`'s folder.
+    Reserved(String),
+    /// An environment variable that the roots need is not set, or holds
+    /// no absolute path.
+    Missing(&'static str),
+    /// The operating system has no convention for the roots, as inside
+    /// WebAssembly: give them with [`Roots::under`].
+    NoSystem,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Name { what, name } => write!(
+                f,
+                "`{name}` is no {what}: a name is one path segment of letters, digits, \
+                 `.`, `-` and `_`"
+            ),
+            Error::Reserved(name) => write!(
+                f,
+                "`{name}` is the folder of /data: a named space takes another name"
+            ),
+            Error::Missing(var) => write!(f, "{var} is not set to an absolute path"),
+            Error::NoSystem => f.write_str(
+                "this system has no places for a node's files: give one root folder instead",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// `name`, if it is one plain path segment.
+fn segment<'a>(what: &'static str, name: &'a str) -> Result<&'a str, Error> {
+    let plain = !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if plain {
+        Ok(name)
+    } else {
+        Err(Error::Name {
+            what,
+            name: name.into(),
+        })
+    }
+}
+
+/// `name`, if a named space may have it: one plain path segment, and not
+/// `data`, whose folder backs `/data`.
+fn space_name(name: &str) -> Result<&str, Error> {
+    match segment("space name", name)? {
+        "data" => Err(Error::Reserved(name.into())),
+        name => Ok(name),
+    }
+}
+
+/// `digest`, if it is a BLAKE3 digest in 64 lowercase hexadecimal digits.
+fn hex_digest(digest: &str) -> Result<&str, Error> {
+    let hex = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if hex {
+        Ok(digest)
+    } else {
+        Err(Error::Name {
+            what: "digest",
+            name: digest.into(),
+        })
+    }
+}
+
+impl Roots {
+    /// `state/FORMAT`: the version of the layout, [`FORMAT`]. A node that
+    /// finds none moves an older layout into this one, then writes it.
+    pub fn format(&self) -> PathBuf {
+        self.state.join("FORMAT")
+    }
+
+    /// `state/node/id`: the node's id, chosen once.
+    pub fn node_id(&self) -> PathBuf {
+        self.state.join("node").join("id")
+    }
+
+    /// `state/node/keys/`: the keys of the node's own workers.
+    pub fn node_keys(&self) -> PathBuf {
+        self.state.join("node").join("keys")
+    }
+
+    /// `state/store/`: every package, NoXerve's own included.
+    pub fn store(&self) -> Store {
+        Store::new(self.state.join("store"))
+    }
+
+    /// `state/platform/`: NoXerve's releases, as numbered generations.
+    pub fn platform(&self) -> Generations {
+        Generations::new(self.state.join("platform"))
+    }
+
+    /// The folders of worker `worker_id` of service `service_id`, in
+    /// every class.
+    pub fn worker(&self, service_id: &str, worker_id: &str) -> Result<Worker, Error> {
+        Worker::new(
+            self,
+            segment("service id", service_id)?,
+            segment("worker id", worker_id)?,
+        )
+    }
+
+    /// `cache/compiled/<engine-hash>/<digest>.cwasm`: the component with
+    /// `digest`, compiled by an engine whose compatibility hash, in hex, is
+    /// `engine_hash`. Compiled code is valid exactly for engines with that
+    /// hash, so an upgrade leaves old folders unused rather than wrong.
+    pub fn compiled(&self, engine_hash: &str, digest: &str) -> Result<PathBuf, Error> {
+        Ok(self
+            .cache
+            .join("compiled")
+            .join(segment("engine hash", engine_hash)?)
+            .join(format!("{}.cwasm", hex_digest(digest)?)))
+    }
+
+    /// `cache/fetch/<digest>.part`: the package with `digest`, uploaded or
+    /// fetched in part, checked once it is whole.
+    pub fn fetch(&self, digest: &str) -> Result<PathBuf, Error> {
+        Ok(self
+            .cache
+            .join("fetch")
+            .join(format!("{}.part", hex_digest(digest)?)))
+    }
+
+    /// `logs/node.log`: the log of the node's host and of NoXerve outside
+    /// any worker.
+    pub fn node_log(&self) -> PathBuf {
+        self.logs.join("node.log")
+    }
+}
+
+/// `path` joined with each of `parts`.
+fn join(path: &Path, parts: &[&str]) -> PathBuf {
+    parts
+        .iter()
+        .fold(path.to_path_buf(), |p, part| p.join(part))
+}
+
+#[cfg(test)]
+mod tests;

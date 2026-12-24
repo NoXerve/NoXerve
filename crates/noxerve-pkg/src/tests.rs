@@ -170,6 +170,8 @@ fn defaults_apply() {
     assert_eq!(m.limits.memory_mb, 64);
     assert!(!m.capabilities.process);
     assert_eq!(m.service.mode, Mode::User);
+    assert_eq!(m.service.min_level, noxerve_version::ApiLevel::FIRST);
+    assert_eq!(m.service.target_level, noxerve_version::ApiLevel::FIRST);
     assert_eq!(m.state["greetings"].kind, StateKind::Counter);
     assert_eq!(m.state["rooms"].key.as_deref(), Some("room-id"));
     assert_eq!(m.storage.data, Some(Space { size_mb: 16 }));
@@ -381,6 +383,9 @@ fn rejects_bad_manifests() {
         format!("{base}[holds.leader]\nper-key=true"),
         format!("{base}[holds.leader]\nfences=[\"jobs\"]"),
         format!("{base}[holds.rooms]\n[state.rooms]\nkind=\"map\""),
+        format!("{base}min-level=0"),
+        format!("{base}min-level=2"),
+        format!("{base}min-level=3\ntarget-level=2"),
     ] {
         assert!(Manifest::parse(&bad).is_err(), "accepted:\n{bad}");
     }

@@ -27,6 +27,7 @@ use std::time::Duration;
 use noxerve_datatype::Value;
 use noxerve_pkg::{Manifest, StateKind, Storage};
 use noxerve_placement::WorkerId;
+use noxerve_version::ApiLevel;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, HasSelf, Instance, Linker, ResourceAny, ResourceTable};
 use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
@@ -138,6 +139,10 @@ pub enum HostError {
     /// the component does not export `noxerve:platform/holds`.
     #[error("{0}")]
     Holds(String),
+    /// The package needs a newer API level than this node serves: its
+    /// `min-level` is above [`ApiLevel::NEWEST`].
+    #[error("{0}")]
+    Level(String),
     /// The host runs workers of another service, and runs one service
     /// only: workers of different services do not share a process.
     #[error(
@@ -156,6 +161,7 @@ impl HostError {
     pub fn failure(&self) -> Failure {
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
+            HostError::Level(_) => FailureKind::Unavailable,
             HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
             HostError::KernelMode(_) | HostError::Holds(_) | HostError::OtherService { .. } => {
                 FailureKind::Denied
@@ -381,6 +387,7 @@ impl Hosted {
         manifest: Manifest,
         config: HostedConfig,
     ) -> Result<Self, HostError> {
+        check_level(&manifest)?;
         host.claim(&manifest.service.id)?;
         check_mode(&host.engine, component, &manifest, config.kernel.is_some())?;
         let linker = if config.kernel.is_some() {
@@ -662,6 +669,20 @@ fn check_mode(
             kernel_imports.join(", ")
         ))),
     }
+}
+
+/// Refuses a package whose `min-level` is above the newest API level this
+/// node serves.
+fn check_level(manifest: &Manifest) -> Result<(), HostError> {
+    let min = manifest.service.min_level;
+    if min > ApiLevel::NEWEST {
+        return Err(HostError::Level(format!(
+            "{} needs API level {min}, and this node serves levels up to {}",
+            manifest.service.id,
+            ApiLevel::NEWEST
+        )));
+    }
+    Ok(())
 }
 
 /// `example:hello/greet@0.1.0` → `greet`.

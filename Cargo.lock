@@ -1982,6 +1982,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-layout"
+version = "0.1.0-dev"
+
+[[package]]
 name = "noxerve-machine"
 version = "0.1.0-dev"
 
@@ -2032,6 +2036,8 @@ dependencies = [
  "blake3",
  "noxerve-credential",
  "noxerve-datatype",
+ "noxerve-layout",
+ "noxerve-version",
  "proptest",
  "rand_chacha",
  "semver",
@@ -2089,6 +2095,7 @@ dependencies = [
  "noxerve-pkg",
  "noxerve-placement",
  "noxerve-replication",
+ "noxerve-version",
  "ring",
  "rustix",
  "serde",
@@ -2114,6 +2121,14 @@ dependencies = [
  "clap",
  "noxerve-membership",
  "noxerve-placement",
+]
+
+[[package]]
+name = "noxerve-version"
+version = "0.1.0-dev"
+dependencies = [
+ "semver",
+ "serde",
 ]
 
 [[package]]

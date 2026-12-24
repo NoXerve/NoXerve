@@ -77,6 +77,7 @@ pub use bindings::noxerve::platform::peer::CallerInfo as Caller;
 pub use call::{Broadcast, Call, Deadline, DeadlineState, Function, HasDeadline, NoDeadline};
 pub use gather::{Gather, Ordered, Reduce, Unordered};
 pub use noxerve_datatype::{CallableIndex, Value};
+pub use noxerve_layout as layout;
 pub use noxerve_sdk_macros::{laws, service};
 pub use platform::types::{Callable, Error, Payload, WorkerId};
 pub use scope::{Scope, Task, scope};

@@ -1,0 +1,267 @@
+/// The boundary between NoXerve and the host that runs it.
+///
+/// UNSTABLE. This package stays at version 0.x, and any release may change
+/// it. It is the contract for the coming code move, in which NoXerve
+/// becomes a WebAssembly library linked into every worker: a worker is one
+/// running copy of a service, in a wasmtime store of its own, with NoXerve
+/// linked in when it is loaded. There is no NoXerve per node and no NoXerve
+/// process; the workers on a node share files only (compiled code, the
+/// package store and their folders). The host is machine code with no
+/// policy: wasmtime, the network (QUIC with TLS), files, the clock and
+/// secret keys. A program embeds it; NoxSystem's node program is one.
+///
+/// Today NoXerve still runs as Rust code inside its program, and reaches
+/// the process through four driver interfaces
+/// (crates/noxerve-runtime/src/driver.rs): `Platform`, `Link`, `Engine`
+/// and `Executor`. This package is what those interfaces, and the ones
+/// under them, become once NoXerve runs inside a worker, and nothing more:
+///
+/// - `Platform`: the clock and timers (`clock`), randomness (`random`) and
+///   the worker's stable storage (`files`);
+/// - `Link`, with its listeners and connections: `link`, which carries
+///   whole frames;
+/// - the peer key that links and hold votes use: `keys`, by handle;
+/// - the platform's `log` interface, which the host serves today: `log`.
+///
+/// `Engine` and `Executor` have no import. The host compiles the worker,
+/// NoXerve linked in, before it runs it, and a worker's tasks are its own,
+/// inside its store. crates/noxerve-runtime/tests/host_wit.rs maps every
+/// method of today's interfaces to a function here, or says why it has
+/// none, and fails when either side changes alone.
+///
+/// A worker also imports WASI, which the host serves as it does today: the
+/// service's own folders through `wasi:filesystem`, at the fixed names of
+/// the guest view (crates/noxerve-layout), and coarse clocks. That part is
+/// not repeated here.
+package noxerve:host@0.1.0;
+
+/// Types the interfaces share.
+interface types {
+    /// What went wrong on the host.
+    variant error {
+        /// No such file or key.
+        not-found(string),
+        /// The path or key is not the worker's.
+        denied(string),
+        /// The arguments do not make sense, such as a key file that holds
+        /// no key.
+        invalid(string),
+        /// Anything else the operating system reports.
+        io(string),
+    }
+}
+
+/// The clock that the worker's pacer reads, and timers: `Platform::now`,
+/// `sleep_until` and `sleep`. Every wait of a worker is a count of the
+/// pacer's ticks, so these are all the time a worker reads.
+interface clock {
+    /// A mark on the host's monotonic clock, in nanoseconds from a point
+    /// the host chooses.
+    type instant = u64;
+
+    /// A span of time, in nanoseconds.
+    type duration = u64;
+
+    /// Now.
+    now: func() -> instant;
+
+    /// Returns at `at`.
+    wait-until: async func(at: instant);
+
+    /// Returns after `wait`.
+    wait-for: async func(wait: duration);
+}
+
+/// Seeds: randomness for the keys and incarnations a worker does not have
+/// yet (`Platform::random`). Every other draw of NoXerve comes from a seed,
+/// so a run that records the seeds and the clock replays a worker exactly.
+interface random {
+    use types.{error};
+
+    /// `len` bytes from the operating system's generator.
+    seed: func(len: u32) -> result<list<u8>, error>;
+}
+
+/// The worker's stable storage: whole files, under the worker's own
+/// folder of the node's state (`Storage`). A path is relative to that
+/// folder, and never leaves it.
+interface files {
+    use types.{error};
+
+    /// A lock on a file. Dropping it ends the lock, and so does the end of
+    /// the process that holds it, however it ends.
+    resource file-lock;
+
+    /// What the file at `path` holds; none if there is no file.
+    read: async func(path: string) -> result<option<list<u8>>, error>;
+
+    /// Writes `bytes` to `path`, with the folders above it. Once it
+    /// returns, the file outlives a crash; a crash before then leaves the
+    /// old contents or the new ones.
+    write: async func(path: string, bytes: list<u8>) -> result<_, error>;
+
+    /// Removes the file at `path`, if there is one.
+    remove: async func(path: string) -> result<_, error>;
+
+    /// Moves the file or folder at `path` to `to`, with the folders above
+    /// it. Once it returns, the move outlives a crash.
+    rename: async func(path: string, to: string) -> result<_, error>;
+
+    /// The names in the folder `path`, in ascending order; none if there is
+    /// no such folder.
+    read-dir: async func(path: string) -> result<list<string>, error>;
+
+    /// Locks the file at `path`, which is made if there is none: nobody
+    /// else gets the lock until it is dropped. None if someone has it.
+    lock: func(path: string) -> result<option<file-lock>, error>;
+}
+
+/// Secret keys, kept by the host and used by handle: a worker never holds
+/// the bytes of its key (`PeerKey`).
+interface keys {
+    use types.{error};
+
+    /// An Ed25519 key that the host keeps.
+    resource key {
+        /// The key kept at `path`, under the worker's folder.
+        open: static func(path: string) -> result<key, error>;
+
+        /// A new key, kept at `path` before this returns.
+        generate: static func(path: string) -> result<key, error>;
+
+        /// The 32-byte public key.
+        public-key: func() -> list<u8>;
+
+        /// The 64-byte signature of `message`.
+        sign: func(message: list<u8>) -> list<u8>;
+    }
+}
+
+/// Links to other workers, carrying whole frames: QUIC with TLS between
+/// nodes, and on one node Unix sockets and shared memory (`Link`,
+/// `Listener` and `Connection`). The host runs each handshake with the
+/// worker's key; which peers to talk to is the worker's decision.
+interface link {
+    use keys.{key};
+
+    /// A peer's id: the BLAKE3 hash of its public key, 32 bytes.
+    type peer-id = list<u8>;
+
+    /// Where a worker listens, or is reached.
+    variant link-addr {
+        /// QUIC over UDP.
+        quic(quic-addr),
+        /// A Unix socket, by its absolute path.
+        unix(string),
+        /// Shared memory, set up over the Unix socket at this path.
+        shm(string),
+    }
+
+    /// A QUIC address.
+    record quic-addr {
+        /// An IP address or a DNS name.
+        host: string,
+        /// The UDP port.
+        port: u16,
+    }
+
+    /// The account of the process at the other end of a link on one node,
+    /// as the kernel reports it.
+    record local-peer {
+        /// The effective user id.
+        uid: u32,
+        /// The effective group id.
+        gid: u32,
+        /// The process id, where the system reports one.
+        pid: option<s32>,
+    }
+
+    /// What can go wrong on a link.
+    variant link-error {
+        /// The operating system failed.
+        io(string),
+        /// The address cannot be used: why.
+        invalid-addr(string),
+        /// No link of the host carries this kind of address.
+        wrong-scheme(link-addr),
+        /// The peer is not the one expected: the expected one, then the
+        /// one it is.
+        peer-mismatch(tuple<peer-id, peer-id>),
+        /// The peer is not admitted.
+        not-admitted(peer-id),
+        /// A frame of this size is over the link's largest: the size, then
+        /// the largest.
+        frame-too-large(tuple<u64, u64>),
+        /// The peer sent a frame over the link's largest, which this is.
+        oversized-frame-received(u64),
+        /// The handshake failed: why.
+        handshake(string),
+        /// The link is closed.
+        closed,
+    }
+
+    /// Takes the links that peers open to one address.
+    resource listener {
+        /// The address it listens on, with port 0 resolved.
+        local-addr: func() -> link-addr;
+
+        /// The next link a peer opened, once its handshake is done.
+        accept: async func() -> result<connection, link-error>;
+
+        /// Stops listening, closes the links taken here, and returns once
+        /// the address is free again.
+        release: async func();
+    }
+
+    /// One link to one peer, carrying frames both ways.
+    resource connection {
+        /// The peer, as the handshake proved it.
+        peer: func() -> peer-id;
+
+        /// Sends one frame.
+        send: async func(frame: list<u8>) -> result<_, link-error>;
+
+        /// The next frame; none once the peer closed the link.
+        recv: async func() -> result<option<list<u8>>, link-error>;
+
+        /// Closes the link once the peer has every frame sent.
+        close: async func();
+
+        /// Ends the link at once.
+        abort: func();
+
+        /// 32 bytes of this link only, from its handshake and `label`.
+        %export: func(label: list<u8>) -> result<list<u8>, link-error>;
+
+        /// The process at the other end, on links within one node that can
+        /// ask the kernel.
+        local-peer: func() -> option<local-peer>;
+    }
+
+    /// Listens on `addr` as the worker whose key is `key`.
+    listen: async func(key: borrow<key>, addr: link-addr) -> result<listener, link-error>;
+
+    /// Opens a link to `addr` as the worker whose key is `key`. The worker
+    /// bounds how long it waits, in its own ticks.
+    dial: async func(key: borrow<key>, addr: link-addr) -> result<connection, link-error>;
+}
+
+/// Where the worker's log lines go: NoXerve forms each line, and the host
+/// writes it as it is.
+interface log {
+    /// Severity.
+    enum level { trace, debug, info, warn, error }
+
+    /// Writes one log line.
+    write: func(level: level, message: string);
+}
+
+/// What NoXerve, linked into a worker, imports from its host.
+world noxerve {
+    import clock;
+    import random;
+    import files;
+    import keys;
+    import link;
+    import log;
+}

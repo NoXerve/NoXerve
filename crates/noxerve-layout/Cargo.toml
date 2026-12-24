@@ -1,0 +1,16 @@
+[package]
+name = "noxerve-layout"
+description = "The file tree of a NoXerve node, by path only: the five roots on each operating system, the package store, each worker's folders, and the fixed folders a service sees"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+# No dependencies: the SDK re-exports this crate into every service, and it
+# computes paths only, with no I/O.
+[dependencies]

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use noxerve_version::ApiLevel;
 use serde::{Deserialize, Serialize};
 
 use super::access::Who;
@@ -91,6 +92,16 @@ pub struct Service {
     /// kernel mode; the package asks, it never grants.
     #[serde(default)]
     pub mode: Mode,
+    /// The oldest API level the service runs at: the packer refuses a
+    /// component that imports the platform above it, and a node whose
+    /// level is below it refuses to load it. Default 1, the level of
+    /// `noxerve:platform@0.1.0`.
+    #[serde(default = "first_level")]
+    pub min_level: ApiLevel,
+    /// The API level whose behaviour the service was built and tested for;
+    /// at least `min-level`. Default 1.
+    #[serde(default = "first_level")]
+    pub target_level: ApiLevel,
 }
 
 /// `[service] mode`: which platform interfaces a hosted service may import.
@@ -240,6 +251,10 @@ impl Default for Limits {
     }
 }
 
+fn first_level() -> ApiLevel {
+    ApiLevel::FIRST
+}
+
 fn sixty_four() -> u32 {
     64
 }
@@ -265,6 +280,12 @@ impl Manifest {
         }
         if s.version.is_empty() {
             return Err(Error::Manifest("version must not be empty".into()));
+        }
+        if s.target_level < s.min_level {
+            return Err(Error::Manifest(format!(
+                "target-level {} is below min-level {}",
+                s.target_level, s.min_level
+            )));
         }
         safe_relative(&s.component)?;
         if let Some(max) = self.workers.max

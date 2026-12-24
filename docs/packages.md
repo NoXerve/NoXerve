@@ -26,6 +26,8 @@ world = "example:hello/service@0.1.0"   # the service's own world; it includes
                                         # noxerve:platform/service-worker@0.1.0
 component = "service.wasm"              # default
 mode = "user"                           # default; "kernel" asks the host for kernel mode
+min-level = 1                           # default; the oldest API level it runs at
+target-level = 1                        # default; the API level it was built and tested for
 
 [interfaces]            # the API, declared; checked against the component
 exports = ["example:hello/greet@0.1.0"]      # what clients and other services may import
@@ -138,7 +140,8 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 - every interface it imports from another service is in `[interfaces].imports`;
 - it imports `wasi:sockets` only with `[capabilities].network`;
 - every function it exports has a law in `[laws]`, every law names a function it exports, and every `effect-key` names a parameter of its function. Each function without a law is named.
-- every entry of `[access]` other than `*` names a function it exports.
+- every entry of `[access]` other than `*` names a function it exports;
+- every platform interface it imports or exports is of an API level no higher than `[service] min-level`. Level L is `noxerve:platform@1.L`, and today's `noxerve:platform@0.1.0` is level 1. A node refuses to load a package whose `min-level` is above the newest level it serves. The four version numbers (protocol version, API level, NoXerve's release, a service's version) are each a type of their own in [`crates/noxerve-version`](../crates/noxerve-version/src/lib.rs).
 
 `cargo noxerve inspect` prints the same lists, the mode, and the law of each function, marking the kernel interfaces it imports, so what a package can do is visible before it is installed. The runtime library's `PackageStore::install` makes the same checks.
 
