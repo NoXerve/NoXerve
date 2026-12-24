@@ -82,8 +82,8 @@ PLANTS = {
     "sends-no-pre-vote-again-on-a-close": [
         (
             KEEP,
-            "let again = known && round.answered(voter);",
-            f"let again = known && round.answered(voter) && !{on('sends-no-pre-vote-again-on-a-close')};",
+            "                known && round.answered(voter)\n",
+            f"                known && round.answered(voter) && !{on('sends-no-pre-vote-again-on-a-close')}\n",
         )
     ],
     "never-yield": [

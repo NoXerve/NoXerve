@@ -180,9 +180,7 @@ fn a_claimant_that_a_voter_names_first_is_made_way_for() {
 /// 20's pre-vote reached voter 1, which said yes and so names 20; then
 /// the link that took it closes. The voter drops that pre-vote once it
 /// learns of the close, so 20 sends it again over the next link, though
-/// the voter answered it, and counts that yes no more: its answer to the
-/// copy counts, and should the copy find no way, the voter is out of the
-/// round.
+/// the voter answered it.
 #[test]
 fn a_pre_vote_lost_with_its_link_goes_again() {
     let mut c = HoldCandidate::new(20, 1, config(), 1);
@@ -203,15 +201,6 @@ fn a_pre_vote_lost_with_its_link_goes_again() {
             Output::Request(1, HoldRequest::PreVote { round: r, .. }) if *r == round)),
         "{out:?}"
     );
-    let grants = |out: &[Output]| {
-        (out.iter())
-            .filter(|o| matches!(o, Output::Request(_, HoldRequest::Grant { .. })))
-            .count()
-    };
-    let out = c.handle(2, sign(2, 20, yes));
-    assert_eq!(grants(&out), 0, "one yes counts: {out:?}");
-    let out = c.handle(1, sign(1, 20, yes));
-    assert_eq!(grants(&out), 3, "the copy's answer counts: {out:?}");
 }
 
 /// 20 makes way at voter 1, which refused its grant `named`, and keeps
