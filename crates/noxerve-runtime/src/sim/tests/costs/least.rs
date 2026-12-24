@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use super::MAP_WRITE;
+use super::{LOSING_SWAP, MAP_WRITE};
 
 /// The replicas of a key, and the voters of a hold.
 const REPLICAS: f64 = 3.0;
@@ -30,6 +30,9 @@ pub(super) fn least(cost: &str, members: u64) -> Option<Value> {
         // for its outcome.
         "call, with an effect key" => (2.0 + 2.0 * majority, Some(6)),
         "register, read" => (majority, Some(2)),
+        // Promises tell the value found, and the other replicas are told
+        // that the round is over.
+        LOSING_SWAP => (majority + others, Some(2)),
         // One round trip learns the newest tag, the other stores.
         "register, write" | "register, first write of a key" | "register, compare-and-set" => {
             (2.0 * majority, Some(4))

@@ -966,11 +966,15 @@ impl Replicas {
         {
             let mut registers = self.registers.lock().expect("registers lock");
             let replicas = self.key_replicas(&mut registers, name, key);
+            // A notice is kept in memory, and not answered.
+            if matches!(request, Request::Finished { .. }) {
+                return replicas.register.handle(from, set, request);
+            }
             if replicas.register.is_recovering() {
                 let reply = replicas.register.handle(from, set, request);
                 drop(registers);
                 self.recover_register(mesh, name, key, set);
-                return Some(reply);
+                return reply;
             }
             if !set.is_empty() && replicas.register.set().is_empty() {
                 let agreed = self.agreed_set(mesh, name, key, set);
@@ -1011,6 +1015,7 @@ impl Replicas {
             let replicas = self.key_replicas(&mut registers, &k.0, &k.1);
             let mut next = replicas.clone();
             let reply = next.register.handle(from, set, request);
+            let reply = reply.expect("a notice is not served here");
             if next.register.durable() == replicas.register.durable() {
                 return Ok(reply);
             }

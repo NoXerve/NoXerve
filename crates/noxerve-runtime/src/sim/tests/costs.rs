@@ -45,6 +45,9 @@ const CONTESTED: &str = "idle worker, hold contested, each round";
 const MAP_WRITE: &str = "map, write until every worker has it";
 const EFFECT_KEPT: &str = "effect key, kept, each round";
 
+/// A compare-and-set that finds another value than it expects.
+const LOSING_SWAP: &str = "register, compare-and-set that finds another value";
+
 /// The first use of a hold, until every worker knows its voters' keys.
 const KEYS_LEARNT: &str = "hold, first use until every worker knows the voters";
 
@@ -266,6 +269,13 @@ impl Counted {
             let swap = sums.compare_and_set(&key, Some(&second), Some(&first), vec![]);
             let swap = self.cost("register, compare-and-set", REGISTER, 200, &home, swap);
             assert!(matches!(swap.await.unwrap(), Swap::Done));
+
+            // The same again: the register holds the other value now.
+            let (home, w) = self.any();
+            let sums = sum(&w);
+            let swap = sums.compare_and_set(&key, Some(&second), Some(&first), vec![]);
+            let swap = self.cost(LOSING_SWAP, REGISTER, 200, &home, swap);
+            assert!(matches!(swap.await.unwrap(), Swap::Found(_)));
         }
     }
 
