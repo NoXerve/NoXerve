@@ -288,7 +288,8 @@ impl Function {
     /// which borrows a scope that ends with the call.
     fn call(&self, ty: &syn::Ident, law_ty: &TokenStream, args: &[syn::Ident]) -> TokenStream {
         let name = &self.ident;
-        let mut call = quote!(__view.#name(#(#args),*));
+        let body = body_name(name);
+        let mut call = quote!(__view.#body(#(#args),*));
         if self.asyncness {
             call = quote!(::noxerve::__private::block_on(#call));
         }
@@ -397,11 +398,11 @@ fn body_name(ident: &syn::Ident) -> syn::Ident {
 /// On the `impl`: the functions, on the view of each one's grade; the
 /// interface's `Guest` implementation; and the laws, kept in the component.
 ///
-/// An exported function's body runs on the view of its own law. The `pub`
-/// function of its name is on every view whose law may call it
-/// (`noxerve::law::CallableFrom`), and runs the body. A
-/// helper is on every view, and a helper with a law on the views of the
-/// laws that may do what it does.
+/// An exported function's body runs on the view of its own law, and the
+/// export runs it there. The `pub` method of its name is on every view
+/// whose law may call it (`noxerve::law::CallableFrom`), and gives a typed
+/// `Call` of the function. A helper is on every view, and a helper with a
+/// law on the views of the laws that may do what it does.
 fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
     let mut errors = None;
     let named = match args(arguments, &["world", "interface", "wit"]) {
@@ -431,6 +432,7 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
     let mut on_every_view: Vec<TokenStream> = Vec::new();
     let mut on_own_view: Vec<TokenStream> = Vec::new();
     let mut exported: Vec<(Function, Law)> = Vec::new();
+    let mut stubs: Vec<(syn::ImplItemFn, Law)> = Vec::new();
     for impl_item in item.items {
         let mut f = match impl_item {
             syn::ImplItem::Fn(f) => f,
@@ -526,7 +528,7 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
                     continue;
                 }
                 let law_ty = law_type(&law);
-                on_every_view.push(forwarder(&f, &function, &law_ty));
+                stubs.push((f.clone(), law.clone()));
                 on_own_view.push(body(f, &ty, &law_ty));
                 exported.push((function, law));
             }
@@ -569,15 +571,27 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
         return e.to_compile_error();
     }
     let docs = wit::doc_lines(&item.attrs);
-    let generated = match generate(&ty, &named, &docs, &exported) {
-        Ok(code) => code,
+    let (full, generated) = match generate(&ty, &named, &docs, &exported) {
+        Ok(generated) => generated,
         Err(e) => return e.to_compile_error(),
     };
+    let interface = crate::short_name(&full);
+    let stubs = stubs
+        .iter()
+        .zip(&exported)
+        .map(|((f, law), (function, _))| stub(f, function, law, interface));
     let attrs = &item.attrs;
     quote! {
         #(#attrs)*
         impl<'call, G: #law_bound> #ty<'call, G> {
             #(#on_every_view)*
+        }
+
+        // The calls of the exported functions, on every view whose law may
+        // call them.
+        #[allow(dead_code)]
+        impl<'call, G: #law_bound> #ty<'call, G> {
+            #(#stubs)*
         }
 
         #(#on_own_view)*
@@ -586,30 +600,89 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
     }
 }
 
-/// The `pub` function an exported function is called by: on every view
-/// whose law may call it, it runs the body on the view of the function's
-/// law.
-fn forwarder(f: &syn::ImplItemFn, function: &Function, law_ty: &TokenStream) -> TokenStream {
+/// The call of an exported function: on every view whose law may call
+/// it, the method of its name gives a `Call` of the function, which runs
+/// it on a worker the runtime library chooses, or in place.
+fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) -> TokenStream {
     let docs = f.attrs.iter().filter(|a| a.path().is_ident("doc"));
     let vis = &f.vis;
     let name = &f.sig.ident;
     let body = body_name(name);
-    let asyncness = &f.sig.asyncness;
+    let law_ty = law_type(law);
     let args: Vec<syn::Ident> = (0..function.params.len())
         .map(|i| format_ident!("__arg{i}"))
         .collect();
     let params = &function.params;
-    let output = &function.output;
-    let wait = asyncness.map(|_| quote!(.await));
+    let call_name = format!("{interface}.{}", wit_name(name));
+    let (result, flat) = call_result(&function.output);
+    let decode = if flat {
+        quote!(::noxerve::calls::decode_flat::<#result>)
+    } else {
+        quote!(::noxerve::calls::decode::<#result>)
+    };
+    // `read-only` and `idempotent` functions may run in place.
+    let here = if matches!(law, Law::ReadOnly | Law::Idempotent) {
+        let wait = function.asyncness.then(|| quote!(.await));
+        let run = quote!(__view.#body(#(#args),*) #wait);
+        let run = if flat {
+            run
+        } else {
+            quote!(::core::result::Result::Ok(#run))
+        };
+        quote! {
+            ::core::option::Option::Some(::std::boxed::Box::new(
+                move || -> ::noxerve::calls::Task<'call, #result> {
+                    ::std::boxed::Box::pin(async move { #run })
+                },
+            ))
+        }
+    } else {
+        quote!(::core::option::Option::None)
+    };
     quote! {
         #(#docs)*
-        #vis #asyncness fn #name(&self, #(#args: #params),*) #output
+        #vis fn #name(&self, #(#args: #params),*) -> ::noxerve::calls::Call<'call, #law_ty, #result>
         where
             #law_ty: ::noxerve::law::CallableFrom<G>,
         {
-            self.__noxerve_as::<#law_ty>().#body(#(#args),*) #wait
+            let __args = ::noxerve::calls::args([
+                #(::noxerve::value::ToValue::to_value(&#args)),*
+            ]);
+            let __view = self.__noxerve_as::<#law_ty>();
+            ::noxerve::calls::Call::__new(#call_name, __args, #here, #decode)
         }
     }
+}
+
+/// What awaiting a call of a function that returns `output` gives, and
+/// whether its result is flattened: a function that returns
+/// `Result<T, Error>` (`noxerve::Result<T>`) gives `T`, and its error is
+/// the call's.
+fn call_result(output: &syn::ReturnType) -> (TokenStream, bool) {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return (quote!(()), false);
+    };
+    if let syn::Type::Path(p) = &**ty
+        && let Some(last) = p.path.segments.last()
+        && last.ident == "Result"
+        && let syn::PathArguments::AngleBracketed(a) = &last.arguments
+    {
+        let types: Vec<&syn::Type> = a
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                syn::GenericArgument::Type(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let is_error = |t: &syn::Type| matches!(t, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Error"));
+        match types.as_slice() {
+            [t] => return (t.to_token_stream(), true),
+            [t, e] if is_error(e) => return (t.to_token_stream(), true),
+            _ => {}
+        }
+    }
+    (ty.to_token_stream(), false)
 }
 
 /// An exported function's body, on the view of its law.
@@ -630,7 +703,7 @@ fn generate(
     named: &BTreeMap<String, String>,
     docs: &[String],
     exported: &[(Function, Law)],
-) -> syn::Result<TokenStream> {
+) -> syn::Result<(String, TokenStream)> {
     // The interface, and what else the `impl` needs: written from the
     // `impl` and checked against wit/, or written in WIT and the `impl`
     // checked against it.
@@ -640,7 +713,8 @@ fn generate(
     };
     let full = &full;
 
-    // The `Guest` implementation: each function forwards to the service's.
+    // The `Guest` implementation: each function runs its body on the view
+    // of its law.
     let guest = guest_path(full);
     let exports = exports_type(ty);
     let methods = exported.iter().map(|(f, law)| {
@@ -679,7 +753,7 @@ fn generate(
         crate::short_name(full).replace('-', "_").to_uppercase()
     );
 
-    Ok(quote! {
+    let code = quote! {
         impl #guest for #exports {
             #(#methods)*
         }
@@ -689,7 +763,8 @@ fn generate(
         #[cfg_attr(target_family = "wasm", unsafe(link_section = "noxerve:laws"))]
         #[doc(hidden)]
         pub static #section: [u8; #len] = *#bytes;
-    })
+    };
+    Ok((full.clone(), code))
 }
 
 /// The error at the attribute, with `msg`.

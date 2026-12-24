@@ -68,11 +68,13 @@ pi:
 
 # Refresh the components the runtime's tests run (checked in, so tests need
 # no WebAssembly toolchain).
-testdata: example files
+testdata: example files pi
 	cp $(HELLO)/service.wasm crates/noxerve-runtime/testdata/hello.wasm
 	cp $(HELLO)/manifest.toml crates/noxerve-runtime/testdata/hello.toml
 	cp $(FILES)/service.wasm crates/noxerve-runtime/testdata/files.wasm
 	cp $(FILES)/manifest.toml crates/noxerve-runtime/testdata/files.toml
+	cp $(PI)/service.wasm crates/noxerve-runtime/testdata/pi.wasm
+	cp $(PI)/manifest.toml crates/noxerve-runtime/testdata/pi.toml
 
 clean-dist:
-	rm -rf $(DIST) $(HELLO)/service.wasm $(FILES)/service.wasm
+	rm -rf $(DIST) $(HELLO)/service.wasm $(FILES)/service.wasm $(PI)/service.wasm

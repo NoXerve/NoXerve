@@ -477,11 +477,11 @@ pub trait Spread: IntoIterator {
         T: IntoFuture<Output = Result<R>> + 'call;
 }
 
-impl<'call, R, O: Order> Gather<'call, R, O> {
+impl<'call, R, O> Gather<'call, R, O> {
     /// Every part, combined by the result type's laws.
-    pub async fn all<C: Combine<R, O>>(self) -> Result<C>;
+    pub async fn all<C: FromParts<R, O>>(self) -> Result<C>;
     /// At least `k` parts, combined. The rest are cancelled.
-    pub async fn at_least<C: Combine<R, O>>(self, k: usize) -> Result<C>;
+    pub async fn at_least<C: FromParts<R, O>>(self, k: usize) -> Result<C>;
     /// The first part to arrive. The rest are cancelled.
     pub async fn first(self) -> Result<R>;
     /// The parts in the order of the items, for a combiner that is not commutative.
@@ -490,12 +490,13 @@ impl<'call, R, O: Order> Gather<'call, R, O> {
 
 /// `C` combines parts of type `R` that arrive in order `O`. Implemented for
 /// commutative monoids that can be made from `R` when `O` is `Unordered`, and
-/// for any monoid, and `Vec<R>`, when `O` is `Ordered`.
+/// for any monoid, and `FloatSum`, when `O` is `Ordered`; `.in_order().list()`
+/// gives the parts themselves.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot combine parts that arrive in any order",
+    message = "`{Self}` cannot combine the parts of a gather in order `{O}`",
     note = "use a commutative combiner such as `Sum`, `Max` or `SetUnion`, or call `.in_order()` first"
 )]
-pub trait Combine<R, O: Order> {}
+pub trait FromParts<R, O> {}
 ```
 
 The closure passed to `spread` returns any future, so `spread` covers both calls and local work: `(0..n).spread(|i| async move { .. })`. For a fixed number of different tasks, `noxerve::join!(a, b, ..)` runs them under the same law and returns a tuple. The SDK has no `spawn`: a task that could outlive its function cannot be written.
@@ -516,7 +517,7 @@ The combiners stay as they are:
 
 | Code | Where | Error |
 |---|---|---|
-| `all::<Vec<_>>()` or another combiner that is not commutative, on unordered parts | compile | ```Vec<u64>` cannot combine parts that arrive in any order`` |
+| `all::<Vec<_>>()` or another combiner that is not commutative, on unordered parts | compile | ```Vec<u64>` cannot combine the parts of a gather in order `Unordered` `` |
 | `Sum<f64>`, or `FloatSum` on unordered parts | compile | ``no `Sum` of floats: addition of floats is not associative`` |
 | `#[noxerve::laws]` without `tested_by`, or a law trait implemented by hand | compile | names the missing generator |
 | a declared law that the compiled combiner breaks | pack | names the law and the values that break it |

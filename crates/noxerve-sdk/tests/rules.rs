@@ -48,5 +48,9 @@ fn rule_breaking_code_does_not_compile() {
     }
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/*.rs");
+    // Cases that call each other's functions share the service in
+    // tests/ui/calls.
+    t.compile_fail("tests/ui/calls/*.rs");
     t.pass("tests/pass/*.rs");
+    t.pass("tests/ui/calls/pass/*.rs");
 }

@@ -1,15 +1,16 @@
-//! Hello, world: π by Monte Carlo.
+//! Hello, world: π by Monte Carlo, spread over every worker.
 //!
 //! `hits` counts the points of one chunk that fall inside the quarter
 //! circle. It draws them from the chunk's number, so every run of a chunk,
-//! on any worker, counts the same. `hello` adds up the chunks as integers
-//! and says hello with the estimate. Here its chunks run on the worker
-//! that runs `hello`, one after another; calls that spread them over every
-//! worker of the group come with typed calls (docs/sdk-next.md).
+//! on any worker, counts the same. `hello` spreads the chunks over the
+//! workers of the group, each to the worker its number places it on, adds
+//! up their counts as integers, and says hello with the estimate: the
+//! digits are the same on one worker or on many.
 //!
 //! Each function states its law above it. `hits` and `hello` change
 //! nothing, so both are `read_only`: the runtime library may run them
-//! again, anywhere, and get the same answer.
+//! again, anywhere, and get the same answer, and a worker alone in its
+//! group runs its chunks itself.
 //!
 //! The interface is written from this `impl`: wit/pi.wit is what the
 //! attribute writes, with the doc comments below, and the build checks it.
@@ -43,8 +44,8 @@ impl Pi {
         if chunks == 0 {
             bail!("π needs at least one chunk");
         }
-        let inside: u64 = (0..chunks).map(|c| self.hits(c)).sum();
-        let pi = 4.0 * inside as f64 / (chunks * POINTS) as f64;
+        let inside: Sum<u64> = (0..chunks).spread(|c| self.hits(c).by_key(c)).all().await?;
+        let pi = 4.0 * inside.0 as f64 / (chunks * POINTS) as f64;
         Ok(format!("Hello, world. π ≈ {pi:.5}, from {chunks} chunks."))
     }
 }

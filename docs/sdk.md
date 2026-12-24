@@ -162,6 +162,29 @@ The SDK also gives a service `noxerve::Result<T>`, which is `Result<T, noxerve::
 
 The service does not depend on `wit-bindgen` itself: the generated code uses the copy the SDK re-exports.
 
+### Typed calls
+
+In the attribute form, every exported function is also a method of `self` that returns a typed call, `noxerve::calls::Call<'call, L, R>`, of the function on another worker. It takes the function's arguments as Rust values and gives its result as one: a function that returns `noxerve::Result<T>` gives `T`, and its error is the call's. Awaiting the call runs it on a worker the runtime library chooses by load; `.by_key(k)` runs it on the worker placement gives the key (integers by their big-endian bytes, text by its UTF-8); `.on_all()` runs it on every worker of the group, each once, and gathers the answers.
+
+```rust
+let quote = self.price(item.clone()).await?;
+let left = self.price(item.clone()).by_key(&item).await?;
+let top: Max<u64> = self.price(item).on_all().at_least(2).await?;
+```
+
+No call names a worker or sets a duration. The host ends a call by its own deadline until it carries the caller's, and repeats it only as the callee's law allows. A call is a method only of the views whose law may call it (`CallableFrom`), so an `idempotent` function that calls an unkeyed `once` one does not compile (`once_from_idempotent`), and neither does a call kept past the call it runs for (`task_escapes`). A `read-only` or `idempotent` function runs in place, on the caller's worker, when that worker is alone in its group.
+
+`Spread`, from the prelude, runs one task per item of an iterator, and gives a `Gather` of the parts: `all()` combines every part, `at_least(k)` the first `k`, and `first()` gives one. The combiner is the type asked for (`FromParts`): parts that arrive in any order need a commutative monoid such as `Sum`, `Max`, `Min` or `SetUnion` (`combine_unordered_list`). `.in_order()` puts the parts in the order of the items, where any monoid will do, `.list()` gives them as they are, and `FloatSum` adds floats in that order, because there is no `Sum` of floats (`float_sum`). `noxerve::join!(a, b, ..)` runs a fixed number of tasks and gives a tuple. A failure ends a spread or a join, and the tasks that have not run are dropped. There is no `spawn`.
+
+```rust
+let inside: Sum<u64> = (0..chunks)
+    .spread(|c| self.hits(c).by_key(c))
+    .all()
+    .await?;
+```
+
+Until a component can wait on several calls at once, the tasks of a spread run one after another, which the law allows; the API stays when they run at once. Arguments and results convert as the host converts WIT values (`noxerve::value`). Callables do not travel in typed calls yet; the second form's `functions::` handles carry them.
+
 ### Why a macro
 
 wit-bindgen 0.64 offers two ways to share bindings between crates, and the SDK uses both:
@@ -527,7 +550,11 @@ Each case below is a test that checks the code is refused, with the error it giv
 | a service's own interface in `wit/` that is not what its `impl` writes (`stale_wit`) | ``wit/greet.wit is not the WIT this `impl` writes: at line 7, ...`` |
 | an `impl` whose types are not those of the shared WIT it names (`wit_mismatch`) | ``... parameter `name` is `string` in `example:ui/greet@0.1.0`; this type is `u32` in WIT`` |
 | a `read-only` function calling a helper or a function that may write (`write_in_read_only`) | ``a `read-only` function changes nothing: this writes, or calls a function that may write, ...`` |
-| a service's view kept past its call (`view_escapes`) | ``lifetime may not live long enough`` |
+| a service's view kept past its call (`view_escapes`) | ``borrowed data escapes outside of method`` |
+| an `idempotent` function calling an unkeyed `once` function (`once_from_idempotent`) | ``this needs a `once` function, and this function's law is `noxerve::law::Idempotent` `` |
+| a list, or another combiner that is not commutative, over parts in any order (`combine_unordered_list`) | ``Vec<u64>` cannot combine the parts of a gather in order `Unordered` `` |
+| a `Sum` of floats (`float_sum`) | ``no `Sum` of `f64`: `Sum` adds integers, and addition of floats is not associative`` |
+| a typed call kept past the call it runs for (`task_escapes`) | ``borrowed data escapes outside of method`` |
 
 `cargo noxerve pack` also refuses a package whose manifest has a `[laws]` table next to laws declared in the code (`pack_refuses_laws_declared_twice`).
 

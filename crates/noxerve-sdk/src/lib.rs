@@ -75,6 +75,7 @@ extern crate self as noxerve;
 pub mod algebra;
 mod call;
 pub mod callables;
+pub mod calls;
 mod draws;
 mod gather;
 pub mod law;
@@ -83,6 +84,7 @@ mod payload;
 mod scope;
 mod state;
 pub mod storage;
+pub mod value;
 
 pub use algebra::{CommutativeMonoid, Lattice, Monoid};
 pub use bindings::noxerve::platform::peer::CallerInfo as Caller;
@@ -240,10 +242,29 @@ macro_rules! bail {
     };
 }
 
+/// Runs a fixed number of tasks, each a call or any other future of a
+/// `Result`, under the law of a spread: the first failure ends the group.
+/// Gives a future of the tuple of their results.
+///
+/// ```ignore
+/// let (price, stock) = noxerve::join!(self.price(item.clone()), self.stock(item)).await?;
+/// ```
+#[macro_export]
+macro_rules! join {
+    ($($task:expr),+ $(,)?) => {
+        async {
+            ::core::result::Result::Ok::<_, $crate::Error>((
+                $(::core::future::IntoFuture::into_future($task).await?,)+
+            ))
+        }
+    };
+}
+
 /// What a service usually needs in scope: `use noxerve::prelude::*;`.
 pub mod prelude {
     pub use crate::algebra::{Max, Min, SetUnion, Sum};
-    pub use crate::{Callable, Error, Result, bail, debug, error, info, seeded, trace};
+    pub use crate::calls::{FloatSum, Spread};
+    pub use crate::{Callable, Error, Result, bail, debug, error, info, join, seeded, trace};
 }
 
 /// Used by the code that [`service`] and [`laws`] generate. Not a stable
