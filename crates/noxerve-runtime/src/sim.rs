@@ -161,9 +161,6 @@ struct State {
     traffic: BTreeMap<(u64, u64), (u64, u64)>,
     /// Counts what the links carry and the storage writes.
     meter: meter::Meter,
-    /// The `relay-open` frames sent: when, in the order of [`order`], by
-    /// which machine, and to which peer.
-    relay_opens: Vec<(u64, u64, Vec<u8>)>,
 }
 
 impl State {
@@ -248,7 +245,6 @@ impl World {
                 steps: Vec::new(),
                 traffic: BTreeMap::new(),
                 meter: meter::Meter::default(),
-                relay_opens: Vec::new(),
             }),
         }))
     }
@@ -273,13 +269,6 @@ impl World {
     /// The time of the world.
     pub(crate) fn now(&self) -> Duration {
         self.lock().now
-    }
-
-    /// The `relay-open` frames the machines sent, as the links carried
-    /// them: when, in the order of [`order`], by which machine, and to
-    /// which peer.
-    pub(crate) fn relay_opens(&self) -> Vec<(u64, u64, Vec<u8>)> {
-        self.lock().relay_opens.clone()
     }
 
     /// Everything that happened.
@@ -887,10 +876,6 @@ impl Connection for End {
             let traced = (!s.meter.lean).then(|| wire::decode(&frame));
             if traced.is_some() {
                 s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
-            }
-            if let Some(Ok(wire::Frame::RelayOpen(open))) = &traced {
-                let from = s.pipes[&self.out].ends.0;
-                s.relay_opens.push((order(), from, open.to.clone()));
             }
             let called = match traced {
                 Some(Ok(wire::Frame::Call(c))) => Some((c.function, c.request, c.root, c.mark)),

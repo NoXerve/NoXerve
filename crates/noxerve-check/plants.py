@@ -518,9 +518,9 @@ PLANTS |= {
     "open-outlives-panic": [
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "        // Only its own: another open may be under way already.\n",
+            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
             f"        if {on('open-outlives-panic')} {{ return; }}\n"
-            "        // Only its own: another open may be under way already.\n",
+            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
         )
     ],
 }

@@ -927,6 +927,8 @@ impl Mesh {
             key,
             answered: false,
         };
+        #[cfg(test)]
+        self.relays.probes.posted(*to);
         let answer = match link.post(&open) {
             Err(f) => Err(((RelayRefusal::Unreachable, f.message), false)),
             Ok(()) => match self.unless(ends, rx).await {

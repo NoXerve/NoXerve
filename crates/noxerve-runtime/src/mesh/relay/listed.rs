@@ -136,37 +136,57 @@ async fn a_relay_whose_path_came_back_is_tried_again() {
     })
     .await;
 
-    // The link between R and D drops, and cannot open for now.
-    forbid_direct(rp, dp);
-    for (a, b) in [(&r, &d), (&d, &r)] {
-        if let Some(link) = pooled(a, b) {
-            link.conn.close().await;
-        }
-    }
-    until("the link between r and d is gone", async || {
-        pooled(&r, &d).is_none_or(|l| l.is_closed()) && pooled(&s, &d).is_none_or(|l| l.is_closed())
-    })
-    .await;
-    assert!(whoami(&s, &d).await.is_err(), "s reached d with no path");
-    // News that D lists others ends the mark, which may come at any time:
-    // the order is read while the mark holds, with no wait between.
+    // News that D lists others ends S's mark of R, and may come at any
+    // time, even during the call that makes the mark. A try in which the
+    // mark does not hold across both reads of the order tells nothing, and
+    // the path drops again; only R left out while marked fails.
+    const TRIES: usize = 5;
     let (mesh, relay, to) = (s.worker.mesh(), r.worker.id(), d.worker.id());
     let marked = || (0..=u8::MAX).any(|hops| mesh.no_path(to, hops).contains(&relay));
-    assert!(marked(), "s did not mark r, which has no path to d");
-    let order = mesh.relay_order(to);
-    assert!(marked(), "the mark of r ended as s read its order");
-    assert!(
-        order.contains(&relay),
-        "s left out r, which it marked: {order:?}"
-    );
+    let mut held = 0;
+    for _ in 0..TRIES {
+        // The link between R and D drops, and cannot open for now.
+        forbid_direct(rp, dp);
+        for (a, b) in [(&r, &d), (&d, &r)] {
+            if let Some(link) = pooled(a, b) {
+                link.conn.close().await;
+            }
+        }
+        until("the link between r and d is gone", async || {
+            pooled(&r, &d).is_none_or(|l| l.is_closed())
+                && pooled(&s, &d).is_none_or(|l| l.is_closed())
+        })
+        .await;
+        assert!(whoami(&s, &d).await.is_err(), "s reached d with no path");
+        let before = marked();
+        let order = mesh.relay_order(to);
+        if before && marked() {
+            assert!(
+                order.contains(&relay),
+                "s left out r, which it marked: {order:?}"
+            );
+            held += 1;
+        }
 
-    // It comes back.
-    allow_direct(rp, dp);
-    // R dials D again from its next membership round.
-    until("r links to d again", async || {
-        r.worker.mesh().direct_link(d.worker.id()).await.is_ok()
-    })
-    .await;
+        // It comes back.
+        allow_direct(rp, dp);
+        // R dials D again from its next membership round.
+        until("r links to d again", async || {
+            r.worker.mesh().direct_link(d.worker.id()).await.is_ok()
+        })
+        .await;
+        if held > 0 {
+            break;
+        }
+        until("s reaches d again", async || {
+            whoami(&s, &d).await.ok() == expected
+        })
+        .await;
+    }
+    assert!(
+        held > 0,
+        "in none of {TRIES} tries did s hold its mark of r"
+    );
     assert_eq!(whoami(&s, &d).await.ok(), expected);
     let link = pooled(&s, &d).expect("a pooled link to d");
     assert_eq!(link.via, Some(r.worker.id()));

@@ -20,23 +20,40 @@ pub(crate) struct Shared {
 
 /// The entry of an open under way, until the open ends however it ends,
 /// also by a panic or as its task is stopped: then the next caller starts
-/// another.
+/// another. The entry goes before its callers hear the end, an outcome or
+/// none.
 struct Entry {
     mesh: Arc<Mesh>,
     to: WorkerId,
     number: u64,
+    tell: watch::Sender<Option<Result<Arc<Link>, Failure>>>,
 }
 
-impl Drop for Entry {
-    fn drop(&mut self) {
+impl Entry {
+    /// Takes the entry out: only its own, as another open may be under way
+    /// already.
+    fn remove(&self) {
         let mut attempts = self.mesh.relays.attempts.lock().expect("attempts lock");
-        // Only its own: another open may be under way already.
         if attempts
             .get(&self.to)
             .is_some_and(|a| a.number == self.number)
         {
             attempts.remove(&self.to);
         }
+    }
+
+    /// The open ended with `got`: the entry goes, then its callers hear.
+    fn end(self, got: Result<Arc<Link>, Failure>) {
+        self.remove();
+        let _ = self.tell.send(Some(got));
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // Ended otherwise, the entry goes before `tell`, a field, which
+        // drops after this and tells the callers there is no outcome.
+        self.remove();
     }
 }
 
@@ -79,13 +96,13 @@ impl Mesh {
                         mesh: self.clone(),
                         to,
                         number,
+                        tell,
                     };
                     self.driver.spawn(async move {
                         let got = entry.mesh.relay_attempt(to, peer, direct, number).await;
                         // A caller that comes after this starts the next
                         // attempt.
-                        drop(entry);
-                        let _ = tell.send(Some(got));
+                        entry.end(got);
                     });
                     shared
                 }

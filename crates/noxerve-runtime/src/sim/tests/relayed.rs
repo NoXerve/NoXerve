@@ -210,8 +210,8 @@ fn a_stale_suspicion_of_the_opener_ends_nothing() {
 /// stand still. 1's open waits on that relay until membership suspects the
 /// relay or 5; once a worker suspects 5, its open has ended, and it sends
 /// no `relay-open` for 5 any more, neither 1 to its other relays nor a
-/// relay to its own candidates. The links tell which frames went out when,
-/// and the workers when membership came to doubt 5.
+/// relay to its own candidates. Each worker tells when it posted each
+/// `relay-open`, and when membership came to doubt 5.
 #[test]
 fn an_open_that_ended_asks_no_candidate_any_more() {
     for seed in seeds().0 {
@@ -228,7 +228,6 @@ fn an_open_that_ended_asks_no_candidate_any_more() {
             group.stands_still(5, millis(20_000));
             let link = one.mesh().relay_to(five).await;
             assert!(link.is_err(), "seed {seed}: {:?}", link.map(|l| l.via));
-            let opens = group.world.relay_opens();
             let mut ended = 0;
             for machine in 1..=4 {
                 let mesh = group.worker(machine).unwrap().mesh().clone();
@@ -236,9 +235,11 @@ fn an_open_that_ended_asks_no_candidate_any_more() {
                     continue;
                 };
                 ended += 1;
-                let late: Vec<_> = (opens.iter())
-                    .filter(|(at, from, to)| *from == machine && to == peer.as_bytes() && *at > end)
-                    .map(|(at, ..)| at - end)
+                // As posted: a link may write a frame posted before the
+                // end only after it.
+                let late: Vec<_> = (mesh.posted_to(peer).into_iter())
+                    .filter(|&at| at > end)
+                    .map(|at| at - end)
                     .collect();
                 group.befell(&format!("machine {machine}: {} late", late.len()));
                 assert!(

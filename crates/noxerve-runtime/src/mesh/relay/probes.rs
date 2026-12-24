@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
 
-use super::{Link, Mesh};
+use super::{Link, Mesh, PeerId};
 use crate::{Failure, FailureKind};
 
 /// What tests set of this worker's relaying, and read of it.
@@ -22,6 +22,9 @@ pub(crate) struct Probes {
     /// Each doubt membership came to, in the order of the world's events
     /// ([`crate::sim::order`]).
     doubted: Mutex<Vec<(WorkerId, u64)>>,
+    /// Each `relay-open` this worker posted, as it posted it, in the same
+    /// order, with the peer it opens a stream to.
+    posted: Mutex<Vec<(u64, PeerId)>>,
     /// The members a direct link failed to, ever.
     unlinked: Mutex<BTreeSet<WorkerId>>,
 }
@@ -42,6 +45,13 @@ impl Probes {
         if self.panics.swap(false, Ordering::Relaxed) {
             panic!("a relayed open panics, as a test asked");
         }
+    }
+
+    /// This worker posts a `relay-open` to `to`: the link may write it
+    /// later.
+    pub(crate) fn posted(&self, to: PeerId) {
+        let at = crate::sim::order();
+        self.posted.lock().expect("probes lock").push((at, to));
     }
 
     /// Membership doubts `id`.
@@ -72,6 +82,13 @@ impl Mesh {
     /// Makes the next relayed open of this worker panic (tests only).
     pub(crate) fn panic_next_open(&self) {
         self.relays.probes.panics.store(true, Ordering::Relaxed);
+    }
+
+    /// When this worker posted each `relay-open` to `to`, in the order of
+    /// the world's events (tests only).
+    pub(crate) fn posted_to(&self, to: PeerId) -> Vec<u64> {
+        let posted = self.relays.probes.posted.lock().expect("probes lock");
+        (posted.iter()).filter(|p| p.1 == to).map(|p| p.0).collect()
     }
 
     /// When membership first doubted worker `id` after `since`, in the
