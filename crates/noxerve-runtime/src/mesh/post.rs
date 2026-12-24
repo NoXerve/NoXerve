@@ -174,6 +174,7 @@ fn about(frame: &Frame) -> About {
             ("a message about an effect".into(), vec![], Program)
         }
         Frame::Echo(_) | Frame::Echoed(_) => ("an echo".into(), vec![], Program),
+        Frame::Drain(_) => ("a drain".into(), vec![], Program),
     };
     About { what, which, tells }
 }
@@ -495,6 +496,57 @@ impl Link {
         })
     }
 
+    /// Sends the request that `frame` makes of its id, and waits for its
+    /// answer. A link that drains takes no new request (protocol.md,
+    /// section 9.2).
+    pub(super) async fn request(
+        &self,
+        frame: impl FnOnce(u64) -> Frame,
+        presenting: Option<&Presenting>,
+        deadline: Deadline,
+    ) -> Answer {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("pending lock").insert(id, tx);
+        let posted = self.drain.unless_closing(|| {
+            if self.is_closed() {
+                return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
+            }
+            self.post_presenting(frame(id), presenting)
+        });
+        if let Err(f) = posted {
+            self.settle(id);
+            return Err(f);
+        }
+        let answer = self.driver.within(deadline, rx).await;
+        self.settle(id);
+        match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(Failure::new(
+                FailureKind::Unavailable,
+                format!(
+                    "the link to worker {} closed before it answered; whether the call ran is not known",
+                    self.worker
+                ),
+            )),
+            Err(_) => Err(Failure::new(
+                FailureKind::Timeout,
+                format!(
+                    "the deadline passed before worker {} answered; whether the call ran is not known",
+                    self.worker
+                ),
+            )),
+        }
+    }
+
+    /// Takes request `id` out of those that wait for an answer, if it is
+    /// there, and returns its waiter: the link's drain may end with it.
+    pub(super) fn settle(&self, id: u64) -> Option<oneshot::Sender<Answer>> {
+        let waiter = self.pending.lock().expect("pending lock").remove(&id);
+        self.drain.step();
+        waiter
+    }
+
     /// Answers request `id`.
     pub(super) fn reply(self: &Arc<Self>, id: u64, answer: Answer) {
         let result = answer.map(|(value, handles)| Returned {
@@ -503,6 +555,41 @@ impl Link {
         });
         if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
             let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
+        }
+        self.drain.answered();
+    }
+}
+
+/// A request of the peer's that this worker owes an answer to. Dropped
+/// unanswered, as when the task that runs it panics, it answers with a
+/// failure: the peer is not left waiting, and the link's drain can end.
+pub(super) struct Owed {
+    link: Arc<Link>,
+    id: u64,
+    answered: bool,
+}
+
+impl Owed {
+    pub(super) fn new(link: &Arc<Link>, id: u64) -> Self {
+        Owed {
+            link: link.clone(),
+            id,
+            answered: false,
+        }
+    }
+
+    /// Answers the request.
+    pub(super) fn answer(mut self, answer: Answer) {
+        self.answered = true;
+        self.link.reply(self.id, answer);
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if !self.answered {
+            let why = "the call ended without an answer";
+            (self.link).reply(self.id, Err(Failure::new(FailureKind::Failed, why)));
         }
     }
 }

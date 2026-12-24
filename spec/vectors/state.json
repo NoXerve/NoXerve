@@ -174,6 +174,10 @@
       "name": "echoed, its answer"
     },
     {
+      "cbor": "a165647261696ea0",
+      "name": "drain, on a link that can serve no more, and its answer"
+    },
+    {
       "cbor": "a16b6566666563742d77616974a2636b65795820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f65636c61696da366776f726b65721bfedcba98765432106b696e6361726e6174696f6e1b80000000000000016372756e07",
       "name": "effect-wait for a claim with 64-bit worker and incarnation"
     },

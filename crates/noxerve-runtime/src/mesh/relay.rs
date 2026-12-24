@@ -827,7 +827,20 @@ impl Mesh {
         };
         if replace {
             let old = pool.serve(link);
+            // A direct link of the start that a relayed one replaced may
+            // still carry frames: asked to echo at once, it takes the
+            // place back once it answers. A half open one never does,
+            // and its close ends it.
+            let direct = old.as_ref().is_some_and(|o| {
+                link.relayed && !o.relayed && o.incarnation() == link.incarnation()
+            });
+            let echo = if direct {
+                pool.echo_replaced(link.worker)
+            } else {
+                None
+            };
             self.end_unserving(pool);
+            self.ask_echo(echo);
             // An old link from another start of the worker leads to a
             // process that is gone, after a restart with the same key: it
             // closes at once. One from the same start stays open.
