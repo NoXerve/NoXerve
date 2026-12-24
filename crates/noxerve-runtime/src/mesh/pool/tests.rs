@@ -83,8 +83,11 @@ async fn round_trip(fed: &Fed, tx: &Sender, id: u64) {
     on(fed, || answered(fed, id)).await;
 }
 
+/// Whether link `id` has closed and left the pool: its close takes it
+/// out of the links first, and out of the pool after.
 fn link_closed(mesh: &Mesh, id: u64) -> bool {
     !mesh.links.lock().unwrap().contains_key(&id)
+        && !mesh.pool.lock().unwrap().values().any(|l| l.id == id)
 }
 
 fn start_gone(id: u64, worker: WorkerId) -> Frame {
