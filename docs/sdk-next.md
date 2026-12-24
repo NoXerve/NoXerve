@@ -316,7 +316,7 @@ The generated WIT includes each function's law as the first line of its document
 | `#[read_only]` | `read-only` | retry, send a second copy, run copies at once, run in place | read state, call `read-only` functions, log |
 | `#[idempotent]` | `idempotent` | retry, send a second copy, run in place | the above; write merge state with whole-value `put`, `remove` and `merge`; call `idempotent` functions, and keyed `once` functions with a derived key; make callables |
 | `#[once(key = p)]` | `once` with `effect-key = "p"` | retry and send a second copy, since the callee runs once per key; never run in place, since only its effect record takes each key once | everything: linearizable writes, compare-and-set, holds, fenced writes, and calls of any law. `self.key(..)` derives from this call's own key. |
-| `#[once]` | `once` | run in place, once: its caller is `once` too and is never repeated | everything. `self.key(..)` derives from the call's root. |
+| `#[once]` | `once` | run in place, once: its caller is `once`, so the caller's body runs at most once (per key), and so does the call | everything. `self.key(..)` derives from the call's root. |
 
 The grade is a type parameter of `self`, and every handle's methods carry bounds on it. A write in a `read-only` function is not a run-time check: the method does not exist on that handle's type. The bounds carry `#[diagnostic::on_unimplemented]` messages, so the error names the rule instead of a trait.
 

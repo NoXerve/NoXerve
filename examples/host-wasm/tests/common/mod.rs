@@ -71,6 +71,10 @@ impl Running {
                 }
                 printed();
             }
+            // A process that exits wakes those that wait for its lines,
+            // who then find its channel closed.
+            drop(tx);
+            printed();
         });
         // The component's log lines, which the test may count; they are
         // also shown as the test's own.
@@ -82,6 +86,8 @@ impl Running {
                 }
                 printed();
             }
+            drop(errors);
+            printed();
         });
         let mut running = Running {
             child,

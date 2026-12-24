@@ -53,6 +53,11 @@ pub type Here<'call, R> = Box<dyn FnOnce() -> Task<'call, R> + 'call>;
 /// begins the same way is the callee's.
 const NO_OTHER_WORKER: &str = "no-other-worker:";
 
+/// How many refusals with no other worker a call takes, each followed by
+/// a look at the group, before it gives the error to its caller: a count
+/// of membership changes, not a time.
+const REFUSALS: u32 = 3;
+
 /// A view of the service whose grade, the law of the function it runs
 /// for, is `Grade`: what `#[noxerve::service]` generates. A call is made
 /// from a view, so its callee's law is checked against the grade of the
@@ -223,16 +228,24 @@ impl<'call, L: Law, R: 'call> IntoFuture for Call<'call, L, R> {
                     None => Box::pin(std::future::ready(Err(keyed_alone(function)))),
                 }
             };
-            if alone() {
-                return run_here(here).await;
-            }
-            match send(function, key.as_deref(), args) {
-                // The group shrank to this worker since `alone` looked: the
-                // host refused the call, and the worker is alone now.
-                Err(Error::Invalid(m)) if m.starts_with(NO_OTHER_WORKER) && alone() => {
-                    run_here(here).await
+            let mut refused = 0;
+            loop {
+                if alone() {
+                    return run_here(here).await;
                 }
-                reply => decode(reply?),
+                match send(function, key.as_deref(), args.clone()) {
+                    // The host refused the call: the group shrank to this
+                    // worker since `alone` looked. Alone now, the worker
+                    // runs it; if another joined meanwhile, the call goes
+                    // out again. A callee's own error that begins the same
+                    // way is the callee's, after so many refusals.
+                    Err(Error::Invalid(m))
+                        if m.starts_with(NO_OTHER_WORKER) && refused < REFUSALS =>
+                    {
+                        refused += 1;
+                    }
+                    reply => return decode(reply?),
+                }
             }
         })
     }

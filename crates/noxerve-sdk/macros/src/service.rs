@@ -155,7 +155,7 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             #[doc(hidden)]
             pub fn __noxerve_as<L: #law>(&self) -> #ty<'call, L>
             where
-                L: ::noxerve::law::CallableFrom<G>,
+                L: ::noxerve::law::CallableFrom<G> + ::noxerve::law::RunsHere,
             {
                 #ty { __scope: self.__scope, __law: ::core::marker::PhantomData }
             }

@@ -95,7 +95,9 @@ pub const OWN_CALLABLE: &str = "own-callable:";
 
 /// How the `invalid` error begins that refuses a component's call with no
 /// other worker to run on: its worker is alone in its group. The SDK
-/// recognizes it and runs the function on its own worker.
+/// recognizes it and runs the function on its own worker if the worker is
+/// still alone when it looks again, and never for a keyed `once` function,
+/// which runs only through its effect record.
 pub const NO_OTHER_WORKER: &str = "no-other-worker:";
 
 /// How a session handle that a client holds is written in values:
