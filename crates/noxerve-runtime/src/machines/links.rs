@@ -31,17 +31,17 @@
 //!   each of its voters, so that its frames take one hop and each voter
 //!   sees a path from it, as a handover to it needs (protocol section
 //!   9.8). The machine asks for a dial to each wanted member that no open
-//!   direct link serves, no dial is under way to and that is not
+//!   direct link serves and no dial is under way to, whether or not it is
 //!   unlinked: whoever waits for the member goes on through relays
-//!   meanwhile, and never waits for this dial. Each dial has a number,
-//!   and only the outcome of the dial under way counts. A dial ends on
-//!   events only: a link that opens or fails, membership suspecting the
-//!   member, which stops the dial, or its verdict. One that ends without a
-//!   link unlinks the member, as any failed direct link, so it is dialed
-//!   again only from the next round or news of it. A direct link that
-//!   closes is dialed again at once. A wanted member is dialed at most
-//!   twice in a round, however often its links open and close. A
-//!   contender wants at most as many as it has voters.
+//!   meanwhile, and never waits for this dial. Each dial has a number, and
+//!   only the outcome of the dial under way counts. A dial ends on events
+//!   only: a link that opens or fails, membership suspecting the member,
+//!   which stops the dial, or its verdict. A wanted member is dialed at
+//!   most twice in a round: after a dial that ends without a link, or a
+//!   direct link that closes, it is dialed again when the hold's wish
+//!   changes or its link closes, until it was dialed twice, and otherwise
+//!   at the next round. The record of a failed direct link is the one the
+//!   gate above keeps. A contender wants at most as many as it has voters.
 //!
 //! The rest of the link table moves here next (docs/architecture.md, "The
 //! deterministic core").
@@ -165,14 +165,14 @@ impl LinksMachine {
     }
 
     /// Asks for a dial to each wanted member that no open direct link
-    /// serves, no dial is under way to, that is not unlinked, and that was
-    /// dialed less than twice this round.
+    /// serves, no dial is under way to, and that was dialed less than twice
+    /// this round, whether or not it is unlinked.
     fn link_wanted(&mut self, out: &mut Vec<Output>) {
         let wanted: BTreeSet<WorkerId> = self.wanted.values().flatten().copied().collect();
         for id in wanted {
             let served = self.direct_up.contains(&id) || self.dialling.contains_key(&id);
             let tries = self.tries.entry(id).or_default();
-            if !served && !self.direct.contains(&id) && *tries < 2 {
+            if !served && *tries < 2 {
                 *tries += 1;
                 self.dials += 1;
                 self.dialling.insert(id, self.dials);
@@ -181,11 +181,9 @@ impl LinksMachine {
         }
     }
 
-    /// Ends the dial under way to `id`, if any, without a link: the member
-    /// is unlinked.
+    /// Stops the dial under way to `id`, if any.
     fn end_dial(&mut self, id: WorkerId, out: &mut Vec<Output>) {
         if let Some(number) = self.dialling.remove(&id) {
-            self.direct.insert(id);
             out.push(Output::Stop(id, number));
         }
     }
@@ -275,10 +273,9 @@ impl Machine for LinksMachine {
                 // tells nothing new.
                 if self.dialling.get(&id) == Some(&number) {
                     self.dialling.remove(&id);
-                    match opened {
-                        true => self.direct_up.insert(id),
-                        false => self.direct.insert(id),
-                    };
+                    if opened {
+                        self.direct_up.insert(id);
+                    }
                 }
             }
             Input::DirectClosed(id) => {
@@ -386,9 +383,9 @@ mod tests {
     }
 
     /// A wanted member is dialed once, whatever the rounds, while the dial
-    /// is under way or a direct link serves it; once more after a failure
-    /// only at the next round, and at once when its direct link closes;
-    /// twice in a round at most.
+    /// is under way or a direct link serves it, unlinked or not; again when
+    /// a dial ended without a link or its link closed, twice in a round at
+    /// most.
     #[test]
     fn a_voter_is_dialed_once_until_an_event_ends_the_dial() {
         let mut m = LinksMachine::default();
@@ -397,10 +394,9 @@ mod tests {
             run(&mut m, [want(&[7, 8])])[0],
             [Output::Link(7, 1), Output::Link(8, 2)]
         );
-        // A member that is unlinked waits for the next round.
+        // A member that is unlinked is dialed all the same.
         m.step(Input::DirectFailed(9, true), &mut Vec::new());
-        assert_eq!(run(&mut m, [want(&[7, 8, 9])])[0], []);
-        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(9, 3)]);
+        assert_eq!(run(&mut m, [want(&[7, 8, 9])])[0], [Output::Link(9, 3)]);
         for _ in 0..3 {
             for out in run(&mut m, [Input::Round]) {
                 assert!(out.is_empty(), "a dial under way is asked for again");
@@ -409,26 +405,37 @@ mod tests {
         m.step(Input::Dialled(7, 1, true), &mut Vec::new());
         m.step(Input::DirectFailed(8, false), &mut Vec::new());
         assert_eq!(run(&mut m, [Input::Dialled(9, 3, false)])[0], []);
+        assert_eq!(
+            run(&mut m, [Input::DirectClosed(9)])[0],
+            [Output::Link(9, 4)]
+        );
+        m.step(Input::Dialled(9, 4, false), &mut Vec::new());
+        assert_eq!(
+            run(&mut m, [Input::DirectClosed(9)])[0],
+            [Output::Link(9, 5)]
+        );
+        m.step(Input::Dialled(9, 5, false), &mut Vec::new());
+        // Dialed twice this round: the next round dials again.
         assert_eq!(run(&mut m, [Input::DirectClosed(9)])[0], []);
-        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(9, 4)]);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(9, 6)]);
         assert_eq!(
             run(&mut m, [Input::DirectClosed(7)])[0],
-            [Output::Link(7, 5)]
+            [Output::Link(7, 7)]
         );
         // A link that opens and closes again in the same round waits for
         // the next round: two dials in a round at most.
-        m.step(Input::Dialled(7, 5, true), &mut Vec::new());
+        m.step(Input::Dialled(7, 7, true), &mut Vec::new());
         assert_eq!(
             run(&mut m, [Input::DirectClosed(7)])[0],
-            [Output::Link(7, 6)]
+            [Output::Link(7, 8)]
         );
-        m.step(Input::Dialled(7, 6, true), &mut Vec::new());
+        m.step(Input::Dialled(7, 8, true), &mut Vec::new());
         assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
-        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 7)]);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 9)]);
         // A member no hold wants is not dialed.
         m.step(want(&[]), &mut Vec::new());
         m.step(Input::Gone(9), &mut Vec::new());
-        m.step(Input::Dialled(7, 7, false), &mut Vec::new());
+        m.step(Input::Dialled(7, 9, false), &mut Vec::new());
         assert_eq!(
             run(&mut m, [Input::Round, Input::DirectClosed(8)]),
             [[], []]
@@ -444,14 +451,17 @@ mod tests {
         assert_eq!(run(&mut m, [want])[0], [Output::Link(7, 1)]);
         assert_eq!(run(&mut m, [Input::Suspected(7)])[0], [Output::Stop(7, 1)]);
         assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 2)]);
-        // The stopped dial's outcome comes late: it ends nothing.
+        // The stopped dial's outcome comes late: it ends nothing, and the
+        // dial under way is not asked for again.
         assert_eq!(run(&mut m, [Input::Dialled(7, 1, false)])[0], []);
         assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
-        // The dial under way ends, and its failure holds the member until
-        // the next round.
         m.step(Input::Dialled(7, 2, false), &mut Vec::new());
+        assert_eq!(
+            run(&mut m, [Input::DirectClosed(7)])[0],
+            [Output::Link(7, 3)]
+        );
+        m.step(Input::Dialled(7, 3, false), &mut Vec::new());
         assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
-        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 3)]);
     }
 
     #[test]

@@ -45,7 +45,15 @@ impl Mesh {
     fn dial_direct(self: &Arc<Self>, id: WorkerId, number: u64) {
         let mesh = self.clone();
         let task = self.driver.spawn(async move {
-            let opened = mesh.reach_member(id).await.is_ok();
+            let opened = match mesh.reach_member(id).await {
+                Ok(_) => true,
+                Err(u) => {
+                    if u.unreachable {
+                        mesh.step_links(links::Input::DirectFailed(id, true));
+                    }
+                    false
+                }
+            };
             #[cfg(test)]
             if opened {
                 (mesh.voter_links).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
