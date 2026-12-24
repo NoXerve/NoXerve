@@ -177,7 +177,7 @@ impl Counted {
         let known = self.until(|| (stops(), known()).1).await;
         // The announcement may go out before every voter that has to know
         // knows: it is counted apart all the same.
-        let waited = self.world.so_far_without(&home, ANNOUNCEMENT);
+        let (waited, announced_until) = self.world.so_far_without(&home, ANNOUNCEMENT);
         let before_by = self.world.so_far_by_home();
         // The most that one worker other than the next and the voters asked
         // until then: a candidate makes way and asks again at most once.
@@ -310,22 +310,22 @@ impl Counted {
             let (frames, bytes) = (waited.frames, waited.bytes);
             cost["asked until known"] = json!({"frames": frames, "bytes": bytes});
             cost["asked until known by one other"] = json!({"frames": other_most});
-            // What was sent until the loss was known is part of all that
-            // was sent, unless the hold was granted, and announced, before.
-            let after = |all: u64, announced: u64, until: u64| {
-                let asked = all.checked_sub(announced);
-                asked.and_then(|a| a.checked_sub(until)).unwrap_or_else(|| {
+            // The hold may be granted, and announced, in the very step the
+            // loss is known: only announcements sent after it are left out.
+            let after = |all: u64, announced: u64, until: u64, announced_until: u64| {
+                asked_after(all, announced, until, announced_until).unwrap_or_else(|| {
                     panic!(
-                        "{}: {until} sent until the loss was known, of {all} in all, \
-                         {announced} of them announcements; held after {held} rounds \
-                         once known: {cost}",
+                        "{}: {until} sent until the loss was known, {announced_until} \
+                         of them announcements, of {all} in all, {announced} of them \
+                         announcements; held after {held} rounds once known: {cost}",
                         loss.cost()
                     )
                 })
             };
+            let (a, u) = (announced, announced_until);
             let after = json!({
-                "frames": after(all.frames, announced.frames, frames),
-                "bytes": after(all.bytes, announced.bytes, bytes),
+                "frames": after(all.frames, a.frames, frames, u.frames),
+                "bytes": after(all.bytes, a.bytes, bytes, u.bytes),
             });
             cost["asked after"] = after;
         }
@@ -385,6 +385,14 @@ fn mean_of(drawn: &[Json]) -> Json {
         (k.clone(), mean_of(&values))
     });
     Json::Object(mean.collect())
+}
+
+/// What was asked once the loss was known: all that was sent, less what was
+/// sent until then and the announcements sent after it. None where the
+/// counts contradict each other, as where a frame is counted twice.
+fn asked_after(all: u64, announced: u64, until: u64, announced_until: u64) -> Option<u64> {
+    let announced_after = announced.checked_sub(announced_until)?;
+    all.checked_sub(until)?.checked_sub(announced_after)
 }
 
 /// Whether `w` has the hold.
@@ -456,4 +464,20 @@ fn a_crashed_holder_costs_little_until_the_voters_know() {
     // again: once.
     let other = cost["asked until known by one other"]["frames"].as_u64();
     assert!(other.is_some_and(|f| f <= 3 * 5), "{cost}");
+}
+
+/// A holder granted and announced in the step the loss is known, held
+/// after 0 rounds once known, sent its announcements before the loss was
+/// known, and they count among what was sent until then, once.
+#[test]
+fn what_was_asked_after_the_loss_counts_each_announcement_once() {
+    // The counts of a power loss whose new holder was announced at once.
+    assert_eq!(asked_after(8387, 897, 8349, 897), Some(38));
+    // Announced after the loss was known, some rounds later.
+    assert_eq!(asked_after(8387, 897, 7000, 0), Some(490));
+    // Some announcements on either side.
+    assert_eq!(asked_after(8387, 897, 7400, 400), Some(490));
+    // Counts that contradict each other are not hidden.
+    assert_eq!(asked_after(8387, 897, 8349, 0), None);
+    assert_eq!(asked_after(100, 10, 50, 20), None);
 }

@@ -399,12 +399,12 @@ Workers start 50 ms apart, each through up to three that started before it. The 
 
 | Until the group is quiet | At 3, 30 and 300 workers |
 |---|---|
-| new records that a worker announced of itself | 2.67, 7.53, 15.6 |
-| frames sent by a worker | 24.3, 136, 1,097 |
-| bytes sent by a worker | 12.6 k, 281 k, 4.43 M |
-| bytes sent by the busiest worker | 13.6 k, 371 k, 12.9 M |
-| rounds until every worker sees every other | 1.2, 8.53, 42.9 |
-| rounds from then until the group is quiet | 4, 26, 272 |
+| new records that a worker announced of itself | 2.67, 7.5, 15.3 |
+| frames sent by a worker | 24.3, 139, 1,069 |
+| bytes sent by a worker | 12.6 k, 293 k, 4.43 M |
+| bytes sent by the busiest worker | 13.7 k, 371 k, 12.8 M |
+| rounds until every worker sees every other | 1.2, 8.52, 42.7 |
+| rounds from then until the group is quiet | 4, 28, 262 |
 
 <!-- end -->
 

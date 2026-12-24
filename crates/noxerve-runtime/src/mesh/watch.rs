@@ -103,37 +103,6 @@ impl Watches {
 }
 
 impl Mesh {
-    /// Pools `link`, a member's that has just said hello, unless another
-    /// open link of the same start serves that worker, and is direct if
-    /// `link` is: then it waits for a frame that is not a watch, so that a
-    /// link that only carries a watch never takes the place of the
-    /// worker's own.
-    pub(super) fn pool_greeted(&self, link: &Arc<Link>) {
-        let pool = self.pool.lock().expect("pool lock");
-        // A direct link takes the place of a relayed one at once: its
-        // frames take one hop.
-        let kept = pool.get(&link.worker).is_some_and(|l| {
-            !Arc::ptr_eq(l, link)
-                && !l.is_closed()
-                && l.incarnation() == link.incarnation()
-                && (link.relayed || !l.relayed)
-        });
-        drop(pool);
-        match kept {
-            true => link.unpooled.store(true, Ordering::Relaxed),
-            false => self.pool_member(link),
-        }
-    }
-
-    /// Pools `link`, which waited, once it carries a frame that is not a
-    /// watch.
-    pub(super) fn pool_used(&self, link: &Arc<Link>, frame: &Frame) {
-        let watch = matches!(frame, Frame::Hello(_) | Frame::WatchStart(_));
-        if !watch && link.unpooled.swap(false, Ordering::Relaxed) {
-            self.pool_member(link);
-        }
-    }
-
     /// A worker asks on `link` to hear once `watch.start` leaves this
     /// worker's view.
     pub(super) fn watch_start(self: &Arc<Self>, link: &Arc<Link>, watch: wire::WatchStart) {
@@ -141,14 +110,9 @@ impl Mesh {
             let why = "it is not of this worker's group".to_string();
             return self.refuse(link, watch.id, RefusedReason::Denied, why);
         }
-        // A link that carries a watch serves no other purpose: the asker
-        // reads no other frame on it.
-        link.unpooled.store(false, Ordering::Relaxed);
-        let mut pool = self.pool.lock().expect("pool lock");
-        if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
-            pool.remove(&link.worker);
+        if self.asked_on_another(link, watch.id, wire::Asks::Watch) {
+            return;
         }
-        drop(pool);
         // The start watched is this one, which runs.
         if watch.start.worker == self.me && watch.start.incarnation == self.incarnation {
             let why = "this worker is that start, and runs".to_string();

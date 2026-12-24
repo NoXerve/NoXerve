@@ -1,7 +1,8 @@
 //! Checks `hello` frames and the proof of a shared secret, `map` entries and digests, `register` and `epoch`
 //! frames, hold frames, between workers and lent to local clients, the
 //! frames of effect records' waits, `invoke` frames and the frames of a
-//! worker in limbo's watch,
+//! worker in limbo's watch, the hellos of links opened to ask, and the
+//! echo that gives a replaced link its place back,
 //! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
@@ -17,12 +18,12 @@ use noxerve_runtime::replication::hold::{
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim, EpochReply, EpochRequest,
-    EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
-    HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal, HoldToken,
-    HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered,
-    RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, Start,
-    StartGone, StateFrame, StateMessage, Target, WatchStart,
+    self, Asks, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim, EpochReply,
+    EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder, HoldKey,
+    HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
+    HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
+    Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root,
+    Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
 };
 use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
@@ -199,6 +200,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 credential: Vec::new(),
                 proof: Vec::new(),
                 detail: BTreeMap::new(),
+                asks: None,
             }),
         ),
         (
@@ -212,6 +214,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 credential: Vec::new(),
                 proof: proof().to_vec(),
                 detail: BTreeMap::new(),
+                asks: None,
             }),
         ),
         (
@@ -743,6 +746,34 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "a newcomer's hello on the link it opens to ask to join",
+            Frame::Hello(Hello {
+                version: wire::VERSION,
+                service: Some("org.noxerve.example.hello".into()),
+                digest: Some("ab".repeat(32)),
+                listen: Some("quic://127.0.0.1:4001".into()),
+                incarnation: Some(0x8000_0000_0000_0002),
+                credential: Vec::new(),
+                proof: Vec::new(),
+                detail: BTreeMap::new(),
+                asks: Some(Asks::Join),
+            }),
+        ),
+        (
+            "the hello of a worker in limbo on the link it opens to watch",
+            Frame::Hello(Hello {
+                version: wire::VERSION,
+                service: Some("org.noxerve.example.hello".into()),
+                digest: Some("ab".repeat(32)),
+                listen: Some("quic://127.0.0.1:4001".into()),
+                incarnation: Some(0x8000_0000_0000_0002),
+                credential: Vec::new(),
+                proof: Vec::new(),
+                detail: BTreeMap::new(),
+                asks: Some(Asks::Watch),
+            }),
+        ),
+        (
             "start-gone for that start, passed by a later one",
             Frame::StartGone(StartGone {
                 id: 1,
@@ -751,6 +782,18 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     incarnation: 0x8000_0000_0000_0001,
                 },
                 later: Some(0x8000_0000_0000_0002),
+            }),
+        ),
+        (
+            "echo on a link that another of the same start replaced",
+            Frame::Echo(Echo {
+                id: 0xfedc_ba98_7654_3210,
+            }),
+        ),
+        (
+            "echoed, its answer",
+            Frame::Echoed(Echo {
+                id: 0xfedc_ba98_7654_3210,
             }),
         ),
         (
@@ -848,13 +891,40 @@ fn proof() -> [u8; 32] {
         .proof(&EXPORTER, Side::Opened, &PeerId(PROVER))
 }
 
+/// Frames of a later version, which a worker reads but would not write
+/// the same: a hello whose `asks` names a question this version does not
+/// know.
+fn unknown() -> Vec<Json> {
+    let hello = Hello {
+        version: wire::VERSION,
+        service: Some("org.noxerve.example.hello".into()),
+        digest: Some("ab".repeat(32)),
+        listen: Some("quic://127.0.0.1:4001".into()),
+        incarnation: Some(0x8000_0000_0000_0002),
+        credential: Vec::new(),
+        proof: Vec::new(),
+        detail: BTreeMap::new(),
+        asks: Some(Asks::Unknown),
+    };
+    let mut cbor = wire::encode(&Frame::Hello(hello)).unwrap().to_vec();
+    // The text `unknown` (0x67 and 7 bytes) becomes `publish`, of the same
+    // length.
+    let at = cbor.windows(8).position(|w| w == b"\x67unknown").unwrap();
+    cbor[at + 1..at + 8].copy_from_slice(b"publish");
+    vec![json!({
+        "name": "a hello that asks `publish`, a question this version does not know",
+        "cbor": hex(&cbor),
+    })]
+}
+
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))
             .collect::<Vec<_>>(),
+        "unknown": unknown(),
         "map": {
             "entries": entries().iter().map(|e| json!({
                 "key": hex(&e.key),
@@ -886,6 +956,13 @@ fn vectors_match() {
         let bytes = unhex(case["cbor"].as_str().unwrap());
         let frame = wire::decode(&bytes).unwrap();
         assert_eq!(wire::encode(&frame).unwrap().as_ref(), bytes.as_slice());
+    }
+    for case in file["unknown"].as_array().unwrap() {
+        let bytes = unhex(case["cbor"].as_str().unwrap());
+        let Frame::Hello(hello) = wire::decode(&bytes).unwrap() else {
+            panic!("{} is a hello", case["name"]);
+        };
+        assert_eq!(hello.asks, Some(Asks::Unknown), "{}", case["name"]);
     }
 }
 

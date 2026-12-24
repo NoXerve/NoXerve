@@ -174,6 +174,7 @@ fn about(frame: &Frame) -> About {
         Frame::EffectWait(_) | Frame::EffectDone(_) => {
             ("a message about an effect".into(), vec![], Program)
         }
+        Frame::Echo(_) | Frame::Echoed(_) => ("an echo".into(), vec![], Program),
     };
     About { what, which, tells }
 }
@@ -351,8 +352,7 @@ impl Mesh {
     /// a task. A task calls `failed`, if given, when no link takes the
     /// frame: never the caller, which may hold a lock that it needs.
     fn send_to(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Option<Failed>) {
-        let pooled = self.pool.lock().expect("pool lock").get(&to).cloned();
-        let pooled = pooled.filter(|l| !l.is_closed());
+        let pooled = self.pool.lock().expect("pool lock").open(to);
         let refused = match pooled.map(|link| (link.post(&frame), link)) {
             Some((Ok(()), _link)) => {
                 #[cfg(test)]

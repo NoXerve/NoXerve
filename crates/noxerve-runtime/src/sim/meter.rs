@@ -203,14 +203,17 @@ impl World {
         (count.total(), count.chain(home.id, s.now))
     }
 
-    /// What everybody but `home` sent until now, but for frames of kind
-    /// `kind`.
-    pub(crate) fn so_far_without(&self, home: &Home, kind: &str) -> Sent {
+    /// What everybody but `home` sent until now: all of it, and the part
+    /// of it of `kind`.
+    pub(crate) fn so_far_without(&self, home: &Home, kind: &str) -> (Sent, Sent) {
         let s = self.lock();
         let (_, count) = s.meter.open.as_ref().expect("a count was started");
-        let others = count.sent.iter().filter(|(id, _)| **id != home.id);
-        let sent = others.flat_map(|(_, kinds)| kinds.iter().filter(|(k, _)| *k != kind));
-        sent.map(|(_, sent)| *sent).fold(Sent::default(), add)
+        let others = || count.sent.iter().filter(|(id, _)| **id != home.id);
+        let sent = others()
+            .map(|(_, sent)| all(sent))
+            .fold(Sent::default(), add);
+        let of = others().filter_map(|(_, sent)| sent.get(kind).copied());
+        (sent, of.fold(Sent::default(), add))
     }
 
     /// What each home sent until now, by kind.
@@ -262,6 +265,7 @@ fn kind_of(frame: &Frame) -> String {
         | Frame::RelayClose(_) => ("relay", "any"),
         Frame::EffectWait(_) => ("effects", "wait"),
         Frame::EffectDone(_) => ("effects", "done"),
+        Frame::Echo(_) | Frame::Echoed(_) => ("link", "echo"),
     };
     format!("{of}.{says}")
 }

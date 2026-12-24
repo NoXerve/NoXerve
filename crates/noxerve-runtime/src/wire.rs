@@ -53,7 +53,7 @@ mod invoke;
 mod join;
 mod relay;
 
-pub use hello::Hello;
+pub use hello::{Asks, Hello};
 pub use invoke::{Invoke, Target};
 pub use join::{
     Admitted, Join, Joining, MAX_JOIN_ADDRESSES, MAX_REPORTS, Report, Start, StartGone, WatchStart,
@@ -146,6 +146,19 @@ pub enum Frame {
     EffectWait(EffectWait),
     /// No attempt runs under the claim on the sender any more.
     EffectDone(EffectDone),
+    /// Asks the receiver to send `echoed` back on the same link: proof
+    /// that the link carries frames both ways (protocol.md, section 9.2).
+    Echo(Echo),
+    /// The answer to an [`Echo`], with its id.
+    Echoed(Echo),
+}
+
+/// An echo between two workers, and its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Echo {
+    /// Chosen by the side that asks; the answer carries it back.
+    pub id: u64,
 }
 
 /// A refusal, and why.

@@ -85,9 +85,16 @@ impl Config {
     }
 
     /// The worker's hello on `side` of `conn`: with the proof of its
-    /// shared secret, if it has one, which is good on that connection only.
-    fn hello_on(&self, conn: &dyn Connection, side: Side) -> Result<Hello, LinkError> {
+    /// shared secret, if it has one, which is good on that connection only,
+    /// and the one question the link is opened for, if any.
+    fn hello_on(
+        &self,
+        conn: &dyn Connection,
+        side: Side,
+        asks: Option<wire::Asks>,
+    ) -> Result<Hello, LinkError> {
         let mut hello = self.hello.clone();
+        hello.asks = asks;
         if let Some(secret) = &self.secret {
             hello.proof = secret.prove(conn, side, &self.peer)?;
         }
@@ -611,7 +618,7 @@ impl Task {
         let Some(l) = self.links.get(&link) else {
             return;
         };
-        match self.config.hello_on(&*l.conn, Side::Accepted) {
+        match self.config.hello_on(&*l.conn, Side::Accepted, None) {
             Ok(hello) => self.post(link, &Frame::Hello(hello)),
             Err(_) => self.hang_up(link),
         }
@@ -761,7 +768,8 @@ pub(crate) async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) 
             return Ok((conn, None, Ok(own)));
         }
         let mut unsent = None;
-        let hello = (config.hello_on(&*conn, Side::Opened)).map_err(|e| e.to_string())?;
+        let hello = (config.hello_on(&*conn, Side::Opened, Some(wire::Asks::Join)))
+            .map_err(|e| e.to_string())?;
         for frame in [Frame::Hello(hello), Frame::Join(wire::Join { id: 1 })] {
             let bytes = wire::encode(&frame).map_err(|f| f.message)?;
             if let Err(e) = conn.send(bytes).await {
@@ -908,7 +916,22 @@ async fn next_answer(
             }
             Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
             Frame::StartGone(gone) => return Ok(Answer::Gone(gone.later)),
-            _ => {}
+            // A hello of another version answers nothing.
+            Frame::Hello(_) => {}
+            // This link carries only answers: what else the peer sends
+            // here, this worker cannot take. The peer hears so, and closes
+            // the link (protocol.md, section 9.7).
+            _ => {
+                let refused = Frame::Refused(wire::Refused {
+                    id: 0,
+                    reason: RefusedReason::NotAnnounced,
+                    message: "this link carries only the answers to what this worker asked".into(),
+                    incarnation: None,
+                });
+                if let Ok(bytes) = wire::encode(&refused) {
+                    let _ = conn.send(bytes).await;
+                }
+            }
         }
     }
 }
