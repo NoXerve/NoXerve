@@ -685,18 +685,21 @@ fn a_holder_that_asks_again_before_its_release_comes_stays_named() {
     assert_eq!(v.named(), Some(20), "its pre-vote is not answered");
 }
 
-/// 30 holds at the voter, where 10, which ranks before it, waits. 30 asks
-/// again, and is named, then makes way and releases: its release ends that
-/// attempt, and 10 is named. Left named, 30 would hold the voter from 10,
-/// while voters that name 10 hold it from 30.
+/// 30 holds at the voter, where a waiter waits. 30 asks again, and is
+/// named, then makes way and releases: its release ends that attempt, and
+/// the waiter is named. Left named, 30 would hold the voter from the
+/// waiter, while voters that name the waiter hold it from 30. A waiter that
+/// ranks after 30 is named only by this end of the naming, as no
+/// better-ranked waiter displaces 30, and only when 30 releases without
+/// waiting for the hold.
 #[test]
 fn a_release_ends_the_naming_of_an_older_pre_vote_of_its_member() {
-    for waits in [true, false] {
+    for (waiter, waits) in [(10, true), (10, false), (40, false)] {
         let mut v = HoldVoter::new();
         ask(&mut v, &[30]);
         v.handle(30, &grant(2, 1));
         assert_eq!(
-            refusal(&v.handle(10, &pre_vote(1))),
+            refusal(&v.handle(waiter, &pre_vote(1))),
             Some(Refusal::Held { holder: 30 })
         );
         while v.due().is_some() {}
@@ -712,8 +715,12 @@ fn a_release_ends_the_naming_of_an_older_pre_vote_of_its_member() {
             waits,
         };
         assert!(matches!(v.handle(30, &release), HoldReply::Released { .. }));
-        assert_eq!(v.due().map(|(w, _)| w), Some(10), "waits: {waits}");
-        assert_eq!(v.named(), Some(10));
+        assert_eq!(
+            v.due().map(|(w, _)| w),
+            Some(waiter),
+            "{waiter}, waits: {waits}"
+        );
+        assert_eq!(v.named(), Some(waiter));
     }
 }
 
