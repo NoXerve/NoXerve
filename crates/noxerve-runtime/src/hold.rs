@@ -992,6 +992,10 @@ struct RtState {
     /// and its voter refused too, and another set that others hold on or a
     /// voter is pinned to.
     first_sets: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
+    /// `first_sets` names a dead set that this worker, no voter of it, was
+    /// told of because its own placement gave it: one it places again, as
+    /// its universe grows, may give another set.
+    dead_placed: bool,
     /// The first pin this worker's voter drops now, on its answers.
     dropping: Option<Vec<WorkerId>>,
     /// The first sets in use that it knows of.
@@ -1064,6 +1068,7 @@ impl RtState {
     fn recount(&mut self) {
         self.refusing = Default::default();
         self.first_sets = None;
+        self.dead_placed = false;
     }
 
     /// The set that the one this worker uses grew from; none for a first
@@ -1248,6 +1253,7 @@ impl HoldRt {
                 elsewhere: Default::default(),
                 refusing: Default::default(),
                 first_sets: None,
+                dead_placed: false,
                 dropping: None,
                 firsts: Default::default(),
                 handed: 0,
@@ -1588,6 +1594,7 @@ impl HoldRt {
         } else if open && let Some((set, from)) = self.known_set(mesh, st) {
             self.learn_name(st, set, from);
         }
+        self.place_dead_again(mesh, st);
         let awaits = st.awaits.is_some();
         let open = open && !awaits && (st.voters.is_none() || st.chosen);
         // Chosen on the `pins` state machine's events: once it settled, and

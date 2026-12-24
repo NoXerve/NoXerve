@@ -84,6 +84,7 @@ impl HoldRt {
         let advertised = self.advertised(mesh).into_iter().map(|(_, (s, _))| s);
         let held = advertised.into_iter().find(|s| s != asked);
         st.first_sets = Some((asked.to_vec(), held.or(instead).unwrap_or_default()));
+        st.dead_placed = outside && !self.desk.refuses(asked);
         self.changed.notify_waiters();
     }
 
@@ -152,6 +153,7 @@ impl HoldRt {
             // The refusals counted in this call stay: each is for good.
             st.elsewhere = Default::default();
             st.first_sets = None;
+            st.dead_placed = false;
             match then {
                 _ if st.stopped => {}
                 Dropped::Set(set) => rt.adopt(&mesh, &mut st, from, set, &[]),
@@ -238,6 +240,28 @@ impl HoldRt {
             if let Some(c) = st.candidate_mut() {
                 c.continue_from(&earlier);
             }
+        }
+    }
+
+    /// A worker outside a dead first set was told of it because its own
+    /// placement gave that set (rule 7). Once its universe grew, it places
+    /// again, whether it contends or not: if that gives another set, the
+    /// dead one is not the set it asks any more, and it says so no more;
+    /// the calls that wait see it at once.
+    pub(super) fn place_dead_again(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if !st.dead_placed || !st.rechoose || st.firsts.two.is_some() {
+            return;
+        }
+        let Some((dead, _)) = st.first_sets.clone() else {
+            return;
+        };
+        if !mesh.pins(crate::machines::pins::Pins::is_settled) {
+            return;
+        }
+        if self.placed(mesh, &[]).is_some_and(|set| set != dead) {
+            st.first_sets = None;
+            st.dead_placed = false;
+            self.changed.notify_waiters();
         }
     }
 }
