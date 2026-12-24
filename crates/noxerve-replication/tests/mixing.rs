@@ -50,12 +50,10 @@ impl Cluster {
         let from = self.maps[at].id();
         let mut queue = out;
         while let Some((to, request)) = queue.pop() {
-            let reply = self
-                .registers
-                .get_mut(&to)
-                .unwrap()
-                .handle(from, &[], request);
-            queue.extend(op.handle(to, reply));
+            let replica = self.registers.get_mut(&to).unwrap();
+            if let Some(reply) = replica.handle(from, &[], request) {
+                queue.extend(op.handle(to, reply));
+            }
         }
         op.outcome()
             .cloned()

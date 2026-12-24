@@ -229,7 +229,10 @@ impl<V: Clone + PartialEq> Machine for RegisterReplica<V> {
 
     fn step(&mut self, input: Self::Input, out: &mut Vec<Self::Output>) {
         let before = self.durable().clone();
-        let reply = self.handle(input.from, &input.set, input.request);
+        // A notice is not answered, and changes nothing durable.
+        let Some(reply) = self.handle(input.from, &input.set, input.request) else {
+            return;
+        };
         let store = (self.durable() != &before).then(|| self.durable().clone());
         out.push(ReplicaOutput {
             to: input.from,

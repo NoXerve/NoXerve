@@ -12,7 +12,6 @@ from plants_paths import (
     WAIT,
     NAMED,
     VOTES,
-    REGISTER,
     REACH,
     RUNTIME,
     on,
@@ -678,23 +677,6 @@ PLANTS = {
             "(&self.state, &reply), (State::Holding { token, .. }, "
             "HoldReply::Refused { highest, .. }) if highest > token));\n"
             "let me = self.lifetime();\n        let ok = match",
-        )
-    ],
-    "tag-without-incarnation": [
-        (
-            REGISTER,
-            "incarnation: self.id.incarnation,\n            op: self.id.op,\n        }\n    }\n\n    /// Starts a round",
-            f"incarnation: if {on('tag-without-incarnation')} {{ 0 }} else {{ self.id.incarnation }},\n"
-            "            op: self.id.op,\n        }\n    }\n\n    /// Starts a round",
-        )
-    ],
-    "reply-to-earlier-start": [
-        (
-            REGISTER,
-            "if reply.id != self.id\n            || self.phase == Phase::Done\n            || self.config.replicas",
-            f"if !(reply.id == self.id || ({on('reply-to-earlier-start')}"
-            " && (reply.id.op, reply.id.attempt) == (self.id.op, self.id.attempt)))\n"
-            "            || self.phase == Phase::Done\n            || self.config.replicas",
         )
     ],
     "ignores-claims": [

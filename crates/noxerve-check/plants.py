@@ -47,7 +47,6 @@ from plants_paths import (
     WAIT,
     NAMED,
     VOTES,
-    REGISTER,
     REACH,
     MEMBERSHIP,
     VERDICT,
@@ -58,6 +57,7 @@ from plants_paths import (
     on,
     on_runtime,
 )
+import plants_register
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
 
@@ -726,8 +726,6 @@ TESTS = {
     "keeps-an-asked-epoch": "hold::tests::a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it",
     "releases-a-claimed-epoch": "hold::tests::a_contender_keeps_its_epoch_for_the_handover_it_asks_for",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
-    "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
-    "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",
     "ignores-claims": "epoch::tests::the_operation_that_contends_for_longer_goes_first",
     "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
@@ -757,6 +755,10 @@ IN_RUNTIME = {
     "keeps-what-it-told-across-a-reopen",
     "dials-no-voter",
 }
+
+PLANTS |= plants_register.PLANTS
+CHECKS |= plants_register.CHECKS
+TESTS |= plants_register.TESTS
 
 SEEDED = [
     "ignores-claims",

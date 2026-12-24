@@ -776,6 +776,14 @@ pub enum RegisterRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lineage: Vec<RegisterTag>,
     },
+    /// "The round of `ballot` is over": a notice, not answered, that the
+    /// replica keeps in memory only.
+    Finished {
+        /// The request of the operation that ran the round.
+        id: RegisterId,
+        /// The round's ballot.
+        ballot: RegisterTag,
+    },
 }
 
 /// What a register replica answers.
@@ -798,6 +806,9 @@ pub enum RegisterAnswer {
         /// The largest ballot it promised; absent means none.
         #[serde(default, skip_serializing_if = "is_zero_tag")]
         promised: RegisterTag,
+        /// The largest ballot it was told is over; absent means none.
+        #[serde(default, skip_serializing_if = "is_zero_tag")]
+        finished: RegisterTag,
     },
     /// The replica promised the ballot; the tag and value it holds.
     Promise {

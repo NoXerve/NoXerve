@@ -120,6 +120,10 @@ pub(super) fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
             value,
             lineage: lineage.into_iter().map(tag_to_wire).collect(),
         },
+        Request::Finished { id, ballot } => RegisterRequest::Finished {
+            id: id_to_wire(id),
+            ballot: tag_to_wire(ballot),
+        },
     }
 }
 
@@ -150,6 +154,10 @@ pub(super) fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
             value,
             lineage: lineage.into_iter().map(tag_from_wire).collect(),
         },
+        RegisterRequest::Finished { id, ballot } => Request::Finished {
+            id: id_from_wire(id),
+            ballot: tag_from_wire(ballot),
+        },
     }
 }
 
@@ -176,12 +184,14 @@ pub(super) fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
                 lineage: l,
                 adopted,
                 promised,
+                finished,
             } => RegisterAnswer::Query {
                 tag: tag_to_wire(tag),
                 value,
                 lineage: lineage(l),
                 adopted,
                 promised: tag_to_wire(promised),
+                finished: tag_to_wire(finished),
             },
             Answer::Promise {
                 tag,
@@ -222,12 +232,14 @@ pub(super) fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
                 lineage: l,
                 adopted,
                 promised,
+                finished,
             } => Answer::Query {
                 tag: tag_from_wire(tag),
                 value,
                 lineage: lineage(l),
                 adopted,
                 promised: tag_from_wire(promised),
+                finished: tag_from_wire(finished),
             },
             RegisterAnswer::Promise {
                 tag,
