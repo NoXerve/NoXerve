@@ -13,8 +13,7 @@ impl WaitsModel {
             // knows that one will not hand it the hold: it releases the
             // epoch it kept at once, as the runtime does, past the voters
             // where it made way.
-            if self.releases_kept
-                && let Output::Peer(to, PeerMessage::Back { .. }) = &o
+            if let Output::Peer(to, PeerMessage::Back { .. }) = &o
                 && (Self::index(*to))
                     .is_some_and(|i| w.candidates[i].rank() < w.candidates[c].rank())
             {

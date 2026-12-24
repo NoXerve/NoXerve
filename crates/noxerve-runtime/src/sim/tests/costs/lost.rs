@@ -306,8 +306,11 @@ impl Counted {
         }
         if loss != Loss::Plan {
             cost["rounds"]["known"] = json!(known);
-            // Asked before anybody could be granted the hold, and after.
-            let (frames, bytes) = (waited.frames, waited.bytes);
+            // Asked before anybody could be granted the hold, and after. A
+            // next that holds in the very step the loss is known has its
+            // announcement counted with the announcements, as any other.
+            let frames = waited.frames - announced_until.frames;
+            let bytes = waited.bytes - announced_until.bytes;
             cost["asked until known"] = json!({"frames": frames, "bytes": bytes});
             cost["asked until known by one other"] = json!({"frames": other_most});
             // The hold may be granted, and announced, in the very step the
@@ -324,8 +327,8 @@ impl Counted {
             };
             let (a, u) = (announced, announced_until);
             let after = json!({
-                "frames": after(all.frames, a.frames, frames, u.frames),
-                "bytes": after(all.bytes, a.bytes, bytes, u.bytes),
+                "frames": after(all.frames, a.frames, waited.frames, u.frames),
+                "bytes": after(all.bytes, a.bytes, waited.bytes, u.bytes),
             });
             cost["asked after"] = after;
         }

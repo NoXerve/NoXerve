@@ -421,10 +421,6 @@ pub struct WaitsModel {
     /// The group has two voters more, dead from the start and known so
     /// ([`DEAD_VOTERS`]): no member links to them.
     pub dead_voters: bool,
-    /// A candidate that tells a better-ranked member that it is back
-    /// releases the epoch it kept at once, as the runtime does
-    /// ([`HoldCandidate::release_kept`]). On by default.
-    pub releases_kept: bool,
 }
 
 impl WaitsModel {
