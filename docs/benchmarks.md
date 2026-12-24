@@ -224,6 +224,8 @@ These are conditions, not scores: a benchmark result is valid only for code that
 
 Counted on whole workers in the simulated world, by its own links and disks: the frames and bytes that all workers together send for one operation, until it returns and after that; the longest chain of messages that wait for one another until it returns, which is its [span](foundations.md#depth-and-span) in messages, as the mean of the runs; the rounds that this takes, where a frame travels for up to 10 ms and a round is one second; and the syncs of all workers together. A request with its reply is a chain of 2, which is one round trip. Values are at 3, 30 and 300 workers, or one number where they are equal.
 
+Each part of the count runs in a world of its own, built from the same seed: the group forms and then uses its hold; the idle group; the contested hold; the calls and state operations; the writes to a map; and the losses of a holder. Every world forms the same group, and all but the first use the hold once and wait until the group is quiet before they count. So a change to one mechanism moves only the counts of the parts that use it, never the draws of another part.
+
 <!-- counted: operations -->
 
 | Operation | Frames until it returns | Frames after it | Least possible | Bytes until it returns | Bytes after it | Chain | Shortest possible | Rounds | Syncs |
