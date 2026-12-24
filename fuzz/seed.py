@@ -30,7 +30,8 @@ def write(target, data):
 def frame():
     # Frames between workers byte for byte: the blob frames, and the state
     # and hold frames.
-    for case in load("blob.json")["frames"] + load("state.json")["frames"]:
+    state = load("state.json")
+    for case in load("blob.json")["frames"] + state["frames"] + state["unknown"]:
         write("frame", bytes.fromhex(case["cbor"]))
 
 

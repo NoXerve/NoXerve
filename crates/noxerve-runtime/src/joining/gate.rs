@@ -11,6 +11,8 @@ use crate::worker::{Admit, Decision, Presented, Role};
 
 /// Why a hello whose credential is no admission credential is refused.
 pub(crate) const NO_CREDENTIAL: &str = "the credential is no admission credential";
+/// Why a hello that asks a question of a later version is refused.
+pub(crate) const UNKNOWN_ASK: &str = "the hello asks a question that this worker does not know";
 
 /// What a worker checks a hello by.
 pub(crate) struct Gate<'a> {
@@ -59,6 +61,9 @@ impl Gate<'_> {
             }
             _ => None,
         };
+        if hello.asks == Some(wire::Asks::Unknown) {
+            return (member, Decision::Deny(UNKNOWN_ASK.into()));
+        }
         // A hello carries an admission credential or none: other bytes,
         // such as a secret sent by mistake, are refused unread.
         let unparsed = !hello.credential.is_empty()

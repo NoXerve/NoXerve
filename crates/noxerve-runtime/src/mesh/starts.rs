@@ -111,6 +111,31 @@ impl Mesh {
         });
     }
 
+    /// Worker `id` is gone, and so is the start membership knew and every
+    /// earlier one: no link of one outlives the verdict, pooled or not,
+    /// such as one refused as passed. A later start, which may be joining
+    /// already, keeps its links.
+    pub(super) fn end_links_of(&self, id: WorkerId) {
+        let gone: Option<Incarnation> = self
+            .with_membership(|m| m.member(id)?.meta.get(wire::META_START)?.parse().ok())
+            .flatten();
+        let of = |l: &Link| {
+            l.worker == id
+                && !l
+                    .incarnation()
+                    .zip(gone)
+                    .is_some_and(|(start, gone)| crate::incarnation::succeeds(start, gone))
+        };
+        self.pool.lock().expect("pool lock").forget(id, of);
+        let links = self.links.lock().expect("links lock");
+        let of = links.values().filter(|l| of(l)).cloned();
+        let of: Vec<Arc<Link>> = of.collect();
+        drop(links);
+        for link in of {
+            link.conn.abort();
+        }
+    }
+
     /// Whether a later start of this worker is known.
     pub(crate) fn is_passed(&self) -> bool {
         self.passed.load(Ordering::SeqCst)
@@ -244,8 +269,23 @@ mod tests {
         mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
         let peer = PeerKey::generate().unwrap().peer_id();
         assert_eq!(mesh.hear(worker_id(&peer), 9 << 32), Ok(()));
-        let (older, _tx) = link_from(&mesh, peer, 8 << 32);
-        until("the link closes", || older.closed.load(Ordering::Relaxed)).await;
+        let (older, tx) = link_from(&mesh, peer, 8 << 32);
+        // The older start reads the refusal and closes the link, as a refused
+        // peer does: the link ends then, not before.
+        let superseded =
+            |f: &Frame| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Superseded);
+        until("it is refused", || {
+            older.sent.lock().unwrap().iter().any(superseded)
+        })
+        .await;
+        drop(tx);
+        let open = |l: &Arc<Link>| l.worker == worker_id(&peer) && l.incarnation() == Some(8 << 32);
+        until("the link ends", || {
+            !mesh.links.lock().unwrap().values().any(open)
+        })
+        .await;
+        // It ended as the peer closed it: this side never did, nor later.
+        assert!(!older.closed.load(Ordering::Relaxed));
         assert!(older.sent.lock().unwrap().iter().any(|f| matches!(
             f,
             Frame::Refused(r) if r.reason == RefusedReason::Superseded && r.incarnation == Some(9 << 32)
@@ -256,6 +296,63 @@ mod tests {
             mesh.pool.lock().unwrap().contains_key(&worker_id(&peer))
         })
         .await;
+        mesh.leave().await;
+    }
+
+    /// A passed start that never reads its refusal keeps the link open, as
+    /// nothing on this side ends it, until its worker is gone: the verdict
+    /// ends every link of the worker, also this one, which is not pooled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_start_that_never_reads_is_cut_when_its_worker_is_gone() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        let listen = "quic://127.0.0.1:1".to_string();
+        mesh.start(vec![], listen, (vec![], None), None, Default::default());
+        let peer = PeerKey::generate().unwrap().peer_id();
+        assert_eq!(mesh.hear(worker_id(&peer), 9 << 32), Ok(()));
+        let (older, _tx) = link_from(&mesh, peer, 8 << 32);
+        let superseded =
+            |f: &Frame| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Superseded);
+        until("it is refused", || {
+            older.sent.lock().unwrap().iter().any(superseded)
+        })
+        .await;
+        // A cut would come after a whole round in which the link wrote
+        // nothing: none comes in three.
+        let mut rounds = mesh.leaving.rounds.subscribe();
+        for _ in 0..3 {
+            rounds.changed().await.unwrap();
+        }
+        assert!(
+            !older.closed.load(Ordering::Relaxed),
+            "the refusing side waits"
+        );
+        // Membership declares the worker dead.
+        let tell = |status| {
+            use noxerve_membership::{Message, Update};
+            let id = worker_id(&peer);
+            let (addr, meta) = ("quic://127.0.0.1:9".into(), Default::default());
+            let news = Update {
+                id,
+                incarnation: 3,
+                status,
+                addr,
+                meta,
+                accuser: None,
+            };
+            let gossip = vec![news];
+            let message = Message::Gossip {
+                heartbeat: 0,
+                gossip,
+            };
+            mesh.step_view(view::Input::Receive {
+                from: id,
+                link: 0,
+                message,
+            });
+        };
+        tell(noxerve_membership::Status::Alive);
+        tell(noxerve_membership::Status::Dead);
+        until("the link is cut", || older.closed.load(Ordering::Relaxed)).await;
         mesh.leave().await;
     }
 
@@ -360,7 +457,22 @@ mod tests {
         let digest = Vec::new();
         tx.send(state(StateMessage::MapHeld { id: 3, digest }))
             .unwrap();
-        until("the link closes", || older.closed.load(Ordering::Relaxed)).await;
+        // The older start reads the refusal and closes the link, as a refused
+        // peer does: the link ends then, not before.
+        let superseded =
+            |f: &Frame| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Superseded);
+        until("it is refused", || {
+            older.sent.lock().unwrap().iter().any(superseded)
+        })
+        .await;
+        drop(tx);
+        let open = |l: &Arc<Link>| l.worker == worker_id(&peer) && l.incarnation() == Some(8 << 32);
+        until("the link ends", || {
+            !mesh.links.lock().unwrap().values().any(open)
+        })
+        .await;
+        // It ended as the peer closed it: this side never did, nor later.
+        assert!(!older.closed.load(Ordering::Relaxed));
         assert!(!leaving(2));
         let refused = |f: &Frame| matches!(f, Frame::Refused(r) if r.incarnation == Some(9 << 32));
         assert!(older.sent.lock().unwrap().iter().any(refused));

@@ -77,6 +77,7 @@ impl Mesh {
             credential: credential.to_vec(),
             proof: Vec::new(),
             detail: detail.clone(),
+            asks: None,
         }
     }
 }

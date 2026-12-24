@@ -24,7 +24,15 @@ enum Back {
 
 /// Waits until the worker says that a later start passed it.
 async fn superseded(events: &mut tokio::sync::broadcast::Receiver<Event>) {
-    while !matches!(events.recv().await, Ok(Event::Superseded { .. })) {}
+    loop {
+        match events.recv().await {
+            Ok(Event::Superseded { .. }) => return,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                panic!("the worker ended without saying that a later start passed it")
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The files of the directories that were set aside.
