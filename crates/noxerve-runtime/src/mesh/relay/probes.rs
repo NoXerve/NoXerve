@@ -1,7 +1,7 @@
 //! What tests of other modules read of relaying, and do to it.
 
-use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
@@ -14,21 +14,40 @@ use crate::{Failure, FailureKind};
 pub(crate) struct Probes {
     /// The hop limit of this worker's opens, if a test sets one.
     pub(crate) hops: Mutex<Option<u8>>,
-    /// The `relay-open` frames this worker sent, and how many of them
-    /// after their open had ended.
-    opens: AtomicU64,
-    late: AtomicU64,
+    /// The streams each of this worker's relayed opens opened, by the
+    /// number of the open.
+    opens: Mutex<BTreeMap<u64, u64>>,
+    /// Whether the next relayed open panics.
+    panics: AtomicBool,
+    /// Each doubt membership came to, in the order of the world's events
+    /// ([`crate::sim::order`]).
+    doubted: Mutex<Vec<(WorkerId, u64)>>,
     /// The members a direct link failed to, ever.
     unlinked: Mutex<BTreeSet<WorkerId>>,
 }
 
 impl Probes {
-    /// This worker sends a `relay-open`; `late` if its open has ended.
-    pub(crate) fn opened(&self, late: bool) {
-        self.opens.fetch_add(1, Ordering::Relaxed);
-        if late {
-            self.late.fetch_add(1, Ordering::Relaxed);
+    /// Relayed open `number` opens a stream.
+    pub(crate) fn opened_by(&self, number: u64) {
+        *self
+            .opens
+            .lock()
+            .expect("probes lock")
+            .entry(number)
+            .or_default() += 1;
+    }
+
+    /// Panics if a test asked the next relayed open to.
+    pub(crate) fn may_panic(&self) {
+        if self.panics.swap(false, Ordering::Relaxed) {
+            panic!("a relayed open panics, as a test asked");
         }
+    }
+
+    /// Membership doubts `id`.
+    pub(crate) fn doubted(&self, id: WorkerId) {
+        let at = crate::sim::order();
+        self.doubted.lock().expect("probes lock").push((id, at));
     }
 
     /// A direct link to `id` failed.
@@ -43,12 +62,25 @@ impl Mesh {
         *self.relays.probes.hops.lock().expect("hops lock") = Some(hops);
     }
 
-    /// The `relay-open` frames this worker sent, and how many of them
-    /// after their open had ended (tests only).
-    pub(crate) fn opens(&self) -> (u64, u64) {
-        let probes = &self.relays.probes;
-        let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        (count(&probes.opens), count(&probes.late))
+    /// The streams that relayed open `number` of this worker opened
+    /// (tests only).
+    pub(crate) fn opens_of(&self, number: u64) -> u64 {
+        let opens = self.relays.probes.opens.lock().expect("probes lock");
+        opens.get(&number).copied().unwrap_or(0)
+    }
+
+    /// Makes the next relayed open of this worker panic (tests only).
+    pub(crate) fn panic_next_open(&self) {
+        self.relays.probes.panics.store(true, Ordering::Relaxed);
+    }
+
+    /// When membership first doubted worker `id` after `since`, in the
+    /// order of the world's events (tests only).
+    pub(crate) fn doubted_since(&self, id: WorkerId, since: u64) -> Option<u64> {
+        let doubted = self.relays.probes.doubted.lock().expect("probes lock");
+        (doubted.iter())
+            .find(|&&(w, at)| w == id && at >= since)
+            .map(|&(_, at)| at)
     }
 
     /// Whether a direct link from this worker to `id` ever failed (tests
@@ -75,8 +107,17 @@ impl Mesh {
     /// Opens a relayed link to worker `to`, as a call does once no direct
     /// link opens (tests only).
     pub(crate) async fn relay_to(self: &Arc<Self>, to: WorkerId) -> Result<Arc<Link>, Failure> {
+        self.relay_to_counted(to).await.1
+    }
+
+    /// As [`relay_to`](Self::relay_to), and the number of the open whose
+    /// outcome it is (tests only).
+    pub(crate) async fn relay_to_counted(
+        self: &Arc<Self>,
+        to: WorkerId,
+    ) -> (u64, Result<Arc<Link>, Failure>) {
         let direct = Failure::new(FailureKind::Unavailable, "no direct link");
-        self.relayed_link(to, direct).await
+        self.shared_open(to, direct).await
     }
 
     /// The open link pooled for worker `id` (tests only).

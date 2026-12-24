@@ -486,9 +486,20 @@ PLANTS |= {
     "a-turn-each": [
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "        let mut outcome = {",
-            f"        if {on('a-turn-each')} {{ return self.relay_attempt(to, peer, direct).await; }}\n"
-            "        let mut outcome = {",
+            "        let Shared {\n",
+            f"        if {on('a-turn-each')} {{\n"
+            "            let n = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;\n"
+            "            return (n, self.relay_attempt(to, peer, direct, n).await);\n"
+            "        }\n"
+            "        let Shared {\n",
+        )
+    ],
+    "open-outlives-panic": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "        // Only its own: another open may be under way already.\n",
+            f"        if {on('open-outlives-panic')} {{ return; }}\n"
+            "        // Only its own: another open may be under way already.\n",
         )
     ],
 }
@@ -833,6 +844,8 @@ CHECKS = {
     "a-turn-each": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::callers_to_one_member_share_one_open",
+    "open-outlives-panic": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "mesh::relay::tests::an_open_that_panics_leaves_no_open_behind -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "

@@ -50,8 +50,8 @@ impl Given {
 }
 
 /// What ends a wait of an open: links that close, workers that membership
-/// doubts, and whoever asked giving up. [`Mesh::ends`] makes one, which
-/// hears membership from then on.
+/// doubts, and whoever asked giving up. It hears membership from the moment
+/// its [`Watch`] began.
 pub(crate) struct Ends<'a> {
     /// At most two: the link the stream came in on, and the one it waits on.
     pub(crate) links: Vec<&'a Arc<Link>>,
@@ -61,18 +61,48 @@ pub(crate) struct Ends<'a> {
     /// membership comes to afterwards ends the wait.
     pub(crate) shown: Vec<WorkerId>,
     pub(crate) given: Option<&'a Given>,
-    watch: Watch<'a>,
+    watch: Watch,
 }
 
 impl<'a> Ends<'a> {
+    /// What ends a wait: `links` closing, membership's doubt of `doubts`,
+    /// its doubt of `shown` since `watch` began, which watches both, and
+    /// `given`.
+    pub(crate) fn new(
+        watch: Watch,
+        links: Vec<&'a Arc<Link>>,
+        doubts: Vec<WorkerId>,
+        shown: Vec<WorkerId>,
+        given: Option<&'a Given>,
+    ) -> Self {
+        debug_assert!(
+            doubts
+                .iter()
+                .chain(&shown)
+                .all(|w| watch.workers.contains(w)),
+            "a worker of the ends is not watched"
+        );
+        Ends {
+            links,
+            doubts,
+            shown,
+            given,
+            watch,
+        }
+    }
+
     /// These, and also `link` closing and membership's doubt of `worker`.
     pub(crate) fn and(&self, link: Option<&'a Arc<Link>>, worker: WorkerId) -> Ends<'a> {
         let doubts: Vec<WorkerId> = self.doubts.iter().copied().chain([worker]).collect();
-        let heard = self.watch.wait.heard.lock().expect("heard lock").clone();
         let watched: Vec<WorkerId> = doubts.iter().chain(&self.shown).copied().collect();
+        // Watching first, then taking what the wait before heard, so that
+        // no doubt in between goes unheard.
+        let watch = self.watch.registry.watch(&watched);
+        let before = self.watch.wait.heard.lock().expect("heard lock").clone();
+        watch.wait.heard.lock().expect("heard lock").extend(before);
         Ends {
             links: self.links.iter().copied().chain(link).collect(),
-            watch: self.watch.doubts.watch(&watched, heard),
+            watch,
             doubts,
             shown: self.shown.clone(),
             given: self.given,
@@ -90,6 +120,11 @@ impl<'a> Ends<'a> {
 /// wakes only the waits it concerns.
 #[derive(Default)]
 pub(crate) struct Doubts {
+    registry: Arc<Registry>,
+}
+
+#[derive(Default)]
+struct Registry {
     next: AtomicU64,
     waits: Mutex<BTreeMap<WorkerId, BTreeMap<u64, Arc<Wait>>>>,
 }
@@ -101,37 +136,41 @@ struct Wait {
     notify: Notify,
 }
 
-/// One wait on some workers, until it goes.
-struct Watch<'a> {
-    doubts: &'a Doubts,
+/// One wait on some workers, from its start until it goes: it hears every
+/// doubt of them that membership comes to meanwhile.
+pub(crate) struct Watch {
+    registry: Arc<Registry>,
     id: u64,
     workers: Vec<WorkerId>,
     wait: Arc<Wait>,
 }
 
-impl Doubts {
-    /// A wait on `workers` that has `heard` of some already.
-    fn watch(&self, workers: &[WorkerId], heard: BTreeSet<WorkerId>) -> Watch<'_> {
+impl Registry {
+    fn watch(self: &Arc<Self>, workers: &[WorkerId]) -> Watch {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let wait = Arc::new(Wait {
-            heard: Mutex::new(heard),
-            notify: Notify::new(),
-        });
+        let wait = Arc::new(Wait::default());
         let mut waits = self.waits.lock().expect("doubts lock");
         for &w in workers {
             waits.entry(w).or_default().insert(id, wait.clone());
         }
         Watch {
-            doubts: self,
+            registry: self.clone(),
             id,
             workers: workers.to_vec(),
             wait,
         }
     }
+}
+
+impl Doubts {
+    /// A wait on `workers`, from now on.
+    pub(crate) fn watch(&self, workers: &[WorkerId]) -> Watch {
+        self.registry.watch(workers)
+    }
 
     /// Membership doubts `worker` now: the waits on it hear it, and wake.
     pub(crate) fn doubted(&self, worker: WorkerId) {
-        let waits = self.waits.lock().expect("doubts lock");
+        let waits = self.registry.waits.lock().expect("doubts lock");
         for wait in waits.get(&worker).into_iter().flat_map(|w| w.values()) {
             wait.heard.lock().expect("heard lock").insert(worker);
             // A permit stays if the wait is not parked yet.
@@ -142,13 +181,13 @@ impl Doubts {
     /// How many waits there are, on any worker (tests only).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
-        self.waits.lock().expect("doubts lock").len()
+        self.registry.waits.lock().expect("doubts lock").len()
     }
 }
 
-impl Drop for Watch<'_> {
+impl Drop for Watch {
     fn drop(&mut self) {
-        let mut waits = self.doubts.waits.lock().expect("doubts lock");
+        let mut waits = self.registry.waits.lock().expect("doubts lock");
         for w in &self.workers {
             if let Some(on) = waits.get_mut(w) {
                 on.remove(&self.id);
@@ -161,25 +200,6 @@ impl Drop for Watch<'_> {
 }
 
 impl Mesh {
-    /// What ends a wait: `links` closing, membership's doubt of `doubts`,
-    /// its doubt of `shown` from now on, and `given`.
-    pub(super) fn ends<'a>(
-        &'a self,
-        links: Vec<&'a Arc<Link>>,
-        doubts: Vec<WorkerId>,
-        shown: Vec<WorkerId>,
-        given: Option<&'a Given>,
-    ) -> Ends<'a> {
-        let watched: Vec<WorkerId> = doubts.iter().chain(&shown).copied().collect();
-        Ends {
-            watch: self.relays.doubts.watch(&watched, BTreeSet::new()),
-            links,
-            doubts,
-            shown,
-            given,
-        }
-    }
-
     /// Whether membership doubts `worker`: suspects it, or does not hold it
     /// in the view.
     pub(super) fn doubts(&self, worker: WorkerId) -> bool {

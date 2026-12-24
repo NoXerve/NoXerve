@@ -7,16 +7,22 @@ use super::*;
 
 impl Mesh {
     /// A member asks this worker to open a stream: end it here, or pass it
-    /// on.
+    /// on. `watch` began as the stream came, on the workers it names and
+    /// the sender.
     pub(super) async fn relay_open(
         self: &Arc<Self>,
         link: Arc<Link>,
         open: RelayOpen,
         given: &Given,
+        watch: ends::Watch,
     ) {
         let stream = open.stream;
         let key = (link.id, stream, false);
+        // A sender that gave up gets no answer.
         let refuse = |reason: RelayRefusal, message: String| {
+            if given.is_up() {
+                return;
+            }
             let _ = link.post(&Frame::RelayRefused(RelayRefused {
                 stream,
                 reason,
@@ -64,7 +70,7 @@ impl Mesh {
             let handshake = session.accept(Box::new(carrier), Some(from));
             // The stream shows that `from` and the sender are alive.
             let shown = vec![worker_id(&from), link.worker];
-            let ends = self.ends(vec![&link], Vec::new(), shown, Some(given));
+            let ends = Ends::new(watch, vec![&link], Vec::new(), shown, Some(given));
             if let Ok(conn) = self.shake(handshake, &ends).await {
                 let hop = Hop {
                     via: link.worker,
@@ -102,7 +108,8 @@ impl Mesh {
         // Each candidate in turn, until its link or stream closes, or
         // membership doubts it or the end, or the opener since the stream
         // came; or the opener gives up. No deadline decides it.
-        let ends = self.ends(
+        let ends = Ends::new(
+            watch,
             vec![&link],
             vec![to_worker],
             vec![worker_id(&from)],
@@ -238,10 +245,7 @@ impl Mesh {
                         opener: true,
                     }));
                 }
-                // A sender that gave up gets no answer.
-                if !given.is_up() {
-                    refuse(last.0, last.1);
-                }
+                refuse(last.0, last.1);
             }
         }
     }

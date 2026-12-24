@@ -341,7 +341,9 @@ pub(crate) struct Relays {
     limits: RelayLimits,
     /// The relayed open under way to each destination: every caller that
     /// wants a link to it meanwhile waits for its outcome.
-    pub(super) attempts: Mutex<BTreeMap<WorkerId, attempt::Outcome>>,
+    pub(super) attempts: Mutex<BTreeMap<WorkerId, attempt::Shared>>,
+    /// The number of the last relayed open this worker began.
+    next_attempt: AtomicU64,
     /// The `via` list last announced, whether it names all of this
     /// worker's direct links, and when.
     via: Mutex<(String, bool, Option<u64>)>,
@@ -369,6 +371,7 @@ impl Relays {
             streams: Mutex::new(Streams::new(limits)),
             limits,
             attempts: Mutex::new(BTreeMap::new()),
+            next_attempt: AtomicU64::new(0),
             via: Mutex::new((String::new(), false, None)),
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
@@ -936,8 +939,6 @@ impl Mesh {
             from: from.as_bytes().to_vec(),
             hops,
         });
-        #[cfg(test)]
-        self.relays.probes.opened(self.ended(ends));
         let mut opening = Opening {
             mesh: self,
             link,
@@ -976,6 +977,12 @@ impl Mesh {
                 (self.relays.streams.lock().expect("streams lock"))
                     .pending
                     .insert(key, given.clone());
+                // Membership's doubt of the workers it names, and of the
+                // sender, counts from the moment the stream came.
+                let named = [&open.from, &open.to].map(|p| peer_of(p).map(|p| worker_id(&p)));
+                let watched: Vec<WorkerId> =
+                    named.into_iter().flatten().chain([link.worker]).collect();
+                let watch = self.relays.doubts.watch(&watched);
                 let mesh = self.clone();
                 let link = link.clone();
                 self.driver.spawn(async move {
@@ -983,7 +990,7 @@ impl Mesh {
                     if link.is_closed() {
                         given.up();
                     }
-                    mesh.relay_open(link, open, &given).await;
+                    mesh.relay_open(link, open, &given, watch).await;
                 });
             }
             Frame::RelayOpened(RelayOpened { stream, credit }) => {
@@ -2154,6 +2161,31 @@ mod tests {
         };
         assert_eq!(refused.reason, RelayRefusal::Denied);
         conn.close().await;
+        for m in [b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    /// The open to a member panics: its callers fail, and it leaves no
+    /// entry behind, so the next caller opens anew.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_that_panics_leaves_no_open_behind() {
+        let [ka, kb] = keys();
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        all_see(&[&a, &b]).await;
+        let (mesh, to) = (a.worker.mesh().clone(), b.worker.id());
+        mesh.panic_next_open();
+        let (first, got) = mesh.relay_to_counted(to).await;
+        let failure = got.map(|l| l.via).unwrap_err();
+        assert!(
+            failure.message.contains("without an outcome"),
+            "{failure:?}"
+        );
+        let attempts = mesh.relays.attempts.lock().unwrap().len();
+        assert_eq!(attempts, 0, "the open that panicked left its entry");
+        let (next, _) = mesh.relay_to_counted(to).await;
+        assert_ne!(first, next, "the next caller got the open that panicked");
         for m in [b, a] {
             m.worker.shutdown().await;
         }

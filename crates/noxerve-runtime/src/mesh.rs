@@ -1159,10 +1159,16 @@ impl Mesh {
                             self.relay_member_news(id);
                         }
                         E::Died(id) | E::Left(id) => {
+                            #[cfg(test)]
+                            self.relays.probes.doubted(id);
                             self.relays.doubts.doubted(id);
                             self.check_watches(Some(id));
                         }
-                        E::Suspected(id) => self.relays.doubts.doubted(id),
+                        E::Suspected(id) => {
+                            #[cfg(test)]
+                            self.relays.probes.doubted(id);
+                            self.relays.doubts.doubted(id);
+                        }
                         _ => {}
                     }
                     for hold in self.holds.values() {

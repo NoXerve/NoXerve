@@ -9,7 +9,36 @@ use tokio::sync::watch;
 use super::*;
 
 /// The outcome of the open under way to a member, once it has one.
-pub(crate) type Outcome = watch::Receiver<Option<Result<Arc<Link>, Failure>>>;
+type Outcome = watch::Receiver<Option<Result<Arc<Link>, Failure>>>;
+
+/// The open under way to a member: its number, and its outcome.
+#[derive(Clone)]
+pub(crate) struct Shared {
+    number: u64,
+    outcome: Outcome,
+}
+
+/// The entry of an open under way, until the open ends however it ends,
+/// also by a panic or as its task is stopped: then the next caller starts
+/// another.
+struct Entry {
+    mesh: Arc<Mesh>,
+    to: WorkerId,
+    number: u64,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        let mut attempts = self.mesh.relays.attempts.lock().expect("attempts lock");
+        // Only its own: another open may be under way already.
+        if attempts
+            .get(&self.to)
+            .is_some_and(|a| a.number == self.number)
+        {
+            attempts.remove(&self.to);
+        }
+    }
+}
 
 impl Mesh {
     /// Opens a relayed link to worker `to`; `direct` is why no direct link
@@ -21,35 +50,55 @@ impl Mesh {
         to: WorkerId,
         direct: Failure,
     ) -> Result<Arc<Link>, Failure> {
+        self.shared_open(to, direct).await.1
+    }
+
+    /// As [`relayed_link`](Self::relayed_link), and the number of the open
+    /// whose outcome it is.
+    pub(super) async fn shared_open(
+        self: &Arc<Self>,
+        to: WorkerId,
+        direct: Failure,
+    ) -> (u64, Result<Arc<Link>, Failure>) {
         let Some(peer) = self.member_peer(to) else {
-            return Err(direct);
+            return (0, Err(direct));
         };
-        let mut outcome = {
+        let Shared {
+            number,
+            mut outcome,
+        } = {
             let mut attempts = self.relays.attempts.lock().expect("attempts lock");
             match attempts.get(&to) {
                 Some(under_way) => under_way.clone(),
                 None => {
+                    let number = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;
                     let (tell, outcome) = watch::channel(None);
-                    attempts.insert(to, outcome.clone());
-                    let mesh = self.clone();
+                    let shared = Shared { number, outcome };
+                    attempts.insert(to, shared.clone());
+                    let entry = Entry {
+                        mesh: self.clone(),
+                        to,
+                        number,
+                    };
                     self.driver.spawn(async move {
-                        let got = mesh.relay_attempt(to, peer, direct).await;
+                        let got = entry.mesh.relay_attempt(to, peer, direct, number).await;
                         // A caller that comes after this starts the next
                         // attempt.
-                        (mesh.relays.attempts.lock().expect("attempts lock")).remove(&to);
+                        drop(entry);
                         let _ = tell.send(Some(got));
                     });
-                    outcome
+                    shared
                 }
             }
         };
-        match outcome.wait_for(Option::is_some).await {
+        let got = match outcome.wait_for(Option::is_some).await {
             Ok(got) => got.clone().expect("an outcome"),
             Err(_) => Err(Failure::new(
                 FailureKind::Unavailable,
-                format!("the relayed open to worker {to} stopped with this worker"),
+                format!("the relayed open to worker {to} ended without an outcome"),
             )),
-        }
+        };
+        (number, got)
     }
 
     /// The relayed open to worker `to` itself, whose peer ID is `peer`.
@@ -58,7 +107,11 @@ impl Mesh {
         to: WorkerId,
         peer: PeerId,
         direct: Failure,
+        number: u64,
     ) -> Result<Arc<Link>, Failure> {
+        #[cfg(test)]
+        self.relays.probes.may_panic();
+        let _ = number;
         if let Some(link) = self.pool.lock().expect("pool lock").get(&to)
             && !link.is_closed()
         {
@@ -69,7 +122,13 @@ impl Mesh {
         let me = self.key.peer_id();
         // Each candidate in turn, until its link or stream closes, or
         // membership doubts it or the end: no deadline is shared.
-        let ends = self.ends(Vec::new(), vec![to], Vec::new(), None);
+        let ends = Ends::new(
+            self.relays.doubts.watch(&[to]),
+            Vec::new(),
+            vec![to],
+            Vec::new(),
+            None,
+        );
         // A relay's answer tells more than a relay that cannot be reached.
         let (mut answered, mut last) = (None, direct);
         let mut budget = Budget::default();
@@ -106,6 +165,8 @@ impl Mesh {
                 continue;
             }
             budget.opened += 1;
+            #[cfg(test)]
+            self.relays.probes.opened_by(number);
             let (key, credit) = match self.open_stream(&first, &peer, &me, hops, &through).await {
                 Ok(opened) => opened,
                 Err((refusal, sent)) => {

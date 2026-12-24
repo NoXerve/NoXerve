@@ -208,10 +208,10 @@ fn a_stale_suspicion_of_the_opener_ends_nothing() {
 
 /// Machine 1 cannot reach machine 5, and both 5 and the relay 1 tries first
 /// stand still. 1's open waits on that relay until membership suspects the
-/// relay or 5; once it suspects 5, the open has ended, and no worker sends
-/// a `relay-open` for it any more, neither 1 to its other relays nor a
-/// relay to its own candidates. Nor does a worker send one to a candidate
-/// that it has given up already.
+/// relay or 5; once a worker suspects 5, its open has ended, and it sends
+/// no `relay-open` for 5 any more, neither 1 to its other relays nor a
+/// relay to its own candidates. The links tell which frames went out when,
+/// and the workers when membership came to doubt 5.
 #[test]
 fn an_open_that_ended_asks_no_candidate_any_more() {
     for seed in seeds().0 {
@@ -222,18 +222,31 @@ fn an_open_that_ended_asks_no_candidate_any_more() {
             let (one, five) = (group.worker(1).unwrap(), group.worker(5).unwrap().id());
             group.cut_one_from_five().await;
             let first = one.mesh().relay_order(five)[0];
+            let peer = group.worker(5).unwrap().mesh().peer_id();
+            let began = crate::sim::order();
             group.stands_still(group.machine_with(first), millis(20_000));
             group.stands_still(5, millis(20_000));
             let link = one.mesh().relay_to(five).await;
             assert!(link.is_err(), "seed {seed}: {:?}", link.map(|l| l.via));
+            let opens = group.world.relay_opens();
+            let mut ended = 0;
             for machine in 1..=4 {
-                let (opens, late) = group.worker(machine).unwrap().mesh().opens();
-                group.befell(&format!("machine {machine}: {opens} opens, {late} late"));
-                assert_eq!(
-                    late, 0,
-                    "seed {seed}: machine {machine} asked after the end"
+                let mesh = group.worker(machine).unwrap().mesh().clone();
+                let Some(end) = mesh.doubted_since(five, began) else {
+                    continue;
+                };
+                ended += 1;
+                let late: Vec<_> = (opens.iter())
+                    .filter(|(at, from, to)| *from == machine && to == peer.as_bytes() && *at > end)
+                    .map(|(at, ..)| at - end)
+                    .collect();
+                group.befell(&format!("machine {machine}: {} late", late.len()));
+                assert!(
+                    late.is_empty(),
+                    "seed {seed}: machine {machine} asked {late:?} after the end"
                 );
             }
+            assert!(ended > 0, "seed {seed}: nobody doubted 5");
         });
     }
 }
@@ -254,13 +267,16 @@ fn callers_to_one_member_share_one_open() {
             group.cut_one_from_five().await;
             one.mesh().set_hops(0);
             let open = || async {
-                let got = one.mesh().relay_to(five).await;
-                (got.map(|l| l.via), group.world.now())
+                let (number, got) = one.mesh().relay_to_counted(five).await;
+                (number, got.map(|l| l.via), group.world.now())
             };
-            let ((a, at_a), (b, at_b)) = tokio::join!(open(), open());
+            let ((n_a, a, at_a), (n_b, b, at_b)) = tokio::join!(open(), open());
+            assert_eq!(n_a, n_b, "seed {seed}: two opens");
             assert!(a.is_err() && a == b, "seed {seed}: {a:?}, {b:?}");
             assert_eq!(at_a, at_b, "seed {seed}: one caller waited for the other");
-            let (opens, _) = one.mesh().opens();
+            // Only the shared open's streams: an open that begins after it,
+            // for something else that wants 5, counts apart.
+            let opens = one.mesh().opens_of(n_a);
             let one_open = noxerve_placement::relays::RELAY_TRIES as u64;
             assert!(
                 opens <= one_open,
