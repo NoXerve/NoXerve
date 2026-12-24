@@ -202,5 +202,5 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] A CI check that the workspace builds no program of NoXerve's own: only build tools, test harnesses and examples
 - [x] A depth limit on the hot paths: CI counts the modules of code between a hosted service's call and the frames it causes ([foundations.md](foundations.md#depth-and-span)) and fails above four, or above the depth that `.github/deep-paths.txt` lists
 - [ ] The hot paths through fewer modules, with the SDK restructured: the `register` and `map` paths within four, and the target of three, the SDK, the runtime library's interface and the state machine; and the same limit for the calls of program workers and for the path from an arriving frame to the function it runs
-- [ ] The waits model with releases of kept epochs on reaches the stall of `ignores-members-apart` within its bound, as it does with them off
+- [ ] The waits model expresses members apart (links that change, or a voter that relays nothing), so that it finds `ignores-members-apart` as its unit test does
 - [ ] The checks checked: one module of generic law checks shared by the runtime primitives and the SDK, and planted bugs that each check must catch, such as a combiner declared commutative that is not and an increment declared idempotent
