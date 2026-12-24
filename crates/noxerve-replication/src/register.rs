@@ -1159,9 +1159,12 @@ impl<V: Clone + PartialEq> Operation<V> {
                 }
             }
             _ => {
+                // The value found goes under the ballot all the same,
+                // unawaited, as in [`Operation::chosen`].
+                let out = self.write_back();
                 self.phase = Phase::Done;
                 self.outcome = Some(Outcome::Conflict);
-                Vec::new()
+                out
             }
         }
     }

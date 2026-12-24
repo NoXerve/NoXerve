@@ -66,9 +66,9 @@
 //! - always: a replica that lost its state answers only `Recovering` until
 //!   it recovered;
 //! - always: an operation that ran a round of Paxos ends with its ballot
-//!   stored on a replica, or a store under it on its way, unless it ends in
-//!   a conflict: an operation that yielded to the ballot sees the round
-//!   over when it polls, and waits for no round that nobody will store;
+//!   stored on a replica, or a store under it on its way: an operation that
+//!   yielded to the ballot sees the round over when it polls, and waits for
+//!   no round that nobody will store;
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
@@ -522,16 +522,14 @@ impl RegisterModel {
     /// run of a write does not return: the client runs it again later.
     fn complete(&self, w: &mut World, c: usize, outcome: Outcome<Value>, copies: bool) {
         // A round's ballot is stored, or a store under it is on its way,
-        // once its operation ends, unless it ends in a conflict.
+        // once its operation ends.
         let ballot = w.clients[c].running.as_ref().map(|r| r.op.ballot());
         let sent = |b: Tag| {
             w.net.iter().any(|(_, e)| {
                 e.from == CLIENTS[c] && matches!(e.request, Request::Store { tag, .. } if tag >= b)
             })
         };
-        if !matches!(outcome, Outcome::Conflict)
-            && ballot.is_some_and(|b| w.replicas.iter().all(|r| r.replica.tag() < b) && !sent(b))
-        {
+        if ballot.is_some_and(|b| w.replicas.iter().all(|r| r.replica.tag() < b) && !sent(b)) {
             w.abandoned = true;
         }
         let node = &mut w.clients[c];

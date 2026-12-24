@@ -427,8 +427,10 @@ impl Bus {
         };
         let out = op.handle(from, reply);
         let slot = t.slot;
-        let Some(outcome) = op.outcome().cloned() else {
-            self.send_ops(server, task, slot, out);
+        let outcome = op.outcome().cloned();
+        // A round that ends may still store under its ballot.
+        self.send_ops(server, task, slot, out);
+        let Some(outcome) = outcome else {
             return;
         };
         let Phase::Register { then, .. } = std::mem::replace(&mut t.phase, Phase::Waiting) else {
