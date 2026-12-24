@@ -234,7 +234,7 @@ fn flat(tree: &Value) -> Vec<(String, f64)> {
     out
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
+pub(crate) fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     let n = values.len();
     match n % 2 {

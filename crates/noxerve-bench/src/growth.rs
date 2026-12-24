@@ -28,9 +28,6 @@ pub enum Growth {
     Constant,
     /// With log n.
     Log,
-    /// With the digits of n: gossip passes news on a whole number of times
-    /// for each.
-    LogSteps,
     /// With log (n ÷ 3): what begins at three replicas and doubles.
     LogCopies,
     /// With n.
@@ -40,10 +37,9 @@ pub enum Growth {
 }
 
 impl Growth {
-    const NAMES: [(Growth, &'static str); 6] = [
+    const NAMES: [(Growth, &'static str); 5] = [
         (Growth::Constant, "constant"),
         (Growth::Log, "log n"),
-        (Growth::LogSteps, "log n, in steps"),
         (Growth::LogCopies, "log (n ÷ 3)"),
         (Growth::Linear, "n"),
         (Growth::LinearLog, "n log n"),
@@ -62,7 +58,6 @@ impl Growth {
         let n = n as f64;
         match self {
             Growth::Constant => 1.0,
-            Growth::LogSteps => (n + 1.0).log10().ceil(),
             Growth::Log => n.ln(),
             Growth::LogCopies => (n / 3.0).ln(),
             Growth::Linear => n,

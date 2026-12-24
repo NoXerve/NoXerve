@@ -139,13 +139,13 @@
     },
     "almost half of the group crashes, all others drop it": {
       "1000": {
-        "rounds": 69.0
+        "rounds": 68.0
       },
       "30": {
-        "rounds": 20.0
+        "rounds": 19.0
       },
       "300": {
-        "rounds": 44.0
+        "rounds": 42.0
       },
       "5": {
         "rounds": 9.0
@@ -1533,7 +1533,7 @@
     },
     "one worker crashes, all others drop it": {
       "1000": {
-        "rounds": 21.0
+        "rounds": 19.0
       },
       "3": {
         "rounds": 9.0
@@ -2035,7 +2035,7 @@
     },
     {
       "cost": "hold, replaced after a crash",
-      "grows": "log n, in steps",
+      "grows": "log n",
       "metric": "rounds/known",
       "why": "a probe, the wait for others' progress, then gossip"
     },
@@ -2062,7 +2062,7 @@
     },
     {
       "cost": "hold, replaced after a power loss",
-      "grows": "log n, in steps",
+      "grows": "log n",
       "metric": "rounds/known",
       "why": "a probe, the wait for others' progress, then gossip"
     },
@@ -2127,7 +2127,7 @@
     },
     {
       "cost": "a group forms",
-      "grows": "log n, in steps",
+      "grows": "log n",
       "known": "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it",
       "metric": "rounds after whole",
       "why": "the last news of a member reaches every worker in about log n rounds"
@@ -2214,20 +2214,20 @@
     },
     {
       "cost": "one worker crashes, all others drop it",
-      "grows": "log n, in steps",
+      "grows": "log n",
       "metric": "rounds",
       "why": "a probe, the wait for others' progress, then gossip"
     },
     {
       "cost": "a tenth of the group crashes, all others drop it",
-      "grows": "log n, in steps",
+      "grows": "log n",
       "known": "a message has room for 16 updates, so the news of many crashes waits in line",
       "metric": "rounds",
       "why": "a probe, the wait for others' progress, then gossip"
     },
     {
       "cost": "almost half of the group crashes, all others drop it",
-      "grows": "log n, in steps",
+      "grows": "log n",
       "known": "a message has room for 16 updates, so the news of many crashes waits in line",
       "metric": "rounds",
       "why": "a probe, the wait for others' progress, then gossip"

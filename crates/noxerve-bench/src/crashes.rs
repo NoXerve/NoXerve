@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::counts::{Counts, Declared};
+use crate::counts::{BySeed, Counts, Declared, median};
 use crate::growth::{Bound, Growth};
 
 /// The scenario, as its report names it.
@@ -60,12 +60,40 @@ pub fn read(text: &str) -> Result<Counts, String> {
     let promises = CRASHES.iter().map(|&(cost, _, known)| Declared {
         cost: cost.into(),
         metric: METRIC.into(),
-        bound: Bound::Grows(Growth::LogSteps),
+        bound: Bound::Grows(Growth::Log),
         why: "a probe, the wait for others' progress, then gossip".into(),
         known: known.map(str::to_string),
     });
     counts.declared = promises.collect();
     Ok(counts)
+}
+
+/// The medians of reports of several seeds, and the value of each seed,
+/// so that no one seed's draws decide whether a promise holds.
+pub fn of_reports(texts: &[String]) -> Result<(Counts, BySeed), String> {
+    let mut found = BySeed::new();
+    let mut counts = Counts::default();
+    for text in texts {
+        let report: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let seed = report["seed"].as_u64().ok_or("a report without a seed")?;
+        let one = read(text)?;
+        for (cost, sizes) in one.costs {
+            for (n, metrics) in sizes {
+                for (metric, value) in metrics {
+                    let values = found.entry((cost.clone(), metric, n)).or_default();
+                    values.push((seed, value));
+                }
+            }
+        }
+        counts.declared = one.declared;
+    }
+    for ((cost, metric, n), values) in &mut found {
+        values.sort_by_key(|&(seed, _)| seed);
+        let value = median(values.iter().map(|&(_, v)| v).collect());
+        let sizes = counts.costs.entry(cost.clone()).or_default();
+        sizes.entry(*n).or_default().insert(metric.clone(), value);
+    }
+    Ok((counts, found))
 }
 
 /// The members and the crashed in the name of a median without stress, such
@@ -98,5 +126,21 @@ mod tests {
         assert_eq!(of(&CRASHES[1]), [(30, 12.0)].into());
         assert_eq!(of(&CRASHES[2]), [].into());
         assert!(read("{\"checks\":[]}").is_err());
+    }
+
+    #[test]
+    fn takes_the_median_of_the_seeds() {
+        let report = |seed: u64, value: u32| {
+            let metric = "300 members, 1 crash, calm: dropped by all, median";
+            format!(
+                "{{\"seed\":{seed},\"checks\":[{{\"scenario\":\"{SCENARIO}\",\"metric\":\"{metric}\",\"value\":{value}}}]}}"
+            )
+        };
+        let reports = [report(2, 20), report(1, 16), report(3, 17)];
+        let (counts, seeds) = of_reports(&reports).unwrap();
+        assert_eq!(counts.series(CRASHES[0].0, METRIC), [(300, 17.0)].into());
+        let key = (CRASHES[0].0.to_string(), METRIC.to_string(), 300);
+        assert_eq!(seeds[&key], [(1, 16.0), (2, 20.0), (3, 17.0)]);
+        assert_eq!(counts.declared.len(), CRASHES.len());
     }
 }

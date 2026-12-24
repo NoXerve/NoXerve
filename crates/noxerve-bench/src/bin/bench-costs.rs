@@ -84,8 +84,8 @@ fn check(
 
     let mut seeds = BySeed::new();
     if !runs.is_empty() {
-        seeds = seeds_in(runs)?;
-        let new = counted_in(runs)?;
+        let (new, of_seeds) = counted_in(runs)?;
+        seeds = of_seeds;
         if !write {
             faults.extend(drift(&counts, &new));
         }
@@ -151,29 +151,22 @@ fn check(
     Ok(faults)
 }
 
-/// The value of each seed in files of runs.
-fn seeds_in(files: &[PathBuf]) -> Result<BySeed, String> {
-    let texts: Vec<String> = files.iter().map(|p| read(p)).collect::<Result<_, _>>()?;
-    let runs: Vec<String> = texts
-        .into_iter()
-        .filter(|t| !t.contains("\"checks\""))
-        .collect();
-    by_seed(&runs)
-}
-
-/// The counts in files of runs, and in reports of `noxerve-sim`.
-fn counted_in(files: &[PathBuf]) -> Result<Counts, String> {
+/// The counts in files of runs, and in reports of `noxerve-sim`, each the
+/// median of its seeds, and the value of each seed.
+fn counted_in(files: &[PathBuf]) -> Result<(Counts, BySeed), String> {
     let texts: Vec<String> = files.iter().map(|p| read(p)).collect::<Result<_, _>>()?;
     let (reports, runs): (Vec<String>, Vec<String>) =
         texts.into_iter().partition(|t| t.contains("\"checks\""));
-    let mut counts = match runs.is_empty() {
-        true => Counts::default(),
-        false => Counts::of_runs(&runs)?,
+    let (mut counts, mut seeds) = match runs.is_empty() {
+        true => (Counts::default(), BySeed::new()),
+        false => (Counts::of_runs(&runs)?, by_seed(&runs)?),
     };
-    for report in reports {
-        counts.update(crashes::read(&report)?);
+    if !reports.is_empty() {
+        let (crashes, of_crashes) = crashes::of_reports(&reports)?;
+        counts.update(crashes);
+        seeds.extend(of_crashes);
     }
-    Ok(counts)
+    Ok((counts, seeds))
 }
 
 fn with_instructions(mut counts: Counts, counted: &Instructions) -> Counts {

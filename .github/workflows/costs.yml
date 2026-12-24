@@ -115,13 +115,21 @@ jobs:
         with:
           pattern: runs-*
           path: counted
+      # Five seeds, so that no one seed's draws decide whether a promise
+      # holds; the check takes their median.
       - name: Count the rounds after crashes
-        run: cargo run --release --locked -p noxerve-sim -- --members 1000 --only crashes --json counted/crashes.json
+        run: |
+          cargo build --release --locked -p noxerve-sim
+          for seed in 1 2 3 4 5; do
+            target/release/noxerve-sim --members 1000 --only crashes --seed "$seed" \
+              --json "counted/crashes-$seed.json" > /dev/null &
+          done
+          for job in $(jobs -p); do wait "$job"; done
       - name: Check
         run: |
           cargo build --release --locked -p noxerve-bench --bin bench-costs
           runs=()
-          for file in counted/*/runs.json counted/crashes.json; do runs+=(--runs "$file"); done
+          for file in counted/*/runs.json counted/crashes-*.json; do runs+=(--runs "$file"); done
           status=0
           target/release/bench-costs "${runs[@]}" --markdown costs.md || status=$?
           cat costs.md >> "$GITHUB_STEP_SUMMARY"

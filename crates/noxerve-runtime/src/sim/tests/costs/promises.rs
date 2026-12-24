@@ -23,8 +23,6 @@ const LOG: Bound = Grows("log n");
 /// Of what begins at three copies and doubles.
 const COPIES: Bound = Grows("log (n ÷ 3)");
 const LINEAR: Bound = Grows("n");
-/// Of news that gossip spreads.
-const GOSSIP: Bound = Grows("log n, in steps");
 
 const CRASH: &str = Loss::Crash.cost();
 const POWER: &str = Loss::Power.cost();
@@ -75,7 +73,7 @@ const PROMISES: &[Promise] = &[
     ("hold, acquire", "syncs at one worker", AtMost(1), "one sync makes one batch of votes durable", Some(SYNCS)),
     ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", Some(ANNOUNCED)),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
-    (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
+    (CRASH, "rounds/known", LOG, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     // Known: the hold may pass through several holders while the waiting
     // workers ask again and again, so a single run asks 10 to 88 frames at
@@ -88,7 +86,7 @@ const PROMISES: &[Promise] = &[
     // 3 at 300 workers grant out of order after a crash and hand the hold on
     // (1,490 and 894 announcements), as 7 of the 10 seeds at 30 do.
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
-    (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
+    (POWER, "rounds/known", LOG, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     // The same count after a power loss holds on these draws; when they
     // break it, it is a known excess again, as the one above.
@@ -100,7 +98,7 @@ const PROMISES: &[Promise] = &[
     ("blob, put of 4 KiB", "frames", AtMost(12), "each of three replicas is pinned, says so, asks once for the item and gets it", Some(ASKS)),
     ("blob, put of 1 MiB", "bytes", CONSTANT, "the same", None),
     (FORMS, "rumors", CONSTANT, "a worker announces its own record when it joins, and again only when what it says changes", Some(VIA)),
-    (FORMS, "rounds after whole", GOSSIP, "the last news of a member reaches every worker in about log n rounds", Some(VIA)),
+    (FORMS, "rounds after whole", LOG, "the last news of a member reaches every worker in about log n rounds", Some(VIA)),
     (FORMS, "bytes", Grows("n log n"), "every worker learns the record of each other, passed on about log n times", Some(VIA)),
     (EFFECT_KEPT, "frames", CONSTANT, "only the worker that wrote it looks after it", None),
     (IDLE, "frames", CONSTANT, "one probe, one answer and half a digest in a round", None),
