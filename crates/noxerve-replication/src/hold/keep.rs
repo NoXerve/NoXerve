@@ -100,7 +100,13 @@ impl HoldCandidate {
         let again = match &mut self.state {
             State::PreVote { round } => {
                 round.waits.remove(&voter);
-                known && round.answered(voter)
+                // The answer went with the pre-vote: the one sent again
+                // answers anew, or finds no way and counts the voter out.
+                let again = known && round.answered(voter);
+                if again {
+                    round.yes.remove(&voter);
+                }
+                again
             }
             State::Grant { round, .. } => {
                 round.waits.remove(&voter);

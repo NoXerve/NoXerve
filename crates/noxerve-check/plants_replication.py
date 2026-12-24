@@ -75,15 +75,15 @@ PLANTS = {
         ),
         (
             HOLD,
-            "(rank < self.rank || round.named_at.values().any(|&n| n == from))",
-            f"(rank < self.rank || (!{on('ignores-the-voters-order')} && round.named_at.values().any(|&n| n == from)))",
+            "|| round.named_at.values().any(|&n| n == from))",
+            f"|| (!{on('ignores-the-voters-order')} && round.named_at.values().any(|&n| n == from)))",
         ),
     ],
     "sends-no-pre-vote-again-on-a-close": [
         (
             KEEP,
-            "known && round.answered(voter)\n",
-            f"known && round.answered(voter) && !{on('sends-no-pre-vote-again-on-a-close')}\n",
+            "let again = known && round.answered(voter);",
+            f"let again = known && round.answered(voter) && !{on('sends-no-pre-vote-again-on-a-close')};",
         )
     ],
     "never-yield": [

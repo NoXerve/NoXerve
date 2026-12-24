@@ -1243,7 +1243,8 @@ pub struct HoldCandidate {
     /// a newer one, which the voter may keep, goes to it, and the pre-vote
     /// there ends ([`release_past_stays`](Self::release_past_stays)).
     stays: BTreeMap<WorkerId, Stamp>,
-    /// The newest epoch handed to this member by a take-over, until it
+    /// The newest epoch handed to this member by a take-over with a valid
+    /// certificate, which a quorum voted for, until it
     /// holds that epoch or a newer one, or a release of it goes out: a
     /// voter may take that handover at any moment, also one where a
     /// pre-vote of this member is to stay, and keep it for this member
@@ -2583,13 +2584,17 @@ impl HoldCandidate {
                 let behind = self.version < version;
                 let reading = matches!(self.state, State::PreVote { .. });
                 self.highest = self.highest.max(token);
-                self.given = self.given.max(Some(token));
                 if let Some(c) = certificate
                     && c.token == token
                     && c.holder == self.lifetime()
                     && self.let_go.is_none_or(|g| token > g)
                     && self.certified(&c)
                 {
+                    // Voters voted to hand this epoch to this member: one
+                    // may keep it for it anywhere. A take-over without a
+                    // certificate hands nothing, as a member that tells
+                    // that no handover comes sends its own epoch.
+                    self.given = self.given.max(Some(token));
                     // An attempt that is reading the voters may have begun
                     // after a newer epoch was granted, which the handover
                     // does not show: it is taken once the read shows none.
