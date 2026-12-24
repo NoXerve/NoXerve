@@ -317,6 +317,7 @@ fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
                 q(1),
                 f(tag(1, 2, 30)),
                 q(1),
+                p(1, tag(1, 4, 30)),
                 f(tag(1, 4, 30)),
                 q(1),
             ],
