@@ -294,11 +294,19 @@ fn an_attempt_goes_on_with_the_voters_it_is_told() {
 /// none is left, by the count a voter uses to drop its pin: its program is
 /// told that it cannot get the hold (rule 7). Unless the refusers place
 /// over a newcomer it has not heard of: it learns of the newcomer from
-/// them, places again, and is not told.
+/// them, places again, and is not told. And once told, if it learns of
+/// such a newcomer later, by another way, the set it was told of is no
+/// longer the one it places: it says so no more.
 #[test]
 fn a_worker_outside_a_dead_first_set_is_told() {
     for seed in seeds().0 {
-        for (refusers, newcomer) in [(1, false), (2, false), (2, true)] {
+        let cases = [
+            (1, false, false),
+            (2, false, false),
+            (2, true, false),
+            (2, false, true),
+        ];
+        for (refusers, newcomer, later) in cases {
             let world = World::new(seed);
             let group = Group::new(seed, &world);
             world.run(async move {
@@ -317,7 +325,7 @@ fn a_worker_outside_a_dead_first_set_is_told() {
                 let hold = |m| group.worker(m).unwrap().hold("lead").unwrap();
                 // What the refusers place: in one case, over a newcomer this
                 // worker has not heard of, that ranks among the first three.
-                let newcomer = newcomer.then(|| {
+                let newcomer = (newcomer || later).then(|| {
                     let ranked = |w: WorkerId| {
                         let mut base: BTreeSet<WorkerId> =
                             one.view().members().iter().copied().collect();
@@ -335,6 +343,10 @@ fn a_worker_outside_a_dead_first_set_is_told() {
                     let w = (5..).map(key).find(|&w| ranked(w) != placed).unwrap();
                     (w, ranked(w))
                 });
+                let (newcomer, met) = match later {
+                    true => (None, newcomer),
+                    false => (newcomer, None),
+                };
                 let placing = newcomer
                     .as_ref()
                     .map(|(_, p)| p.clone())
@@ -378,6 +390,12 @@ fn a_worker_outside_a_dead_first_set_is_told() {
                 } else if refusers == 2 {
                     assert_eq!(got, Err(HoldError::FirstSets), "seed {seed}");
                     assert_eq!(told, Some(placed), "seed {seed}");
+                    if let Some((w, _)) = met {
+                        let mesh = group.worker(outside).unwrap().mesh().clone();
+                        mesh.state.learn(&mesh, &[w]);
+                        let cleared = || hold(outside).first_sets().is_none();
+                        group.until("the dead set is told no more", cleared).await;
+                    }
                 } else {
                     assert!(got.is_ok(), "seed {seed}: {got:?}");
                     assert_eq!(told, None, "seed {seed}");
