@@ -23,7 +23,7 @@ Above the six layers run services. NoXerve treats every service alike: one that 
 
 | | Layer | Enforced by |
 |---|---|---|
-| G1 | 6. Service interface | The WIT user world `service-worker`, which has no interface that takes or returns a node; the SDK, which has no type for one (compile-fail test `name_a_node`) |
+| G1 | 6. Service interface | The WIT user world `service-worker`, none of whose functions takes or returns a worker or a node, but for a fixed list of read-only ones, such as this worker's id and its view (`the_user_world_names_no_worker`); the SDK, which has no call to a named worker and no placement query (compile-fail tests `call_a_worker` and `place_a_key`) |
 | G2 | 3. Placement | Not yet enforced: starting workers by placement is planned. The ranking of nodes it will use keeps only eligible ones (`place_on_respects_needs`) |
 | G3 | 5. Calls | `balancing_chooses_the_worker_never_the_number_of_runs`; the SDK's compile-fail tests `retry_once` and `hedge_once` |
 | G4 | 5. Calls | The tests of the `calls` state machine `a_call_that_waits_ends_at_its_deadline` and `a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline`; the SDK's compile-fail tests `call_without_deadline` and `broadcast_without_deadline`; for a hosted component's calls, the host tests `a_component_call_ends_by_the_deadline_the_component_gives` and `a_long_deadline_is_not_cut_at_the_hosts_own`. Not yet for callable invocations and `dynamic` calls, which the host ends by its own deadline of 10 seconds ([sdk.md](sdk.md#planned)) |
@@ -55,7 +55,7 @@ So that it stays general purpose, NoXerve never:
 | N3 | **Sets policy.** It enforces the policies that programs and hosts declare, such as admission, grants and trust sets, and chooses none. | `WorkerBuilder`, whose `start` fails without the program's admission decision |
 | N4 | **Has a center.** No leader, coordinator, daemon or command of its own. | [What NoXerve does not build](decisions.md#what-noxerve-does-not-build): a daemon, a command, or any process of its own; a central coordinator |
 | N5 | **Orders or decides anything by a clock.** Order comes from counters; the pacer's ticks only pace each worker's own loop. | [What NoXerve does not build](decisions.md#what-noxerve-does-not-build): rules decided by time; the [time lint](decisions.md#the-time-lint). Not yet enforced: loops that repeat on ticks whether or not anything changed, and waits that end after a fixed time ([rhythms](#rhythms)) |
-| N6 | **Shows placement to a service.** | G1 |
+| N6 | **Shows placement to a service,** or lets it choose a worker. No function of the user world takes a worker, and none says which workers placement gives a key. | G1 |
 | N7 | **Grows the features of a service,** such as an SQL engine or a user interface. Those are libraries, or services above layer 6. | Review, against question 1 of the [decision checklist](decisions.md#the-decision-checklist) |
 
 ### What a service never does
@@ -76,7 +76,7 @@ A service never:
 - **Declaration.** Everything the service's `manifest.toml` declares ([packages.md](packages.md)): its exported and imported interfaces; its state and holds, and the kind of each part (for example `map`, `register`, `hold`); the law of each function (`[laws]`); its needs (`[needs]`: the features and amounts a node must offer); its scale bounds and the copies each key keeps (`[workers] min`, `max` and `replicas`), or `placement = "per-node"` for what cannot be distributed; its storage spaces, capabilities and access lists.
 - **Eligible node.** A node whose stated profile meets the service's `[needs]`.
 - **Placement.** Which worker serves each call; on which nodes workers and copies of state live; how many workers run; and when each starts, stops or moves.
-- **Placement transparency.** No interface lets the service name a node, an address, a number of workers per node or a moment to act; and the service gives the same results under every placement, except that a call may fail by its deadline.
+- **Placement transparency.** No interface lets the service name a node, a worker, an address, a number of workers per node or a moment to act; and the service gives the same results under every placement, except that a call may fail by its deadline.
 - **Deadline.** The time by which a call returns a result or fails. A call that fails may or may not have taken effect.
 - **Law.** An equation that an operation satisfies for all inputs: associative, commutative, idempotent, has an identity, read-only. A service declares the laws of its functions, combiners and state.
 - **Available.** Every call from a client that can reach an eligible worker of the service is answered within its deadline.
@@ -116,7 +116,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 
 | | Guarantee |
 |---|---|
-| G1 | No interface lets the service name a node, an address, a number of workers per node or a moment to act. |
+| G1 | No interface lets the service name a node, a worker, an address, a number of workers per node or a moment to act. The runtime library picks the worker that runs each call and takes each hold. A service may read its own worker's id and its view, for logs and status, but no call takes them. |
 | G2 | A worker runs only on an eligible node. |
 | G3 | A call not declared idempotent is never sent to a second worker, unless its function names an effect key (G12). |
 | G4 | No call waits past its deadline: it returns a result or fails by then. |

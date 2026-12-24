@@ -349,6 +349,21 @@ def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
             assert taken.token > hold.token
 
 
+def test_a_client_hands_the_hold_on(group):
+    """A client that hands the hold on names no worker: the runtime library
+    hands it to the next worker of its succession order. The client has it
+    no more, and whoever has it next has a newer epoch."""
+    w1 = group["workers"]["w1"]["socket"]
+    w2 = group["workers"]["w2"]["socket"]
+    with Client.connect_unix(w1) as a, Client.connect_unix(w2) as b:
+        hold = a.hold(HOLD)
+        hold.handover()
+        assert not hold.held(refresh=False)
+        assert not hold.held()
+        with b.hold(HOLD) as taken:
+            assert taken.token > hold.token
+
+
 def test_asyncio(group):
     """The asyncio variant: a call, then the hold held, watched and released."""
     import asyncio

@@ -771,14 +771,16 @@ class Hold:
         _, answer = self._client._hold_op(self.name, "release")
         return answer == "done"
 
-    def handover(self, worker: int) -> None:
-        """Stops acting and hands the hold over to worker `worker` of the same
-        service, which takes it at once, for the client waiting there if any.
+    def handover(self) -> None:
+        """Stops acting and hands the hold over to the worker the runtime
+        library places next for it, which takes it at once, for the client
+        waiting there if any; with no other worker known, releases it. The
+        client does not choose the worker.
         Raises :class:`~noxerve.errors.NotHeld` if this client no longer held it."""
         if self._ended:
             raise NotHeld(f"this client no longer holds {self.name}")
         self._ended = True
-        _, answer = self._client._hold_op(self.name, {"handover": {"to": int(worker)}})
+        _, answer = self._client._hold_op(self.name, "handover")
         if answer != "done":
             raise NotHeld(f"this client no longer held {self.name}")
 

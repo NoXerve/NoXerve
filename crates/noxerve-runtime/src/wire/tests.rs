@@ -440,7 +440,7 @@ fn frames_round_trip() {
     round_trip(Frame::LocalHold(LocalHold {
         id: 2,
         name: "leader".into(),
-        op: LocalHoldOp::Handover { to: 7 },
+        op: LocalHoldOp::Handover,
     }));
     round_trip(Frame::LocalHoldReply(LocalHoldReply {
         id: 1,

@@ -1325,11 +1325,9 @@ pub enum LocalHoldOp {
     Confirm,
     /// "I have stopped acting; release it."
     Release,
-    /// "I have stopped acting; hand it over to worker `to`."
-    Handover {
-        /// The worker of the same service that takes the hold.
-        to: WorkerId,
-    },
+    /// "I have stopped acting; hand it over to the worker the runtime
+    /// library places next for it, or release it if none is known."
+    Handover,
     /// "Who holds it?"
     Holder,
     /// "Send me its news on this connection."

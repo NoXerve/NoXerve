@@ -13,7 +13,7 @@ fn at(file: &str, line: u32, name: &str) -> Option<Entry> {
     })
 }
 
-/// The stack of a `peer.call`, innermost first.
+/// The stack of a call to another worker, innermost first.
 fn call() -> Stack {
     vec![
         at("wire.rs", 1567, "encode"),
