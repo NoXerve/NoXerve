@@ -41,7 +41,7 @@ use crate::worker::{Admit, Decision, Founder, Founding, JoinError, WorkerError};
 
 mod gate;
 mod replayed;
-pub(crate) use gate::{Gate, other_version};
+pub(crate) use gate::{Gate, UNKNOWN_ASK, other_version};
 use replayed::Replayed;
 
 /// The frames that may wait for one worker that asked before its link is

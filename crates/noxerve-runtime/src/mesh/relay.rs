@@ -701,21 +701,6 @@ impl Mesh {
             .is_some_and(|all| all == "1")
     }
 
-    /// The members this worker holds an open direct link to, pooled or not.
-    fn direct_links(&self) -> BTreeSet<WorkerId> {
-        let open = |l: &&Arc<Link>| !l.relayed && !l.is_closed() && l.is_member();
-        let mut held: BTreeSet<WorkerId> = (self.pool.lock().expect("pool lock").values())
-            .filter(open)
-            .map(|l| l.worker)
-            .collect();
-        held.extend(
-            (self.links.lock().expect("links lock").values())
-                .filter(open)
-                .map(|l| l.worker),
-        );
-        held
-    }
-
     /// The direct link to `relay`, to pass a stream through it: `None` if
     /// the deadline passed. A member that cannot be reached is unlinked,
     /// also one whose dial the deadline cut: in all that time it opened no
@@ -738,20 +723,6 @@ impl Mesh {
                 None
             }
         }
-    }
-
-    /// An open direct link to worker `id`, pooled or not: never a relayed
-    /// one, and no dial.
-    fn held_link(&self, id: WorkerId) -> Option<Arc<Link>> {
-        let open = |l: &Arc<Link>| l.worker == id && !l.relayed && !l.is_closed();
-        if let Some(link) = self.pool.lock().expect("pool lock").open(id)
-            && open(&link)
-        {
-            return Some(link);
-        }
-        (self.links.lock().expect("links lock").values())
-            .find(|l| open(l) && l.is_member())
-            .cloned()
     }
 
     /// A direct link to worker `id`: one that is open, or a new one, never

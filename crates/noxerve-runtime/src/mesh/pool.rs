@@ -5,8 +5,10 @@
 //! it replaced stays open, and may serve again once the newer one closes,
 //! but only on proof that it carries frames both ways: an echo asked on it
 //! after the close, and answered. A link opened to ask one question, to
-//! join or to watch a start, never serves. The serving links, the link
-//! each replaced and the echoes asked change together, under one lock.
+//! join or to watch a start, never serves. The serving links, the links
+//! they replaced and the echoes asked change together, under one lock, and
+//! the pool alone says which link may carry frames for a worker
+//! ([`Pool::may_serve`]).
 
 use std::ops::Deref;
 use std::sync::Weak;
@@ -24,6 +26,10 @@ pub(crate) struct Pool {
     /// the echo's id.
     echoing: BTreeMap<WorkerId, (Weak<Link>, u64)>,
     echoes: u64,
+    /// The open links that a newer one replaced, by link id, of any start
+    /// and whether or not asked to echo: none carries frames for its worker
+    /// until it serves again.
+    displaced: BTreeSet<u64>,
 }
 
 /// The serving links, to read.
@@ -51,7 +57,11 @@ impl Pool {
             return None;
         }
         self.echoing.remove(&worker);
+        self.displaced.remove(&link.id);
         let old = self.serving.insert(worker, link.clone());
+        if let Some(old) = old.as_ref().filter(|o| !o.is_closed()) {
+            self.displaced.insert(old.id);
+        }
         let same = old.as_ref().filter(|o| {
             !Arc::ptr_eq(o, link) && !o.is_closed() && o.incarnation() == link.incarnation()
         });
@@ -74,6 +84,7 @@ impl Pool {
     /// that link and the echo's id.
     pub(super) fn closed(&mut self, link: &Arc<Link>) -> Option<(Arc<Link>, u64)> {
         let worker = link.worker;
+        self.displaced.remove(&link.id);
         if self.replaced.get(&worker).is_some_and(|r| is(r, link)) {
             self.replaced.remove(&worker);
         }
@@ -110,14 +121,19 @@ impl Pool {
         if link.is_closed() || self.serving.contains_key(&worker) {
             return false;
         }
+        self.displaced.remove(&link.id);
         self.serving.insert(worker, link.clone());
         true
     }
 
     /// Forgets every link of `worker` that `of` holds, serving or not.
     pub(super) fn forget(&mut self, worker: WorkerId, of: impl Fn(&Link) -> bool) {
-        if self.serving.get(&worker).is_some_and(|l| of(l)) {
-            self.serving.remove(&worker);
+        if self.serving.get(&worker).is_some_and(|l| of(l))
+            && let Some(link) = self.serving.remove(&worker)
+            && !link.is_closed()
+        {
+            // Until its close, as one replaced.
+            self.displaced.insert(link.id);
         }
         if self
             .replaced
@@ -142,6 +158,16 @@ impl Pool {
         for worker in dropped {
             self.forget(worker, |_| true);
         }
+    }
+
+    /// Whether `link`, open or not, may carry frames for its worker: the
+    /// one that serves it, or one that no link replaced and that was not
+    /// opened to ask a question. Whoever picks a link for a worker from
+    /// all the links asks here.
+    pub(super) fn may_serve(&self, link: &Arc<Link>) -> bool {
+        let serving = self.serving.get(&link.worker);
+        serving.is_some_and(|l| Arc::ptr_eq(l, link))
+            || (link.is_member() && link.asks().is_none() && !self.displaced.contains(&link.id))
     }
 
     /// The serving link of `worker`, if it is open.
@@ -197,12 +223,45 @@ impl Mesh {
             message: match asks {
                 Asks::Join => "this link was not opened to ask to join",
                 Asks::Watch => "this link was not opened to watch a start",
+                Asks::Unknown => "this link was not opened to ask it",
             }
             .into(),
             incarnation: None,
         };
         let _ = link.post(&Frame::Refused(refused));
         true
+    }
+
+    /// The members this worker holds an open direct link to that may serve
+    /// them, pooled or not ([`Pool::may_serve`]).
+    pub(super) fn direct_links(&self) -> BTreeSet<WorkerId> {
+        let open = |l: &&Arc<Link>| !l.relayed && !l.is_closed();
+        let links: Vec<Arc<Link>> = {
+            let links = self.links.lock().expect("links lock");
+            links.values().filter(open).cloned().collect()
+        };
+        let pool = self.pool.lock().expect("pool lock");
+        let pooled = pool.values().filter(|l| open(l) && l.is_member());
+        let held = links.iter().filter(|l| pool.may_serve(l));
+        pooled.chain(held).map(|l| l.worker).collect()
+    }
+
+    /// An open direct link to worker `id` that may serve it, the pooled one
+    /// first: never a relayed one, one opened to ask a question or one that
+    /// a newer link replaced, and no dial.
+    pub(super) fn held_link(&self, id: WorkerId) -> Option<Arc<Link>> {
+        let open = |l: &Arc<Link>| l.worker == id && !l.relayed && !l.is_closed();
+        if let Some(link) = self.pool.lock().expect("pool lock").open(id)
+            && open(&link)
+        {
+            return Some(link);
+        }
+        let links: Vec<Arc<Link>> = {
+            let links = self.links.lock().expect("links lock");
+            links.values().filter(|l| open(l)).cloned().collect()
+        };
+        let pool = self.pool.lock().expect("pool lock");
+        links.into_iter().find(|l| pool.may_serve(l))
     }
 
     /// The peer answered echo `id` on `link`.

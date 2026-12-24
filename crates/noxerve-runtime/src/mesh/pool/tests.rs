@@ -76,6 +76,43 @@ fn start_gone(id: u64, worker: WorkerId) -> Frame {
     })
 }
 
+/// Gives `mesh` a view of its own, with no member yet.
+fn viewing(mesh: &Arc<Mesh>) {
+    let membership = Membership::new(
+        mesh.me,
+        "quic://127.0.0.1:1".to_string(),
+        mesh.meta(),
+        MembershipConfig::default(),
+        NodeDraws::new(mesh.draw_key.clone(), mesh.me, mesh.incarnation),
+    );
+    let mut machine = ViewMachine::new(membership, Some(Vec::new()));
+    machine.step(view::Input::Join(Vec::new()), &mut Vec::new());
+    mesh.core.lock().unwrap().view = Some(machine);
+}
+
+/// Tells `mesh`'s view that `worker`, whose start is `start`, is `status`.
+fn tell(mesh: &Arc<Mesh>, worker: WorkerId, start: u64, status: noxerve_membership::Status) {
+    use noxerve_membership::{Message, Update};
+    let meta = [(wire::META_START.to_string(), start.to_string())];
+    let news = Update {
+        id: worker,
+        incarnation: 3,
+        status,
+        addr: "quic://127.0.0.1:9".into(),
+        meta: meta.into(),
+        accuser: None,
+    };
+    let message = Message::Gossip {
+        heartbeat: 0,
+        gossip: vec![news],
+    };
+    mesh.step_view(view::Input::Receive {
+        from: worker,
+        link: 0,
+        message,
+    });
+}
+
 fn has(fed: &Fed, id: u64) -> bool {
     let sent = fed.sent.lock().unwrap();
     sent.iter()
@@ -216,20 +253,39 @@ async fn a_link_that_has_closed_never_serves_again() {
     drop(old_tx);
     until("the old link closes", || link_closed(&mesh, first)).await;
     assert_eq!(serving(&mesh, worker), None);
-    // Its close, replayed step by step in the order `closed()` takes them,
-    // with the new link's close in between: it is shut as its close
-    // begins, and leaves the pool after.
+    // Its close, through `closed()` while the pool is held: the link is
+    // shut before its close reaches the pool, so the pool takes it no more,
+    // and the new link's close asks it nothing.
     let (first, old, _old_tx) = served(&mesh, peer).await;
     let (second, _new, new_tx) = served(&mesh, peer).await;
     let link = mesh.links.lock().unwrap()[&first].clone();
-    mesh.links.lock().unwrap().remove(&first);
-    link.shut();
+    let mut pool = mesh.pool.lock().unwrap();
+    let closing = {
+        let (mesh, link) = (mesh.clone(), link.clone());
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let _entered = runtime.enter();
+            mesh.closed(&link);
+        })
+    };
+    for _ in 0..200 {
+        if link.is_closed() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        link.is_closed(),
+        "the link is shut before its close reaches the pool"
+    );
+    assert!(pool.serve(&link).is_none());
+    assert_eq!(pool.get(&worker).map(|l| l.id), Some(second));
+    drop(pool);
+    closing.join().unwrap();
     drop(new_tx);
     until("the new link closes", || link_closed(&mesh, second)).await;
     assert_eq!(serving(&mesh, worker), None);
     assert!(asked(&old).is_empty());
-    mesh.unpool(&link);
-    assert_eq!(serving(&mesh, worker), None);
     // Both close at once, many times.
     for _ in 0..20 {
         let (first, _old, old_tx) = served(&mesh, peer).await;
@@ -296,44 +352,109 @@ async fn a_gone_start_ends_its_own_links_only() {
         links.values().filter(|l| l.is_admitted()).count() == 2
     })
     .await;
-    let membership = Membership::new(
-        mesh.me,
-        "quic://127.0.0.1:1".to_string(),
-        mesh.meta(),
-        MembershipConfig::default(),
-        NodeDraws::new(mesh.draw_key.clone(), mesh.me, mesh.incarnation),
-    );
-    let mut machine = ViewMachine::new(membership, Some(Vec::new()));
-    machine.step(view::Input::Join(Vec::new()), &mut Vec::new());
-    mesh.core.lock().unwrap().view = Some(machine);
-    let tell = |status| {
-        use noxerve_membership::{Message, Update};
-        let meta = [(wire::META_START.to_string(), (8u64 << 32).to_string())];
-        let news = Update {
-            id: worker,
-            incarnation: 3,
-            status,
-            addr: "quic://127.0.0.1:9".into(),
-            meta: meta.into(),
-            accuser: None,
-        };
-        let message = Message::Gossip {
-            heartbeat: 0,
-            gossip: vec![news],
-        };
-        mesh.step_view(view::Input::Receive {
-            from: worker,
-            link: 0,
-            message,
-        });
-    };
-    tell(noxerve_membership::Status::Alive);
-    tell(noxerve_membership::Status::Dead);
+    viewing(&mesh);
+    tell(&mesh, worker, 8 << 32, noxerve_membership::Status::Alive);
+    tell(&mesh, worker, 8 << 32, noxerve_membership::Status::Dead);
     until("the gone start's link is cut", || {
         gone.closed.load(Ordering::Relaxed)
     })
     .await;
     // The later start's link carries an echo after the cut.
     round_trip(&later, &later_tx, 1).await;
+    mesh.leave().await;
+}
+
+/// While a replaced link is asked to echo, nothing serves the worker, and a
+/// frame for it takes no other link of the worker's: not the replaced one,
+/// nor one replaced before it. Once it echoes, frames take it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_takes_no_replaced_link_while_its_echo_is_out() {
+    let (mesh, _jobs, peer, worker) = member();
+    let (_, first, _first_tx) = served(&mesh, peer).await;
+    let (_, old, old_tx) = served(&mesh, peer).await;
+    let (_, _new, new_tx) = served(&mesh, peer).await;
+    drop(new_tx);
+    until("the old link is asked to echo", || !asked(&old).is_empty()).await;
+    assert!(mesh.held_link(worker).is_none());
+    assert!(!mesh.direct_links().contains(&worker));
+    if let Ok(link) = mesh.member_link(worker).await {
+        let _ = link.post(&start_gone(99, worker));
+    }
+    round_trip(&old, &old_tx, 70).await;
+    assert!(!has(&old, 99), "the frame went to the replaced link");
+    assert!(!has(&first, 99), "the frame went to the first link");
+    old_tx.send(echo(Frame::Echoed, asked(&old)[0])).unwrap();
+    until("the old link serves again", || {
+        serving(&mesh, worker).is_some()
+    })
+    .await;
+    let link = mesh.member_link(worker).await.unwrap();
+    link.post(&start_gone(100, worker)).unwrap();
+    until("the old link has it", || has(&old, 100)).await;
+    mesh.leave().await;
+}
+
+/// A relay passes a stream on over a link that may serve the end, never
+/// over one that the end opened to ask a question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_passes_no_stream_on_over_a_link_opened_to_ask() {
+    let (mesh, _jobs, from, opener) = member();
+    let to = PeerKey::generate().unwrap().peer_id();
+    let (_, fed, tx) = served(&mesh, from).await;
+    let (asker, _asker_tx) = link_asking(&mesh, to, 1, Some(wire::Asks::Watch));
+    until("the asker is admitted", || {
+        let links = mesh.links.lock().unwrap();
+        links
+            .values()
+            .any(|l| l.asks().is_some() && l.is_admitted())
+    })
+    .await;
+    viewing(&mesh);
+    for worker in [opener, worker_id(&to)] {
+        tell(&mesh, worker, 1, noxerve_membership::Status::Alive);
+    }
+    let open = wire::RelayOpen {
+        stream: 1,
+        to: to.as_bytes().to_vec(),
+        from: from.as_bytes().to_vec(),
+        hops: 1,
+        deadline_ms: 300,
+    };
+    tx.send(wire::encode(&Frame::RelayOpen(open)).unwrap())
+        .unwrap();
+    let sent = |fed: &Fed, open: bool| {
+        let sent = fed.sent.lock().unwrap();
+        sent.iter().any(|f| match f {
+            Frame::RelayOpen(_) => open,
+            Frame::RelayRefused(r) => !open && r.stream == 1,
+            _ => false,
+        })
+    };
+    until("the stream is refused or passed on", || {
+        sent(&fed, false) || sent(&asker, true)
+    })
+    .await;
+    assert!(
+        !sent(&asker, true),
+        "the stream went on over the asking link"
+    );
+    mesh.leave().await;
+}
+
+/// A hello that asks a question of a later version is read, and refused
+/// with the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_that_asks_an_unknown_question_is_refused_with_why() {
+    let (mesh, _jobs, peer, worker) = member();
+    let (fed, _tx) = link_asking(&mesh, peer, 1, Some(wire::Asks::Unknown));
+    until("the hello is refused", || {
+        let sent = fed.sent.lock().unwrap();
+        sent.iter().any(|f| {
+            matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Denied
+                && r.message == crate::joining::UNKNOWN_ASK)
+        })
+    })
+    .await;
+    assert_eq!(serving(&mesh, worker), None);
     mesh.leave().await;
 }

@@ -56,6 +56,10 @@ pub enum Asks {
     Join,
     /// To hear once a start leaves: `watch-start`.
     Watch,
+    /// A question that this version does not know, from a later one: read
+    /// so that the hello is refused with a reason, and never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Hello {
