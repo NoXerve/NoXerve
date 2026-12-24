@@ -76,6 +76,7 @@ impl Mesh {
     /// Answers an invocation that arrived on `link`: runs the callable, or
     /// passes the invocation on to the peer this worker has it from.
     pub(super) fn invoked(self: &Arc<Self>, link: &Arc<Link>, invoke: Invoke) {
+        link.drain.owe();
         let handles = match link.resolve_all(&invoke.callables) {
             Ok(h) => h,
             Err(f) => return link.reply(invoke.id, Err(f)),
@@ -94,7 +95,7 @@ impl Mesh {
             )),
         };
         let mesh = self.clone();
-        let link = link.clone();
+        let owed = super::post::Owed::new(link, invoke.id);
         self.driver.spawn(async move {
             let waits = Duration::from_millis(invoke.deadline_ms);
             let deadline = mesh.driver.deadline(waits);
@@ -112,7 +113,7 @@ impl Mesh {
                 }
             };
             drop(root);
-            link.reply(invoke.id, answer);
+            owed.answer(answer);
         });
     }
 }
