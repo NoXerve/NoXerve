@@ -1,7 +1,7 @@
 //! Listed paths: a worker that can link to none of the members its
 //! destination lists still reaches it through one it links to.
 
-use super::tests::{Member, all_see, keys, pooled, start, until, whoami};
+use super::tests::{Member, all_see, hears, keys, pooled, start, until, whoami};
 use super::*;
 
 /// S links only to X; T links only to V1, V2 and V3, which it lists, and
@@ -32,7 +32,8 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
     };
     // S joins once X knows what T lists, and learns it with the list X
     // sends it.
-    until("x knows the three members t lists", async || knows(&x)).await;
+    // T's list comes to X with membership's news, quietly.
+    hears(&x.worker, || knows(&x)).await;
     let s = start(ks, Some(&x.worker)).await;
     all_see(&[&s, &x, &v1, &v2, &v3, &t]).await;
     assert!(knows(&s), "s does not know the three members t lists");
@@ -87,7 +88,8 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
         via.sort_unstable();
         via == listed
     };
-    until("x knows the three members t lists", async || knows(&x)).await;
+    // T's list comes to X with membership's news, quietly.
+    hears(&x.worker, || knows(&x)).await;
     let s = start(ks, Some(&x.worker)).await;
     all_see(&[&s, &x, &v1, &v2, &v3, &t]).await;
     assert!(knows(&s), "s does not know the three members t lists");

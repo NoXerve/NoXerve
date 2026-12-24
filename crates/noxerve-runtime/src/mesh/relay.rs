@@ -1601,6 +1601,17 @@ mod tests {
         Member { worker, counts }
     }
 
+    /// Waits until `done`: it looks again at each tick of `worker`'s
+    /// pacer, as membership's news comes in, also news that tells the
+    /// program nothing, such as the members another lists. No count of
+    /// time ends the wait.
+    pub(super) async fn hears(worker: &Worker, mut done: impl FnMut() -> bool) {
+        let driver = worker.mesh().driver.clone();
+        while !done() {
+            assert!(driver.ticks(1).await, "the worker left");
+        }
+    }
+
     /// Waits until the number of workers in `worker`'s view passes
     /// `enough`: it looks again at each view the worker announces.
     async fn sees(worker: &Worker, enough: impl Fn(usize) -> bool) {
