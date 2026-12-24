@@ -21,7 +21,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) works and is tested on Linux, macOS and Windows. NoXerve's logic is built and tested, but still as a Rust library that each worker process carries; moving it into the WebAssembly library that each node loads once is in progress, and zero time and no planned downtime are not finished. What is built and what is next is in [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) works and is tested on Linux, macOS and Windows. NoXerve's logic is built and tested, but still as a Rust library that each worker process carries; moving it into the WebAssembly library that every worker links is in progress, and zero time and no planned downtime are not finished. What is built and what is next is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -203,7 +203,7 @@ docs/                     design documentation
 
 Requires Rust 1.97 or later. The programs below are examples, not tools for running services: a service manager such as NoxSystem does that.
 
-The examples run on NoXerve's logic as it is built today, a Rust library (`noxerve-runtime`) that each worker process carries. `hello` and `host-wasm` show services as they are meant to be written, as WebAssembly components; `pair`, `hold`, `local` and `challenges` drive the Rust library directly to test its mechanisms, and are not a way to write a service. The move to one WebAssembly library per node is staged in [docs/roadmap.md](docs/roadmap.md#the-move-to-the-webassembly-library).
+The examples run on NoXerve's logic as it is built today, a Rust library (`noxerve-runtime`) that each worker process carries. `hello` and `host-wasm` show services as they are meant to be written, as WebAssembly components; `pair`, `hold`, `local` and `challenges` drive the Rust library directly to test its mechanisms, and are not a way to write a service. The move to the WebAssembly library is staged in [docs/roadmap.md](docs/roadmap.md#the-move-to-the-webassembly-library).
 
 ```sh
 cargo test --workspace                       # every test, the examples' end-to-end tests included

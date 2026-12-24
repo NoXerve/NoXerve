@@ -62,7 +62,7 @@ Turning these traits into the host interface is step 3 of the move ([roadmap.md]
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: today QUIC, Unix sockets and shared memory, and later TCP, Bluetooth Low Energy, serial lines or LoRa. NoXerve uses the drivers its host gives it, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Workers in one process reach each other through their own NoXerve and the host, with no link. Two processes on one node, such as two programs, or two of the processes into which a host groups its workers ([security.md](security.md#process-groupings-the-hosts-policy)), talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between. In today's code, where every worker is its own process, workers on one node use these links too.
+Every transport is an optional **link driver**: today QUIC, Unix sockets and shared memory, and later TCP, Bluetooth Low Energy, serial lines or LoRa. NoXerve uses the drivers its host gives it, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Workers in one process reach each other through their own NoXerve and the host, with no link. Two processes on one node, such as two programs, or two of the processes into which a host groups its workers ([security.md](security.md#process-groupings-the-programs-policy)), talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between. In today's code, where every worker is its own process, workers on one node use these links too.
 
 A driver declares what it provides:
 
@@ -239,8 +239,8 @@ The shared-memory link is clearly the fastest. Its median round trip is 7 to 20 
 
 NoXerve is designed not to assume:
 
-- **filesystem paths.** Services see fixed folders (`/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>`), and the host decides where the node's tree lives on the operating system. See [packages.md](packages.md#storage-fixed-places-not-arbitrary-paths).
-- **threads or processes inside WebAssembly.** NoXerve is a library, never a process, and inside it work is tasks that the host runs. The host decides how many processes and threads run its workers; NoXerve starts no processes itself; starting workers is the job of a service manager, through its host ([architecture.md](architecture.md#starting-services-the-service-managers-job)), and a process only ever starts through the kernel-mode `process` and `exec` capabilities (planned).
+- **filesystem paths.** Services see fixed folders (`/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>`), and the host maps the node's tree to the operating system's own directories. See [packages.md](packages.md#storage-fixed-places-not-arbitrary-paths).
+- **threads or processes inside WebAssembly.** NoXerve is a library, never a process, and inside it work is tasks that the host runs. The program decides how many processes and threads run its workers; NoXerve starts no processes itself; starting workers is the job of a service manager, through its host ([architecture.md](architecture.md#starting-services-the-service-managers-job)), and a process only ever starts through the kernel-mode `process` and `exec` capabilities (planned).
 - **DNS.** Services are found by id; peers are found by link address or through gossip.
 - **a synchronized wall clock.** Ordering uses logical clocks and stamps; the pacer reads a local monotonic clock, and every wait is a count of its ticks.
 - **64-bit pointers.**

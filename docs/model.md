@@ -72,5 +72,5 @@ One tree per node, in five classes, which the host maps to the operating system'
 - **Traffic grows with nodes, not workers.** The host batches the frames that its workers send to the same peer node, without reading them, so the packets between two nodes do not multiply with the workers on them.
 - **A NoXerve update is a rolling restart of workers,** the same cutover as a service update. Mixed NoXerve releases in one group are normal, and the group's API level keeps them in step ([updates.md](updates.md)).
 - **Workers on one node fail together.** Placement spreads the replicas of each key by node and by site, and failure suspicion may count the deaths of workers on one node as one event ([placement.md](placement.md)).
-- **One process per service by default.** A program runs many workers of one service in one process, on many threads; NoxSystem may group them otherwise ([security.md](security.md#process-groupings-the-hosts-policy)).
+- **One process per service by default.** A program runs many workers of one service in one process, on many threads; NoxSystem may group them otherwise ([security.md](security.md#process-groupings-the-programs-policy)).
 - **A `.nox` never contains NoXerve.** It imports the platform at its API level, and NoXerve is linked when a worker loads.

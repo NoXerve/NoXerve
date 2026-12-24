@@ -49,7 +49,7 @@ The move follows fifteen steps, docs first and then code. Each code step ships a
    - *Today:* the client is a module of `noxerve-runtime`, and [`clients/python`](../clients/python) is a client of its own for Python.
 7. **The examples move.** `pair`, `hold` and `challenges` become components under a test host; `local` becomes a component plus a Python program that loads the client component; `host-wasm` becomes `examples/host`, the reference host. Then the services of the sibling repositories become components. Each example and each repository moves on its own.
    - *Today:* `hello` is a component; `pair`, `hold`, `local` and `challenges` are Rust programs on today's code.
-8. **NoXerve builds as a WebAssembly library.** `noxerve-host` compiles it once per node to machine code, caches it, and links it into each service as it loads, in as many processes and threads as the host chooses. The simulator runs this build, the file that ships, and nothing else; CI compares the traces of one seed between this build and the build compiled into the host while both exist. The build compiled in remains until this one passes.
+8. **NoXerve builds as a WebAssembly library.** `noxerve-host` compiles it once per node to machine code, caches it, and links it into each service as it loads, in as many processes and threads as the program chooses. The simulator runs this build, the file that ships, and nothing else; CI compares the traces of one seed between this build and the build compiled into the host while both exist. The build compiled in remains until this one passes.
    - *Today:* the host compiles service components with wasmtime and caches the compiled code on disk; NoXerve's own logic is machine code in each worker process.
 9. **The old path deleted:** `Worker`, `WorkerBuilder`, `Functions`, the paths of workers that are Rust programs, the one-service rule of today's host. A CI check keeps any published crate from exporting an API that embeds NoXerve's logic. Nothing uses them after steps 6 to 8.
 10. **NoXerve as a signed package:** the package format, a `libraries` signing role, verification in the host, compilation ahead of time, slots and tries, and activation by a rolling restart of workers ([packages.md](packages.md#noxerve-itself-as-a-package), [updates.md](updates.md#updating-noxerve-itself)). Updates work without a live swap.
@@ -58,7 +58,7 @@ The move follows fifteen steps, docs first and then code. Each code step ships a
 12. **Rollouts in NoxSystem:** NoXerve's package in the deployment, waves, gates, and levels shown in NoxShell. It uses steps 1 and 10.
 13. **Thin services.** The SDK becomes stubs over NoXerve's imports by level plus law types; encoding leaves the guest; level 1 runs beside level 2, so old packages keep running.
     - *Today:* the Rust SDK refuses at compile time a call without a deadline and code that relies on a law it was not given ([sdk.md](sdk.md#what-does-not-compile)), but still compiles retries, gathers, encoding and the callables registry into each component ([sdk.md](sdk.md#how-the-sdk-is-built)).
-14. **NoxSystem's process groupings.** NoxSystem's host groups workers into processes by worker, by service, by publisher, or with declared services isolated, as its policy, and NoXerve works the same under each ([security.md](security.md#process-groupings-the-hosts-policy)).
+14. **NoxSystem's process groupings.** NoxSystem's host groups workers into processes by worker, by service, by publisher, or with declared services isolated, as its policy, and NoXerve works the same under each ([security.md](security.md#process-groupings-the-programs-policy)).
 
 ### Decisions pending
 
@@ -67,7 +67,7 @@ The questions the design left to the owner are decided, and one rule waits on a 
 - [x] **QUIC, TLS and operations with secret keys live in the host,** as machine code. QUIC fixes take the host's update track. Which peer to accept stays NoXerve's decision: the TLS verifier calls into NoXerve with the peer's key. The `link-placement` benchmark of step 4 is the condition for review.
 - [x] **One client component for every language.** Client programs load one WebAssembly client component through a WebAssembly runtime of their own language, and the client implementations kept for each language go away (step 6).
 - [x] **The simulator runs the WebAssembly build only,** so it tests the exact file that ships, with no build in machine code for speed.
-- [x] **Many processes per node.** A node runs a service's workers across many processes and cores; every process links NoXerve into each service, with the compiled code shared through the cache, and threads in one process can also run several workers. How workers are grouped into processes is the host's policy ([security.md](security.md#process-groupings-the-hosts-policy)).
+- [x] **Many processes per node.** A node runs a service's workers across many processes and cores; every process links NoXerve into each service, with the compiled code shared through the cache, and threads in one process can also run several workers. How workers are grouped into processes is the program's policy ([security.md](security.md#process-groupings-the-programs-policy)).
 - [ ] **Checking signatures and hashing** (Ed25519 verification, BLAKE3 over public data) stay in WebAssembly unless the `crypto-placement` benchmark of step 4 shows the need to move them into the host under H4.
 
 ### Parallelism on a node
@@ -267,7 +267,7 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] The whole peer ID checked on relayed links, not 63 bits of it (item 30)
 - [ ] `quic://` link addresses without DNS names (item 16)
 - [ ] Bounds on the evaluation of credentials fixed by the protocol (item 24)
-- [x] One service per process in today's Rust code: a host refuses a component of a second service, guests read clocks in steps of 1 ms and get no threads, and the engine's isolation settings are set explicitly; how workers are grouped into processes beyond that is the host's policy ([security.md](security.md#process-groupings-the-hosts-policy))
+- [x] One service per process in today's Rust code: a host refuses a component of a second service, guests read clocks in steps of 1 ms and get no threads, and the engine's isolation settings are set explicitly; how workers are grouped into processes beyond that is the program's policy ([security.md](security.md#process-groupings-the-programs-policy))
 - [ ] Components share nothing (S2), checked by the host: no memory, table or resource passes between two workers
 - [ ] Premises in NoXerve (mixing rule M3): register calls that return the tag of the value they read or stored, `map` writes that name it and report a supersession, in the WIT and the SDK, the `premise` field of `map` entries in frames with its vectors, and a check that a key's premises come from one register
 - [ ] Labels in the SDK (mixing rules M1, M2, M4 to M7): reads labelled with their rung, sinks that accept only values at or above theirs, the three ways up, folds of gathers bounded by their combiners' laws, and a marker for predicates that stay true under merge

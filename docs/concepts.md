@@ -18,7 +18,7 @@ This is the glossary. Every concept NoXerve uses is a defined mathematical objec
 
 **Host interface.** The WIT imports that NoXerve takes from the host, through which every capability reaches it, batched so that one crossing carries many events or actions ([platform.md](platform.md#what-crosses-the-host-interface)).
 
-**Trust domain.** The services whose workers a program runs in one operating-system process. Grouping is NoxSystem's policy, never a package's: by default one process per service, many of its workers on many threads, and NoxSystem may choose otherwise; NoXerve works the same under each grouping ([security.md](security.md#process-groupings-the-hosts-policy)).
+**Trust domain.** The services whose workers a program runs in one operating-system process. Grouping is NoxSystem's policy, never a package's: by default one process per service, many of its workers on many threads, and NoxSystem may choose otherwise; NoXerve works the same under each grouping ([security.md](security.md#process-groupings-the-programs-policy)).
 
 **Program.** A process that embeds NoXerve, the WebAssembly VM and the host; NoxSystem's node program is one, and any app can be another ([model.md](model.md#one-meaning-per-word)).
 
