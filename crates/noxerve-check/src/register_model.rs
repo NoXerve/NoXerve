@@ -65,6 +65,10 @@
 //!   state;
 //! - always: a replica that lost its state answers only `Recovering` until
 //!   it recovered;
+//! - always: an operation that ran a round of Paxos ends with its ballot
+//!   stored on a replica, unless it ends in a conflict or on another
+//!   replica set: an operation that yielded to the ballot sees the round
+//!   over when it polls, and waits for no round that nobody will store;
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
@@ -260,6 +264,8 @@ pub struct World {
     unlinearizable: bool,
     regressed: bool,
     answered_while_recovering: bool,
+    /// An operation ended with its ballot stored on no replica.
+    abandoned: bool,
     recovered: bool,
 }
 
@@ -511,6 +517,14 @@ impl RegisterModel {
     /// Client `c`'s operation ended in `outcome`. With `copies`, the first
     /// run of a write does not return: the client runs it again later.
     fn complete(&self, w: &mut World, c: usize, outcome: Outcome<Value>, copies: bool) {
+        // A round's ballot is stored before its operation ends, unless it
+        // ends in a conflict or on another replica set.
+        let ballot = w.clients[c].running.as_ref().map(|r| r.op.ballot());
+        if !matches!(outcome, Outcome::Conflict | Outcome::Pinned { .. })
+            && ballot.is_some_and(|b| w.replicas.iter().all(|r| r.replica.tag() < b))
+        {
+            w.abandoned = true;
+        }
         let node = &mut w.clients[c];
         let Some(run) = node.running.take() else {
             return;
@@ -619,6 +633,7 @@ impl Model for RegisterModel {
             unlinearizable: false,
             regressed: false,
             answered_while_recovering: false,
+            abandoned: false,
             recovered: false,
         }]
     }
@@ -855,6 +870,9 @@ impl Model for RegisterModel {
                 "a replica without its state answers nothing",
                 |_, w: &World| !w.answered_while_recovering,
             ),
+            Property::always("no operation leaves a ballot unstored", |_, w: &World| {
+                !w.abandoned
+            }),
             Property::sometimes("every operation completes", |m: &Self, w: &World| {
                 w.history.len() == m.scripts.iter().map(Vec::len).sum::<usize>()
                     && w.history.iter().all(|c| c.op.ret.is_some())

@@ -925,6 +925,11 @@ impl<V: Clone + PartialEq> Operation<V> {
         self.phase == Phase::Wait
     }
 
+    /// The ballot of its latest round of Paxos, if it prepared one.
+    pub fn ballot(&self) -> Tag {
+        self.ballot
+    }
+
     /// The requests of the current phase, for every replica that has not
     /// answered it yet.
     pub fn resend(&self) -> Outgoing<V> {
@@ -1183,7 +1188,6 @@ impl<V: Clone + PartialEq> Operation<V> {
     fn decide(&mut self) -> Outgoing<V> {
         self.found = self.answers.found();
         let (found, value, lineage) = self.found.clone();
-        let chosen = self.answers.held(found) >= self.config.quorum.write();
         // Each round decides afresh: a round that stored only on a minority
         // may have been overtaken by one that never saw it.
         self.took = None;
@@ -1197,10 +1201,7 @@ impl<V: Clone + PartialEq> Operation<V> {
         };
         let based = took.is_some();
         match self.kind.clone() {
-            Kind::Read if chosen => {
-                self.finish();
-                Vec::new()
-            }
+            // Even a value chosen already: see the compare-and-set below.
             Kind::Read => self.write_back(),
             Kind::Write(v) if own || unseen => self.store_own(Some(v)),
             Kind::Cas { new, .. } if own => {
@@ -1215,15 +1216,14 @@ impl<V: Clone + PartialEq> Operation<V> {
                 self.swaps = value == expected;
                 if self.swaps {
                     self.store_own(Some(new))
-                } else if chosen && self.mine.is_empty() {
-                    self.finish();
-                    Vec::new()
                 } else {
                     // Store the value found again under the ballot: a value
                     // that a minority holds might vanish, and the mismatch
-                    // reported must stay true; and a value of the
-                    // operation's own that a minority holds must never
-                    // surface after it.
+                    // reported must stay true; a value of the operation's
+                    // own that a minority holds must never surface after
+                    // it; and an operation that yielded to the ballot goes
+                    // on once it sees it stored, even if the value was
+                    // chosen already.
                     self.write_back()
                 }
             }

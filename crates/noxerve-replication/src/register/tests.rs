@@ -699,6 +699,49 @@ fn a_waiting_operation_goes_on_when_the_other_round_stalls() {
     assert!(matches!(a.outcome(), Some(Outcome::Swapped { .. })));
 }
 
+/// A compare-and-set that holds promises for its ballot and finds a chosen
+/// value it did not expect stores that value under the ballot before it
+/// mismatches: an operation that yielded to the ballot sees it stored on
+/// its first poll, and asks again no later.
+#[test]
+fn a_compare_and_set_that_mismatches_a_chosen_value_stores_it_under_its_ballot() {
+    let mut rs = replicas(&[true, true, true]);
+    let (mut w, out) = RegisterClient::new(5, 1, config(), 1).write(1);
+    run(&mut w, out, &mut rs);
+    let ranking = vec![20, 10];
+    let (mut a, out_a) = RegisterClient::new(20, 1, config(), 1)
+        .with_ranking(ranking.clone())
+        .compare_and_set(Some(9), 3);
+    let (mut b, out_b) = RegisterClient::new(10, 1, config(), 1)
+        .with_ranking(ranking)
+        .compare_and_set(Some(1), 2);
+    // A, ranked first, is promised everywhere; B's prepare then meets A's
+    // ballot, and B waits for A's round.
+    let store_a = send(&mut a, &mut rs, &out_a, &[1, 2, 3]);
+    let mut out_b = send(&mut b, &mut rs, &out_b, &[1, 2, 3]);
+    assert!(b.is_waiting());
+    drive(&mut a, &mut rs, store_a, &[1, 2, 3]);
+    // It answers with the value found, under the tag it was found with.
+    let Some(&Outcome::Written { tag: written }) = w.outcome() else {
+        panic!("{:?}", w.outcome());
+    };
+    let found = Outcome::Mismatch {
+        tag: written,
+        value: Some(1),
+    };
+    assert_eq!(a.outcome(), Some(&found));
+    let mut asks = 0;
+    while b.outcome().is_none() {
+        if out_b.is_empty() {
+            out_b = b.tick();
+            asks += 1;
+        }
+        out_b = send(&mut b, &mut rs, &out_b, &[1, 2, 3]);
+    }
+    assert_eq!(asks, 0, "b asked again for a round that had ended");
+    assert!(matches!(b.outcome(), Some(Outcome::Swapped { .. })));
+}
+
 // ---------------------------------------------------------------------------
 // The pinned replica set.
 // ---------------------------------------------------------------------------
