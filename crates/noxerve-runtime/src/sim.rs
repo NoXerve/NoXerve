@@ -13,8 +13,8 @@
 //! - [`World`] holds the tasks, the clock and the links, and runs a
 //!   program's test.
 //! - [`Home`] is one start of a worker's process: its tasks, listeners and
-//!   links end together when it crashes ([`World::crash`]), while the
-//!   files of its machine stay.
+//!   links end together when it crashes ([`World::crash`]), and it drops
+//!   a task it is given after, while the files of its machine stay.
 //!
 //! A link keeps the order of its frames and delivers each after a drawn
 //! delay. While two machines are cut off from each other
@@ -137,6 +137,9 @@ struct State {
     dark: BTreeSet<u16>,
     /// The homes whose machines lost their power.
     dead: BTreeSet<u64>,
+    /// The homes whose process ended, by a crash or a loss of power: as a
+    /// stopped executor does, they drop a task they are given at once.
+    ended: BTreeSet<u64>,
     pipes: BTreeMap<u64, Pipe>,
     /// The pairs of machines cut off from each other, the smaller first.
     cuts: BTreeSet<(u64, u64)>,
@@ -232,6 +235,7 @@ impl World {
                 listeners: BTreeMap::new(),
                 dark: BTreeSet::new(),
                 dead: BTreeSet::new(),
+                ended: BTreeSet::new(),
                 pipes: BTreeMap::new(),
                 cuts: BTreeSet::new(),
                 machines: BTreeMap::from([(TEST, TEST)]),
@@ -315,6 +319,15 @@ impl World {
 
     fn add(&self, home: u64, future: BoxFuture<'static, ()>) -> Task {
         let mut s = self.lock();
+        if s.ended.contains(&home) {
+            // As tokio's executor once it shuts down: the task is dropped
+            // as it is given, on the caller's thread, which may hold locks
+            // that what the task holds takes as it drops. Not under the
+            // world's lock, which that may take too.
+            drop(s);
+            drop(future);
+            return Task::new(|| {});
+        }
         let id = s.id();
         s.tasks.insert(id, Waiting { home, future });
         s.can_go_on(id, home);

@@ -208,7 +208,10 @@ impl Mesh {
     pub(super) fn halt(&self) {
         self.driver.stop();
         self.state.end_catch_up();
-        for task in self.tasks.lock().expect("tasks lock").drain(..) {
+        // Aborted with the lock released: an abort may drop what a task
+        // holds at once, as the sim's executor does.
+        let tasks = std::mem::take(&mut *self.tasks.lock().expect("tasks lock"));
+        for task in tasks {
             task.abort();
         }
         for hold in self.holds.values() {
