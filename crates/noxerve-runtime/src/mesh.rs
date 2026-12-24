@@ -272,9 +272,6 @@ pub(crate) struct Mesh {
     /// the conformance test of the links machine (tests only).
     #[cfg(test)]
     pub(crate) hold_links: Mutex<Vec<HoldLinkSeen>>,
-    /// The dials under way for holds' voters, by the member, with the
-    /// number the `links` machine gave each.
-    voter_dials: Mutex<BTreeMap<WorkerId, (u64, crate::driver::Task)>>,
     /// The direct links that dials for holds' voters opened (tests only).
     #[cfg(test)]
     pub(crate) voter_links: AtomicU64,
@@ -393,7 +390,6 @@ impl Mesh {
             relays: relay::Relays::new(config.relay_limits),
             #[cfg(test)]
             hold_links: Mutex::default(),
-            voter_dials: Mutex::default(),
             #[cfg(test)]
             voter_links: AtomicU64::new(0),
         });

@@ -36,7 +36,8 @@
 //!   meanwhile, and never waits for this dial. Each dial has a number, and
 //!   only the outcome of the dial under way counts. A dial ends on events
 //!   only: a link that opens or fails, membership suspecting the member,
-//!   which stops the dial, or its verdict. A wanted member is dialed at
+//!   or its verdict; one that suspicion or the verdict ended runs on, as
+//!   the dials to one address take turns, and its outcome counts no more. A wanted member is dialed at
 //!   most twice in a round: after a dial that ends without a link, or a
 //!   direct link that closes, it is dialed again when the hold's wish
 //!   changes or its link closes, until it was dialed twice, and otherwise
@@ -112,8 +113,6 @@ pub(crate) enum Output {
     /// Dial this member, for a direct link that is wanted, and wait for
     /// nothing; the number names the dial.
     Link(WorkerId, u64),
-    /// Stop the dial with this number to this member: it ended.
-    Stop(WorkerId, u64),
 }
 
 /// The `links` state machine. See the module documentation.
@@ -178,13 +177,6 @@ impl LinksMachine {
                 self.dialling.insert(id, self.dials);
                 out.push(Output::Link(id, self.dials));
             }
-        }
-    }
-
-    /// Stops the dial under way to `id`, if any.
-    fn end_dial(&mut self, id: WorkerId, out: &mut Vec<Output>) {
-        if let Some(number) = self.dialling.remove(&id) {
-            out.push(Output::Stop(id, number));
         }
     }
 
@@ -255,7 +247,7 @@ impl Machine for LinksMachine {
             }
             Input::Linked(id) => self.unmark(id),
             Input::Gone(id) => {
-                self.end_dial(id, out);
+                self.dialling.remove(&id);
                 self.direct.remove(&id);
                 self.unmark(id);
                 self.direct_up.remove(&id);
@@ -282,7 +274,9 @@ impl Machine for LinksMachine {
                 self.direct_up.remove(&id);
                 self.link_wanted(out);
             }
-            Input::Suspected(id) => self.end_dial(id, out),
+            Input::Suspected(id) => {
+                self.dialling.remove(&id);
+            }
         }
     }
 }
@@ -442,14 +436,14 @@ mod tests {
         );
     }
 
-    /// Suspicion stops a dial under way, and the member is dialed once at
-    /// the next round: the outcome of the dial it stopped counts no more.
+    /// Suspicion ends a dial under way, and the member is dialed once at
+    /// the next round: the outcome of the dial it ended counts no more.
     #[test]
     fn suspicion_stops_a_dial_and_the_next_round_dials_once() {
         let mut m = LinksMachine::default();
         let want = Input::Want("lead".into(), [7].into());
         assert_eq!(run(&mut m, [want])[0], [Output::Link(7, 1)]);
-        assert_eq!(run(&mut m, [Input::Suspected(7)])[0], [Output::Stop(7, 1)]);
+        assert_eq!(run(&mut m, [Input::Suspected(7)])[0], []);
         assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 2)]);
         // The stopped dial's outcome comes late: it ends nothing, and the
         // dial under way is not asked for again.

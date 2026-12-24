@@ -91,14 +91,11 @@ PLANTS |= {
             f"                if !{on('unlinked-past-the-round')} {{ self.direct.clear(); }}\n",
         )
     ],
-    "suspicion-forgets-a-dial": [
+    "takes-a-stale-dial": [
         (
             RUNTIME + "machines/links.rs",
-            "            Input::Suspected(id) => self.end_dial(id, out),",
-            f"            Input::Suspected(id) if {on('suspicion-forgets-a-dial')} => {{\n"
-            "                self.dialling.remove(&id);\n"
-            "            }\n"
-            "            Input::Suspected(id) => self.end_dial(id, out),",
+            "                if self.dialling.get(&id) == Some(&number) {",
+            f"                if self.dialling.get(&id) == Some(&number) || {on('takes-a-stale-dial')} {{",
         )
     ],
     "unlinked-past-news": [

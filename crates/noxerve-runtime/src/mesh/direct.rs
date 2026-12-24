@@ -18,23 +18,11 @@ impl Mesh {
         self.dial_wanted(out);
     }
 
-    /// Carries out the dials and the stops among `out`.
+    /// Carries out the dials among `out`.
     pub(super) fn dial_wanted(self: &Arc<Self>, out: Vec<links::Output>) {
         for o in out {
-            match o {
-                links::Output::Link(id, number) => self.dial_direct(id, number),
-                links::Output::Stop(id, number) => {
-                    let mut dials = self.voter_dials.lock().expect("voter dials lock");
-                    let stopped = match dials.get(&id) {
-                        Some(&(n, _)) if n == number => dials.remove(&id),
-                        _ => None,
-                    };
-                    drop(dials);
-                    if let Some((_, task)) = stopped {
-                        task.abort();
-                    }
-                }
-                _ => {}
+            if let links::Output::Link(id, number) = o {
+                self.dial_direct(id, number);
             }
         }
     }
@@ -44,7 +32,7 @@ impl Mesh {
     /// opens takes the place of a relayed one in the pool.
     fn dial_direct(self: &Arc<Self>, id: WorkerId, number: u64) {
         let mesh = self.clone();
-        let task = self.driver.spawn(async move {
+        self.driver.spawn(async move {
             let opened = match mesh.reach_member(id).await {
                 Ok(_) => true,
                 Err(u) => {
@@ -58,16 +46,7 @@ impl Mesh {
             if opened {
                 (mesh.voter_links).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let mut dials = mesh.voter_dials.lock().expect("voter dials lock");
-            if dials.get(&id).is_some_and(|&(n, _)| n == number) {
-                dials.remove(&id);
-            }
-            drop(dials);
             mesh.step_links(links::Input::Dialled(id, number, opened));
         });
-        let old = (self.voter_dials.lock().expect("voter dials lock")).insert(id, (number, task));
-        if let Some((_, old)) = old {
-            old.abort();
-        }
     }
 }
