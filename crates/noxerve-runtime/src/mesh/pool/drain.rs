@@ -43,7 +43,8 @@ impl Drain {
 
     /// This side answered one of the peer's requests.
     pub(crate) fn answered(&self) {
-        let _ = (self.owed).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        // Each answer follows the request it answers, counted on arrival.
+        self.owed.fetch_sub(1, Ordering::SeqCst);
         self.step();
     }
 
