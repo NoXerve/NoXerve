@@ -525,7 +525,9 @@ impl HoldVoter {
             return None;
         }
         if let Some((named, ..)) = self.waiting.named {
-            return self.behind_better(named);
+            return self
+                .better_than(named)
+                .or_else(|| self.behind_better(named));
         }
         let open = &self.waiting.open;
         let can: Vec<WorkerId> = (open.iter())
@@ -563,15 +565,44 @@ impl HoldVoter {
         Some((best, reply))
     }
 
+    /// The voter, free to grant, names `named` while a better-ranked waiter
+    /// that it can grant waits: the best of those is named in its place, and
+    /// `named` waits again. A naming given while the voter held, to the
+    /// holder's own pre-vote, stays when the holder releases; a waiter
+    /// refused then, while the holder held, would otherwise wait on a voter
+    /// that names a worse-ranked member, which waits on voters that name it.
+    fn better_than(&mut self, named: WorkerId) -> Option<(WorkerId, HoldReply)> {
+        if self.holding().is_some() {
+            return None;
+        }
+        let better: Vec<WorkerId> = (self.waiting.open.iter())
+            .filter(|&(&w, &(_, version))| {
+                self.ranks_before(w, named) && self.check(w, version).is_ok()
+            })
+            .map(|(&w, _)| w)
+            .collect();
+        if better.is_empty() {
+            return None;
+        }
+        let best = self.waiting.best(better);
+        let (round, version) = self.waiting.open.remove(&best).expect("open");
+        if let Some((n, r, v)) = self.waiting.named.replace((best, round, version)) {
+            self.waiting.reopen(n, r, v);
+        }
+        let reply = HoldReply::PreVote {
+            round,
+            refusal: None,
+            highest: self.durable.highest,
+        };
+        Some((best, reply))
+    }
+
     /// The voter names `named`: a better-ranked waiter that the voter,
     /// free to grant, may not name only because it asked under an older
     /// state version hears `behind`, as when the voter names nobody. It
     /// asks again under its own version, which may have caught up since,
     /// and its new pre-vote is named in place of `named` as it comes
-    /// ([`Self::take_pre_vote`]). Nothing else moves the naming: a waiter that
-    /// the voter could grant came after the naming, and took its place
-    /// then, or before it, and was named itself, as the voter names the
-    /// best waiter it may grant when it comes to be free.
+    /// ([`Self::take_pre_vote`]).
     fn behind_better(&mut self, named: WorkerId) -> Option<(WorkerId, HoldReply)> {
         if self.holding().is_some() {
             return None;

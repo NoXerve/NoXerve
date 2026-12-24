@@ -133,6 +133,40 @@ fn a_free_voter_names_a_better_waiter_in_place_of_the_one_it_named() {
     assert_eq!(v.due(), None, "10 ranks first");
 }
 
+/// 10 asks while 30 holds here, and waits. 30 asks again itself and is
+/// named, as the holder; then it releases, and waits for the hold still.
+/// The voter is free, and names 10, which ranks before 30, in its place:
+/// otherwise 10 would wait here for a word that no event brings, while 30
+/// waits at voters that name 10.
+#[test]
+fn a_free_voter_names_a_waiter_refused_while_the_holder_held_in_its_place() {
+    let mut v = HoldVoter::new();
+    v.handle(30, &grant(1, 1));
+    assert!(matches!(
+        ask(&mut v, &[10])[0],
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Held { holder: 30 }),
+            ..
+        }
+    ));
+    let reply = v.handle(30, &pre_vote(2));
+    assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
+    assert_eq!(v.named(), Some(30));
+    let release = HoldRequest::Release {
+        round: r(3),
+        token: token(1),
+        successor: None,
+        version: 0,
+        waits: true,
+    };
+    v.handle(30, &release);
+    let (named, reply) = v.due().expect("10 is named");
+    assert_eq!(named, 10);
+    assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
+    assert_eq!(v.named(), Some(10));
+    assert_eq!(v.due(), None, "10 ranks first");
+}
+
 /// A member that held here and released, and whose grant of a newer epoch
 /// comes after the voter named a better-ranked one, holds there again:
 /// the naming ends, and the pre-vote of the member named waits again.
