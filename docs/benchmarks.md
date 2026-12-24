@@ -48,7 +48,7 @@ cargo run --release -p noxerve-sim -- --only membership --members 300
 cargo run --release -p noxerve-bench --bin idle-wakes -- --workers 30
 
 # Frames, bytes and syncs of whole workers in the simulated world
-NOXERVE_COUNT_MEMBERS=3,30 NOXERVE_COUNT_SEEDS=1,2,3,4,5 NOXERVE_COUNT_TO=runs.json \
+NOXERVE_COUNT_MEMBERS=3,30 NOXERVE_COUNT_SEEDS=1,2,3,4,5,6,7,8,9,10 NOXERVE_COUNT_TO=runs.json \
   cargo test --release -p noxerve-runtime --lib count_costs -- --ignored
 
 # Every growth and limit, then the tables and graphs of this page
@@ -224,7 +224,7 @@ These are conditions, not scores: a benchmark result is valid only for code that
 
 Counted on whole workers in the simulated world, by its own links and disks: the frames and bytes that all workers together send for one operation, until it returns and after that; the longest chain of messages that wait for one another until it returns, which is its [span](foundations.md#depth-and-span) in messages, as the mean of the runs; the rounds that this takes, where a frame travels for up to 10 ms and a round is one second; and the syncs of all workers together. A request with its reply is a chain of 2, which is one round trip. Values are at 3, 30 and 300 workers, or one number where they are equal.
 
-Each part of the count runs in a world of its own, built from the same seed: the group forms and then uses its hold; the idle group; the contested hold; the calls and state operations; the writes to a map; and the losses of a holder. Every world forms the same group, and all but the first use the hold once and wait until the group is quiet before they count. So a change to one mechanism moves only the counts of the parts that use it, never the draws of another part.
+Each part of the count runs in a world of its own, built from the same seed, and on CI in a job of its own (`NOXERVE_COUNT_PARTS`): the group forms and then uses its hold; the idle group; the contested hold; the calls and state operations; the writes to a map; and the losses of a holder. Every world forms the same group, and all but the first use the hold once and wait until the group is quiet before they count. So a change to one mechanism moves only the counts of the parts that use it, never the draws of another part.
 
 <!-- counted: operations -->
 
@@ -456,7 +456,7 @@ CI measures each cost at several sizes and checks two things:
 1. **Step.** Between neighbouring sizes a < b, the cost c(b) is at most c(a) × f(b) / f(a) for the declared growth f. A constant part of the cost only makes this generous.
 2. **Difference.** Over three sizes a < b < d, c(d) is at most c(b) + (c(b) − c(a)) × (f(d) − f(b)) / (f(b) − f(a)), which is what the first two sizes predict. The constant part cancels, so it cannot hide a growth either.
 
-Both allow 5% for instructions and 10% for seeded counts, where each value is the median of the seeds. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
+Both allow 5% for instructions and 10% for seeded counts, where each value is the median of the seeds: 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300 and 1 at 1,000. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
 
 CI does not choose the curve by fitting: several curves fit a few points about equally well, and the question is only whether the cost stays below the declared one. The local exponent in the table is for readers.
 

@@ -52,17 +52,22 @@ env:
 
 jobs:
   count:
-    name: Count ${{ matrix.members }} workers
+    name: Count ${{ matrix.size.members }} workers, ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # 1,000 workers need most of a runner's 16 GB, so one seed counts them.
+      # Each part of the count runs in a world of its own
+      # (crates/noxerve-runtime/src/sim/tests/costs.rs), so each counts in a
+      # job of its own, and the check merges their runs. Ten seeds at 3 and
+      # 30 workers, so that no one seed's draws decide a median; 1,000
+      # workers need most of a runner's 16 GB, so one seed counts them.
       matrix:
-        include: >-
+        part: [forms, idle, contested, operations, maps, losses]
+        size: >-
           ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
-          && '[{"members":"3,30","seeds":"1,2,3,4,5"},{"members":"300","seeds":"1,2,3"},{"members":"1000","seeds":"1"}]'
-          || '[{"members":"3,30","seeds":"1,2,3,4,5"},{"members":"300","seeds":"1,2,3"}]') }}
+          && '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"},{"members":"1000","seeds":"1"}]'
+          || '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"}]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -74,8 +79,9 @@ jobs:
         run: cargo test --release --locked -p noxerve-runtime --lib --no-run
       - name: Count
         env:
-          NOXERVE_COUNT_MEMBERS: ${{ matrix.members }}
-          NOXERVE_COUNT_SEEDS: ${{ matrix.seeds }}
+          NOXERVE_COUNT_MEMBERS: ${{ matrix.size.members }}
+          NOXERVE_COUNT_SEEDS: ${{ matrix.size.seeds }}
+          NOXERVE_COUNT_PARTS: ${{ matrix.part }}
           NOXERVE_COUNT_TO: ${{ github.workspace }}/runs.json
         run: |
           [ -x /usr/bin/time ] || { sudo apt-get update -q && sudo apt-get install -y -q time; }

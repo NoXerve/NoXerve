@@ -84,6 +84,9 @@ const PROMISES: &[Promise] = &[
     // holder"). Known until a successor waits for a handover in flight and
     // contention ends by events; then hold it again.
     (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
+    // Known: with each part of the count in a world of its own, seeds 2 and
+    // 3 at 300 workers grant out of order after a crash and hand the hold on
+    // (1,490 and 894 announcements), as seeds 1, 3, 4 and 5 do at 30.
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),

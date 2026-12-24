@@ -10,6 +10,9 @@
 //!     cargo test --release -p noxerve-runtime --lib count_costs -- --ignored --nocapture
 //! ```
 //!
+//! `NOXERVE_COUNT_PARTS=operations,maps` counts only those parts ([`Part`]),
+//! so that CI counts each part in a job of its own and merges the runs.
+//!
 //! An operation is run by workers drawn from the seed, one after the other,
 //! on keys of its own. Counted are the messages of its own mechanism from
 //! its start until the last one that it causes, so neither membership nor
@@ -564,20 +567,36 @@ enum Part {
 }
 
 impl Part {
-    const ALL: [Part; 6] = [
-        Part::Forms,
-        Part::Idle,
-        Part::Contested,
-        Part::Operations,
-        Part::Maps,
-        Part::Losses,
+    const ALL: [(Part, &'static str); 6] = [
+        (Part::Forms, "forms"),
+        (Part::Idle, "idle"),
+        (Part::Contested, "contested"),
+        (Part::Operations, "operations"),
+        (Part::Maps, "maps"),
+        (Part::Losses, "losses"),
     ];
+
+    /// The parts that `NOXERVE_COUNT_PARTS` names, by the names of
+    /// [`Part::ALL`], or every part.
+    fn named() -> Vec<Part> {
+        let Ok(text) = std::env::var("NOXERVE_COUNT_PARTS") else {
+            return Part::ALL.map(|(part, _)| part).to_vec();
+        };
+        let part = |name: &str| {
+            let found = Part::ALL.iter().find(|(_, n)| *n == name.trim());
+            found
+                .unwrap_or_else(|| panic!("NOXERVE_COUNT_PARTS: no part is named {name:?}"))
+                .0
+        };
+        text.split(',').map(part).collect()
+    }
 }
 
-/// The costs in a group of `members` workers, in the runs of `seed`.
-fn costs_of(members: u64, seed: u64) -> Json {
+/// The costs that `parts` count in a group of `members` workers, in the
+/// runs of `seed`.
+fn costs_of(members: u64, seed: u64, parts: &[Part]) -> Json {
     let mut costs = Map::new();
-    for part in Part::ALL {
+    for &part in parts {
         costs.extend(counted_in(members, seed, part));
     }
     json!({"members": members, "seed": seed, "costs": costs})
@@ -659,11 +678,13 @@ fn listed(name: &str, or: &str) -> Vec<u64> {
 fn count_costs() {
     let sizes = listed("NOXERVE_COUNT_MEMBERS", "3");
     let seeds = listed("NOXERVE_COUNT_SEEDS", "1");
+    let parts = Part::named();
+    let parts = &parts;
     let mut runs = Vec::new();
     for members in sizes {
         let of_size = std::thread::scope(|s| {
             let runs: Vec<_> = (seeds.iter())
-                .map(|&seed| s.spawn(move || costs_of(members, seed)))
+                .map(|&seed| s.spawn(move || costs_of(members, seed, parts)))
                 .collect();
             let ended = runs.into_iter().map(|r| r.join().expect("a run"));
             ended.collect::<Vec<_>>()
