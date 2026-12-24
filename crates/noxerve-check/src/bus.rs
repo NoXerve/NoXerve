@@ -310,7 +310,7 @@ enum Msg {
     HoldReply(SignedReply),
     Peer(PeerMessage),
     Register(Request<u64>),
-    RegisterReply(Reply<u64>),
+    RegisterReply(Box<Reply<u64>>),
     Epoch(EpochRequest),
     EpochReply(EpochReply),
     /// An effect of a holder: its certificate and the effect's id.
@@ -1490,7 +1490,10 @@ impl Bus {
                     self.log(format_args!("{to} fails to store"));
                     return;
                 }
-                self.send(to, from, Msg::RegisterReply(reply));
+                // A notice is not answered.
+                if let Some(reply) = reply {
+                    self.send(to, from, Msg::RegisterReply(Box::new(reply)));
+                }
             }
             Msg::HoldReply(r) => {
                 let Some(c) = self.client(to) else { return };
@@ -1518,7 +1521,7 @@ impl Bus {
                 let Some(rec) = node.register_recovery.as_mut() else {
                     return;
                 };
-                rec.handle(from, r);
+                rec.handle(from, *r);
                 let Some(found) = rec.done().cloned() else {
                     return;
                 };
@@ -1534,7 +1537,7 @@ impl Bus {
                     return;
                 };
                 let i = *i;
-                let out = op.handle(from, r);
+                let out = op.handle(from, *r);
                 let outcome = op.outcome().cloned();
                 for (to2, req) in out {
                     self.send(to, to2, Msg::Register(req));

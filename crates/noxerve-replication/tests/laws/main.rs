@@ -331,9 +331,9 @@ proptest! {
         for (e, st, w) in earlier {
             r.handle(9, &[1, 2, 3], store(e, st, w));
         }
-        let first = r.handle(9, &[1, 2, 3], store(epoch, s, writer));
+        let first = r.handle(9, &[1, 2, 3], store(epoch, s, writer)).unwrap();
         let once = r.clone();
-        let second = r.handle(9, &[1, 2, 3], store(epoch, s, writer));
+        let second = r.handle(9, &[1, 2, 3], store(epoch, s, writer)).unwrap();
         prop_assert_eq!(&r, &once);
         prop_assert_eq!(&first, &second);
         let answered = matches!(first.answer, Answer::Stored | Answer::Fenced { .. });

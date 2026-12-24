@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::forms::FORMS;
 use super::lost::Loss;
-use super::{CONTESTED, EFFECT_KEPT, IDLE, KEYS_LEARNT, MAP_WRITE};
+use super::{CONTESTED, EFFECT_KEPT, IDLE, KEYS_LEARNT, LOSING_SWAP, MAP_WRITE};
 
 /// What a cost promises.
 enum Bound {
@@ -66,6 +66,8 @@ const PROMISES: &[Promise] = &[
     ("register, write", "syncs at one worker", AtMost(1), "one sync makes one batch of writes durable", Some(SYNCS)),
     ("register, compare-and-set", "frames", CONSTANT, "a key has three replicas", None),
     ("register, compare-and-set", "bytes", CONSTANT, "the same", None),
+    (LOSING_SWAP, "frames", CONSTANT, "a key has three replicas", None),
+    (LOSING_SWAP, "writes", AtMost(3), "only the three promises are stored: a round that ends on a value a write quorum holds tells the replicas so, and stores nothing", None),
     (MAP_WRITE, "rounds", COPIES, "three replicas get it at once; from then on those that have it double", None),
     (MAP_WRITE, "bytes for each byte delivered", AtMost(2), "a repair sends what is missing and little else", Some(BUCKETS)),
     (KEYS_LEARNT, "frames", LINEAR, "every worker asks each of five voters once", None),

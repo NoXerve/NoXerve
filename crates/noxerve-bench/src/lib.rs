@@ -377,11 +377,10 @@ pub mod register {
         mut out: Outgoing<Vec<u8>>,
     ) -> Outcome<Vec<u8>> {
         while let Some((to, request)) = out.pop() {
-            let reply = replicas
-                .get_mut(&to)
-                .expect("a replica")
-                .handle(0, &[1, 2, 3], request);
-            out.extend(op.handle(to, reply));
+            let replica = replicas.get_mut(&to).expect("a replica");
+            if let Some(reply) = replica.handle(0, &[1, 2, 3], request) {
+                out.extend(op.handle(to, reply));
+            }
         }
         op.outcome().cloned().expect("the operation completed")
     }

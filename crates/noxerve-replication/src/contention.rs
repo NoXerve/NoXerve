@@ -9,9 +9,12 @@
 //! operation rejected for the ballot of a proposer ranked above it **waits**
 //! for that round's outcome instead of bidding again. It queries the
 //! replicas once per round of the caller's loop until a read quorum shows
-//! the round's value stored or the ballot passed, and goes on after at most
-//! [`PATIENCE`] such polls in any case, so a proposer that stopped holds
-//! nobody up for good. The highest-ranked proposer never waits, so one of
+//! the round's value stored, the round said to be over, or the ballot
+//! passed, and goes on after at most [`PATIENCE`] such polls in any case,
+//! so a proposer that stopped holds nobody up for good. A round that ends
+//! without storing under its ballot tells the replicas so in a notice they
+//! keep in memory only; bidding after one is safe whether or not it is
+//! true, so a notice lost costs only the wait. The highest-ranked proposer never waits, so one of
 //! any set of contenders completes.
 //!
 //! Contention ends by rank, by counts of polls and by the replicas'
@@ -91,27 +94,25 @@ impl<B: Ord + Copy> Wait<B> {
     }
 
     /// A read quorum answered the current poll: `stored` is the largest
-    /// ballot under which a value was stored among the answers, `promised`
-    /// the largest promise, and `yields` says whether the operation yields
-    /// to a round under a ballot. The round stored its value, or a newer
-    /// round passed it whose proposer does not go first: bid. A newer round
-    /// of a proposer that goes first: wait for that one.
+    /// ballot under which a value was stored, or that a replica was told is
+    /// over, among the answers, `promised` the largest promise, and
+    /// `yields` says whether the operation yields to a round under a
+    /// ballot. A newer round, not over, of a proposer that goes first:
+    /// wait for that one, even if the round waited for is over. Otherwise
+    /// the round is over, or a newer round passed it: bid.
     pub(crate) fn polled(&mut self, stored: B, promised: B, yields: impl Fn(&B) -> bool) -> Next {
-        if stored >= self.ballot {
-            return Next::Bid;
-        }
-        if promised > self.ballot {
-            if !yields(&promised) {
-                return Next::Bid;
-            }
+        if promised > self.ballot && promised > stored && yields(&promised) {
             *self = Self {
                 ballot: promised,
                 polls: 0,
                 polled: true,
             };
-        } else {
-            self.polled = true;
+            return Next::Wait;
         }
+        if stored >= self.ballot || promised > self.ballot {
+            return Next::Bid;
+        }
+        self.polled = true;
         Next::Wait
     }
 
@@ -157,6 +158,13 @@ mod tests {
         // A newer round of a proposer that goes first: wait for it.
         assert_eq!(w.polled(4, 6, |_| true), Next::Wait);
         assert_eq!(w.polled(4, 7, |_| false), Next::Bid);
+        // The round is over, but a newer one of a proposer that goes first
+        // is not: wait for that one, until it is over too.
+        let mut w = Wait::new(5u64);
+        assert_eq!(w.polled(5, 6, |_| true), Next::Wait);
+        assert_eq!(w.polled(5, 6, |_| true), Next::Wait);
+        assert_eq!(w.polled(6, 6, |_| true), Next::Bid);
+        assert_eq!(Wait::new(5u64).polled(7, 6, |_| true), Next::Bid);
         let mut w = Wait::new(5u64);
         for _ in 1..PATIENCE {
             assert_eq!(w.polled(4, 5, |_| true), Next::Wait);

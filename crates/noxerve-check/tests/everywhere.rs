@@ -14,10 +14,10 @@ use stateright::{Checker, Model};
 
 /// The hash of the event log of seed 7 of the bus over the hold and the
 /// register.
-const BUS: &str = "dc6147968d2659f1018ee5869c472bd68af3621954b4f7439493bcaa0c2bd2b4";
+const BUS: &str = "2bd605fe8432a7dee463cd4b606897cb37da1fbf1eaaa058172631d5de7534b1";
 
 /// The hash of the event log of seed 7 of the bus of calls.
-const CALLS: &str = "e71a899eb63975c807ab154f3e41eda03ccfec6a75945eb9c6a5f32ca972f2ee";
+const CALLS: &str = "4e0e3520498f39255daadd1315ea09866f411da119920c1457582df89a20ca1e";
 
 /// The distinct states of the votes model without faults.
 const VOTES: usize = 4_273;
