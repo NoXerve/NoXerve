@@ -84,7 +84,7 @@ impl Pi {
 }
 ```
 
-The whole program is these three files. There is no WIT file to write, no laws table, no payload to encode or decode, no duration and no worker. `cargo noxerve build` writes `wit/pi.wit` from the code (see [The interface is written once](#the-interface-is-written-once)), and the package's manifest gets its laws from the attributes.
+The whole program is these three files. There is no WIT file to write, no laws table, no payload to encode or decode, no duration and no worker. The SDK writes `wit/pi.wit` from the code, with `NOXERVE_WIT=write cargo build`, and every build checks it (see [The interface is written once](#the-interface-is-written-once)), and the package's manifest gets its laws from the attributes.
 
 A program at the edge calls it and states how long it is willing to wait:
 
@@ -297,7 +297,7 @@ A helper, which is a function without `pub`, is compiled for every grade it is c
 There are two ways to state an interface, and either way the code and the WIT cannot drift apart.
 
 - **Rust first.** This is the default for an interface that only this service exports.
-  - `cargo noxerve build` writes `wit/<name>.wit` from the `pub` functions and their documentation.
+  - `NOXERVE_WIT=write cargo build` writes `wit/<name>.wit` from the `pub` functions and their documentation.
   - The types map directly: `u64` to `u64`, `String` to `string`, `Vec<T>` to `list<T>`, `Option<T>` to `option<T>`, and `noxerve::Result<T>` to `result<T, error>`.
   - Structs and enums map with `#[derive(noxerve::Record)]` and `#[derive(noxerve::Variant)]`, and `Callable<A, R>` maps to `callable`.
   - The macro refuses to compile if the checked-in WIT differs from what the code would write, so every interface change shows in review as a WIT diff.

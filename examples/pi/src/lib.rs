@@ -10,6 +10,9 @@
 //! Each function states its law above it. `hits` and `hello` change
 //! nothing, so both are `read_only`: the runtime library may run them
 //! again, anywhere, and get the same answer.
+//!
+//! The interface is written from this `impl`: wit/pi.wit is what the
+//! attribute writes, with the doc comments below, and the build checks it.
 
 use noxerve::prelude::*;
 
@@ -19,6 +22,7 @@ const POINTS: u64 = 1 << 20;
 #[noxerve::service]
 struct Pi;
 
+/// Hello, world: π by Monte Carlo.
 #[noxerve::service]
 impl Pi {
     /// How many of a chunk's points fall inside the quarter circle.

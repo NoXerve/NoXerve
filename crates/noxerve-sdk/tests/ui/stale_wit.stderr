@@ -1,0 +1,7 @@
+error: wit/greet.wit is not the WIT this `impl` writes: at line 7, the file has `greet: func(name: string) -> string;`, and the `impl` writes `greet: func(name: string, times: u32) -> string;`; write it again with `NOXERVE_WIT=write cargo build`
+ --> tests/ui/stale_wit.rs:5:1
+  |
+5 | #[noxerve::service]
+  | ^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `noxerve::service` (in Nightly builds, run with -Z macro-backtrace for more info)

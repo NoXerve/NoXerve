@@ -4,7 +4,7 @@ The `noxerve-sdk` crate is what a service written in Rust builds on. Services im
 
 This SDK is for services shipped as WebAssembly packages. A program written in Rust can also be a worker itself, a program worker, with no WebAssembly: it embeds the runtime library and registers its functions directly. See [architecture.md](architecture.md#the-runtime-library).
 
-A service author writes three things: the service's API, as a WIT interface; plain Rust that implements the API; and the law of each exported function, above the function in the code or in the manifest. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that help a service follow the [service rules](contract.md#the-contract); it refuses at compile time the code listed in [What does not compile](#what-does-not-compile).
+A service author writes plain Rust that implements the service's API, with the law of each exported function above it, and a manifest. The SDK writes the API as a WIT interface from the Rust; an API that several services share is written in WIT first, and the SDK checks the Rust against it. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that help a service follow the [service rules](contract.md#the-contract); it refuses at compile time the code listed in [What does not compile](#what-does-not-compile).
 
 ## A complete service
 
@@ -25,14 +25,21 @@ crate-type = ["cdylib"]
 noxerve-sdk = { git = "https://github.com/NoXerve/NoXerve" }
 ```
 
-`wit/notes.wit`, the API. Its world includes `noxerve:platform/service-worker`:
+`wit/notes.wit`, the API, which the SDK writes from `src/lib.rs` (`NOXERVE_WIT=write cargo build`). Its world includes `noxerve:platform/service-worker`:
 
 ```wit
+// Written by #[noxerve::service] from the service's impl. Change the
+// code, not this file; `NOXERVE_WIT=write cargo build` writes it again.
 package example:notes@0.1.0;
 
 interface notes {
+    /// Law: idempotent.
+    ///
     /// Stores `text` under `key`.
     put: func(key: string, text: string) -> result<_, string>;
+
+    /// Law: read-only.
+    ///
     /// The text under `key`, if any.
     get: func(key: string) -> result<option<string>, string>;
 }
@@ -134,12 +141,14 @@ On the struct, `#[noxerve::service]` does five things:
 
 The struct has no fields: state, holds and imports are declared in the manifest.
 
-On the `impl`, it does four things:
+On the `impl`, it does six things:
 
 1. **Laws.** Every `pub` function states its law with an attribute: `#[read_only]`, `#[idempotent]`, `#[once]`, or `#[once(key = <parameter>)]` for a `once` function with an effect key. A `pub` function without one does not compile (`missing_law`), and neither does a law on a function that is not `pub`, which is a helper.
-2. **The interface.** It implements the `Guest` trait of the world's exported interface: each function of the interface runs the `pub` function of the same name, on the service. When the world exports several interfaces, `#[noxerve::service(interface = "notes")]` names the one the `impl` implements. A function of the interface without a `pub` function, or the other way round, does not compile. A function may be `async`: in this version every call to the host completes before it returns, so its future is polled once to its end.
-3. **Hooks.** A function marked `#[start]` runs when the worker starts, and one marked `#[stop]` before it stops: the `noxerve::Service` hooks.
-4. **The laws, in the component.** It writes the laws as `[laws]` lines into a custom section of the component, `noxerve:laws`. `cargo noxerve pack` reads them into the package's manifest, and refuses a package that also declares laws in its manifest's `[laws]` table: a law is declared in one place.
+2. **The interface, from the Rust.** It writes the service's own interface in WIT: each `pub` function, with its parameters, its result and its doc comment, which starts with the function's law for readers (the WIT is never read for laws), under the name `[interfaces].exports` lists in the package of the service's world, and the world, which exports it with the manifest's other exports and imports the manifest's imports. Rust types map as wit-bindgen maps WIT types back: `u64` is `u64`, `String` `string`, `Vec<T>` `list<t>`, `Option<T>` `option<t>`, `Result<T, E>` `result<t, e>`, a tuple a `tuple`, and `noxerve::Result<T>` `result<t, error>` with the platform's `error`. The attribute checks that `wit/<interface>.wit` is what it writes, and refuses to compile when it is not (`stale_wit`), saying the first line that differs; `NOXERVE_WIT=write cargo build` writes it. The file is kept in the repository, so that clients and other languages bind the interface without building the service. When the package of the world has several exports, `#[noxerve::service(interface = "notes")]` names the one the `impl` writes.
+3. **Or the interface, from WIT.** An interface that several services implement, or that was designed before its code, is written in WIT, in `wit/` or `wit/deps/`. `#[noxerve::service(wit = "example:shop/cart@1.0.0")]` names it, and the attribute checks the `impl` against it: every function of the interface has a `pub` function, every `pub` function a function of the interface, and their parameters and results the same types (`wit_mismatch`). Such an `impl` has no hooks: they go in the `impl` of the service's own interface, or in an `impl noxerve::Service` of its own.
+4. **The `Guest` trait.** Each function of the interface runs the `pub` function of the same name, on the service. A function may be `async`: in this version every call to the host completes before it returns, so its future is polled once to its end.
+5. **Hooks.** A function marked `#[start]` runs when the worker starts, and one marked `#[stop]` before it stops: the `noxerve::Service` hooks.
+6. **The laws, in the component.** It writes the laws as `[laws]` lines into a custom section of the component, `noxerve:laws`. `cargo noxerve pack` reads them into the package's manifest, and refuses a package that also declares laws in its manifest's `[laws]` table: a law is declared in one place.
 
 The SDK also gives a service `noxerve::Result<T>`, which is `Result<T, noxerve::Error>`; `bail!("..")`, which returns the function's own refusal as `Error::Remote`; `noxerve::seeded(n)`, draws from a seed that are the same on every worker and in every run (SplitMix64, with its published test vectors); and `noxerve::prelude`, which brings them into scope.
 
@@ -152,7 +161,7 @@ wit-bindgen 0.64 offers two ways to share bindings between crates, and the SDK u
 - **`with:` mappings.** The SDK generates the platform imports once, and every service's bindings are mapped onto them. This is what makes the SDK's helpers and the service's generated code use the same types. wit-bindgen only maps imports: exported interfaces are always generated in the crate that calls `generate!`. So the `lifecycle` and `callables` traits live in the service, and the SDK cannot implement them from outside.
 - **A procedural macro.** Writing the mappings, the path to the platform WIT and the two export implementations by hand would cost every service about 30 lines. `generate!` resolves every path from the directory of the crate that calls it. A `macro_rules!` macro in the SDK cannot supply the SDK's own location, because `env!` in its expansion reads the service's environment. A procedural macro knows where it was built. `#[noxerve::service]` uses that to find the platform WIT, then writes the `generate!` call and the two export implementations into the service.
 
-The macro lives in `noxerve-sdk-macros`, because procedural macros need a crate of their own, with `#[noxerve::laws]`. It reads the WIT with `wit-parser` and parses the service's Rust with `syn`, both of which wit-bindgen's own macro already builds, and the manifest with `toml`.
+The macro lives in `noxerve-sdk-macros`, because procedural macros need a crate of their own, with `#[noxerve::laws]`. It reads the WIT with `wit-parser` and parses the service's Rust with `syn`, both of which wit-bindgen's own macro already builds, and the manifest with `toml`. It finds the manifest in the nearest directory, from the source file up to the crate's directory, that holds a `manifest.toml`, and the service's WIT in that directory's `wit/`.
 
 ## Declaring laws
 
@@ -507,6 +516,8 @@ Each case below is a test that checks the code is refused, with the error it giv
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 | a `pub` function without a law attribute, in the attribute form (`missing_law`) | ``every exported function needs a law: add `#[read_only]`, `#[idempotent]` or `#[once]` `` |
 | a field in a service's struct (`undeclared_field`) | ``a service's struct has no fields in this version of the SDK`` |
+| a service's own interface in `wit/` that is not what its `impl` writes (`stale_wit`) | ``wit/greet.wit is not the WIT this `impl` writes: at line 7, ...`` |
+| an `impl` whose types are not those of the shared WIT it names (`wit_mismatch`) | ``... parameter `name` is `string` in `example:ui/greet@0.1.0`; this type is `u32` in WIT`` |
 
 `cargo noxerve pack` also refuses a package whose manifest has a `[laws]` table next to laws declared in the code (`pack_refuses_laws_declared_twice`).
 

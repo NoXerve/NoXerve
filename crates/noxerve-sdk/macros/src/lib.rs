@@ -19,6 +19,7 @@ const PLATFORM_IMPORTS: [&str; 8] = [
 const PLATFORM_VERSION: &str = "0.1.0";
 
 mod service;
+mod wit;
 
 /// Declares a service: on its struct, and on the `impl` of its functions.
 ///
@@ -55,16 +56,24 @@ mod service;
 /// struct has no fields: state, holds and imports are declared in the
 /// manifest.
 ///
-/// **On the `impl`**, the attribute implements the world's exported
-/// interface with the `impl`'s `pub` functions, each of which states its
-/// law: `#[read_only]`, `#[idempotent]`, `#[once]` or `#[once(key =
+/// **On the `impl`**, the attribute implements an exported interface with
+/// the `impl`'s `pub` functions, each of which states its law:
+/// `#[read_only]`, `#[idempotent]`, `#[once]` or `#[once(key =
 /// <parameter>)]`. A `pub` function without a law does not compile. The
 /// laws go into the component, in a custom section that `cargo noxerve
 /// pack` reads into the package's manifest; the manifest then has no
 /// `[laws]` table. A function may be `async`. Functions marked `#[start]`
-/// and `#[stop]` are the `lifecycle` hooks. When the world exports several
-/// interfaces, `#[noxerve::service(interface = "..")]` names the one the
-/// `impl` implements.
+/// and `#[stop]` are the `lifecycle` hooks.
+///
+/// The interface is the service's own, written from the `impl`: its
+/// functions, parameters, results and doc comments, in the package of the
+/// service's world, under the name `[interfaces].exports` lists in that
+/// package (`#[noxerve::service(interface = "..")]` picks one of several).
+/// The attribute checks that `wit/<interface>.wit` is the WIT it writes,
+/// and `NOXERVE_WIT=write cargo build` writes it. An interface that several
+/// services share is written in WIT instead, and
+/// `#[noxerve::service(wit = "example:shop/cart@1.0.0")]` checks the `impl`
+/// against it.
 ///
 /// A service whose manifest keeps a `[laws]` table implements the
 /// interface's `Guest` trait by hand instead. The attribute on its struct
@@ -79,6 +88,8 @@ pub fn service(args: TokenStream, item: TokenStream) -> TokenStream {
 
 /// A service's manifest and world, as the attribute reads them.
 struct ServiceWorld {
+    /// The service's directory, which holds `manifest.toml` and `wit/`.
+    dir: PathBuf,
     /// The path of `manifest.toml`.
     manifest_path: PathBuf,
     /// Its contents.
@@ -91,11 +102,37 @@ struct ServiceWorld {
     items: WorldItems,
 }
 
-/// Reads the crate's manifest and the world it names, or `world`.
-fn service_world(world: Option<String>) -> Result<ServiceWorld, String> {
+/// The service's directory: the nearest directory, from the file the
+/// attribute is in up to its crate's directory, that holds a
+/// `manifest.toml`; the crate's directory if none does.
+fn service_dir() -> Result<PathBuf, String> {
     let crate_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").map_err(|_| "CARGO_MANIFEST_DIR is not set")?,
     );
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let stop = canonical(&crate_dir);
+    if let Some(source) = proc_macro::Span::call_site().local_file() {
+        let source = canonical(&source);
+        let mut dir = source.parent();
+        while let Some(d) = dir {
+            if d.join("manifest.toml").is_file() {
+                return Ok(d.to_path_buf());
+            }
+            if d == stop {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    Ok(crate_dir)
+}
+
+/// The service's directory, its manifest's path and contents, and the
+/// world the manifest names, or `world`.
+fn manifest_and_world(
+    world: Option<String>,
+) -> Result<(PathBuf, PathBuf, toml::Table, String), String> {
+    let crate_dir = service_dir()?;
     let manifest_path = crate_dir.join("manifest.toml");
     let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
         format!(
@@ -116,10 +153,27 @@ fn service_world(world: Option<String>) -> Result<ServiceWorld, String> {
             )
         })?,
     };
+    Ok((crate_dir, manifest_path, manifest, world))
+}
+
+/// The platform WIT shipped with the SDK.
+fn platform_wit() -> PathBuf {
     let platform_wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wit");
-    let platform_wit = platform_wit.canonicalize().unwrap_or(platform_wit);
-    let items = world_items(&platform_wit, &crate_dir.join("wit"), &world)?;
+    platform_wit.canonicalize().unwrap_or(platform_wit)
+}
+
+/// Reads the crate's manifest and the world it names, or `world`.
+fn service_world(world: Option<String>) -> Result<ServiceWorld, String> {
+    let (crate_dir, manifest_path, manifest, world) = manifest_and_world(world)?;
+    let platform_wit = platform_wit();
+    let items = world_items(&platform_wit, &crate_dir.join("wit"), &world).map_err(|e| {
+        format!(
+            "{e}\n(a service whose interface is written from its impl writes its WIT with \
+             `NOXERVE_WIT=write cargo build`)"
+        )
+    })?;
     Ok(ServiceWorld {
+        dir: crate_dir,
         manifest_path,
         manifest,
         platform_wit,
@@ -133,6 +187,7 @@ fn service_world(world: Option<String>) -> Result<ServiceWorld, String> {
 /// check and the function handles.
 fn bindings(ty: &str, sw: &ServiceWorld) -> String {
     let ServiceWorld {
+        dir,
         manifest_path,
         manifest,
         platform_wit,
@@ -159,7 +214,7 @@ fn bindings(ty: &str, sw: &ServiceWorld) -> String {
         r#"
 ::noxerve::__private::wit_bindgen::generate!({{
     world: {world:?},
-    path: [{platform_wit:?}, "wit"],
+    path: [{platform_wit:?}, {own_wit:?}],
     with: {{ {with} }},
     generate_all,
     runtime_path: "{rt}::rt",
@@ -190,6 +245,7 @@ impl {platform}::callables::Guest for {ty} {{
 export!({ty});
 "#,
         platform_wit = platform_wit.display().to_string(),
+        own_wit = dir.join("wit").display().to_string(),
     );
     if platform_exports.iter().any(|e| e == "holds") {
         out.push_str(&format!(
