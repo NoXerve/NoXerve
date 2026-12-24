@@ -124,7 +124,10 @@ const ASKED_AGAIN_AFTER_AN_ANSWER: &[u64] = &[20811063437];
 /// A seed on which a voter took a lifetime for dead by a verdict on an
 /// older one of the same member: it said yes to a candidate while it held
 /// a live holder's grant, and then kept nothing of that yes, as it took the
-/// candidate's new lifetime for dead too.
+/// candidate's new lifetime for dead too. Seeds 101044 and 103658, kept in
+/// [`ONCE`] with their plants and so run here too, failed alike: a voter
+/// said yes to a lifetime it took for dead, and dropped it in the same
+/// step; it now refuses such a pre-vote with `dead`.
 const A_VERDICT_ON_AN_OLDER_LIFETIME: &[u64] = &[20808155509];
 
 #[test]

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod dead;
 mod let_go;
 mod place;
 mod stall;

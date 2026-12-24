@@ -304,6 +304,12 @@ pub enum Refusal {
         /// The member named.
         holder: WorkerId,
     },
+    /// The voter takes the lifetime that asks for over, by membership's
+    /// verdict on it. A pre-vote refused so waits nowhere: the candidate
+    /// counts the voter out of the round, and its next pre-vote, once the
+    /// verdict is taken back or from a new lifetime, gets an answer of its
+    /// own.
+    Dead,
 }
 
 /// A voter's reply. Provisional: the wire format is defined by the protocol
@@ -913,7 +919,10 @@ impl HoldVoter {
                     incarnation: round.incarnation,
                 };
                 let kept = d.holder == Some(handed) && !d.released;
+                // A lifetime taken for over waits nowhere: it hears so
+                // first, and nothing of it is kept.
                 let refusal = match self.check(from, version) {
+                    _ if self.takes_for_dead(from, round.incarnation) => Some(Refusal::Dead),
                     Ok(()) => named.map(|holder| Refusal::Named { holder }),
                     Err(Refusal::Behind { .. }) if kept => Some(Refusal::Held { holder: from }),
                     Err(r) => Some(r),

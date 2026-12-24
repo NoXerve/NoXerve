@@ -1137,6 +1137,9 @@ pub enum HoldRefusal {
         /// The member named.
         holder: WorkerId,
     },
+    /// The voter takes the asker's lifetime for over, by membership's
+    /// verdict on it.
+    Dead,
 }
 
 /// A message between candidates.

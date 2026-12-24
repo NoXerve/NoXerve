@@ -292,6 +292,7 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
         Some(Refusal::Superseded) => (5, 0),
         Some(Refusal::NoPath) => (6, 0),
         Some(Refusal::Named { holder }) => (7, holder),
+        Some(Refusal::Dead) => (8, 0),
     }
 }
 
@@ -305,8 +306,9 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
 ///
 /// with `kind` one byte (1 for a pre-vote, 2 for a release, 3 for a
 /// refusal); `refusal` one byte (0 for none, then `recovering`, `behind`,
-/// `held`, `stale`, `superseded`, `no-path` as 1 to 6); `parameter` the version of
-/// `behind`, the holder of `held`, 0 otherwise; `highest` zero for a
+/// `held`, `stale`, `superseded`, `no-path`, `named`, `dead` as 1 to 8);
+/// `parameter` the version of `behind`, the holder of `held` or `named`, 0
+/// otherwise; `highest` zero for a
 /// release; every other integer as 8 bytes, big-endian. `None` for a
 /// vote, which is signed by [`vote_message`].
 pub fn answer_message(

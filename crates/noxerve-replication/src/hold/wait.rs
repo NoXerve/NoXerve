@@ -525,6 +525,20 @@ impl HoldVoter {
         {
             self.waiting.named = None;
         }
+        // A waiter whose lifetime is dead waits no more: it hears so, as a
+        // waiter that is behind does, and is never named.
+        let dead = (self.waiting.open.iter())
+            .find(|&(&w, &(r, _))| self.takes_for_dead(w, r.incarnation))
+            .map(|(&w, &(r, _))| (w, r));
+        if let Some((w, round)) = dead {
+            self.waiting.open.remove(&w);
+            let reply = HoldReply::PreVote {
+                round,
+                refusal: Some(Refusal::Dead),
+                highest: self.durable.highest,
+            };
+            return Some((w, reply));
+        }
         if let Some(holder) = self.waiting.handed.take()
             && let Some((round, _)) = self.waiting.open.remove(&holder)
         {

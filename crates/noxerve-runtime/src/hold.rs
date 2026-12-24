@@ -2033,6 +2033,7 @@ fn most_telling(refusals: &[(Refusal, Token)]) -> Option<Refusal> {
         Refusal::Superseded => 4,
         Refusal::NoPath => 5,
         Refusal::Named { .. } => 6,
+        Refusal::Dead => 7,
     };
     let best = refusals
         .iter()
@@ -2219,6 +2220,7 @@ pub(crate) fn refusal_to_wire(r: Refusal) -> HoldRefusal {
         Refusal::Superseded => HoldRefusal::Superseded,
         Refusal::NoPath => HoldRefusal::NoPath,
         Refusal::Named { holder } => HoldRefusal::Named { holder },
+        Refusal::Dead => HoldRefusal::Dead,
     }
 }
 
@@ -2231,6 +2233,7 @@ fn refusal_from_wire(r: HoldRefusal) -> Refusal {
         HoldRefusal::Superseded => Refusal::Superseded,
         HoldRefusal::NoPath => Refusal::NoPath,
         HoldRefusal::Named { holder } => Refusal::Named { holder },
+        HoldRefusal::Dead => Refusal::Dead,
     }
 }
 

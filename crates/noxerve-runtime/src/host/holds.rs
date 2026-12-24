@@ -167,6 +167,10 @@ impl hold::HostHolding for WorkerState {
                 // A member that makes way asks again by itself: as far as
                 // the program goes, no majority granted it this time.
                 Refusal::Named { .. } => hold::Refusal::NoMajority,
+                // A voter that takes this lifetime for over by a verdict
+                // that may be wrong: no majority granted it this time, and
+                // it asks again at the heartbeat.
+                Refusal::Dead => hold::Refusal::NoMajority,
             })),
             // It had the hold, and a newer epoch may have come since.
             Err(HoldError::Ended(..)) => Ok(Err(hold::Refusal::Superseded)),
