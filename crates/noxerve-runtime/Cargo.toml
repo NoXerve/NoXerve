@@ -28,7 +28,7 @@ noxerve-membership.workspace = true
 noxerve-pkg.workspace = true
 noxerve-placement.workspace = true
 noxerve-replication.workspace = true
-wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "async", "cache", "parallel-compilation"] }
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "component-model-async", "task-group-hook", "std", "async", "cache", "parallel-compilation"] }
 wasmtime-wasi = "51"
 wasmtime-wasi-io = "51"
 ring = "0.17"
