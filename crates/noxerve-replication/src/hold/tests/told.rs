@@ -334,6 +334,140 @@ fn a_back_from_a_better_member_releases_past_the_voters_where_it_made_way() {
     );
 }
 
+/// 20's grant is refused `named` at voter 1 and held by 10 at voter 2:
+/// it makes way at 1, claims 10's hold, and keeps the epoch it asked for.
+/// 10 hands it over with that very epoch, and voter 1 votes for the
+/// handover: it now keeps that epoch for 20. 20 holds; when it lets go,
+/// its release must reach voter 1, which would otherwise keep the epoch
+/// for 20 and give nobody the hold.
+#[test]
+fn a_release_after_holding_reaches_a_voter_where_the_attempt_made_way() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let (round, t) = asks_for_a_grant(&mut c);
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    let held = HoldReply::Refused {
+        round,
+        refusal: Refusal::Held { holder: 10 },
+        highest: token(0),
+    };
+    c.handle(1, sign(1, 20, named));
+    c.handle(2, sign(2, 20, held));
+    assert_eq!(c.made_way_at(), &BTreeSet::from([1]));
+    let take_over = PeerMessage::TakeOver {
+        token: t,
+        certificate: Some(handed(t, &[1, 2])),
+        version: 0,
+        back: true,
+    };
+    c.handle_peer(10, take_over);
+    assert_eq!(c.holding(), Some(t));
+    assert_eq!(releases_of(&c.release(), t), [1, 2, 3]);
+}
+
+/// 20 asks for an epoch, which voters 2 and 3 grant and voter 1 refuses
+/// `named`: 20 holds despite that refusal, and voter 1 may take 20's
+/// confirm as the grant it missed. When 20 lets go, its release reaches
+/// voter 1 too.
+#[test]
+fn a_member_that_holds_despite_a_naming_releases_at_that_voter() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let (round, t) = asks_for_a_grant(&mut c);
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    let granted = HoldReply::Granted {
+        round,
+        token: t,
+        holder: lifetime(20),
+    };
+    c.handle(1, sign(1, 20, named));
+    c.handle(2, sign(2, 20, granted));
+    c.handle(3, sign(3, 20, granted));
+    assert_eq!(c.holding(), Some(t));
+    assert_eq!(releases_of(&c.release(), t), [1, 2, 3]);
+}
+
+/// 20 makes way at voter 1 and keeps the epoch it asked for, claiming
+/// 10's hold. 10 hands that epoch over, with voter 1's vote, but 20 is
+/// behind 10's state version and cannot take it: it releases the epoch,
+/// also at voter 1, which keeps it for 20 now.
+#[test]
+fn a_handover_that_a_member_cannot_take_is_released_where_it_made_way() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let (round, t) = asks_for_a_grant(&mut c);
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    let held = HoldReply::Refused {
+        round,
+        refusal: Refusal::Held { holder: 10 },
+        highest: token(0),
+    };
+    c.handle(1, sign(1, 20, named));
+    c.handle(2, sign(2, 20, held));
+    assert_eq!(c.made_way_at(), &BTreeSet::from([1]));
+    let take_over = PeerMessage::TakeOver {
+        token: t,
+        certificate: Some(handed(t, &[1, 2])),
+        version: 3,
+        back: true,
+    };
+    let out = c.handle_peer(10, take_over);
+    assert_eq!(c.holding(), None);
+    assert_eq!(releases_of(&out, t), [1, 2, 3], "{out:?}");
+}
+
+/// Starts an attempt of `c`, which voters 1 and 2 pre-vote for: the round
+/// of its grant, and the epoch it asks for.
+fn asks_for_a_grant(c: &mut HoldCandidate) -> (RoundId, Stamp) {
+    let pre_votes = c.resume();
+    let Some(Output::Request(_, HoldRequest::PreVote { round: asked, .. })) =
+        pre_votes.first().cloned()
+    else {
+        panic!("{pre_votes:?}");
+    };
+    let yes = HoldReply::PreVote {
+        round: asked,
+        refusal: None,
+        highest: token(0),
+    };
+    let mut out = c.handle(1, sign(1, c.id(), yes));
+    out.extend(c.handle(2, sign(2, c.id(), yes)));
+    let Some(Output::Request(_, HoldRequest::Grant { round, token, .. })) = out.last().cloned()
+    else {
+        panic!("{out:?}");
+    };
+    (round, token)
+}
+
+/// The voters that `out` asks to release `token`.
+fn releases_of(out: &[Output], token: Stamp) -> Vec<WorkerId> {
+    (out.iter())
+        .filter_map(|o| match o {
+            Output::Request(v, HoldRequest::Release { token: t, .. }) if *t == token => Some(*v),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A certificate of `token` handed to 20, by the votes of `voters`.
+fn handed(token: Stamp, voters: &[WorkerId]) -> Certificate {
+    Certificate::from_votes(
+        token,
+        lifetime(20),
+        (voters.iter())
+            .map(|&v| SignedVote::sign(&Instance::default(), 0, token, lifetime(20), &Key(v))),
+    )
+}
+
 /// 10 waits at a voter where 9 holds, and is told so; 9 releases, the
 /// voter names 10, and 9, which ranks before it, comes to hold there again
 /// under a newer epoch. 10 hears of it again: a member that holds again

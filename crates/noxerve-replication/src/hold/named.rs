@@ -88,14 +88,21 @@ impl HoldCandidate {
     /// kept and released later, a `back` or a take-over that an idle
     /// member releases, and one released again once a round ends.
     ///
+    /// A release of an epoch handed to this member ([`given`]), or a newer
+    /// one, goes past no voter: any of them may take that handover at any
+    /// moment, whatever it said before, and would keep the epoch for good
+    /// if the release went past it.
+    ///
     /// [`stays`]: Self::stays
+    /// [`given`]: Self::given
     pub(super) fn release_past_stays(&mut self, token: Stamp, out: &mut Vec<Output>) {
+        let handed = self.given.take_if(|g| *g <= token).is_some();
         if self.stays.is_empty() {
             return;
         }
         let (past, reached): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.stays)
             .into_iter()
-            .partition(|&(_, floor)| token <= floor);
+            .partition(|&(_, floor)| !handed && token <= floor);
         for v in reached.keys() {
             self.made_way_at.remove(v);
         }

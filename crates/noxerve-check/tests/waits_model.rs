@@ -56,6 +56,7 @@ const BETTER: &str = "a voter's naming moves from a member that still waits ther
 const WAITING: &str =
     "a candidate waits at a voter only while the voter keeps its pre-vote or told it otherwise";
 const MADE_WAY: &str = "a candidate waits for the word of a voter where it made way only while the voter keeps its pre-vote or that word is on its way";
+const LET_GO: &str = "a candidate that lets go of an epoch sends the release to every voter that keeps it or that a request of it is on the way to";
 const TOLD: &str = "a waiter that ranks before a voter's holder heard last that it holds there";
 const UNRELEASED: &str =
     "a voter counts out of reach on a report only until the candidate hears from it otherwise";
@@ -217,7 +218,7 @@ fn failures(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
         c,
         &[
             HOLDER, BOUNDED, ONE, NAMING, ASKED, NEWEST, WITHDRAWN, UNRELEASED, SEEN, BETTER,
-            WAITING, TOLD, MADE_WAY,
+            WAITING, TOLD, MADE_WAY, LET_GO,
         ],
     );
 }
@@ -976,4 +977,45 @@ fn a_planted_bug_is_found() {
     });
     let path = path.expect("the bug is found");
     eprintln!("{property}: {:#?}", path.into_actions());
+}
+
+#[test]
+#[ignore]
+fn zz_let_go_probe() {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let num = |k: &str| env(k).map(|v| v.parse::<u8>().unwrap()).unwrap_or(0);
+    let bits = u16::from_str_radix(&env("ZZ_BITS").unwrap(), 2).unwrap();
+    let mut m = WaitsModel::pattern(bits);
+    m.lets_go = env("ZZ_LETS").map(|v| v.parse().unwrap()).unwrap_or(1);
+    m.reranks = num("ZZ_RERANKS");
+    m.reopens = num("ZZ_REOPENS");
+    m.misses = num("ZZ_MISSES");
+    m.delays = num("ZZ_DELAYS");
+    m.probes = num("ZZ_PROBES");
+    let checker = (m.clone().checker().threads(threads()))
+        .finish_when(HasDiscoveries::AnyOf(match env("ZZ_STOP") {
+            Some(_) => [LET_GO, HOLDER].into(),
+            None => [LET_GO, HOLDER].into(),
+        }))
+        .target_state_count(env("ZZ_DFS").map(|v| v.parse().unwrap()).unwrap_or(3_000_000));
+    fn show(m: &WaitsModel, c: &impl Checker<WaitsModel>) {
+        eprintln!("{} states", c.state_count());
+        for (name, _) in c.discoveries() {
+            eprintln!("FOUND {name}");
+        }
+        if std::env::var("ZZ_LAST").is_ok() {
+            for name in [LET_GO, HOLDER] {
+                if let Some(p) = c.discovery(name) {
+                    eprintln!("LAST {:#?}", p.last_state());
+                }
+            }
+        }
+        if std::env::var("WAITS_TRACE").is_ok() {
+            failures_of(m, c, &[HOLDER, LET_GO, HOLDER]);
+        }
+    }
+    match env("ZZ_SIM") {
+        Some(seed) => show(&m, &checker.spawn_simulation(seed.parse().unwrap(), UniformChooser).join()),
+        None => show(&m, &checker.spawn_dfs().join()),
+    }
 }

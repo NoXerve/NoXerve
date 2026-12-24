@@ -17,8 +17,12 @@ impl WaitsModel {
             Property::always(
                 "once the holder is dead, a candidate that reaches a quorum leads to a holder",
                 |m: &Self, w: &World| {
+                    // A candidate that let go wants the hold no more.
+                    let wants = |(i, &c): (usize, &WorkerId)| {
+                        w.let_go & (1 << i) == 0 && m.reaches_quorum(c)
+                    };
                     w.sent > m.allowance(w)
-                        || !m.some_reaches()
+                        || !CANDIDATES.iter().enumerate().any(wants)
                         || !Self::holders(w).is_empty()
                         || !m.is_end(w)
                 },
@@ -68,6 +72,10 @@ impl WaitsModel {
             Property::always(
                 "a waiter that ranks before a voter's holder heard last that it holds there",
                 |_, w: &World| w.waiters_told(),
+            ),
+            Property::always(
+                "a candidate that lets go of an epoch sends the release to every voter that keeps it or that a request of it is on the way to",
+                |_, w: &World| !w.skipped_keeper,
             ),
             Property::always("no two candidates hold at once", |_, w: &World| {
                 Self::holders(w).len() <= 1
@@ -191,6 +199,44 @@ impl World {
                     || self.closes.iter().any(|&(a, b, _)| a == c && b == v)
             })
         })
+    }
+
+    /// The let-go law, of the step from `before` to `w`: a candidate
+    /// that held an epoch in `before` and lets it go in `w`, without a
+    /// successor, sent its release to every voter that kept that epoch for
+    /// it, unreleased, and to every voter that a grant or confirm of that
+    /// epoch was on the way to, which may still come to keep it. Skipped,
+    /// such a voter keeps the epoch for a member that let go: it names that
+    /// member as holder to every other until its lifetime ends.
+    pub(super) fn released_everywhere(before: &World, w: &mut World) {
+        for (c, (old, new)) in before.candidates.iter().zip(&w.candidates).enumerate() {
+            let Some(token) = old.holding() else {
+                continue;
+            };
+            if new.holding() == Some(token) || new.is_handing_over() {
+                continue;
+            }
+            let carries = |links: &BTreeMap<_, VecDeque<Msg>>, v, kind: fn(&HoldRequest) -> Option<Stamp>| {
+                links.get(&(CANDIDATES[c], v)).is_some_and(|queue: &VecDeque<Msg>| {
+                    queue.iter().any(|m| matches!(m, Msg::Request(r) if kind(r) == Some(token)))
+                })
+            };
+            for (&v, voter) in VOTERS.iter().zip(&before.voters) {
+                let d = voter.durable();
+                let keeps = !d.released && d.highest == token && d.holder == Some(old.lifetime());
+                let coming = carries(&before.links, v, |r| match r {
+                    HoldRequest::Grant { token, .. } | HoldRequest::Confirm { token, .. } => Some(*token),
+                    _ => None,
+                });
+                let released = carries(&w.links, v, |r| match r {
+                    HoldRequest::Release { token, .. } => Some(*token),
+                    _ => None,
+                });
+                if (keeps || coming) && !released {
+                    w.skipped_keeper = true;
+                }
+            }
+        }
     }
 
     /// The told law: each candidate whose pre-vote waits at a voter where

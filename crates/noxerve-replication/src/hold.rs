@@ -1239,6 +1239,13 @@ pub struct HoldCandidate {
     /// a newer one, which the voter may keep, goes to it, and the pre-vote
     /// there ends ([`release_past_stays`](Self::release_past_stays)).
     stays: BTreeMap<WorkerId, Stamp>,
+    /// The newest epoch handed to this member by a take-over, until it
+    /// holds that epoch or a newer one, or a release of it goes out: a
+    /// voter may take that handover at any moment, also one where a
+    /// pre-vote of this member is to stay, and keep it for this member
+    /// above the epoch it is known to keep nothing at or below. A release
+    /// of it therefore goes past no voter.
+    given: Option<Stamp>,
     /// The last attempt failed for a reason that no event announces: the
     /// next one waits for the heartbeat, or for a voter to come back.
     stalled: bool,
@@ -1286,6 +1293,7 @@ impl HoldCandidate {
             kept_place: false,
             made_way_at: BTreeSet::new(),
             stays: BTreeMap::new(),
+            given: None,
             stalled: false,
             unreached: BTreeSet::new(),
             next_round: 0,
@@ -2270,8 +2278,14 @@ impl HoldCandidate {
                 .retain(|v| granted.as_ref().is_none_or(|g| !g.contains(v)));
             out = self.withdraw_at(id);
         }
-        // A voter that refused it `named` binds nothing once it holds.
+        // A voter that refused it `named` binds nothing once it holds, and
+        // what its attempts knew of the voters where its pre-vote was to
+        // stay is over: such a voter may keep this epoch now, by the
+        // handover it voted for or a confirm it took as the grant it
+        // missed, and every release of it reaches every voter.
         self.made_way_at.clear();
+        self.stays.clear();
+        self.given = self.given.filter(|&g| g > token);
         self.state = State::Holding {
             token,
             certificate: certificate.clone(),
@@ -2466,6 +2480,7 @@ impl HoldCandidate {
                 let behind = self.version < version;
                 let reading = matches!(self.state, State::PreVote { .. });
                 self.highest = self.highest.max(token);
+                self.given = self.given.max(Some(token));
                 if let Some(c) = certificate
                     && c.token == token
                     && c.holder == self.lifetime()

@@ -61,6 +61,7 @@ impl WaitsModel {
             reopens: 0,
             delays: 0,
             revives: 0,
+            lets_go: 0,
             seen: Default::default(),
             prune: true,
             counts: true,
@@ -173,9 +174,14 @@ impl WaitsModel {
 
     /// Whether some candidate reaches a quorum of voters.
     pub fn some_reaches(&self) -> bool {
+        CANDIDATES.iter().any(|&c| self.reaches_quorum(c))
+    }
+
+    /// Whether `candidate` reaches a quorum of voters.
+    pub(super) fn reaches_quorum(&self, candidate: WorkerId) -> bool {
         let config = self.config();
         let spare = config.voters().len() - config.quorum();
-        CANDIDATES.iter().any(|&c| self.gone(c).len() <= spare)
+        self.gone(candidate).len() <= spare
     }
 
     /// Who reaches whom: bit `3c + v` set when candidate `c` reaches voter

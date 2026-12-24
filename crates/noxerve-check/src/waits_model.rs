@@ -39,6 +39,9 @@
 //!   that it is alive again, as after a false accusation, up to
 //!   [`WaitsModel::revives`] times ([`HoldVoter::verdict`]): it holds there
 //!   again, until the voter learns it dead once more.
+//! - **Letting go.** A candidate that holds may release the hold, up to
+//!   [`WaitsModel::lets_go`] times ([`HoldCandidate::release`]), and then
+//!   wants it no more.
 //! - **Kept epochs.** A candidate that tells a better-ranked member that
 //!   it is back releases the epoch it kept for that member at once
 //!   ([`HoldCandidate::release_kept`]), as the runtime does.
@@ -68,8 +71,8 @@
 //!
 //! # Properties
 //!
-//! - leads to: once every voter knows the holder dead, if a candidate
-//!   reaches a quorum of voters, a candidate gets the hold. Every step
+//! - leads to: once every voter knows the holder dead, if a candidate that
+//!   did not let go reaches a quorum of voters, a candidate gets the hold. Every step
 //!   sends a message, or uses up one in flight or a budget, and the
 //!   messages are bounded, so the model asserts that no run goes on for
 //!   ever. Each run then ends in a state where nothing can happen, and the
@@ -87,6 +90,10 @@
 //! - always: a candidate that made way at a voter waits for its word only
 //!   while the voter keeps its pre-vote, or that word is on its way
 //!   ([`World::made_way_kept`]);
+//! - always: a candidate that lets go of an epoch it holds, without a
+//!   successor, sends the release to every voter that keeps that epoch for
+//!   it, or that a request of it is on the way to
+//!   ([`World::released_everywhere`]);
 //! - always: no two candidates hold at once;
 //! - always: a voter names nobody while another member holds there;
 //! - always: a voter names only a candidate that asked to wait, never one
@@ -121,7 +128,10 @@
 //! candidate that reaches a quorum, it never asks again. The bug
 //! `releases-kept-where-made-way` releases a kept epoch also at the voters
 //! where the candidate made way: the release ends its pre-vote there, and
-//! the candidate waits for a word that never comes.
+//! the candidate waits for a word that never comes. The bug
+//! `stays-past-holding` keeps what an attempt knew of the voters where it
+//! made way once the candidate holds: its release then skips a voter
+//! that keeps the epoch for it, by a handover or a confirm.
 //!
 //! The rule that a voter that comes back while the candidate releases or
 //! holds counts in reach again (planted as `reach-forgets-a-voter-back`)
@@ -132,6 +142,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
+use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     HoldCandidate, HoldConfig, HoldReply, HoldRequest, HoldVoter, Instance, Output, PeerMessage,
     Refusal, RoundId, SignedReply, Verdict,
@@ -223,6 +234,11 @@ pub struct World {
     /// Links that may still open again.
     reopens: u8,
     revives: u8,
+    /// Holds that may still be let go.
+    lets_go: u8,
+    /// The candidates that let go of the hold, by bit: they want it no
+    /// more.
+    let_go: u8,
     /// Whether a link opened again.
     pub reopened: bool,
     /// Grants held back on a link that closed, by candidate and voter:
@@ -256,6 +272,10 @@ pub struct World {
     /// member that it is back, while it waited at a voter where it made
     /// way.
     pub released_past_way: bool,
+    /// A candidate let go of an epoch it held, without a successor, and
+    /// sent no release to a voter that kept that epoch for it, or that a
+    /// request of it was on the way to.
+    pub skipped_keeper: bool,
     /// The id of the link from each candidate to each voter, by candidate
     /// and voter, once it opened again: 0 at first. Kept only when links
     /// may open again.
@@ -342,6 +362,8 @@ pub enum Action {
     /// The candidate hears that the voter is back, over the link that
     /// opened again for a grant that came late or after a missed release.
     Reopened(WorkerId, WorkerId),
+    /// The candidate lets go of the hold it holds.
+    LetGo(WorkerId),
     /// The voter takes in that the link from the candidate with this id
     /// closed, at any moment after it did, also after what the next link
     /// carried.
@@ -373,6 +395,8 @@ pub struct WaitsModel {
     /// alive again, as after a false accusation: it holds there again,
     /// until the voter learns it dead once more.
     pub revives: u8,
+    /// How often a candidate that holds may let the hold go.
+    pub lets_go: u8,
     /// What the check saw, shared by every copy of the model.
     pub seen: Arc<Seen>,
     /// Voters forget a withdrawn round once no pre-vote that it concerns
@@ -426,6 +450,7 @@ impl WaitsModel {
             + used(self.reopens, w.reopens)
             + used(self.delays, w.delays)
             + used(self.revives, w.revives)
+            + used(self.lets_go, w.lets_go)
             + beats
     }
 
@@ -519,6 +544,7 @@ impl World {
             // A holder that may still come back counts twice: once for
             // itself, once for the voter that learns it dead again.
             + 2 * usize::from(self.revives)
+            + usize::from(self.lets_go)
             + 2 * self.delayed.len()
             + self.opened.len()
             + self.closes.len()
@@ -557,6 +583,9 @@ impl Model for WaitsModel {
             reached: BTreeMap::new(),
             reopens: self.reopens,
             revives: self.revives,
+            lets_go: self.lets_go,
+            let_go: 0,
+            skipped_keeper: false,
             reopened: false,
             delayed: BTreeMap::new(),
             opened: BTreeSet::new(),
@@ -649,6 +678,12 @@ impl WaitsModel {
             });
             actions.extend(grants.map(|(&(from, to), _)| Action::Delay(from, to)));
         }
+        if w.lets_go > 0 {
+            let holders = (CANDIDATES.iter().zip(&w.candidates))
+                .filter(|(_, c)| c.holding().is_some())
+                .map(|(&c, _)| Action::LetGo(c));
+            actions.extend(holders);
+        }
         actions.extend(w.delayed.keys().map(|&(c, v)| Action::Arrive(c, v)));
         actions.extend(w.opened.iter().map(|&(c, v)| Action::Reopened(c, v)));
         actions.extend(w.closes.iter().map(|&(c, v, id)| Action::Closed(c, v, id)));
@@ -710,6 +745,14 @@ impl WaitsModel {
                     }
                     self.outputs(&mut w, c, out);
                 }
+            }
+            Action::LetGo(id) => {
+                let c = Self::index(id)?;
+                w.candidates[c].holding()?;
+                w.lets_go -= 1;
+                w.let_go |= 1 << c;
+                let out = w.candidates[c].release();
+                self.outputs(&mut w, c, out);
             }
             Action::Probe(id) => {
                 let c = Self::index(id)?;
@@ -795,6 +838,7 @@ impl WaitsModel {
                 self.outputs(&mut w, c, out);
             }
         }
+        World::released_everywhere(before, &mut w);
         for (old, new) in before.voters.iter().zip(&w.voters) {
             if let (Some(a), Some(b)) = (old.named(), new.named())
                 && a != b
