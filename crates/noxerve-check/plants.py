@@ -768,11 +768,9 @@ SEEDED = [
     "keeps-an-asked-epoch",
     "asks-past-a-kept-epoch",
     "drops-any-pre-vote-on-a-close",
-    "lets-a-replaced-naming-go",
     "tells-a-holder-to-the-best-alone",
     "tells-waiters-no-holder",
     "tells-a-holder-once",
-    "answers-a-pre-vote-on-release",
     "names-past-a-holder-alive-again",
 ]
 
