@@ -76,6 +76,7 @@ impl Mesh {
     /// Answers an invocation that arrived on `link`: runs the callable, or
     /// passes the invocation on to the peer this worker has it from.
     pub(super) fn invoked(self: &Arc<Self>, link: &Arc<Link>, invoke: Invoke) {
+        link.drain.owe();
         let handles = match link.resolve_all(&invoke.callables) {
             Ok(h) => h,
             Err(f) => return link.reply(invoke.id, Err(f)),

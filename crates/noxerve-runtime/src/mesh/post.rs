@@ -174,6 +174,7 @@ fn about(frame: &Frame) -> About {
             ("a message about an effect".into(), vec![], Program)
         }
         Frame::Echo(_) | Frame::Echoed(_) => ("an echo".into(), vec![], Program),
+        Frame::Drain(_) => ("a drain".into(), vec![], Program),
     };
     About { what, which, tells }
 }
@@ -495,6 +496,48 @@ impl Link {
         })
     }
 
+    /// Sends the request that `frame` makes of its id, and waits for its
+    /// answer. A link that drains takes no new request (protocol.md,
+    /// section 9.2).
+    pub(super) async fn request(
+        &self,
+        frame: impl FnOnce(u64) -> Frame,
+        presenting: Option<&Presenting>,
+        deadline: Deadline,
+    ) -> Answer {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("pending lock").insert(id, tx);
+        if self.is_closed() || self.drain.closing() {
+            self.pending.lock().expect("pending lock").remove(&id);
+            return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
+        }
+        if let Err(f) = self.post_presenting(frame(id), presenting) {
+            self.pending.lock().expect("pending lock").remove(&id);
+            return Err(f);
+        }
+        let answer = self.driver.within(deadline, rx).await;
+        self.pending.lock().expect("pending lock").remove(&id);
+        self.drain.step();
+        match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(Failure::new(
+                FailureKind::Unavailable,
+                format!(
+                    "the link to worker {} closed before it answered; whether the call ran is not known",
+                    self.worker
+                ),
+            )),
+            Err(_) => Err(Failure::new(
+                FailureKind::Timeout,
+                format!(
+                    "the deadline passed before worker {} answered; whether the call ran is not known",
+                    self.worker
+                ),
+            )),
+        }
+    }
+
     /// Answers request `id`.
     pub(super) fn reply(self: &Arc<Self>, id: u64, answer: Answer) {
         let result = answer.map(|(value, handles)| Returned {
@@ -504,6 +547,7 @@ impl Link {
         if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
             let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
         }
+        self.drain.answered();
     }
 }
 

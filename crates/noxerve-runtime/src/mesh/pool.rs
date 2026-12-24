@@ -4,9 +4,10 @@
 //! The newest link of a worker serves it. A link of the same start that
 //! it replaced stays open, and may serve again once the newer one closes,
 //! but only on proof that it carries frames both ways: an echo asked on it
-//! after the close, and answered. Once it can no longer serve again, it is
-//! closed. A link opened to ask one question, to
-//! join or to watch a start, never serves. The serving links, the links
+//! after the close, and answered. Once it can no longer serve again, it
+//! drains, and closes once every request on it is answered ([`drain`]). A
+//! link opened to ask one question, to join or to watch a start, never
+//! serves. The serving links, the links
 //! they replaced and the echoes asked change together, under one lock, and
 //! the pool alone says which link may carry frames for a worker
 //! ([`Pool::may_serve`]).
@@ -16,6 +17,9 @@ use std::sync::{MutexGuard, Weak};
 
 use super::*;
 use crate::wire::{Asks, Echo};
+
+mod drain;
+pub(super) use drain::Drain;
 
 /// The serving link of each worker, and what may take its place.
 #[derive(Default)]
@@ -52,7 +56,7 @@ impl Pool {
     /// `link` serves its worker now, unless it has closed; returns the link
     /// it replaced. That one, if open and of the same start, may serve
     /// again. A link that could serve again before, the one replaced
-    /// earlier or the one asked to echo, never can now: it is to be closed
+    /// earlier or the one asked to echo, never can now: it is to drain
     /// ([`Pool::take_ended`]). A link is shut before its close reaches the
     /// pool, so one that is open here is taken out of the pool by its
     /// close.
@@ -82,7 +86,7 @@ impl Pool {
         old
     }
 
-    /// The links that can serve no more, to close: each was replaced, and
+    /// The links that can serve no more, to drain: each was replaced, and
     /// lost its way back.
     pub(super) fn take_ended(&mut self) -> Vec<Arc<Link>> {
         std::mem::take(&mut self.ended)
@@ -123,6 +127,16 @@ impl Pool {
         self.echoing
             .insert(worker, (Arc::downgrade(&old), self.echoes));
         Some((old, self.echoes))
+    }
+
+    /// The peer drains `link`: as if it had closed, it serves no more, and
+    /// it may never serve again.
+    pub(super) fn draining(&mut self, link: &Arc<Link>) -> Option<(Arc<Link>, u64)> {
+        let echo = self.closed(link);
+        if !link.is_closed() {
+            self.displaced.insert(link.id);
+        }
+        echo
     }
 
     /// The echo `id` came back on `link`: it serves its worker again if it
@@ -214,16 +228,14 @@ impl Mesh {
         }
     }
 
-    /// Closes the replaced links that `pool` says can serve no more, once
-    /// the frames queued on each are written: a link that serves nothing
-    /// is not held.
+    /// Drains the replaced links that `pool` says can serve no more: a
+    /// link that serves nothing is not held, but what is under way on it
+    /// is answered first.
     pub(super) fn end_unserving(&self, mut pool: MutexGuard<'_, Pool>) {
         let ended = pool.take_ended();
         drop(pool);
         for link in ended {
-            let rounds = self.leaving.rounds.subscribe();
-            self.driver
-                .spawn(async move { link.close_or_cut(rounds).await });
+            self.drain(&link);
         }
     }
 
@@ -242,6 +254,12 @@ impl Mesh {
     /// it answers.
     pub(super) fn unpool(&self, link: &Arc<Link>) {
         let echo = self.pool.lock().expect("pool lock").closed(link);
+        self.ask_echo(echo);
+        link.drain.step();
+    }
+
+    /// Asks the link the pool names to echo, if any.
+    fn ask_echo(&self, echo: Option<(Arc<Link>, u64)>) {
         if let Some((old, id)) = echo {
             // A link that cannot take it is closing: its own close forgets
             // the echo.

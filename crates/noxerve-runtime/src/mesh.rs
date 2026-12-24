@@ -917,6 +917,7 @@ impl Mesh {
             conn: conn.clone(),
             next_request: AtomicU64::new(0),
             pending: Mutex::new(BTreeMap::new()),
+            drain: pool::Drain::default(),
             exports: Mutex::new(Exports::default()),
             imports: Mutex::new(Imports::default()),
             presented: Mutex::default(),
@@ -1275,6 +1276,7 @@ impl Mesh {
                 });
             }
             Frame::Call(mut call) => {
+                link.drain.owe();
                 // In the order the calls came: a credential presented with
                 // one call may be named by the next.
                 let held = link
@@ -1370,6 +1372,7 @@ impl Mesh {
             Frame::Echo(echo) if link.is_member() => drop(link.post(&Frame::Echoed(echo))),
             Frame::Echo(_) => {}
             Frame::Echoed(echo) => self.echoed(link, echo.id),
+            Frame::Drain(_) => self.drain_heard(link),
             Frame::Hold(HoldFrame { name, key, message }) => {
                 // Every declared hold has one instance per scope; a frame
                 // for a per-key instance names none of them.
@@ -1821,6 +1824,8 @@ pub(crate) struct Link {
     conn: Arc<dyn Connection>,
     next_request: AtomicU64,
     pending: Mutex<BTreeMap<u64, oneshot::Sender<Answer>>>,
+    /// Whether the link drains, and what it still owes (section 9.2).
+    drain: pool::Drain,
     pub(crate) exports: Mutex<Exports>,
     pub(crate) imports: Mutex<Imports>,
     /// The credentials the peer presented on this link, by number.
@@ -1927,44 +1932,6 @@ impl Link {
             .into_iter()
             .map(|h| exports.export(self, h))
             .collect()
-    }
-
-    async fn request(
-        &self,
-        frame: impl FnOnce(u64) -> Frame,
-        presenting: Option<&Presenting>,
-        deadline: Deadline,
-    ) -> Answer {
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().expect("pending lock").insert(id, tx);
-        if self.is_closed() {
-            self.pending.lock().expect("pending lock").remove(&id);
-            return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
-        }
-        if let Err(f) = self.post_presenting(frame(id), presenting) {
-            self.pending.lock().expect("pending lock").remove(&id);
-            return Err(f);
-        }
-        let answer = self.driver.within(deadline, rx).await;
-        self.pending.lock().expect("pending lock").remove(&id);
-        match answer {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(Failure::new(
-                FailureKind::Unavailable,
-                format!(
-                    "the link to worker {} closed before it answered; whether the call ran is not known",
-                    self.worker
-                ),
-            )),
-            Err(_) => Err(Failure::new(
-                FailureKind::Timeout,
-                format!(
-                    "the deadline passed before worker {} answered; whether the call ran is not known",
-                    self.worker
-                ),
-            )),
-        }
     }
 
     /// Queues a request frame. A call that presents a credential names it
