@@ -265,6 +265,17 @@ pub fn say(line: impl std::fmt::Display) {
     let _ = writeln!(std::io::stderr().lock(), "[{name}] {line}");
 }
 
+impl Drop for Cluster {
+    /// The workers that are up stop with the test's runtime, which ends
+    /// once the test returns.
+    fn drop(&mut self) {
+        say(format_args!(
+            "the cluster ends, with workers {:?} up",
+            self.live()
+        ));
+    }
+}
+
 /// Waits until `done` holds, checking it after each short pause; panics
 /// after [`PATIENCE`].
 pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
