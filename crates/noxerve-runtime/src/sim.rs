@@ -205,6 +205,15 @@ pub(crate) struct World(Arc<Shared>);
 /// The machine, and the home, of a test's own tasks.
 const TEST: u64 = 0;
 
+/// The order of events in a world, finer than its clock, whose instants
+/// many events share: each call gives a later number. A world runs on one
+/// thread, so the numbers of its events follow one another as they do.
+pub(crate) fn order() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    ORDER.fetch_add(1, Ordering::Relaxed)
+}
+
 impl World {
     /// The world of `seed`.
     pub(crate) fn new(seed: u64) -> Self {

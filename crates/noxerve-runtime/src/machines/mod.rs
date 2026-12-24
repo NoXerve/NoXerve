@@ -198,6 +198,7 @@ impl Core {
         }
         if round {
             self.links(links::Input::Round, out);
+            self.leave(leave::Input::Round, out);
             let mut overdue = Vec::new();
             let round = calls::Input::Round {
                 round: now,
@@ -317,9 +318,7 @@ impl Machine for Core {
         match input {
             Input::Tick(now) => {
                 self.now = now;
-                self.links(links::Input::Tick, out);
                 self.view(view::Input::Tick, out);
-                self.leave(leave::Input::Tick, out);
                 self.tick_blobs(out);
             }
             Input::Links(i) => self.links(i, out),

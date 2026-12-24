@@ -24,6 +24,7 @@ mod links;
 mod moves;
 mod passed;
 mod placing;
+mod relayed;
 mod sizes;
 mod starts;
 mod twice;

@@ -2,13 +2,11 @@
 //! no link to, through members that link to both.
 //!
 //! **Reachability.** A worker learns that it cannot link to a member when
-//! opening the link opens no connection, or none in time, to reach the
-//! member or to use it as a relay; also when the attempt gave up on the
-//! dial first.
-//! Its `links` state machine marks the member unlinked for
-//! [`UNLINKED_ROUNDS`](crate::machines::links::UNLINKED_ROUNDS) membership
-//! rounds, or until a direct link to it opens: the worker reaches it
-//! through relays meanwhile, and does not dial it as a relay. Each worker
+//! opening the link opens no connection, to reach the member or to use it
+//! as a relay. Its `links` state machine marks the member unlinked until
+//! the next membership round, news of the member, or a direct link to it
+//! that opens: the worker reaches it through relays meanwhile, and does
+//! not dial it as a relay. Each worker
 //! advertises, in its membership metadata (`via`), up to
 //! [`relays::VIA_COUNT`] members that hold a direct link to it, or up to
 //! [`relays::VIA_ALONE`] if it dialled every one of those links: a few
@@ -25,8 +23,8 @@
 //! candidates alike, and dials the destination only after all of them.
 //!
 //! **The stream.** The worker sends [`Frame::RelayOpen`] to the relay,
-//! naming the destination and the source by peer ID, a hop limit and the
-//! time left. A relay that links directly to the destination opens a
+//! naming the destination and the source by peer ID, and a hop limit. A
+//! relay that links directly to the destination opens a
 //! stream on that link; one that does not, and may still pass the stream
 //! through another relay, does so through its own candidates. Each relay
 //! joins the two streams and passes their bytes on. The two ends run the
@@ -34,6 +32,16 @@
 //! IDs) inside the stream, then the frames of any link, hello and
 //! admission first: the result is a [`Link`] like any other, pooled for the
 //! destination, carrying calls, invocations, callables and state.
+//!
+//! **Giving up.** No deadline bounds an open. Each candidate is given up,
+//! for the next, only on an event: its link or the stream closes, or
+//! membership suspects it, declares it dead or sees it leave; the whole
+//! attempt when membership does so of the destination, and, at a relay,
+//! when the opener sends `relay-close` or its link closes. A stream that
+//! comes in shows that its opener and its sender are alive: of them, only
+//! what membership says once it came counts, not a suspicion that stood
+//! before. An open given up before its answer sends `relay-close`, so the
+//! next hop gives up too (`ends`).
 //!
 //! **Failover.** When a relay fails, the streams through it end, and so
 //! does the relayed link: its open requests fail with `unavailable`. A call
@@ -67,6 +75,7 @@ use async_trait::async_trait;
 use noxerve_net::{Carrier, RelaySession};
 use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES};
 
+use self::ends::{Ends, Given, Opening, Pending, doubted, given_up};
 use super::*;
 use crate::wire::{
     META_PEER, META_VIA, META_VIA_DIALLED, RelayClose, RelayCredit, RelayData, RelayOpen,
@@ -75,13 +84,6 @@ use crate::wire::{
 
 /// How many relays a stream may pass through, by default.
 pub(crate) const HOP_LIMIT: u8 = 2;
-
-/// How long opening a relayed stream may take, end to end.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The ticks of the pacer that the handshake of a relayed session may take
-/// (10 s at the pace).
-const HANDSHAKE_TICKS: u64 = 1_000;
 
 /// How often, at most, a worker announces a new `via` list.
 const VIA_EVERY: Duration = Duration::from_secs(1);
@@ -228,6 +230,9 @@ struct Streams {
     /// Streams this worker opened and waits to hear about, and the credit
     /// the answer grants.
     opening: BTreeMap<Key, oneshot::Sender<Result<usize, Refusal>>>,
+    /// Streams that came in and are not passed on yet: a `relay-close`
+    /// from their opener ends the attempt.
+    pending: BTreeMap<Key, Arc<Given>>,
     /// Streams passed on, and reserved for opens in progress.
     bridges: usize,
     /// The same, by the link the stream came in on.
@@ -247,6 +252,7 @@ impl Streams {
             entries: BTreeMap::new(),
             flows: BTreeMap::new(),
             opening: BTreeMap::new(),
+            pending: BTreeMap::new(),
             bridges: 0,
             per_link: BTreeMap::new(),
             reserved: 0,
@@ -333,14 +339,18 @@ pub(crate) struct Relays {
     next_stream: AtomicU64,
     streams: Mutex<Streams>,
     limits: RelayLimits,
-    /// One relayed open at a time per destination, until membership's
-    /// verdict on it.
-    pub(super) gates: Mutex<BTreeMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
+    /// The relayed open under way to each destination: every caller that
+    /// wants a link to it meanwhile waits for its outcome.
+    pub(super) attempts: Mutex<BTreeMap<WorkerId, attempt::Shared>>,
+    /// The number of the last relayed open this worker began.
+    next_attempt: AtomicU64,
     /// The `via` list last announced, whether it names all of this
     /// worker's direct links, and when.
     via: Mutex<(String, bool, Option<u64>)>,
     /// What each member lists, and the members that list each member.
     listing: Mutex<Listing>,
+    /// The opens that wait for membership's doubt of a worker.
+    pub(crate) doubts: ends::Doubts,
     session: OnceLock<Arc<RelaySession>>,
     /// Whether this worker changes the bytes it passes on, to test that
     /// the ends notice.
@@ -350,6 +360,8 @@ pub(crate) struct Relays {
     /// to test that relays refuse it.
     #[cfg(test)]
     greedy: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) probes: probes::Probes,
 }
 
 impl Relays {
@@ -358,14 +370,18 @@ impl Relays {
             next_stream: AtomicU64::new(0),
             streams: Mutex::new(Streams::new(limits)),
             limits,
-            gates: Mutex::new(BTreeMap::new()),
+            attempts: Mutex::new(BTreeMap::new()),
+            next_attempt: AtomicU64::new(0),
             via: Mutex::new((String::new(), false, None)),
             listing: Mutex::new(Listing::default()),
+            doubts: ends::Doubts::default(),
             session: OnceLock::new(),
             #[cfg(test)]
             tamper: AtomicBool::new(false),
             #[cfg(test)]
             greedy: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            probes: probes::Probes::default(),
         }
     }
 
@@ -489,6 +505,10 @@ impl Mesh {
     /// How many relays the streams this worker opens may pass through.
     fn hop_limit(&self) -> u8 {
         #[cfg(test)]
+        if let Some(hops) = *self.relays.probes.hops.lock().expect("hops lock") {
+            return hops;
+        }
+        #[cfg(test)]
         {
             let me = self.key.peer_id();
             let limits = HOP_LIMITS.lock().expect("hop limits lock");
@@ -560,7 +580,7 @@ impl Mesh {
                 Err(u) if u.failure.kind == FailureKind::NotFound => return Err(u.failure),
                 Err(u) => {
                     if u.unreachable {
-                        self.step_links(links::Input::DirectFailed(id, true));
+                        self.unlink(id);
                     }
                     u.failure
                 }
@@ -692,6 +712,8 @@ impl Mesh {
         let via = self.member_via(id);
         self.relays.list(id, via.clone());
         self.step_links(links::Input::Via(id, via));
+        // News of the member: a direct link to it is worth a try again.
+        self.step_links(links::Input::News(id));
     }
 
     /// Whether member `id` says its `via` names all its direct links.
@@ -702,26 +724,27 @@ impl Mesh {
     }
 
     /// The direct link to `relay`, to pass a stream through it: `None` if
-    /// the deadline passed. A member that cannot be reached is unlinked,
-    /// also one whose dial the deadline cut: in all that time it opened no
-    /// link.
+    /// one of `ends` came first, and the attempt is over. A member that
+    /// cannot be reached is unlinked; one that membership doubts meanwhile
+    /// is passed over.
     async fn relay_link(
         self: &Arc<Self>,
         relay: WorkerId,
-        deadline: Deadline,
+        ends: &Ends<'_>,
     ) -> Option<Result<Arc<Link>, Failure>> {
-        match self.driver.within(deadline, self.reach_member(relay)).await {
-            Ok(Ok(link)) => Some(Ok(link)),
-            Ok(Err(u)) => {
+        match self
+            .unless(&ends.and(None, relay), self.reach_member(relay))
+            .await
+        {
+            Some(Ok(link)) => Some(Ok(link)),
+            Some(Err(u)) => {
                 if u.unreachable {
-                    self.step_links(links::Input::DirectFailed(relay, true));
+                    self.unlink(relay);
                 }
                 Some(Err(u.failure))
             }
-            Err(_) => {
-                self.step_links(links::Input::DirectFailed(relay, true));
-                None
-            }
+            None if self.ended(ends) => None,
+            None => Some(Err(doubted(relay))),
         }
     }
 
@@ -729,6 +752,13 @@ impl Mesh {
     #[cfg(test)]
     pub(crate) fn holds_direct_link(&self, id: WorkerId) -> bool {
         self.held_link(id).is_some()
+    }
+
+    /// A direct link to worker `id` failed: it is unlinked.
+    fn unlink(&self, id: WorkerId) {
+        #[cfg(test)]
+        self.relays.probes.unlinked(id);
+        self.step_links(links::Input::DirectFailed(id, true));
     }
 
     /// A direct link to worker `id`: one that is open, or a new one, never
@@ -780,109 +810,6 @@ impl Mesh {
             .session
             .get_or_init(|| Arc::new(session))
             .clone())
-    }
-
-    /// Opens a relayed link to worker `to`; `direct` is why no direct link
-    /// could be opened.
-    async fn relayed_link(
-        self: &Arc<Self>,
-        to: WorkerId,
-        direct: Failure,
-    ) -> Result<Arc<Link>, Failure> {
-        let Some(peer) = self.member_peer(to) else {
-            return Err(direct);
-        };
-        let gate = self
-            .relays
-            .gates
-            .lock()
-            .expect("gates lock")
-            .entry(to)
-            .or_default()
-            .clone();
-        let _turn = gate.lock().await;
-        if let Some(link) = self.pool.lock().expect("pool lock").open(to) {
-            return Ok(link);
-        }
-        let session = self.relay_session()?;
-        let hops = self.hop_limit();
-        let deadline = self.driver.deadline(OPEN_TIMEOUT);
-        let me = self.key.peer_id();
-        // A relay's answer tells more than a relay that cannot be reached.
-        let (mut answered, mut last) = (None, direct);
-        let mut budget = Budget::default();
-        for c in self.relay_candidates(to, &[], hops) {
-            if !budget.admits(&c) {
-                continue;
-            }
-            let relay = c.worker;
-            let first = match self.relay_link(relay, deadline).await {
-                Some(Ok(link)) => link,
-                Some(Err(f)) => {
-                    last = f;
-                    continue;
-                }
-                None => break,
-            };
-            budget.opened += 1;
-            let (key, credit) = match self.open_stream(&first, &peer, &me, hops, deadline).await {
-                Ok(opened) => opened,
-                Err((refusal, sent)) => {
-                    if sent {
-                        self.no_path_through(relay, to, hops, &refusal);
-                    }
-                    answered = Some(refusal_failure(refusal, relay));
-                    continue;
-                }
-            };
-            let carrier = self.stream_end(&first, key, credit);
-            let _ = first.post(&Frame::RelayCredit(RelayCredit {
-                stream: key.1,
-                opener: key.2,
-                bytes: self.relays.limits.window as u64,
-            }));
-            let handshake = session.connect(Box::new(carrier), peer);
-            match self.shake(handshake).await {
-                Ok(conn) => {
-                    let hop = Hop {
-                        via: relay,
-                        opened: true,
-                    };
-                    // Pooled at the peer's hello.
-                    let link = self.adopt_with(conn, hop.opened, Some(hop));
-                    match self.driver.within(deadline, self.greeted(&link)).await {
-                        Ok(Ok(())) => return Ok(link),
-                        Ok(Err(f)) => answered = Some(f),
-                        Err(_) => {
-                            link.conn.abort();
-                            let f =
-                                Failure::new(FailureKind::Timeout, "the peer did not say hello");
-                            answered = Some(f);
-                        }
-                    }
-                }
-                Err(e) => {
-                    answered = Some(Failure::new(
-                        FailureKind::Unavailable,
-                        format!("no session with worker {to} through worker {relay}: {e}"),
-                    ));
-                }
-            }
-        }
-        Err(answered.unwrap_or(last))
-    }
-
-    /// Runs a session's handshake, for at most [`HANDSHAKE_TICKS`]: ended
-    /// before it is over, it ends the stream.
-    async fn shake(
-        &self,
-        handshake: impl Future<Output = Result<Box<dyn Connection>, LinkError>>,
-    ) -> Result<Box<dyn Connection>, LinkError> {
-        let deadline = self.driver.after(HANDSHAKE_TICKS);
-        match self.driver.within(deadline, handshake).await {
-            Ok(result) => result,
-            Err(_) => Err(LinkError::Handshake("no answer in time".into())),
-        }
     }
 
     /// Pools `link` as the link to its member. Of two relayed links
@@ -975,16 +902,18 @@ impl Mesh {
     }
 
     /// Opens a stream towards `to` on `link` and waits for the answer: the
-    /// stream, and the credit the next hop granted. A refusal says whether
-    /// the next hop sent it: one made here, for a link that closed or an
-    /// answer that did not come in time, says nothing of its paths.
+    /// stream, and the credit the next hop granted; or until one of `ends`
+    /// comes first. A refusal says whether the next hop sent it: one made
+    /// here, for a link that closed or an attempt given up, says nothing of
+    /// its paths. An open given up, here or by whoever waits for it, sends
+    /// `relay-close`, so that the next hop gives up too.
     async fn open_stream(
         &self,
         link: &Arc<Link>,
         to: &PeerId,
         from: &PeerId,
         hops: u8,
-        deadline: Deadline,
+        ends: &Ends<'_>,
     ) -> Result<(Key, usize), (Refusal, bool)> {
         let stream = self.relays.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         let key = (link.id, stream, true);
@@ -1000,32 +929,28 @@ impl Mesh {
             to: to.as_bytes().to_vec(),
             from: from.as_bytes().to_vec(),
             hops,
-            deadline_ms: remaining_ms(&self.driver, deadline),
         });
+        let mut opening = Opening {
+            mesh: self,
+            link,
+            key,
+            answered: false,
+        };
+        #[cfg(test)]
+        self.relays.probes.posted(*to);
         let answer = match link.post(&open) {
             Err(f) => Err(((RelayRefusal::Unreachable, f.message), false)),
-            Ok(()) => match self.driver.within(deadline, rx).await {
-                Ok(Ok(answer)) => answer.map_err(|refusal| (refusal, true)),
-                Ok(Err(_)) => Err(((RelayRefusal::Unreachable, "the link closed".into()), false)),
-                Err(_) => {
-                    // Too late: whatever the answer, the stream is not used.
-                    let _ = link.post(&Frame::RelayClose(RelayClose {
-                        stream,
-                        opener: true,
-                    }));
-                    Err((
-                        (RelayRefusal::Unreachable, "no answer in time".into()),
-                        false,
-                    ))
+            Ok(()) => match self.unless(ends, rx).await {
+                Some(Ok(answer)) => {
+                    opening.answered = true;
+                    answer.map_err(|refusal| (refusal, true))
                 }
+                Some(Err(_)) => Err(((RelayRefusal::Unreachable, "the link closed".into()), false)),
+                // Whatever the answer, the stream is not used.
+                None => Err(((RelayRefusal::Unreachable, given_up(ends.given)), false)),
             },
         };
-        self.relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .opening
-            .remove(&key);
+        drop(opening);
         answer.map(|credit| (key, credit))
     }
 
@@ -1037,10 +962,29 @@ impl Mesh {
         }
         match frame {
             Frame::RelayOpen(open) => {
+                // Until it is passed on or refused, the open ends when its
+                // opener gives up: with `relay-close`, which may come
+                // before the open is under way, or as its link closes.
+                let given = Arc::new(Given::default());
+                let key = (link.id, open.stream, false);
+                (self.relays.streams.lock().expect("streams lock"))
+                    .pending
+                    .insert(key, given.clone());
+                // Membership's doubt of the workers it names, and of the
+                // sender, counts from the moment the stream came.
+                let named = [&open.from, &open.to].map(|p| peer_of(p).map(|p| worker_id(&p)));
+                let watched: Vec<WorkerId> =
+                    named.into_iter().flatten().chain([link.worker]).collect();
+                let watch = self.relays.doubts.watch(&watched);
                 let mesh = self.clone();
                 let link = link.clone();
-                self.driver
-                    .spawn(async move { mesh.relay_open(link, open).await });
+                self.driver.spawn(async move {
+                    let _pending = Pending { mesh: &mesh, key };
+                    if link.is_closed() {
+                        given.up();
+                    }
+                    mesh.relay_open(link, open, &given, watch).await;
+                });
             }
             Frame::RelayOpened(RelayOpened { stream, credit }) => {
                 let credit = usize::try_from(credit).unwrap_or(usize::MAX);
@@ -1238,12 +1182,14 @@ impl Mesh {
 
     /// Stream `key` ended: forget it, and close its other half.
     fn close_stream(&self, key: Key) {
-        let removed = self
-            .relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .remove(key);
+        let removed = {
+            let mut streams = self.relays.streams.lock().expect("streams lock");
+            // The opener gave up on a stream still being passed on.
+            if let Some(given) = streams.pending.remove(&key) {
+                given.up();
+            }
+            streams.remove(key)
+        };
         finish_removed(removed);
     }
 
@@ -1253,6 +1199,13 @@ impl Mesh {
         let removed = {
             let mut streams = self.relays.streams.lock().expect("streams lock");
             streams.opening.retain(|key, _| key.0 != id);
+            streams.pending.retain(|key, given| {
+                // Its opener's link closed: as from a `relay-close`.
+                if key.0 == id {
+                    given.up();
+                }
+                key.0 != id
+            });
             let keys: Vec<Key> = streams
                 .entries
                 .keys()
@@ -1265,206 +1218,6 @@ impl Mesh {
         };
         for removed in removed {
             finish_removed(removed);
-        }
-    }
-
-    /// A member asks this worker to open a stream: end it here, or pass it
-    /// on.
-    async fn relay_open(self: Arc<Self>, link: Arc<Link>, open: RelayOpen) {
-        let stream = open.stream;
-        let key = (link.id, stream, false);
-        let refuse = |reason: RelayRefusal, message: String| {
-            let _ = link.post(&Frame::RelayRefused(RelayRefused {
-                stream,
-                reason,
-                message,
-            }));
-        };
-        if !link.is_member() {
-            return refuse(
-                RelayRefusal::Denied,
-                "a worker relays only for admitted members of its group".into(),
-            );
-        }
-        let leaving = self.with_membership(|m| m.has_left()).unwrap_or(true);
-        if leaving {
-            return refuse(
-                RelayRefusal::Unreachable,
-                "this worker is leaving its group".into(),
-            );
-        }
-        let (Some(to), Some(from)) = (peer_of(&open.to), peer_of(&open.from)) else {
-            return refuse(RelayRefusal::Invalid, "a peer ID is 32 bytes".into());
-        };
-        let view = self.view();
-        if !view.contains(worker_id(&from)) {
-            return refuse(
-                RelayRefusal::Denied,
-                format!("worker {} is not in the view", worker_id(&from)),
-            );
-        }
-
-        if to == self.key.peer_id() {
-            // This worker is the end: the session's handshake proves that
-            // the other end is `from`, and admission decides on its hello.
-            let session = match self.relay_session() {
-                Ok(session) => session,
-                Err(f) => return refuse(RelayRefusal::Unreachable, f.message),
-            };
-            let carrier = self.stream_end(&link, key, 0);
-            let _ = link.post(&Frame::RelayOpened(RelayOpened {
-                stream,
-                credit: self.relays.limits.window as u64,
-            }));
-            let handshake = session.accept(Box::new(carrier), Some(from));
-            if let Ok(conn) = self.shake(handshake).await {
-                let hop = Hop {
-                    via: link.worker,
-                    opened: false,
-                };
-                let _ = self.adopt_with(conn, hop.opened, Some(hop));
-                #[cfg(test)]
-                super::greet::RELAYED.lock().unwrap().push((to, from));
-            }
-            return;
-        }
-
-        let to_worker = worker_id(&to);
-        if open.hops == 0 {
-            return refuse(
-                RelayRefusal::HopLimit,
-                "the stream may pass through no more relays".into(),
-            );
-        }
-        if !view.contains(to_worker) {
-            return refuse(
-                RelayRefusal::Unreachable,
-                format!("no worker {to_worker} in the view"),
-            );
-        }
-        let reserved = self
-            .relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .reserve(link.id);
-        if let Err(why) = reserved {
-            return refuse(RelayRefusal::Busy, why);
-        }
-        let wait = Duration::from_millis(open.deadline_ms).min(OPEN_TIMEOUT);
-        let deadline = self.driver.deadline(wait);
-        let hops = open.hops - 1;
-        let mut last = (
-            RelayRefusal::Unreachable,
-            format!("no path to worker {to_worker}"),
-        );
-        let mut opened = None;
-        // A link it holds to the end first; then its candidates, those it
-        // holds links to before any it would dial; then a dial to the end,
-        // unless a direct link to it failed lately. The end comes last: a
-        // stream comes here because its opener could not link to the end,
-        // which may accept no links, and a dial to it would then hang.
-        let held = self.held_link(to_worker).filter(|next| next.peer == to);
-        let mut candidates = match hops {
-            0 => Vec::new(),
-            _ => self.relay_candidates(to_worker, &[link.worker, worker_id(&from)], hops),
-        }
-        .into_iter()
-        .peekable();
-        let mut end = Some(held);
-        let mut budget = Budget::default();
-        loop {
-            let next = if let Some(held) =
-                end.take_if(|held| held.is_some() || candidates.peek().is_none())
-            {
-                match held {
-                    Some(next) => next,
-                    None if self.unlinked().contains(&to_worker) => continue,
-                    None => match self.relay_link(to_worker, deadline).await {
-                        Some(Ok(next)) if next.peer == to => next,
-                        Some(Ok(_)) => continue,
-                        Some(Err(f)) => {
-                            last = (RelayRefusal::Unreachable, f.message);
-                            continue;
-                        }
-                        None => break,
-                    },
-                }
-            } else {
-                let Some(c) = candidates.next() else {
-                    break;
-                };
-                if !budget.admits(&c) {
-                    continue;
-                }
-                let next = match self.relay_link(c.worker, deadline).await {
-                    Some(Ok(next)) => next,
-                    Some(Err(_)) => continue,
-                    None => break,
-                };
-                budget.opened += 1;
-                next
-            };
-            match self.open_stream(&next, &to, &from, hops, deadline).await {
-                Ok((next_key, credit)) => {
-                    opened = Some((next, next_key, credit));
-                    break;
-                }
-                Err((refusal, sent)) => {
-                    if sent && next.worker != to_worker {
-                        self.no_path_through(next.worker, to_worker, hops, &refusal);
-                    }
-                    last = refusal;
-                }
-            }
-        }
-        let mut streams = self.relays.streams.lock().expect("streams lock");
-        match opened {
-            Some((next, next_key, credit)) if !link.is_closed() && !next.is_closed() => {
-                // A window each way, reserved above: the previous hop may
-                // send a window towards `to`, the next hop one back.
-                let window = streams.limits.window;
-                streams.entries.insert(
-                    key,
-                    Entry::Bridge {
-                        link: next.clone(),
-                        key: next_key,
-                    },
-                );
-                streams.entries.insert(
-                    next_key,
-                    Entry::Bridge {
-                        link: link.clone(),
-                        key,
-                    },
-                );
-                streams
-                    .flows
-                    .insert(key, Flow::new(link.clone(), window, 0));
-                streams
-                    .flows
-                    .insert(next_key, Flow::new(next.clone(), window, credit));
-                let _ = link.post(&Frame::RelayOpened(RelayOpened {
-                    stream,
-                    credit: window as u64,
-                }));
-                let _ = next.post(&Frame::RelayCredit(RelayCredit {
-                    stream: next_key.1,
-                    opener: next_key.2,
-                    bytes: window as u64,
-                }));
-            }
-            other => {
-                streams.release(link.id);
-                drop(streams);
-                if let Some((next, next_key, _)) = other {
-                    let _ = next.post(&Frame::RelayClose(RelayClose {
-                        stream: next_key.1,
-                        opener: true,
-                    }));
-                }
-                refuse(last.0, last.1);
-            }
         }
     }
 
@@ -1772,8 +1525,13 @@ impl Drop for StreamEnd {
     }
 }
 
+mod attempt;
+mod ends;
 #[cfg(test)]
 mod listed;
+mod onward;
+#[cfg(test)]
+pub(super) mod probes;
 
 #[cfg(test)]
 // The tests act as programs do: they start tasks and wait on the clock.
@@ -1865,6 +1623,17 @@ mod tests {
             sees(&worker, |n| n > 1).await;
         }
         Member { worker, counts }
+    }
+
+    /// Waits until `done`: it looks again at each tick of `worker`'s
+    /// pacer, as membership's news comes in, also news that tells the
+    /// program nothing, such as the members another lists. No count of
+    /// time ends the wait.
+    pub(super) async fn hears(worker: &Worker, mut done: impl FnMut() -> bool) {
+        let driver = worker.mesh().driver.clone();
+        while !done() {
+            assert!(driver.ticks(1).await, "the worker left");
+        }
     }
 
     /// Waits until the number of workers in `worker`'s view passes
@@ -2409,7 +2178,6 @@ mod tests {
             to: to.as_bytes().to_vec(),
             from: key.peer_id().as_bytes().to_vec(),
             hops: 2,
-            deadline_ms: 1000,
         }))
         .await
         .unwrap();
@@ -2421,6 +2189,31 @@ mod tests {
         };
         assert_eq!(refused.reason, RelayRefusal::Denied);
         conn.close().await;
+        for m in [b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    /// The open to a member panics: its callers fail, and it leaves no
+    /// entry behind, so the next caller opens anew.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_that_panics_leaves_no_open_behind() {
+        let [ka, kb] = keys();
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        all_see(&[&a, &b]).await;
+        let (mesh, to) = (a.worker.mesh().clone(), b.worker.id());
+        mesh.panic_next_open();
+        let (first, got) = mesh.relay_to_counted(to).await;
+        let failure = got.map(|l| l.via).unwrap_err();
+        assert!(
+            failure.message.contains("without an outcome"),
+            "{failure:?}"
+        );
+        let attempts = mesh.relays.attempts.lock().unwrap().len();
+        assert_eq!(attempts, 0, "the open that panicked left its entry");
+        let (next, _) = mesh.relay_to_counted(to).await;
+        assert_ne!(first, next, "the next caller got the open that panicked");
         for m in [b, a] {
             m.worker.shutdown().await;
         }

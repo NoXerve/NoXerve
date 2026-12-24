@@ -319,7 +319,7 @@ impl Group {
                 0..4 => self.task(),
                 4..6 if open => self.arrives(link),
                 6..9 if open => self.answered(link),
-                9 => self.step(Input::Tick),
+                9 => self.step(Input::Round),
                 _ => {}
             }
             return;
