@@ -77,6 +77,15 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
+    /// The rounds of `member` that wait here or that the voter named.
+    pub(super) fn rounds_of(&self, member: WorkerId) -> impl Iterator<Item = super::Incarnation> {
+        let open = self.open.get(&member).map(|&(r, _)| r.incarnation);
+        let named = (self.named)
+            .filter(|&(n, ..)| n == member)
+            .map(|(_, r, _)| r.incarnation);
+        open.into_iter().chain(named)
+    }
+
     /// `member` runs `incarnation` now: what an older lifetime withdrew
     /// is older than every round of this one.
     pub(super) fn forget_withdrawn(&mut self, member: WorkerId, incarnation: super::Incarnation) {
@@ -510,9 +519,9 @@ impl HoldVoter {
     /// grant. Call it after every change of the voter's state, verdicts and
     /// lifetimes included, and after [`withdraw`](Self::withdraw).
     pub fn due(&mut self) -> Option<(WorkerId, HoldReply)> {
-        // A member named that is dead goes as if its link closed.
-        if let Some((n, ..)) = self.waiting.named
-            && self.dead.contains(&n)
+        // A member named whose lifetime is dead goes as if its link closed.
+        if let Some((n, r, _)) = self.waiting.named
+            && self.takes_for_dead(n, r.incarnation)
         {
             self.waiting.named = None;
         }

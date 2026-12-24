@@ -513,8 +513,8 @@ PLANTS = {
     "names-past-a-holder-alive-again": [
         (
             HOLD,
-            "                if self.dead.remove(&member)\n",
-            f"                if self.dead.remove(&member) && !{on('names-past-a-holder-alive-again')}\n",
+            "        if holding.is_none()\n            && let Some(h) = self.holding()\n",
+            f"        if holding.is_none() && !{on('names-past-a-holder-alive-again')}\n            && let Some(h) = self.holding()\n",
         )
     ],
     "keeps-claims-after-giving-up": [

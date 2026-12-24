@@ -593,8 +593,12 @@ pub struct Vote {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HoldVoter {
     durable: VoterDurable,
-    /// Members whose current lifetime membership declared dead or gone.
-    dead: BTreeSet<WorkerId>,
+    /// For each member membership declared dead or gone, the newest of
+    /// its lifetimes so declared: that one and every older one are over,
+    /// and a newer one is alive until a verdict on it says otherwise.
+    /// `None` if the voter knew no lifetime of the member at the verdict:
+    /// then every lifetime is taken for over until an alive verdict.
+    dead: BTreeMap<WorkerId, Option<Incarnation>>,
     /// The incarnation each member is known to run now.
     lifetimes: BTreeMap<WorkerId, Incarnation>,
     /// The pre-votes that wait here until the voter can grant.
@@ -638,24 +642,93 @@ impl HoldVoter {
         })
     }
 
-    /// Takes in membership's verdict on `member`'s current lifetime.
+    /// Takes in membership's verdict on `member`'s current lifetime: the
+    /// one the voter knows it runs, by its link's handshake
+    /// ([`lifetime`](Self::lifetime)), or else the newest it has heard of
+    /// from it, as holder or as a pre-vote that waits here. A verdict on a
+    /// lifetime never reaches the next one: see
+    /// [`verdict_on`](Self::verdict_on).
     pub fn verdict(&mut self, member: WorkerId, verdict: Verdict) {
+        let Some(incarnation) = self.known_lifetime(member) else {
+            let holding = self.holding();
+            match verdict {
+                Verdict::Dead => {
+                    self.dead.insert(member, None);
+                }
+                Verdict::Alive | Verdict::Suspect => {
+                    self.dead.remove(&member);
+                }
+            }
+            self.after_verdict(member, holding);
+            return;
+        };
+        self.verdict_on(member, incarnation, verdict);
+    }
+
+    /// Takes in membership's verdict on lifetime `incarnation` of `member`.
+    /// A dead one ends that lifetime and every older one, never a newer
+    /// one: a member that comes back runs a new lifetime, alive until a
+    /// verdict on it says otherwise. An alive one takes back a death of
+    /// that same lifetime, declared by mistake, and makes it the lifetime
+    /// the voter knows of the member, if it is newer.
+    pub fn verdict_on(&mut self, member: WorkerId, incarnation: Incarnation, verdict: Verdict) {
+        let holding = self.holding();
         match verdict {
             Verdict::Dead => {
-                self.dead.insert(member);
+                let newest = match self.dead.get(&member) {
+                    Some(Some(d)) => incarnation.max(*d),
+                    _ => incarnation,
+                };
+                self.dead.insert(member, Some(newest));
             }
             Verdict::Alive | Verdict::Suspect => {
-                // A holder taken for dead by mistake holds again here: it
-                // comes to hold as by a grant, for the naming and the
-                // waiters.
-                if self.dead.remove(&member)
-                    && let Some(h) = self.holding()
-                    && h.worker == member
+                if self
+                    .dead
+                    .get(&member)
+                    .is_some_and(|d| d.is_none_or(|d| d == incarnation))
                 {
-                    self.waiting.held_again(member, self.durable.highest);
+                    self.dead.remove(&member);
+                }
+                if self.lifetimes.get(&member).is_none_or(|&i| i < incarnation) {
+                    self.lifetime(member, incarnation);
                 }
             }
         }
+        self.after_verdict(member, holding);
+    }
+
+    /// A verdict on `member` came, where the voter took `holding` to hold
+    /// before it. A holder taken for dead by mistake holds again here: it
+    /// comes to hold as by a grant, for the naming and the waiters.
+    fn after_verdict(&mut self, member: WorkerId, holding: Option<Holder>) {
+        if holding.is_none()
+            && let Some(h) = self.holding()
+            && h.worker == member
+        {
+            self.waiting.held_again(member, self.durable.highest);
+        }
+    }
+
+    /// The lifetime of `member` that a verdict without one is about: the
+    /// one its link's handshake showed, or else the newest the voter heard
+    /// of from it.
+    fn known_lifetime(&self, member: WorkerId) -> Option<Incarnation> {
+        if let Some(&i) = self.lifetimes.get(&member) {
+            return Some(i);
+        }
+        let held = (self.durable.holder)
+            .filter(|h| h.worker == member)
+            .map(|h| h.incarnation);
+        held.into_iter().chain(self.waiting.rounds_of(member)).max()
+    }
+
+    /// Whether this voter takes lifetime `incarnation` of `member` for
+    /// over by membership's verdict. A verdict on one lifetime says
+    /// nothing of a newer one.
+    pub fn takes_for_dead(&self, member: WorkerId, incarnation: Incarnation) -> bool {
+        self.dead
+            .get(&member)
+            .is_some_and(|d| d.is_none_or(|d| incarnation <= d))
     }
 
     /// Takes in that `member` runs incarnation `incarnation` now, as its
@@ -675,7 +748,7 @@ impl HoldVoter {
 
     /// Whether `holder`'s lifetime is over, as far as this voter knows.
     fn over(&self, holder: Holder) -> bool {
-        self.dead.contains(&holder.worker)
+        self.takes_for_dead(holder.worker, holder.incarnation)
             || self
                 .lifetimes
                 .get(&holder.worker)

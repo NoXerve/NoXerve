@@ -121,12 +121,19 @@ const NAMED_PAST_A_WAITER: &[u64] = &[20811180355, 20811186095];
 /// late, while it refused it `named`.
 const ASKED_AGAIN_AFTER_AN_ANSWER: &[u64] = &[20811063437];
 
+/// A seed on which a voter took a lifetime for dead by a verdict on an
+/// older one of the same member: it said yes to a candidate while it held
+/// a live holder's grant, and then kept nothing of that yes, as it took the
+/// candidate's new lifetime for dead too.
+const A_VERDICT_ON_AN_OLDER_LIFETIME: &[u64] = &[20808155509];
+
 #[test]
 fn seeds_pass() {
     let seeds: Vec<u64> = (ONCE.iter())
         .flat_map(|&(_, _, _, seeds, _)| seeds.iter().copied())
         .chain(NAMED_PAST_A_WAITER.iter().copied())
         .chain(ASKED_AGAIN_AFTER_AN_ANSWER.iter().copied())
+        .chain(A_VERDICT_ON_AN_OLDER_LIFETIME.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);

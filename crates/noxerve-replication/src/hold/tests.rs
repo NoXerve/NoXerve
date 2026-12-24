@@ -653,6 +653,68 @@ fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
 }
 
 #[test]
+fn a_verdict_on_one_lifetime_never_reaches_the_next() {
+    let round2 = |seq| RoundId {
+        incarnation: 2,
+        seq,
+    };
+    let mut v = HoldVoter::new();
+    v.lifetime(10, 1);
+    v.lifetime(20, 1);
+    // Lifetime 1 of 10 and of 20 dies; both come back as lifetime 2.
+    v.verdict_on(10, 1, Verdict::Dead);
+    v.verdict_on(20, 1, Verdict::Dead);
+    v.lifetime(10, 2);
+    v.lifetime(20, 2);
+    assert!(v.takes_for_dead(10, 1) && !v.takes_for_dead(10, 2));
+    // Lifetime 2 of 10 is granted the hold, and holds: 20, a rival, is
+    // refused as while any holder lives.
+    let grant10 = HoldRequest::Grant {
+        round: round2(1),
+        token: token(1),
+        version: 0,
+    };
+    assert!(matches!(v.handle(10, &grant10), HoldReply::Granted { .. }));
+    assert_eq!(
+        v.holding(),
+        Some(Holder {
+            worker: 10,
+            incarnation: 2
+        })
+    );
+    let pre_vote20 = HoldRequest::PreVote {
+        round: round2(1),
+        version: 0,
+        probe: false,
+    };
+    assert_eq!(
+        refusal(&v.handle(20, &pre_vote20)),
+        Some(Refusal::Held { holder: 10 })
+    );
+    // A verdict without a lifetime is on the one the voter knows: here 2.
+    v.verdict(10, Verdict::Dead);
+    assert!(v.takes_for_dead(10, 2));
+    assert_eq!(v.holding(), None);
+    // So is the candidate's: its pre-vote waits here, and is named now.
+    let (named, reply) = v.due().unwrap();
+    assert_eq!(named, 20);
+    assert_eq!(refusal(&reply), None);
+    // A verdict on an older lifetime, late, ends no newer one.
+    let mut w = HoldVoter::new();
+    w.lifetime(10, 2);
+    w.handle(10, &grant10);
+    w.verdict_on(10, 1, Verdict::Dead);
+    assert!(w.holding().is_some());
+    // Nor does an alive verdict on an older lifetime take back a death of
+    // a newer one.
+    w.verdict_on(10, 2, Verdict::Dead);
+    w.verdict_on(10, 1, Verdict::Alive);
+    assert_eq!(w.holding(), None);
+    w.verdict_on(10, 2, Verdict::Alive);
+    assert!(w.holding().is_some());
+}
+
+#[test]
 fn a_vote_changes_nothing_until_it_is_stored() {
     let mut v = HoldVoter::new();
     let before = v.clone();
@@ -2595,6 +2657,12 @@ mod voter_properties {
 
     use super::*;
 
+    /// Whether the model takes `h`'s lifetime for dead.
+    fn takes_for_dead(dead: &BTreeMap<WorkerId, Option<u64>>, h: Holder) -> bool {
+        dead.get(&h.worker)
+            .is_some_and(|d| d.is_none_or(|d| h.incarnation <= d))
+    }
+
     #[derive(Clone, Debug)]
     enum Step {
         PreVote {
@@ -2685,20 +2753,38 @@ mod voter_properties {
             steps in prop::collection::vec(step(), 1..200)
         ) {
             let mut v = HoldVoter::new();
-            // The model: the tokens granted, and the members declared dead
-            // or known to run another lifetime.
+            // The model: the tokens granted, the newest lifetime of each
+            // member declared dead (`None`: whichever, as none was known),
+            // and the lifetime each member is known to run. A verdict is on
+            // the lifetime known, by its link or else as holder of record,
+            // and ends that one and the older ones only.
             let mut granted: BTreeSet<Stamp> = BTreeSet::new();
-            let mut dead: BTreeSet<WorkerId> = BTreeSet::new();
+            let mut dead: BTreeMap<WorkerId, Option<u64>> = BTreeMap::new();
             let mut lifetimes: BTreeMap<WorkerId, u64> = BTreeMap::new();
             for s in steps {
                 let before = v.clone();
                 let request = match s {
                     Step::Verdict(m, verdict) => {
+                        let held = v.durable().holder.filter(|h| h.worker == m);
+                        let known = lifetimes.get(&m).copied().or(held.map(|h| h.incarnation));
                         v.verdict(m, verdict);
-                        if verdict == Verdict::Dead {
-                            dead.insert(m);
-                        } else {
-                            dead.remove(&m);
+                        match (verdict, known) {
+                            (Verdict::Dead, Some(i)) => {
+                                let newest = dead.get(&m).copied().flatten().map_or(i, |d| d.max(i));
+                                dead.insert(m, Some(newest));
+                            }
+                            (Verdict::Dead, None) => {
+                                dead.insert(m, None);
+                            }
+                            (_, Some(i)) => {
+                                if dead.get(&m).is_some_and(|d| d.is_none_or(|d| d == i)) {
+                                    dead.remove(&m);
+                                }
+                                lifetimes.entry(m).or_insert(i);
+                            }
+                            (_, None) => {
+                                dead.remove(&m);
+                            }
                         }
                         continue;
                     }
@@ -2759,7 +2845,7 @@ mod voter_properties {
                         if let Some(h) = d.holder
                             && h.worker != to.worker
                         {
-                            let over = dead.contains(&h.worker)
+                            let over = takes_for_dead(&dead, h)
                                 || lifetimes.get(&h.worker).is_some_and(|&i| i != h.incarnation);
                             let own = handover && h.worker == from;
                             prop_assert!(
@@ -2770,7 +2856,7 @@ mod voter_properties {
                         if handover {
                             // Only to a successor whose lifetime is not
                             // over, at the epoch after the released one.
-                            prop_assert!(!dead.contains(&to.worker));
+                            prop_assert!(!takes_for_dead(&dead, to));
                             prop_assert!(
                                 lifetimes.get(&to.worker).is_none_or(|&i| i == to.incarnation)
                             );

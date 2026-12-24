@@ -1246,7 +1246,7 @@ impl Bus {
                     "verdict {client}@{boot} {verdict:?} at {server}"
                 ));
                 if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
-                    v.verdict(client, verdict);
+                    v.verdict_on(client, boot, verdict);
                     self.due(server);
                 }
             }
@@ -1272,7 +1272,7 @@ impl Bus {
                     let boot = self.nodes[&client].boot;
                     self.log(format_args!("accuse {client}@{boot} at {server}"));
                     if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
-                        v.verdict(client, Verdict::Dead);
+                        v.verdict_on(client, boot, Verdict::Dead);
                         self.due(server);
                     }
                     let t = self.now + self.rng.range(self.p.detect.0, self.p.detect.1);
@@ -1540,7 +1540,7 @@ impl Bus {
             node.pace = pace;
             if let Some(v) = node.voter.as_mut() {
                 for &(c, boot) in &lifetimes {
-                    v.verdict(c, Verdict::Alive);
+                    v.verdict_on(c, boot, Verdict::Alive);
                     v.lifetime(c, boot);
                 }
             }
