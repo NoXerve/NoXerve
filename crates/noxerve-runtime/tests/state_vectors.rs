@@ -18,12 +18,12 @@ use noxerve_runtime::replication::hold::{
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, Asks, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim, EpochReply,
-    EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder, HoldKey,
-    HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
-    HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
-    Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root,
-    Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
+    self, Asks, Drain, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim,
+    EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder,
+    HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound,
+    HoldSeal, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply,
+    MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag,
+    Root, Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
 };
 use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
@@ -795,6 +795,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
             Frame::Echoed(Echo {
                 id: 0xfedc_ba98_7654_3210,
             }),
+        ),
+        (
+            "drain, on a link that can serve no more, and its answer",
+            Frame::Drain(Drain {}),
         ),
         (
             "effect-wait for a claim with 64-bit worker and incarnation",

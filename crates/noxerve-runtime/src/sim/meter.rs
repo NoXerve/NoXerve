@@ -266,6 +266,7 @@ fn kind_of(frame: &Frame) -> String {
         Frame::EffectWait(_) => ("effects", "wait"),
         Frame::EffectDone(_) => ("effects", "done"),
         Frame::Echo(_) | Frame::Echoed(_) => ("link", "echo"),
+        Frame::Drain(_) => ("link", "drain"),
     };
     format!("{of}.{says}")
 }

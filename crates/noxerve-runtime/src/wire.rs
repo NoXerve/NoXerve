@@ -151,7 +151,14 @@ pub enum Frame {
     Echo(Echo),
     /// The answer to an [`Echo`], with its id.
     Echoed(Echo),
+    /// The sender opens no request on this link any more, and closes it
+    /// once every request on it is answered (protocol.md, section 9.2).
+    Drain(Drain),
 }
+
+/// A drain of a link; it carries nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drain {}
 
 /// An echo between two workers, and its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

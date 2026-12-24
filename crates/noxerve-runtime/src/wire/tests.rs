@@ -57,6 +57,7 @@ fn frames_round_trip() {
     round_trip(Frame::Join(Join { id: 1 }));
     round_trip(Frame::Echo(crate::wire::Echo { id: 5 }));
     round_trip(Frame::Echoed(crate::wire::Echo { id: 5 }));
+    round_trip(Frame::Drain(crate::wire::Drain {}));
     let start = |worker| Start {
         worker,
         incarnation: 2,

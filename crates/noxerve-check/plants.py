@@ -205,6 +205,14 @@ PLANTS |= {
             "        let old = self.serving.insert(worker, link.clone());\n",
         )
     ],
+    "direct-not-asked-back": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "                link.relayed && !o.relayed && o.incarnation() == link.incarnation()\n",
+            "                link.relayed && !o.relayed && o.incarnation() == link.incarnation()\n"
+            f"                    && !{on_runtime('direct-not-asked-back')}\n",
+        )
+    ],
     "no-successor-answer": [
         (
             RUNTIME + "joining/watch.rs",
@@ -623,6 +631,8 @@ CHECKS = {
     "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
     "holds-back-at-hello": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_link_opened_again_by_the_same_start_serves_it_at_once",
+    "direct-not-asked-back": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::pool::tests::a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one",
     "no-successor-answer": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",

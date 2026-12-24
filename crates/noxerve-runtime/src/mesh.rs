@@ -959,6 +959,7 @@ impl Mesh {
             conn: conn.clone(),
             next_request: AtomicU64::new(0),
             pending: Mutex::new(BTreeMap::new()),
+            drain: pool::Drain::default(),
             exports: Mutex::new(Exports::default()),
             imports: Mutex::new(Imports::default()),
             presented: Mutex::default(),
@@ -1349,6 +1350,7 @@ impl Mesh {
                 });
             }
             Frame::Call(mut call) => {
+                link.drain.owe();
                 // In the order the calls came: a credential presented with
                 // one call may be named by the next.
                 let held = link
@@ -1385,6 +1387,7 @@ impl Mesh {
                 };
                 let mesh = self.clone();
                 let link = link.clone();
+                let owed = post::Owed::new(&link, call.id);
                 self.driver.spawn(async move {
                     let deadline = mesh
                         .driver
@@ -1404,12 +1407,12 @@ impl Mesh {
                         )
                         .await;
                     drop(root);
-                    link.reply(call.id, answer);
+                    owed.answer(answer);
                 });
             }
             Frame::Invoke(invoke) => self.invoked(link, invoke),
             Frame::Reply(reply) => {
-                let waiter = link.pending.lock().expect("pending lock").remove(&reply.id);
+                let waiter = link.settle(reply.id);
                 let answer = match reply.result {
                     Ok(Returned { value, callables }) => {
                         link.resolve_all(&callables).map(|handles| (value, handles))
@@ -1444,6 +1447,7 @@ impl Mesh {
             Frame::Echo(echo) if link.is_member() => drop(link.post(&Frame::Echoed(echo))),
             Frame::Echo(_) => {}
             Frame::Echoed(echo) => self.echoed(link, echo.id),
+            Frame::Drain(_) => self.drain_heard(link),
             Frame::Hold(HoldFrame { name, key, message }) => {
                 #[cfg(test)]
                 if link.is_member() {
@@ -1902,6 +1906,8 @@ pub(crate) struct Link {
     conn: Arc<dyn Connection>,
     next_request: AtomicU64,
     pending: Mutex<BTreeMap<u64, oneshot::Sender<Answer>>>,
+    /// Whether the link drains, and what it still owes (section 9.2).
+    drain: pool::Drain,
     pub(crate) exports: Mutex<Exports>,
     pub(crate) imports: Mutex<Imports>,
     /// The credentials the peer presented on this link, by number.
@@ -2008,44 +2014,6 @@ impl Link {
             .into_iter()
             .map(|h| exports.export(self, h))
             .collect()
-    }
-
-    async fn request(
-        &self,
-        frame: impl FnOnce(u64) -> Frame,
-        presenting: Option<&Presenting>,
-        deadline: Deadline,
-    ) -> Answer {
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().expect("pending lock").insert(id, tx);
-        if self.is_closed() {
-            self.pending.lock().expect("pending lock").remove(&id);
-            return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
-        }
-        if let Err(f) = self.post_presenting(frame(id), presenting) {
-            self.pending.lock().expect("pending lock").remove(&id);
-            return Err(f);
-        }
-        let answer = self.driver.within(deadline, rx).await;
-        self.pending.lock().expect("pending lock").remove(&id);
-        match answer {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(Failure::new(
-                FailureKind::Unavailable,
-                format!(
-                    "the link to worker {} closed before it answered; whether the call ran is not known",
-                    self.worker
-                ),
-            )),
-            Err(_) => Err(Failure::new(
-                FailureKind::Timeout,
-                format!(
-                    "the deadline passed before worker {} answered; whether the call ran is not known",
-                    self.worker
-                ),
-            )),
-        }
     }
 
     /// Queues a request frame. A call that presents a credential names it
@@ -2438,6 +2406,10 @@ mod tests {
         incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
         pub(super) sent: Mutex<Vec<Frame>>,
         pub(super) closed: AtomicBool,
+        /// How many frames were sent when the link closed.
+        pub(super) closed_at: std::sync::OnceLock<usize>,
+        /// Wakes whoever waits on a frame sent or the close.
+        pub(super) news: Notify,
         closing: Notify,
     }
 
@@ -2451,6 +2423,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(wire::decode(&frame).unwrap());
+            self.news.notify_waiters();
             Ok(())
         }
         async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
@@ -2465,7 +2438,9 @@ mod tests {
         }
         fn abort(&self) {
             self.closed.store(true, Ordering::Relaxed);
+            let _ = self.closed_at.set(self.sent.lock().unwrap().len());
             self.closing.notify_one();
+            self.news.notify_waiters();
         }
         fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
             Ok([0; 32])
@@ -2612,7 +2587,7 @@ mod tests {
     }
 
     /// The hello of a member's start `incarnation`.
-    fn hello_of(incarnation: u64) -> Hello {
+    pub(super) fn hello_of(incarnation: u64) -> Hello {
         let detail = Detail::default();
         let listen = "quic://127.0.0.1:9";
         Mesh::hello_from("org.example.starts", "", listen, incarnation, &[], &detail)
@@ -2623,12 +2598,25 @@ mod tests {
         peer: PeerId,
         hello: Hello,
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        link_via(mesh, peer, hello, (true, None))
+    }
+
+    /// The same, opened by this worker or the peer, and relayed through
+    /// `hop` if any.
+    pub(super) fn link_via(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        hello: Hello,
+        (opened, hop): (bool, Option<relay::Hop>),
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let fed = Arc::new(Fed {
             peer,
             incoming: tokio::sync::Mutex::new(rx),
             sent: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
+            closed_at: std::sync::OnceLock::new(),
+            news: Notify::new(),
             closing: Notify::new(),
         });
         struct Shared(Arc<Fed>);
@@ -2653,7 +2641,7 @@ mod tests {
                 self.0.export(label)
             }
         }
-        mesh.adopt(Box::new(Shared(fed.clone())));
+        mesh.adopt_with(Box::new(Shared(fed.clone())), opened, hop);
         tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
             .unwrap();
         (fed, tx)
