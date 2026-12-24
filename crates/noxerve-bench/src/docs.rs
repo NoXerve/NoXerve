@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use crate::compare::Counts as Instructions;
 use crate::counts::{Counts, Declared};
 use crate::graph::{Graph, short};
-use crate::growth::{Bound, Excess, Series, excesses, exponent};
+use crate::growth::{Bound, Excess, Series, Tolerance, excesses, exponent};
 use crate::replaced::{REPLACED, replaced};
 
 /// The sizes of the tables.
@@ -72,7 +72,7 @@ impl Judged<'_> {
 }
 
 /// Judges every promise of `counts`.
-pub fn judge(counts: &Counts, tolerance: impl Fn(&Declared) -> f64) -> Vec<Judged<'_>> {
+pub fn judge(counts: &Counts, tolerance: impl Fn(&Declared) -> Tolerance) -> Vec<Judged<'_>> {
     let judged = counts.declared.iter().map(|declared| {
         let series = counts.series(&declared.cost, &declared.metric);
         let verdict = match excesses(&series, declared.bound, tolerance(declared)) {
@@ -531,7 +531,7 @@ mod tests {
     }
 
     fn faults(counts: &Counts) -> usize {
-        let judged = judge(counts, |_| 0.1);
+        let judged = judge(counts, |_| Tolerance::share(0.1));
         judged.iter().filter_map(Judged::fault).count()
     }
 
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn fills_a_table_twice_the_same() {
         let counts = counts(true);
-        let judged = judge(&counts, |_| 0.1);
+        let judged = judge(&counts, |_| Tolerance::share(0.1));
         let workloads = [("a.n_30".into(), 1_234_567), ("a.n_3".into(), 12)];
         let tables = tables(&counts, &judged, &workloads.into());
         let sizes = "12 (n = 3); 1,234,567 (n = 30)";

@@ -10,6 +10,9 @@
 //!     cargo test --release -p noxerve-runtime --lib count_costs -- --ignored --nocapture
 //! ```
 //!
+//! `NOXERVE_COUNT_PARTS=operations,maps` counts only those parts ([`Part`]),
+//! so that CI counts each part in a job of its own and merges the runs.
+//!
 //! An operation is run by workers drawn from the seed, one after the other,
 //! on keys of its own. Counted are the messages of its own mechanism from
 //! its start until the last one that it causes, so neither membership nor
@@ -17,6 +20,10 @@
 //! worker sends, and the count of open links goes with them. What it costs
 //! to replace a lost holder is in [`lost`], and what it costs a group to
 //! form, until it is quiet, in [`forms`].
+//!
+//! Each part of the count runs in a world of its own, built from the same
+//! seed ([`Part`]), so a change to one mechanism moves only the counts of
+//! the parts that use it.
 
 use serde_json::{Map, Value as Json, json};
 
@@ -379,10 +386,10 @@ impl Counted {
         }
     }
 
-    async fn holds(&self) {
+    /// The first use of the hold settles who votes, and every worker then
+    /// asks the voters for their keys, once.
+    async fn first_use(&self) {
         let lead = |w: &Worker| w.hold("lead").unwrap();
-        // The first use settles who votes, and every worker then asks the
-        // voters for their keys, once.
         let (home, w) = self.any();
         let workers = self.workers();
         let first = async {
@@ -394,6 +401,11 @@ impl Counted {
         self.world.sleep(Duration::from_secs(10)).await;
         lead(&w).release().await.unwrap();
         self.world.sleep(Duration::from_secs(5)).await;
+    }
+
+    async fn holds(&self) {
+        let lead = |w: &Worker| w.hold("lead").unwrap();
+        self.first_use().await;
         for _ in 0..HOLDERS {
             let (home, w) = self.any();
             let next = loop {
@@ -540,8 +552,65 @@ fn kinds(count: &Count, one: f64) -> Map<String, Json> {
     kinds.collect()
 }
 
-/// The costs in a group of `members` workers, in the run of `seed`.
-fn costs_of(members: u64, seed: u64) -> Json {
+/// The parts of a count. Each is counted in a world of its own, built from
+/// the same seed. Every world forms the group and uses the hold once, so a
+/// change to either moves every part; a change to anything else moves only
+/// the parts that use it: a change to calls, say, leaves the counts of a
+/// hold's replacement as they were.
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    /// The group forms, and then uses its hold.
+    Forms,
+    Idle,
+    Contested,
+    /// Calls, the state kinds, and what kept effect keys cost.
+    Operations,
+    Maps,
+    Losses,
+}
+
+impl Part {
+    const ALL: [(Part, &'static str); 6] = [
+        (Part::Forms, "forms"),
+        (Part::Idle, "idle"),
+        (Part::Contested, "contested"),
+        (Part::Operations, "operations"),
+        (Part::Maps, "maps"),
+        (Part::Losses, "losses"),
+    ];
+
+    /// The parts that `NOXERVE_COUNT_PARTS` names, by the names of
+    /// [`Part::ALL`], or every part.
+    fn named() -> Vec<Part> {
+        let Ok(text) = std::env::var("NOXERVE_COUNT_PARTS") else {
+            return Part::ALL.map(|(part, _)| part).to_vec();
+        };
+        let part = |name: &str| {
+            let found = Part::ALL.iter().find(|(_, n)| *n == name.trim());
+            found
+                .unwrap_or_else(|| panic!("NOXERVE_COUNT_PARTS: no part is named {name:?}"))
+                .0
+        };
+        text.split(',').map(part).collect()
+    }
+}
+
+/// The costs that `parts` count in a group of `members` workers, in the
+/// runs of `seed`.
+fn costs_of(members: u64, seed: u64, parts: &[Part]) -> Json {
+    let mut costs = Map::new();
+    for &part in parts {
+        costs.extend(counted_in(members, seed, part));
+    }
+    json!({"members": members, "seed": seed, "costs": costs})
+}
+
+/// The costs that `part` counts, in a world of its own built from `seed`.
+/// Every world forms the same group of `members` workers. All but the
+/// first then use the hold once, as the first does before it counts the
+/// hold, so that every member record names the voters, and wait until the
+/// group is quiet; what that cost is not counted.
+fn counted_in(members: u64, seed: u64, part: Part) -> Map<String, Json> {
     let world = World::new(seed);
     world.lean();
     let group = Counted {
@@ -550,43 +619,55 @@ fn costs_of(members: u64, seed: u64) -> Json {
         costs: Arc::default(),
     };
     world.run(async move {
-        let told = |what: &str| {
+        let told = || {
             let now = group.world.now();
-            eprintln!("{members} members, seed {seed}, {now:?}: {what}");
+            eprintln!("{members} members, seed {seed}, {now:?}: counted {part:?}");
         };
+        let mut costs = Map::new();
         let forms = group.forms(members).await;
-        told("counted the group until it is quiet");
-        group.holds().await;
-        told("counted the holds");
+        if let Part::Forms = part {
+            costs.insert(forms::FORMS.into(), forms);
+            group.holds().await;
+            costs.extend(group.means());
+            told();
+            return costs;
+        }
+        group.first_use().await;
+        group.costs.lock().unwrap().clear();
         // At least a minute, then until no news is left to pass on.
         group.world.sleep(60 * ROUND).await;
         group.quiet().await;
-        let idle = group.idle().await;
-        told("counted the idle group");
-        group.contend().await;
-        // Until the hold is with the worker that ranks first.
-        let rest = (60 + members / 4) as u32 * ROUND;
-        group.world.sleep(rest).await;
-        let contested = group.idle().await;
-        group.stop_contending().await;
-        told("counted the group with a contested hold");
-        group.operations().await;
-        group.blobs().await;
-        let kept = group.kept().await;
-        told("counted the operations");
-        let mut map = group.maps().await;
-        told("counted the writes to a map");
-        let losses = group.losses(&told).await;
-        told("counted the losses of a holder");
-        let mut costs = group.means();
-        costs.extend(losses);
-        costs.insert(forms::FORMS.into(), forms);
-        costs.insert(IDLE.into(), idle);
-        costs.insert(CONTESTED.into(), contested);
-        costs.insert(EFFECT_KEPT.into(), kept);
-        map["least"] = json!(least::least(MAP_WRITE, members));
-        costs.insert(MAP_WRITE.into(), map);
-        json!({"members": members, "seed": seed, "costs": costs})
+        match part {
+            Part::Forms => unreachable!("counted above"),
+            Part::Idle => {
+                costs.insert(IDLE.into(), group.idle().await);
+            }
+            Part::Contested => {
+                group.contend().await;
+                // Until the hold is with the worker that ranks first.
+                let rest = (60 + members / 4) as u32 * ROUND;
+                group.world.sleep(rest).await;
+                costs.insert(CONTESTED.into(), group.idle().await);
+            }
+            Part::Operations => {
+                group.operations().await;
+                group.blobs().await;
+                let kept = group.kept().await;
+                costs.extend(group.means());
+                costs.insert(EFFECT_KEPT.into(), kept);
+            }
+            Part::Maps => {
+                let mut map = group.maps().await;
+                map["least"] = json!(least::least(MAP_WRITE, members));
+                costs.insert(MAP_WRITE.into(), map);
+            }
+            Part::Losses => {
+                let said = |what: &str| eprintln!("{members} members, seed {seed}: {what}");
+                costs.extend(group.losses(&said).await);
+            }
+        }
+        told();
+        costs
     })
 }
 
@@ -603,11 +684,13 @@ fn listed(name: &str, or: &str) -> Vec<u64> {
 fn count_costs() {
     let sizes = listed("NOXERVE_COUNT_MEMBERS", "3");
     let seeds = listed("NOXERVE_COUNT_SEEDS", "1");
+    let parts = Part::named();
+    let parts = &parts;
     let mut runs = Vec::new();
     for members in sizes {
         let of_size = std::thread::scope(|s| {
             let runs: Vec<_> = (seeds.iter())
-                .map(|&seed| s.spawn(move || costs_of(members, seed)))
+                .map(|&seed| s.spawn(move || costs_of(members, seed, parts)))
                 .collect();
             let ended = runs.into_iter().map(|r| r.join().expect("a run"));
             ended.collect::<Vec<_>>()

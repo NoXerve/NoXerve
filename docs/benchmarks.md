@@ -48,7 +48,7 @@ cargo run --release -p noxerve-sim -- --only membership --members 300
 cargo run --release -p noxerve-bench --bin idle-wakes -- --workers 30
 
 # Frames, bytes and syncs of whole workers in the simulated world
-NOXERVE_COUNT_MEMBERS=3,30 NOXERVE_COUNT_SEEDS=1,2,3,4,5 NOXERVE_COUNT_TO=runs.json \
+NOXERVE_COUNT_MEMBERS=3,30 NOXERVE_COUNT_SEEDS=1,2,3,4,5,6,7,8,9,10 NOXERVE_COUNT_TO=runs.json \
   cargo test --release -p noxerve-runtime --lib count_costs -- --ignored
 
 # Every growth and limit, then the tables and graphs of this page
@@ -148,7 +148,7 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 
 | Metric | Definition, unit | Why it matters | Measured by, sizes | Limit | Status |
 |---|---|---|---|---|---|
-| Time until a crash is noticed | rounds from the crash until every worker has dropped the worker | calls and holds wait for the verdict | `noxerve-sim --only crashes`, `membership`; 3, 5, 30, 300, 1,000, nightly 3,000 and 5,000 | [4 + 4 × max(1, log₁₀ n) + 4 × ⌈log₁₀ n⌉](placement.md#gossip-membership), and 8 more in `crashes` | Each change |
+| Time until a crash is noticed | rounds from the crash until every worker has dropped the worker | calls and holds wait for the verdict | `noxerve-sim --only crashes`, `membership`; 3, 5, 30, 300, 1,000, nightly 3,000 and 5,000; the growth of `crashes` judged on the median of seeds 1 to 5 | [4 + 4 × max(1, log₁₀ n) + 4 × ⌈log₁₀ n⌉](placement.md#gossip-membership), and 8 more in `crashes` | Each change |
 | Replacing a lost holder | frames, bytes and syncs of a hold from the loss of its holder until the next one holds, the rounds that this takes, and whether the next one is the next in order | a job that one worker does must go on cheaply without that worker | `count_costs`; a crash, a power loss and a planned handover at 3, 30, 300, nightly 1,000 | [frames constant but for the announcement](#replacing-a-lost-holder), always the next in order | Each change |
 | Many crashes at once | the same when a tenth or almost half of the group crashes | a rack or a power line fails as one | `noxerve-sim --only crashes`; same sizes | [with log n at most](#growth) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 | Wrong verdicts | running workers declared dead | a healthy worker is thrown out | the same, also with slow workers and loss | 0 | Each change |
@@ -223,6 +223,8 @@ These are conditions, not scores: a benchmark result is valid only for code that
 ## What an operation costs
 
 Counted on whole workers in the simulated world, by its own links and disks: the frames and bytes that all workers together send for one operation, until it returns and after that; the longest chain of messages that wait for one another until it returns, which is its [span](foundations.md#depth-and-span) in messages, as the mean of the runs; the rounds that this takes, where a frame travels for up to 10 ms and a round is one second; and the syncs of all workers together. A request with its reply is a chain of 2, which is one round trip. Values are at 3, 30 and 300 workers, or one number where they are equal.
+
+Each part of the count runs in a world of its own, built from the same seed, and on CI in a job of its own (`NOXERVE_COUNT_PARTS`): the group forms and then uses its hold; the idle group; the contested hold; the calls and state operations; the writes to a map; and the losses of a holder. Every world forms the same group, and all but the first use the hold once and wait until the group is quiet before they count. So what every world shares is the forming of the group and the hold's first use: a change to either moves every part, and a change to any other mechanism moves only the counts of the parts that use it.
 
 <!-- counted: operations -->
 
@@ -401,11 +403,11 @@ Workers start 50 ms apart, each through up to three that started before it. The 
 
 | Until the group is quiet | At 3, 30 and 300 workers |
 |---|---|
-| new records that a worker announced of itself | 2.67, 7.5, 15.3 |
-| frames sent by a worker | 24.3, 139, 1,069 |
-| bytes sent by a worker | 12.6 k, 293 k, 4.43 M |
-| bytes sent by the busiest worker | 13.7 k, 371 k, 12.8 M |
-| rounds until every worker sees every other | 1.2, 8.52, 42.7 |
+| new records that a worker announced of itself | 2.67, 7.48, 15.3 |
+| frames sent by a worker | 24.3, 141, 1,069 |
+| bytes sent by a worker | 12.6 k, 292 k, 4.43 M |
+| bytes sent by the busiest worker | 14.6 k, 358 k, 12.8 M |
+| rounds until every worker sees every other | 1.2, 8.64, 42.7 |
 | rounds from then until the group is quiet | 4, 28, 262 |
 
 <!-- end -->
@@ -449,7 +451,7 @@ CI measures each cost at several sizes and checks two things:
 1. **Step.** Between neighbouring sizes a < b, the cost c(b) is at most c(a) × f(b) / f(a) for the declared growth f. A constant part of the cost only makes this generous.
 2. **Difference.** Over three sizes a < b < d, c(d) is at most c(b) + (c(b) − c(a)) × (f(d) − f(b)) / (f(b) − f(a)), which is what the first two sizes predict. The constant part cancels, so it cannot hide a growth either.
 
-Both allow 5% for instructions and 10% for seeded counts, where each value is the median of the seeds. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
+Both allow 5% for instructions and 10% for seeded counts, and counts of rounds one round more, since rounds pass in whole protocol periods and one draw moves a median by about a round, where each value is the median of the seeds: 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300 and 1 at 1,000. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
 
 CI does not choose the curve by fitting: several curves fit a few points about equally well, and the question is only whether the cost stays below the declared one. The local exponent in the table is for readers.
 
@@ -502,7 +504,7 @@ A promise that is known to be broken is listed with [what has to change](#what-b
 
 <!-- end -->
 
-Instructions are of one caller. "Log n, in steps" is the number of digits of n: each worker passes a piece of news on a whole number of times for each digit. "Log (n ÷ 3)" is log n for what starts at three replicas at once.
+Instructions are of one caller. "Log (n ÷ 3)" is log n for what starts at three replicas at once.
 
 Broadcasts of the runtime library go from the sender to each worker, n − 1 calls. Broadcast trees (planned in the runtime library) have a declared growth of log n for their depth and of a constant for the copies each worker forwards; `noxerve-sim` measures 4 and 5 hops and 1.05 and 1.10 copies at [1,000](https://github.com/NoXerve/NoXerve/actions/runs/50420053022) and [5,000](https://github.com/NoXerve/NoXerve/actions/runs/50027170275) workers. It also measures the rounds until all know that a worker left, 5.6 and 6.9, and until the views agree after the last join, 23 and 29.5, at the same sizes. The rounds until each half of a split group drops the other, 82.5 and 121 at 1,000 and 2,000, have no declared growth yet.
 
