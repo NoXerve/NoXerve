@@ -124,7 +124,7 @@ It prints `Hello, world. π ≈ 3.14…, from 1000 chunks.` The digits are fixed
 
 **Before the asynchronous platform interface lands, there is no speedup yet.** Until a component can wait on several calls at once, `spread` runs the chunks one after another, each on the worker its key gives. That is one of the schedules a task group allows. Everything above already holds: the same π on any number of nodes, the same π after a crash, the refusals and the failure behaviour. But 300 nodes take as long as one, plus a hop per chunk. The step that makes the speedup real is [Order of work, step 14](#order-of-work), the asynchronous platform interface. Then the chunks run at once on every worker, and the program does not change.
 
-**A chunk whose key lands on the worker running `hello` runs in place.** That worker is busy with `hello`, so a hop to it would wait for itself. A call to a `read-only` or `idempotent` function that lands on its caller's own worker therefore runs there as a nested call ([Calls](#calls)).
+**A chunk whose key lands on the worker running `hello` runs in place.** That worker is busy with `hello`, so a hop to it would wait for itself. A call to a `read-only`, `idempotent` or unkeyed `once` function that lands on its caller's own worker therefore runs there as a nested call ([Calls](#calls)). A keyed `once` function never runs in place: a body run there writes no effect record.
 
 ### Before and after
 
@@ -315,8 +315,8 @@ The generated WIT includes each function's law as the first line of its document
 |---|---|---|---|
 | `#[read_only]` | `read-only` | retry, send a second copy, run copies at once, run in place | read state, call `read-only` functions, log |
 | `#[idempotent]` | `idempotent` | retry, send a second copy, run in place | the above; write merge state with whole-value `put`, `remove` and `merge`; call `idempotent` functions, and keyed `once` functions with a derived key; make callables |
-| `#[once(key = p)]` | `once` with `effect-key = "p"` | retry and send a second copy, since the callee runs once per key | everything: linearizable writes, compare-and-set, holds, fenced writes, and calls of any law. `self.key(..)` derives from this call's own key. |
-| `#[once]` | `once` | nothing: one worker, once | everything. `self.key(..)` derives from the call's root. |
+| `#[once(key = p)]` | `once` with `effect-key = "p"` | retry and send a second copy, since the callee runs once per key; never run in place, since only its effect record takes each key once | everything: linearizable writes, compare-and-set, holds, fenced writes, and calls of any law. `self.key(..)` derives from this call's own key. |
+| `#[once]` | `once` | run in place, once: its caller is `once` too and is never repeated | everything. `self.key(..)` derives from the call's root. |
 
 The grade is a type parameter of `self`, and every handle's methods carry bounds on it. A write in a `read-only` function is not a run-time check: the method does not exist on that handle's type. The bounds carry `#[diagnostic::on_unimplemented]` messages, so the error names the rule instead of a trait.
 
@@ -423,7 +423,8 @@ A call made outside any call, from `start` or from a hold's hook, has no deadlin
 
 **Calls that come back.** A hosted component runs one call at a time, until the asynchronous platform interface lets it run several. Two rules cover calls that come back to a worker:
 
-- **Run in place.** A call to a `read-only` or `idempotent` function that routes to its caller's own worker runs there, as a nested call. Rule S1 makes this correct, because such a function holds nothing bound to the instance. π relies on it.
+- **Run in place.** A call to a `read-only`, `idempotent` or unkeyed `once` function that routes to its caller's own worker runs there, as a nested call. Rule S1 makes this correct, because such a function holds nothing bound to the instance. An unkeyed `once` callee is called only from a `once` caller, which is never repeated, so it still runs once. π relies on it.
+- **Never in place for a keyed `once` function.** Its effect record is what takes each key once, whichever worker a copy reaches, and a body run in place writes none: a retried `idempotent` caller alone in its group would run it twice for one key. So its call has no body to run here, `on_all` does not compile for it (`on_all_keyed`), and a worker alone in its group fails the call with `unavailable` until NoXerve itself runs it through the record.
 - **Refused at once.** Any other call whose path comes back to a worker that is waiting in the same call tree is refused with `Error::Cycle`. The error names the path as `service.function` at each hop, and there is no setting for re-entry. Each call carries its path from its root, as it already carries its root ([R8](foundations.md#r8-effect-keys)), so the refusal needs no message of its own.
 
 **Refused.**
@@ -1185,7 +1186,7 @@ The platform package becomes `noxerve:platform@0.2.0`. A host links 0.1 and 0.2 
 | Interface | 0.2 |
 |---|---|
 | `types` | `error` loses `timeout` and gains `refused(string)`, `cancelled`, `cycle(list<string>)` and `fenced(u64)`. `duration` goes. |
-| `peer` | becomes `call`, with one `call` and one `gather` function that take a `target` record (selector `key(list<u8>)`, `any` or `all`, plus `scope`), and `caller`. There are no `-within` forms, since the host carries the running call's deadline itself, and no `attempt`, since the runtime library chooses where each attempt goes. A call to a `read-only` or `idempotent` function that routes to the caller's own worker returns `here`, and the bindings run it in place. |
+| `peer` | becomes `call`, with one `call` and one `gather` function that take a `target` record (selector `key(list<u8>)`, `any` or `all`, plus `scope`), and `caller`. There are no `-within` forms, since the host carries the running call's deadline itself, and no `attempt`, since the runtime library chooses where each attempt goes. A call to a `read-only`, `idempotent` or unkeyed `once` function that routes to the caller's own worker returns `here`, and the bindings run it in place; a keyed `once` one never does. |
 | `group` | keeps `my-id`. `peers` leaves the user world. |
 | `state` | `store` becomes `table`. `get` returns the value and its tag. There are `put`, `remove`, `merge`, `add`, a `compare-and-set` that takes the tag read, fenced `put` and `remove` that take a token, `keys` and `watch`. The `log` and `blobs` resources join it. |
 | `hold` | unchanged, except that `refusal` loses the worker id of `held` |
@@ -1203,7 +1204,7 @@ The platform package becomes `noxerve:platform@0.2.0`. A host links 0.1 and 0.2 
 | The host runs a component's calls and waits concurrently, through the asynchronous platform interface. | spreads that run at once; cancellation by drop; hooks that wait while a hold is held | in flight (asynchronous platform interface) |
 | The host exposes the `log` kind to components. | `Log` handles | in flight (log-kind exposure) |
 | The host knows each running call's law and refuses imports it does not allow: a write in a `read-only` call; an unkeyed `once` call from an `idempotent` call; and, in an `idempotent` call, a whole-value write to a merge key the call read first. | the floor under the grades for every language | new |
-| Each call carries its path. A call to a `read-only` or `idempotent` function that lands on its caller's worker runs in place, and any other call that comes back to a waiting worker is refused with `cycle`. | calls that come back | new; lands in the calls state machine of the worker's deterministic core |
+| Each call carries its path. A call to a `read-only`, `idempotent` or unkeyed `once` function that lands on its caller's worker runs in place; a keyed `once` call that lands there runs through its effect record, written and checked as for any other worker; any other call that comes back to a waiting worker is refused with `cycle`. | calls that come back | new; lands in the calls state machine of the worker's deterministic core |
 | `wasi:random/insecure` is linked to draws by pedigree, and `wasi:clocks` is not linked for 0.2 components. | copies of a call draw alike; no clocks in service code | new; uses the seeded draws of the deterministic core |
 | `compare-and-set`, fenced writes and typed values in `state.table` | linearizable and fenced state for components | compare-and-set exists for program workers; fenced writes to keyed state are new in the runtime library |
 | Calls through imports in user mode, with the link-time check of laws | `#[import]` fields | planned in the runtime library (calls to other services) |
@@ -1340,7 +1341,7 @@ Every refusal is a test:
 | A retry count, a hedge delay or any setting for repeating a call | The callee's law decides repetition (rule 3). A caller's count would be a second owner of the same mechanism. |
 | A `Duration`, a timer, a sleep or a timeout in service code | Waits end on events. Deadlines come from the edge, and the host carries them. |
 | A target, hold operation or query that names or returns a worker to act on, or an "am I responsible for this key" test | G1. Acting alone takes a hold, and reaching a key's worker takes a call by key. |
-| A setting for re-entry into a component that runs one call at a time | Calls to `read-only` and `idempotent` functions run in place, and other calls that come back are refused at once. A setting would make a deadlock a configuration choice. |
+| A setting for re-entry into a component that runs one call at a time | Calls to `read-only`, `idempotent` and unkeyed `once` functions run in place, keyed `once` calls only through their effect records, and other calls that come back are refused at once. A setting would make a deadlock a configuration choice. |
 | SDK forms for service primitives the runtime library does not serve yet, failing with "unsupported" at run time | Wrong code fails before it runs. A form appears in the SDK when it works. |
 | A `spawn`, a thread pool or a scheduler inside the SDK | Concurrency comes from the asynchronous platform interface, which the host owns. Until then, futures are polled to completion in order, which the law allows. |
 | A journal or a replay of service code | The callees' effect records are the journal: a copy of a call derives the same keys and gets the recorded answers. |
@@ -1389,7 +1390,7 @@ It also names other runtime work that has not started. A step that waits on noth
 | 2 | The interface written once: WIT generated from the `impl`, or checked against a given WIT | `trybuild`: `stale_wit`, `wit_mismatch` | step 1 |
 | 3 | Grades as types: the view `S<'call, G>`, bounds with diagnostics | `trybuild`: `write_in_read_only`, `view_escapes` | step 1 |
 | 4 | Typed calls: stubs, `by_key`, `on_all`, `scope`; `spread`, `join!` and `Combine`; the π example; `functions::` and `Payload` on calls go | `trybuild`: `once_from_idempotent`, `concat_unordered`, `float_sum`, `task_escapes`; host tests of typed round trips; π gives the same digits on 1, 3 and 5 workers, and after a worker is killed | step 3 |
-| 5 | Calls that come back: run in place for `read-only` and `idempotent` functions; the path on each call; `Error::Cycle` | `a_read_only_call_to_its_own_worker_runs_in_place`; `a_call_cycle_is_refused_at_once_with_its_path` | the in-place part, nothing; the path, the calls state machine in the worker's deterministic core (in progress) |
+| 5 | Calls that come back: run in place for `read-only`, `idempotent` and unkeyed `once` functions, never for keyed `once` ones; the path on each call; `Error::Cycle` | `trybuild`: `on_all_keyed`; `a_read_only_call_to_its_own_worker_runs_in_place`; `a_keyed_call_to_its_own_worker_runs_through_its_record`; `a_call_cycle_is_refused_at_once_with_its_path` | the in-place part, nothing; the path, the calls state machine in the worker's deterministic core (in progress) |
 | 6 | Repetition leaves the caller: `.retry` and `.hedge_after` go | `trybuild`: `retry_removed`, `hedge_removed`; `the_callee_law_decides_retries` | step 4 |
 | 7 | State fields over `map` and `register`: typed values, `get`, `put`, `remove`, `keys` | `trybuild`: `cas_on_merge`, `merge_on_linearizable`, `update_on_merge`, `linearizable_from_idempotent` | step 3 |
 | 8 | Compare-and-set and `modify` for components: `Versioned`, `Swap`, tags on reads in the WIT | `trybuild`: `cas_with_value`, `cas_twice`; host test of a contended `modify` | step 7 |

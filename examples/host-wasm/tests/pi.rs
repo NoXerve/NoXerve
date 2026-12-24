@@ -58,8 +58,10 @@ async fn hello(addr: &str) -> String {
 /// How many chunks each worker has counted so far, once they have counted
 /// `at_least` in all: every chunk of a `hello` is counted at least once,
 /// and a worker logs a chunk before it answers for it.
+/// Only a line printed ends a wait.
 fn counted(workers: &mut [Running], at_least: usize) -> BTreeMap<u64, usize> {
     loop {
+        let seen = common::lines_printed();
         let counts: BTreeMap<u64, usize> = workers
             .iter_mut()
             .map(|w| (w.worker, w.count(CHUNK)))
@@ -67,7 +69,7 @@ fn counted(workers: &mut [Running], at_least: usize) -> BTreeMap<u64, usize> {
         if counts.values().sum::<usize>() >= at_least {
             return counts;
         }
-        std::thread::yield_now();
+        common::next_line(seen);
     }
 }
 

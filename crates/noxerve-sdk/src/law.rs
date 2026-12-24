@@ -110,6 +110,24 @@ impl<G: MayMerge> CallableFrom<G> for Idempotent {}
 impl<G: MayMerge> CallableFrom<G> for Keyed {}
 impl<G: MayAct> CallableFrom<G> for Once {}
 
+/// The laws under which this worker may run a call of the function itself,
+/// in place, rather than send it: [`ReadOnly`], [`Idempotent`] and
+/// unkeyed [`Once`]. A keyed `once` function runs only through its effect
+/// record, which takes each key once whichever worker a copy reaches, and
+/// a body run in place writes none. So a call of a keyed function has no
+/// body to run here, and [`Call::on_all`](crate::calls::Call::on_all)
+/// does not compile for it.
+#[diagnostic::on_unimplemented(
+    message = "a `once` function with an effect key runs only through its effect record, never in place on the calling worker",
+    label = "a keyed `once` function",
+    note = "`on_all` runs this worker's own share in place, which would write no effect record and could run the function twice for one key; call it with `.by_key(..)`, or without a route, so that it runs through its record"
+)]
+pub trait RunsHere: Law {}
+
+impl RunsHere for ReadOnly {}
+impl RunsHere for Idempotent {}
+impl RunsHere for Once {}
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for super::ReadOnly {}

@@ -140,6 +140,11 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
 
         impl<'call, G: #law> ::core::marker::Copy for #ty<'call, G> {}
 
+        // A call is made from a view, and checked against its grade.
+        impl<'call, G: #law> ::noxerve::calls::OfGrade for #ty<'call, G> {
+            type Grade = G;
+        }
+
         #[allow(dead_code)]
         impl<'call, G: #law> #ty<'call, G> {
             #[doc(hidden)]
@@ -640,6 +645,16 @@ fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) ->
             ::std::boxed::Box::pin(async move { #run })
         })
     };
+    // A keyed `once` function runs only through its effect record: its
+    // call has no body to run on this worker.
+    let make = if matches!(law, Law::Once(Some(_))) {
+        quote!(::noxerve::calls::Call::__keyed(self, #call_name, __args, #decode))
+    } else {
+        quote! {
+            let __view = self.__noxerve_as::<#law_ty>();
+            ::noxerve::calls::Call::__new(self, #call_name, __args, #here, #decode)
+        }
+    };
     quote! {
         #(#docs)*
         #vis fn #name(&self, #(#args: #params),*) -> ::noxerve::calls::Call<'call, #law_ty, #result>
@@ -649,8 +664,7 @@ fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) ->
             let __args = ::noxerve::calls::args([
                 #(::noxerve::value::ToValue::to_value(&#args)),*
             ]);
-            let __view = self.__noxerve_as::<#law_ty>();
-            ::noxerve::calls::Call::__new::<G>(#call_name, __args, #here, #decode)
+            #make
         }
     }
 }

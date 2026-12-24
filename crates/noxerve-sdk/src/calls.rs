@@ -33,7 +33,7 @@ use std::pin::Pin;
 
 use crate::algebra::{Combine, CommutativeMonoid, Monoid};
 use crate::gather::{Ordered, Unordered};
-use crate::law::{CallableFrom, Law};
+use crate::law::{CallableFrom, Keyed, Law, RunsHere};
 use crate::value::FromValue;
 use crate::{Error, Payload, Value};
 
@@ -42,13 +42,26 @@ use crate::{Error, Payload, Value};
 pub type Task<'call, R> = Pin<Box<dyn Future<Output = Result<R, Error>> + 'call>>;
 
 /// The function's body, for a call that runs on this worker: when it is
-/// alone in its group, and for its own share of [`Call::on_all`].
+/// alone in its group, and for its own share of [`Call::on_all`]. Only a
+/// function whose law [`RunsHere`] has one.
 pub type Here<'call, R> = Box<dyn FnOnce() -> Task<'call, R> + 'call>;
 
 /// How the host's refusal of a call with no other worker to run on
-/// begins: `noxerve_runtime::host::NO_OTHER_WORKER`. The call then runs on
-/// this worker.
+/// begins: `noxerve_runtime::host::NO_OTHER_WORKER`, which a test of the
+/// runtime pins to this. The call then runs on this worker, if the worker
+/// is alone in its group when it looks again: a callee's own error that
+/// begins the same way is the callee's.
 const NO_OTHER_WORKER: &str = "no-other-worker:";
+
+/// A view of the service whose grade, the law of the function it runs
+/// for, is `Grade`: what `#[noxerve::service]` generates. A call is made
+/// from a view, so its callee's law is checked against the grade of the
+/// function that makes it.
+#[doc(hidden)]
+pub trait OfGrade {
+    /// The law of the function the view runs for.
+    type Grade: Law;
+}
 
 /// A call of one of the service's functions, whose law is `L` and whose
 /// result is `R`. The only constructors are the methods
@@ -58,50 +71,87 @@ pub struct Call<'call, L, R> {
     function: &'static str,
     args: Result<Vec<Value>, Error>,
     key: Option<Vec<u8>>,
-    here: Here<'call, R>,
+    /// The body, for a function whose law [`RunsHere`]; `None` for a keyed
+    /// `once` one, which runs only through its effect record.
+    here: Option<Here<'call, R>>,
     decode: fn(Value) -> Result<R, Error>,
     law: PhantomData<fn() -> L>,
 }
 
-impl<'call, L: Law, R: 'call> Call<'call, L, R> {
-    /// A call of `function` (`interface.function`) from a function whose
-    /// law is `G`, with its arguments, its body for a call that runs on
-    /// this worker, and the reading of its result. Only generated code
-    /// makes one.
+impl<'call, L: RunsHere, R: 'call> Call<'call, L, R> {
+    /// A call of `function` (`interface.function`) from `view`, with its
+    /// arguments, its body for a call that runs on this worker, and the
+    /// reading of its result. The callee's law must be callable from the
+    /// view's grade. Only generated code makes one.
     #[doc(hidden)]
-    pub fn __new<G: Law>(
+    pub fn __new<V: OfGrade>(
+        view: &V,
         function: &'static str,
         args: Result<Vec<Value>, Error>,
         here: Here<'call, R>,
         decode: fn(Value) -> Result<R, Error>,
     ) -> Self
     where
-        L: CallableFrom<G>,
+        L: CallableFrom<V::Grade>,
     {
+        let _ = view;
         Call {
             function,
             args,
             key: None,
-            here,
+            here: Some(here),
             decode,
             law: PhantomData,
         }
     }
+}
 
+impl<'call, R: 'call> Call<'call, Keyed, R> {
+    /// A call of the keyed `once` function `function` from `view`, with its
+    /// arguments and the reading of its result. It has no body to run on
+    /// this worker: it runs only through its effect record. Only generated
+    /// code makes one.
+    #[doc(hidden)]
+    pub fn __keyed<V: OfGrade>(
+        view: &V,
+        function: &'static str,
+        args: Result<Vec<Value>, Error>,
+        decode: fn(Value) -> Result<R, Error>,
+    ) -> Self
+    where
+        Keyed: CallableFrom<V::Grade>,
+    {
+        let _ = view;
+        Call {
+            function,
+            args,
+            key: None,
+            here: None,
+            decode,
+            law: PhantomData,
+        }
+    }
+}
+
+impl<'call, L: Law, R: 'call> Call<'call, L, R> {
     /// Runs the call on the worker responsible for `key`, unless that one
     /// is overloaded: the first worker placement ranks for it, this one
     /// left out, then the next in rank. Alone in its group, this worker
-    /// runs it.
+    /// runs it, unless the function is keyed `once`.
     pub fn by_key(mut self, key: impl AsKey) -> Self {
         self.key = Some(key.key_bytes());
         self
     }
 
     /// Runs the call on every worker of the group, each once, and gathers
-    /// the answers. This worker runs its own share itself, whatever the
-    /// function's law. The answers have no order, so the gather has no
+    /// the answers. This worker runs its own share itself, so a keyed
+    /// `once` function, which runs only through its effect record, has no
+    /// `on_all`. The answers have no order, so the gather has no
     /// [`in_order`](Gather::in_order).
-    pub fn on_all(self) -> AllWorkers<'call, R> {
+    pub fn on_all(self) -> AllWorkers<'call, R>
+    where
+        L: RunsHere,
+    {
         let Call {
             function,
             args,
@@ -123,6 +173,7 @@ impl<'call, L: Law, R: 'call> Call<'call, L, R> {
                 .map(|(_, reply)| reply.and_then(|p| decode(p.decode()?)))
                 .collect()
         });
+        let here = here.expect("a call whose law runs here has its body");
         AllWorkers(Gather {
             tasks: VecDeque::from([here()]),
             all: Some(all),
@@ -130,6 +181,16 @@ impl<'call, L: Law, R: 'call> Call<'call, L, R> {
             order: PhantomData,
         })
     }
+}
+
+/// The failure of a call of the keyed `once` function `function` from a
+/// worker alone in its group: no other worker can run it through its
+/// effect record, and this one does not run it in place.
+fn keyed_alone(function: &str) -> Error {
+    Error::Unavailable(format!(
+        "`{function}` is `once` with an effect key, and runs only through its effect \
+         record on another worker of the group; this worker is alone in it"
+    ))
 }
 
 /// Whether this worker is alone in its group: then a call has no other
@@ -140,7 +201,7 @@ fn alone() -> bool {
 
 /// Awaiting a call runs it, on a worker the runtime library chooses, and
 /// gives its result. It runs on this worker when there is no other to run
-/// on.
+/// on, unless the function is keyed `once`: that one fails then.
 impl<'call, L: Law, R: 'call> IntoFuture for Call<'call, L, R> {
     type Output = Result<R, Error>;
     type IntoFuture = Task<'call, R>;
@@ -156,12 +217,21 @@ impl<'call, L: Law, R: 'call> IntoFuture for Call<'call, L, R> {
                 ..
             } = self;
             let args = args?;
+            let run_here = |here: Option<Here<'call, R>>| -> Task<'call, R> {
+                match here {
+                    Some(here) => here(),
+                    None => Box::pin(std::future::ready(Err(keyed_alone(function)))),
+                }
+            };
             if alone() {
-                return here().await;
+                return run_here(here).await;
             }
             match send(function, key.as_deref(), args) {
-                // The group shrank to this worker since `alone` looked.
-                Err(Error::Invalid(m)) if m.starts_with(NO_OTHER_WORKER) => here().await,
+                // The group shrank to this worker since `alone` looked: the
+                // host refused the call, and the worker is alone now.
+                Err(Error::Invalid(m)) if m.starts_with(NO_OTHER_WORKER) && alone() => {
+                    run_here(here).await
+                }
                 reply => decode(reply?),
             }
         })

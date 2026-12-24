@@ -5,10 +5,33 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const HOST_WASM: &str = env!("CARGO_BIN_EXE_host-wasm");
+
+/// How many lines every `host-wasm` of the test has printed, and a wait
+/// for the next: what [`next_line`] waits on.
+static PRINTED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Counts a line printed, and wakes those that wait for one.
+fn printed() {
+    *PRINTED.0.lock().unwrap() += 1;
+    PRINTED.1.notify_all();
+}
+
+/// How many lines all the processes have printed so far.
+pub fn lines_printed() -> u64 {
+    *PRINTED.0.lock().unwrap()
+}
+
+/// Waits until some process prints a line after the first `seen`.
+pub fn next_line(seen: u64) {
+    let mut printed = PRINTED.0.lock().unwrap();
+    while *printed <= seen {
+        printed = PRINTED.1.wait(printed).unwrap();
+    }
+}
 
 /// How long a process may take to compile the component and start.
 pub const STARTUP: Duration = Duration::from_secs(60);
@@ -46,6 +69,7 @@ impl Running {
                 if tx.send(line).is_err() {
                     break;
                 }
+                printed();
             }
         });
         // The component's log lines, which the test may count; they are
@@ -56,6 +80,7 @@ impl Running {
                 if errors.send(line).is_err() {
                     break;
                 }
+                printed();
             }
         });
         let mut running = Running {
@@ -92,10 +117,17 @@ impl Running {
         }
     }
 
-    /// How many of the lines printed so far contain `what`.
+    /// How many of the lines printed so far contain `what`. The process
+    /// must still run.
     pub fn count(&mut self, what: &str) -> usize {
-        while let Ok(line) = self.lines.try_recv() {
-            self.seen.push(line);
+        loop {
+            match self.lines.try_recv() {
+                Ok(line) => self.seen.push(line),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("host-wasm prints until it exits, and it exited")
+                }
+            }
         }
         self.seen.iter().filter(|l| l.contains(what)).count()
     }

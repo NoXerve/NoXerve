@@ -51,8 +51,11 @@ fn rule_breaking_code_does_not_compile() {
     // Cases that call each other's functions share the service in
     // tests/ui/calls.
     t.compile_fail("tests/ui/calls/*.rs");
+    // A `once` function with an effect key, in tests/ui/keyed.
+    t.compile_fail("tests/ui/keyed/*.rs");
     t.pass("tests/pass/*.rs");
     t.pass("tests/ui/calls/pass/*.rs");
+    t.pass("tests/ui/keyed/pass/*.rs");
     // An interface written in WIT, with named types, in tests/ui/shared.
     t.pass("tests/ui/shared/pass/*.rs");
 }
