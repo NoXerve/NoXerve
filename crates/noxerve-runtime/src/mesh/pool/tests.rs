@@ -423,7 +423,6 @@ async fn a_relay_passes_no_stream_on_over_a_link_opened_to_ask() {
         to: to.as_bytes().to_vec(),
         from: from.as_bytes().to_vec(),
         hops: 1,
-        deadline_ms: 300,
     };
     tx.send(wire::encode(&Frame::RelayOpen(open)).unwrap())
         .unwrap();
