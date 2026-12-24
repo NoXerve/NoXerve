@@ -110,10 +110,16 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
 /// protocol as it is passes.
 const MISSED_GRANT: &[u64] = &[36, 44, 60, 75];
 
+/// Seeds on which nobody held after a heal: a voter, free again, kept
+/// naming the holder's own pre-vote while a better-ranked member that it
+/// refused while that holder held waited there.
+const NAMED_PAST_A_WAITER: &[u64] = &[20811180355, 20811186095];
+
 #[test]
 fn seeds_pass() {
     let seeds: Vec<u64> = (ONCE.iter())
         .flat_map(|&(_, _, _, seeds, _)| seeds.iter().copied())
+        .chain(NAMED_PAST_A_WAITER.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);

@@ -605,6 +605,17 @@ PLANTS = {
             f"        let best = match before.is_empty() || {on('tells-a-holder-to-the-best-alone')} {{",
         )
     ],
+    "names-past-a-better-waiter": [
+        (
+            WAIT,
+            "        if let Some((named, ..)) = self.waiting.named {\n            return self\n",
+            "        if let Some((named, ..)) = self.waiting.named {\n"
+            f"            if {on('names-past-a-better-waiter')} {{\n"
+            "                return self.behind_better(named);\n"
+            "            }\n"
+            "            return self\n",
+        )
+    ],
     "tells-waiters-no-holder": [
         (
             WAIT,

@@ -134,10 +134,11 @@ fn a_free_voter_names_a_better_waiter_in_place_of_the_one_it_named() {
 }
 
 /// 10 asks while 30 holds here, and waits. 30 asks again itself and is
-/// named, as the holder; then it releases, and waits for the hold still.
-/// The voter is free, and names 10, which ranks before 30, in its place:
-/// otherwise 10 would wait here for a word that no event brings, while 30
-/// waits at voters that name 10.
+/// named, as the holder; then its release comes, of a round older than
+/// that pre-vote, as one sent again after a heal, which ends no naming
+/// (rule 7k). The voter is free, and names 10, which ranks before 30, in
+/// its place: otherwise 10 would wait here for a word that no event
+/// brings, while 30 waits at voters that name 10.
 #[test]
 fn a_free_voter_names_a_waiter_refused_while_the_holder_held_in_its_place() {
     let mut v = HoldVoter::new();
@@ -149,7 +150,7 @@ fn a_free_voter_names_a_waiter_refused_while_the_holder_held_in_its_place() {
             ..
         }
     ));
-    let reply = v.handle(30, &pre_vote(2));
+    let reply = v.handle(30, &pre_vote(4));
     assert!(matches!(reply, HoldReply::PreVote { refusal: None, .. }));
     assert_eq!(v.named(), Some(30));
     let release = HoldRequest::Release {

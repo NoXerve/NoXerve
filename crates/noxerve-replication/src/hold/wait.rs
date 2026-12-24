@@ -567,10 +567,12 @@ impl HoldVoter {
 
     /// The voter, free to grant, names `named` while a better-ranked waiter
     /// that it can grant waits: the best of those is named in its place, and
-    /// `named` waits again. A naming given while the voter held, to the
-    /// holder's own pre-vote, stays when the holder releases; a waiter
-    /// refused then, while the holder held, would otherwise wait on a voter
-    /// that names a worse-ranked member, which waits on voters that name it.
+    /// `named` waits again. Checked at every answer due while the voter is
+    /// free. A naming given while the voter held, to the holder's own
+    /// pre-vote, stays when the holder's release of an older round comes,
+    /// as one sent again after a heal; a waiter refused while the holder
+    /// held would otherwise wait on a voter that names a worse-ranked
+    /// member, which waits on voters that name it.
     fn better_than(&mut self, named: WorkerId) -> Option<(WorkerId, HoldReply)> {
         if self.holding().is_some() {
             return None;
