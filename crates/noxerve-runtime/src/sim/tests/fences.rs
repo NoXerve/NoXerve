@@ -1,24 +1,33 @@
-//! A growth whose old set needs an increment of the key's epoch counter
-//! first: the increment ends once the view shows that the set cannot
-//! answer, and the operations that wait for the growth are told whom it
-//! waited for.
+//! A growth whose old set cannot answer: in the increment of the key's
+//! epoch counter that it needs first, or in its looks, it ends once the
+//! view shows that the set cannot answer, and the operations that wait for
+//! the growth are told whom it waited for. No time ends either.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::Failure;
-use crate::wire::{Frame, StateFrame, StateMessage};
+use crate::wire::{Frame, RegisterRequest, StateFrame, StateMessage};
+
+/// What worker 1 holds back from worker 2 in [`Group::fence_out_of_view`].
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// The increment of the key's counter that the growth needs first.
+    Increment,
+    /// The growth's look, once no increment is needed.
+    Look,
+}
 
 impl Group {
     /// Workers 1 and 2 use a key, which is then on the two of them, and
-    /// worker 3 joins. Worker 1's last operation on the key completed on
-    /// another set, so a growth of the key needs an increment of its counter
-    /// on the two first. Worker 1 writes the key, and its increment does
-    /// not reach worker 2, which then leaves: the growth waits for the
-    /// increment until worker 2 is out of worker 1's view. Gives how the
-    /// write failed, worker 2, and how far apart in time the write failed
-    /// and worker 1 saw worker 2 leave.
-    async fn fence_out_of_view(self) -> (Failure, WorkerId, Duration) {
+    /// worker 3 joins. With [`Held::Increment`], worker 1's last operation
+    /// on the key completed on another set, so a growth of the key needs an
+    /// increment of its counter on the two first. Worker 1 writes the key,
+    /// and what `held` names does not reach worker 2, which then leaves: the
+    /// growth waits for it until worker 2 is out of worker 1's view. Gives
+    /// how the write failed, worker 2, and how far apart in time the write
+    /// failed and worker 1 saw worker 2 leave.
+    async fn fence_out_of_view(self, held_back: Held) -> (Failure, WorkerId, Duration) {
         let (world, seed) = (&self.world, self.seed);
         self.start_stored(1).await;
         self.start_stored(2).await;
@@ -32,21 +41,26 @@ impl Group {
         let three = self.start_stored(3).await;
         self.see(&[1, 2, 3], 3).await;
         self.until("3 caught up", || !three.is_catching_up()).await;
-        one.mesh().state.completed_on("marks", b"k", &[three.id()]);
+        if let Held::Increment = held_back {
+            one.mesh().state.completed_on("marks", b"k", &[three.id()]);
+        }
 
-        // What worker 1 sends worker 2 waits from its first increment on.
+        // What worker 1 sends worker 2 waits from the first frame held on.
         let held = Arc::new(AtomicBool::new(false));
         world.hold({
             let held = held.clone();
             move |from, to, frame| {
-                let increment = matches!(
-                    frame,
-                    Frame::State(StateFrame {
-                        message: StateMessage::EpochRequest { .. },
-                        ..
-                    })
-                );
-                let holds = (from, to) == (1, 2) && increment;
+                let Frame::State(StateFrame { message, .. }) = frame else {
+                    return false;
+                };
+                let named = match (held_back, message) {
+                    (Held::Increment, StateMessage::EpochRequest { .. }) => true,
+                    (Held::Look, StateMessage::RegisterRequest { request, .. }) => {
+                        matches!(request, RegisterRequest::Freeze { .. })
+                    }
+                    _ => false,
+                };
+                let holds = (from, to) == (1, 2) && named;
                 if holds {
                     held.store(true, Ordering::Relaxed);
                 }
@@ -72,7 +86,7 @@ impl Group {
                 *put.lock().unwrap() = Some((written, world.now()));
             }
         });
-        self.until("the increment is sent", || held.load(Ordering::Relaxed))
+        self.until("the frame held is sent", || held.load(Ordering::Relaxed))
             .await;
         self.up.lock().unwrap().remove(&2);
         world.spawn(async move {
@@ -92,14 +106,25 @@ impl Group {
 /// fails then, naming the member out of the view.
 #[test]
 fn a_growth_whose_set_left_the_view_ends_naming_who_left() {
+    left_the_view(Held::Increment);
+}
+
+/// So does a growth that needs no increment, as it looks: the write that
+/// waits for it ends on the view, not at its deadline.
+#[test]
+fn a_growth_that_looks_at_a_set_that_left_the_view_ends_naming_who_left() {
+    left_the_view(Held::Look);
+}
+
+fn left_the_view(held: Held) {
     for seed in 0..2 {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
-        let (failure, two, apart) = world.run(group.fence_out_of_view());
+        let (failure, two, apart) = world.run(group.fence_out_of_view(held));
         assert_eq!(
             failure.kind,
             FailureKind::Unavailable,
-            "seed {seed}: {failure}"
+            "seed {seed}, {held:?}: {failure}"
         );
         let named = format!("workers {:?} are out of this worker's view", [two]);
         assert!(failure.message.contains(&named), "seed {seed}: {failure}");
