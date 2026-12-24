@@ -649,8 +649,8 @@ PLANTS = {
     "withdrawn-pre-vote-waits": [
         (
             WAIT,
-            "if (w.withdrawn.get(&from).into_iter())",
-            f"if (w.withdrawn.get(&from).filter(|_| !{on('withdrawn-pre-vote-waits')}).into_iter())",
+            "if (w.withdrawn.get(&from)).is_some_and(|&w| w >= round)",
+            f"if (w.withdrawn.get(&from)).filter(|_| !{on('withdrawn-pre-vote-waits')}).is_some_and(|&w| w >= round)",
         )
     ],
     "keeps-a-finished-round-open": [
