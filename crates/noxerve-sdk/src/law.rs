@@ -1,7 +1,7 @@
 //! Function laws as types.
 //!
 //! Every exported function declares one law in the `[laws]` table of
-//! `manifest.toml` (see docs/packages.md). [`service!`](crate::service)
+//! `manifest.toml` (see docs/packages.md). [`#[noxerve::service]`](crate::service)
 //! reads it and gives each of the service's functions a
 //! [`Function`](crate::Function) handle typed by its law: [`ReadOnly`],
 //! [`Idempotent`], [`Once`], or [`Keyed`] for a `once` function that names

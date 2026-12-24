@@ -1,0 +1,5 @@
+error: every exported function needs a law: add `#[read_only]`, `#[idempotent]` or `#[once]`
+ --> tests/ui/missing_law.rs:7:12
+  |
+7 |     pub fn hello(&self) -> String {
+  |            ^^^^^

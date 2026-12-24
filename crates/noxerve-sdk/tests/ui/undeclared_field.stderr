@@ -1,0 +1,5 @@
+error: `count`: a service's struct has no fields in this version of the SDK; declare state, holds and imports in manifest.toml
+ --> tests/ui/undeclared_field.rs:5:5
+  |
+5 |     count: u64,
+  |     ^^^^^

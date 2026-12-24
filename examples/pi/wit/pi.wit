@@ -1,0 +1,19 @@
+/// Hello, world: π by Monte Carlo.
+package example:pi@0.1.0;
+
+interface pi {
+    use noxerve:platform/types@0.1.0.{error};
+
+    /// How many of a chunk's points fall inside the quarter circle. The
+    /// points are drawn from the chunk's number, so every run of a chunk,
+    /// on any worker, counts the same.
+    hits: func(chunk: u64) -> u64;
+
+    /// Hello, world, with π estimated from `chunks` chunks.
+    hello: func(chunks: u64) -> result<string, error>;
+}
+
+world service {
+    include noxerve:platform/service-worker@0.1.0;
+    export pi;
+}

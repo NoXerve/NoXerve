@@ -2041,6 +2041,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "wasmparser 0.264.0",
  "wit-component 0.264.0",
  "wit-parser 0.264.0",
  "zstd",

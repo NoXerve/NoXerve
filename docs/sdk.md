@@ -4,7 +4,7 @@ The `noxerve-sdk` crate is what a service written in Rust builds on. Services im
 
 This SDK is for services shipped as WebAssembly packages. A program written in Rust can also be a worker itself, a program worker, with no WebAssembly: it embeds the runtime library and registers its functions directly. See [architecture.md](architecture.md#the-runtime-library).
 
-A service author writes three things: the service's API, as a WIT interface; the law of each exported function, in the manifest; and plain Rust that implements the API. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that help a service follow the [service rules](contract.md#the-contract); it refuses at compile time the code listed in [What does not compile](#what-does-not-compile).
+A service author writes three things: the service's API, as a WIT interface; plain Rust that implements the API; and the law of each exported function, above the function in the code or in the manifest. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that help a service follow the [service rules](contract.md#the-contract); it refuses at compile time the code listed in [What does not compile](#what-does-not-compile).
 
 ## A complete service
 
@@ -56,34 +56,31 @@ world = "example:notes/service@0.1.0"
 exports = ["example:notes/notes@0.1.0"]
 imports = []
 
-[laws]
-"example:notes/notes@0.1.0#put" = "idempotent"
-"example:notes/notes@0.1.0#get" = "read-only"
-
 [state.notes]
 kind = "map"
 ```
 
-`src/lib.rs`:
+`src/lib.rs`. Each exported function states its law above it:
 
 ```rust
-use exports::example::notes::notes::Guest;
 use noxerve::{State, Value};
 
-noxerve::service!(Notes);
-
+#[noxerve::service]
 struct Notes;
 
-impl noxerve::Service for Notes {}
-
-impl Guest for Notes {
-    fn put(key: String, text: String) -> Result<(), String> {
+#[noxerve::service]
+impl Notes {
+    /// Stores `text` under `key`.
+    #[idempotent]
+    pub fn put(&self, key: String, text: String) -> Result<(), String> {
         State::open("notes")?.put(&key, &Value::Text(text))?;
         noxerve::info!("note {key} stored by worker {}", noxerve::my_id());
         Ok(())
     }
 
-    fn get(key: String) -> Result<Option<String>, String> {
+    /// The text under `key`, if any.
+    #[read_only]
+    pub fn get(&self, key: String) -> Result<Option<String>, String> {
         match State::open("notes")?.get(&key)? {
             Some(Value::Text(text)) => Ok(Some(text)),
             Some(other) => Err(format!("not text: {other:?}")),
@@ -101,17 +98,50 @@ cp target/wasm32-wasip2/release/notes.wasm service.wasm
 cargo noxerve pack . -o dist
 ```
 
-[`examples/hello`](../examples/hello) is a longer example, with a session and a callable.
+`cargo noxerve pack` reads the laws from the component into the package's manifest, which is where a host reads them.
 
-## What `service!` does
+[`examples/pi`](../examples/pi) is Hello, world in this form: π by Monte Carlo. [`examples/hello`](../examples/hello) is a longer example, with a session and a callable, written in the second form, below.
 
-`noxerve::service!(Notes)` does five things:
+### The second form: `Guest` by hand, laws in the manifest
 
-1. **Bindings.** It runs `wit_bindgen::generate!` for the service's world. It reads the world's name from `world` in the `[service]` table of `manifest.toml`, so the name is written once. `noxerve::service!(Notes, "example:notes/service")` names it explicitly. The platform WIT comes with the SDK, and the service's own WIT is read from its `wit/` directory. The platform imports are mapped to the SDK's own types, so a `noxerve::Payload`, `noxerve::Callable` or `noxerve::Error` passes between the service's code and the SDK unchanged. The service's own interfaces are generated as `wit_bindgen::generate!` always generates them: exported interfaces under `exports::<package>::<name>::<interface>`, each with a `Guest` trait.
+A service may implement its interface's `Guest` trait by hand, and declare its laws in the `[laws]` table of `manifest.toml` ([Declaring laws](#declaring-laws)). It puts the attribute on its struct only, and implements `noxerve::Service` for the lifecycle hooks:
+
+```rust
+use exports::example::notes::notes::Guest;
+
+#[noxerve::service]
+struct Notes;
+
+impl noxerve::Service for Notes {}
+
+impl Guest for Notes {
+    fn get(key: String) -> Result<Option<String>, String> { /* .. */ }
+    // ..
+}
+```
+
+This form is for what the attribute on the `impl` does not take yet: resources, such as sessions, and the `functions::` handles of [Calls](#calls), which are generated from `[laws]`. A service uses one form: packing refuses a package whose manifest has a `[laws]` table next to laws in the code.
+
+## What `#[noxerve::service]` does
+
+On the struct, `#[noxerve::service]` does five things:
+
+1. **Bindings.** It runs `wit_bindgen::generate!` for the service's world. It reads the world's name from `world` in the `[service]` table of `manifest.toml`, so the name is written once. `#[noxerve::service(world = "example:notes/service")]` names it explicitly. The platform WIT comes with the SDK, and the service's own WIT is read from its `wit/` directory. The platform imports are mapped to the SDK's own types, so a `noxerve::Payload`, `noxerve::Callable` or `noxerve::Error` passes between the service's code and the SDK unchanged. The service's own interfaces are generated as `wit_bindgen::generate!` always generates them: exported interfaces under `exports::<package>::<name>::<interface>`, each with a `Guest` trait.
 2. **Platform exports.** It implements `lifecycle` with the type's `noxerve::Service` hooks, and `callables` with the SDK's callables registry.
 3. **Export.** It exports the type as the component's implementation.
-4. **Laws.** It reads the service's WIT and the `[laws]` table of `manifest.toml`, and refuses to compile unless every function the world exports has exactly one valid law and every law names an exported function (see [Declaring laws](#declaring-laws)).
-5. **Function handles.** For every plain function of an exported interface it generates a handle typed by the function's law, `functions::<interface>::<FUNCTION>`: `functions::notes::GET` is a `Function<ReadOnly>`, `functions::notes::PUT` a `Function<Idempotent>`. Calls to other workers of the service go through these handles (see [Calls](#calls)).
+4. **Laws, in the second form.** When `manifest.toml` has a `[laws]` table, it reads the service's WIT and that table, and refuses to compile unless every function the world exports has exactly one valid law and every law names an exported function (see [Declaring laws](#declaring-laws)).
+5. **Function handles, in the second form.** For every plain function of an exported interface it generates a handle typed by the function's law, `functions::<interface>::<FUNCTION>`: `functions::notes::GET` is a `Function<ReadOnly>`, `functions::notes::PUT` a `Function<Idempotent>`. Calls to other workers of the service go through these handles (see [Calls](#calls)).
+
+The struct has no fields: state, holds and imports are declared in the manifest.
+
+On the `impl`, it does four things:
+
+1. **Laws.** Every `pub` function states its law with an attribute: `#[read_only]`, `#[idempotent]`, `#[once]`, or `#[once(key = <parameter>)]` for a `once` function with an effect key. A `pub` function without one does not compile (`missing_law`), and neither does a law on a function that is not `pub`, which is a helper.
+2. **The interface.** It implements the `Guest` trait of the world's exported interface: each function of the interface runs the `pub` function of the same name, on the service. When the world exports several interfaces, `#[noxerve::service(interface = "notes")]` names the one the `impl` implements. A function of the interface without a `pub` function, or the other way round, does not compile. A function may be `async`: in this version every call to the host completes before it returns, so its future is polled once to its end.
+3. **Hooks.** A function marked `#[start]` runs when the worker starts, and one marked `#[stop]` before it stops: the `noxerve::Service` hooks.
+4. **The laws, in the component.** It writes the laws as `[laws]` lines into a custom section of the component, `noxerve:laws`. `cargo noxerve pack` reads them into the package's manifest, and refuses a package that also declares laws in its manifest's `[laws]` table: a law is declared in one place.
+
+The SDK also gives a service `noxerve::Result<T>`, which is `Result<T, noxerve::Error>`; `bail!("..")`, which returns the function's own refusal as `Error::Remote`; `noxerve::seeded(n)`, draws from a seed that are the same on every worker and in every run (SplitMix64, with its published test vectors); and `noxerve::prelude`, which brings them into scope.
 
 The service does not depend on `wit-bindgen` itself: the generated code uses the copy the SDK re-exports.
 
@@ -120,9 +150,9 @@ The service does not depend on `wit-bindgen` itself: the generated code uses the
 wit-bindgen 0.64 offers two ways to share bindings between crates, and the SDK uses both:
 
 - **`with:` mappings.** The SDK generates the platform imports once, and every service's bindings are mapped onto them. This is what makes the SDK's helpers and the service's generated code use the same types. wit-bindgen only maps imports: exported interfaces are always generated in the crate that calls `generate!`. So the `lifecycle` and `callables` traits live in the service, and the SDK cannot implement them from outside.
-- **A procedural macro.** Writing the mappings, the path to the platform WIT and the two export implementations by hand would cost every service about 30 lines. `generate!` resolves every path from the directory of the crate that calls it. A `macro_rules!` macro in the SDK cannot supply the SDK's own location, because `env!` in its expansion reads the service's environment. A procedural macro knows where it was built. `service!` uses that to find the platform WIT, then writes the `generate!` call and the two export implementations into the service.
+- **A procedural macro.** Writing the mappings, the path to the platform WIT and the two export implementations by hand would cost every service about 30 lines. `generate!` resolves every path from the directory of the crate that calls it. A `macro_rules!` macro in the SDK cannot supply the SDK's own location, because `env!` in its expansion reads the service's environment. A procedural macro knows where it was built. `#[noxerve::service]` uses that to find the platform WIT, then writes the `generate!` call and the two export implementations into the service.
 
-The macro lives in `noxerve-sdk-macros`, because procedural macros need a crate of their own, with `#[noxerve::laws]`. It reads the WIT with `wit-parser`, which wit-bindgen's own macro already builds, and the manifest with `toml`.
+The macro lives in `noxerve-sdk-macros`, because procedural macros need a crate of their own, with `#[noxerve::laws]`. It reads the WIT with `wit-parser` and parses the service's Rust with `syn`, both of which wit-bindgen's own macro already builds, and the manifest with `toml`.
 
 ## Declaring laws
 
@@ -137,7 +167,7 @@ Every function a service exports states what running it twice does. That is its 
 
 A `put` of a whole value to a `merge` map is `idempotent` where its writers accept any order of their puts: a copy may land after another worker's put, as a concurrent put may. A write to keyed state with `linearizable` consistency is `once`: a copy that runs after another call's write brings the old value back, which no order of the calls explains. Adding to a balance or charging a card is `once`. A delete from a `merge` map is `idempotent`: deleting twice leaves the same state as deleting once.
 
-The laws live in the `[laws]` table of `manifest.toml`, keyed by `interface#function`, with the interface named as `[interfaces].exports` names it:
+The laws are declared in the code, above each function ([A complete service](#a-complete-service)), or in the `[laws]` table of `manifest.toml`; a package carries them in its manifest either way. The table is keyed by `interface#function`, with the interface named as `[interfaces].exports` names it:
 
 ```toml
 [laws]
@@ -150,11 +180,11 @@ The laws live in the `[laws]` table of `manifest.toml`, keyed by `interface#func
 
 `#` separates the interface from the function, as in the Component Model's own export names; resource functions use their Component Model names (`[constructor]session`, `[method]session.greet`, `[static]session.find`). A function the world exports directly is keyed by its name alone. An entry is a law, or a table with `law` and, for a `once` function, `effect-key`: the parameter whose value names the effect, such as an order id. Calls with the same key and the same arguments are one effect: the callee's runtime library claims the key in its effect records before the function runs, and every later copy of the call, on any worker, answers with the recorded outcome, while the record is kept (until every call tree that used it is 1,024 calls behind on the worker where it began; [foundations.md, R8](foundations.md#r8-effect-keys)). A call with the same key and other arguments is refused with `invalid`. A run cut short by a crash is recorded as one that may or may not have taken effect, and is never run again for that key.
 
-There is no default law. A function without one is refused three times over: `service!` does not compile, naming each function without a law; `cargo noxerve pack` refuses the component; and a host refuses to install the package. Unknown laws, laws for functions the component does not export, and an `effect-key` that is not a parameter of its function are refused the same way.
+There is no default law. A function without one is refused three times over: `#[noxerve::service]` does not compile, naming each function without a law; `cargo noxerve pack` refuses the component; and a host refuses to install the package. Unknown laws, laws for functions the component does not export, and an `effect-key` that is not a parameter of its function are refused the same way.
 
 **The callee's law is authoritative.** The runtime library that hosts the service reads the laws from its package and attaches each function's law to its routing. It retries or hedges a call only if the function's law is `read-only` or `idempotent`, or `once` with an effect key. A caller cannot make a `once` function repeatable: the `idempotent` flag of the call frame is only a hint (see [protocol.md](protocol.md#93-calls-and-their-routing)). A program worker states the laws in code, when it registers its functions (`Functions::add_with(name, Law::Idempotent, f)`, or `Functions::add_keyed(name, param, f)` for a `once` function whose parameter `param` is its effect key); a function registered without a law is `once`.
 
-**Why `[laws]` in the manifest, and not a laws file beside the WIT.** The package is what a host installs and what the runtime library reads, and a package holds the manifest, the component and assets, not the WIT sources. Laws in the manifest therefore travel with the code they describe, and are read and checked in one place: next to `[interfaces].exports`, whose names they use, with the same refusal of unknown keys. The WIT stays standard, so any language binds it. `service!` already reads the manifest for the service's world, so the SDK checks the laws from the same file. A caller does not need the callee's laws to be safe, because the callee decides.
+**Why laws in the package's manifest, and not a laws file beside the WIT.** The package is what a host installs and what the runtime library reads, and a package holds the manifest, the component and assets, not the WIT sources. Laws in the manifest therefore travel with the code they describe, and are read and checked in one place: next to `[interfaces].exports`, whose names they use, with the same refusal of unknown keys. The WIT stays standard, so any language binds it. In Rust, the attribute keeps each law next to its function, and the component carries it to the package. A caller does not need the callee's laws to be safe, because the callee decides.
 
 Laws of combiners, the operations that merge partial results, are declared in Rust, as types: see [Combiners and their laws](#combiners-and-their-laws).
 
@@ -208,7 +238,7 @@ Both methods default to doing nothing, so `impl noxerve::Service for Hello {}` i
 
 ### Calls
 
-A call to another worker of the service goes through the function's handle, which `service!` generates from `[laws]`, and has a deadline. There is no call without one:
+A call to another worker of the service goes through the function's handle, which `#[noxerve::service]` generates from `[laws]`, and has a deadline. There is no call without one:
 
 ```rust
 use std::time::Duration;
@@ -329,7 +359,7 @@ A callable is a closure of this worker that anyone can hold, pass on, store in r
 | `callables::register(f) -> u64` | registers `f` and returns its local id; ids start at 1 and are never reused |
 | `callables::handle(id) -> Callable` | a new handle to an id registered earlier |
 | `callables::call(&callable, args)` | calls a handle, wherever its callable lives; one of this worker's own runs here, directly |
-| `callables::invoke(id, args)` | runs the closure; `service!` connects it to the platform export |
+| `callables::invoke(id, args)` | runs the closure; `#[noxerve::service]` connects it to the platform export |
 | `callables::drop(id)` | frees the closure; called when no handle to it remains anywhere |
 
 A closure takes a `Payload` and returns `Result<Payload, Error>`:
@@ -411,7 +441,7 @@ No call or hold takes a worker id, so a service may not route by these. A call r
 
 ### Kernel mode
 
-`noxerve::kernel` holds the bindings of the kernel interfaces, for a service in kernel mode only (see [packages.md](packages.md#kernel-mode)): its world includes `noxerve:platform/kernel-worker@0.1.0`, and its manifest says `mode = "kernel"`. `service!` maps the platform interfaces that the world imports, so the same macro builds both kinds of service.
+`noxerve::kernel` holds the bindings of the kernel interfaces, for a service in kernel mode only (see [packages.md](packages.md#kernel-mode)): its world includes `noxerve:platform/kernel-worker@0.1.0`, and its manifest says `mode = "kernel"`. `#[noxerve::service]` maps the platform interfaces that the world imports, so the same macro builds both kinds of service.
 
 ```rust
 use noxerve::kernel::{dynamic, manage};
@@ -453,9 +483,9 @@ The [contract](contract.md#the-contract) lists the rules a service follows so th
 | S5. **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
 | S6. **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. Answers gathered from several workers are unordered, and reducing them needs a combiner whose result does not depend on which answered first. |
 | S7. **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo noxerve pack --previous` refuses a version that breaks the previous one's callers or state without a new major version ([packages.md](packages.md#evolution)). |
-| S8. **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo noxerve pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
+| S8. **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `#[noxerve::service]` and `cargo noxerve pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
 | S9. **One mechanism each.** | The SDK offers declared state, holds and deadlines for copies, agreement and rhythm. It does not check that a service runs no replication or heartbeat of its own over calls. |
-| S10. **Granted interfaces only.** | The host and the sandbox enforce it. `service!` binds only the interfaces the service's world imports, and the kernel interfaces only for a world that includes `kernel-worker` ([Kernel mode](#kernel-mode)). |
+| S10. **Granted interfaces only.** | The host and the sandbox enforce it. `#[noxerve::service]` binds only the interfaces the service's world imports, and the kernel interfaces only for a world that includes `kernel-worker` ([Kernel mode](#kernel-mode)). |
 
 ## What does not compile
 
@@ -475,6 +505,10 @@ Each case below is a test that checks the code is refused, with the error it giv
 | asking which workers placement gives a key | ``cannot find function `place` `` (guarantee G1) |
 | a raw call through `peer` | ``cannot find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
+| a `pub` function without a law attribute, in the attribute form (`missing_law`) | ``every exported function needs a law: add `#[read_only]`, `#[idempotent]` or `#[once]` `` |
+| a field in a service's struct (`undeclared_field`) | ``a service's struct has no fields in this version of the SDK`` |
+
+`cargo noxerve pack` also refuses a package whose manifest has a `[laws]` table next to laws declared in the code (`pack_refuses_laws_declared_twice`).
 
 Exclusive effects need a hold's token ([Holds](#holds)), whose epoch a fenced sink checks; a token type per declared hold, so that only its token reaches its sink, is planned, so that rule has no case here. Epochs grow, but not always by one: a sink compares them, and nothing may count on the next number.
 
@@ -485,7 +519,7 @@ Exclusive effects need a hold's token ([Holds](#holds)), whose epoch a fenced si
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.
 - **Typed holds.** A token type per declared hold, the only way to write to its fenced sink.
-- **`health` and `drain`.** Two more `Service` hooks with defaults, once the platform WIT has them, which `service!` exports like `start` and `stop`.
+- **`health` and `drain`.** Two more `Service` hooks with defaults, once the platform WIT has them, which `#[noxerve::service]` exports like `start` and `stop`.
 - **Generated law tests by property.** `tested_by` naming a generator of random values, besides a list of samples, and `#[derive(Lattice)]` for structs of lattices.
 
 ## How the SDK is built

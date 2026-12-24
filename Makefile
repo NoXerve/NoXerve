@@ -9,8 +9,11 @@ HELLO_WASM  := $(or $(CARGO_TARGET_DIR),$(HELLO)/target)/$(WASM_TARGET)/release/
 # A service that uses its storage spaces, for the runtime's tests.
 FILES       := examples/files
 FILES_WASM  := $(or $(CARGO_TARGET_DIR),$(FILES)/target)/$(WASM_TARGET)/release/noxerve_example_files.wasm
+# Hello, world: π, written with the attribute form of the SDK.
+PI          := examples/pi
+PI_WASM     := $(or $(CARGO_TARGET_DIR),$(PI)/target)/$(WASM_TARGET)/release/noxerve_example_pi.wasm
 
-.PHONY: quick test check example files testdata clean-dist ci ci-watch
+.PHONY: quick test check example files pi testdata clean-dist ci ci-watch
 
 # Heavy checks (clippy, tests, the wasm example) run on GitHub Actions; see
 # .github/workflows/ci.yml. Locally, `make quick` is usually enough.
@@ -52,6 +55,16 @@ files:
 	cargo build --release --target $(WASM_TARGET) --manifest-path $(FILES)/Cargo.toml
 	cp $(FILES_WASM) $(FILES)/service.wasm
 	cargo run -q -p cargo-noxerve -- noxerve pack $(FILES) -o $(DIST)
+
+# Build examples/pi and pack it. Its laws are declared in its code: packing
+# reads them from the component, and the package must carry them.
+pi:
+	cargo build --release --target $(WASM_TARGET) --manifest-path $(PI)/Cargo.toml
+	cp $(PI_WASM) $(PI)/service.wasm
+	cargo run -q -p cargo-noxerve -- noxerve pack $(PI) -o $(DIST)
+	cargo run -q -p cargo-noxerve -- noxerve inspect $(DIST)/org.noxerve.example.pi-0.1.0.nox | tee $(DIST)/pi.inspect
+	grep -q 'example:pi/pi@0.1.0#hello: read-only' $(DIST)/pi.inspect
+	grep -q 'example:pi/pi@0.1.0#hits: read-only' $(DIST)/pi.inspect
 
 # Refresh the components the runtime's tests run (checked in, so tests need
 # no WebAssembly toolchain).
