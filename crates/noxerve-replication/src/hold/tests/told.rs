@@ -425,6 +425,62 @@ fn a_handover_that_a_member_cannot_take_is_released_where_it_made_way() {
     assert_eq!(releases_of(&out, t), [1, 2, 3], "{out:?}");
 }
 
+/// 20's grant is refused `named` at voter 1 and granted at voter 2; 10,
+/// ranked before it, claims the hold, so 20 makes way and releases the
+/// epoch it asked for, past voter 1. Then 30 hands that very epoch over to
+/// 20, by the votes of voters 1 and 2: voter 1 keeps it for 20 now, so the
+/// release goes to voter 1 as well, though 20 had let go of that epoch.
+#[test]
+fn a_handover_of_an_epoch_already_let_go_is_released_where_it_made_way() {
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let (round, t) = asks_for_a_grant(&mut c);
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    let granted = HoldReply::Granted {
+        round,
+        token: t,
+        holder: lifetime(20),
+    };
+    c.handle(1, sign(1, 20, named));
+    c.handle(2, sign(2, 20, granted));
+    let held = HoldReply::Refused {
+        round,
+        refusal: Refusal::Held { holder: 10 },
+        highest: token(0),
+    };
+    c.handle(3, sign(3, 20, held));
+    let claim = PeerMessage::Back {
+        rank: 1,
+        version: 0,
+        incarnation: 1,
+        token: t,
+        claims: true,
+    };
+    let out = c.handle_peer(10, claim);
+    assert_eq!(releases_of(&out, t), [2, 3], "not at 1: {out:?}");
+    let Some(Output::Request(_, HoldRequest::Release { round: release, .. })) =
+        out.first().cloned()
+    else {
+        panic!("{out:?}");
+    };
+    let take_over = PeerMessage::TakeOver {
+        token: t,
+        certificate: Some(handed(t, &[1, 2])),
+        version: 0,
+        back: true,
+    };
+    assert_eq!(c.handle_peer(30, take_over), []);
+    assert_eq!(c.holding(), None);
+    // Voter 1 counts as one that took the first release: with voter 2's,
+    // that round ends, and the epoch goes again to every voter.
+    let released = HoldReply::Released { round: release };
+    let out = c.handle(2, sign(2, 20, released));
+    assert_eq!(releases_of(&out, t), [1, 2, 3], "{out:?}");
+}
+
 /// Starts an attempt of `c`, which voters 1 and 2 pre-vote for: the round
 /// of its grant, and the epoch it asks for.
 fn asks_for_a_grant(c: &mut HoldCandidate) -> (RoundId, Stamp) {

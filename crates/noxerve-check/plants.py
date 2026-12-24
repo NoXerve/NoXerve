@@ -776,6 +776,7 @@ TESTS = {
     "releases-a-handed-epoch-past-stays": "hold::tests::told::a_handover_that_a_member_cannot_take_is_released_where_it_made_way",
     "answers-no-claim-when-idle": "hold::tests::let_go::a_member_that_wants_nothing_answers_a_claim",
     "keeps-for-a-claimant": "hold::tests::let_go::an_epoch_kept_for_a_member_that_claims_the_hold_itself_is_released",
+    "takes-no-handover-of-an-epoch-let-go": "hold::tests::told::a_handover_of_an_epoch_already_let_go_is_released_where_it_made_way",
     "ignores-the-voters-order": "hold::tests::let_go::a_claimant_that_a_voter_names_first_is_made_way_for",
     "stays-past-holding": "hold::tests::told::a_release_after_holding_reaches_a_voter_where_the_attempt_made_way",
     "keeps-claims-silent": "hold::tests::let_go::a_holder_that_lets_go_tells_each_member_whose_claim_it_kept",

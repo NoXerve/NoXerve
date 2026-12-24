@@ -2586,27 +2586,32 @@ impl HoldCandidate {
                 let behind = self.version < version;
                 let reading = matches!(self.state, State::PreVote { .. });
                 self.highest = self.highest.max(token);
-                if let Some(c) = certificate
-                    && c.token == token
-                    && c.holder == self.lifetime()
-                    && self.let_go.is_none_or(|g| token > g)
-                    && self.certified(&c)
-                {
-                    // Voters voted to hand this epoch to this member: one
-                    // may keep it for it anywhere. A take-over without a
-                    // certificate hands nothing, as a member that tells
-                    // that no handover comes sends its own epoch.
+                // A late take-over of an epoch it held, or older, is no
+                // news: each release of what it held reached every voter.
+                let certified = certificate
+                    .filter(|c| c.token == token && c.holder == self.lifetime())
+                    .filter(|c| !self.has_held(token) && self.certified(c));
+                // Voters voted to hand this epoch to this member: one may
+                // keep it for it anywhere, also when the member let go of
+                // that epoch, as one it asked for itself. A take-over
+                // without a certificate hands nothing, as a member that
+                // tells that no handover comes sends its own epoch.
+                if let Some(c) = certified {
                     self.given = self.given.max(Some(token));
+                    // An epoch it let go of already, as one it asked for
+                    // itself, it cannot take: it releases it again.
+                    let fresh = self.let_go.is_none_or(|g| token > g);
                     // An attempt that is reading the voters may have begun
                     // after a newer epoch was granted, which the handover
                     // does not show: it is taken once the read shows none.
-                    if reading && !superseded && !behind {
+                    if fresh && reading && !superseded && !behind {
                         if self.pending.as_ref().is_none_or(|(p, _)| *p < token) {
                             self.pending = Some((token, c));
                         }
                         return self.settle_pending().unwrap_or_default();
                     }
-                    let takes = !superseded
+                    let takes = fresh
+                        && !superseded
                         && !behind
                         && match &self.state {
                             State::Idle => true,

@@ -60,6 +60,14 @@ PLANTS = {
             f"            && !{on('forgets-a-release-lost-in-its-round')}\n        {{",
         )
     ],
+    "takes-no-handover-of-an-epoch-let-go": [
+        (
+            HOLD,
+            ".filter(|c| !self.has_held(token) && self.certified(c));",
+            f".filter(|c| !self.has_held(token) && self.certified(c))"
+            f".filter(|_| !{on('takes-no-handover-of-an-epoch-let-go')} || self.let_go.is_none_or(|g| token > g));",
+        )
+    ],
     "keeps-for-a-claimant": [
         (
             HOLD,
