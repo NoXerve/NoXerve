@@ -1351,36 +1351,23 @@ Every refusal is a test:
 | A second copy of the SDK's rules in each language's SDK | The packer and the host hold the rules for every language. A language's SDK adds types where its compiler can. |
 | A batch-call import that runs a spread's calls at once before the asynchronous platform interface | It would be a second owner of concurrency, and that interface is in flight. |
 
-## Open questions
+## Decided
 
-Each question has a recommendation.
+These questions were open in review and are now settled.
 
-1. **Async functions, or blocking ones with a terminal method.**
-   - `async fn` and `.await` add a word per call. A blocking form, `self.hits(c).by_key(c).get()?`, would read shorter.
-   - But a blocking call cannot be cancelled by dropping it, cannot be spread concurrently once the host allows it, and differs from program workers, which are async.
-   - **Recommendation:** async, with plain `fn` allowed for functions that make no call, as `hits` shows.
-2. **`self` as the call's view, or an explicit `cx` parameter.**
-   - `self` reads naturally and carries the grade, but the macro must rewrite the struct into a generic one, and a helper outside the `impl` has to name `Shop<'_, G>`.
-   - An explicit `cx` is plainer to implement and noisier to read.
-   - **Recommendation:** `self`, with type aliases generated for helpers, such as `shop::View<'_, Keyed>`.
-3. **Rust-first WIT by default.**
-   - Generating the WIT removes a file from every service, but makes the interface a by-product of the code.
-   - **Recommendation:** Rust first for interfaces that only one service exports, and WIT first for shared interfaces, with the macro checking either way.
-4. **Laws in the WIT.** WIT has no attribute for laws, so the package manifest carries them, and the generated WIT shows them only as documentation. **Recommendation:** keep it so. Propose nothing upstream until another component platform needs laws too.
-5. **Deadlocks between call trees.**
-   - In-place runs and cycle refusal cover calls that come back within one call tree.
-   - They do not cover two workers that each run a `once` call and call each other at once: each waits for the other until the edge's deadline.
-   - **Recommendation:** refuse at once a call from a worker that this worker is itself waiting on. That is the cycle of two, and it needs no message. For longer cycles, send a probe along the waits (edge chasing: Chandy, Misra and Haas, 1983) once the calls state machine is in the worker's deterministic core.
-6. **Spare instances for calls that need no instance.** A `read-only` call from another call tree could run on a second instance while the first waits, which removes most waits for other calls. **Recommendation:** not now. It costs memory per worker (principle 9), and the asynchronous platform interface gives most of the gain within one instance. Revisit with measurements.
-7. **What `idempotent` means.** Sequential idempotence (`f; f = f`) is enough for retries, but second copies and late copies need `f; g; f = f; g`. **Recommendation:** `idempotent` means the second, and the packer checks it with other writes in between. A function that only meets the first declares an effect key.
-8. **Clocks and randomness in components.** Refusing `wasi:clocks` at pack time also refuses code that reads the time only for display. **Recommendation:**
-   - Refuse it. The host stamps log lines, and a service that shows a time to a person takes it as an argument from the edge.
-   - Link insecure randomness to draws by pedigree, and secure randomness only by declaration.
-   - First run a spike to confirm that a Rust component that uses `std` builds without clock imports.
-9. **The host's clobber check in `idempotent` calls.** Refusing a whole-value write to a merge key that was read earlier in the same call catches the clearest false `idempotent`, but it refuses at run time. **Recommendation:** build it after the pack-time checks, as the floor for components built without the SDK.
-10. **Labels on every derived value (full mixing rules M1 and M2).** **Recommendation:** not now; capabilities first ([Mixing rungs](#mixing-rungs)). Revisit if review finds a strong sink fed by a merge value in a real service.
-11. **Platform 0.1 beside 0.2.** **Recommendation:** one release side by side. Then 0.1 is refused at install, and `cargo noxerve pack` warns throughout that release.
-12. **The generator behind `noxerve::seeded`.** The digits of π on the homepage depend on it, and other languages must implement it bit for bit. **Recommendation:** SplitMix64, which is short, published (Steele, Lea and Flood, 2014) and easy to port, with test vectors in the repository.
+1. **Async functions.** Every call to another worker is an `async` call with `.await`, and dropping its future cancels it. A plain `fn` stays allowed for a function that makes no call, as `hits` shows. A blocking form could not be cancelled by dropping it, could not run calls at once, and would differ from program workers.
+2. **`self` is the call's view.** It carries the grade. The macro rewrites the struct into a generic one and generates type aliases for helpers outside the `impl`, such as `shop::View<'_, Keyed>`.
+3. **The interface comes from Rust.** A service's own interface is generated from its `impl`. An interface that several services share is written in WIT first, and the code is checked against it.
+4. **Laws stay out of the WIT.** They travel in the package manifest, and the packer and the host enforce them. The generated WIT shows them only as documentation.
+5. **Deadlocks between call trees.** A call from a worker that this worker is itself waiting on is refused at once: that is the cycle of two, and it needs no message. Longer cycles are found by a probe sent along the waits (edge chasing: Chandy, Misra and Haas, 1983) once the calls state machine is in the worker's deterministic core.
+6. **No spare instances.** A second instance per worker for `read-only` calls costs memory (principle 9), and the asynchronous platform interface gives most of the gain within one instance. This is revisited only with measurements.
+7. **`idempotent` means that a late copy after other writes changes nothing** (`f; g; f = f; g`). The packer checks it with other writes in between. A function that only meets `f; f = f` declares an effect key.
+8. **No clocks in components.** The packer refuses `wasi:clocks`; the host stamps log lines, and a service that shows a time to a person takes it as an argument from the edge. Insecure randomness is linked to draws by pedigree, and secure randomness only by declaration. A spike confirms first that a Rust component that uses `std` builds without clock imports.
+9. **The host's clobber check** in `idempotent` calls is built after the pack-time checks, as the floor for components built without the SDK.
+10. **Capabilities, not labels on every derived value** ([Mixing rungs](#mixing-rungs)). This is revisited if review finds a strong sink fed by a merge value in a real service.
+11. **Platform 0.1 beside 0.2 for one release.** Then 0.1 is refused at install, and `cargo noxerve pack` warns throughout that release.
+12. **`noxerve::seeded` is SplitMix64** (Steele, Lea and Flood, 2014): short, published and easy to port, with test vectors in the repository.
+13. **The homepage's π page waits for this SDK.** It shows the π of [Hello, world](#hello-world) once the SDK builds it, with the digits from a real run.
 
 ## Order of work
 
@@ -1411,7 +1398,7 @@ It also names other runtime work that has not started. A step that waits on noth
 | 14 | **Concurrent calls, which make π's speedup real**: spread and join run at once; dropping a future cancels its call; a satisfied gather cancels the rest; `on_held` hooks may wait while the hold is held | `an_error_cancels_the_siblings`; `a_gather_cancels_what_it_no_longer_needs`; π on 5 workers takes at most a third of its time on one, counted in the bus's steps | the asynchronous platform interface (in flight) |
 | 15 | Deadlines leave service code: `within`, `by`, `Deadline` and `scope(within, ..)` go; `Error::Cancelled`; clients need `deadline(d)` | `trybuild`: `no_duration`, `client_without_deadline`; `a_component_call_ends_by_the_deadline_of_the_call_it_runs_for` | hosted-function deadlines (in flight) |
 | 16 | WIT 0.2: `call` replaces `peer`, `peers` leaves, the errors change; 0.1 is linked beside it | WIT tests, including `the_user_world_takes_no_duration`; components of both worlds run in the host tests | step 15 |
-| 17 | Clocks and randomness: the packer refuses `wasi:clocks`, and the host links insecure randomness to pedigree draws; the spike of open question 8 | pack refusals `clock_import`, `secure_random_undeclared`; `a_copy_of_a_call_draws_what_its_first_try_drew` | seeded draws in the deterministic core (in progress) |
+| 17 | Clocks and randomness: the packer refuses `wasi:clocks`, and the host links insecure randomness to pedigree draws; the spike of decision 8 | pack refusals `clock_import`, `secure_random_undeclared`; `a_copy_of_a_call_draws_what_its_first_try_drew` | seeded draws in the deterministic core (in progress) |
 | 18 | Logs: `#[log]` fields with `append`, `fold` and `watch` | host tests of a component's log | log-kind exposure (in flight) |
 | 19 | Watches for components | host test of a watch that resumes from a stored cursor | step 14; watches for hosted services in the runtime library |
 | 20 | Fenced state: `#[fenced_by]`, `Error::Fenced`; then the host's clobber check | `trybuild`: `put_without_token`, `fence_a_merge_field`; `a_stale_token_is_fenced`; `an_idempotent_call_cannot_clobber` | fenced writes to keyed state in the runtime library (not started) |
