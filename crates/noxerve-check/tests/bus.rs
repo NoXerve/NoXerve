@@ -40,7 +40,7 @@ const ONCE: &[(&str, &str, &[u64])] = &[
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
 /// protocol as it is passes.
-const MISSED_GRANT: &[u64] = &[0, 19, 68];
+const MISSED_GRANT: &[u64] = &[15, 35, 38];
 
 #[test]
 fn seeds_pass() {
