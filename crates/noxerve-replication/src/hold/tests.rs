@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod let_go;
 mod place;
 mod stall;
 mod told;
@@ -2509,7 +2510,9 @@ fn an_unanswered_request_goes_out_again_when_its_link_closes() {
             },
         ),
     );
-    assert!(c.link_closed(2).is_empty(), "voter 2 answered");
+    // Voter 2 answered, and drops the pre-vote it keeps once it learns of
+    // the close: it goes again all the same.
+    assert_eq!(c.link_closed(2).len(), 1);
     assert_eq!(c.link_closed(3).len(), 1);
 }
 

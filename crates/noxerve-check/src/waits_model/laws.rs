@@ -216,16 +216,23 @@ impl World {
             if new.holding() == Some(token) || new.is_handing_over() {
                 continue;
             }
-            let carries = |links: &BTreeMap<_, VecDeque<Msg>>, v, kind: fn(&HoldRequest) -> Option<Stamp>| {
-                links.get(&(CANDIDATES[c], v)).is_some_and(|queue: &VecDeque<Msg>| {
-                    queue.iter().any(|m| matches!(m, Msg::Request(r) if kind(r) == Some(token)))
-                })
-            };
+            let carries =
+                |links: &BTreeMap<_, VecDeque<Msg>>, v, kind: fn(&HoldRequest) -> Option<Stamp>| {
+                    links
+                        .get(&(CANDIDATES[c], v))
+                        .is_some_and(|queue: &VecDeque<Msg>| {
+                            queue
+                                .iter()
+                                .any(|m| matches!(m, Msg::Request(r) if kind(r) == Some(token)))
+                        })
+                };
             for (&v, voter) in VOTERS.iter().zip(&before.voters) {
                 let d = voter.durable();
                 let keeps = !d.released && d.highest == token && d.holder == Some(old.lifetime());
                 let coming = carries(&before.links, v, |r| match r {
-                    HoldRequest::Grant { token, .. } | HoldRequest::Confirm { token, .. } => Some(*token),
+                    HoldRequest::Grant { token, .. } | HoldRequest::Confirm { token, .. } => {
+                        Some(*token)
+                    }
                     _ => None,
                 });
                 let released = carries(&w.links, v, |r| match r {

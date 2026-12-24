@@ -131,7 +131,13 @@
 //! the candidate waits for a word that never comes. The bug
 //! `stays-past-holding` keeps what an attempt knew of the voters where it
 //! made way once the candidate holds: its release then skips a voter
-//! that keeps the epoch for it, by a handover or a confirm.
+//! that its grant may still reach, which keeps the epoch for it. The bug
+//! `forgets-a-release-lost-in-its-round` sends a
+//! release that a voter missed during its round no more: the voter names
+//! the member that let go, and its waiters never heard that it held. The
+//! bug `sends-no-pre-vote-again-on-a-close` sends no pre-vote that a voter
+//! answered again when the link that took it closes: the voter drops it,
+//! and the candidate makes way there and waits for nothing.
 //!
 //! The rule that a voter that comes back while the candidate releases or
 //! holds counts in reach again (planted as `reach-forgets-a-voter-back`)

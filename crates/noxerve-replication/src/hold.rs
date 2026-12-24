@@ -1072,6 +1072,9 @@ struct Round {
     held_by: BTreeMap<WorkerId, Stamp>,
     /// The holder each voter names as its last word in this round.
     naming: BTreeMap<WorkerId, WorkerId>,
+    /// The member that each voter where this round's pre-vote waits
+    /// names in its place: the voter's order puts that member first.
+    named_at: BTreeMap<WorkerId, WorkerId>,
     /// The holder that each voter's last answer in this round named, of
     /// any kind: what counts a voter out on membership's word.
     word: BTreeMap<WorkerId, WorkerId>,
@@ -1104,6 +1107,7 @@ impl Round {
             told_again: BTreeSet::new(),
             held_by: BTreeMap::new(),
             naming: BTreeMap::new(),
+            named_at: BTreeMap::new(),
             word: BTreeMap::new(),
             mine: BTreeSet::new(),
             let_go: BTreeMap::new(),
@@ -1774,6 +1778,20 @@ impl HoldCandidate {
     /// still keep a token for it, that token is released; otherwise it
     /// asks again if it wants the hold.
     fn released(&mut self) -> Vec<Output> {
+        // A voter that the release found no way to during the round keeps
+        // the epoch for this member: it is sent the release again once it
+        // is back, as one lost after the round ended. Nobody else may ever
+        // tell it, as no waiter there hears of a holder it named.
+        if let State::Releasing {
+            round,
+            successor: None,
+            ..
+        } = &self.state
+            && self.last_release.is_some_and(|(r, _)| r == round.id)
+        {
+            let lost = round.lost.iter().filter(|v| !round.answered(**v));
+            self.lost_releases.extend(lost.copied().collect::<Vec<_>>());
+        }
         self.state = State::Idle;
         match self.stray {
             Some(stray) => self.start_release(stray, None),
@@ -1804,9 +1822,45 @@ impl HoldCandidate {
     /// Stops holding `token` for `reason`, and releases it.
     fn stop(&mut self, token: Stamp, reason: StopReason) -> Vec<Output> {
         let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
+        out.extend(self.tell_claimants(token, None));
         let last = self.release_token(token);
         out.extend(self.start_release(last, None));
         out
+    }
+
+    /// Holding `token` ends, by a handover to `successor` or without one:
+    /// each other member whose claim it kept ([`claims`](Self::claims))
+    /// is told, by a take-over of `token` without a certificate, that no
+    /// handover comes to it. Such a member ranked after this one, and may
+    /// keep the next epoch at voters for the handover it waits for: told
+    /// nothing, it would keep it for good, and wait at voters that name
+    /// members that wait on it. Told, it releases that epoch and asks
+    /// anew.
+    fn tell_claimants(&mut self, token: Stamp, successor: Option<Holder>) -> Vec<Output> {
+        let next = successor.map(|s| s.worker);
+        let claimants = std::mem::take(&mut self.claims).into_keys();
+        (claimants.filter(|&w| Some(w) != next))
+            .flat_map(|w| self.no_handover(w, true, token))
+            .collect()
+    }
+
+    /// Tells `claimant`, if it `claims` the hold, that no handover comes
+    /// from this member: a take-over without a certificate of `token`,
+    /// the epoch it let go or that voters keep for it, and not of the next
+    /// one, which a handover that failed names. No voter voted to hand
+    /// that epoch to the claimant: it releases what it kept for this
+    /// member alone, and an attempt of it goes on.
+    fn no_handover(&self, claimant: WorkerId, claims: bool, token: Stamp) -> Vec<Output> {
+        if !claims || claimant == self.id {
+            return Vec::new();
+        }
+        let word = PeerMessage::TakeOver {
+            token,
+            certificate: None,
+            version: self.version,
+            back: true,
+        };
+        vec![Output::Peer(claimant, word)]
     }
 
     /// A release or handover round that no quorum took. A release is left
@@ -2008,11 +2062,29 @@ impl HoldCandidate {
             };
         }
         let me = self.id;
+        // A voter names in this one's place a member that claimed the
+        // epoch this one keeps: it makes way for it now, as on its claim
+        // ([`handle_peer`](Self::handle_peer)).
+        let gives_way = matches!(self.state, State::PreVote { .. })
+            && self.stray.is_some()
+            && matches!(reply, HoldReply::PreVote {
+                refusal: Some(Refusal::Named { holder }), ..
+            } if self.claims.contains_key(&holder));
         let Some(round) = self.round_mut() else {
             return Vec::new();
         };
         if round.answered(from) || unanswered {
             return Vec::new();
+        }
+        if let HoldReply::PreVote {
+            refusal: Some(Refusal::Named { holder }),
+            ..
+        } = reply
+        {
+            round.named_at.insert(from, holder);
+            if gives_way {
+                return self.fail_attempt(false);
+            }
         }
         let mut named = BTreeMap::new();
         let was = (pre_vote && round.waits.contains(&from))
@@ -2283,9 +2355,9 @@ impl HoldCandidate {
         // stay is over: such a voter may keep this epoch now, by the
         // handover it voted for or a confirm it took as the grant it
         // missed, and every release of it reaches every voter.
-        self.made_way_at.clear();
-        self.stays.clear();
         self.given = self.given.filter(|&g| g > token);
+        self.stays.clear();
+        self.made_way_at.clear();
         self.state = State::Holding {
             token,
             certificate: certificate.clone(),
@@ -2360,7 +2432,24 @@ impl HoldCandidate {
                 }
                 self.highest = self.highest.max(token);
                 let mine = self.release_token(token);
+                // A member that this one keeps an epoch for, for its
+                // handover, claims the hold itself: it holds nothing to
+                // hand over, whatever the ranks in either view.
+                let kept_for_nothing = claims
+                    && self.stray.is_some()
+                    && self.kept_for.remove(&from)
+                    && self.kept_for.is_empty();
                 match self.state {
+                    // The epoch kept for it is released, as when no way
+                    // took the claim to it, and the voters that keep it
+                    // grant whom their order puts first.
+                    State::Idle | State::PreVote { .. } if kept_for_nothing => {
+                        self.claims.insert(from, (rank, version, incarnation));
+                        match self.state {
+                            State::Idle => self.release_kept(),
+                            _ => self.fail_attempt(false),
+                        }
+                    }
                     State::Holding { .. }
                         if claims && rank < self.rank && version >= self.version =>
                     {
@@ -2407,19 +2496,32 @@ impl HoldCandidate {
                     // Otherwise it releases up to the newest token the
                     // sender knows, which that voter takes over whatever
                     // older token it keeps for this member; now if idle,
-                    // else once idle.
-                    State::Idle if mine > Stamp::default() => self.start_release(mine, None),
-                    State::Idle => Vec::new(),
+                    // else once idle. A claim it does not keep is answered:
+                    // no handover comes to the sender.
+                    State::Idle => {
+                        let mut out = self.no_handover(from, claims, token);
+                        if mine > Stamp::default() {
+                            out.extend(self.start_release(mine, None));
+                        }
+                        out
+                    }
                     // A voter keeps an epoch for this member, which asks
                     // for the hold, and names it to a better-ranked member
                     // that claims it: this one makes way as a holder would.
                     // It ends its attempt and releases that epoch, so that
                     // the voter can name the better one, and asks again.
+                    // A claimant that a voter where this attempt waits
+                    // names in its place counts as better-ranked, whatever
+                    // the ranks in this member's view: the voters' order
+                    // puts it first, and they grant it first.
                     // An epoch it held and let go already counts too: a
                     // voter that was down missed the release, and keeps
                     // the epoch until it hears it again.
-                    State::PreVote { .. }
-                        if claims && rank < self.rank && mine > Stamp::default() =>
+                    State::PreVote { ref round }
+                        if claims
+                            && (rank < self.rank
+                                || round.named_at.values().any(|&n| n == from))
+                            && mine > Stamp::default() =>
                     {
                         self.stray = self.stray.max(Some(mine));
                         self.fail_attempt(false)
@@ -2458,9 +2560,10 @@ impl HoldCandidate {
                             false => Vec::new(),
                         }
                     }
+                    // Releasing, it holds nothing to hand over.
                     _ => {
                         self.stray = self.stray.max(Some(mine));
-                        Vec::new()
+                        self.no_handover(from, claims, token)
                     }
                 }
             }
@@ -2530,6 +2633,27 @@ impl HoldCandidate {
                 if self.has_held(token) || (back && self.wish == Wish::Nothing) {
                     return Vec::new();
                 }
+                // No handover comes from `from`: an epoch kept for its
+                // handover alone is released, and an attempt that heard
+                // voters keep that epoch, or a newer one, for `from` goes
+                // on, as no voter voted to hand it to this member.
+                let kept_for_nothing = back
+                    && self.stray.is_some()
+                    && self.kept_for.remove(&from)
+                    && self.kept_for.is_empty();
+                if kept_for_nothing {
+                    return match self.state {
+                        State::Idle => self.release_kept(),
+                        State::PreVote { .. } => self.fail_attempt(false),
+                        _ => Vec::new(),
+                    };
+                }
+                if let State::PreVote { round } = &self.state
+                    && back
+                    && round.held_by.get(&from).is_some_and(|&kept| token <= kept)
+                {
+                    return Vec::new();
+                }
                 // A voter that took the handover no longer answers the
                 // pre-vote under way: it asks anew.
                 if let State::PreVote { round } = &self.state {
@@ -2595,7 +2719,7 @@ impl HoldCandidate {
             None => StopReason::Released,
         };
         let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
-        self.claims.clear();
+        out.extend(self.tell_claimants(token, successor));
         if successor.is_some() {
             self.handed = self.handed.max(Some(next_token(token)));
         }
@@ -2644,17 +2768,20 @@ impl HoldCandidate {
     /// the hold: after a grant was asked for, it releases the token, so
     /// that no voter keeps a grant of it and a late grant finds it used.
     /// The token it kept after a failed attempt, and a handover held back
-    /// while it read the voters, are released too. The claims of
-    /// better-ranked members that it heard while it asked go: one that
-    /// still wants the hold claims again once this member holds, as by a
-    /// handover, which it then owes no member that has given up since.
-    /// Does nothing else while holding or releasing.
+    /// while it read the voters, are released too. The claims that it
+    /// heard while it asked go, each claimant told that no handover comes
+    /// ([`tell_claimants`](Self::tell_claimants)), as it may keep an epoch
+    /// for one: one that still wants the hold claims again once this
+    /// member holds, as by a handover, which it then owes no member that
+    /// has given up since. Does nothing else while holding or releasing.
     pub fn abandon(&mut self) -> Vec<Output> {
+        let mut told = Vec::new();
         if self.holding().is_none() {
-            self.claims.clear();
+            told = self.tell_claimants(self.stray.unwrap_or(self.highest), None);
         }
         if self.is_idle() {
-            let mut out = self.leave_place();
+            let mut out = told;
+            out.extend(self.leave_place());
             out.extend(self.release_kept());
             return out;
         }
@@ -2666,10 +2793,11 @@ impl HoldCandidate {
             State::Grant { round, token } => (round.id, Some(token)),
             other => {
                 self.state = other;
-                return Vec::new();
+                return told;
             }
         };
-        let mut out = self.withdraw_at(round);
+        let mut out = told;
+        out.extend(self.withdraw_at(round));
         out.extend(match token {
             Some(token) => {
                 let last = self.release_token(token);

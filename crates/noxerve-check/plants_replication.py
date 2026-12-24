@@ -20,6 +20,72 @@ from plants_paths import (
 
 # By name.
 PLANTS = {
+    "stays-past-holding": [
+        (
+            HOLD,
+            "        self.given = self.given.filter(|&g| g > token);\n        self.stays.clear();\n",
+            "        self.given = self.given.filter(|&g| g > token);\n"
+            f"        if !{on('stays-past-holding')} {{\n"
+            "            self.stays.clear();\n"
+            "        }\n",
+        )
+    ],
+    "releases-a-handed-epoch-past-stays": [
+        (
+            NAMED,
+            "let handed = self.given.take_if(|g| *g <= token).is_some();",
+            "let handed = self.given.take_if(|g| *g <= token).is_some()"
+            f" && !{on('releases-a-handed-epoch-past-stays')};",
+        )
+    ],
+    "keeps-claims-silent": [
+        (
+            HOLD,
+            "(claimants.filter(|&w| Some(w) != next))",
+            f"(claimants.filter(|&w| Some(w) != next && !{on('keeps-claims-silent')}))",
+        )
+    ],
+    "answers-no-claim-when-idle": [
+        (
+            HOLD,
+            "let mut out = self.no_handover(from, claims, token);",
+            f"let mut out = self.no_handover(from, claims && !{on('answers-no-claim-when-idle')}, token);",
+        )
+    ],
+    "forgets-a-release-lost-in-its-round": [
+        (
+            HOLD,
+            "            && self.last_release.is_some_and(|(r, _)| r == round.id)\n        {",
+            "            && self.last_release.is_some_and(|(r, _)| r == round.id)\n"
+            f"            && !{on('forgets-a-release-lost-in-its-round')}\n        {{",
+        )
+    ],
+    "keeps-for-a-claimant": [
+        (
+            HOLD,
+            "let kept_for_nothing = claims\n",
+            f"let kept_for_nothing = !{on('keeps-for-a-claimant')} && claims\n",
+        )
+    ],
+    "ignores-the-voters-order": [
+        (
+            HOLD,
+            "let gives_way = matches!(self.state, State::PreVote { .. })",
+            f"let gives_way = !{on('ignores-the-voters-order')} && matches!(self.state, State::PreVote {{ .. }})",
+        ),
+        (
+            HOLD,
+            "(rank < self.rank || round.named_at.values().any(|&n| n == from))",
+            f"(rank < self.rank || (!{on('ignores-the-voters-order')} && round.named_at.values().any(|&n| n == from)))",
+        ),
+    ],
+    "sends-no-pre-vote-again-on-a-close": [
+        (
+            KEEP,
+            "known && round.answered(voter)\n",
+            f"known && round.answered(voter) && !{on('sends-no-pre-vote-again-on-a-close')}\n",
+        )
+    ],
     "never-yield": [
         (
             REPLICATION + "contention.rs",
@@ -433,8 +499,8 @@ PLANTS = {
     "keeps-claims-after-giving-up": [
         (
             HOLD,
-            "        if self.holding().is_none() {\n            self.claims.clear();",
-            f"        if self.holding().is_none() && !{on('keeps-claims-after-giving-up')} {{\n            self.claims.clear();",
+            "        if self.holding().is_none() {\n            told = self.tell_claimants(",
+            f"        if self.holding().is_none() && !{on('keeps-claims-after-giving-up')} {{\n            told = self.tell_claimants(",
         )
     ],
     "releases-once-past-its-quorum": [
@@ -572,9 +638,10 @@ PLANTS = {
     "waits-for-a-better-claim": [
         (
             HOLD,
-            "if claims && rank < self.rank && mine > Stamp::default() =>",
-            "if claims && rank < self.rank && mine > Stamp::default()\n"
-            f"                            && !{on('waits-for-a-better-claim')} =>",
+            "            && mine > Stamp::default() =>\n                    {\n                        self.stray = self.stray.max(Some(mine));",
+            "            && mine > Stamp::default()\n"
+            f"                            && !{on('waits-for-a-better-claim')} =>\n"
+            "                    {\n                        self.stray = self.stray.max(Some(mine));",
         )
     ],
     "stops-on-a-newer-token": [

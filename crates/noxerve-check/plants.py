@@ -85,6 +85,9 @@ MODELS = {
     "releases-where-made-way-on-a-back": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
+    "stays-past-holding": "waits_model",
+    "forgets-a-release-lost-in-its-round": "waits_model",
+    "sends-no-pre-vote-again-on-a-close": "waits_model",
 }
 
 # By name: a promise of crates/noxerve-runtime/src/sim/tests/costs/promises.rs
@@ -755,6 +758,14 @@ TESTS = {
     "tells-every-new-rank": "hold::told::tests::a_member_that_took_a_rank_before_it_needs_no_new_one",
     "keeps-what-it-told-across-a-reopen": "hold::told::tests::a_back_lost_on_a_link_that_closed_is_told_again",
     "dials-no-voter": "sim::tests::voters::a_worker_cut_off_and_back_is_handed_the_hold",
+    "releases-a-handed-epoch-past-stays": "hold::tests::told::a_handover_that_a_member_cannot_take_is_released_where_it_made_way",
+    "answers-no-claim-when-idle": "hold::tests::let_go::a_member_that_wants_nothing_answers_a_claim",
+    "keeps-for-a-claimant": "hold::tests::let_go::an_epoch_kept_for_a_member_that_claims_the_hold_itself_is_released",
+    "ignores-the-voters-order": "hold::tests::let_go::a_claimant_that_a_voter_names_first_is_made_way_for",
+    "stays-past-holding": "hold::tests::told::a_release_after_holding_reaches_a_voter_where_the_attempt_made_way",
+    "keeps-claims-silent": "hold::tests::let_go::a_holder_that_lets_go_tells_each_member_whose_claim_it_kept",
+    "forgets-a-release-lost-in-its-round": "hold::tests::let_go::a_release_lost_during_its_round_goes_again_once_the_voter_is_back",
+    "sends-no-pre-vote-again-on-a-close": "hold::tests::let_go::a_pre_vote_lost_with_its_link_goes_again",
 }
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.

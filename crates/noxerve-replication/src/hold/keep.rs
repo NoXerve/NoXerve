@@ -86,14 +86,38 @@ impl HoldCandidate {
     }
 
     /// Takes in that the link to `voter` closed: an answer that it owed is
-    /// lost with it, and so is a pre-vote that waited there; the voter is
-    /// asked again.
+    /// lost with it, and so is the pre-vote that the voter kept, waiting
+    /// or named; the voter is asked again. The pre-vote of the attempt
+    /// under way goes again over the next link, even to a voter that
+    /// answered it: the voter ends it with the link that brought it, at
+    /// whatever moment it learns of the close, and the attempt would count
+    /// on a pre-vote that is gone. A grant round under way makes way at
+    /// that voter nowhere, as at one that spoke again: no pre-vote of it
+    /// is left there to wake it.
     pub fn link_closed(&mut self, voter: WorkerId) -> Vec<Output> {
         self.open.remove(&voter);
-        if let Some(round) = self.round_mut() {
-            round.waits.remove(&voter);
-        }
-        let mut out = self.ask([voter]);
+        let known = self.config.voters.binary_search(&voter).is_ok();
+        let again = match &mut self.state {
+            State::PreVote { round } => {
+                round.waits.remove(&voter);
+                known && round.answered(voter)
+            }
+            State::Grant { round, .. } => {
+                round.waits.remove(&voter);
+                round.spoke.insert(voter);
+                false
+            }
+            _ => {
+                if let Some(round) = self.round_mut() {
+                    round.waits.remove(&voter);
+                }
+                false
+            }
+        };
+        let mut out = match (again, self.request()) {
+            (true, Some((_, request))) => vec![Output::Request(voter, request)],
+            _ => self.ask([voter]),
+        };
         out.extend(self.made_way_ends(voter));
         out
     }
