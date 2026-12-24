@@ -1823,24 +1823,24 @@ impl HoldCandidate {
     /// Stops holding `token` for `reason`, and releases it.
     fn stop(&mut self, token: Stamp, reason: StopReason) -> Vec<Output> {
         let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
-        out.extend(self.tell_claimants(token, None));
+        out.extend(self.tell_claimants(token));
         let last = self.release_token(token);
         out.extend(self.start_release(last, None));
         out
     }
 
-    /// Holding `token` ends, by a handover to `successor` or without one:
-    /// each other member whose claim it kept ([`claims`](Self::claims))
+    /// This member lets go of `token`, or of an attempt, without a
+    /// successor: each member whose claim it kept ([`claims`](Self::claims))
     /// is told, by a take-over of `token` without a certificate, that no
-    /// handover comes to it. Such a member ranked after this one, and may
-    /// keep the next epoch at voters for the handover it waits for: told
-    /// nothing, it would keep it for good, and wait at voters that name
-    /// members that wait on it. Told, it releases that epoch and asks
-    /// anew.
-    fn tell_claimants(&mut self, token: Stamp, successor: Option<Holder>) -> Vec<Output> {
-        let next = successor.map(|s| s.worker);
+    /// handover comes to it. Such a member may keep the next epoch at
+    /// voters for the handover it waits for: told nothing, it would keep
+    /// it for good, and wait at voters that name members that wait on it.
+    /// Told, it releases that epoch and asks anew. A handover tells them
+    /// nothing: the voters that vote for it answer the pre-votes waiting
+    /// there, naming the successor, which the claimants claim from next.
+    fn tell_claimants(&mut self, token: Stamp) -> Vec<Output> {
         let claimants = std::mem::take(&mut self.claims).into_keys();
-        (claimants.filter(|&w| Some(w) != next))
+        claimants
             .flat_map(|w| self.no_handover(w, true, token))
             .collect()
     }
@@ -2581,6 +2581,8 @@ impl HoldCandidate {
                 // holder's state version must not act on it either, as no
                 // voter would grant it the hold.
                 let superseded = self.highest > token;
+                // An epoch it knows, below any it asked for itself.
+                let known = token <= self.highest && self.stray.is_none_or(|s| token < s);
                 let behind = self.version < version;
                 let reading = matches!(self.state, State::PreVote { .. });
                 self.highest = self.highest.max(token);
@@ -2653,10 +2655,11 @@ impl HoldCandidate {
                         _ => Vec::new(),
                     };
                 }
-                if let State::PreVote { round } = &self.state
-                    && back
-                    && round.held_by.get(&from).is_some_and(|&kept| token <= kept)
-                {
+                // Of an epoch it knows already, it is a word that no
+                // handover comes, not a handover that failed, which names
+                // the epoch after the sender's: no voter voted to hand it
+                // to this member, and nothing else changes.
+                if back && known {
                     return Vec::new();
                 }
                 // A voter that took the handover no longer answers the
@@ -2724,7 +2727,10 @@ impl HoldCandidate {
             None => StopReason::Released,
         };
         let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
-        out.extend(self.tell_claimants(token, successor));
+        match successor {
+            None => out.extend(self.tell_claimants(token)),
+            Some(_) => self.claims.clear(),
+        }
         if successor.is_some() {
             self.handed = self.handed.max(Some(next_token(token)));
         }
@@ -2782,7 +2788,7 @@ impl HoldCandidate {
     pub fn abandon(&mut self) -> Vec<Output> {
         let mut told = Vec::new();
         if self.holding().is_none() {
-            told = self.tell_claimants(self.stray.unwrap_or(self.highest), None);
+            told = self.tell_claimants(self.stray.unwrap_or(self.highest));
         }
         if self.is_idle() {
             let mut out = told;

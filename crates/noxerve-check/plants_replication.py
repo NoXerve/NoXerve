@@ -41,8 +41,8 @@ PLANTS = {
     "keeps-claims-silent": [
         (
             HOLD,
-            "(claimants.filter(|&w| Some(w) != next))",
-            f"(claimants.filter(|&w| Some(w) != next && !{on('keeps-claims-silent')}))",
+            ".flat_map(|w| self.no_handover(w, true, token))",
+            f".flat_map(|w| self.no_handover(w, !{on('keeps-claims-silent')}, token))",
         )
     ],
     "answers-no-claim-when-idle": [
