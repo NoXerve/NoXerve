@@ -8,9 +8,21 @@ use std::time::Duration;
 
 use noxerve_runtime::{Value, Worker, WorkerBuilder};
 
+/// Writes `line` to the standard error at once, past the test harness's
+/// capture, after the test's name, so that the log of a test that hangs
+/// shows what it waits for.
+fn say(line: impl std::fmt::Display) {
+    use std::io::Write;
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("-");
+    let _ = writeln!(std::io::stderr().lock(), "[{name}] {line}");
+}
+
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    say(format_args!("waits until {what}"));
     for _ in 0..400 {
         if done() {
+            say(format_args!("saw that {what}"));
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -33,7 +45,9 @@ async fn group(listen: [&str; 3]) -> Vec<Worker> {
         if let Some(last) = workers.last() {
             builder = builder.join(last.addrs()[0].clone());
         }
+        say(format_args!("a worker starts on {addr}"));
         let started = builder.start().await.unwrap();
+        say(format_args!("a worker started at {:?}", started.addrs()));
         let host = addr.trim_end_matches('0');
         assert!(
             started.addrs()[0].starts_with(host),
@@ -56,15 +70,19 @@ async fn each_writes_and_all_read(workers: Vec<Worker>) {
     for (n, writer) in (1..).zip(&workers) {
         let value = Value::Int(n);
         let r = writer.register("r").unwrap();
+        say(format_args!("worker {} writes {n}", writer.id()));
         r.put(b"k", &value, vec![]).await.unwrap();
         for reader in &workers {
+            say(format_args!("worker {} reads", reader.id()));
             let read = reader.register("r").unwrap().get(b"k").await.unwrap();
             assert_eq!(read.expect("a value").value, value);
         }
     }
     for w in workers {
+        say(format_args!("worker {} shuts down", w.id()));
         w.shutdown().await;
     }
+    say("every worker shut down");
 }
 
 #[tokio::test(flavor = "multi_thread")]

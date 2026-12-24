@@ -6,6 +6,10 @@
 //! starts the worker again with the same peer key, so the same worker id,
 //! with its data directory (a process that restarts) or without one (a
 //! machine that lost its disk).
+//!
+//! Each step and each wait says what it does on the standard error as it
+//! happens ([`say`]), past the test harness's capture, so that the log of
+//! a test that hangs shows what it waits for and what it saw last.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -71,10 +75,12 @@ impl Cluster {
     }
 
     async fn boot(&mut self, i: usize) {
+        say(format_args!("worker {i} starts"));
         let w = (self.build)(self.builder(i), i)
             .start()
             .await
             .unwrap_or_else(|e| panic!("worker {i} does not start: {e}"));
+        say(format_args!("worker {i} started"));
         self.workers[i] = Some(w);
     }
 
@@ -148,7 +154,9 @@ impl Cluster {
         let w = self.workers[i].take().expect("the worker is up");
         let sides = self.net.sides();
         self.net.isolate(i);
+        say(format_args!("worker {i} is cut off and shuts down"));
         w.shutdown().await;
+        say(format_args!("worker {i} crashed"));
         // The process is gone; the net is as it was.
         self.net.set_sides(sides);
     }
@@ -156,7 +164,9 @@ impl Cluster {
     /// Stops worker `i` cleanly: it tells the group it leaves.
     pub async fn stop(&mut self, i: usize) {
         let w = self.workers[i].take().expect("the worker is up");
+        say(format_args!("worker {i} shuts down"));
         w.shutdown().await;
+        say(format_args!("worker {i} stopped"));
     }
 
     /// Starts worker `i` again, with the same key; with its data directory
@@ -164,6 +174,8 @@ impl Cluster {
     /// without data directories).
     pub async fn restart(&mut self, i: usize, keep_data: bool) {
         assert!(self.workers[i].is_none(), "worker {i} is up");
+        let with = if keep_data { "with" } else { "without" };
+        say(format_args!("worker {i} restarts {with} its data"));
         if !keep_data {
             let _ = std::fs::remove_dir_all(self.data_dir(i));
         }
@@ -171,18 +183,24 @@ impl Cluster {
     }
 
     /// Waits until each worker in `members` sees exactly `members` in its
-    /// view: it looks at each one's view again each time it changes.
+    /// view: it looks at each one's view again each time it changes, and
+    /// says each view it sees.
     pub async fn until_views(&self, members: &[usize]) {
         let ids: Vec<WorkerId> = {
             let mut ids: Vec<WorkerId> = members.iter().map(|&i| self.id(i)).collect();
             ids.sort_unstable();
             ids
         };
+        say(format_args!("waits until {members:?} each see {members:?}"));
         for &i in members {
             let w = self.up(i).unwrap_or_else(|| panic!("worker {i} is down"));
             let mut events = w.events();
             let mut seen = w.peers();
             while seen != ids {
+                say(format_args!(
+                    "worker {i} sees {}, waits for {members:?}",
+                    self.names(&seen)
+                ));
                 seen = match events.recv().await {
                     Ok(Event::ViewChanged(view) | Event::ViewComplete(view)) => {
                         view.members().to_vec()
@@ -194,6 +212,20 @@ impl Cluster {
                 };
             }
         }
+        say(format_args!("{members:?} each see {members:?}"));
+    }
+
+    /// The indexes of the workers `ids`, for a line of progress; an id of
+    /// no worker of this cluster as it is.
+    fn names(&self, ids: &[WorkerId]) -> String {
+        let names: Vec<String> = ids
+            .iter()
+            .map(|&id| match self.index_of(id) {
+                Some(i) => i.to_string(),
+                None => format!("{id:x}"),
+            })
+            .collect();
+        format!("[{}]", names.join(", "))
     }
 
     /// Waits until worker `i` caught up after a loss of its state
@@ -202,12 +234,14 @@ impl Cluster {
     /// through know different earlier starts of it: it is started again,
     /// with its data directory, as a program does.
     pub async fn until_caught_up(&mut self, i: usize) {
+        say(format_args!("waits until worker {i} caught up"));
         while !self.worker(i).caught_up().await {
             eprintln!("worker {i}: this start ended before it caught up; starting it again");
             let w = self.workers[i].take().expect("the worker is up");
             w.shutdown().await;
             self.boot(i).await;
         }
+        say(format_args!("worker {i} caught up"));
     }
 
     /// Waits until worker `i` knows it is cut off: it hears none of the
@@ -221,10 +255,21 @@ impl Cluster {
     }
 }
 
+/// Writes `line` to the standard error at once, past the test harness's
+/// capture, after the name of the thread, which is the test's on the
+/// thread that runs it.
+pub fn say(line: impl std::fmt::Display) {
+    use std::io::Write;
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("-");
+    let _ = writeln!(std::io::stderr().lock(), "[{name}] {line}");
+}
+
 /// Waits until `done` holds, checking it after each short pause; panics
 /// after [`PATIENCE`].
 pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let give_up = tokio::time::Instant::now() + PATIENCE;
+    say(format_args!("waits for {what}"));
     while !done() {
         assert!(
             tokio::time::Instant::now() < give_up,
@@ -232,6 +277,7 @@ pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    say(format_args!("saw {what}"));
 }
 
 /// Waits until `check` returns `Some`, running it after each short pause;
@@ -242,8 +288,10 @@ where
     Fut: Future<Output = Option<T>>,
 {
     let give_up = tokio::time::Instant::now() + PATIENCE;
+    say(format_args!("waits for {what}"));
     loop {
         if let Some(t) = check().await {
+            say(format_args!("saw {what}"));
             return t;
         }
         assert!(

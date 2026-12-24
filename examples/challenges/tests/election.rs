@@ -2,7 +2,7 @@
 //! partitions, checked at the sink.
 #![cfg(unix)]
 
-use noxerve_example_challenges::cluster::{Cluster, eventually};
+use noxerve_example_challenges::cluster::{Cluster, eventually, say};
 use noxerve_example_challenges::election::{self, Leader, Sink};
 use noxerve_runtime::{HoldError, Refusal, SinkRefusal};
 
@@ -32,6 +32,7 @@ async fn until_led(
         by.is_some()
     })
     .await;
+    say(format_args!("worker {} leads, at job {job}", by.unwrap()));
     by.unwrap()
 }
 
@@ -75,6 +76,7 @@ async fn one_acting_leader_through_crashes_and_partitions() {
     // still believe it leads for a while; the sink refuses its effects.
     let current = until_led(&c, &leaders, &mut job, |_| true).await;
     let others: Vec<usize> = (0..3).filter(|&i| i != current).collect();
+    say(format_args!("worker {current} is cut off from {others:?}"));
     c.net.partition(&[&[current], &others]);
     until_led(&c, &leaders, &mut job, |i| i != current).await;
     for _ in 0..20 {
@@ -85,6 +87,7 @@ async fn one_acting_leader_through_crashes_and_partitions() {
             "the sink took job {job} from two leaders: {acting:?}"
         );
     }
+    say("the partition heals");
     c.net.heal();
     c.until_views(&[0, 1, 2]).await;
     until_led(&c, &leaders, &mut job, |_| true).await;
