@@ -24,11 +24,12 @@ again.
 import pathlib
 import sys
 
+import plants_register
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPLICATION = "crates/noxerve-replication/src/"
 EPOCH = REPLICATION + "epoch/operation.rs"
 HOLD = REPLICATION + "hold.rs"
-REGISTER = REPLICATION + "register.rs"
 MEMBERSHIP = "crates/noxerve-membership/src/"
 VERDICT = MEMBERSHIP + "verdict.rs"
 RUNTIME = "crates/noxerve-runtime/src/"
@@ -52,21 +53,6 @@ PLANTS = {
             REPLICATION + "contention.rs",
             "other != me && self.precedence",
             f"!{on('never-yield')} && other != me && self.precedence",
-        )
-    ],
-    "bids-past-a-newer-round": [
-        (
-            REPLICATION + "contention.rs",
-            "if promised > self.ballot && promised > stored && yields(&promised) {",
-            f"if !{on('bids-past-a-newer-round')} && promised > self.ballot && promised > stored\n"
-            "            && yields(&promised)\n        {",
-        )
-    ],
-    "takes-any-notice": [
-        (
-            REGISTER,
-            "if !self.recovering && pinned && ballot <= d.promised.max(d.tag) {",
-            f"if {on('takes-any-notice')} || !self.recovering && pinned && ballot <= d.promised.max(d.tag) {{",
         )
     ],
     "unread-handover": [
@@ -141,32 +127,6 @@ PLANTS = {
             "(&self.state, &reply), (State::Holding { token, .. }, "
             "HoldReply::Refused { highest, .. }) if highest > token));\n"
             "let me = self.lifetime();\n        let ok = match",
-        )
-    ],
-    "tag-without-incarnation": [
-        (
-            REGISTER,
-            "incarnation: self.id.incarnation,\n            op: self.id.op,\n        }\n    }\n\n    /// Starts a round",
-            f"incarnation: if {on('tag-without-incarnation')} {{ 0 }} else {{ self.id.incarnation }},\n"
-            "            op: self.id.op,\n        }\n    }\n\n    /// Starts a round",
-        )
-    ],
-    "finishes-without-notice": [
-        (
-            REGISTER,
-            "        self.finish();\n        self.notice()\n    }\n\n",
-            "        self.finish();\n"
-            f"        if {on('finishes-without-notice')} {{ Vec::new() }} else {{ self.notice() }}\n"
-            "    }\n\n",
-        )
-    ],
-    "reply-to-earlier-start": [
-        (
-            REGISTER,
-            "if reply.id != self.id\n            || self.phase == Phase::Done\n            || self.config.replicas",
-            f"if !(reply.id == self.id || ({on('reply-to-earlier-start')}"
-            " && (reply.id.op, reply.id.attempt) == (self.id.op, self.id.attempt)))\n"
-            "            || self.phase == Phase::Done\n            || self.config.replicas",
         )
     ],
     "ignores-claims": [
@@ -826,8 +786,6 @@ RELAYS = (
 
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
-    "takes-any-notice": "! cargo test --release --locked -p noxerve-replication --test register_vectors "
-    "replicas_answer_as_the_vectors_say -- --exact",
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "no-questions": "! cargo test --release --locked -p noxerve-membership --test laws "
@@ -954,7 +912,6 @@ CHECKS = {
 # By name: the test that finds the bug.
 TESTS = {
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
-    "bids-past-a-newer-round": "contention::tests::a_wait_ends_when_the_round_resolves_or_after_patience",
     "unread-handover": "hold::tests::an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists",
     "back-names-newest": "hold::tests::a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells",
     "hands-to-one-behind": "hold::tests::a_holder_gives_way_to_no_claim_from_behind_its_state_version",
@@ -964,15 +921,15 @@ TESTS = {
     "asks-a-refuser-once": "hold::tests::a_confirm_round_asks_every_voter_again",
     "heeds-older-refusal": "hold::tests::a_holder_ignores_a_refusal_of_its_own_older_confirm",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
-    "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
-    "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",
-    "finishes-without-notice": "register::tests::"
-    "a_compare_and_set_that_mismatches_a_chosen_value_tells_the_replicas_its_round_is_over",
     "ignores-claims": "epoch::tests::the_operation_that_contends_for_longer_goes_first",
     "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
 }
+
+PLANTS |= plants_register.PLANTS
+CHECKS |= plants_register.CHECKS
+TESTS |= plants_register.TESTS
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
 SEEDED = [
