@@ -229,9 +229,12 @@ fn every_method_goes_to_the_host_wit_or_says_why_not() {
     let targets: BTreeSet<String> = MAP
         .iter()
         .flat_map(|b| b.methods.iter())
-        .filter_map(|(_, to)| match to {
+        .filter_map(|(method, to)| match to {
             Wit(f) => Some(f.to_string()),
-            Stays(_) => None,
+            Stays(why) => {
+                assert!(!why.is_empty(), "{method}: say why nothing crosses");
+                None
+            }
         })
         .collect();
     assert_eq!(
