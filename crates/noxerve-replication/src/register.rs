@@ -235,8 +235,10 @@ pub enum Request<V> {
         lineage: Vec<Tag>,
     },
     /// "The round of `ballot` is over." A notice, not answered: the
-    /// replica keeps the largest such ballot in memory only, and an
-    /// operation that waits for that round bids at its next poll.
+    /// replica keeps the largest such ballot in memory only, if it is
+    /// pinned to the set named, not recovering, and promised or holds that
+    /// ballot or a newer one; an operation that waits for that round bids
+    /// at its next poll.
     Finished {
         /// The request of the operation that ran the round.
         id: RequestId,
@@ -514,7 +516,13 @@ impl<V: Clone> RegisterReplica<V> {
         request: Request<V>,
     ) -> Option<Reply<V>> {
         if let Request::Finished { ballot, .. } = request {
-            self.finished = self.finished.max(ballot);
+            // A notice from another view, or of a ballot it never saw,
+            // would have waiters bid against rounds that still run.
+            let d = &self.durable;
+            let pinned = set.is_empty() || d.set == set;
+            if !self.recovering && pinned && ballot <= d.promised.max(d.tag) {
+                self.finished = self.finished.max(ballot);
+            }
             return None;
         }
         let id = request.id();

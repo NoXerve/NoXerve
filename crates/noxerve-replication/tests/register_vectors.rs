@@ -322,6 +322,30 @@ fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
             ],
         ),
         (
+            "a notice is ignored from another set and of a ballot the replica never promised or holds",
+            false,
+            vec![
+                s(1, tag(1, 1, 10), Some(b"a")),
+                p(1, tag(1, 3, 20)),
+                (
+                    10,
+                    vec![1, 2],
+                    Request::Finished {
+                        id,
+                        ballot: tag(1, 3, 20),
+                    },
+                ),
+                q(1),
+                f(tag(9, 9, 9)),
+                q(1),
+            ],
+        ),
+        (
+            "a replica without its state ignores a notice",
+            true,
+            vec![f(tag(1, 3, 20)), q(1)],
+        ),
+        (
             "a replica without its state answers nothing until it recovers",
             true,
             vec![q(1), recover(2, 5), s(1, tag(1, 1, 10), Some(b"a"))],

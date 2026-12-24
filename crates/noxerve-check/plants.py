@@ -54,6 +54,21 @@ PLANTS = {
             f"!{on('never-yield')} && other != me && self.precedence",
         )
     ],
+    "bids-past-a-newer-round": [
+        (
+            REPLICATION + "contention.rs",
+            "if promised > self.ballot && promised > stored && yields(&promised) {",
+            f"if !{on('bids-past-a-newer-round')} && promised > self.ballot && promised > stored\n"
+            "            && yields(&promised)\n        {",
+        )
+    ],
+    "takes-any-notice": [
+        (
+            REGISTER,
+            "if !self.recovering && pinned && ballot <= d.promised.max(d.tag) {",
+            f"if {on('takes-any-notice')} || !self.recovering && pinned && ballot <= d.promised.max(d.tag) {{",
+        )
+    ],
     "unread-handover": [
         (
             HOLD,
@@ -699,6 +714,8 @@ RELAYS = (
 
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
+    "takes-any-notice": "! cargo test --release --locked -p noxerve-replication --test register_vectors "
+    "replicas_answer_as_the_vectors_say -- --exact",
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "no-questions": "! cargo test --release --locked -p noxerve-membership --test laws "
@@ -803,6 +820,7 @@ CHECKS = {
 # By name: the test that finds the bug.
 TESTS = {
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
+    "bids-past-a-newer-round": "contention::tests::a_wait_ends_when_the_round_resolves_or_after_patience",
     "unread-handover": "hold::tests::an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists",
     "back-names-newest": "hold::tests::a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells",
     "hands-to-one-behind": "hold::tests::a_holder_gives_way_to_no_claim_from_behind_its_state_version",
