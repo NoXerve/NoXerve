@@ -437,6 +437,118 @@ PLANTS |= {
     ],
 }
 
+# Giving up on events: a member that could not be dialled, and an address
+# that did not answer, are worth a dial again from the next membership
+# round, the member also on news of it; a leaver asks a worker whose link
+# failed again from its next round; a relayed open gives up a worker that
+# membership doubts, and a relay hears its opener give up; an open that
+# ended asks no candidate any more, and callers to one member share one
+# open (docs/protocol.md, sections 9.2, 9.5 and 9.8).
+PLANTS |= {
+    "unlinked-past-the-round": [
+        (
+            RUNTIME + "machines/links.rs",
+            "                self.direct.clear();\n",
+            f"                if !{on('unlinked-past-the-round')} {{ self.direct.clear(); }}\n",
+        )
+    ],
+    "unlinked-past-news": [
+        (
+            RUNTIME + "machines/links.rs",
+            "            Input::News(id) => {\n                self.direct.remove(&id);",
+            "            Input::News(id) => {\n"
+            f"                if !{on('unlinked-past-news')} {{ self.direct.remove(&id); }}",
+        )
+    ],
+    "address-past-the-round": [
+        (
+            RUNTIME + "machines/links.rs",
+            "                self.failed.clear();\n",
+            f"                if !{on('address-past-the-round')} {{ self.failed.clear(); }}\n",
+        )
+    ],
+    "leaver-rests-on": [
+        (
+            RUNTIME + "machines/leave.rs",
+            "self.next.extend(std::mem::take(&mut self.resting));",
+            f"if !{on('leaver-rests-on')} {{ self.next.extend(std::mem::take(&mut self.resting)); }}",
+        )
+    ],
+    "doubt-unheard": [
+        (
+            RUNTIME + "mesh/relay/ends.rs",
+            "    pub(super) fn doubts(&self, worker: WorkerId) -> bool {\n",
+            "    pub(super) fn doubts(&self, worker: WorkerId) -> bool {\n"
+            f"        if {on('doubt-unheard')} {{ return false; }}\n",
+        )
+    ],
+    "opener-unheard": [
+        (
+            RUNTIME + "mesh/relay/ends.rs",
+            "    pub(crate) fn up(&self) {\n",
+            "    pub(crate) fn up(&self) {\n"
+            f"        if {on('opener-unheard')} {{ return; }}\n",
+        )
+    ],
+    "asks-after-the-end": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // Once the attempt has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
+            "            // Once the attempt has ended, no candidate is asked any more.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // Once the open has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
+            "            // Once the open has ended, no candidate is asked any more.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // Nor is a relay asked that is given up already.\n            if self.ended(&through) {",
+            "            // Nor is a relay asked that is given up already.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // Nor is a candidate asked that is given up already.\n            if self.ended(&through) {",
+            "            // Nor is a candidate asked that is given up already.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+        ),
+    ],
+    "a-turn-each": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "        let Shared {\n",
+            f"        if {on('a-turn-each')} {{\n"
+            "            let n = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;\n"
+            "            return (n, self.relay_attempt(to, peer, direct, n).await);\n"
+            "        }\n"
+            "        let Shared {\n",
+        )
+    ],
+    "open-outlives-panic": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
+            f"        if {on('open-outlives-panic')} {{ return; }}\n"
+            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
+        )
+    ],
+}
+
 # Admission: the side that accepts a link says hello only once it has
 # admitted the peer's, directly, through a relay and at a joining worker's
 # door; no hello carries a shared secret; a proof of one is good on its own
@@ -476,7 +588,7 @@ PLANTS |= {
     ],
     "hello-before-admission-relayed": [
         (
-            RUNTIME + "mesh/relay.rs",
+            RUNTIME + "mesh/relay/onward.rs",
             "let _ = self.adopt_with(conn, hop.opened, Some(hop));",
             "let link = self.adopt_with(conn, hop.opened, Some(hop));\n"
             f"if {on('hello-before-admission-relayed')} {{ self.greet(&link); }}",
@@ -763,6 +875,28 @@ CHECKS = {
     "relays::tests::the_last_relay_tries_the_members_a_full_list_leaves_out -- --exact",
     "lists-a-subset": "! cargo test --release --locked -p noxerve-placement --lib "
     "relays::tests::a_member_that_accepted_no_link_lists_every_link_it_holds -- --exact",
+    "unlinked-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
+    "unlinked-past-news": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
+    "address-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "machines::links::tests::a_failed_address_is_dialed_again_from_the_next_round -- --exact",
+    "leaver-rests-on": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "machines::leave::tests::a_worker_is_tried_three_times_before_the_leave_ends_without_it -- --exact",
+    "doubt-unheard": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected",
+    "opener-unheard": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected",
+    "asks-after-the-end": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::an_open_that_ended_asks_no_candidate_any_more",
+    "a-turn-each": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::callers_to_one_member_share_one_open",
+    "open-outlives-panic": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "mesh::relay::tests::an_open_that_panics_leaves_no_open_behind -- --exact",
     "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "

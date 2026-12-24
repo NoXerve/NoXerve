@@ -68,7 +68,7 @@ fn one_worker_that_holds_every_map_ends_the_leave() {
     let next = told(&step(&mut m, answer(2, b, false)), b);
     let out = step(&mut m, answer(2, next, false));
     assert_eq!(out, [Output::Over(Some(2))]);
-    assert_eq!(step(&mut m, Input::Tick), []);
+    assert_eq!(step(&mut m, Input::Round), []);
 }
 
 #[test]
@@ -150,10 +150,7 @@ fn a_worker_is_tried_three_times_before_the_leave_ends_without_it() {
         }
         assert_eq!(step(&mut m, Input::Lost(attempt)), []);
         assert_eq!(step(&mut m, Input::Lost(attempt)), []);
-        for _ in 1..REST_TICKS {
-            assert_eq!(step(&mut m, Input::Tick), []);
-        }
-        out = step(&mut m, Input::Tick);
+        out = step(&mut m, Input::Round);
     }
     let (attempt, [_]) = asked(&out, 2);
     let out = step(&mut m, Input::Lost(attempt));
@@ -242,7 +239,7 @@ fn the_leave_machine_obeys_the_laws_of_state_machines() {
             5 => Input::Gone(from),
             6 => Input::Leaves { from, question },
             7 => Input::Joined(from),
-            _ => Input::Tick,
+            _ => Input::Round,
         }
     }));
     law::determinism(Leave::default, &inputs).unwrap();

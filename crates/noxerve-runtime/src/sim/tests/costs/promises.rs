@@ -78,7 +78,7 @@ const PROMISES: &[Promise] = &[
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     // Known: the hold may pass through several holders while the waiting
-    // workers ask again and again, so a single run asks 10 to 82 frames at
+    // workers ask again and again, so a single run asks 10 to 88 frames at
     // 30 or 300 workers, and whether the counted run keeps the promise turns
     // on the draws of its seed (docs/benchmarks.md, "Replacing a lost
     // holder"). Known until a successor waits for a handover in flight and
