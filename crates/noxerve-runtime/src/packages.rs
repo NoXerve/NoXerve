@@ -38,6 +38,7 @@ use noxerve_pkg::signing::{
     Accepted, Digest, PackageTrust, PublicKey, Refusal, Revocations, Signature, SignedRevocations,
     from_hex,
 };
+use noxerve_version::ApiLevel;
 
 use crate::storage::{Files, Storage};
 
@@ -71,6 +72,9 @@ pub enum StoreError {
     /// No installed package matches.
     #[error("no installed package matches `{0}`; `PackageStore::install` installs one")]
     NotFound(String),
+    /// The package needs a newer API level than this node serves.
+    #[error("{0}")]
+    Level(String),
     /// Several installed packages match.
     #[error("`{selector}` matches several installed packages; name one by digest:\n  {}", .matches.join("\n  "))]
     Ambiguous {
@@ -153,7 +157,9 @@ impl PackageStore {
     /// Verifies `package` and its signature, the file next to it
     /// (`<package>.sig`) if there is one, and stores both. Returns the
     /// installed package, and whether it is new (`false`: it was installed
-    /// already).
+    /// already). A package whose `min-level` is above the newest API level
+    /// this node serves is refused, so the store holds only packages the
+    /// node can run.
     pub fn install(&self, package: &Path) -> Result<(Installed, bool), StoreError> {
         let signature = noxerve_pkg::read_signature(package)?;
         self.install_signed(package, signature.as_deref())
@@ -174,7 +180,11 @@ impl PackageStore {
         let copy = staging.join(PACKAGE);
         std::fs::copy(package, &copy)?;
         let result = (|| {
-            let digest = noxerve_pkg::inspect(&copy)?.digest;
+            let inspection = noxerve_pkg::inspect(&copy)?;
+            if let Some(why) = too_new(&inspection.manifest) {
+                return Err(StoreError::Level(why));
+            }
+            let digest = inspection.digest;
             let newest = self.newest_revocations()?;
             self.admit(newest.as_ref(), &digest, signature)?;
             let dir = self.root.join(&digest);
@@ -437,6 +447,19 @@ fn tempdir_in(parent: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("cannot create a staging directory"))
 }
 
+/// Why a package whose manifest is `manifest` cannot run on this node:
+/// its `min-level` is above the newest API level the node serves.
+pub(crate) fn too_new(manifest: &Manifest) -> Option<String> {
+    let min = manifest.service.min_level;
+    (min > ApiLevel::NEWEST).then(|| {
+        format!(
+            "{} needs API level {min}, and this node serves levels up to {}",
+            manifest.service.id,
+            ApiLevel::NEWEST
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +509,28 @@ mod tests {
 
     fn digest(installed: &Installed) -> Digest {
         from_hex(&installed.digest).unwrap()
+    }
+
+    /// A package that needs a newer API level than this node serves is
+    /// refused at install, and nothing of it is stored.
+    #[test]
+    fn a_package_above_the_nodes_level_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let newer = ApiLevel::NEWEST.get() + 1;
+        let manifest = HELLO_MANIFEST.replace(
+            "version = \"0.1.0\"",
+            &format!("version = \"0.1.0\"\nmin-level = {newer}"),
+        );
+        assert_ne!(manifest, HELLO_MANIFEST);
+        std::fs::write(src.join("manifest.toml"), manifest).unwrap();
+        std::fs::write(src.join("service.wasm"), HELLO_WASM).unwrap();
+        let package = noxerve_pkg::pack(&src, &dir.path().join("dist")).unwrap();
+        let store = PackageStore::new(&dir.path().join("host"), InstallPolicy::AllowUnsigned);
+        let r = store.install(&package);
+        assert!(matches!(r, Err(StoreError::Level(_))), "{:?}", r.err());
+        assert!(store.list().unwrap().is_empty());
     }
 
     /// The store is the account's alone: one that others may open is made

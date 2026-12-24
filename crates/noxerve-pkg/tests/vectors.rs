@@ -383,6 +383,10 @@ exports = ["example:tiny/echo@0.1.0"]
             format!("{base}min-level = 2\ntarget-level = 3\n"),
         ),
         (
+            "target-level defaults to min-level",
+            format!("{base}min-level = 2\n"),
+        ),
+        (
             "target-level below min-level",
             format!("{base}min-level = 3\ntarget-level = 2\n"),
         ),

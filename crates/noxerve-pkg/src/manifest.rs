@@ -99,7 +99,8 @@ pub struct Service {
     #[serde(default = "first_level")]
     pub min_level: ApiLevel,
     /// The API level whose behaviour the service was built and tested for;
-    /// at least `min-level`. Default 1.
+    /// at least `min-level`. Default `min-level`: [`Manifest::parse`] sets
+    /// it, since serde's default cannot read another field.
     #[serde(default = "first_level")]
     pub target_level: ApiLevel,
 }
@@ -262,7 +263,16 @@ fn sixty_four() -> u32 {
 impl Manifest {
     /// Parses and validates a manifest.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let m: Manifest = toml::from_str(text).map_err(|e| Error::Manifest(e.to_string()))?;
+        let parse_error = |e: toml::de::Error| Error::Manifest(e.to_string());
+        let mut m: Manifest = toml::from_str(text).map_err(parse_error)?;
+        let table: toml::Table = toml::from_str(text).map_err(parse_error)?;
+        let target_given = table
+            .get("service")
+            .and_then(|s| s.get("target-level"))
+            .is_some();
+        if !target_given {
+            m.service.target_level = m.service.min_level;
+        }
         m.validate()?;
         Ok(m)
     }

@@ -24,7 +24,8 @@
 //! logs/node.log                                  the node's log
 //! logs/services/<service-id>/<worker-id>.log     a worker's log
 //! logs/crash/<service-id>/<worker-id>/<n>.txt    a worker's crash reports
-//! run/services/<service-id>/<worker-id>/         its lock, process id, control socket, stop request
+//! run/services/<service-id>/<worker-id>/         its lock, process id, stop request
+//! run/control/<hash>                             its control socket, by a hash of its ids
 //! ```
 //!
 //! [`Store`] and [`Generations`] lay out the store and NoXerve's releases,
@@ -34,20 +35,30 @@
 //!
 //! Every name from outside (a service id, a worker id, a digest, a space's
 //! name) must be one plain path segment, so no path leaves its folder.
+//!
+//! Without the default feature `node`, the crate is [`guest`] alone: what
+//! a service sees, which the SDK re-exports.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
+#[cfg(feature = "node")]
 use std::path::{Path, PathBuf};
 
 pub mod guest;
+#[cfg(feature = "node")]
 mod roots;
+#[cfg(feature = "node")]
 mod store;
+#[cfg(feature = "node")]
 mod worker;
 
+#[cfg(feature = "node")]
 pub use roots::{Mode, Os, Roots};
+#[cfg(feature = "node")]
 pub use store::{Generations, HASH, Store};
-pub use worker::Worker;
+#[cfg(feature = "node")]
+pub use worker::{SOCKET_MAX, Worker};
 
 /// The version of this layout, which a node keeps in `state/FORMAT`.
 pub const FORMAT: u32 = 1;
@@ -98,8 +109,9 @@ impl Class {
 /// A path could not be laid out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// A name that is not one plain path segment: letters, digits, `.`,
-    /// `-` and `_`, and not `.` or `..`.
+    /// A name that is not one plain path segment: lowercase letters,
+    /// digits, `.`, `-` and `_`, not ending in `.`, and not `..` or a
+    /// Windows device name such as `nul` or `com1.txt`.
     Name {
         /// What the name names, such as "service id".
         what: &'static str,
@@ -112,8 +124,12 @@ pub enum Error {
     /// no absolute path.
     Missing(&'static str),
     /// The operating system has no convention for the roots, as inside
-    /// WebAssembly: give them with [`Roots::under`].
+    /// WebAssembly: give them with `Roots::under`.
     NoSystem,
+    /// A control socket's path, this many bytes long, is longer than a
+    /// Unix socket's may be (`SOCKET_MAX`): give the run class a shorter
+    /// root.
+    Socket(usize),
 }
 
 impl fmt::Display for Error {
@@ -121,8 +137,8 @@ impl fmt::Display for Error {
         match self {
             Error::Name { what, name } => write!(
                 f,
-                "`{name}` is no {what}: a name is one path segment of letters, digits, \
-                 `.`, `-` and `_`"
+                "`{name}` is no {what}: a name is one path segment of lowercase letters, \
+                 digits, `.`, `-` and `_`, not ending in `.` and not a Windows device name"
             ),
             Error::Reserved(name) => write!(
                 f,
@@ -132,21 +148,38 @@ impl fmt::Display for Error {
             Error::NoSystem => f.write_str(
                 "this system has no places for a node's files: give one root folder instead",
             ),
+            Error::Socket(len) => write!(
+                f,
+                "a control socket's path would be {len} bytes, and a Unix socket's holds \
+                 at most 103: give the run folder a shorter root"
+            ),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-/// `name`, if it is one plain path segment.
+/// The names Windows gives its devices: a file named one of them, with or
+/// without an extension and in any case, opens the device instead.
+const DEVICES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// `name`, if it is one plain path segment that means the same file on
+/// every system: lowercase letters, digits, `.`, `-` and `_`, so that no
+/// two names are one folder where case does not count (APFS, NTFS); not
+/// `.` or `..`; not ending in `.` or a space, which Windows drops; and not
+/// a Windows device name, whatever follows its first `.`.
 fn segment<'a>(what: &'static str, name: &'a str) -> Result<&'a str, Error> {
+    let stem = name.split('.').next().unwrap_or(name);
     let plain = !name.is_empty()
         && name.len() <= 255
-        && name != "."
-        && name != ".."
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        && !name.ends_with(['.', ' '])
+        && !DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d));
     if plain {
         Ok(name)
     } else {
@@ -158,14 +191,17 @@ fn segment<'a>(what: &'static str, name: &'a str) -> Result<&'a str, Error> {
 }
 
 /// `name`, if a named space may have it: one plain path segment, and not
-/// `data`, whose folder backs `/data`.
+/// `data` in any case, whose folder backs `/data`.
 fn space_name(name: &str) -> Result<&str, Error> {
-    match segment("space name", name)? {
-        "data" => Err(Error::Reserved(name.into())),
-        name => Ok(name),
+    let name = segment("space name", name)?;
+    if name.eq_ignore_ascii_case("data") {
+        Err(Error::Reserved(name.into()))
+    } else {
+        Ok(name)
     }
 }
 
+#[cfg(feature = "node")]
 /// `digest`, if it is a BLAKE3 digest in 64 lowercase hexadecimal digits.
 fn hex_digest(digest: &str) -> Result<&str, Error> {
     let hex = digest.len() == 64
@@ -182,6 +218,7 @@ fn hex_digest(digest: &str) -> Result<&str, Error> {
     }
 }
 
+#[cfg(feature = "node")]
 impl Roots {
     /// `state/FORMAT`: the version of the layout, [`FORMAT`]. A node that
     /// finds none moves an older layout into this one, then writes it.
@@ -248,11 +285,12 @@ impl Roots {
 }
 
 /// `path` joined with each of `parts`.
+#[cfg(feature = "node")]
 fn join(path: &Path, parts: &[&str]) -> PathBuf {
     parts
         .iter()
         .fold(path.to_path_buf(), |p, part| p.join(part))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod tests;

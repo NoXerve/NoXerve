@@ -11,6 +11,13 @@ authors.workspace = true
 [lints]
 workspace = true
 
-# No dependencies: the SDK re-exports this crate into every service, and it
-# computes paths only, with no I/O.
+# Paths only, with no I/O. Without `node`, the crate is the guest view
+# alone, with no dependencies: the SDK builds it into every service.
+[features]
+default = ["node"]
+# The node's side: its roots, store and workers' folders.
+node = ["dep:blake3"]
+
 [dependencies]
+# Names a worker's control socket by a hash of its ids.
+blake3 = { version = "1.8.9", optional = true }

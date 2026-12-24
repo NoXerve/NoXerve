@@ -550,6 +550,50 @@
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin-level = 2\ntarget-level = 3\n"
     },
     {
+      "name": "target-level defaults to min-level",
+      "parsed": {
+        "capabilities": {
+          "network": [],
+          "process": false
+        },
+        "interfaces": {
+          "exports": [],
+          "imports": []
+        },
+        "laws": {},
+        "limits": {
+          "memory-mb": 64
+        },
+        "needs": {
+          "at-least": {},
+          "features": []
+        },
+        "service": {
+          "component": "service.wasm",
+          "description": "",
+          "id": "org.example.x",
+          "min-level": 2,
+          "mode": "user",
+          "name": "X",
+          "target-level": 2,
+          "version": "1.0.0",
+          "world": "noxerve:platform/service-worker@0.1.0"
+        },
+        "state": {},
+        "storage": {
+          "cache": null,
+          "data": null
+        },
+        "workers": {
+          "max": null,
+          "min": 1,
+          "placement": "distributed",
+          "replicas": 3
+        }
+      },
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin-level = 2\n"
+    },
+    {
       "name": "target-level below min-level",
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin-level = 3\ntarget-level = 2\n"
     },

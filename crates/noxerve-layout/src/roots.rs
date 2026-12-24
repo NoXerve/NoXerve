@@ -14,6 +14,11 @@
 //! variable that is unset takes its default under `$HOME`; without
 //! `$XDG_RUNTIME_DIR`, run is `$XDG_STATE_HOME/noxerve/run`. Other Unix
 //! systems follow Linux.
+//!
+//! Every root taken from the environment must be an absolute path. A
+//! variable that holds anything else counts as unset: one with a default
+//! takes it (`/tmp` for `$TMPDIR`, `C:\ProgramData` for `%ProgramData%`),
+//! and one without (`$HOME`, `%LOCALAPPDATA%`) is [`Error::Missing`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -141,6 +146,23 @@ fn unix_path(value: Option<OsString>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The value of an environment variable that must hold a Windows path
+/// from the root, `C:\…` or `\\server\…`; `None` if it holds anything
+/// else.
+fn windows_path(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .filter(|v| {
+            let b = v.as_encoded_bytes();
+            let drive = b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/');
+            let unc = b.starts_with(br"\\") || b.starts_with(b"//");
+            drive || unc
+        })
+        .map(PathBuf::from)
+}
+
 fn linux(mode: Mode, env: &dyn Fn(&'static str) -> Option<OsString>) -> Result<Roots, Error> {
     // systemd joins several folders of one kind with `:`: the first is the
     // unit's own.
@@ -201,10 +223,8 @@ fn mac_os(mode: Mode, env: &dyn Fn(&'static str) -> Option<OsString>) -> Result<
             PathBuf::from("/var/run/org.noxerve"),
         ),
         Mode::User => {
-            let home = env("HOME")
-                .map(PathBuf::from)
-                .ok_or(Error::Missing("HOME"))?;
-            let tmp = env("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+            let home = unix_path(env("HOME")).ok_or(Error::Missing("HOME"))?;
+            let tmp = unix_path(env("TMPDIR")).unwrap_or_else(|| PathBuf::from("/tmp"));
             (home.join("Library"), tmp.join("org.noxerve"))
         }
     };
@@ -220,10 +240,10 @@ fn mac_os(mode: Mode, env: &dyn Fn(&'static str) -> Option<OsString>) -> Result<
 
 fn windows(mode: Mode, env: &dyn Fn(&'static str) -> Option<OsString>) -> Result<Roots, Error> {
     let base = match mode {
-        Mode::System => env("ProgramData").map_or_else(|| r"C:\ProgramData".into(), PathBuf::from),
-        Mode::User => env("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or(Error::Missing("LOCALAPPDATA"))?,
+        Mode::System => {
+            windows_path(env("ProgramData")).unwrap_or_else(|| r"C:\ProgramData".into())
+        }
+        Mode::User => windows_path(env("LOCALAPPDATA")).ok_or(Error::Missing("LOCALAPPDATA"))?,
     };
     Ok(Roots::under(base.join("NoXerve")))
 }

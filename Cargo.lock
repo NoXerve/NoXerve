@@ -1984,6 +1984,9 @@ dependencies = [
 [[package]]
 name = "noxerve-layout"
 version = "0.1.0-dev"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "noxerve-machine"

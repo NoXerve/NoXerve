@@ -1,38 +1,41 @@
 /// The boundary between NoXerve and the host that runs it.
 ///
 /// UNSTABLE. This package stays at version 0.x, and any release may change
-/// it. It is the contract for the coming code move, in which NoXerve
-/// becomes a WebAssembly library linked into every worker: a worker is one
-/// running copy of a service, in a wasmtime store of its own, with NoXerve
-/// linked in when it is loaded. There is no NoXerve per node and no NoXerve
-/// process; the workers on a node share files only (compiled code, the
-/// package store and their folders). The host is machine code with no
+/// it.
+///
+/// NoXerve is a WebAssembly library linked into every worker (planned): a
+/// worker is one running copy of a service in its own WebAssembly VM
+/// instance, with NoXerve linked in. There is no NoXerve per node and no
+/// NoXerve process; the workers on a node share files only (compiled code,
+/// the package store and their folders). The host is machine code with no
 /// policy: wasmtime, the network (QUIC with TLS), files, the clock and
 /// secret keys. A program embeds it; NoxSystem's node program is one.
 ///
-/// Today NoXerve still runs as Rust code inside its program, and reaches
-/// the process through four driver interfaces
-/// (crates/noxerve-runtime/src/driver.rs): `Platform`, `Link`, `Engine`
-/// and `Executor`. This package is what those interfaces, and the ones
-/// under them, become once NoXerve runs inside a worker, and nothing more:
+/// This package is everything NoXerve, inside a worker, imports from its
+/// host, and nothing more:
 ///
-/// - `Platform`: the clock and timers (`clock`), randomness (`random`) and
-///   the worker's stable storage (`files`);
-/// - `Link`, with its listeners and connections: `link`, which carries
-///   whole frames;
+/// - the clock and timers (`clock`), randomness (`random`) and the
+///   worker's stable storage (`files`);
+/// - links to other nodes, with their listeners and connections: `link`,
+///   which carries whole frames;
 /// - the peer key that links and hold votes use: `keys`, by handle;
-/// - the platform's `log` interface, which the host serves today: `log`.
+/// - where log lines go: `log`.
 ///
-/// `Engine` and `Executor` have no import. The host compiles the worker,
+/// Nothing here compiles code or runs tasks: the host compiles the worker,
 /// NoXerve linked in, before it runs it, and a worker's tasks are its own,
-/// inside its store. crates/noxerve-runtime/tests/host_wit.rs maps every
-/// method of today's interfaces to a function here, or says why it has
-/// none, and fails when either side changes alone.
+/// inside its VM instance.
 ///
-/// A worker also imports WASI, which the host serves as it does today: the
-/// service's own folders through `wasi:filesystem`, at the fixed names of
-/// the guest view (crates/noxerve-layout), and coarse clocks. That part is
-/// not repeated here.
+/// The functions come from the driver interfaces of NoXerve's runtime
+/// (crates/noxerve-runtime/src/driver.rs: `Platform`, `Link`, `Engine` and
+/// `Executor`) and the interfaces under them.
+/// crates/noxerve-runtime/tests/host_wit.rs maps every method of those
+/// interfaces to a function here, or says why it has none, and fails when
+/// either side changes alone.
+///
+/// A worker also imports WASI, which the host serves: the service's own
+/// folders through `wasi:filesystem`, at the fixed names of the guest view
+/// (crates/noxerve-layout), and coarse clocks. That part is not repeated
+/// here.
 package noxerve:host@0.1.0;
 
 /// Types the interfaces share.

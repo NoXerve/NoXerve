@@ -21,7 +21,8 @@ missing_docs = "warn"
 
 [dependencies]
 noxerve-datatype = { path = "../noxerve-datatype" }
-noxerve-layout = { path = "../noxerve-layout" }
+# The guest view only: without `node`, none of the node's side.
+noxerve-layout = { path = "../noxerve-layout", default-features = false }
 noxerve-sdk-macros = { path = "macros", version = "0.1.0-dev" }
 wit-bindgen = "0.64.1"
 

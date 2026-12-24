@@ -384,11 +384,31 @@ fn rejects_bad_manifests() {
         format!("{base}[holds.leader]\nfences=[\"jobs\"]"),
         format!("{base}[holds.rooms]\n[state.rooms]\nkind=\"map\""),
         format!("{base}min-level=0"),
-        format!("{base}min-level=2"),
         format!("{base}min-level=3\ntarget-level=2"),
     ] {
         assert!(Manifest::parse(&bad).is_err(), "accepted:\n{bad}");
     }
+}
+
+/// `target-level` defaults to `min-level`, so `min-level` alone may name
+/// a level above the first.
+#[test]
+fn target_level_defaults_to_min_level() {
+    use noxerve_version::ApiLevel;
+    let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n";
+    let level = |n| ApiLevel::new(n).unwrap();
+    let m = Manifest::parse(&format!("{base}min-level=2")).unwrap();
+    assert_eq!(
+        (m.service.min_level, m.service.target_level),
+        (level(2), level(2))
+    );
+    let m = Manifest::parse(&format!("{base}min-level=2\ntarget-level=3")).unwrap();
+    assert_eq!(m.service.target_level, level(3));
+    let m = Manifest::parse(&format!("{base}target-level=3")).unwrap();
+    assert_eq!(
+        (m.service.min_level, m.service.target_level),
+        (ApiLevel::FIRST, level(3))
+    );
 }
 
 #[test]

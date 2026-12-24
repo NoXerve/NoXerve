@@ -1653,6 +1653,9 @@ dependencies = [
 [[package]]
 name = "noxerve-layout"
 version = "0.1.0-dev"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "noxerve-machine"
@@ -1686,6 +1689,7 @@ dependencies = [
  "ring",
  "rustix",
  "rustls",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1760,6 +1764,7 @@ dependencies = [
  "wasmtime-wasi",
  "wasmtime-wasi-io",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

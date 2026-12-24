@@ -242,3 +242,163 @@ fn each_folder_a_service_sees_has_one_backing_folder() {
         );
     }
 }
+
+#[test]
+fn a_name_means_one_file_on_every_system() {
+    let roots = Roots::under("/n");
+    let refused = [
+        // One folder with its lowercase name where case does not count.
+        "Shop",
+        "DATA",
+        // Windows drops a final `.` or space.
+        "a.",
+        "a ",
+        ".",
+        // Windows devices, in any case and with any extension.
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "nul.txt",
+        "com1",
+        "com9.tar.gz",
+        "lpt1",
+        "lpt9.log",
+    ];
+    for bad in refused {
+        assert!(
+            matches!(roots.worker(bad, "1"), Err(Error::Name { .. })),
+            "service id {bad:?}"
+        );
+        assert!(
+            matches!(roots.worker("s", bad), Err(Error::Name { .. })),
+            "worker id {bad:?}"
+        );
+        assert!(View::Space(bad).path().is_err(), "space {bad:?}");
+    }
+    for good in [
+        "console",
+        "com10",
+        "com",
+        "lpt0x",
+        "nul_",
+        "a.b",
+        ".a",
+        "org.example.shop",
+    ] {
+        assert!(roots.worker(good, "1").is_ok(), "{good}");
+        assert!(View::Space(good).path().is_ok(), "{good}");
+    }
+    assert_eq!(
+        View::Space("data").path(),
+        Err(Error::Reserved("data".into()))
+    );
+    assert!(View::Space("Data").path().is_err());
+}
+
+#[test]
+fn roots_from_the_environment_are_absolute() {
+    assert_eq!(
+        Roots::of(Os::MacOs, Mode::User, env(&[("HOME", "Users/u")])),
+        Err(Error::Missing("HOME"))
+    );
+    let tmp = roots(
+        Os::MacOs,
+        Mode::User,
+        &[("HOME", "/Users/u"), ("TMPDIR", "private/t")],
+    );
+    assert_eq!(tmp.run, path(&["/tmp", "org.noxerve"]));
+
+    assert_eq!(
+        Roots::of(
+            Os::Windows,
+            Mode::User,
+            env(&[("LOCALAPPDATA", r"AppData\Local")])
+        ),
+        Err(Error::Missing("LOCALAPPDATA"))
+    );
+    assert_eq!(
+        Roots::of(Os::Windows, Mode::User, env(&[("LOCALAPPDATA", "C:")])),
+        Err(Error::Missing("LOCALAPPDATA"))
+    );
+    let relative = roots(Os::Windows, Mode::System, &[("ProgramData", "ProgramData")]);
+    assert_eq!(
+        relative.state,
+        path(&[r"C:\ProgramData", "NoXerve", "state"])
+    );
+    for root in [r"D:\Data", "D:/Data", r"\\server\share"] {
+        let given = roots(Os::Windows, Mode::System, &[("ProgramData", root)]);
+        assert_eq!(given.state, path(&[root, "NoXerve", "state"]), "{root}");
+    }
+}
+
+#[test]
+fn every_control_socket_fits_a_unix_socket() {
+    // The longest ids a worker may have, under the longest run root of
+    // each system's own convention: macOS gives each user a $TMPDIR of
+    // this length, Linux uids have at most 10 digits, Windows user names
+    // at most 20 characters.
+    let long = "s".repeat(255);
+    let cases = [
+        roots(Os::Linux, Mode::System, &[]),
+        roots(
+            Os::Linux,
+            Mode::User,
+            &[
+                ("HOME", "/home/u"),
+                ("XDG_RUNTIME_DIR", "/run/user/4294967294"),
+            ],
+        ),
+        roots(Os::MacOs, Mode::System, &[]),
+        roots(
+            Os::MacOs,
+            Mode::User,
+            &[
+                ("HOME", "/Users/u"),
+                (
+                    "TMPDIR",
+                    "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/",
+                ),
+            ],
+        ),
+        roots(Os::Windows, Mode::System, &[]),
+        roots(
+            Os::Windows,
+            Mode::User,
+            &[(
+                "LOCALAPPDATA",
+                r"C:\Users\abcdefghijklmnopqrst\AppData\Local",
+            )],
+        ),
+    ];
+    for roots in cases {
+        let w = roots.worker(&long, &long).unwrap();
+        let control = w.control().unwrap();
+        assert!(
+            control.as_os_str().len() <= crate::SOCKET_MAX,
+            "{control:?}"
+        );
+        assert!(control.starts_with(&roots.run), "{control:?}");
+        let name = control.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), 24, "{name}");
+        assert!(name.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+    }
+
+    let roots = Roots::under("/n");
+    let a = roots.worker("a", "1").unwrap();
+    assert_eq!(
+        a.control().unwrap().parent(),
+        Some(&*path(&["/n", "run", "control"]))
+    );
+    for (service, worker) in [("a", "2"), ("b", "1"), ("a1", ""), ("a", "11")] {
+        if let Ok(other) = roots.worker(service, worker) {
+            assert_ne!(a.control(), other.control(), "{service} {worker}");
+        }
+    }
+
+    let deep = Roots::under(format!("/{}", "d".repeat(80)));
+    assert!(matches!(
+        deep.worker("a", "1").unwrap().control(),
+        Err(Error::Socket(len)) if len > crate::SOCKET_MAX
+    ));
+}

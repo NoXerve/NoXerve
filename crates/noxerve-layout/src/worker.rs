@@ -14,8 +14,14 @@
 //! cache/services/<service-id>/<worker-id>/tmp/              its /tmp
 //! logs/services/<service-id>/<worker-id>.log                its log
 //! logs/crash/<service-id>/<worker-id>/<incarnation>.txt     its crash reports
-//! run/services/<service-id>/<worker-id>/                    lock, pid, control, stop
+//! run/services/<service-id>/<worker-id>/                    lock, pid, stop
+//! run/control/<hash>                                        its control socket
 //! ```
+//!
+//! A Unix socket's path holds at most [`SOCKET_MAX`] bytes, which a
+//! worker's folder may pass, so its control socket sits directly under the
+//! run root, named by 24 hexadecimal digits of a BLAKE3 hash of the
+//! service and worker ids.
 //!
 //! `replicated/ORIGIN` is how a worker tells a new folder from a lost one:
 //! it is written with the peer key, so a key without it means the
@@ -26,6 +32,13 @@ use std::path::{Path, PathBuf};
 use crate::guest::View;
 use crate::{Error, Roots, Store, join, space_name};
 
+/// The most bytes a Unix socket's path may have on every system: macOS
+/// holds 104 with the closing NUL, Linux 108.
+pub const SOCKET_MAX: usize = 103;
+
+/// What the hash that names a control socket is derived for.
+const SOCKET_CONTEXT: &str = "noxerve-layout 1 control socket";
+
 /// One worker's folders, in every class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worker {
@@ -34,6 +47,7 @@ pub struct Worker {
     log: PathBuf,
     crash: PathBuf,
     run: PathBuf,
+    control: PathBuf,
 }
 
 impl Worker {
@@ -48,6 +62,10 @@ impl Worker {
             ),
             crash: join(&roots.logs, &["crash", service_id, worker_id]),
             run: under(&roots.run),
+            control: join(
+                &roots.run,
+                &["control", &socket_name(service_id, worker_id)],
+            ),
         })
     }
 
@@ -125,9 +143,17 @@ impl Worker {
         self.run.join("pid")
     }
 
-    /// `run/…/control`: the socket that controls it.
-    pub fn control(&self) -> PathBuf {
-        self.run.join("control")
+    /// `run/control/<hash>`: the socket that controls it, if its path is
+    /// short enough for a Unix socket. `<hash>` is 24 hexadecimal digits
+    /// of the BLAKE3 hash, derived for its own context, of
+    /// `<service-id>/<worker-id>`.
+    pub fn control(&self) -> Result<&Path, Error> {
+        let len = self.control.as_os_str().len();
+        if len <= SOCKET_MAX {
+            Ok(&self.control)
+        } else {
+            Err(Error::Socket(len))
+        }
     }
 
     /// `run/…/stop`: there when the worker was asked to stop.
@@ -146,4 +172,19 @@ impl Worker {
             View::Space(name) => self.spaces().join(space_name(name)?),
         })
     }
+}
+
+/// The name of the control socket of worker `worker_id` of service
+/// `service_id`: 24 hexadecimal digits, whatever the ids' lengths.
+fn socket_name(service_id: &str, worker_id: &str) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key(SOCKET_CONTEXT);
+    // Neither id holds `/`, so the pair reads back one way only.
+    hasher.update(service_id.as_bytes());
+    hasher.update(b"/");
+    hasher.update(worker_id.as_bytes());
+    let hash = hasher.finalize();
+    hash.as_bytes()[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }

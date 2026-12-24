@@ -27,7 +27,6 @@ use std::time::Duration;
 use noxerve_datatype::Value;
 use noxerve_pkg::{Manifest, StateKind, Storage};
 use noxerve_placement::WorkerId;
-use noxerve_version::ApiLevel;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, HasSelf, Instance, Linker, ResourceAny, ResourceTable};
 use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
@@ -140,7 +139,7 @@ pub enum HostError {
     #[error("{0}")]
     Holds(String),
     /// The package needs a newer API level than this node serves: its
-    /// `min-level` is above [`ApiLevel::NEWEST`].
+    /// `min-level` is above [`noxerve_version::ApiLevel::NEWEST`].
     #[error("{0}")]
     Level(String),
     /// The host runs workers of another service, and runs one service
@@ -674,15 +673,7 @@ fn check_mode(
 /// Refuses a package whose `min-level` is above the newest API level this
 /// node serves.
 fn check_level(manifest: &Manifest) -> Result<(), HostError> {
-    let min = manifest.service.min_level;
-    if min > ApiLevel::NEWEST {
-        return Err(HostError::Level(format!(
-            "{} needs API level {min}, and this node serves levels up to {}",
-            manifest.service.id,
-            ApiLevel::NEWEST
-        )));
-    }
-    Ok(())
+    crate::packages::too_new(manifest).map_or(Ok(()), |why| Err(HostError::Level(why)))
 }
 
 /// `example:hello/greet@0.1.0` → `greet`.

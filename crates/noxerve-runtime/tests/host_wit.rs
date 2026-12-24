@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use wit_parser::{Resolve, TypeDefKind, WorldItem};
 
-/// Where a method of today's code goes once NoXerve runs inside a worker.
+/// Where a method of the driver's interfaces goes in `noxerve:host`.
 enum To {
     /// A function of `noxerve:host`: `interface.function`, or
     /// `interface.resource.method`.
@@ -21,7 +21,7 @@ enum To {
 
 use To::{Stays, Wit};
 
-/// One block of today's code: its file, the line that opens it, and each
+/// One block of the code: its file, the line that opens it, and each
 /// of its methods with where it goes.
 struct Block {
     file: &'static str,
@@ -160,15 +160,58 @@ fn methods(file: &str, opens: &str) -> BTreeSet<String> {
     );
     lines
         .take_while(|l| *l != "}")
-        .filter_map(|l| {
-            let l = l.strip_prefix("    ")?;
-            let l = l.strip_prefix("pub ").unwrap_or(l);
-            let l = l.strip_prefix("async ").unwrap_or(l);
-            let name = l.strip_prefix("fn ")?;
-            let end = name.find(['(', '<'])?;
-            Some(name[..end].to_string())
-        })
+        .filter_map(|l| function(l.strip_prefix("    ")?))
         .collect()
+}
+
+/// The name of the function that `line` declares, past its visibility
+/// (`pub`, `pub(crate)`, `pub(in path)`) and qualifiers (`const`,
+/// `async`, `unsafe`, `extern "C"`), in any order.
+fn function(line: &str) -> Option<String> {
+    let mut l = line;
+    loop {
+        let rest = if let Some(rest) = l.strip_prefix("pub(") {
+            rest.split_once(')')?.1
+        } else if let Some(rest) = ["pub ", "const ", "async ", "unsafe ", "extern "]
+            .iter()
+            .find_map(|q| l.strip_prefix(q))
+        {
+            rest
+        } else if let Some(abi) = l.strip_prefix('"') {
+            // The ABI of `extern "C"`.
+            abi.split_once('"')?.1
+        } else {
+            break;
+        };
+        l = rest.trim_start();
+    }
+    let name = l.strip_prefix("fn ")?;
+    let end = name.find(['(', '<'])?;
+    Some(name[..end].trim().to_string())
+}
+
+#[test]
+fn every_form_of_a_method_is_seen() {
+    for (line, name) in [
+        ("fn a(&self)", "a"),
+        ("pub fn b<T>(x: T)", "b"),
+        ("pub(crate) fn c()", "c"),
+        ("pub(in crate::x) async fn d()", "d"),
+        ("pub(super) const unsafe fn e()", "e"),
+        ("async unsafe fn f()", "f"),
+        ("pub unsafe extern \"C\" fn g()", "g"),
+        ("extern fn h()", "h"),
+    ] {
+        assert_eq!(function(line).as_deref(), Some(name), "{line}");
+    }
+    for line in [
+        "let fn_ = 1;",
+        "// fn x()",
+        "type Fn = ();",
+        "pub struct F;",
+    ] {
+        assert_eq!(function(line), None, "{line}");
+    }
 }
 
 /// `noxerve:host`, parsed, and its world.
