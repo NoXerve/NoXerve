@@ -138,6 +138,10 @@ jobs:
             echo "::error::name the mechanism instead: placement, reconciliation, recovery, eviction"
             exit 1
           fi
+      # The docs use the words of docs/model.md, never those of the model
+      # it replaced.
+      - name: Retired terms kept out of the docs
+        run: sh .github/retired-terms.sh
       # docs/style.md, "Code". The files still over the limit are listed in
       # .github/long-files.txt; the list only gets shorter.
       - name: Code files of at most 1,000 lines

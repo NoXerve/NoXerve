@@ -1,5 +1,7 @@
 # Metrics and benchmarks
 
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
 What NoXerve measures, how, and what must hold. The first table of each section is the list of metrics; a metric that nothing measures yet says so. The laws behind the numbers are in [foundations.md](foundations.md#cost-laws), and the results that each mechanism is designed by are next to it, in [placement.md](placement.md) and [platform.md](platform.md).
 
 - [Rules of measuring](#rules-of-measuring)
@@ -97,7 +99,14 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 | Write amplification | bytes written to the disk ÷ bytes of the value | wear and throughput of the disk | values of 64 B, 4 KiB, 1 MiB | none | Not measured yet |
 | Syncs for each write | sync calls for one batch of writes, at each replica | usually most of a durable write's latency | `count_costs`; one `register` write, one hold grant | [1](#limits) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 | Space amplification | bytes on the disk ÷ bytes of live data | disk to buy, for each copy | after many overwrites | none | Not measured yet |
-| Size of the program | bytes of a stripped release build that embeds the runtime library | download and start on small nodes | one build for each platform | none | Not measured yet |
+| Size of the program | bytes of a stripped release build of a program that embeds the host, and of NoXerve's WebAssembly library and its compiled machine code | download and start on small nodes | one build of the host for each platform; one build of NoXerve for all | none | Not measured yet |
+| Crossings | crossings, and the instructions and copies of each, between a service's component and NoXerve for one call by key, and between NoXerve and the host for one batch of events and actions | what a thin service pays for the logic living once, in NoXerve; rule C1 batches every crossing to the host ([decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)) | `crossings` in the costs harness, once NoXerve is WebAssembly ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library), step 4) | one crossing to the host per batch, never one per frame or per member | Not measured yet |
+| Hardware primitives | time of each crypto primitive inside WebAssembly and as machine code in the host, with and without 128-bit SIMD: signing and verifying, X25519, BLAKE3 at 64 B, 4 KiB and 1 MiB, and the AEAD of links at 1,200 B; and a timing test for any operation on secrets proposed to move into WebAssembly | the measured need that alone lets a primitive stay outside WebAssembly (rule H4 in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)) | `crypto-placement` in the costs harness ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library), step 4) | an operation leaves WebAssembly only if it works on secrets or its cost exceeds a stated share of a call's budget | Not measured yet |
+| The link outside or inside WebAssembly | goodput and CPU for each GiB of the host's QUIC link against the same link built as WebAssembly, frames of 64 B, 1,200 B and 64 KiB; handshakes a second; CPU for each idle connection each round | the review condition of QUIC's place in the host, where the owner decided it lives ([roadmap.md](roadmap.md#decisions-pending)) | `link-placement` in the costs harness, on loopback and between two hosts | none | Not measured yet |
+| Size of the host | lines of the host's own code, without the virtual machine and the QUIC library | rule U1: the host stays small and changes rarely | a budget in CI, once the host is its own crate | a budget, to be set | Not measured yet |
+| An idle node with 10 services | frames, bytes and open links each round of a node that runs the workers of 10 services, each worker's own NoXerve keeping its group's membership | no more than today's idle worker for each worker, while the workers share only files | the costs harness's idle rows, with many services in one host program ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library), step 2) | none | Not measured yet |
+| Memory for each node | live bytes of a node's NoXerve and host, at 3 to 3,000 nodes | how many nodes and services fit on a small computer | the same | none | Not measured yet |
+| Service code that is SDK and encoding | share of a service component's code that is the SDK and the encoding of values, for each example | thin services: what moves into NoXerve | the examples' components | none | Not measured yet |
 
 ### Communication
 
@@ -108,7 +117,7 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 | Idle traffic | frames and bytes one worker sends in a round with nothing to do, all mechanisms together, with full member records | the same for a whole worker | `count_costs`; 3, 30, 300, nightly 1,000 | [frames constant, bytes with log n at most](#growth) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
 | Messages, round trips and bytes for each operation | frames sent by everybody on behalf of one operation; its longest chain of messages that wait for one another | latency between distant nodes is mostly round trips | `count_costs`; call, `register`, `map`, hold, blob at 3, 30, 300, nightly 1,000 | [each its declared growth](#growth) | Each change |
 | Delivery ratio | bytes sent ÷ (bytes changed × copies that lacked them). 1 is the least possible without compression | the waste of replication and repair | `count_costs`; one value of 1 KiB in a `map` of 200 | [2](#limits) | Each change. [Not kept yet](#what-breaks-its-promise-today) |
-| Broadcast copies | copies of the payload sent for each worker reached | traffic of one message to all | `noxerve-sim --only fanout`; 1,000, nightly 5,000 | 1.5 at 5% loss and 5% crashed; exactly one without faults | Each change. The runtime library still [sends directly](primitives.md#gather) |
+| Broadcast copies | copies of the payload sent for each worker reached | traffic of one message to all | `noxerve-sim --only fanout`; 1,000, nightly 5,000 | 1.5 at 5% loss and 5% crashed; exactly one without faults | Each change. NoXerve still [sends directly](primitives.md#gather) |
 | Cost of a join, a leave, a repair | bytes and messages of the whole group for one event | growing and shrinking should not disturb the service | 3 to 3,000 | none | Not measured yet |
 | Traffic between clusters | share of membership messages that cross clusters | distant links are slow and paid for | `noxerve-sim --only heterogeneous`; 1,000, nightly 2,000 | 0.3 | Each change |
 
@@ -128,6 +137,7 @@ In CI they are the jobs "Scale checks" and "Benchmarks (instruction counts)" of 
 | Speed-up and efficiency | throughput on n workers ÷ on one, and that ÷ n | whether another worker is worth it | 1, 3, 10, 30, with work that is independent, and work on shared keys | none | Not measured yet |
 | σ and κ | contention and coherency of the [cost law](foundations.md#cost-laws), fitted to that curve | they give the size beyond which more workers slow the service down | at least six sizes | none | Not measured yet |
 | Growth of each cost | how a cost changes with n | the limit of a group's size | [growth](#growth) | the declared growth | Each change for counts, nightly for instructions. Growth in k, r and s is not measured yet |
+| Throughput by cores | calls per second on one node at 1, 2, 4, 8 and 16 cores, with workers spread over processes and threads as the host chooses | nothing shared on a node may serialize its traffic ([architecture.md](architecture.md#parallelism-on-a-node)) | 1, 2, 4, 8, 16 cores; calls by key with independent work | throughput grows with cores | Not measured yet; a requirement of the move ([roadmap.md](roadmap.md#parallelism-on-a-node)) |
 | Workers needed to beat one process | the least number of workers that outperform a good program in one process on the same task (COST) | what distribution costs where it isn't needed | one computing task, one keyed state task | none: published as it is | Not measured yet |
 
 ### Balance
@@ -219,6 +229,8 @@ These are conditions, not scores: a benchmark result is valid only for code that
 | Latency added during an update | p99 during ÷ p99 before | an update nobody notices | the same | none | Not measured yet |
 | Versions that work together | pairs of protocol builds that form one group and pass the checks | an update mixes builds | one pair for each release | none | Not measured yet |
 | Test vectors passed | vectors of `spec/vectors` that each implementation reproduces | a second implementation stays compatible | the Rust crates and the Python client library | all | Each change |
+| Rounds for each wave of an update of NoXerve | membership rounds from the start of one wave of a rollout of NoXerve's package to its end | how long a node-by-node update takes | the seeded simulator, once NoXerve updates through its own package ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library)) | none | Not measured yet |
+| Swap of NoXerve | time and bytes to replace a running NoXerve with a new version, its state carried across | an update that stops nothing | `swap` in the costs harness ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library)) | none | Not measured yet |
 
 ## What an operation costs
 
@@ -512,7 +524,7 @@ A promise that is known to be broken is listed with [what has to change](#what-b
 
 Instructions are of one caller. "Log n, in steps" is the number of digits of n: each worker passes a piece of news on a whole number of times for each digit. "Log (n ÷ 3)" is log n for what starts at three replicas at once.
 
-Broadcasts of the runtime library go from the sender to each worker, n − 1 calls. Broadcast trees (planned in the runtime library) have a declared growth of log n for their depth and of a constant for the copies each worker forwards; `noxerve-sim` measures 4 and 5 hops and 1.05 and 1.10 copies at [1,000](https://github.com/NoXerve/NoXerve/actions/runs/50420053022) and [5,000](https://github.com/NoXerve/NoXerve/actions/runs/50027170275) workers. It also measures the rounds until all know that a worker left, 5.6 and 6.9, and until the views agree after the last join, 23 and 29.5, at the same sizes. The rounds until each half of a split group drops the other, 82.5 and 121 at 1,000 and 2,000, have no declared growth yet.
+Broadcasts of NoXerve go from the sender to each worker, n − 1 calls. Broadcast trees (planned in NoXerve) have a declared growth of log n for their depth and of a constant for the copies each worker forwards; `noxerve-sim` measures 4 and 5 hops and 1.05 and 1.10 copies at [1,000](https://github.com/NoXerve/NoXerve/actions/runs/50420053022) and [5,000](https://github.com/NoXerve/NoXerve/actions/runs/50027170275) workers. It also measures the rounds until all know that a worker left, 5.6 and 6.9, and until the views agree after the last join, 23 and 29.5, at the same sizes. The rounds until each half of a split group drops the other, 82.5 and 121 at 1,000 and 2,000, have no declared growth yet.
 
 ### Graphs
 
@@ -653,7 +665,7 @@ For the rest, improving one cost can worsen another. These are the pairs, the se
 
 **The method.** Sweep one setting, measure both costs at each size, and keep only the values that no other value beats on both: the Pareto front. A setting is chosen on that front. A design that is beaten on both sides is waste to remove, not a trade-off; direct broadcast to 1,000 workers is an example. There is no total score, because it would hide what was given up.
 
-**Who chooses.** The runtime library does, from what it knows, such as the size of the group, so the code of a service stays the same at every size. A service declares only what matters to it: the kind of its state, how many replicas it keeps, and the deadline of each call. A program may still set some settings of the runtime library (`loads`, `relay_limits`, the options of `hold_with`); their defaults are chosen so that no program needs them, and they are in the [hardening list](security.md#principles-not-yet-enforced) until the runtime library chooses them itself.
+**Who chooses.** NoXerve does, from what it knows, such as the size of the group, so the code of a service stays the same at every size. A service declares only what matters to it: the kind of its state, how many replicas it keeps, and the deadline of each call. Today's Rust code still lets a program set some of NoXerve's settings (`loads`, `relay_limits`, the options of `hold_with`); their defaults are chosen so that no program needs them, and they are in the [hardening list](security.md#principles-not-yet-enforced) until NoXerve chooses them itself.
 
 ## What is not measured yet
 
@@ -662,9 +674,10 @@ In the order in which they tell most about a running service:
 1. **Operations other than calls that fail or wait after a crash**, and the rounds and bytes until full redundancy is back.
 2. **Waste under contention** on one key, in rounds.
 3. **Memory for each worker, link, member and key**, and allocations for each operation.
-4. **Growth in keys, replicas and bytes**, and whole workers beyond 1,000: the simulated world needs more memory there than a CI machine has. `noxerve-sim` runs 5,000 workers, but without real member records. In the runtime library the member list travels in one frame of 1 MiB, so a group stops admitting workers at about 2,200 with short records ([hardening list](security.md#links-and-the-wire)).
+4. **Growth in keys, replicas and bytes**, and whole workers beyond 1,000: the simulated world needs more memory there than a CI machine has. `noxerve-sim` runs 5,000 workers, but without real member records. In NoXerve the member list travels in one frame of 1 MiB, so a group stops admitting workers at about 2,200 with short records ([hardening list](security.md#links-and-the-wire)).
 5. **Latency and throughput under an open load**, cold start, speed-up from 1 to 30 workers, and COST, on a machine of their own with a clock. Which machine is not decided; nothing that can be counted waits for it.
 6. **`noxerve-sim` below 10 workers** for every scenario. Today only the scenarios `crashes` and `joins` run 3 and 5.
+7. **Many workers of many services in one host program** ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library)). Each worker keeps its own group's membership, links and replication, as today, so the frames of a node each round stay those of its workers; what falls is memory, since the workers share NoXerve's compiled code through the code cache, and the package store and the node's folders, instead of each process carrying a whole NoXerve. NoXerve's logic as WebAssembly is expected to take 1.1 to 1.6 times the instructions of today's compiled code, since it is branches and maps rather than arithmetic. These are estimates for the design; the rows above with the status "Not measured yet" are what will replace them.
 
 ## References
 
