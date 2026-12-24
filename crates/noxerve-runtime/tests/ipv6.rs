@@ -1,12 +1,8 @@
 //! Groups whose members have IPv6 addresses, alone and beside members with
 //! IPv4 addresses.
 
-// The tests act as programs do: they wait on the clock.
-#![allow(clippy::disallowed_methods)]
-
-use std::time::Duration;
-
-use noxerve_runtime::{Value, Worker, WorkerBuilder};
+use noxerve_runtime::{Event, Value, Worker, WorkerBuilder};
+use tokio::sync::broadcast::error::RecvError;
 
 /// Writes `line` to the standard error at once, past the test harness's
 /// capture, after the test's name, so that the log of a test that hangs
@@ -18,16 +14,24 @@ fn say(line: impl std::fmt::Display) {
     let _ = writeln!(std::io::stderr().lock(), "[{name}] {line}");
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    say(format_args!("waits until {what}"));
-    for _ in 0..400 {
-        if done() {
-            say(format_args!("saw that {what}"));
-            return;
+/// Waits until each of `workers` sees `count` workers in its view, all at
+/// once: it looks at a worker's view again each time that changes, and
+/// says each view it sees.
+async fn until_all_see(workers: &[&Worker], count: usize) {
+    say(format_args!("waits until each worker sees {count}"));
+    while let Some(w) = workers.iter().find(|w| w.peers().len() != count) {
+        let mut events = w.events();
+        let mut seen = w.peers();
+        while seen.len() != count {
+            say(format_args!("worker {} sees {seen:?}", w.id()));
+            seen = match events.recv().await {
+                Ok(Event::ViewChanged(view) | Event::ViewComplete(view)) => view.members().to_vec(),
+                Ok(_) | Err(RecvError::Lagged(_)) => w.peers(),
+                Err(RecvError::Closed) => panic!("worker {} stopped", w.id()),
+            };
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("timed out waiting until {what}");
+    say(format_args!("each worker sees {count}"));
 }
 
 fn worker() -> WorkerBuilder {
@@ -55,11 +59,8 @@ async fn group(listen: [&str; 3]) -> Vec<Worker> {
             started.addrs()
         );
         workers.push(started);
-        let count = workers.len();
-        until("every worker sees every other", || {
-            workers.iter().all(|w| w.peers().len() == count)
-        })
-        .await;
+        let all: Vec<&Worker> = workers.iter().collect();
+        until_all_see(&all, workers.len()).await;
     }
     workers
 }
@@ -109,10 +110,7 @@ async fn a_worker_on_every_ipv6_address_advertises_a_reachable_one() {
     assert!(!member.ends_with(":0"), "{member}");
 
     let b = worker().join(&member).start().await.unwrap();
-    until("both see each other", || {
-        a.peers().len() == 2 && b.peers().len() == 2
-    })
-    .await;
+    until_all_see(&[&a, &b], 2).await;
     b.shutdown().await;
     a.shutdown().await;
 }
