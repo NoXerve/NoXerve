@@ -239,6 +239,55 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
     assert_eq!(v.named(), None);
 }
 
+/// A handover makes 10 the holder while its pre-vote of round 3 waits:
+/// the voter tells it so and lets that pre-vote go. 10 releases, the
+/// voter names 5, and a copy of the pre-vote of round 3 comes, as 10 asks
+/// again over the next link once the link that took the first closed:
+/// refused `named`, it waits here, as the answer to the first may be lost
+/// with its link, and 10 would otherwise wait here for nothing.
+#[test]
+fn a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered() {
+    let mut v = held(None);
+    let first = pre_vote(3);
+    let reply = v.vote(10, &first).reply;
+    v.take_pre_vote(10, 0, &first, &reply);
+    let handover = HoldRequest::Release {
+        round: r(2),
+        token: token(1),
+        successor: Some(Holder {
+            worker: 10,
+            incarnation: 1,
+        }),
+        version: 0,
+        waits: false,
+    };
+    v.handle(9, &handover);
+    assert_eq!(v.due().map(|(w, _)| w), Some(10), "10 is told it holds");
+    assert_eq!(v.kept_round(10), None);
+    let release = HoldRequest::Release {
+        round: r(2),
+        token: v.durable.highest,
+        successor: None,
+        version: 0,
+        waits: false,
+    };
+    v.handle(10, &release);
+    assert_eq!(v.holding(), None);
+    ask(&mut v, &[5]);
+    assert_eq!(v.named(), Some(5));
+    let reply = v.vote(10, &first).reply;
+    assert!(matches!(
+        reply,
+        HoldReply::PreVote {
+            refusal: Some(Refusal::Named { holder: 5 }),
+            ..
+        }
+    ));
+    v.take_pre_vote(10, 1, &first, &reply);
+    assert_eq!(v.kept_round(10), Some(r(3)), "the copy waits as answered");
+    assert_eq!(v.link(10), Some(1));
+}
+
 /// A member named, which a better-ranked one then takes the place of,
 /// waits again with its newest pre-vote: a copy of an older one that comes
 /// late takes its place nowhere.

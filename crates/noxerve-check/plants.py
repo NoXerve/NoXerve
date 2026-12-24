@@ -677,6 +677,7 @@ TESTS = {
     "counts-an-older-back-as-kept": "hold::tests::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
+    "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
     "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
     "unread-handover": "hold::tests::an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists",

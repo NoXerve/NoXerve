@@ -115,11 +115,18 @@ const MISSED_GRANT: &[u64] = &[15, 26, 31, 74];
 /// refused while that holder held waited there.
 const NAMED_PAST_A_WAITER: &[u64] = &[20811180355, 20811186095];
 
+/// A seed on which a candidate waited at a voter that kept nothing of it:
+/// the voter told it that a handover made it the holder, and then took a
+/// copy of that pre-vote, sent again over the next link, as one that came
+/// late, while it refused it `named`.
+const ASKED_AGAIN_AFTER_AN_ANSWER: &[u64] = &[20811063437];
+
 #[test]
 fn seeds_pass() {
     let seeds: Vec<u64> = (ONCE.iter())
         .flat_map(|&(_, _, _, seeds, _)| seeds.iter().copied())
         .chain(NAMED_PAST_A_WAITER.iter().copied())
+        .chain(ASKED_AGAIN_AFTER_AN_ANSWER.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);

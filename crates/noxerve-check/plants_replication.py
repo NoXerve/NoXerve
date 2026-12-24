@@ -212,8 +212,15 @@ PLANTS = {
     "forgets-a-pre-vote-let-go": [
         (
             WAIT,
-            ".chain(w.answered.get(&from))",
-            f".chain(w.answered.get(&from).filter(|_| !{on('forgets-a-pre-vote-let-go')}))",
+            "|| (w.answered.get(&from)).is_some_and(late)",
+            f"|| (w.answered.get(&from)).filter(|_| !{on('forgets-a-pre-vote-let-go')}).is_some_and(late)",
+        )
+    ],
+    "drops-a-copy-of-a-round-let-go": [
+        (
+            WAIT,
+            "let late = |&answered: &RoundId| answered > round;",
+            f"let late = |&answered: &RoundId| answered > round || (answered == round && {on('drops-a-copy-of-a-round-let-go')});",
         )
     ],
     "probe-kept-waiting": [

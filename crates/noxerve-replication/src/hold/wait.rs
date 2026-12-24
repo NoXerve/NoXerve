@@ -68,8 +68,11 @@ pub(super) struct Waiting {
     /// round or an older one that comes after came late.
     withdrawn: BTreeMap<WorkerId, RoundId>,
     /// The newest round of each candidate whose pre-vote the voter let go
-    /// of, answered, without a newer one: a pre-vote of that round or an
-    /// older one that comes after came late, as after a withdrawal.
+    /// of, answered, without a newer one: a pre-vote of an older round
+    /// that comes after came late, as after a withdrawal. A copy of that
+    /// round itself is the candidate asking again over the next link, as
+    /// the link that took the first closed, and its answer to the first
+    /// may be lost with it: it is taken as any pre-vote.
     answered: BTreeMap<WorkerId, RoundId>,
 }
 
@@ -90,7 +93,7 @@ impl Waiting {
     }
 
     /// The pre-vote of `from` of `round` was answered and waits no more:
-    /// a copy of it, or of an older one, that comes later came late.
+    /// a copy of an older one that comes later came late.
     fn let_go(&mut self, from: WorkerId, round: RoundId) {
         let answered = self.answered.entry(from).or_insert(round);
         *answered = (*answered).max(round);
@@ -378,13 +381,16 @@ impl HoldVoter {
         {
             return;
         }
-        // So did one of a round that the candidate withdrew already, or
-        // that the voter let go of answered, or of an older one: it would
-        // wait here for an attempt that is over.
+        // So did one of a round that the candidate withdrew already, or of
+        // an older one, or of an older round than one that the voter let go
+        // of answered: it would wait here for an attempt that is over. A
+        // copy of the round let go of asks again, over the next link: the
+        // voter answers it, and keeps it as it answered it, or the
+        // candidate would wait here for nothing.
         let w = &self.waiting;
-        if (w.withdrawn.get(&from).into_iter())
-            .chain(w.answered.get(&from))
-            .any(|&w| w >= round)
+        let late = |&answered: &RoundId| answered > round;
+        if (w.withdrawn.get(&from)).is_some_and(|&w| w >= round)
+            || (w.answered.get(&from)).is_some_and(late)
         {
             return;
         }
