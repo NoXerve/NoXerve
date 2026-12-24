@@ -8,10 +8,10 @@
 //! with it, opens no request on it either, and sends `drain` back. Each
 //! side closes the link once it has heard the other's `drain`, has its
 //! own requests on it answered, and has answered the peer's. Frames on a
-//! link keep their order, so the peer's `drain` comes after every request
-//! it sent there. Events end each wait: an answer, a request's deadline,
-//! the link's close, or membership's verdict on the peer, which closes its
-//! links.
+//! link keep their order, and each side queues its requests and its
+//! `drain` one at a time, so no request follows a `drain`. Events end
+//! each wait: an answer, a request's deadline, the link's close, or
+//! membership's verdict on the peer, which closes its links.
 
 use std::sync::atomic::AtomicUsize;
 
@@ -26,6 +26,8 @@ pub(crate) struct Drain {
     heard: AtomicBool,
     /// Requests of the peer's on the link that this side has not answered.
     owed: AtomicUsize,
+    /// Held while a request is queued, and while `drain` is.
+    queue: Mutex<()>,
     /// Wakes the drain on each of its events.
     step: Notify,
 }
@@ -34,6 +36,25 @@ impl Drain {
     /// Whether either side drains the link: then it takes no new request.
     pub(crate) fn closing(&self) -> bool {
         self.sent.load(Ordering::SeqCst) || self.heard.load(Ordering::SeqCst)
+    }
+
+    /// Queues a request with `post`, unless either side drains the link,
+    /// in one step with this side's `drain`: no request follows it.
+    pub(crate) fn unless_closing<T>(
+        &self,
+        post: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let _queue = self.queue.lock().expect("drain lock");
+        if self.closing() {
+            return Err(Failure::new(FailureKind::Unavailable, "the link drains"));
+        }
+        post()
+    }
+
+    /// Whether this side sent `drain`, or is about to.
+    #[cfg(test)]
+    pub(crate) fn sent(&self) -> bool {
+        self.sent.load(Ordering::SeqCst)
     }
 
     /// The peer sent a request on the link.
@@ -55,25 +76,36 @@ impl Drain {
     }
 }
 
+impl Link {
+    /// Whether the drain of the link is over: the peer drained it too, and
+    /// nothing is awaited on it either way.
+    pub(super) fn drained(&self) -> bool {
+        self.drain.heard.load(Ordering::SeqCst)
+            && self.drain.owed.load(Ordering::SeqCst) == 0
+            && self.pending.lock().expect("pending lock").is_empty()
+    }
+}
+
 impl Mesh {
     /// `link` can serve no more: it drains, and closes once every request
     /// on it is answered, both ways, and the peer has drained it too.
     pub(in crate::mesh) fn drain(&self, link: &Arc<Link>) {
+        // Marked first, so that no request is queued once it waits.
         if link.drain.sent.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = link.post(&Frame::Drain(wire::Drain {}));
-        let rounds = self.leaving.rounds.subscribe();
+        {
+            let _queue = link.drain.queue.lock().expect("drain lock");
+            let _ = link.post(&Frame::Drain(wire::Drain {}));
+        }
         let link = link.clone();
+        let rounds = self.leaving.rounds.subscribe();
         self.driver.spawn(async move {
             loop {
                 if link.is_closed() {
                     return;
                 }
-                let drained = link.drain.heard.load(Ordering::SeqCst)
-                    && link.drain.owed.load(Ordering::SeqCst) == 0
-                    && link.pending.lock().expect("pending lock").is_empty();
-                if drained {
+                if link.drained() {
                     break;
                 }
                 link.drain.step.notified().await;

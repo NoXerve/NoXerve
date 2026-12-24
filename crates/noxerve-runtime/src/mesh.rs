@@ -1313,6 +1313,7 @@ impl Mesh {
                 };
                 let mesh = self.clone();
                 let link = link.clone();
+                let owed = post::Owed::new(&link, call.id);
                 self.driver.spawn(async move {
                     let deadline = mesh
                         .driver
@@ -1332,12 +1333,12 @@ impl Mesh {
                         )
                         .await;
                     drop(root);
-                    link.reply(call.id, answer);
+                    owed.answer(answer);
                 });
             }
             Frame::Invoke(invoke) => self.invoked(link, invoke),
             Frame::Reply(reply) => {
-                let waiter = link.pending.lock().expect("pending lock").remove(&reply.id);
+                let waiter = link.settle(reply.id);
                 let answer = match reply.result {
                     Ok(Returned { value, callables }) => {
                         link.resolve_all(&callables).map(|handles| (value, handles))
@@ -2324,6 +2325,10 @@ mod tests {
         incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
         pub(super) sent: Mutex<Vec<Frame>>,
         pub(super) closed: AtomicBool,
+        /// How many frames were sent when the link closed.
+        pub(super) closed_at: std::sync::OnceLock<usize>,
+        /// Wakes whoever waits on a frame sent or the close.
+        pub(super) news: Notify,
         closing: Notify,
     }
 
@@ -2337,6 +2342,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(wire::decode(&frame).unwrap());
+            self.news.notify_waiters();
             Ok(())
         }
         async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
@@ -2351,7 +2357,9 @@ mod tests {
         }
         fn abort(&self) {
             self.closed.store(true, Ordering::Relaxed);
+            let _ = self.closed_at.set(self.sent.lock().unwrap().len());
             self.closing.notify_one();
+            self.news.notify_waiters();
         }
         fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
             Ok([0; 32])
@@ -2498,7 +2506,7 @@ mod tests {
     }
 
     /// The hello of a member's start `incarnation`.
-    fn hello_of(incarnation: u64) -> Hello {
+    pub(super) fn hello_of(incarnation: u64) -> Hello {
         let detail = Detail::default();
         let listen = "quic://127.0.0.1:9";
         Mesh::hello_from("org.example.starts", "", listen, incarnation, &[], &detail)
@@ -2509,12 +2517,24 @@ mod tests {
         peer: PeerId,
         hello: Hello,
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        link_via(mesh, peer, hello, None)
+    }
+
+    /// The same, relayed through `hop` if any.
+    pub(super) fn link_via(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        hello: Hello,
+        hop: Option<relay::Hop>,
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let fed = Arc::new(Fed {
             peer,
             incoming: tokio::sync::Mutex::new(rx),
             sent: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
+            closed_at: std::sync::OnceLock::new(),
+            news: Notify::new(),
             closing: Notify::new(),
         });
         struct Shared(Arc<Fed>);
@@ -2539,7 +2559,7 @@ mod tests {
                 self.0.export(label)
             }
         }
-        mesh.adopt(Box::new(Shared(fed.clone())));
+        mesh.adopt_with(Box::new(Shared(fed.clone())), true, hop);
         tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
             .unwrap();
         (fed, tx)

@@ -53,7 +53,7 @@ fn is(weak: &Weak<Link>, link: &Arc<Link>) -> bool {
 }
 
 impl Pool {
-    /// `link` serves its worker now, unless it has closed; returns the link
+    /// `link` serves its worker now, unless it has closed or drains; returns the link
     /// it replaced. That one, if open and of the same start, may serve
     /// again. A link that could serve again before, the one replaced
     /// earlier or the one asked to echo, never can now: it is to drain
@@ -63,7 +63,8 @@ impl Pool {
     pub(super) fn serve(&mut self, link: &Arc<Link>) -> Option<Arc<Link>> {
         let worker = link.worker;
         let serving = self.serving.get(&worker);
-        if link.is_closed() || serving.is_some_and(|l| Arc::ptr_eq(l, link)) {
+        let draining = link.is_closed() || link.drain.closing();
+        if draining || serving.is_some_and(|l| Arc::ptr_eq(l, link)) {
             return None;
         }
         let mut lost: Vec<Weak<Link>> = Vec::new();
@@ -90,6 +91,19 @@ impl Pool {
     /// lost its way back.
     pub(super) fn take_ended(&mut self) -> Vec<Arc<Link>> {
         std::mem::take(&mut self.ended)
+    }
+
+    /// The link that the serving one of `worker` replaced is asked to echo
+    /// now, if it is open: that link and the echo's id.
+    pub(super) fn echo_replaced(&mut self, worker: WorkerId) -> Option<(Arc<Link>, u64)> {
+        let old = self.replaced.remove(&worker)?.upgrade()?;
+        if old.is_closed() {
+            return None;
+        }
+        self.echoes += 1;
+        self.echoing
+            .insert(worker, (Arc::downgrade(&old), self.echoes));
+        Some((old, self.echoes))
     }
 
     /// `link` serves its worker unless another one does.
@@ -119,14 +133,7 @@ impl Pool {
             return None;
         }
         self.serving.remove(&worker);
-        let old = self.replaced.remove(&worker)?.upgrade()?;
-        if old.is_closed() {
-            return None;
-        }
-        self.echoes += 1;
-        self.echoing
-            .insert(worker, (Arc::downgrade(&old), self.echoes));
-        Some((old, self.echoes))
+        self.echo_replaced(worker)
     }
 
     /// The peer drains `link`: as if it had closed, it serves no more, and
@@ -140,20 +147,30 @@ impl Pool {
     }
 
     /// The echo `id` came back on `link`: it serves its worker again if it
-    /// is the one asked, it is still open, and no other link serves.
-    pub(super) fn echoed(&mut self, link: &Arc<Link>, id: u64) -> bool {
+    /// is the one asked, it is still open and does not drain, and no other
+    /// link serves, or a relayed one of its start does while `link` is
+    /// direct. Then the echo has shown that the direct link carries frames
+    /// both ways, and it takes the place back.
+    pub(super) fn echoed(&mut self, link: &Arc<Link>, id: u64) {
         let worker = link.worker;
         let asked = self.echoing.get(&worker);
         if !asked.is_some_and(|(e, i)| *i == id && is(e, link)) {
-            return false;
+            return;
         }
         self.echoing.remove(&worker);
-        if link.is_closed() || self.serving.contains_key(&worker) {
-            return false;
+        if link.is_closed() || link.drain.closing() {
+            return;
         }
-        self.displaced.remove(&link.id);
-        self.serving.insert(worker, link.clone());
-        true
+        match self.serving.get(&worker) {
+            None => {
+                self.displaced.remove(&link.id);
+                self.serving.insert(worker, link.clone());
+            }
+            Some(s) if s.relayed && !link.relayed && s.incarnation() == link.incarnation() => {
+                self.serve(link);
+            }
+            Some(_) => {}
+        }
     }
 
     /// Forgets every link of `worker` that `of` holds, serving or not.
@@ -259,7 +276,7 @@ impl Mesh {
     }
 
     /// Asks the link the pool names to echo, if any.
-    fn ask_echo(&self, echo: Option<(Arc<Link>, u64)>) {
+    pub(super) fn ask_echo(&self, echo: Option<(Arc<Link>, u64)>) {
         if let Some((old, id)) = echo {
             // A link that cannot take it is closing: its own close forgets
             // the echo.
@@ -323,7 +340,9 @@ impl Mesh {
 
     /// The peer answered echo `id` on `link`.
     pub(super) fn echoed(&self, link: &Arc<Link>, id: u64) {
-        self.pool.lock().expect("pool lock").echoed(link, id);
+        let mut pool = self.pool.lock().expect("pool lock");
+        pool.echoed(link, id);
+        self.end_unserving(pool);
     }
 }
 

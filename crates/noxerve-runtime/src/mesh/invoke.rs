@@ -95,7 +95,7 @@ impl Mesh {
             )),
         };
         let mesh = self.clone();
-        let link = link.clone();
+        let owed = super::post::Owed::new(link, invoke.id);
         self.driver.spawn(async move {
             let waits = Duration::from_millis(invoke.deadline_ms);
             let deadline = mesh.driver.deadline(waits);
@@ -113,7 +113,7 @@ impl Mesh {
                 }
             };
             drop(root);
-            link.reply(invoke.id, answer);
+            owed.answer(answer);
         });
     }
 }

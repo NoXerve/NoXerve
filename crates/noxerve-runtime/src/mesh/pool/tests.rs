@@ -4,7 +4,7 @@
 // The tests act as programs do: they start tasks and wait on the clock.
 #![allow(clippy::disallowed_methods)]
 
-use super::super::tests::{Fed, alone, link_asking, link_from, until};
+use super::super::tests::{Fed, alone, hello_of, link_asking, link_from, link_via, until};
 use super::*;
 use crate::serve::worker_id;
 
@@ -22,17 +22,36 @@ fn serving(mesh: &Mesh, worker: WorkerId) -> Option<u64> {
     mesh.pool.lock().unwrap().get(&worker).map(|l| l.id)
 }
 
-/// Opens a link from `peer`'s start 1 that serves it, and waits until it
-/// does: its id, its end and its sender.
+/// Opens a link from `peer`'s start 1 that serves it: its id, its end and
+/// its sender. The hello is pooled as it is read, so an echo answered
+/// after it shows the pool has it.
 async fn served(mesh: &Arc<Mesh>, peer: PeerId) -> (u64, Arc<Fed>, Sender) {
     let worker = worker_id(&peer);
     let before = serving(mesh, worker);
     let (fed, tx) = link_from(mesh, peer, 1);
-    until("the link serves the worker", || {
-        serving(mesh, worker).is_some_and(|id| Some(id) != before)
-    })
-    .await;
-    (serving(mesh, worker).unwrap(), fed, tx)
+    round_trip(&fed, &tx, u64::MAX).await;
+    let id = serving(mesh, worker).filter(|&id| Some(id) != before);
+    (id.expect("the link serves the worker"), fed, tx)
+}
+
+/// Waits until `done` holds, woken by each frame sent on `fed` and by its
+/// close.
+async fn on(fed: &Fed, mut done: impl FnMut() -> bool) {
+    loop {
+        let news = fed.news.notified();
+        tokio::pin!(news);
+        news.as_mut().enable();
+        if done() {
+            return;
+        }
+        news.await;
+    }
+}
+
+/// Waits until the link of `fed` closes: the number of frames sent before.
+async fn closes(fed: &Fed) -> usize {
+    on(fed, || fed.closed_at.get().is_some()).await;
+    *fed.closed_at.get().unwrap()
 }
 
 /// The id of each echo `mesh` asked on `fed`.
@@ -57,10 +76,11 @@ fn echo(frame: fn(Echo) -> Frame, id: u64) -> Bytes {
     wire::encode(&frame(Echo { id })).unwrap()
 }
 
-/// Sends the peer's echo `id` on `tx`, and waits for its answer on `fed`.
+/// Sends the peer's echo `id` on `tx`, and waits for its answer on `fed`:
+/// then `mesh` has read every frame sent before it.
 async fn round_trip(fed: &Fed, tx: &Sender, id: u64) {
     tx.send(echo(Frame::Echo, id)).unwrap();
-    until("the echo is answered", || answered(fed, id)).await;
+    on(fed, || answered(fed, id)).await;
 }
 
 fn link_closed(mesh: &Mesh, id: u64) -> bool {
@@ -471,23 +491,20 @@ async fn a_hello_that_asks_an_unknown_question_is_refused_with_why() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_link_that_can_serve_no_more_is_closed() {
     let (mesh, _jobs, peer, worker) = member();
-    let (first, first_fed, first_tx) = served(&mesh, peer).await;
-    let (second, old, old_tx) = served(&mesh, peer).await;
+    let (_, first_fed, first_tx) = served(&mesh, peer).await;
+    let (_, old, old_tx) = served(&mesh, peer).await;
     let (_, _third, third_tx) = served(&mesh, peer).await;
-    until("the first link drains", || drains(&first_fed)).await;
+    on(&first_fed, || drains(&first_fed)).await;
     first_tx.send(drain()).unwrap();
-    until("the first link closes", || link_closed(&mesh, first)).await;
+    closes(&first_fed).await;
     drop(third_tx);
-    until("the second link is asked to echo", || {
-        !asked(&old).is_empty()
-    })
-    .await;
+    on(&old, || !asked(&old).is_empty()).await;
     round_trip(&old, &old_tx, 70).await;
     // Another link serves while the echo is out.
     let (fourth, _fourth, _fourth_tx) = served(&mesh, peer).await;
-    until("the second link drains", || drains(&old)).await;
+    on(&old, || drains(&old)).await;
     old_tx.send(drain()).unwrap();
-    until("the second link closes", || link_closed(&mesh, second)).await;
+    closes(&old).await;
     assert_eq!(serving(&mesh, worker), Some(fourth));
     mesh.leave().await;
 }
@@ -537,14 +554,27 @@ fn drains(fed: &Fed) -> bool {
     sent.iter().any(|f| matches!(f, Frame::Drain(_)))
 }
 
-fn replied(fed: &Fed, id: u64) -> bool {
+/// Where `mesh` answered request `id` on `fed`, if it did.
+fn reply_at(fed: &Fed, id: u64) -> Option<usize> {
     let sent = fed.sent.lock().unwrap();
     sent.iter()
-        .any(|f| matches!(f, Frame::Reply(r) if r.id == id))
+        .position(|f| matches!(f, Frame::Reply(r) if r.id == id))
+}
+
+/// The answer to the first invocation the worker hands its program.
+async fn job(jobs: &mut mpsc::UnboundedReceiver<Job>) -> oneshot::Sender<Answer> {
+    loop {
+        match jobs.recv().await {
+            Some(Job::Invoke { reply, .. }) => return reply,
+            Some(_) => {}
+            None => panic!("the worker stopped"),
+        }
+    }
 }
 
 /// A request this worker sent on a link that then can serve no more is
-/// answered on it: the link closes only after.
+/// answered on it, even when the peer drains the link before it answers:
+/// the link closes only after.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_in_flight_on_a_link_that_ends_is_answered() {
     let (mesh, _jobs, peer, _) = member();
@@ -558,49 +588,44 @@ async fn a_request_in_flight_on_a_link_that_ends_is_answered() {
             link.request(|id| invoke(id, me), None, deadline).await
         })
     };
-    until("the request is sent", || invoked(&old).is_some()).await;
+    on(&old, || invoked(&old).is_some()).await;
     let _second = served(&mesh, peer).await;
     let _third = served(&mesh, peer).await;
-    until("the first link ends", || drains(&old)).await;
+    on(&old, || drains(&old)).await;
+    old_tx.send(drain()).unwrap();
+    round_trip(&old, &old_tx, 5).await;
+    assert!(!link.drained(), "the drain ended with a request unanswered");
     old_tx.send(reply(invoked(&old).unwrap())).unwrap();
     let answer = asking.await.unwrap().map(|(value, _)| value);
     assert!(answer.is_ok(), "the request in flight failed: {answer:?}");
-    // It closes once the peer drains it too, and not before.
-    assert!(!link_closed(&mesh, first));
-    old_tx.send(drain()).unwrap();
-    until("the first link closes", || link_closed(&mesh, first)).await;
+    closes(&old).await;
     mesh.leave().await;
 }
 
 /// A request of the peer's on a link that then can serve no more is
-/// answered on it: the link closes only after.
+/// answered on it, even when the peer drains the link first: the link
+/// closes only after the answer went out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_of_the_peer_in_flight_on_a_link_that_ends_is_answered() {
     let (mesh, mut jobs, peer, worker) = member();
     let (first, old, old_tx) = served(&mesh, peer).await;
+    let link = mesh.links.lock().unwrap()[&first].clone();
     old_tx
         .send(wire::encode(&invoke(9, worker)).unwrap())
         .unwrap();
-    let answer = loop {
-        match jobs.recv().await {
-            Some(Job::Invoke { reply, .. }) => break reply,
-            Some(_) => {}
-            None => panic!("the worker stopped"),
-        }
-    };
+    let answer = job(&mut jobs).await;
     let _second = served(&mesh, peer).await;
     let _third = served(&mesh, peer).await;
-    until("the first link ends", || drains(&old)).await;
+    on(&old, || drains(&old)).await;
+    old_tx.send(drain()).unwrap();
+    round_trip(&old, &old_tx, 5).await;
+    assert!(!link.drained(), "the drain ended with a request unanswered");
     answer.send(Ok((Value::Null, vec![]))).unwrap();
-    until("the answer reaches the peer", || replied(&old, 9)).await;
+    let closed = closes(&old).await;
     assert!(
-        !old.closed.load(Ordering::Relaxed),
+        reply_at(&old, 9).is_some_and(|at| at < closed),
         "the link closed before the answer reached the peer"
     );
-    // It closes once the peer drains it too, and not before.
-    assert!(!link_closed(&mesh, first));
-    old_tx.send(drain()).unwrap();
-    until("the first link closes", || link_closed(&mesh, first)).await;
     mesh.leave().await;
 }
 
@@ -620,19 +645,19 @@ async fn a_link_the_peer_drains_serves_no_more_and_closes_once_answered() {
             link.request(|id| invoke(id, me), None, deadline).await
         })
     };
-    until("the request is sent", || invoked(&old).is_some()).await;
+    on(&old, || invoked(&old).is_some()).await;
     old_tx.send(drain()).unwrap();
-    until("it drains the link too", || drains(&old)).await;
+    on(&old, || drains(&old)).await;
     assert_eq!(serving(&mesh, worker), None);
     assert!(mesh.held_link(worker).is_none());
     let deadline = mesh.driver.deadline(Duration::from_secs(30));
     let me = mesh.me;
     let refused = link.request(|id| invoke(id, me), None, deadline).await;
     assert!(refused.is_err(), "a draining link took a new request");
-    assert!(!link_closed(&mesh, first));
     old_tx.send(reply(invoked(&old).unwrap())).unwrap();
-    assert!(asking.await.unwrap().is_ok());
-    until("the link closes", || link_closed(&mesh, first)).await;
+    let answer = asking.await.unwrap().map(|(value, _)| value);
+    assert!(answer.is_ok(), "the request failed: {answer:?}");
+    closes(&old).await;
     mesh.leave().await;
 }
 
@@ -641,28 +666,89 @@ async fn a_link_the_peer_drains_serves_no_more_and_closes_once_answered() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_crosses_the_drain_is_answered() {
     let (mesh, mut jobs, peer, worker) = member();
-    let (first, old, old_tx) = served(&mesh, peer).await;
+    let (_, old, old_tx) = served(&mesh, peer).await;
     let _second = served(&mesh, peer).await;
     let _third = served(&mesh, peer).await;
-    until("the first link drains", || drains(&old)).await;
+    on(&old, || drains(&old)).await;
     // Sent before the peer reads that drain.
     old_tx
         .send(wire::encode(&invoke(9, worker)).unwrap())
         .unwrap();
     old_tx.send(drain()).unwrap();
-    let answer = loop {
-        match jobs.recv().await {
-            Some(Job::Invoke { reply, .. }) => break reply,
-            Some(_) => {}
-            None => panic!("the worker stopped"),
-        }
-    };
-    assert!(
-        !link_closed(&mesh, first),
-        "closed with a request unanswered"
-    );
+    let answer = job(&mut jobs).await;
     answer.send(Ok((Value::Null, vec![]))).unwrap();
-    until("the link closes", || link_closed(&mesh, first)).await;
-    assert!(replied(&old, 9), "the request was not answered");
+    let closed = closes(&old).await;
+    assert!(
+        reply_at(&old, 9).is_some_and(|at| at < closed),
+        "the link closed with the request unanswered"
+    );
+    mesh.leave().await;
+}
+
+/// A request is queued in one step with the check that the link does not
+/// drain: a drain that starts between the two goes out after the request,
+/// so that the peer's `drain` follows every request of the peer's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_checked_as_the_link_starts_to_drain_goes_before_its_drain() {
+    let (mesh, _jobs, peer, _) = member();
+    let (first, old, _old_tx) = served(&mesh, peer).await;
+    let link = mesh.links.lock().unwrap()[&first].clone();
+    let asking = {
+        let (mesh, link) = (mesh.clone(), link.clone());
+        tokio::spawn(async move {
+            let deadline = mesh.driver.deadline(Duration::from_secs(30));
+            let (me, runtime) = (mesh.me, tokio::runtime::Handle::current());
+            let frame = |id| {
+                // Checked: the link does not drain. It starts to now.
+                let (mesh, link) = (mesh.clone(), link.clone());
+                let draining = link.clone();
+                std::thread::spawn(move || {
+                    let _runtime = runtime.enter();
+                    mesh.drain(&link);
+                });
+                while !draining.drain.sent() {
+                    std::thread::yield_now();
+                }
+                invoke(id, me)
+            };
+            link.request(frame, None, deadline).await
+        })
+    };
+    on(&old, || drains(&old)).await;
+    let sent = old.sent.lock().unwrap().clone();
+    let at = |is: fn(&Frame) -> bool| sent.iter().position(is);
+    let request = at(|f| matches!(f, Frame::Invoke(_)));
+    let drain = at(|f| matches!(f, Frame::Drain(_)));
+    assert!(request < drain, "a request followed the drain: {sent:?}");
+    assert!(request.is_some(), "the request was not sent");
+    asking.abort();
+    mesh.leave().await;
+}
+
+/// A relayed link of a start that an open direct link serves takes the
+/// place, as the newest; the direct one is asked to echo at once, and once
+/// it answers, which shows it carries frames both ways, it takes the place
+/// back. The relayed link is then the replaced one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one() {
+    let (mesh, _jobs, peer, worker) = member();
+    let (direct, fed, tx) = served(&mesh, peer).await;
+    let hop = relay::Hop {
+        via: 7,
+        opened: true,
+    };
+    let (relayed_fed, relayed_tx) = link_via(&mesh, peer, hello_of(1), Some(hop));
+    round_trip(&relayed_fed, &relayed_tx, 5).await;
+    let relayed = serving(&mesh, worker).filter(|&id| id != direct);
+    assert!(relayed.is_some(), "the relayed link took no place");
+    let asked = asked(&fed);
+    assert_eq!(asked.len(), 1, "the direct link was not asked to echo");
+    tx.send(echo(Frame::Echoed, asked[0])).unwrap();
+    round_trip(&fed, &tx, 6).await;
+    assert_eq!(
+        serving(&mesh, worker),
+        Some(direct),
+        "the direct link did not take its place back"
+    );
     mesh.leave().await;
 }
