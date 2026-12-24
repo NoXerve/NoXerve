@@ -91,6 +91,16 @@ PLANTS |= {
             f"                if !{on('unlinked-past-the-round')} {{ self.direct.clear(); }}\n",
         )
     ],
+    "suspicion-forgets-a-dial": [
+        (
+            RUNTIME + "machines/links.rs",
+            "            Input::Suspected(id) => self.end_dial(id, out),",
+            f"            Input::Suspected(id) if {on('suspicion-forgets-a-dial')} => {{\n"
+            "                self.dialling.remove(&id);\n"
+            "            }\n"
+            "            Input::Suspected(id) => self.end_dial(id, out),",
+        )
+    ],
     "unlinked-past-news": [
         (
             RUNTIME + "machines/links.rs",

@@ -31,16 +31,17 @@
 //!   each of its voters, so that its frames take one hop and each voter
 //!   sees a path from it, as a handover to it needs (protocol section
 //!   9.8). The machine asks for a dial to each wanted member that no open
-//!   direct link serves and no dial is under way to, whether or not it is
+//!   direct link serves, no dial is under way to and that is not
 //!   unlinked: whoever waits for the member goes on through relays
-//!   meanwhile, and never waits for this dial. A dial ends on events only:
-//!   a link that opens or fails, membership suspecting the member, or its
-//!   verdict. One that failed is asked again at the next membership round,
-//!   not before. A direct link that closes is dialed again at once, once
-//!   in a round: if that link closes too, the member waits for the next
-//!   round, as after a failed dial. So a wanted member is dialed at most
-//!   twice in a round, however often its links open and close. A contender
-//!   wants at most as many as it has voters.
+//!   meanwhile, and never waits for this dial. Each dial has a number,
+//!   and only the outcome of the dial under way counts. A dial ends on
+//!   events only: a link that opens or fails, membership suspecting the
+//!   member, which stops the dial, or its verdict. One that ends without a
+//!   link unlinks the member, as any failed direct link, so it is dialed
+//!   again only from the next round or news of it. A direct link that
+//!   closes is dialed again at once. A wanted member is dialed at most
+//!   twice in a round, however often its links open and close. A
+//!   contender wants at most as many as it has voters.
 //!
 //! The rest of the link table moves here next (docs/architecture.md, "The
 //! deterministic core").
@@ -90,9 +91,9 @@ pub(crate) enum Input {
     /// The hold `name` wants direct links to these members now, and to no
     /// other.
     Want(String, BTreeSet<WorkerId>),
-    /// A dial this machine asked for ended: a direct link opened (`true`)
-    /// or none did.
-    Dialled(WorkerId, bool),
+    /// The dial this machine asked for with this number ended: a direct
+    /// link opened (`true`) or none did.
+    Dialled(WorkerId, u64, bool),
     /// A direct link to this member closed.
     DirectClosed(WorkerId),
     /// Membership suspects this member.
@@ -109,8 +110,10 @@ pub(crate) enum Output {
     /// Try a direct link to this member (`true`), or go through relays.
     Direct(WorkerId, bool),
     /// Dial this member, for a direct link that is wanted, and wait for
-    /// nothing.
-    Link(WorkerId),
+    /// nothing; the number names the dial.
+    Link(WorkerId, u64),
+    /// Stop the dial with this number to this member: it ended.
+    Stop(WorkerId, u64),
 }
 
 /// The `links` state machine. See the module documentation.
@@ -128,13 +131,12 @@ pub(crate) struct LinksMachine {
     wanted: BTreeMap<String, BTreeSet<WorkerId>>,
     /// The members an open direct link serves.
     direct_up: BTreeSet<WorkerId>,
-    /// The members a dial asked for is under way to.
-    dialling: BTreeSet<WorkerId>,
-    /// The members whose asked-for dial failed this round.
-    barred: BTreeSet<WorkerId>,
-    /// The members dialed again this round because their direct link
-    /// closed.
-    redialed: BTreeSet<WorkerId>,
+    /// The members a dial asked for is under way to, with its number.
+    dialling: BTreeMap<WorkerId, u64>,
+    /// Dials asked for so far, which numbers them.
+    dials: u64,
+    /// The members dialed this round, with how often.
+    tries: BTreeMap<WorkerId, u8>,
 }
 
 /// The relays marked for one member.
@@ -163,15 +165,28 @@ impl LinksMachine {
     }
 
     /// Asks for a dial to each wanted member that no open direct link
-    /// serves, no dial is under way to, and none failed to this round.
+    /// serves, no dial is under way to, that is not unlinked, and that was
+    /// dialed less than twice this round.
     fn link_wanted(&mut self, out: &mut Vec<Output>) {
         let wanted: BTreeSet<WorkerId> = self.wanted.values().flatten().copied().collect();
         for id in wanted {
-            let served = self.direct_up.contains(&id) || self.dialling.contains(&id);
-            if !served && !self.barred.contains(&id) {
-                self.dialling.insert(id);
-                out.push(Output::Link(id));
+            let served = self.direct_up.contains(&id) || self.dialling.contains_key(&id);
+            let tries = self.tries.entry(id).or_default();
+            if !served && !self.direct.contains(&id) && *tries < 2 {
+                *tries += 1;
+                self.dials += 1;
+                self.dialling.insert(id, self.dials);
+                out.push(Output::Link(id, self.dials));
             }
+        }
+    }
+
+    /// Ends the dial under way to `id`, if any, without a link: the member
+    /// is unlinked.
+    fn end_dial(&mut self, id: WorkerId, out: &mut Vec<Output>) {
+        if let Some(number) = self.dialling.remove(&id) {
+            self.direct.insert(id);
+            out.push(Output::Stop(id, number));
         }
     }
 
@@ -194,8 +209,7 @@ impl Machine for LinksMachine {
             Input::Round => {
                 self.failed.clear();
                 self.direct.clear();
-                self.barred.clear();
-                self.redialed.clear();
+                self.tries.clear();
                 self.link_wanted(out);
             }
             Input::News(id) => {
@@ -243,10 +257,11 @@ impl Machine for LinksMachine {
             }
             Input::Linked(id) => self.unmark(id),
             Input::Gone(id) => {
+                self.end_dial(id, out);
                 self.direct.remove(&id);
                 self.unmark(id);
                 self.direct_up.remove(&id);
-                self.dialling.remove(&id);
+                self.tries.remove(&id);
             }
             Input::Want(name, members) => {
                 match members.is_empty() {
@@ -255,25 +270,22 @@ impl Machine for LinksMachine {
                 };
                 self.link_wanted(out);
             }
-            Input::Dialled(id, true) => {
-                self.dialling.remove(&id);
-                self.direct_up.insert(id);
-            }
-            Input::Dialled(id, false) => {
-                if self.dialling.remove(&id) {
-                    self.barred.insert(id);
+            Input::Dialled(id, number, opened) => {
+                // Only the dial under way counts: one that ended before
+                // tells nothing new.
+                if self.dialling.get(&id) == Some(&number) {
+                    self.dialling.remove(&id);
+                    match opened {
+                        true => self.direct_up.insert(id),
+                        false => self.direct.insert(id),
+                    };
                 }
             }
             Input::DirectClosed(id) => {
                 self.direct_up.remove(&id);
-                if !self.redialed.insert(id) {
-                    self.barred.insert(id);
-                }
                 self.link_wanted(out);
             }
-            Input::Suspected(id) => {
-                self.dialling.remove(&id);
-            }
+            Input::Suspected(id) => self.end_dial(id, out),
         }
     }
 }
@@ -375,49 +387,71 @@ mod tests {
 
     /// A wanted member is dialed once, whatever the rounds, while the dial
     /// is under way or a direct link serves it; once more after a failure
-    /// only at the next round, and at once when its direct link closes,
-    /// once in a round.
+    /// only at the next round, and at once when its direct link closes;
+    /// twice in a round at most.
     #[test]
     fn a_voter_is_dialed_once_until_an_event_ends_the_dial() {
         let mut m = LinksMachine::default();
         let want = |ids: &[WorkerId]| Input::Want("lead".into(), ids.iter().copied().collect());
         assert_eq!(
             run(&mut m, [want(&[7, 8])])[0],
-            [Output::Link(7), Output::Link(8)]
+            [Output::Link(7, 1), Output::Link(8, 2)]
         );
-        // A member that is unlinked is dialed all the same.
+        // A member that is unlinked waits for the next round.
         m.step(Input::DirectFailed(9, true), &mut Vec::new());
-        assert_eq!(run(&mut m, [want(&[7, 8, 9])])[0], [Output::Link(9)]);
+        assert_eq!(run(&mut m, [want(&[7, 8, 9])])[0], []);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(9, 3)]);
         for _ in 0..3 {
             for out in run(&mut m, [Input::Round]) {
                 assert!(out.is_empty(), "a dial under way is asked for again");
             }
         }
-        m.step(Input::Dialled(7, true), &mut Vec::new());
+        m.step(Input::Dialled(7, 1, true), &mut Vec::new());
         m.step(Input::DirectFailed(8, false), &mut Vec::new());
-        assert_eq!(run(&mut m, [Input::Dialled(9, false)])[0], []);
-        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(9)]);
-        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], [Output::Link(7)]);
+        assert_eq!(run(&mut m, [Input::Dialled(9, 3, false)])[0], []);
+        assert_eq!(run(&mut m, [Input::DirectClosed(9)])[0], []);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(9, 4)]);
+        assert_eq!(
+            run(&mut m, [Input::DirectClosed(7)])[0],
+            [Output::Link(7, 5)]
+        );
         // A link that opens and closes again in the same round waits for
         // the next round: two dials in a round at most.
-        m.step(Input::Dialled(7, true), &mut Vec::new());
+        m.step(Input::Dialled(7, 5, true), &mut Vec::new());
+        assert_eq!(
+            run(&mut m, [Input::DirectClosed(7)])[0],
+            [Output::Link(7, 6)]
+        );
+        m.step(Input::Dialled(7, 6, true), &mut Vec::new());
         assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
-        m.step(Input::DirectFailed(7, false), &mut Vec::new());
-        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
-        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7)]);
-        m.step(Input::Dialled(7, true), &mut Vec::new());
-        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], [Output::Link(7)]);
-        // Suspicion ends a dial that hangs; the next round asks again.
-        m.step(Input::Suspected(7), &mut Vec::new());
-        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7)]);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 7)]);
         // A member no hold wants is not dialed.
         m.step(want(&[]), &mut Vec::new());
-        m.step(Input::Gone(7), &mut Vec::new());
         m.step(Input::Gone(9), &mut Vec::new());
+        m.step(Input::Dialled(7, 7, false), &mut Vec::new());
         assert_eq!(
             run(&mut m, [Input::Round, Input::DirectClosed(8)]),
             [[], []]
         );
+    }
+
+    /// Suspicion stops a dial under way, and the member is dialed once at
+    /// the next round: the outcome of the dial it stopped counts no more.
+    #[test]
+    fn suspicion_stops_a_dial_and_the_next_round_dials_once() {
+        let mut m = LinksMachine::default();
+        let want = Input::Want("lead".into(), [7].into());
+        assert_eq!(run(&mut m, [want])[0], [Output::Link(7, 1)]);
+        assert_eq!(run(&mut m, [Input::Suspected(7)])[0], [Output::Stop(7, 1)]);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 2)]);
+        // The stopped dial's outcome comes late: it ends nothing.
+        assert_eq!(run(&mut m, [Input::Dialled(7, 1, false)])[0], []);
+        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
+        // The dial under way ends, and its failure holds the member until
+        // the next round.
+        m.step(Input::Dialled(7, 2, false), &mut Vec::new());
+        assert_eq!(run(&mut m, [Input::DirectClosed(7)])[0], []);
+        assert_eq!(run(&mut m, [Input::Round])[0], [Output::Link(7, 3)]);
     }
 
     #[test]
@@ -430,7 +464,7 @@ mod tests {
                 let (w, v) = ((x >> 61) % 4, (x >> 58) % 4);
                 match (x >> 40) % 19 {
                     15 => Input::Want(format!("h{}", (x >> 30) % 2), [w, v].into()),
-                    16 => Input::Dialled(w, (x >> 30).is_multiple_of(2)),
+                    16 => Input::Dialled(w, (x >> 30) % 4, (x >> 32).is_multiple_of(2)),
                     17 => Input::DirectClosed(w),
                     18 => Input::Suspected(w),
                     11 => Input::NoPath {

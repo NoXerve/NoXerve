@@ -316,8 +316,8 @@ PLANTS = {
     "dials-no-voter": [
         (
             RUNTIME + "machines/links.rs",
-            "            if !served && !self.barred.contains(&id) {",
-            f"            if !served && !self.barred.contains(&id) && !{on('dials-no-voter')} {{",
+            "            if !served && !self.direct.contains(&id) && *tries < 2 {",
+            f"            if !served && !self.direct.contains(&id) && *tries < 2 && !{on('dials-no-voter')} {{",
         )
     ],
     "reads-its-own-via-from-membership": [

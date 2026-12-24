@@ -272,6 +272,9 @@ pub(crate) struct Mesh {
     /// the conformance test of the links machine (tests only).
     #[cfg(test)]
     pub(crate) hold_links: Mutex<Vec<HoldLinkSeen>>,
+    /// The dials under way for holds' voters, by the member, with the
+    /// number the `links` machine gave each.
+    voter_dials: Mutex<BTreeMap<WorkerId, (u64, crate::driver::Task)>>,
     /// The direct links that dials for holds' voters opened (tests only).
     #[cfg(test)]
     pub(crate) voter_links: AtomicU64,
@@ -390,6 +393,7 @@ impl Mesh {
             relays: relay::Relays::new(config.relay_limits),
             #[cfg(test)]
             hold_links: Mutex::default(),
+            voter_dials: Mutex::default(),
             #[cfg(test)]
             voter_links: AtomicU64::new(0),
         });
@@ -868,7 +872,7 @@ impl Mesh {
                 machines::Output::View(o) => view.push(o),
                 machines::Output::Leave(o) => leave.push(o),
                 machines::Output::Calls(o) => self.routed.tell(o),
-                machines::Output::Links(links::Output::Link(id)) => self.dial_direct(id),
+                machines::Output::Links(o) => self.dial_wanted(vec![o]),
                 _ => {}
             }
         }
@@ -1223,7 +1227,8 @@ impl Mesh {
                             #[cfg(test)]
                             self.relays.probes.doubted(id);
                             self.relays.doubts.doubted(id);
-                            self.step_links(links::Input::Suspected(id));
+                            let out = self.step_links(links::Input::Suspected(id));
+                            self.dial_wanted(out);
                         }
                         _ => {}
                     }
@@ -1237,7 +1242,8 @@ impl Mesh {
                 view::Output::Gone(id) => {
                     self.leaving.gone.notify_waiters();
                     self.relays.list(id, Vec::new());
-                    self.step_links(links::Input::Gone(id));
+                    let out = self.step_links(links::Input::Gone(id));
+                    self.dial_wanted(out);
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();
                     self.end_links_of(id);

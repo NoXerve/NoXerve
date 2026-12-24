@@ -588,6 +588,8 @@ CHECKS = {
     "relays::tests::a_member_that_accepted_no_link_lists_every_link_it_holds -- --exact",
     "unlinked-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
     "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
+    "suspicion-forgets-a-dial": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "machines::links::tests::suspicion_stops_a_dial_and_the_next_round_dials_once -- --exact",
     "unlinked-past-news": "! cargo test --release --locked -p noxerve-runtime --lib "
     "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
     "address-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
