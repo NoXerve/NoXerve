@@ -802,6 +802,8 @@ fn with_placement_no_first_set_a_voter_dropped_is_ever_certified() {
             assert_eq!(s.apart, Vec::<u64>::new(), "{what}");
             // Two sets of one need a newcomer that lost its state (the test
             // below), and are rare: one to three runs in 300 of each size.
+            // Only how many is bounded, not why each came: a bug that made
+            // as few would pass.
             let rare = if losses { 6 } else { 0 };
             assert!(s.of_one.len() <= rare, "{what}: sets of one {:?}", s.of_one);
             assert!(!losses || s.losses > 300, "{what}: {} losses", s.losses);
