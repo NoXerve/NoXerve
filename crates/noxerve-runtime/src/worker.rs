@@ -2048,6 +2048,7 @@ async fn run_native(
                 handles,
                 pedigree,
                 reply,
+                ..
             } => {
                 let f = worker
                     .inner

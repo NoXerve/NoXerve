@@ -26,6 +26,11 @@ pub const HOLDS_EXPORT: &str = "holds";
 /// service may import.
 pub const USER_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "hold", "log"];
 
+/// The platform interfaces of the user world behind the WIT feature
+/// `calls`: values as nodes, and calls from async exports. A service may
+/// import them; hosts that link them say so.
+pub const CALLS_IMPORTS: [&str; 2] = ["values", "call"];
+
 /// The platform interfaces that only the kernel world, `kernel-worker`,
 /// imports. A component imports them only if its manifest declares
 /// `mode = "kernel"`, and its host links them only if its host program
@@ -168,7 +173,7 @@ impl Interfaces {
                          `mode = \"kernel\"` in [service], which its host must also grant"
                     ));
                 }
-            } else if !USER_IMPORTS.contains(&name) {
+            } else if !USER_IMPORTS.contains(&name) && !CALLS_IMPORTS.contains(&name) {
                 problems.push(format!(
                     "imports `{i}`, which the platform's worlds do not offer"
                 ));

@@ -1628,6 +1628,7 @@ impl Mesh {
                 local: from.local,
                 caller: from.caller,
                 pedigree: from.pedigree,
+                deadline,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;

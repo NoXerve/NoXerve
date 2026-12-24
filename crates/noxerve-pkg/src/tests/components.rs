@@ -155,6 +155,31 @@ fn kernel_interfaces_match_the_wit() {
         "noxerve:platform/peer@0.1.0"
     ));
     assert!(!component::is_kernel_interface("example:x/dynamic@0.1.0"));
+
+    // With the feature `calls`, the user world imports its interfaces too.
+    let mut resolve = wit_parser::Resolve::default();
+    resolve.features.insert("calls".into());
+    let (pkg, _) = resolve
+        .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
+        .unwrap();
+    let w = resolve
+        .select_world(&[pkg], Some("service-worker"))
+        .unwrap();
+    let with_calls: std::collections::BTreeSet<String> = resolve.worlds[w]
+        .imports
+        .values()
+        .filter_map(|item| match item {
+            wit_parser::WorldItem::Interface { id, .. } => resolve.id_of(*id),
+            _ => None,
+        })
+        .map(|n| component::platform_interface(&n).unwrap().to_string())
+        .collect();
+    let added: std::collections::BTreeSet<String> = with_calls.difference(&user).cloned().collect();
+    let expected_calls: std::collections::BTreeSet<String> = component::CALLS_IMPORTS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(added, expected_calls);
 }
 
 #[test]

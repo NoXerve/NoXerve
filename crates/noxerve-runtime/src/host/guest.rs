@@ -38,7 +38,10 @@ impl WorkerState {
 
     /// Takes the callables a guest passed in. Each own callable that leaves
     /// the worker is counted from now on.
-    fn take_callables(&mut self, handles: Vec<Resource<Handle>>) -> wasmtime::Result<Vec<Handle>> {
+    pub(super) fn take_callables(
+        &mut self,
+        handles: Vec<Resource<Handle>>,
+    ) -> wasmtime::Result<Vec<Handle>> {
         handles
             .into_iter()
             .map(|h| Ok(self.table.delete(h)?.counted(self.mesh.counts())))
@@ -46,7 +49,10 @@ impl WorkerState {
     }
 
     /// Hands callables to the guest as new handles.
-    fn give_callables(&mut self, handles: Vec<Handle>) -> wasmtime::Result<Vec<Resource<Handle>>> {
+    pub(super) fn give_callables(
+        &mut self,
+        handles: Vec<Handle>,
+    ) -> wasmtime::Result<Vec<Resource<Handle>>> {
         handles
             .into_iter()
             .map(|h| Ok(self.table.push(h)?))

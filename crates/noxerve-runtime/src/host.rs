@@ -43,7 +43,9 @@ use noxerve_replication::effect::RequestId;
 
 pub use crate::callables::CallableRef;
 
+mod call;
 mod calls;
+mod elements;
 mod guest;
 mod holds;
 mod isolation;
@@ -70,12 +72,13 @@ mod bindings {
             "noxerve:platform/dynamic.session": super::kernel::SessionRef,
             "noxerve:platform/hold.token": super::holds::TokenRef,
             "noxerve:platform/hold.holding": super::holds::HoldingRef,
+            "noxerve:platform/call.gather": super::call::GatherRef,
         },
     });
 }
 
 use bindings::noxerve::platform::types::{Error as WitError, Payload as WitPayload};
-use bindings::noxerve::platform::{group, hold, log, peer, state, types};
+use bindings::noxerve::platform::{call as calling, group, hold, log, peer, state, types};
 
 pub use bindings::noxerve::platform::types::Error as CallError;
 
@@ -235,15 +238,23 @@ impl Host {
 
         let mut user = Linker::new(&engine);
         crate::spaces::wasi::add_to_linker(&mut user, WorkerState::spaces)?;
-        types::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        // The `calls` feature: the `values` and `call` interfaces.
+        let mut with_calls = types::LinkOptions::default();
+        with_calls.calls(true);
+        types::add_to_linker::<_, HasSelf<_>>(&mut user, &with_calls, |s| s)?;
         group::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         peer::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         state::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         hold::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         log::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        let mut calls = calling::LinkOptions::default();
+        calls.calls(true);
+        calling::add_to_linker::<_, HasSelf<_>>(&mut user, &calls, |s| s)?;
         let mut kernel = Linker::new(&engine);
         crate::spaces::wasi::add_to_linker(&mut kernel, WorkerState::spaces)?;
-        bindings::KernelWorker::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+        let mut kernel_calls = bindings::LinkOptions::default();
+        kernel_calls.calls(true);
+        bindings::KernelWorker::add_to_linker::<_, HasSelf<_>>(&mut kernel, &kernel_calls, |s| s)?;
 
         // Advance the epoch so running guests yield regularly.
         let ticking = Arc::new(AtomicBool::new(true));
@@ -275,6 +286,12 @@ impl Host {
     /// runs workers of another.
     pub(crate) fn claim(&self, service: &str) -> Result<(), HostError> {
         self.service.claim(service)
+    }
+
+    /// The user world's linker, for imports that only tests give.
+    #[cfg(test)]
+    pub(crate) fn user_linker(&mut self) -> &mut Linker<WorkerState> {
+        &mut self.user
     }
 
     /// Compiles a component (or loads it from the cache).
@@ -336,6 +353,9 @@ pub(crate) struct WorkerState {
     /// How many times the component sent each of its calls while running
     /// this one: a call sent again is its next attempt.
     attempts: BTreeMap<RequestId, u32>,
+    /// When the caller of the call the worker is running stops waiting:
+    /// the calls the component makes through `call` end by it.
+    deadline: Option<crate::driver::Deadline>,
 }
 
 /// A call's result as a NoxDataType value.
@@ -416,6 +436,7 @@ impl Hosted {
             caller: None,
             pedigree: None,
             attempts: BTreeMap::new(),
+            deadline: None,
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -538,12 +559,14 @@ impl Hosted {
                 sessions,
                 caller,
                 pedigree,
+                deadline,
                 reply,
                 ..
             } => {
                 let state = self.store.data_mut();
                 state.caller = caller;
                 state.pedigree = pedigree;
+                state.deadline = Some(deadline);
                 let answer = match self.call_with(&function, args, handles, sessions).await {
                     Ok(r) => Ok((r.value, r.callables)),
                     Err(e) => Err(e.failure()),
@@ -551,6 +574,7 @@ impl Hosted {
                 let state = self.store.data_mut();
                 state.caller = None;
                 state.pedigree = None;
+                state.deadline = None;
                 state.attempts.clear();
                 let _ = reply.send(answer);
             }
@@ -559,9 +583,12 @@ impl Hosted {
                 args,
                 handles,
                 pedigree,
+                deadline,
                 reply,
             } => {
-                self.store.data_mut().pedigree = Some(pedigree);
+                let state = self.store.data_mut();
+                state.pedigree = Some(pedigree);
+                state.deadline = Some(deadline);
                 let answer = match self.invoke_with(local_id, &args, handles).await {
                     Ok(Ok(r)) => Ok((r.value, r.callables)),
                     Ok(Err(e)) => Err(e.into()),
@@ -569,6 +596,7 @@ impl Hosted {
                 };
                 let state = self.store.data_mut();
                 state.pedigree = None;
+                state.deadline = None;
                 state.attempts.clear();
                 let _ = reply.send(answer);
             }

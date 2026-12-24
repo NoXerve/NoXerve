@@ -43,6 +43,10 @@ pub const CLOCK_STEP: Duration = Duration::from_millis(1);
 pub(super) fn config() -> Config {
     let mut config = Config::new();
     config.wasm_component_model(true);
+    // Async exports and imports: one instance runs several of its calls,
+    // each giving up the store while it waits.
+    config.wasm_component_model_async(true);
+    config.concurrency_support(true);
     config.epoch_interruption(true);
     config.signals_based_traps(true);
     config.memory_guard_size(32 << 20);

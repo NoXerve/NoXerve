@@ -207,6 +207,8 @@ pub(crate) enum Job {
         /// Its request id, root and mark: the calls it makes are its
         /// children.
         pedigree: Option<crate::pedigree::Pedigree>,
+        /// When its caller stops waiting: the calls it makes end by it.
+        deadline: crate::driver::Deadline,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },
@@ -221,6 +223,8 @@ pub(crate) enum Job {
         /// Its request id, root and mark: the calls the callable makes are
         /// its children.
         pedigree: Pedigree,
+        /// When its caller stops waiting: the calls it makes end by it.
+        deadline: crate::driver::Deadline,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },

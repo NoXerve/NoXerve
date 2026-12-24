@@ -67,6 +67,7 @@ impl Mesh {
                 args,
                 handles,
                 pedigree,
+                deadline,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;

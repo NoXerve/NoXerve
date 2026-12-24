@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::mesh::{Events, MeshConfig};
+
+mod calls;
 use noxerve_net::PeerKey;
 use noxerve_pkg::Law;
 use wasmtime::component::Val;
@@ -30,6 +32,7 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         caller: None,
         pedigree: None,
         attempts: BTreeMap::new(),
+        deadline: None,
     }
 }
 
@@ -872,6 +875,8 @@ fn the_user_world_names_no_worker() {
     }
 
     let mut resolve = Resolve::default();
+    // The interfaces behind features are the user world's too.
+    resolve.all_features = true;
     let (pkg, _) = resolve
         .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
         .unwrap();

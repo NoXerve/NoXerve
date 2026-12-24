@@ -1,0 +1,61 @@
+package test:calls@0.1.0;
+
+/// What the tests give the guest.
+interface park {
+    /// Waits until the test releases `tag`, and gives what it released
+    /// it with.
+    park: async func(tag: string) -> string;
+    /// Tells the test that `what` ran.
+    note: func(what: string);
+}
+
+/// The functions the tests call, and that call each other. A function
+/// that calls another gives the elements of its answer as text, or its
+/// failure as `err`.
+interface probe {
+    record item {
+        name: string,
+        tags: list<string>,
+        n: s64,
+        ratio: f64,
+        data: list<u8>,
+        maybe: option<u32>,
+    }
+
+    /// Law: read-only. Gives `x` back.
+    echo: async func(x: item) -> item;
+    /// Law: read-only. `echo(x)`, routed by `key` or by load.
+    relay: async func(key: option<list<u8>>, x: item) -> result<list<string>, string>;
+    /// Law: read-only. This worker's id and `x`.
+    whoami: async func(x: string) -> string;
+    /// Law: read-only. Waits until the test releases `tag`, and gives this
+    /// worker's id and what it was released with.
+    wait: async func(tag: string) -> string;
+    /// Law: read-only. `wait(tag)` on the worker for `key`.
+    ask: async func(key: list<u8>, tag: string) -> result<list<string>, string>;
+    /// Law: read-only. `ask(back, tag)` on the worker for `key`: a chain
+    /// that comes back to the worker for `back`.
+    bounce: async func(key: list<u8>, back: list<u8>, tag: string) -> result<list<string>, string>;
+    /// Law: read-only. `whoami(x)` on every worker, through a gather.
+    every: async func(x: string) -> result<list<string>, string>;
+    /// Law: read-only. `wait` for each tag, by load, through one gather:
+    /// the first answer, after which the gather is dropped.
+    first: async func(tags: list<string>) -> result<list<string>, string>;
+    /// Law: read-only. `fail` and a `wait` for each tag through one gather:
+    /// the first failure, after which the gather is dropped.
+    failfast: async func(tags: list<string>) -> result<list<string>, string>;
+    /// Law: read-only. Fails.
+    fail: async func() -> result<string, string>;
+    /// Law: once, with the effect key `order`. Notes `charge:<order>`.
+    charge: async func(order: string) -> string;
+    /// Law: idempotent. `charge(order)` twice, as a retried caller would.
+    restock: async func(order: string) -> result<list<string>, string>;
+    /// Law: once. `wait(tag)`, run once.
+    hold: async func(tag: string) -> string;
+}
+
+world guest {
+    include noxerve:platform/service-worker@0.1.0;
+    import park;
+    export probe;
+}
