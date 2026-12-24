@@ -104,7 +104,7 @@ const PROMISES: &[Promise] = &[
     ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", None),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
-    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
+    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(DRAWN)),
     (CRASH, "asked until known/frames", AtMostUpTo(until_known(3), 4), UNTIL, None),
     (CRASH, "asked until known/frames", AtMostFrom(until_known(5), 5), UNTIL, None),
     (CRASH, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
