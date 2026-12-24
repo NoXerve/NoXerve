@@ -32,10 +32,8 @@
 //! **Catching up.** Given [`Input::CatchUp`], the machine asks the members
 //! its join answer listed for their pins, then every worker that enters its
 //! view, and every worker in the view of one that answered, again every
-//! [`RESEND_TICKS`] ticks of the pacer, until each has answered. That
-//! resend is to go (roadmap, hardening): one that answered in part is to answer again
-//! once its answer is complete, and the asker to ask again only when a link
-//! to one it waits for opens. One question covers every object. A worker
+//! [`RESEND_TICKS`] ticks of the pacer, until each has answered (a resend
+//! that is to go: roadmap, hardening). One question covers every object. A worker
 //! that is asked adds the asker to its universe before it reads its pins,
 //! and answers with the pins it holds, its universe and its view. The
 //! answer is complete only once the worker's own first view is complete,
@@ -106,7 +104,8 @@
 //! Two workers that lost their state and ask each other would wait for
 //! each other for ever. The answer of a worker that lost its state, and
 //! has not caught up, says so. For another that did too it counts as that
-//! of a worker that is down: it goes on, and asks again.
+//! of a worker that is down, and what it names is not taken: it stays not
+//! heard (docs/protocol.md, unheard workers). It goes on, and asks again.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

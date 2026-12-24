@@ -855,3 +855,86 @@ fn first_sets_in_use_count_each_member_once() {
     let grown = Pins::firsts_in_use(pinned, [three.to_vec()], [vec![4]]);
     assert_eq!(grown, [three], "a first set that grew is in use no more");
 }
+
+/// A catch-up after a loss of state waits for a worker it asked that
+/// membership declared dead, which may come back with its state: it leaves
+/// the view and its links close, and the catch-up still waits. It waits
+/// no more once that worker answers that it lost its state too.
+#[test]
+fn a_catch_up_waits_for_a_worker_declared_dead_until_it_says_its_state_is_lost() {
+    let seen = [1, 2];
+    let mut m = Pins::new(1, 7);
+    m.restore([2], true);
+    let mut out = Vec::new();
+    m.step(catch_up(vec![2], true), &mut out);
+    m.step(Input::View(vec![1, 2]), &mut out);
+    m.step(Input::Complete, &mut out);
+    // Declared dead: out of the view, its links closed.
+    m.step(Input::View(vec![1]), &mut out);
+    m.step(Input::Gone(2), &mut out);
+    let learned = |out: &[Output]| out.iter().any(|o| matches!(o, Output::Learned(_)));
+    assert!(!learned(&out), "{out:?}");
+    assert!(m.is_catching_up());
+    out.clear();
+    m.step(lost_too(2, &seen), &mut out);
+    assert!(learned(&out), "{out:?}");
+    // It has not heard worker 2, and asks it again once it caught up.
+    assert_eq!(m.unheard(), [2]);
+}
+
+/// A worker that lost its state and has not caught up may hold a replica
+/// that it recovered since, and that a later write quorum counted. A
+/// catch-up that hears from it does not take what it names: its answer is
+/// not complete. It keeps it as not heard instead, so it withholds every
+/// first set of which those not heard, with itself, may be a quorum, and
+/// takes the key's pin once that worker answers in full.
+#[test]
+fn a_catch_up_withholds_the_keys_of_a_worker_that_lost_its_state_too() {
+    let seen = [1, 2, 3, 4];
+    // Worker 4 is down, so the view holds three.
+    let viewed = |mut input: Input| {
+        if let Input::Listed { knows, .. } = &mut input {
+            knows.view = digest([1, 2, 3]);
+        }
+        input
+    };
+    let set = vec![1, 2, 4];
+    let mut m = Pins::new(1, 7);
+    m.restore([2, 3, 4], true);
+    let mut out = Vec::new();
+    m.step(catch_up(vec![2, 3], true), &mut out);
+    m.step(Input::View(vec![1, 2, 3]), &mut out);
+    m.step(Input::Complete, &mut out);
+    // Worker 2 names key k, on a set with this worker and worker 4, but
+    // it lost its state too and has not caught up; worker 3 names nothing.
+    let mut lost = viewed(named(2, &seen, vec![(at_key(b"k"), first(set.clone()))]));
+    if let Input::Listed {
+        complete, lost: l, ..
+    } = &mut lost
+    {
+        (*complete, *l) = (false, true);
+    }
+    m.step(lost, &mut out);
+    m.step(viewed(answer(3, &seen, true)), &mut out);
+    let learned = out.iter().find_map(|o| match o {
+        Output::Learned(learned) => Some(learned.clone()),
+        _ => None,
+    });
+    assert_eq!(learned, Some(BTreeMap::new()), "{out:?}");
+    m.step(Input::Stored, &mut out);
+    assert_eq!(m.unheard(), [2, 4]);
+    assert!(m.withholds(&set), "the key's set is withheld");
+    // Caught up itself, worker 2 answers in full: its pin is taken.
+    out.clear();
+    m.step(
+        viewed(named(2, &seen, vec![(at_key(b"k"), first(set.clone()))])),
+        &mut out,
+    );
+    let told = out.iter().any(|o| match o {
+        Output::Told { from: 2, pins } => pins.contains_key(&at_key(b"k")),
+        _ => false,
+    });
+    assert!(told, "{out:?}");
+    m.step(Input::Took(2), &mut out);
+    assert_eq!(m.unheard(), [4]);
+}
