@@ -630,6 +630,7 @@ mod tests {
                 lineage: lineage.clone(),
                 adopted: true,
                 promised: TAG,
+                finished: TAG,
             }),
             reply(RegisterAnswer::Promise {
                 tag: TAG,

@@ -58,7 +58,7 @@ const SAFETY: [&str; 4] = [
     "the history is linearizable",
     "no replica's promise goes down",
     "a replica without its state answers nothing",
-    "no operation leaves a ballot unstored",
+    "no yielder waits on a round that ended",
 ];
 
 fn failures(m: &RegisterModel, c: &impl Checker<RegisterModel>) {

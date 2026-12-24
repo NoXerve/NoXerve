@@ -136,12 +136,13 @@ PLANTS = {
             "            op: self.id.op,\n        }\n    }\n\n    /// Starts a round",
         )
     ],
-    "finishes-without-storing": [
+    "finishes-without-notice": [
         (
             REGISTER,
-            "        let out = self.write_back();\n        self.finish();\n        out\n",
-            "        let out = self.write_back();\n        self.finish();\n"
-            f"        if {on('finishes-without-storing')} {{ Vec::new() }} else {{ out }}\n",
+            "        self.finish();\n        self.notice()\n    }\n\n",
+            "        self.finish();\n"
+            f"        if {on('finishes-without-notice')} {{ Vec::new() }} else {{ self.notice() }}\n"
+            "    }\n\n",
         )
     ],
     "reply-to-earlier-start": [
@@ -803,8 +804,8 @@ TESTS = {
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "tag-without-incarnation": "register::tests::a_restarted_writer_never_reuses_a_tag",
     "reply-to-earlier-start": "register::tests::a_reply_to_an_earlier_incarnation_is_ignored",
-    "finishes-without-storing": "register::tests::"
-    "a_compare_and_set_that_mismatches_a_chosen_value_stores_it_under_its_ballot",
+    "finishes-without-notice": "register::tests::"
+    "a_compare_and_set_that_mismatches_a_chosen_value_tells_the_replicas_its_round_is_over",
     "ignores-claims": "epoch::tests::the_operation_that_contends_for_longer_goes_first",
     "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",

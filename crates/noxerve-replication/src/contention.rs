@@ -9,9 +9,12 @@
 //! operation rejected for the ballot of a proposer ranked above it **waits**
 //! for that round's outcome instead of bidding again. It queries the
 //! replicas once per round of the caller's loop until a read quorum shows
-//! the round's value stored or the ballot passed, and goes on after at most
-//! [`PATIENCE`] such polls in any case, so a proposer that stopped holds
-//! nobody up for good. The highest-ranked proposer never waits, so one of
+//! the round's value stored, the round said to be over, or the ballot
+//! passed, and goes on after at most [`PATIENCE`] such polls in any case,
+//! so a proposer that stopped holds nobody up for good. A round that ends
+//! without storing under its ballot tells the replicas so in a notice they
+//! keep in memory only; bidding after one is safe whether or not it is
+//! true, so a notice lost costs only the wait. The highest-ranked proposer never waits, so one of
 //! any set of contenders completes.
 //!
 //! Contention ends by rank, by counts of polls and by the replicas'
@@ -91,7 +94,8 @@ impl<B: Ord + Copy> Wait<B> {
     }
 
     /// A read quorum answered the current poll: `stored` is the largest
-    /// ballot under which a value was stored among the answers, `promised`
+    /// ballot under which a value was stored, or that a replica was told is
+    /// over, among the answers, `promised`
     /// the largest promise, and `yields` says whether the operation yields
     /// to a round under a ballot. The round stored its value, or a newer
     /// round passed it whose proposer does not go first: bid. A newer round

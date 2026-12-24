@@ -26,7 +26,7 @@ fn tag(sequence: u64, writer: WorkerId) -> Tag {
 
 /// The answer of `r` to `request`, sent with no replica set.
 fn ask(r: &mut RegisterReplica<u32>, request: Request<u32>) -> Answer<u32> {
-    r.handle(99, &[], request).answer
+    r.handle(99, &[], request).expect("an answer").answer
 }
 
 fn store(r: &mut RegisterReplica<u32>, tag: Tag, value: u32) {
@@ -48,8 +48,9 @@ fn run(op: &mut Operation<u32>, mut out: Outgoing<u32>, rs: &mut Replicas) {
     while !out.is_empty() {
         let mut next = Vec::new();
         for (to, req) in out {
-            if let Some((_, r, true)) = rs.iter_mut().find(|(id, _, _)| *id == to) {
-                let reply = r.handle(99, &[], req);
+            if let Some((_, r, true)) = rs.iter_mut().find(|(id, _, _)| *id == to)
+                && let Some(reply) = r.handle(99, &[], req)
+            {
                 next.extend(op.handle(to, reply));
             }
         }
@@ -67,8 +68,9 @@ fn send(
 ) -> Outgoing<u32> {
     let mut next = Vec::new();
     for (r, req) in out.iter().filter(|(r, _)| to.contains(r)) {
-        let reply = rs[*r as usize - 1].1.handle(99, &[], req.clone());
-        next.extend(op.handle(*r, reply));
+        if let Some(reply) = rs[*r as usize - 1].1.handle(99, &[], req.clone()) {
+            next.extend(op.handle(*r, reply));
+        }
     }
     next
 }
@@ -322,7 +324,7 @@ fn a_reply_to_an_earlier_incarnation_is_ignored() {
     // before the reply arrives.
     let (mut w, out) = RegisterClient::new(10, 0xa, config.clone(), 1).write(5);
     let stores = send(&mut w, &mut rs, &out, &[1, 2, 3]);
-    let late = rs[0].1.handle(99, &[], stores[0].1.clone());
+    let late = rs[0].1.handle(99, &[], stores[0].1.clone()).unwrap();
     assert_eq!(late.answer, Answer::Stored);
     // Its first operation after the restart reaches its store phase and
     // takes the late reply as nothing; it needs a majority of its own.
@@ -613,7 +615,9 @@ impl Schedule {
                 .position(|(_, _, r)| matches!(r, Request::Prepare { .. }))
                 .unwrap_or(0);
             let (i, to, request) = self.pending.remove(at).unwrap();
-            let reply = rs[to as usize - 1].1.handle(99, &[], request);
+            let Some(reply) = rs[to as usize - 1].1.handle(99, &[], request) else {
+                continue;
+            };
             let out = self.ops[i].handle(to, reply);
             self.pending
                 .extend(out.into_iter().map(|(to, r)| (i, to, r)));
@@ -700,11 +704,11 @@ fn a_waiting_operation_goes_on_when_the_other_round_stalls() {
 }
 
 /// A compare-and-set that holds promises for its ballot and finds a chosen
-/// value it did not expect mismatches at once, and stores that value under
-/// the ballot all the same: an operation that yielded to the ballot sees it
-/// stored on its first poll, and asks again no later.
+/// value it did not expect mismatches at once, stores nothing, and tells
+/// the replicas its round is over: an operation that yielded to the ballot
+/// sees that on its first poll, and asks again no later.
 #[test]
-fn a_compare_and_set_that_mismatches_a_chosen_value_stores_it_under_its_ballot() {
+fn a_compare_and_set_that_mismatches_a_chosen_value_tells_the_replicas_its_round_is_over() {
     let mut rs = replicas(&[true, true, true]);
     let (mut w, out) = RegisterClient::new(5, 1, config(), 1).write(1);
     run(&mut w, out, &mut rs);
@@ -729,6 +733,13 @@ fn a_compare_and_set_that_mismatches_a_chosen_value_stores_it_under_its_ballot()
         value: Some(1),
     };
     assert_eq!(a.outcome(), Some(&found));
+    // It stores nothing, and tells the replicas its round is over.
+    assert_eq!(store_a.len(), 3);
+    assert!(
+        store_a
+            .iter()
+            .all(|(_, r)| matches!(r, Request::Finished { .. }))
+    );
     drive(&mut a, &mut rs, store_a, &[1, 2, 3]);
     let mut asks = 0;
     while b.outcome().is_none() {
@@ -756,7 +767,7 @@ fn a_replica_pinned_to_a_set_refuses_another() {
         epoch: 1,
     };
     assert!(matches!(
-        r.handle(10, &[1, 2, 3], query.clone()).answer,
+        r.handle(10, &[1, 2, 3], query.clone()).unwrap().answer,
         Answer::Query { .. }
     ));
     assert_eq!(r.set(), &[1, 2, 3]);
@@ -772,7 +783,7 @@ fn a_replica_pinned_to_a_set_refuses_another() {
             lineage: Vec::new(),
         },
     );
-    assert_eq!(reply.answer, Answer::Pinned { set: vec![1, 2, 3] });
+    assert_eq!(reply.unwrap().answer, Answer::Pinned { set: vec![1, 2, 3] });
     assert_eq!(r.durable(), &before);
 }
 
@@ -790,8 +801,9 @@ fn a_minority_view_cannot_swap() {
             while !out.is_empty() {
                 let mut next = Vec::new();
                 for (r, req) in out.into_iter().filter(|(r, _)| to.contains(r)) {
-                    let reply = rs[r as usize - 1].1.handle(99, &set, req);
-                    next.extend(op.handle(r, reply));
+                    if let Some(reply) = rs[r as usize - 1].1.handle(99, &set, req) {
+                        next.extend(op.handle(r, reply));
+                    }
                 }
                 out = next;
             }
@@ -822,7 +834,7 @@ fn recover(rs: &mut Replicas, i: WorkerId, incarnation: Incarnation, from: &[Wor
     rs[i as usize - 1].1 = RegisterReplica::recovering(incarnation);
     let (mut rec, out) = Recovery::<u32>::start(i, incarnation, config(), 1);
     for (to, req) in out.into_iter().filter(|(to, _)| from.contains(to)) {
-        let reply = rs[to as usize - 1].1.handle(i, &[], req);
+        let reply = rs[to as usize - 1].1.handle(i, &[], req).unwrap();
         rec.handle(to, reply);
     }
     let found = rec.done().expect("recovered").clone();
@@ -960,7 +972,7 @@ fn an_answer_lost_in_a_recovery_does_not_count() {
     recover(&mut rs, 1, 2, &[2, 3]);
     assert_eq!(rs[0].1.value(), None);
     let (_, s2) = stores.iter().find(|(to, _)| *to == 2).unwrap();
-    let ack2 = rs[1].1.handle(99, &[], s2.clone());
+    let ack2 = rs[1].1.handle(99, &[], s2.clone()).unwrap();
     assert_eq!(ack2.recovered, vec![(1, 2)]);
     assert!(w.handle(2, ack2).is_empty());
     assert_eq!(w.outcome(), None, "replica 1's lost answer must not count");

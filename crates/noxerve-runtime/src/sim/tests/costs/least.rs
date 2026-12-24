@@ -29,8 +29,10 @@ pub(super) fn least(cost: &str, members: u64) -> Option<Value> {
         // The call, and a majority each for its claim, before it runs, and
         // for its outcome.
         "call, with an effect key" => (2.0 + 2.0 * majority, Some(6)),
-        // Promises tell the value found.
-        "register, read" | LOSING_SWAP => (majority, Some(2)),
+        "register, read" => (majority, Some(2)),
+        // Promises tell the value found, and the other replicas are told
+        // that the round is over.
+        LOSING_SWAP => (majority + others, Some(2)),
         // One round trip learns the newest tag, the other stores.
         "register, write" | "register, first write of a key" | "register, compare-and-set" => {
             (2.0 * majority, Some(4))

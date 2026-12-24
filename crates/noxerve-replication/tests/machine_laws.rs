@@ -78,6 +78,7 @@ fn register_request() -> impl Strategy<Value = ReplicaInput<Request<u8>>> {
                 epoch,
                 ballot
             }),
+            (id.clone(), tag()).prop_map(|(id, ballot)| Request::Finished { id, ballot }),
             (id, 0u64..3, tag(), proptest::option::of(any::<u8>()), tag()).prop_map(
                 |(id, epoch, tag, value, origin)| Request::Store {
                     id,

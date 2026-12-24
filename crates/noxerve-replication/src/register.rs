@@ -122,7 +122,10 @@
 //!   make it take effect twice.
 //!
 //! A round decides afresh each time: a value it stored again on a minority
-//! may be overtaken by a round that never saw it.
+//! may be overtaken by a round that never saw it. A round that ends without
+//! storing under its ballot, because a write quorum held the value found or
+//! in a conflict, sends the replicas [`Request::Finished`], so that an
+//! operation waiting for it goes on (see [`crate::contention`]).
 //!
 //! # Replicas that lose their state
 //!
@@ -231,6 +234,15 @@ pub enum Request<V> {
         /// values it descends from, newest first.
         lineage: Vec<Tag>,
     },
+    /// "The round of `ballot` is over." A notice, not answered: the
+    /// replica keeps the largest such ballot in memory only, and an
+    /// operation that waits for that round bids at its next poll.
+    Finished {
+        /// The request of the operation that ran the round.
+        id: RequestId,
+        /// The round's ballot.
+        ballot: Tag,
+    },
 }
 
 impl<V> Request<V> {
@@ -240,7 +252,8 @@ impl<V> Request<V> {
             Request::Query { id, .. }
             | Request::Recover { id }
             | Request::Prepare { id, .. }
-            | Request::Store { id, .. } => *id,
+            | Request::Store { id, .. }
+            | Request::Finished { id, .. } => *id,
         }
     }
 }
@@ -260,6 +273,9 @@ pub enum Answer<V> {
         adopted: bool,
         /// The largest ballot the replica promised.
         promised: Tag,
+        /// The largest ballot it was told is over ([`Request::Finished`]);
+        /// kept in memory only.
+        finished: Tag,
     },
     /// The answer to [`Request::Prepare`]: the replica promised the ballot.
     Promise {
@@ -389,6 +405,8 @@ pub struct RegisterReplica<V> {
     incarnation: Incarnation,
     durable: RegisterDurable<V>,
     recovering: bool,
+    /// The largest ballot it was told is over: not stored.
+    finished: Tag,
 }
 
 impl<V: Clone> Default for RegisterReplica<V> {
@@ -404,6 +422,7 @@ impl<V: Clone> RegisterReplica<V> {
             incarnation,
             durable: RegisterDurable::default(),
             recovering: false,
+            finished: Tag::default(),
         }
     }
 
@@ -413,6 +432,7 @@ impl<V: Clone> RegisterReplica<V> {
             incarnation,
             durable,
             recovering: false,
+            finished: Tag::default(),
         }
     }
 
@@ -424,6 +444,7 @@ impl<V: Clone> RegisterReplica<V> {
             incarnation,
             durable: RegisterDurable::default(),
             recovering: true,
+            finished: Tag::default(),
         }
     }
 
@@ -440,6 +461,11 @@ impl<V: Clone> RegisterReplica<V> {
     /// The largest epoch seen.
     pub fn epoch(&self) -> u64 {
         self.durable.epoch
+    }
+
+    /// The largest ballot it was told is over.
+    pub fn finished(&self) -> Tag {
+        self.finished
     }
 
     /// The tag held.
@@ -478,24 +504,34 @@ impl<V: Clone> RegisterReplica<V> {
     }
 
     /// Handles a request from worker `from`, sent for the replica set `set`
-    /// (sorted; empty to claim none), and returns the reply. If
-    /// [`durable`](Self::durable) changed, store it before sending the
-    /// reply.
-    pub fn handle(&mut self, from: WorkerId, set: &[WorkerId], request: Request<V>) -> Reply<V> {
+    /// (sorted; empty to claim none), and returns the reply, or `None` for
+    /// a notice. If [`durable`](Self::durable) changed, store it before
+    /// sending the reply.
+    pub fn handle(
+        &mut self,
+        from: WorkerId,
+        set: &[WorkerId],
+        request: Request<V>,
+    ) -> Option<Reply<V>> {
+        if let Request::Finished { ballot, .. } = request {
+            self.finished = self.finished.max(ballot);
+            return None;
+        }
         let id = request.id();
         let answer = self.answer(from, set, request);
-        Reply {
+        Some(Reply {
             id,
             incarnation: self.incarnation,
             recovered: self.durable.recovered.clone(),
             answer,
-        }
+        })
     }
 
     fn answer(&mut self, from: WorkerId, set: &[WorkerId], request: Request<V>) -> Answer<V> {
         if self.recovering {
             return Answer::Recovering;
         }
+        let finished = self.finished;
         let d = &mut self.durable;
         if !set.is_empty() {
             if d.set.is_empty() {
@@ -510,6 +546,7 @@ impl<V: Clone> RegisterReplica<V> {
             lineage: d.lineage.clone(),
             adopted: d.adopted,
             promised: d.promised,
+            finished,
         };
         let epoch = match &request {
             Request::Recover { id } => {
@@ -519,13 +556,14 @@ impl<V: Clone> RegisterReplica<V> {
             Request::Query { epoch, .. }
             | Request::Prepare { epoch, .. }
             | Request::Store { epoch, .. } => *epoch,
+            Request::Finished { .. } => unreachable!("a notice is not answered"),
         };
         if epoch < d.epoch {
             return Answer::Fenced { epoch: d.epoch };
         }
         d.epoch = epoch;
         match request {
-            Request::Recover { .. } | Request::Query { .. } => query(d),
+            Request::Recover { .. } | Request::Query { .. } | Request::Finished { .. } => query(d),
             // An equal ballot is the same operation's (a tag names one
             // operation): a resent or duplicated prepare is promised again.
             Request::Prepare { ballot, .. } if ballot > d.tag && ballot >= d.promised => {
@@ -1012,6 +1050,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised,
+                    finished,
                 },
             ) => {
                 self.above = self.above.max(tag).max(promised);
@@ -1022,6 +1061,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised,
+                    finished,
                 };
                 self.answers.current.insert(from, seen);
                 if self.answers.current.len() < quorum.read() {
@@ -1050,6 +1090,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised: Tag::default(),
+                    finished: Tag::default(),
                 };
                 self.answers.current.insert(from, seen);
                 if self.answers.current.len() < quorum.read() {
@@ -1101,10 +1142,12 @@ impl<V: Clone + PartialEq> Operation<V> {
             return self.prepare();
         };
         let (tag, _, _) = self.answers.found();
+        let over = tag.max(self.answers.finished());
         let promised = self.answers.promised();
-        match w.polled(tag, promised, |b| self.yields_to(b)) {
-            // The round stored its value, or a round of a proposer that
-            // does not go first passed it: go on, and find the value.
+        match w.polled(over, promised, |b| self.yields_to(b)) {
+            // The round stored its value or said it is over, or a round of
+            // a proposer that does not go first passed it: go on, and find
+            // the value.
             Next::Bid => self.prepare(),
             _ => {
                 self.waiting = Some(w);
@@ -1159,12 +1202,9 @@ impl<V: Clone + PartialEq> Operation<V> {
                 }
             }
             _ => {
-                // The value found goes under the ballot all the same,
-                // unawaited, as in [`Operation::chosen`].
-                let out = self.write_back();
                 self.phase = Phase::Done;
                 self.outcome = Some(Outcome::Conflict);
-                out
+                self.notice()
             }
         }
     }
@@ -1221,13 +1261,20 @@ impl<V: Clone + PartialEq> Operation<V> {
         self.enter(Phase::Store)
     }
 
-    /// Ends with the value found, which a write quorum holds, and stores it
-    /// under the ballot all the same, without waiting: an operation that
-    /// yielded to the ballot goes on once it sees it stored.
+    /// Ends with the value found, which a write quorum holds.
     fn chosen(&mut self) -> Outgoing<V> {
-        let out = self.write_back();
         self.finish();
-        out
+        self.notice()
+    }
+
+    /// Tells the replicas that the round is over, which it ended without
+    /// storing under its ballot: an operation that yielded to the ballot
+    /// bids at its next poll instead of waiting out its patience. Nothing
+    /// is stored for it; a notice lost leaves the waiter to its patience.
+    fn notice(&self) -> Outgoing<V> {
+        let (id, ballot) = (self.id, self.ballot);
+        let notice = |&r| (r, Request::Finished { id, ballot });
+        self.config.replicas.iter().map(notice).collect()
     }
 
     /// Stores the operation's own value under the ballot.
@@ -1444,6 +1491,7 @@ impl<V: Clone> Recovery<V> {
                 lineage,
                 adopted,
                 promised,
+                ..
             } => {
                 self.answered.insert(from, reply.incarnation);
                 self.found.join(&RegisterDurable {

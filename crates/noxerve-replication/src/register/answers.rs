@@ -17,6 +17,7 @@ pub(super) struct Seen<V> {
     pub(super) lineage: Vec<Tag>,
     pub(super) adopted: bool,
     pub(super) promised: Tag,
+    pub(super) finished: Tag,
 }
 
 impl<V> Seen<V> {
@@ -28,6 +29,7 @@ impl<V> Seen<V> {
             lineage: Vec::new(),
             adopted: false,
             promised: Tag::default(),
+            finished: Tag::default(),
         }
     }
 }
@@ -69,6 +71,15 @@ impl<V: Clone> Answers<V> {
             .values()
             .filter(|s| s.tag == tag && !s.adopted)
             .count()
+    }
+
+    /// The largest ballot reported over.
+    pub(super) fn finished(&self) -> Tag {
+        self.current
+            .values()
+            .map(|s| s.finished)
+            .max()
+            .unwrap_or_default()
     }
 
     /// The largest promise reported.

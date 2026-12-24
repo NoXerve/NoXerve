@@ -66,9 +66,9 @@
 //! - always: a replica that lost its state answers only `Recovering` until
 //!   it recovered;
 //! - always: an operation that ran a round of Paxos ends with its ballot
-//!   stored on a replica, or a store under it on its way: an operation that
-//!   yielded to the ballot sees the round over when it polls, and waits for
-//!   no round that nobody will store;
+//!   stored on a replica or said to be over there, or with a store or a
+//!   notice under it on its way: no operation that yielded to the ballot
+//!   waits on the round once it ended, unless its notice was lost;
 //! - sometimes: every operation completes, a compare-and-set swaps, one
 //!   mismatches, and a recovery completes (the model is not vacuous).
 
@@ -264,8 +264,8 @@ pub struct World {
     unlinearizable: bool,
     regressed: bool,
     answered_while_recovering: bool,
-    /// An operation ended with its ballot stored on no replica, and no
-    /// store under it on its way.
+    /// An operation ended with its ballot stored or said to be over on no
+    /// replica, and no store or notice under it on its way.
     abandoned: bool,
     recovered: bool,
 }
@@ -464,6 +464,8 @@ impl RegisterModel {
         if node.replica.promised() < before {
             w.regressed = true;
         }
+        // A notice is not answered.
+        let Some(reply) = reply else { return };
         if recovering && reply.answer != Answer::Recovering {
             w.answered_while_recovering = true;
         }
@@ -482,7 +484,8 @@ impl RegisterModel {
                 }
                 Some(Outcome::Pinned { set }) => Self::repin(w, c, set),
                 Some(outcome) => {
-                    // A round that ends may still store under its ballot.
+                    // A round that ends may still say so, or store under
+                    // its ballot.
                     let set = run.op.config().replicas().to_vec();
                     Self::send(w, e.from, &set, out);
                     let copies =
@@ -521,15 +524,25 @@ impl RegisterModel {
     /// Client `c`'s operation ended in `outcome`. With `copies`, the first
     /// run of a write does not return: the client runs it again later.
     fn complete(&self, w: &mut World, c: usize, outcome: Outcome<Value>, copies: bool) {
-        // A round's ballot is stored, or a store under it is on its way,
-        // once its operation ends.
+        // A round's ballot is stored or said to be over, or a store or a
+        // notice under it is on its way, once its operation ends.
         let ballot = w.clients[c].running.as_ref().map(|r| r.op.ballot());
         let sent = |b: Tag| {
             w.net.iter().any(|(_, e)| {
-                e.from == CLIENTS[c] && matches!(e.request, Request::Store { tag, .. } if tag >= b)
+                e.from == CLIENTS[c]
+                    && match e.request {
+                        Request::Store { tag, .. } => tag >= b,
+                        Request::Finished { ballot, .. } => ballot >= b,
+                        _ => false,
+                    }
             })
         };
-        if ballot.is_some_and(|b| w.replicas.iter().all(|r| r.replica.tag() < b) && !sent(b)) {
+        let told = |b: Tag| {
+            w.replicas
+                .iter()
+                .any(|r| r.replica.tag() >= b || r.replica.finished() >= b)
+        };
+        if ballot.is_some_and(|b| !told(b) && !sent(b)) {
             w.abandoned = true;
         }
         let node = &mut w.clients[c];
@@ -877,7 +890,7 @@ impl Model for RegisterModel {
                 "a replica without its state answers nothing",
                 |_, w: &World| !w.answered_while_recovering,
             ),
-            Property::always("no operation leaves a ballot unstored", |_, w: &World| {
+            Property::always("no yielder waits on a round that ended", |_, w: &World| {
                 !w.abandoned
             }),
             Property::sometimes("every operation completes", |m: &Self, w: &World| {

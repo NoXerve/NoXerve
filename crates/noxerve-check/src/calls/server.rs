@@ -70,7 +70,10 @@ impl Bus {
                         inc,
                     )
                 });
-                let reply = replica.handle(e.from, &set, request);
+                // A notice is not answered.
+                let Some(reply) = replica.handle(e.from, &set, request) else {
+                    return;
+                };
                 let to_inc = e.from_inc;
                 self.send_register(Envelope {
                     orphan: false,
@@ -427,15 +430,15 @@ impl Bus {
         };
         let out = op.handle(from, reply);
         let slot = t.slot;
-        let outcome = op.outcome().cloned();
-        // A round that ends may still store under its ballot.
-        self.send_ops(server, task, slot, out);
-        let Some(outcome) = outcome else {
+        let Some(outcome) = op.outcome().cloned() else {
+            self.send_ops(server, task, slot, out);
             return;
         };
         let Phase::Register { then, .. } = std::mem::replace(&mut t.phase, Phase::Waiting) else {
             unreachable!("a register phase")
         };
+        // A round that ends may still tell the replicas so.
+        self.send_ops(server, task, slot, out);
         self.settled(server, task, then, outcome);
     }
 
