@@ -40,7 +40,13 @@ fn ranked(salt: u64, base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Plant {
     None,
-    /// Workers join while another is down.
+    /// Workers join while another is down: the operator rule that the
+    /// agreed stem set is to replace is broken. What that leads to is the
+    /// open case itself, two first sets while a set's only holder is down
+    /// (docs/protocol.md, section 13, item 26, case 1), so the sweep counts
+    /// it as item 26, not as a split: no shape tells it from a run without
+    /// the bug, and seed 1657 ends the same way without it. Only the bound
+    /// of item 26 over the sweep, and the tests that pin its seeds, see it.
     BreakRule,
     /// Joiners do not catch up.
     SkipCatchUp,
@@ -716,12 +722,20 @@ fn a_move_into_the_members_of_another_first_set_is_not_made() {
 /// first pin (rule 7). `NOXERVE_SIM_FIRST` and `NOXERVE_SIM_SEEDS` give
 /// the seeds. Without a planted bug, none may split, wait untold or be
 /// told too soon, nor more than [`ITEM_26_PER_10_000`] end in item 26.
+///
+/// The nightly sweep runs in shards, and the bound of item 26 is one of the
+/// whole sweep: a shard of 250 seeds would round it up to one run. With
+/// `NOXERVE_SIM_ITEM_26_TO` set, each shard writes there, per size, its
+/// seeds, its runs of item 26 and the bound per 10,000 seeds, one line
+/// each, and leaves the bound to the job that adds the shards up.
 #[test]
 #[ignore = "a sweep of thousands of seeds"]
 fn growth_counts() {
     let number = |name| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
     let first = number("NOXERVE_SIM_FIRST").unwrap_or(1_000);
     let seeds = first..first + number("NOXERVE_SIM_SEEDS").unwrap_or(4_000);
+    let shard_to = std::env::var("NOXERVE_SIM_ITEM_26_TO").ok();
+    let mut item_26_lines = String::new();
     let plants = [
         Plant::None,
         Plant::BreakRule,
@@ -789,13 +803,22 @@ fn growth_counts() {
             mistold.len()
         );
         if plant == Plant::None {
-            let most = (seeds.clone().count() * ITEM_26_PER_10_000).div_ceil(10_000);
-            let many = (item_26.len() > most).then(|| format!("item 26 {item_26:?}"));
+            let count = seeds.clone().count();
+            let most = (count * ITEM_26_PER_10_000).div_ceil(10_000);
+            let many = (shard_to.is_none() && item_26.len() > most)
+                .then(|| format!("item 26 {item_26:?}"));
+            item_26_lines.push_str(&format!(
+                "{n} {count} {} {ITEM_26_PER_10_000}\n",
+                item_26.len()
+            ));
             let bad = [(split, "split"), (untold, "untold"), (mistold, "mistold")];
             let bad = bad.into_iter().filter(|(s, _)| !s.is_empty());
             let bad = bad.map(|(s, what)| format!("{what} {s:?}")).chain(many);
             wrong.extend(bad.map(|what| format!("{n} workers: {what}")));
         }
+    }
+    if let Some(to) = shard_to {
+        std::fs::write(&to, item_26_lines).expect("the counts of item 26 are written");
     }
     assert!(wrong.is_empty(), "without a planted bug: {wrong:?}");
 }
