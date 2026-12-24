@@ -1095,11 +1095,7 @@ impl Mesh {
             )));
         }
         self.step_links(links::Input::Opened(addr.into()));
-        let mut pool = self.pool.lock().expect("pool lock");
-        if link.named || self.listen.get().is_none() {
-            pool.serve_if_none(&link);
-        }
-        drop(pool);
+        self.pool_dialed(&link);
         Ok(link)
     }
 

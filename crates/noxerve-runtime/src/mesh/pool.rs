@@ -4,14 +4,15 @@
 //! The newest link of a worker serves it. A link of the same start that
 //! it replaced stays open, and may serve again once the newer one closes,
 //! but only on proof that it carries frames both ways: an echo asked on it
-//! after the close, and answered. A link opened to ask one question, to
+//! after the close, and answered. Once it can no longer serve again, it is
+//! closed. A link opened to ask one question, to
 //! join or to watch a start, never serves. The serving links, the links
 //! they replaced and the echoes asked change together, under one lock, and
 //! the pool alone says which link may carry frames for a worker
 //! ([`Pool::may_serve`]).
 
 use std::ops::Deref;
-use std::sync::Weak;
+use std::sync::{MutexGuard, Weak};
 
 use super::*;
 use crate::wire::{Asks, Echo};
@@ -30,6 +31,8 @@ pub(crate) struct Pool {
     /// and whether or not asked to echo: none carries frames for its worker
     /// until it serves again.
     displaced: BTreeSet<u64>,
+    /// Replaced links that can serve no more, until they are closed.
+    ended: Vec<Arc<Link>>,
 }
 
 /// The serving links, to read.
@@ -48,15 +51,19 @@ fn is(weak: &Weak<Link>, link: &Arc<Link>) -> bool {
 impl Pool {
     /// `link` serves its worker now, unless it has closed; returns the link
     /// it replaced. That one, if open and of the same start, may serve
-    /// again. A link is shut before its close reaches the pool, so one
-    /// that is open here is taken out of the pool by its close.
+    /// again. A link that could serve again before, the one replaced
+    /// earlier or the one asked to echo, never can now: it is to be closed
+    /// ([`Pool::take_ended`]). A link is shut before its close reaches the
+    /// pool, so one that is open here is taken out of the pool by its
+    /// close.
     pub(super) fn serve(&mut self, link: &Arc<Link>) -> Option<Arc<Link>> {
         let worker = link.worker;
         let serving = self.serving.get(&worker);
         if link.is_closed() || serving.is_some_and(|l| Arc::ptr_eq(l, link)) {
             return None;
         }
-        self.echoing.remove(&worker);
+        let mut lost: Vec<Weak<Link>> = Vec::new();
+        lost.extend(self.echoing.remove(&worker).map(|(e, _)| e));
         self.displaced.remove(&link.id);
         let old = self.serving.insert(worker, link.clone());
         if let Some(old) = old.as_ref().filter(|o| !o.is_closed()) {
@@ -65,11 +72,20 @@ impl Pool {
         let same = old.as_ref().filter(|o| {
             !Arc::ptr_eq(o, link) && !o.is_closed() && o.incarnation() == link.incarnation()
         });
-        match same {
+        lost.extend(match same {
             Some(old) => self.replaced.insert(worker, Arc::downgrade(old)),
             None => self.replaced.remove(&worker),
-        };
+        });
+        let ended = (lost.iter().filter_map(Weak::upgrade))
+            .filter(|l| !l.is_closed() && !Arc::ptr_eq(l, link));
+        self.ended.extend(ended);
         old
+    }
+
+    /// The links that can serve no more, to close: each was replaced, and
+    /// lost its way back.
+    pub(super) fn take_ended(&mut self) -> Vec<Arc<Link>> {
+        std::mem::take(&mut self.ended)
     }
 
     /// `link` serves its worker unless another one does.
@@ -196,6 +212,29 @@ impl Mesh {
         if link.asks().is_none() {
             self.pool_member(link);
         }
+    }
+
+    /// Closes the replaced links that `pool` says can serve no more, once
+    /// the frames queued on each are written: a link that serves nothing
+    /// is not held.
+    pub(super) fn end_unserving(&self, mut pool: MutexGuard<'_, Pool>) {
+        let ended = pool.take_ended();
+        drop(pool);
+        for link in ended {
+            let rounds = self.leaving.rounds.subscribe();
+            self.driver
+                .spawn(async move { link.close_or_cut(rounds).await });
+        }
+    }
+
+    /// Pools `link`, which this worker dialed, unless another serves its
+    /// worker or it spoke as a client to a worker that listens now.
+    pub(super) fn pool_dialed(&self, link: &Arc<Link>) {
+        let mut pool = self.pool.lock().expect("pool lock");
+        if link.named || self.listen.get().is_none() {
+            pool.serve_if_none(link);
+        }
+        self.end_unserving(pool);
     }
 
     /// `link` has closed, and is shut: it serves its worker no more. The

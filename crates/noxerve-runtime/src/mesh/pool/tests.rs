@@ -463,3 +463,26 @@ async fn a_hello_that_asks_an_unknown_question_is_refused_with_why() {
     assert_eq!(serving(&mesh, worker), None);
     mesh.leave().await;
 }
+
+/// A replaced link that can no longer serve again is closed: once a newer
+/// link replaces the serving one again, and once another link serves while
+/// its echo is out. The one replaced last still serves again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_link_that_can_serve_no_more_is_closed() {
+    let (mesh, _jobs, peer, worker) = member();
+    let (first, _first, _first_tx) = served(&mesh, peer).await;
+    let (second, old, old_tx) = served(&mesh, peer).await;
+    let (_, _third, third_tx) = served(&mesh, peer).await;
+    until("the first link closes", || link_closed(&mesh, first)).await;
+    drop(third_tx);
+    until("the second link is asked to echo", || {
+        !asked(&old).is_empty()
+    })
+    .await;
+    round_trip(&old, &old_tx, 70).await;
+    // Another link serves while the echo is out.
+    let (fourth, _fourth, _fourth_tx) = served(&mesh, peer).await;
+    until("the second link closes", || link_closed(&mesh, second)).await;
+    assert_eq!(serving(&mesh, worker), Some(fourth));
+    mesh.leave().await;
+}

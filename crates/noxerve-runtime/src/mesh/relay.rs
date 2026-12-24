@@ -900,7 +900,7 @@ impl Mesh {
         };
         if replace {
             let old = pool.serve(link);
-            drop(pool);
+            self.end_unserving(pool);
             // An old link from another start of the worker leads to a
             // process that is gone, after a restart with the same key: it
             // closes at once. One from the same start stays open.
