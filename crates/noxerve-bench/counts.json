@@ -2265,7 +2265,7 @@
       "at most": 25.0,
       "cost": "hold, replaced after a cut",
       "from": 5,
-      "known": "in some draws a cut keeps the loss from some voters for longer, and the next worker's pre-vote is asked again there until it is known: over seeds 1 to 5 at 30 workers, a cut asks 25.75, 42, 31.75, 6.5 and 23.25 frames until the loss is known, a median of 25.75, of which pre-votes are 5, 26.5, 45, 3 and 8 a draw; at 300 workers over seeds 1 to 3 it asks 12.25, 11.25 and 9.5; until a stalled candidate asks again on events only",
+      "known": "in some draws a cut keeps the loss from some voters for longer, and the next worker's pre-vote is asked again there until it is known: over seeds 1 to 5 at 30 workers, a cut asks 25.75, 42, 31.75, 6.5 and 23.25 frames until the loss is known, a median of 25.75, of which pre-votes are 5, 26.5, 45, 3 and 8 a draw; at 300 workers over seeds 1 to 3 it asks 12.25, 11.25 and 9.5; master has no cut row to compare with, and on the loss rows both count, on the same seeds, it asks 778 to 1,210 frames until the loss is known at 30 workers and 2,458 to 3,139 at 300, pre-votes asked again 397 to 1,573 a draw (costs run 51604825164); until a stalled candidate asks again on events only",
       "metric": "asked until known/frames",
       "why": "until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart"
     },
