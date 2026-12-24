@@ -244,7 +244,9 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
 /// voter names 5, and a copy of the pre-vote of round 3 comes, as 10 asks
 /// again over the next link once the link that took the first closed:
 /// refused `named`, it waits here, as the answer to the first may be lost
-/// with its link, and 10 would otherwise wait here for nothing.
+/// with its link, and 10 would otherwise wait here for nothing. If 10 no
+/// longer waits there, the voter's next word of it ends it: 10 withdraws
+/// a round that is over, on that word, with no timer.
 #[test]
 fn a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered() {
     let mut v = held(None);
@@ -286,6 +288,18 @@ fn a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered() {
     v.take_pre_vote(10, 1, &first, &reply);
     assert_eq!(v.kept_round(10), Some(r(3)), "the copy waits as answered");
     assert_eq!(v.link(10), Some(1));
+    // If 10 no longer waits there, as the answer of the first came last,
+    // the voter's next word of that pre-vote ends it: named once 5 is
+    // done, 10 withdraws a round that is over (candidate side:
+    // `a_candidate_ignores_foreign_and_repeated_replies`), and nothing of
+    // 10 waits or is named here.
+    v.withdraw(5, r(1));
+    let (named, yes) = v.due().expect("the copy is answered");
+    assert_eq!(named, 10);
+    assert!(matches!(yes, HoldReply::PreVote { round, refusal: None, .. } if round == r(3)));
+    v.withdraw(10, r(3));
+    assert_eq!(v.kept_round(10), None);
+    assert_eq!(v.named(), None);
 }
 
 /// A member named, which a better-ranked one then takes the place of,
