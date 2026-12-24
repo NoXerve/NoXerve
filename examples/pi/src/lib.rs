@@ -1,11 +1,12 @@
-//! Hello, world: π by Monte Carlo, spread over every worker.
+//! Hello, world: π by Monte Carlo, spread over the workers of a group.
 //!
 //! `hits` counts the points of one chunk that fall inside the quarter
 //! circle. It draws them from the chunk's number, so every run of a chunk,
-//! on any worker, counts the same. `hello` spreads the chunks over the
-//! workers of the group, each to the worker its number places it on, adds
-//! up their counts as integers, and says hello with the estimate: the
-//! digits are the same on one worker or on many.
+//! on any worker, counts the same, and it logs the chunk it counts.
+//! `hello` spreads the chunks over the other workers of the group: each
+//! goes to the worker that placement ranks first for its number, the
+//! caller left out. It adds up their counts as integers, and says hello
+//! with the estimate: the digits are the same on one worker or on many.
 //!
 //! Each function states its law above it. `hits` and `hello` change
 //! nothing, so both are `read_only`: the runtime library may run them
@@ -29,6 +30,7 @@ impl Pi {
     /// How many of a chunk's points fall inside the quarter circle.
     #[read_only]
     pub fn hits(&self, chunk: u64) -> u64 {
+        debug!("chunk {chunk}");
         let mut draws = seeded(chunk);
         (0..POINTS)
             .filter(|_| {

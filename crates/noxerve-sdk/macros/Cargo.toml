@@ -18,6 +18,7 @@ missing_docs = "warn"
 # service's struct and impl, parsed. wit-parser and syn 3 already build for
 # wit-bindgen's own macro.
 [dependencies]
+heck = "0.5"
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "3", features = ["full"] }

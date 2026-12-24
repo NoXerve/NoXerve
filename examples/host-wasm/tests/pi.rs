@@ -1,11 +1,13 @@
 //! Hello, world, on a group that grows and loses a worker: `host-wasm`
 //! processes host the π service, whose `hello` spreads its chunks over the
 //! workers of the group by key. It says the same digits on one worker,
-//! which runs every chunk itself, on three and on five, and after a worker
-//! is killed and the others have dropped it.
+//! which runs every chunk itself, on three and on five, where the chunks
+//! go to other workers, and after a worker is killed and the others have
+//! dropped it. Each worker logs the chunks it counts, and the test counts
+//! those lines.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 mod common;
 
@@ -16,13 +18,8 @@ use noxerve_runtime::client::{Client, Connect};
 /// The chunks `hello` draws: enough that every worker of five gets some.
 const CHUNKS: i64 = 20;
 
-/// How long the others may take to drop a killed worker from their views:
-/// `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` membership rounds of one
-/// second, with `n = 5` (docs/placement.md).
-const FAILURE_BOUND: Duration = Duration::from_secs(12);
-
-/// How long a group may take to see a worker that joins.
-const JOIN: Duration = Duration::from_secs(30);
+/// How each worker's log line for a chunk it counts begins, after its id.
+const CHUNK: &str = ": chunk ";
 
 /// Packs the π component that the runtime's tests use. Packing reads its
 /// laws from the component.
@@ -58,12 +55,29 @@ async fn hello(addr: &str) -> String {
     }
 }
 
-/// Waits until every worker of `workers` sees `n` workers in its view.
-fn every_view_has(workers: &mut [Running], n: usize, wait: Duration) {
-    for w in workers {
-        w.forget();
-        w.expect(&format!("event: {n} worker(s) in view"), wait);
+/// How many chunks each worker has counted so far, once they have counted
+/// `at_least` in all: every chunk of a `hello` is counted at least once,
+/// and a worker logs a chunk before it answers for it.
+fn counted(workers: &mut [Running], at_least: usize) -> BTreeMap<u64, usize> {
+    loop {
+        let counts: BTreeMap<u64, usize> = workers
+            .iter_mut()
+            .map(|w| (w.worker, w.count(CHUNK)))
+            .collect();
+        if counts.values().sum::<usize>() >= at_least {
+            return counts;
+        }
+        std::thread::yield_now();
     }
+}
+
+/// The workers that counted chunks between `before` and `after`.
+fn counters(before: &BTreeMap<u64, usize>, after: &BTreeMap<u64, usize>) -> Vec<u64> {
+    after
+        .iter()
+        .filter(|(w, n)| **n > before.get(w).copied().unwrap_or(0))
+        .map(|(w, _)| *w)
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -71,6 +85,7 @@ async fn pi_says_the_same_digits_on_one_three_and_five_workers() {
     let dir = tempfile::tempdir().unwrap();
     let package = package(dir.path());
     let data = |i: usize| dir.path().join(format!("h{i}"));
+    let chunks = CHUNKS as usize;
 
     // One worker, alone in its group, runs every chunk itself.
     let mut workers = vec![Running::start(&package, &data(1), None)];
@@ -81,22 +96,31 @@ async fn pi_says_the_same_digits_on_one_three_and_five_workers() {
         said.starts_with("Hello, world. π ≈ 3.1") && said.ends_with("from 20 chunks."),
         "{said}"
     );
+    let mut before = counted(&mut workers, chunks);
+    assert_eq!(counters(&BTreeMap::new(), &before), [workers[0].worker]);
+    let mut total = before.values().sum::<usize>();
 
     // Three, then five: the chunks go to the other workers, by key.
     for n in [3, 5] {
         while workers.len() < n {
             let i = workers.len() + 1;
-            let w = Running::start(&package, &data(i), Some(&first));
-            workers.push(w);
+            workers.push(Running::start(&package, &data(i), Some(&first)));
         }
-        every_view_has(&mut workers, n, JOIN);
-        for w in &workers {
-            assert_eq!(
-                hello(&w.addr).await,
-                said,
-                "{n} workers, through {}",
-                w.worker
+        for w in &mut workers {
+            w.until_view(n);
+        }
+        for i in 0..workers.len() {
+            let (addr, worker) = (workers[i].addr.clone(), workers[i].worker);
+            assert_eq!(hello(&addr).await, said, "{n} workers, through {worker}");
+            total += chunks;
+            let after = counted(&mut workers, total);
+            let by = counters(&before, &after);
+            assert!(
+                by.iter().any(|w| *w != worker),
+                "{n} workers: every chunk of the call through {worker} ran on it: {after:?}"
             );
+            total = after.values().sum();
+            before = after;
         }
     }
 
@@ -104,7 +128,9 @@ async fn pi_says_the_same_digits_on_one_three_and_five_workers() {
     let killed = workers.remove(2);
     let gone = killed.worker;
     killed.kill();
-    every_view_has(&mut workers, 4, FAILURE_BOUND);
+    for w in &mut workers {
+        w.until_view(4);
+    }
     for w in &workers {
         assert_eq!(hello(&w.addr).await, said, "after {gone} was killed");
     }

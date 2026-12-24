@@ -339,7 +339,7 @@ async fn a_component_cannot_call_its_own_worker() {
             .await
             .unwrap_err();
         assert!(
-            err.starts_with("Error::Invalid(") && err.contains("its own functions directly"),
+            err.starts_with(&format!("Error::Invalid(\"{NO_OTHER_WORKER}")),
             "{to:?}: {err}"
         );
     }

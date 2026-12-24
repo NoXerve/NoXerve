@@ -1,6 +1,6 @@
 //! `#[noxerve::service]` on a service's struct and on its `impl`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Literal, Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
@@ -148,7 +148,10 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             }
 
             #[doc(hidden)]
-            pub fn __noxerve_as<L: #law>(&self) -> #ty<'call, L> {
+            pub fn __noxerve_as<L: #law>(&self) -> #ty<'call, L>
+            where
+                L: ::noxerve::law::CallableFrom<G>,
+            {
                 #ty { __scope: self.__scope, __law: ::core::marker::PhantomData }
             }
         }
@@ -571,14 +574,17 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
         return e.to_compile_error();
     }
     let docs = wit::doc_lines(&item.attrs);
-    let (full, generated) = match generate(&ty, &named, &docs, &exported) {
+    let (full, uncarried, generated) = match generate(&ty, &named, &docs, &exported) {
         Ok(generated) => generated,
         Err(e) => return e.to_compile_error(),
     };
     let interface = crate::short_name(&full);
+    // A function whose types a typed call cannot carry, such as resources,
+    // has no call: it is called through the second form's handles.
     let stubs = stubs
         .iter()
         .zip(&exported)
+        .filter(|(_, (function, _))| !uncarried.contains(&wit_name(&function.ident)))
         .map(|((f, law), (function, _))| stub(f, function, law, interface));
     let attrs = &item.attrs;
     quote! {
@@ -620,24 +626,19 @@ fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) ->
     } else {
         quote!(::noxerve::calls::decode::<#result>)
     };
-    // `read-only` and `idempotent` functions may run in place.
-    let here = if matches!(law, Law::ReadOnly | Law::Idempotent) {
-        let wait = function.asyncness.then(|| quote!(.await));
-        let run = quote!(__view.#body(#(#args),*) #wait);
-        let run = if flat {
-            run
-        } else {
-            quote!(::core::result::Result::Ok(#run))
-        };
-        quote! {
-            ::core::option::Option::Some(::std::boxed::Box::new(
-                move || -> ::noxerve::calls::Task<'call, #result> {
-                    ::std::boxed::Box::pin(async move { #run })
-                },
-            ))
-        }
+    // The body, for a call that runs on this worker: alone in its group,
+    // or this worker's own share of `on_all`.
+    let wait = function.asyncness.then(|| quote!(.await));
+    let run = quote!(__view.#body(#(#args),*) #wait);
+    let run = if flat {
+        run
     } else {
-        quote!(::core::option::Option::None)
+        quote!(::core::result::Result::Ok(#run))
+    };
+    let here = quote! {
+        ::std::boxed::Box::new(move || -> ::noxerve::calls::Task<'call, #result> {
+            ::std::boxed::Box::pin(async move { #run })
+        })
     };
     quote! {
         #(#docs)*
@@ -649,7 +650,7 @@ fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) ->
                 #(::noxerve::value::ToValue::to_value(&#args)),*
             ]);
             let __view = self.__noxerve_as::<#law_ty>();
-            ::noxerve::calls::Call::__new(#call_name, __args, #here, #decode)
+            ::noxerve::calls::Call::__new::<G>(#call_name, __args, #here, #decode)
         }
     }
 }
@@ -703,13 +704,19 @@ fn generate(
     named: &BTreeMap<String, String>,
     docs: &[String],
     exported: &[(Function, Law)],
-) -> syn::Result<(String, TokenStream)> {
+) -> syn::Result<(String, BTreeSet<String>, TokenStream)> {
     // The interface, and what else the `impl` needs: written from the
     // `impl` and checked against wit/, or written in WIT and the `impl`
     // checked against it.
-    let (full, extra) = match named.get("wit") {
-        Some(given) => (given_interface(named, given, exported)?, TokenStream::new()),
-        None => own_interface(named, docs, exported)?,
+    let (full, uncarried, extra) = match named.get("wit") {
+        Some(given) => {
+            let (full, uncarried) = given_interface(named, given, exported)?;
+            (full, uncarried, TokenStream::new())
+        }
+        None => {
+            let (full, extra) = own_interface(named, docs, exported)?;
+            (full, BTreeSet::new(), extra)
+        }
     };
     let full = &full;
 
@@ -764,7 +771,7 @@ fn generate(
         #[doc(hidden)]
         pub static #section: [u8; #len] = *#bytes;
     };
-    Ok((full.clone(), code))
+    Ok((full.clone(), uncarried, code))
 }
 
 /// The error at the attribute, with `msg`.

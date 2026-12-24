@@ -33,7 +33,7 @@ use std::pin::Pin;
 
 use crate::algebra::{Combine, CommutativeMonoid, Monoid};
 use crate::gather::{Ordered, Unordered};
-use crate::law::Law;
+use crate::law::{CallableFrom, Law};
 use crate::value::FromValue;
 use crate::{Error, Payload, Value};
 
@@ -41,9 +41,14 @@ use crate::{Error, Payload, Value};
 /// for.
 pub type Task<'call, R> = Pin<Box<dyn Future<Output = Result<R, Error>> + 'call>>;
 
-/// The function's body, run on this worker, for a call that may run in
-/// place.
+/// The function's body, for a call that runs on this worker: when it is
+/// alone in its group, and for its own share of [`Call::on_all`].
 pub type Here<'call, R> = Box<dyn FnOnce() -> Task<'call, R> + 'call>;
+
+/// How the host's refusal of a call with no other worker to run on
+/// begins: `noxerve_runtime::host::NO_OTHER_WORKER`. The call then runs on
+/// this worker.
+const NO_OTHER_WORKER: &str = "no-other-worker:";
 
 /// A call of one of the service's functions, whose law is `L` and whose
 /// result is `R`. The only constructors are the methods
@@ -53,22 +58,26 @@ pub struct Call<'call, L, R> {
     function: &'static str,
     args: Result<Vec<Value>, Error>,
     key: Option<Vec<u8>>,
-    here: Option<Here<'call, R>>,
+    here: Here<'call, R>,
     decode: fn(Value) -> Result<R, Error>,
     law: PhantomData<fn() -> L>,
 }
 
 impl<'call, L: Law, R: 'call> Call<'call, L, R> {
-    /// A call of `function` (`interface.function`), with its arguments, its
-    /// body for a call that may run in place, and the reading of its
-    /// result. Only generated code makes one.
+    /// A call of `function` (`interface.function`) from a function whose
+    /// law is `G`, with its arguments, its body for a call that runs on
+    /// this worker, and the reading of its result. Only generated code
+    /// makes one.
     #[doc(hidden)]
-    pub fn __new(
+    pub fn __new<G: Law>(
         function: &'static str,
         args: Result<Vec<Value>, Error>,
-        here: Option<Here<'call, R>>,
+        here: Here<'call, R>,
         decode: fn(Value) -> Result<R, Error>,
-    ) -> Self {
+    ) -> Self
+    where
+        L: CallableFrom<G>,
+    {
         Call {
             function,
             args,
@@ -81,16 +90,18 @@ impl<'call, L: Law, R: 'call> Call<'call, L, R> {
 
     /// Runs the call on the worker responsible for `key`, unless that one
     /// is overloaded: the first worker placement ranks for it, this one
-    /// left out, then the next in rank.
+    /// left out, then the next in rank. Alone in its group, this worker
+    /// runs it.
     pub fn by_key(mut self, key: impl AsKey) -> Self {
         self.key = Some(key.key_bytes());
         self
     }
 
     /// Runs the call on every worker of the group, each once, and gathers
-    /// the answers. This worker runs its own share in place when the
-    /// function's law lets it run there: `read-only` and `idempotent`.
-    pub fn on_all(self) -> Gather<'call, R> {
+    /// the answers. This worker runs its own share itself, whatever the
+    /// function's law. The answers have no order, so the gather has no
+    /// [`in_order`](Gather::in_order).
+    pub fn on_all(self) -> AllWorkers<'call, R> {
         let Call {
             function,
             args,
@@ -112,12 +123,12 @@ impl<'call, L: Law, R: 'call> Call<'call, L, R> {
                 .map(|(_, reply)| reply.and_then(|p| decode(p.decode()?)))
                 .collect()
         });
-        Gather {
-            tasks: here.map(|h| h()).into_iter().collect(),
+        AllWorkers(Gather {
+            tasks: VecDeque::from([here()]),
             all: Some(all),
             ready: VecDeque::new(),
             order: PhantomData,
-        }
+        })
     }
 }
 
@@ -128,8 +139,8 @@ fn alone() -> bool {
 }
 
 /// Awaiting a call runs it, on a worker the runtime library chooses, and
-/// gives its result. A call that may run in place (`read-only` and
-/// `idempotent`) runs on this worker when it has no other to run on.
+/// gives its result. It runs on this worker when there is no other to run
+/// on.
 impl<'call, L: Law, R: 'call> IntoFuture for Call<'call, L, R> {
     type Output = Result<R, Error>;
     type IntoFuture = Task<'call, R>;
@@ -145,17 +156,14 @@ impl<'call, L: Law, R: 'call> IntoFuture for Call<'call, L, R> {
                 ..
             } = self;
             let args = args?;
-            if let Some(here) = here {
-                if alone() {
-                    return here().await;
-                }
-                return match send(function, key.as_deref(), args) {
-                    // The host's answer to a call with no other worker.
-                    Err(Error::Invalid(m)) if m.contains("directly") => here().await,
-                    reply => decode(reply?),
-                };
+            if alone() {
+                return here().await;
             }
-            decode(send(function, key.as_deref(), args)?)
+            match send(function, key.as_deref(), args) {
+                // The group shrank to this worker since `alone` looked.
+                Err(Error::Invalid(m)) if m.starts_with(NO_OTHER_WORKER) => here().await,
+                reply => decode(reply?),
+            }
         })
     }
 }
@@ -294,6 +302,32 @@ impl<'call, R, O> Gather<'call, R, O> {
     }
 }
 
+/// The answers of every worker of the group to a call, which have no
+/// order: what [`Call::on_all`] gives. They combine as the parts of a
+/// [`Gather`] in any order do.
+#[must_use = "the answers are gathered when one of its methods is awaited"]
+pub struct AllWorkers<'call, R>(Gather<'call, R>);
+
+impl<'call, R> AllWorkers<'call, R> {
+    /// Every answer, combined by the laws of `C`. The first failure ends
+    /// the gather.
+    pub async fn all<C: FromParts<R, Unordered>>(self) -> Result<C, Error> {
+        self.0.all().await
+    }
+
+    /// The first `k` answers that come back, combined. Fails when fewer
+    /// than `k` can come back, with the last failure.
+    pub async fn at_least<C: FromParts<R, Unordered>>(self, k: usize) -> Result<C, Error> {
+        self.0.at_least(k).await
+    }
+
+    /// The first answer that comes back. Fails with the last failure when
+    /// none comes back.
+    pub async fn first(self) -> Result<R, Error> {
+        self.0.first().await
+    }
+}
+
 impl<'call, R> Gather<'call, R, Unordered> {
     /// The parts in the order of the items, for a combiner that is only
     /// associative, such as [`FloatSum`].
@@ -316,6 +350,8 @@ impl<'call, R> Gather<'call, R, Ordered> {
 
 /// The parts themselves, in order: what [`Gather::list`] gives.
 struct Parts<R>(Vec<R>);
+
+impl<R> sealed::Sealed<R, Ordered> for Parts<R> {}
 
 impl<R> FromParts<R, Ordered> for Parts<R> {
     fn from_parts(parts: Vec<R>) -> Self {
@@ -363,10 +399,20 @@ impl<I: IntoIterator> Spread for I {
     label = "parts that arrive in any order need a commutative combiner",
     note = "use a commutative combiner such as `Sum`, `Max` or `SetUnion`; call `.in_order()` first for one that is only associative, or `.in_order().list()` for the parts themselves"
 )]
-pub trait FromParts<R, O>: Sized {
+pub trait FromParts<R, O>: sealed::Sealed<R, O> + Sized {
     /// Combines the parts.
     fn from_parts(parts: Vec<R>) -> Self;
 }
+
+/// Only the SDK says what combines parts, from the laws a type declares
+/// with `#[noxerve::laws]`: no type claims a combining by hand.
+mod sealed {
+    pub trait Sealed<R, O> {}
+}
+
+impl<R, C: CommutativeMonoid + From<R>> sealed::Sealed<R, Unordered> for C {}
+
+impl<R, C: Monoid + From<R>> sealed::Sealed<R, Ordered> for C {}
 
 impl<R, C: CommutativeMonoid + From<R>> FromParts<R, Unordered> for C {
     fn from_parts(parts: Vec<R>) -> Self {
@@ -391,6 +437,8 @@ impl<R, C: Monoid + From<R>> FromParts<R, Ordered> for C {
 /// not associative, so there is no `Sum` of floats.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FloatSum(pub f64);
+
+impl sealed::Sealed<f64, Ordered> for FloatSum {}
 
 impl FromParts<f64, Ordered> for FloatSum {
     fn from_parts(parts: Vec<f64>) -> Self {

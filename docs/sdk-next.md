@@ -517,7 +517,7 @@ The combiners stay as they are:
 
 | Code | Where | Error |
 |---|---|---|
-| `all::<Vec<_>>()` or another combiner that is not commutative, on unordered parts | compile | ```Vec<u64>` cannot combine the parts of a gather in order `Unordered` `` |
+| `all::<Vec<_>>()` or another combiner that is not commutative, on unordered parts | compile | `` `Vec<u64>` cannot combine the parts of a gather in order `Unordered` `` |
 | `Sum<f64>`, or `FloatSum` on unordered parts | compile | ``no `Sum` of floats: addition of floats is not associative`` |
 | `#[noxerve::laws]` without `tested_by`, or a law trait implemented by hand | compile | names the missing generator |
 | a declared law that the compiled combiner breaks | pack | names the law and the values that break it |
@@ -1236,7 +1236,7 @@ Every choice above, against the [design principles](README.md#design-principles)
 | Compare-and-set spends a `Versioned` | M2, M5 | compile-fail `cas_with_value`, `cas_twice` |
 | Typed, affine tokens; fenced tables that need one | 11, rule S4, M4, M5 | compile-fail `wrong_hold_token`, `put_without_token`, `forge_token`, `token_in_state`, `token_after_release`; refusal `fence_a_merge_field` |
 | Spread and join without spawn or budgets | [R7](foundations.md#r7-task-groups-partly-planned), sequence refines concurrency | compile-fail `task_escapes`; `an_error_cancels_the_siblings` once tasks run at once |
-| Combiners chosen by type, float sums in a fixed order | 2 (confluence), M6, [L44](facts.md#layer-5-calls) | compile-fail `combine_unordered_list`, `float_sum`; pack law tests |
+| Combiners chosen by type, float sums in a fixed order | 2 (confluence), M6, [L44](facts.md#layer-5-calls) | compile-fail `concat_unordered`, `float_sum`; pack law tests |
 | Law checks on the compiled component | 2, 14 (every language), [L45](facts.md#layer-6-service-interface) | the planted-bug pack refusals listed below |
 | In-place runs and cycle refusal | 7 (a wait ends on an event), [L36](facts.md#layer-5-calls) | `a_read_only_call_to_its_own_worker_runs_in_place`, `a_call_cycle_is_refused_at_once_with_its_path` on the calls bus |
 | Keyed objects as a composition | checklist question 4 (the hold owns exclusivity), S1 | `an_object_saves_before_it_replies`, `an_object_moves_with_its_hold` |
@@ -1265,7 +1265,7 @@ Every refusal is a test:
 | `update_on_merge` (renamed from `state_update`) | read-modify-write on a merge table | compile |
 | `wrong_hold_token`, `put_without_token`, `forge_token`, `token_in_state`, `token_after_release` (new) | misuses of tokens and fenced tables | compile |
 | `task_escapes` (renamed from `task_escapes_scope`) | a task kept after its spread | compile |
-| `combine_unordered_list` (replaces `reduce_unordered_monoid`), `float_sum` (new) | combinations that the laws do not license | compile |
+| `concat_unordered` (replaces `reduce_unordered_monoid`), `float_sum` (new) | combinations that the laws do not license | compile |
 | `laws_without_test`, `laws_by_hand` (kept) | a combiner's law declared without a generator, or implemented by hand | compile |
 | `raw_platform` (replaces `raw_peer_call` and `reduce_with_closure`) | the raw bindings | compile |
 | `effect_key_type` (new) | `key = p` on a parameter that is not a `String` or `Vec<u8>` | compile and pack |
@@ -1388,7 +1388,7 @@ It also names other runtime work that has not started. A step that waits on noth
 | 1 | The attribute form: `#[noxerve::service]` on a struct and an `impl`; law attributes compiled into the `noxerve:laws` section; the packer reads it and refuses names declared twice; `noxerve::Result` and `bail!`; `noxerve::seeded`; sync and async functions, polled to completion | `trybuild`: `missing_law`, `undeclared_field`; pack refusal `declared_twice`; `examples/hello` and `files` rebuilt | nothing |
 | 2 | The interface written once: WIT generated from the `impl`, or checked against a given WIT | `trybuild`: `stale_wit`, `wit_mismatch` | step 1 |
 | 3 | Grades as types: the view `S<'call, G>`, bounds with diagnostics | `trybuild`: `write_in_read_only`, `view_escapes` | step 1 |
-| 4 | Typed calls: stubs, `by_key`, `on_all`, `scope`; `spread`, `join!` and `Combine`; the π example; `functions::` and `Payload` on calls go | `trybuild`: `once_from_idempotent`, `combine_unordered_list`, `float_sum`, `task_escapes`; host tests of typed round trips; π gives the same digits on 1, 3 and 5 workers, and after a worker is killed | step 3 |
+| 4 | Typed calls: stubs, `by_key`, `on_all`, `scope`; `spread`, `join!` and `Combine`; the π example; `functions::` and `Payload` on calls go | `trybuild`: `once_from_idempotent`, `concat_unordered`, `float_sum`, `task_escapes`; host tests of typed round trips; π gives the same digits on 1, 3 and 5 workers, and after a worker is killed | step 3 |
 | 5 | Calls that come back: run in place for `read-only` and `idempotent` functions; the path on each call; `Error::Cycle` | `a_read_only_call_to_its_own_worker_runs_in_place`; `a_call_cycle_is_refused_at_once_with_its_path` | the in-place part, nothing; the path, the calls state machine in the worker's deterministic core (in progress) |
 | 6 | Repetition leaves the caller: `.retry` and `.hedge_after` go | `trybuild`: `retry_removed`, `hedge_removed`; `the_callee_law_decides_retries` | step 4 |
 | 7 | State fields over `map` and `register`: typed values, `get`, `put`, `remove`, `keys` | `trybuild`: `cas_on_merge`, `merge_on_linearizable`, `update_on_merge`, `linearizable_from_idempotent` | step 3 |

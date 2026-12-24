@@ -33,15 +33,27 @@ impl Running {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("host-wasm starts");
         let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let stdin = child.stdin.take();
         let (tx, lines) = mpsc::channel();
+        let errors = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        // The component's log lines, which the test may count; they are
+        // also shown as the test's own.
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                if errors.send(line).is_err() {
                     break;
                 }
             }
@@ -61,10 +73,31 @@ impl Running {
         running
     }
 
-    /// Forgets the lines seen so far, so that [`Running::expect`] waits
-    /// for a new one.
-    pub fn forget(&mut self) {
-        self.seen.clear();
+    /// Waits until this worker's view holds `n` workers, as the last
+    /// `event: N worker(s) in view` line it printed says. Only the event
+    /// ends the wait.
+    pub fn until_view(&mut self, n: usize) {
+        loop {
+            let last = self.seen.iter().rev().find_map(|line| {
+                line.strip_prefix("event: ")?
+                    .strip_suffix(" worker(s) in view")?
+                    .parse::<usize>()
+                    .ok()
+            });
+            if last == Some(n) {
+                return;
+            }
+            let line = self.lines.recv().expect("host-wasm prints until it exits");
+            self.seen.push(line);
+        }
+    }
+
+    /// How many of the lines printed so far contain `what`.
+    pub fn count(&mut self, what: &str) -> usize {
+        while let Ok(line) = self.lines.try_recv() {
+            self.seen.push(line);
+        }
+        self.seen.iter().filter(|l| l.contains(what)).count()
     }
 
     pub fn expect(&mut self, prefix: &str, wait: Duration) -> String {

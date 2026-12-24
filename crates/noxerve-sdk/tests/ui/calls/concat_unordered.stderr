@@ -1,0 +1,30 @@
+error[E0277]: `Concat` cannot combine the parts of a gather in order `Unordered`
+  --> tests/ui/calls/concat_unordered.rs:46:14
+   |
+46 |             .all()
+   |              ^^^ parts that arrive in any order need a commutative combiner
+   |
+help: the trait `Commutative` is not implemented for `Concat`
+  --> tests/ui/calls/concat_unordered.rs:8:1
+   |
+ 8 | struct Concat(String);
+   | ^^^^^^^^^^^^^
+   = note: use a commutative combiner such as `Sum`, `Max` or `SetUnion`; call `.in_order()` first for one that is only associative, or `.in_order().list()` for the parts themselves
+   = help: the following other types implement trait `Commutative`:
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             MapUnion<K, V>
+             Max<T>
+             Min<T>
+             SetUnion<T>
+             noxerve::algebra::Sum<T>
+   = note: required for `Concat` to implement `CommutativeMonoid`
+   = note: required for `Concat` to implement `FromParts<String, Unordered>`
+note: required by a bound in `noxerve::calls::Gather::<'call, R, O>::all`
+  --> src/calls.rs
+   |
+   | impl<'call, R, O> Gather<'call, R, O> {
+...
+   |     pub async fn all<C: FromParts<R, O>>(mut self) -> Result<C, Error> {
+   |                         ^^^^^^^^^^^^^^^ required by this bound in `Gather::<'call, R, O>::all`

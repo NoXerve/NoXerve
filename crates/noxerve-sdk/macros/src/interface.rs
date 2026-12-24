@@ -2,7 +2,7 @@
 //! from the `impl`, or one written in WIT that the `impl` is checked
 //! against.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
@@ -188,12 +188,12 @@ fn is_unit(ty: &syn::Type) -> bool {
 
 /// A shared interface, written in WIT and named `given`: checks that the
 /// `impl` has its functions, with its parameters and results. Gives its
-/// full name.
+/// full name, and the functions whose types a typed call cannot carry.
 pub(crate) fn given_interface(
     named: &BTreeMap<String, String>,
     given: &str,
     exported: &[(Function, Law)],
-) -> syn::Result<String> {
+) -> syn::Result<(String, BTreeSet<String>)> {
     let (dir, manifest_path, manifest, _) =
         crate::manifest_and_world(named.get("world").cloned()).map_err(at_attribute)?;
     laws_in_one_place(&manifest_path, &manifest)?;
@@ -220,6 +220,18 @@ pub(crate) fn given_interface(
 
     let mut errors = None;
     let functions = &resolve.interfaces[id].functions;
+    let uncarried = functions
+        .iter()
+        .filter(|(_, f)| {
+            !f.params
+                .iter()
+                .all(|p| crate::values::carried(&resolve, &p.ty))
+                || f.result
+                    .as_ref()
+                    .is_some_and(|t| !crate::values::carried(&resolve, t))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
     for (name, f) in functions {
         if name.starts_with('[') {
             push(
@@ -314,6 +326,6 @@ pub(crate) fn given_interface(
     }
     match errors {
         Some(e) => Err(e),
-        None => Ok(given.to_string()),
+        None => Ok((given.to_string(), uncarried)),
     }
 }

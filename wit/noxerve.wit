@@ -117,8 +117,9 @@ interface group {
 /// NoxDataType arguments to its declared types. The value of `args` is a
 /// list with one value per parameter, in order, and its callables go with
 /// it. No call names its worker. The runtime library chooses it, by key or
-/// by load, and a call with no other worker to run on fails with
-/// `invalid`, as a worker calls its own functions directly.
+/// by load, and a call with no other worker to run on fails with an
+/// `invalid` error that begins `no-other-worker:`, as a worker calls its
+/// own functions directly.
 ///
 /// Every call has a deadline. The `-within` form of each call takes the
 /// caller's own as `within`, the time left until it, and the host ends the

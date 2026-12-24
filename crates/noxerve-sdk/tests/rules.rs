@@ -53,4 +53,6 @@ fn rule_breaking_code_does_not_compile() {
     t.compile_fail("tests/ui/calls/*.rs");
     t.pass("tests/pass/*.rs");
     t.pass("tests/ui/calls/pass/*.rs");
+    // An interface written in WIT, with named types, in tests/ui/shared.
+    t.pass("tests/ui/shared/pass/*.rs");
 }

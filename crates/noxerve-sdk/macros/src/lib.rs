@@ -20,6 +20,7 @@ const PLATFORM_VERSION: &str = "0.1.0";
 
 mod interface;
 mod service;
+mod values;
 mod wit;
 
 /// Declares a service: on its struct, and on the `impl` of its functions.
@@ -219,7 +220,7 @@ fn bindings(ty: &str, sw: &ServiceWorld) -> String {
     with: {{ {with} }},
     generate_all,
     runtime_path: "{rt}::rt",
-    bitflags_path: "{rt}::bitflags",
+    bitflags_path: "{rt}::rt::bitflags",
 }});
 
 impl {platform}::lifecycle::Guest for {ty} {{
@@ -281,6 +282,9 @@ impl {platform}::holds::Guest for {ty} {{
             let msg = laws_error(manifest_path, &problems);
             out.push_str(&format!("::core::compile_error!({msg:?});\n"));
         }
+    } else {
+        // Typed calls carry the WIT's records, variants, enums and flags.
+        out.push_str(&values::conversions(platform_wit, &dir.join("wit"), world));
     }
     // Rebuild when the manifest changes (wit-bindgen tracks the WIT files).
     out.push_str(&format!(

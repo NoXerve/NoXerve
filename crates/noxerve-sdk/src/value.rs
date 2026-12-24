@@ -8,7 +8,11 @@
 //! | integers | `Int` (a `u64` above `i64::MAX` does not fit) |
 //! | `f32`, `f64` | `Float` |
 //! | `char`, `String` | `Text` |
-//! | `Vec<T>`, tuples | `List` (a `list<u8>` comes back as `Bytes`) |
+//! | `Vec<T>`, tuples of up to 12 | `List` (a `list<u8>` comes back as `Bytes`) |
+//! | a WIT record | `Map` by field, under the WIT names; a field that is not there is `Null` |
+//! | a WIT variant | `Text` (its case) or `Map` `{case: payload}` |
+//! | a WIT enum | `Text` |
+//! | WIT flags | `List` of the names of those set |
 //! | `Option<T>` | `Null`, or the value itself |
 //! | `Result<T, E>` | `Map` `{"ok": T}` or `{"err": E}`, `Null` without a payload |
 //! | `()` | `Null` |
@@ -292,6 +296,131 @@ tuples! {
     (A 0, B 1)
     (A 0, B 1, C 2)
     (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11)
+}
+
+/// What `#[noxerve::service]` generates for the records, variants, enums
+/// and flags of a service's WIT uses: they convert as the host converts
+/// them. Not a stable API.
+#[doc(hidden)]
+pub mod __derive {
+    use std::collections::BTreeMap;
+
+    use super::{FromValue, mismatch};
+    use crate::{Error, Value};
+
+    /// A record: a map by field, under the WIT names.
+    pub fn record(fields: Vec<(&str, Result<Value, Error>)>) -> Result<Value, Error> {
+        let mut map = BTreeMap::new();
+        for (name, value) in fields {
+            map.insert(name.to_string(), value?);
+        }
+        Ok(Value::Map(map))
+    }
+
+    /// A record's fields, from a map.
+    pub fn fields(value: Value, what: &str) -> Result<BTreeMap<String, Value>, Error> {
+        match value {
+            Value::Map(map) => Ok(map),
+            other => Err(mismatch(what, &other)),
+        }
+    }
+
+    /// The field `name`, taken from `map`. A field that is not there is
+    /// `Null`, which an `option` reads as `None`.
+    pub fn field<T: FromValue>(map: &mut BTreeMap<String, Value>, name: &str) -> Result<T, Error> {
+        let value = map.remove(name).unwrap_or(Value::Null);
+        T::from_value(value).map_err(|e| match e {
+            Error::Invalid(m) => Error::Invalid(format!("field `{name}`: {m}")),
+            other => other,
+        })
+    }
+
+    /// Refuses the fields left in `map` once the record's own are taken.
+    pub fn no_other_fields(map: BTreeMap<String, Value>, fields: &[&str]) -> Result<(), Error> {
+        match map.keys().next() {
+            None => Ok(()),
+            Some(extra) => Err(Error::Invalid(format!(
+                "no field `{extra}`; the fields are {}",
+                fields.join(", ")
+            ))),
+        }
+    }
+
+    /// A case of a variant or an enum: its name as text, or a map from
+    /// its name to its payload.
+    pub fn case(name: &str, payload: Option<Result<Value, Error>>) -> Result<Value, Error> {
+        Ok(match payload {
+            None => Value::Text(name.to_string()),
+            Some(payload) => Value::Map(BTreeMap::from([(name.to_string(), payload?)])),
+        })
+    }
+
+    /// A case's name, and its payload if it has one.
+    pub fn which(value: Value, what: &str) -> Result<(String, Option<Value>), Error> {
+        match value {
+            Value::Text(name) => Ok((name, None)),
+            Value::Map(mut map) if map.len() == 1 => {
+                let (name, payload) = map.pop_first().expect("one entry");
+                Ok((name, Some(payload)))
+            }
+            other => Err(mismatch(what, &other)),
+        }
+    }
+
+    /// The payload of case `name`.
+    pub fn payload<T: FromValue>(name: &str, payload: Option<Value>) -> Result<T, Error> {
+        match payload {
+            Some(value) => T::from_value(value),
+            None => Err(Error::Invalid(format!("case `{name}` needs a payload"))),
+        }
+    }
+
+    /// Refuses a payload for case `name`, which has none.
+    pub fn no_payload(name: &str, payload: Option<Value>) -> Result<(), Error> {
+        match payload {
+            None | Some(Value::Null) => Ok(()),
+            Some(_) => Err(Error::Invalid(format!("case `{name}` has no payload"))),
+        }
+    }
+
+    /// The refusal of a case that is not one of `cases`.
+    pub fn no_case(name: &str, cases: &[&str]) -> Error {
+        Error::Invalid(format!(
+            "no case `{name}`; the cases are {}",
+            cases.join(", ")
+        ))
+    }
+
+    /// Flags: the list of the names of those that are set.
+    pub fn flags(set: Vec<&str>) -> Value {
+        Value::List(
+            set.into_iter()
+                .map(|n| Value::Text(n.to_string()))
+                .collect(),
+        )
+    }
+
+    /// The names of the flags that are set.
+    pub fn flag_names(value: Value, what: &str) -> Result<Vec<String>, Error> {
+        match value {
+            Value::List(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    Value::Text(name) => Ok(name),
+                    other => Err(mismatch("a flag's name", &other)),
+                })
+                .collect(),
+            other => Err(mismatch(what, &other)),
+        }
+    }
 }
 
 /// A callable goes in a typed call's payload with its handle, which comes
@@ -377,6 +506,20 @@ mod tests {
         round(Some(String::from("x")));
         round(None::<u64>);
         round((1u8, String::from("b")));
+        round((
+            1u8,
+            2u16,
+            3u32,
+            4u64,
+            5i8,
+            6i16,
+            7i32,
+            8i64,
+            'a',
+            true,
+            0.5f64,
+            (),
+        ));
         round(Ok::<u64, String>(4));
         round(Err::<u64, String>("no".into()));
         for e in [Error::Timeout, Error::Remote("busy".into())] {
