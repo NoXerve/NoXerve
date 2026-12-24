@@ -4,6 +4,13 @@
 use super::tests::{Member, all_see, hears, keys, pooled, start, until, whoami};
 use super::*;
 
+/// Whether `m` knows that `of` lists `listed`, which is sorted.
+fn lists(m: &Member, of: &Member, listed: &[WorkerId]) -> bool {
+    let mut via = m.worker.mesh().member_via(of.worker.id());
+    via.sort_unstable();
+    via == listed
+}
+
 /// S links only to X; T links only to V1, V2 and V3, which it lists, and
 /// which S cannot link to; X links to S and to all three. Three tries of the
 /// members T lists miss; the path S, X, V, T is listed, and the first
@@ -25,30 +32,26 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
     let t = start(kt, Some(&v1.worker)).await;
     let mut listed = [v1.worker.id(), v2.worker.id(), v3.worker.id()];
     listed.sort_unstable();
-    let knows = |m: &Member| {
-        let mut via = m.worker.mesh().member_via(t.worker.id());
-        via.sort_unstable();
-        via == listed
-    };
     // S joins once X knows what T lists, and learns it with the list X
     // sends it.
     // T's list comes to X with membership's news, quietly.
-    hears(&x.worker, || knows(&x)).await;
+    hears(&x.worker, || lists(&x, &t, &listed)).await;
     let s = start(ks, Some(&x.worker)).await;
     all_see(&[&s, &x, &v1, &v2, &v3, &t]).await;
-    assert!(knows(&s), "s does not know the three members t lists");
+    assert!(
+        lists(&s, &t, &listed),
+        "s does not know the three members t lists"
+    );
     let mesh = s.worker.mesh();
     // A link S opened while T listed fewer counts for nothing.
     if let Some(early) = pooled(&s, &t) {
         early.conn.close().await;
-        until("the early link is gone", async || {
-            pooled(&s, &t).is_none_or(|l| l.is_closed())
-        })
-        .await;
+        early.gone().await;
     }
 
     let got = whoami(&s, &t).await;
-    assert_eq!(got.ok(), Some(Value::Int(t.worker.id() as i64)));
+    let expected = Value::Int(t.worker.id() as i64);
+    assert_eq!(got.as_ref().ok(), Some(&expected), "{got:?}");
     let link = pooled(&s, &t).expect("a pooled link to t");
     assert!(link.relayed && link.opened);
     assert_eq!(link.via, Some(x.worker.id()));
@@ -83,26 +86,22 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
     let t = start(kt, Some(&v1.worker)).await;
     let mut listed = [v1.worker.id(), v2.worker.id(), v3.worker.id()];
     listed.sort_unstable();
-    let knows = |m: &Member| {
-        let mut via = m.worker.mesh().member_via(t.worker.id());
-        via.sort_unstable();
-        via == listed
-    };
     // T's list comes to X with membership's news, quietly.
-    hears(&x.worker, || knows(&x)).await;
+    hears(&x.worker, || lists(&x, &t, &listed)).await;
     let s = start(ks, Some(&x.worker)).await;
     all_see(&[&s, &x, &v1, &v2, &v3, &t]).await;
-    assert!(knows(&s), "s does not know the three members t lists");
+    assert!(
+        lists(&s, &t, &listed),
+        "s does not know the three members t lists"
+    );
     if let Some(early) = pooled(&s, &t) {
         early.conn.close().await;
-        until("the early link is gone", async || {
-            pooled(&s, &t).is_none_or(|l| l.is_closed())
-        })
-        .await;
+        early.gone().await;
     }
 
     let got = whoami(&s, &t).await;
-    assert_eq!(got.ok(), Some(Value::Int(t.worker.id() as i64)));
+    let expected = Value::Int(t.worker.id() as i64);
+    assert_eq!(got.as_ref().ok(), Some(&expected), "{got:?}");
     let link = pooled(&s, &t).expect("a pooled link to t");
     assert!(link.relayed && link.opened);
     assert_eq!(link.via, Some(x.worker.id()));
