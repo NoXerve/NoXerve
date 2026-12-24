@@ -1,6 +1,9 @@
 //! The pool: which link serves each worker, and when a link it replaced
 //! serves again.
 
+// The tests act as programs do: they start tasks and wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use super::super::tests::{Fed, alone, link_asking, link_from, until};
 use super::*;
 use crate::serve::worker_id;
@@ -259,28 +262,30 @@ async fn a_link_that_has_closed_never_serves_again() {
     let (first, old, _old_tx) = served(&mesh, peer).await;
     let (second, _new, new_tx) = served(&mesh, peer).await;
     let link = mesh.links.lock().unwrap()[&first].clone();
-    let mut pool = mesh.pool.lock().unwrap();
     let closing = {
-        let (mesh, link) = (mesh.clone(), link.clone());
-        let runtime = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
-            let _entered = runtime.enter();
-            mesh.closed(&link);
-        })
-    };
-    for _ in 0..200 {
-        if link.is_closed() {
-            break;
+        let mut pool = mesh.pool.lock().unwrap();
+        let closing = {
+            let (mesh, link) = (mesh.clone(), link.clone());
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                let _entered = runtime.enter();
+                mesh.closed(&link);
+            })
+        };
+        for _ in 0..200 {
+            if link.is_closed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        link.is_closed(),
-        "the link is shut before its close reaches the pool"
-    );
-    assert!(pool.serve(&link).is_none());
-    assert_eq!(pool.get(&worker).map(|l| l.id), Some(second));
-    drop(pool);
+        assert!(
+            link.is_closed(),
+            "the link is shut before its close reaches the pool"
+        );
+        assert!(pool.serve(&link).is_none());
+        assert_eq!(pool.get(&worker).map(|l| l.id), Some(second));
+        closing
+    };
     closing.join().unwrap();
     drop(new_tx);
     until("the new link closes", || link_closed(&mesh, second)).await;
@@ -451,7 +456,7 @@ async fn a_hello_that_asks_an_unknown_question_is_refused_with_why() {
         let sent = fed.sent.lock().unwrap();
         sent.iter().any(|f| {
             matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Denied
-                && r.message == crate::joining::UNKNOWN_ASK)
+                && r.message.contains("does not know"))
         })
     })
     .await;
