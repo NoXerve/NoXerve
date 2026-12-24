@@ -1745,7 +1745,11 @@ impl HoldRt {
     /// that a move made before a first set, and the one most of them name
     /// if they disagree. What they advertise is read again once this
     /// worker's knowledge of them changed. A first set that this call found
-    /// dead it does not take again (rule 7).
+    /// dead it does not take again (rule 7). It is read also before this
+    /// worker has caught up: a set taken so is one in use, certified or
+    /// named by a voter of it, never a first set of this worker's own, and
+    /// the voters, not the set a candidate asks, keep two holders apart
+    /// (docs/protocol.md, voter set, rule 3).
     fn known_set(&self, mesh: &Mesh, st: &mut RtState) -> Option<NamedSet> {
         let listed = self.listed(mesh).filter(|p| !st.dead(&p.set));
         let listed = || listed.map(|p| (p.set, p.from));
