@@ -148,6 +148,9 @@ use noxerve_placement::WorkerId;
 use crate::contention::{Next, Ranking, Wait};
 use crate::{Error, Incarnation, Quorum, Stamp};
 
+mod answers;
+use answers::{Answers, Seen};
+
 pub use crate::contention::PATIENCE;
 
 /// The most tags a value's lineage keeps: an operation can tell whether it
@@ -683,79 +686,6 @@ enum Phase {
     Done,
 }
 
-/// What one replica reported in the current phase.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Seen<V> {
-    incarnation: Incarnation,
-    tag: Tag,
-    value: Option<V>,
-    lineage: Vec<Tag>,
-    adopted: bool,
-    promised: Tag,
-}
-
-impl<V> Seen<V> {
-    fn stored(incarnation: Incarnation) -> Self {
-        Self {
-            incarnation,
-            tag: Tag::default(),
-            value: None,
-            lineage: Vec::new(),
-            adopted: false,
-            promised: Tag::default(),
-        }
-    }
-}
-
-/// The recoveries an operation has learned of, and the answers of the
-/// current phase that still stand.
-#[derive(Clone, Debug)]
-struct Answers<V> {
-    recovered: BTreeMap<WorkerId, Incarnation>,
-    current: BTreeMap<WorkerId, Seen<V>>,
-}
-
-impl<V: Clone> Answers<V> {
-    /// Takes in the recoveries a reply names, and drops the answers they
-    /// make void. Returns whether the reply itself still stands.
-    fn learn(&mut self, from: WorkerId, reply: &Reply<V>) -> bool {
-        for &(w, inc) in &reply.recovered {
-            let known = self.recovered.entry(w).or_default();
-            *known = (*known).max(inc);
-        }
-        let recovered = &self.recovered;
-        self.current
-            .retain(|w, s| recovered.get(w).is_none_or(|r| s.incarnation >= *r));
-        recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
-    }
-
-    /// The tag, value and lineage reported with the largest tag.
-    fn found(&self) -> (Tag, Option<V>, Vec<Tag>) {
-        self.current
-            .values()
-            .max_by_key(|s| s.tag)
-            .map(|s| (s.tag, s.value.clone(), s.lineage.clone()))
-            .unwrap_or_default()
-    }
-
-    /// How many answers report `tag` as stored by the replica itself.
-    fn held(&self, tag: Tag) -> usize {
-        self.current
-            .values()
-            .filter(|s| s.tag == tag && !s.adopted)
-            .count()
-    }
-
-    /// The largest promise reported.
-    fn promised(&self) -> Tag {
-        self.current
-            .values()
-            .map(|s| s.promised)
-            .max()
-            .unwrap_or_default()
-    }
-}
-
 /// What the value found tells an operation of its own values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trace {
@@ -1188,6 +1118,7 @@ impl<V: Clone + PartialEq> Operation<V> {
     fn decide(&mut self) -> Outgoing<V> {
         self.found = self.answers.found();
         let (found, value, lineage) = self.found.clone();
+        let chosen = self.answers.held(found) >= self.config.quorum.write();
         // Each round decides afresh: a round that stored only on a minority
         // may have been overtaken by one that never saw it.
         self.took = None;
@@ -1201,7 +1132,7 @@ impl<V: Clone + PartialEq> Operation<V> {
         };
         let based = took.is_some();
         match self.kind.clone() {
-            // Even a value chosen already: see the compare-and-set below.
+            Kind::Read if chosen => self.chosen(),
             Kind::Read => self.write_back(),
             Kind::Write(v) if own || unseen => self.store_own(Some(v)),
             Kind::Cas { new, .. } if own => {
@@ -1216,14 +1147,14 @@ impl<V: Clone + PartialEq> Operation<V> {
                 self.swaps = value == expected;
                 if self.swaps {
                     self.store_own(Some(new))
+                } else if chosen && self.mine.is_empty() {
+                    self.chosen()
                 } else {
                     // Store the value found again under the ballot: a value
                     // that a minority holds might vanish, and the mismatch
-                    // reported must stay true; a value of the operation's
-                    // own that a minority holds must never surface after
-                    // it; and an operation that yielded to the ballot goes
-                    // on once it sees it stored, even if the value was
-                    // chosen already.
+                    // reported must stay true; and a value of the
+                    // operation's own that a minority holds must never
+                    // surface after it.
                     self.write_back()
                 }
             }
@@ -1285,6 +1216,15 @@ impl<V: Clone + PartialEq> Operation<V> {
         let (_, value, lineage) = self.found.clone();
         self.store = (self.ballot, value, lineage);
         self.enter(Phase::Store)
+    }
+
+    /// Ends with the value found, which a write quorum holds, and stores it
+    /// under the ballot all the same, without waiting: an operation that
+    /// yielded to the ballot goes on once it sees it stored.
+    fn chosen(&mut self) -> Outgoing<V> {
+        let out = self.write_back();
+        self.finish();
+        out
     }
 
     /// Stores the operation's own value under the ballot.

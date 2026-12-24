@@ -139,13 +139,9 @@ PLANTS = {
     "finishes-without-storing": [
         (
             REGISTER,
-            "                    self.store_own(Some(new))\n                } else {\n",
-            "                    self.store_own(Some(new))\n"
-            f"                }} else if {on('finishes-without-storing')}\n"
-            "                    && self.mine.is_empty()\n"
-            "                    && self.answers.held(found) >= self.config.quorum.write()\n"
-            "                {\n                    self.finish();\n                    Vec::new()\n"
-            "                } else {\n",
+            "        let out = self.write_back();\n        self.finish();\n        out\n",
+            "        let out = self.write_back();\n        self.finish();\n"
+            f"        if {on('finishes-without-storing')} {{ Vec::new() }} else {{ out }}\n",
         )
     ],
     "reply-to-earlier-start": [
