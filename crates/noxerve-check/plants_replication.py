@@ -111,8 +111,8 @@ PLANTS = {
     "unread-handover": [
         (
             HOLD,
-            "if reading && !superseded && !behind {\n",
-            "if reading && !superseded && !behind {\n"
+            "if fresh && reading && !superseded && !behind {\n",
+            "if fresh && reading && !superseded && !behind {\n"
             f"if {on('unread-handover')} {{ return self.hold(token, c); }}\n",
         )
     ],
@@ -539,8 +539,8 @@ PLANTS = {
     "makes-way-where-withdrawn": [
         (
             NAMED,
-            "        if self.made_way_at.is_empty() || spoke {",
-            f"        if self.made_way_at.is_empty() || (spoke && !{on('makes-way-where-withdrawn')}) {{",
+            "        if spoke {",
+            f"        if spoke && !{on('makes-way-where-withdrawn')} {{",
         )
     ],
     "keeps-a-way-made-when-granted": [
