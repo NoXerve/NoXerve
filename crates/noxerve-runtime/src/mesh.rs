@@ -40,6 +40,7 @@ mod invoke;
 pub(crate) mod leave;
 pub(crate) mod limbo;
 mod lineage;
+mod pool;
 pub(crate) mod post;
 mod ranking;
 pub(crate) mod relay;
@@ -238,7 +239,7 @@ pub(crate) struct Mesh {
     limbo: Mutex<Option<mpsc::UnboundedSender<limbo::Heard>>>,
     /// The watches workers in limbo keep here.
     watches: Mutex<watch::Watches>,
-    pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
+    pool: Mutex<pool::Pool>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
     /// Set, under the `links` lock, once this worker has left: from then on
     /// it takes no link and acts on no frame.
@@ -332,7 +333,7 @@ impl Mesh {
             in_group: Notify::new(),
             limbo: Mutex::new(None),
             watches: Mutex::default(),
-            pool: Mutex::new(BTreeMap::new()),
+            pool: Mutex::default(),
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
             dials: Mutex::new(BTreeMap::new()),
@@ -599,7 +600,7 @@ impl Mesh {
             // a member open another.
             let mut pool = self.pool.lock().expect("pool lock");
             let _ = self.listen.set(addr.clone());
-            pool.retain(|_, l| l.named);
+            pool.retain(|l| l.named);
         }
         let _ = self.complete.set(complete);
         let membership = Membership::new(
@@ -910,7 +911,6 @@ impl Mesh {
             dialed: OnceLock::new(),
             admitted: AtomicBool::new(false),
             member: AtomicBool::new(false),
-            unpooled: AtomicBool::new(false),
             out,
             bulk,
             queues: queues.clone(),
@@ -992,13 +992,8 @@ impl Mesh {
     /// A link closed: forget it, and everything it lent or borrowed.
     fn closed(self: &Arc<Self>, link: &Arc<Link>) {
         self.links.lock().expect("links lock").remove(&link.id);
-        {
-            let mut pool = self.pool.lock().expect("pool lock");
-            if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
-                pool.remove(&link.worker);
-            }
-        }
         link.shut();
+        self.unpool(link);
         link.held.close();
         self.drop_watches(link.id);
         leave::lost(self, link.id);
@@ -1099,11 +1094,7 @@ impl Mesh {
             )));
         }
         self.step_links(links::Input::Opened(addr.into()));
-        let mut pool = self.pool.lock().expect("pool lock");
-        if link.named || self.listen.get().is_none() {
-            pool.entry(link.worker).or_insert_with(|| link.clone());
-        }
-        drop(pool);
+        self.pool_dialed(&link);
         Ok(link)
     }
 
@@ -1184,10 +1175,7 @@ impl Mesh {
                     self.step_links(links::Input::Gone(id));
                     self.oversized.gone(id);
                     self.effects.done.notify_waiters();
-                    let gone = self.pool.lock().expect("pool lock").remove(&id);
-                    if let Some(link) = gone {
-                        link.conn.abort();
-                    }
+                    self.end_links_of(id);
                 }
                 view::Output::Event(e) => self.events.emit(e),
                 view::Output::InGroup => {
@@ -1214,7 +1202,6 @@ impl Mesh {
     // ----- frames ----------------------------------------------------------
 
     fn dispatch(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
-        self.pool_used(link, &frame);
         match frame {
             Frame::Hello(hello) => {
                 if link.hello.get().is_some() {
@@ -1388,6 +1375,9 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                 }
             }
+            Frame::Echo(echo) if link.is_member() => drop(link.post(&Frame::Echoed(echo))),
+            Frame::Echo(_) => {}
+            Frame::Echoed(echo) => self.echoed(link, echo.id),
             Frame::Hold(HoldFrame { name, key, message }) => {
                 // Every declared hold has one instance per scope; a frame
                 // for a per-key instance names none of them.
@@ -1458,19 +1448,21 @@ impl Mesh {
             incarnation: None,
         };
         self.refuse_with(link, refused);
+        // The link holds nothing else here: it goes to a peer outside the
+        // group, or to a member that opened it to ask what is refused. It
+        // closes once the refusal is written, or is cut after a round that
+        // takes no frame.
+        let (link, rounds) = (link.clone(), self.leaving.rounds.subscribe());
+        self.driver
+            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
+    /// Refuses a start of the group, which closes the link once it has read it:
+    /// closing it here could lose it unread. Else missed answers or a verdict do.
     fn refuse_with(&self, link: &Arc<Link>, refused: Refused) {
         let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
-        // The refusal goes out first: the link closes once the peer has
-        // it, or once the connection failed and will take nothing. A peer
-        // that takes nothing for a whole round of membership is cut.
-        let link = link.clone();
-        let rounds = self.leaving.rounds.subscribe();
-        self.driver
-            .spawn(async move { link.close_or_cut(rounds).await });
     }
 
     // ----- calls -----------------------------------------------------------
@@ -1830,9 +1822,6 @@ pub(crate) struct Link {
     dialed: OnceLock<String>,
     admitted: AtomicBool,
     member: AtomicBool,
-    /// A member's link that waits to serve its worker for a frame that is
-    /// not a watch, as another link of the same start does.
-    unpooled: AtomicBool,
     out: mpsc::UnboundedSender<Outgoing>,
     /// Large items, sent a frame at a time whenever `out` is empty.
     bulk: mpsc::UnboundedSender<Bulk>,
@@ -2215,15 +2204,18 @@ async fn write_loop(
                 piece.into()
             }
         };
-        // A mark behind other frames carries none of its own.
-        // Closing the connection ends the link's reader, and with it the
-        // link: one that takes no frame is not left open.
+        // A mark behind other frames carries none of its own. A link that
+        // takes no frame is aborted, which ends its reader, unless the peer
+        // closed it: the reader takes what came first, a refusal too. On QUIC
+        // a peer's close comes as an I/O error, and what it sent is lost with
+        // the connection: so a start of the group that is refused has the
+        // link closed by itself (`refuse_with`), not by the one refusing.
         if !frame.bytes.is_empty() {
-            if conn.send(frame.bytes).await.is_err() {
-                conn.abort();
-                break;
-            }
-            queues.written.fetch_add(1, Ordering::Relaxed);
+            match conn.send(frame.bytes).await {
+                Ok(()) => queues.written.fetch_add(1, Ordering::Relaxed),
+                Err(LinkError::Closed) => break,
+                Err(_) => break conn.abort(),
+            };
         }
         if let Some(written) = frame.written {
             written();
@@ -2516,23 +2508,22 @@ mod tests {
         link_of_version(mesh, peer, incarnation, wire::VERSION)
     }
 
+    /// The same, opened to ask `asks`.
+    pub(super) fn link_asking(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        incarnation: u64,
+        asks: Option<wire::Asks>,
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        let mut hello = hello_of(incarnation);
+        hello.asks = asks;
+        link_with(mesh, peer, hello)
+    }
+
     /// Opens a link to `mesh` from a client, and sends its hello.
     pub(super) fn link_of_client(mesh: &Arc<Mesh>) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
         let peer = PeerKey::generate().unwrap().peer_id();
-        link_with(
-            mesh,
-            peer,
-            Hello {
-                version: wire::VERSION,
-                service: None,
-                digest: None,
-                listen: None,
-                incarnation: None,
-                credential: vec![],
-                proof: vec![],
-                detail: Detail::default(),
-            },
-        )
+        link_with(mesh, peer, Hello::client())
     }
 
     /// The same, with a hello of envelope version `version`.
@@ -2542,19 +2533,19 @@ mod tests {
         incarnation: u64,
         version: u32,
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
-        let mut hello = Mesh::hello_from(
-            "org.example.starts",
-            "",
-            "quic://127.0.0.1:9",
-            incarnation,
-            &[],
-            &Detail::default(),
-        );
+        let mut hello = hello_of(incarnation);
         hello.version = version;
         link_with(mesh, peer, hello)
     }
 
-    fn link_with(
+    /// The hello of a member's start `incarnation`.
+    fn hello_of(incarnation: u64) -> Hello {
+        let detail = Detail::default();
+        let listen = "quic://127.0.0.1:9";
+        Mesh::hello_from("org.example.starts", "", listen, incarnation, &[], &detail)
+    }
+
+    pub(super) fn link_with(
         mesh: &Arc<Mesh>,
         peer: PeerId,
         hello: Hello,
@@ -2626,7 +2617,7 @@ mod tests {
         assert!(!first.closed.load(Ordering::Relaxed));
         assert!(!second.closed.load(Ordering::Relaxed));
         // A new start joins: admitted, and both links of the old one close.
-        let (third, c) = link_from(&mesh, peer, 8 << 32);
+        let (third, c) = link_asking(&mesh, peer, 8 << 32, Some(wire::Asks::Join));
         c.send(wire::encode(&Frame::Join(wire::Join { id: 5 })).unwrap())
             .unwrap();
         until("the join is answered", || {

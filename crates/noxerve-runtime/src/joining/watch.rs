@@ -22,7 +22,7 @@ pub(crate) async fn watch(config: &Config, addr: &str, start: Start) -> Answer {
     }
     // Its hello proves the group's shared secret, if it has one, on this
     // connection: the peer admits it first, then answers.
-    let hello = match config.hello_on(&*conn, Side::Opened) {
+    let hello = match config.hello_on(&*conn, Side::Opened, Some(wire::Asks::Watch)) {
         Ok(hello) => hello,
         Err(e) => return Answer::None(e.to_string()),
     };

@@ -30,14 +30,7 @@ impl Mesh {
             }
             (None, None, None) => {}
             (Some(addr), to, _) => {
-                let pooled = to.and_then(|id| {
-                    self.pool
-                        .lock()
-                        .expect("pool lock")
-                        .get(&id)
-                        .filter(|l| !l.is_closed())
-                        .cloned()
-                });
+                let pooled = to.and_then(|id| self.pool.lock().expect("pool lock").open(id));
                 if let Some(link) = pooled {
                     let _ = link.post(&frame);
                     return;

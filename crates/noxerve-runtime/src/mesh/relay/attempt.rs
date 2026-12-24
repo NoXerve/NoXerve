@@ -112,10 +112,8 @@ impl Mesh {
         #[cfg(test)]
         self.relays.probes.may_panic();
         let _ = number;
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&to)
-            && !link.is_closed()
-        {
-            return Ok(link.clone());
+        if let Some(link) = self.pool.lock().expect("pool lock").open(to) {
+            return Ok(link);
         }
         let session = self.relay_session()?;
         let hops = self.hop_limit();

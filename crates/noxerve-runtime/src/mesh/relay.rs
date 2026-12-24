@@ -555,10 +555,8 @@ impl Mesh {
     /// at once for a worker that membership declared dead or gone: nobody
     /// is asked for a way to it.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
-            && !link.is_closed()
-        {
-            return Ok(link.clone());
+        if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
+            return Ok(link);
         }
         let status = self.with_membership(|m| m.status(id)).flatten();
         if status.is_some_and(|s| !s.in_view()) {
@@ -725,21 +723,6 @@ impl Mesh {
             .is_some_and(|all| all == "1")
     }
 
-    /// The members this worker holds an open direct link to, pooled or not.
-    fn direct_links(&self) -> BTreeSet<WorkerId> {
-        let open = |l: &&Arc<Link>| !l.relayed && !l.is_closed() && l.is_member();
-        let mut held: BTreeSet<WorkerId> = (self.pool.lock().expect("pool lock").values())
-            .filter(open)
-            .map(|l| l.worker)
-            .collect();
-        held.extend(
-            (self.links.lock().expect("links lock").values())
-                .filter(open)
-                .map(|l| l.worker),
-        );
-        held
-    }
-
     /// The direct link to `relay`, to pass a stream through it: `None` if
     /// one of `ends` came first, and the attempt is over. A member that
     /// cannot be reached is unlinked; one that membership doubts meanwhile
@@ -770,20 +753,6 @@ impl Mesh {
         #[cfg(test)]
         self.relays.probes.unlinked(id);
         self.step_links(links::Input::DirectFailed(id, true));
-    }
-
-    /// An open direct link to worker `id`, pooled or not: never a relayed
-    /// one, and no dial.
-    fn held_link(&self, id: WorkerId) -> Option<Arc<Link>> {
-        let open = |l: &Arc<Link>| l.worker == id && !l.relayed && !l.is_closed();
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
-            && open(link)
-        {
-            return Some(link.clone());
-        }
-        (self.links.lock().expect("links lock").values())
-            .find(|l| open(l) && l.is_member())
-            .cloned()
     }
 
     /// A direct link to worker `id`: one that is open, or a new one, never
@@ -857,8 +826,8 @@ impl Mesh {
             _ => true,
         };
         if replace {
-            let old = pool.insert(link.worker, link.clone());
-            drop(pool);
+            let old = pool.serve(link);
+            self.end_unserving(pool);
             // An old link from another start of the worker leads to a
             // process that is gone, after a restart with the same key: it
             // closes at once. One from the same start stays open.

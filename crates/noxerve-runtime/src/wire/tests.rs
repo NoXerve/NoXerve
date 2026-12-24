@@ -41,6 +41,7 @@ fn frames_round_trip() {
         credential: b"credential".to_vec(),
         proof: vec![7; 32],
         detail: [("name".to_string(), "a".to_string())].into(),
+        asks: Some(crate::wire::Asks::Watch),
     }));
     round_trip(Frame::Hello(Hello {
         version: VERSION,
@@ -51,8 +52,11 @@ fn frames_round_trip() {
         credential: vec![],
         proof: vec![],
         detail: BTreeMap::new(),
+        asks: None,
     }));
     round_trip(Frame::Join(Join { id: 1 }));
+    round_trip(Frame::Echo(crate::wire::Echo { id: 5 }));
+    round_trip(Frame::Echoed(crate::wire::Echo { id: 5 }));
     let start = |worker| Start {
         worker,
         incarnation: 2,

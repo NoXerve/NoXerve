@@ -75,18 +75,19 @@ const PROMISES: &[Promise] = &[
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // Known, as is the same count after a power loss below: the hold may
-    // pass through several holders while the waiting workers ask again and
-    // again, so a single run asks 12 to 88 frames at 30 or 300 workers, and
-    // whether the counted run keeps the promise turns on the draws of its
-    // seed (docs/benchmarks.md, "Replacing a lost holder"). Known until a
-    // successor waits for a handover in flight and contention ends by
-    // events; then hold both again.
+    // Known: the hold may pass through several holders while the waiting
+    // workers ask again and again, so a single run asks 10 to 88 frames at
+    // 30 or 300 workers, and whether the counted run keeps the promise turns
+    // on the draws of its seed (docs/benchmarks.md, "Replacing a lost
+    // holder"). Known until a successor waits for a handover in flight and
+    // contention ends by events; then hold it again.
     (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (POWER, "rounds/known", GOSSIP, "a probe, the wait for others' progress, then gossip", None),
     (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    (POWER, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
+    // The same count after a power loss holds on these draws; when they
+    // break it, it is a known excess again, as the one above.
+    (POWER, "asked after/frames", CONSTANT, "the same", None),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
     (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),

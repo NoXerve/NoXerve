@@ -176,6 +176,40 @@ async fn a_refused_peer_reads_the_refusal() {
     );
 }
 
+/// A start of the group that writes before it reads its refusal still reads
+/// it: the peer closed the link, so the send fails, and what came before the
+/// close is read all the same (protocol.md, section 9.7).
+#[tokio::test(start_paused = true)]
+async fn a_start_that_writes_before_it_reads_its_refusal_still_reads_it() {
+    let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let (mine, theirs) = pair(mesh.key.peer_id(), peer, 4);
+    let listen = "quic://127.0.0.1:9";
+    let hello = Mesh::hello_from(
+        "org.example.starts",
+        "",
+        listen,
+        3 << 32,
+        &[],
+        &Detail::default(),
+    );
+    let refused = Refused {
+        id: 0,
+        reason: RefusedReason::Superseded,
+        message: String::new(),
+        incarnation: Some(((mesh.incarnation >> 32) + 1) << 32),
+    };
+    for sent in [Frame::Hello(hello), Frame::Refused(refused)] {
+        theirs.send(wire::encode(&sent).unwrap()).await.unwrap();
+    }
+    drop(theirs);
+    let link = mesh.adopt(Box::new(mine));
+    let _ = link.post(&frame(1));
+    ticks(&mesh, 1_000).await;
+    assert!(mesh.is_passed(), "the refusal is read");
+}
+
 /// A link that takes no frame ends the wait once it closes: the worker
 /// does not wait for frames that can no longer go out.
 #[tokio::test(start_paused = true)]

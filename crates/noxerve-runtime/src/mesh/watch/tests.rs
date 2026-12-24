@@ -3,7 +3,7 @@
 
 use noxerve_membership::{Message, Status, Update};
 
-use super::super::tests::{alone, link_from, until};
+use super::super::tests::{Fed, alone, link_asking, link_from, until};
 use super::*;
 use crate::serve::worker_id;
 
@@ -22,6 +22,14 @@ fn membership(mesh: &Arc<Mesh>, seeds: Vec<String>) {
     mesh.core.lock().unwrap().view = Some(machine);
     mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
 }
+
+/// Opens a link to `mesh` from `peer`'s start `incarnation`, to watch a
+/// start.
+fn watching(mesh: &Arc<Mesh>, peer: PeerId, incarnation: u64) -> (Arc<Fed>, Sender) {
+    link_asking(mesh, peer, incarnation, Some(wire::Asks::Watch))
+}
+
+type Sender = mpsc::UnboundedSender<Bytes>;
 
 /// Tells `mesh` of `id` with `status`, as gossip from `from`.
 fn tell(mesh: &Arc<Mesh>, from: WorkerId, id: WorkerId, status: Status) {
@@ -71,7 +79,7 @@ async fn a_member_answers_a_watch_once_the_start_is_declared_dead() {
     membership(&mesh, Vec::new());
     let admitter = peer();
     tell(&mesh, admitter, admitter, Status::Alive);
-    let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    let (asker, tx) = watching(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
     tx.send(watch(5, admitter, 8 << 32)).unwrap();
     until("the watch is kept", || {
         mesh.watches.lock().unwrap().len() == 1
@@ -96,7 +104,7 @@ async fn a_member_answers_at_once_a_watch_on_a_start_a_later_one_passed() {
     let admitter = peer();
     tell(&mesh, admitter, admitter, Status::Alive);
     assert_eq!(mesh.hear(admitter, 9 << 32), Ok(()));
-    let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    let (asker, tx) = watching(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
     tx.send(watch(6, admitter, 8 << 32)).unwrap();
     until("the asker hears of the later start", || {
         gone(&asker.sent) == [(6, Some(9 << 32))]
@@ -111,7 +119,7 @@ async fn a_member_answers_at_once_a_watch_on_a_start_a_later_one_passed() {
 async fn a_worker_not_in_its_group_yet_answers_a_watch_once_it_is() {
     let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
     membership(&mesh, vec!["quic://127.0.0.1:7".into()]);
-    let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    let (asker, tx) = watching(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
     tx.send(watch(7, peer(), 8 << 32)).unwrap();
     until("the watch is kept", || {
         mesh.watches.lock().unwrap().len() == 1
@@ -152,7 +160,7 @@ async fn a_watch_is_dropped_with_its_link() {
     membership(&mesh, Vec::new());
     let admitter = peer();
     tell(&mesh, admitter, admitter, Status::Alive);
-    let (_asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
+    let (_asker, tx) = watching(&mesh, PeerKey::generate().unwrap().peer_id(), 1);
     tx.send(watch(8, admitter, 8 << 32)).unwrap();
     until("the watch is kept", || {
         mesh.watches.lock().unwrap().len() == 1
@@ -177,7 +185,7 @@ async fn an_event_about_a_worker_nobody_watches_visits_no_watch() {
     tell(&mesh, other, other, Status::Alive);
     let mut askers = Vec::new();
     for id in 1..=3 {
-        let (asker, tx) = link_from(&mesh, PeerKey::generate().unwrap().peer_id(), id);
+        let (asker, tx) = watching(&mesh, PeerKey::generate().unwrap().peer_id(), id);
         tx.send(watch(id, watched, 8 << 32)).unwrap();
         askers.push((asker, tx));
     }
@@ -209,10 +217,10 @@ async fn a_start_says_nothing_of_itself_or_of_one_it_ties_with() {
     let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
     membership(&mesh, Vec::new());
     let peer = PeerKey::generate().unwrap().peer_id();
-    let (asker, tx) = link_from(&mesh, peer, 1);
+    let (asker, tx) = watching(&mesh, peer, 1);
     tx.send(watch(1, mesh.me, mesh.incarnation)).unwrap();
     let other_peer = PeerKey::generate().unwrap().peer_id();
-    let (other, more) = link_from(&mesh, other_peer, 1);
+    let (other, more) = watching(&mesh, other_peer, 1);
     more.send(watch(2, mesh.me, mesh.incarnation ^ 2)).unwrap();
     until("the watch on itself is refused", || {
         let sent = asker.sent.lock().unwrap();
@@ -244,7 +252,7 @@ async fn watches_leave_the_link_that_serves_their_worker() {
     let first = serving();
     let mut links = Vec::new();
     for id in 1..=4 {
-        let (asker, tx) = link_from(&mesh, peer, 1);
+        let (asker, tx) = watching(&mesh, peer, 1);
         let start = match id % 2 {
             0 => (mesh.me, mesh.incarnation),
             _ => (7, 1),

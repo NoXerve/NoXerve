@@ -425,8 +425,7 @@ impl Task {
 impl Mesh {
     /// Whether a link to `worker` is open.
     fn links_to(&self, worker: WorkerId) -> bool {
-        let pool = self.pool.lock().expect("pool lock");
-        pool.get(&worker).is_some_and(|l| !l.is_closed())
+        self.pool.lock().expect("pool lock").open(worker).is_some()
     }
 
     /// The members the answer that admitted this worker named: its first

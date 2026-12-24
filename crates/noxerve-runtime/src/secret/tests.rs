@@ -47,6 +47,7 @@ fn debug_shows_no_secret_credential_or_proof() {
         credential: b"credential bytes".to_vec(),
         proof: vec![0xab; 32],
         detail: BTreeMap::new(),
+        asks: None,
     };
     let shown = format!("{hello:?}");
     assert!(!shown.contains("99") && !shown.contains("171"), "{shown}");
