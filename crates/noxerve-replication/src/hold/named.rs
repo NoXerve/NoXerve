@@ -60,17 +60,24 @@ impl HoldCandidate {
     /// the grant round, said more already, and that pre-vote is withdrawn:
     /// the candidate makes way nowhere, and asks again.
     pub(super) fn fail_grant(&mut self) -> Vec<Output> {
-        let spoke = matches!(&self.state, State::Grant { round, .. }
-            if round.spoke.iter().any(|v| self.made_way_at.contains(v)));
-        if self.made_way_at.is_empty() || spoke {
-            self.made_way_at.clear();
-            return self.fail_attempt(false);
-        }
-        let at = self.made_way_at.clone();
+        let at = self.ways_made();
         let mut out = self.fail_attempt(false);
         out.retain(|o| !matches!(o, Output::Withdraw(v, _) if at.contains(v)));
-        self.open.extend(at.iter().copied());
+        self.open.extend(at);
         out
+    }
+
+    /// The voters where the candidate makes way as its grant round under
+    /// way ends, however it ends: its pre-vote stays at each, and is not
+    /// withdrawn. None if one of them answered that pre-vote again during
+    /// the grant round: it said more already ([`fail_grant`](Self::fail_grant)).
+    pub(super) fn ways_made(&mut self) -> BTreeSet<WorkerId> {
+        let spoke = matches!(&self.state, State::Grant { round, .. }
+            if round.spoke.iter().any(|v| self.made_way_at.contains(v)));
+        if spoke {
+            self.made_way_at.clear();
+        }
+        self.made_way_at.clone()
     }
 
     /// Leaves out of the release round under way, which `out` begins, the

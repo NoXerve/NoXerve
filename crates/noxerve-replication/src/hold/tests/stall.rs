@@ -232,3 +232,57 @@ fn a_claim_lost_before_a_way_is_back_is_sent_again() {
     w.tick(20);
     assert_eq!(ids(&w), vec![10], "20 made way once it heard the claim");
 }
+
+/// Five voters, 4 and 5 out of 20's reach, and 10 apart from 20. 20's
+/// grant is refused `named` by voter 3, which names 10: 20 makes way
+/// there. Voter 2 then refuses it `held` by 10, which cannot release
+/// there as far as 20 knows: voter 2 counts out, too few voters are left,
+/// and the attempt ends as stalled. Its pre-vote stays at voter 3 as at
+/// voter 2: withdrawn there, 20 would wait for a word that never comes.
+#[test]
+fn a_stall_in_a_grant_round_keeps_the_way_made() {
+    let config = HoldConfig::new([1, 2, 3, 4, 5])
+        .unwrap()
+        .with_scheme(scheme());
+    let mut c = HoldCandidate::new(20, 1, config, 2);
+    c.members_apart(BTreeSet::from([10]));
+    let pre_votes = c.voters_out_of_reach(BTreeSet::from([4, 5]));
+    let Some(Output::Request(_, HoldRequest::PreVote { round, .. })) = pre_votes.first().cloned()
+    else {
+        panic!("{pre_votes:?}");
+    };
+    let yes = HoldReply::PreVote {
+        round,
+        refusal: None,
+        highest: token(0),
+    };
+    let mut out = Vec::new();
+    for v in [1, 2, 3] {
+        out = c.handle(v, sign(v, 20, yes));
+    }
+    let Some(Output::Request(_, HoldRequest::Grant { round, .. })) = out.first().cloned() else {
+        panic!("{out:?}");
+    };
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(0),
+    };
+    let held = HoldReply::Refused {
+        round,
+        refusal: Refusal::Held { holder: 10 },
+        highest: token(1),
+    };
+    c.handle(3, sign(3, 20, named));
+    assert_eq!(c.made_way_at(), &BTreeSet::from([3]));
+    let out = c.handle(2, sign(2, 20, held));
+    assert!(!c.is_attempting(), "{out:?}");
+    let withdrawn: Vec<WorkerId> = (out.iter())
+        .filter_map(|o| match o {
+            Output::Withdraw(v, _) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn, [1], "{out:?}");
+    assert_eq!(c.made_way_at(), &BTreeSet::from([3]));
+}

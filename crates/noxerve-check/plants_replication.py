@@ -60,6 +60,13 @@ PLANTS = {
             f"            && !{on('forgets-a-release-lost-in-its-round')}\n        {{",
         )
     ],
+    "withdraws-where-made-way-on-a-stall": [
+        (
+            REPLICATION + "hold/unreleased.rs",
+            "        let at = self.ways_made();\n",
+            f"        let at = if {on('withdraws-where-made-way-on-a-stall')} {{ BTreeSet::new() }} else {{ self.ways_made() }};\n",
+        )
+    ],
     "takes-no-handover-of-an-epoch-let-go": [
         (
             HOLD,
