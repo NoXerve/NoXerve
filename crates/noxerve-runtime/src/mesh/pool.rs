@@ -67,8 +67,18 @@ impl Pool {
         if draining || serving.is_some_and(|l| Arc::ptr_eq(l, link)) {
             return None;
         }
+        // A direct link of the start with its echo out keeps its way back
+        // when a relayed link replaces a relayed one: the relayed link
+        // replaced drains instead.
+        let echoing = self.echoing.get(&worker).and_then(|(e, _)| e.upgrade());
+        let keeps = link.relayed
+            && echoing.is_some_and(|e| {
+                !e.relayed && !e.is_closed() && e.incarnation() == link.incarnation()
+            });
         let mut lost: Vec<Weak<Link>> = Vec::new();
-        lost.extend(self.echoing.remove(&worker).map(|(e, _)| e));
+        if !keeps {
+            lost.extend(self.echoing.remove(&worker).map(|(e, _)| e));
+        }
         self.displaced.remove(&link.id);
         let old = self.serving.insert(worker, link.clone());
         if let Some(old) = old.as_ref().filter(|o| !o.is_closed()) {
@@ -77,7 +87,10 @@ impl Pool {
         let same = old.as_ref().filter(|o| {
             !Arc::ptr_eq(o, link) && !o.is_closed() && o.incarnation() == link.incarnation()
         });
-        lost.extend(match same {
+        if keeps {
+            lost.extend(same.map(Arc::downgrade));
+        }
+        lost.extend(match same.filter(|_| !keeps) {
             Some(old) => self.replaced.insert(worker, Arc::downgrade(old)),
             None => self.replaced.remove(&worker),
         });

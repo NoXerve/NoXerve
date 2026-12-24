@@ -2517,15 +2517,16 @@ mod tests {
         peer: PeerId,
         hello: Hello,
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
-        link_via(mesh, peer, hello, None)
+        link_via(mesh, peer, hello, (true, None))
     }
 
-    /// The same, relayed through `hop` if any.
+    /// The same, opened by this worker or the peer, and relayed through
+    /// `hop` if any.
     pub(super) fn link_via(
         mesh: &Arc<Mesh>,
         peer: PeerId,
         hello: Hello,
-        hop: Option<relay::Hop>,
+        (opened, hop): (bool, Option<relay::Hop>),
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let fed = Arc::new(Fed {
@@ -2559,7 +2560,7 @@ mod tests {
                 self.0.export(label)
             }
         }
-        mesh.adopt_with(Box::new(Shared(fed.clone())), true, hop);
+        mesh.adopt_with(Box::new(Shared(fed.clone())), opened, hop);
         tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
             .unwrap();
         (fed, tx)
