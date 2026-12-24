@@ -68,6 +68,11 @@ pub fn read(text: &str) -> Result<Counts, String> {
     Ok(counts)
 }
 
+/// Whether `noxerve-sim` counts `cost`, not the runs of `count_costs`.
+pub fn counts(cost: &str) -> bool {
+    CRASHES.iter().any(|(name, ..)| *name == cost)
+}
+
 /// The medians of reports of several seeds, and the value of each seed,
 /// so that no one seed's draws decide whether a promise holds.
 pub fn of_reports(texts: &[String]) -> Result<(Counts, BySeed), String> {

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use noxerve_bench::compare::{Counts as Instructions, read_baseline};
 use noxerve_bench::counts::{BySeed, Counts, by_seed, seeds_of};
 use noxerve_bench::docs::{filled, graphs, judge, tables};
-use noxerve_bench::drift::{drift, tolerance};
+use noxerve_bench::drift::{drift, missing, tolerance};
 use noxerve_bench::{crashes, instructions};
 
 const COUNTS: &str = "crates/noxerve-bench/counts.json";
@@ -86,6 +86,11 @@ fn check(
     if !runs.is_empty() {
         let (new, of_seeds) = counted_in(runs)?;
         seeds = of_seeds;
+        // A part of the count that did not run at a size that the runs
+        // counted, as when the matrix of CI leaves one out.
+        let sizes = seeds.keys().filter(|(cost, ..)| !crashes::counts(cost));
+        let sizes: std::collections::BTreeSet<u64> = sizes.map(|&(_, _, n)| n).collect();
+        faults.extend(missing(&counts, &new, &sizes));
         if !write {
             faults.extend(drift(&counts, &new));
         }

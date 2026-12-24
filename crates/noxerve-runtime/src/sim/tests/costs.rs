@@ -551,9 +551,10 @@ fn kinds(count: &Count, one: f64) -> Map<String, Json> {
 }
 
 /// The parts of a count. Each is counted in a world of its own, built from
-/// the same seed, so that what one part does never moves the draws of
-/// another: a change to calls, say, leaves the counts of a hold's
-/// replacement as they were.
+/// the same seed. Every world forms the group and uses the hold once, so a
+/// change to either moves every part; a change to anything else moves only
+/// the parts that use it: a change to calls, say, leaves the counts of a
+/// hold's replacement as they were.
 #[derive(Clone, Copy, Debug)]
 enum Part {
     /// The group forms, and then uses its hold.

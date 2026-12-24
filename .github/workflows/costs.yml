@@ -120,11 +120,22 @@ jobs:
       - name: Count the rounds after crashes
         run: |
           cargo build --release --locked -p noxerve-sim
+          pids=()
           for seed in 1 2 3 4 5; do
             target/release/noxerve-sim --members 1000 --only crashes --seed "$seed" \
-              --json "counted/crashes-$seed.json" > /dev/null &
+              --json "counted/crashes-$seed.json" > "counted/crashes-$seed.md" &
+            pids+=("$!")
           done
-          for job in $(jobs -p); do wait "$job"; done
+          # A seed that breaks a limit shows its tables, which name the limit.
+          status=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              status=1
+              echo "Seed $((i + 1)):"
+              cat "counted/crashes-$((i + 1)).md"
+            fi
+          done
+          exit "$status"
       - name: Check
         run: |
           cargo build --release --locked -p noxerve-bench --bin bench-costs

@@ -91,6 +91,29 @@ impl fmt::Display for Bound {
     }
 }
 
+/// How far above what its bound allows a cost may be before it breaks the
+/// bound: a share of the allowance, for the noise of draws, and an amount
+/// on top, for the resolution of the count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tolerance {
+    /// The share of the allowance, such as 0.1 for 10%.
+    pub share: f64,
+    /// The amount on top, in the cost's own unit.
+    pub least: f64,
+}
+
+impl Tolerance {
+    /// A share of the allowance alone.
+    pub const fn share(share: f64) -> Self {
+        Self { share, least: 0.0 }
+    }
+
+    /// The most that a cost may be where `allowed` is allowed.
+    pub fn most(self, allowed: f64) -> f64 {
+        allowed * (1.0 + self.share) + self.least
+    }
+}
+
 /// A measured cost that is above what its bound allows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Excess {
@@ -102,12 +125,12 @@ pub struct Excess {
     pub allowed: f64,
 }
 
-/// Where `series` is above `bound` by more than `tolerance`, such as 0.05
-/// for 5%. `None` if too few sizes were measured to say.
-pub fn excesses(series: &Series, bound: Bound, tolerance: f64) -> Option<Vec<Excess>> {
+/// Where `series` is above `bound` by more than `tolerance`. `None` if too
+/// few sizes were measured to say.
+pub fn excesses(series: &Series, bound: Bound, tolerance: Tolerance) -> Option<Vec<Excess>> {
     let mut found = Vec::new();
     let mut judge = |size, measured: f64, allowed: f64| {
-        if measured > allowed * (1.0 + tolerance) {
+        if measured > tolerance.most(allowed) {
             found.push(Excess {
                 size,
                 measured,
@@ -177,7 +200,7 @@ mod tests {
     }
 
     fn keeps(c: impl Fn(u64) -> f64, to: Growth) -> bool {
-        excesses(&series(c), Bound::Grows(to), 0.05)
+        excesses(&series(c), Bound::Grows(to), Tolerance::share(0.05))
             .unwrap()
             .is_empty()
     }
@@ -203,7 +226,12 @@ mod tests {
     #[test]
     fn a_constant_part_does_not_hide_a_growth() {
         let cost = |n| 10_000.0 + n as f64;
-        let found = excesses(&series(cost), Bound::Grows(Growth::Log), 0.05).unwrap();
+        let found = excesses(
+            &series(cost),
+            Bound::Grows(Growth::Log),
+            Tolerance::share(0.05),
+        )
+        .unwrap();
         let sizes: Vec<u64> = found.iter().map(|e| e.size).collect();
         assert_eq!(sizes, [3_000]);
         assert!(found[0].allowed < 11_000.0, "{found:?}");
@@ -216,7 +244,8 @@ mod tests {
         for [a, b, d] in [[100.0, 101.0, 104.0], [104.0, 100.0, 103.0]] {
             let cost: Series = [(30, a), (300, b), (3_000, d)].into();
             for declared in ALL {
-                let found = excesses(&cost, Bound::Grows(declared), 0.05).unwrap();
+                let found =
+                    excesses(&cost, Bound::Grows(declared), Tolerance::share(0.05)).unwrap();
                 assert_eq!(found, [], "{declared}");
             }
         }
@@ -226,9 +255,12 @@ mod tests {
     fn small_groups_say_nothing_about_growth() {
         let cost: Series = [(3, 1.0), (30, 50.0)].into();
         let bound = Bound::Grows(Growth::Constant);
-        assert_eq!(excesses(&cost, bound, 0.05), None);
-        assert_eq!(excesses(&Series::new(), Bound::AtMost(2.0), 0.05), None);
-        let above = excesses(&cost, Bound::AtMost(2.0), 0.05).unwrap();
+        assert_eq!(excesses(&cost, bound, Tolerance::share(0.05)), None);
+        assert_eq!(
+            excesses(&Series::new(), Bound::AtMost(2.0), Tolerance::share(0.05)),
+            None
+        );
+        let above = excesses(&cost, Bound::AtMost(2.0), Tolerance::share(0.05)).unwrap();
         assert_eq!(above.len(), 1);
     }
 
@@ -245,5 +277,25 @@ mod tests {
         let linear = exponent(&series(|n| 5.0 * n as f64)).unwrap();
         assert!((linear - 1.0).abs() < 1e-9);
         assert_eq!(exponent(&[(3, 1.0)].into()), None);
+    }
+
+    #[test]
+    fn a_round_on_top_keeps_an_improvement_from_breaking_a_larger_size() {
+        // Rounds of one crash: 300 workers one round better than 16 leave
+        // 1,000 workers 15 + 4 x 0.523 = 17.1, or 18.8 with 10%.
+        let cost: Series = [(30, 11.0), (300, 15.0), (1_000, 19.0)].into();
+        let log = Bound::Grows(Growth::Log);
+        assert_eq!(
+            excesses(&cost, log, Tolerance::share(0.1)).unwrap().len(),
+            1
+        );
+        let round = Tolerance {
+            share: 0.1,
+            least: 1.0,
+        };
+        assert!(excesses(&cost, log, round).unwrap().is_empty());
+        // A growth faster than log n still shows.
+        let linear: Series = [(30, 11.0), (300, 15.0), (1_000, 30.0)].into();
+        assert!(!excesses(&linear, log, round).unwrap().is_empty());
     }
 }
