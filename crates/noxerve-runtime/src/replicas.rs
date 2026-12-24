@@ -1407,7 +1407,7 @@ impl Replicas {
             let sent = moving.is_some();
             let to = moving.take().or_else(|| self.growth(mesh, name, key, &set));
             if let Some(to) = to
-                && self.grow(mesh, &k, to, sent, deadline).await?
+                && self.grow(mesh, &k, to, sent).await?
             {
                 set = self.register_set(mesh, name, key);
                 continue;
