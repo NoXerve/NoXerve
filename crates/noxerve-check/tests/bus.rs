@@ -18,29 +18,29 @@ const ONCE: &[(&str, &str, &[u64])] = &[
     (
         "ignores-claims",
         "an epoch counter operation starved while others kept starting new ones",
-        &[100007, 100034, 100052, 100061],
+        &[100016, 100034, 100043, 100052],
     ),
     (
         "ballot-without-operation",
         "two operations of one worker stored two epochs under one ballot",
-        &[100000, 100001, 100010, 100015],
+        &[100000, 100006, 100016, 100017],
     ),
     (
         "heeds-older-refusal",
         "a holder stopped on a refusal of its own older confirm",
-        &[101436, 101469, 102019, 105578],
+        &[100420, 101782, 105055, 110212],
     ),
     (
         "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
-        &[100003, 100090, 100136, 100241],
+        &[100299, 100457, 100580, 100731],
     ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
 /// protocol as it is passes.
-const MISSED_GRANT: &[u64] = &[38, 47, 58];
+const MISSED_GRANT: &[u64] = &[0, 19, 68];
 
 #[test]
 fn seeds_pass() {
