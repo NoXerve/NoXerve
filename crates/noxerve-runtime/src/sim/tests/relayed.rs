@@ -2,8 +2,8 @@
 //! could not be dialled is worth a dial again from the next round of
 //! membership, a relay that stands still is given up once membership
 //! suspects it, a stale suspicion of the worker that opened a stream ends
-//! nothing, an open that ended asks no candidate any more, and callers to
-//! one member share one open.
+//! nothing, an open that ended asks no candidate any more, callers to one
+//! member share one open, and an open whose process has ended ends too.
 
 use noxerve_membership::{Message, Status, Update};
 
@@ -283,6 +283,29 @@ fn callers_to_one_member_share_one_open() {
                 opens <= one_open,
                 "seed {seed}: {opens} streams for one open"
             );
+        });
+    }
+}
+
+/// The process of machine 1 crashes, and its program, which still has the
+/// handle, then opens a relayed link to machine 5. Its executor has ended
+/// and drops the open's task as it is given it, as tokio's does as it shuts
+/// down: the open ends without an outcome, rather than hold its thread up,
+/// and leaves no entry that a later open would wait on.
+#[test]
+fn an_open_whose_process_ended_ends() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.five().await;
+            let (one, five) = (group.worker(1).unwrap(), group.worker(5).unwrap().id());
+            group.crash(1);
+            let (first, got) = one.mesh().relay_to_counted(five).await;
+            assert!(got.is_err(), "seed {seed}: {:?}", got.map(|l| l.via));
+            let (second, got) = one.mesh().relay_to_counted(five).await;
+            assert!(got.is_err(), "seed {seed}: {:?}", got.map(|l| l.via));
+            assert_ne!(first, second, "seed {seed}: the ended open stayed");
         });
     }
 }
