@@ -227,45 +227,29 @@ fn a_lost_state_answering_breaks_the_second_design() {
     finds("amnesia", OutcomeModel::amnesia(Rules::Shortcut), ONE_SET);
 }
 
-/// Each bug planted in the current rules is found.
-#[test]
-#[ignore = "run by the protocol checks"]
-fn every_planted_bug_is_found() {
-    let plants = [
-        (
-            OutcomeMutant::FirstUseAfterFreeze,
-            OutcomeModel::growth(Rules::Current),
-        ),
-        (
-            OutcomeMutant::SkipPush,
-            OutcomeModel::growth(Rules::Current),
-        ),
-        (
-            OutcomeMutant::ExemptOldMembers,
-            OutcomeModel::shrinking(Rules::Current),
-        ),
-        (
-            OutcomeMutant::VoidDespitePush,
-            OutcomeModel::growth(Rules::Current),
-        ),
-        (
-            OutcomeMutant::ResolveIgnoresAccepts,
-            OutcomeModel::growth(Rules::Current),
-        ),
-        (
-            OutcomeMutant::DonePromisesNothing,
-            OutcomeModel::straddle(Rules::Current),
-        ),
-        (
-            OutcomeMutant::LostStateAnswers,
-            OutcomeModel::amnesia(Rules::Current),
-        ),
-        (
-            OutcomeMutant::PruneRegions,
-            OutcomeModel::pruned(Rules::Current),
-        ),
-    ];
-    for (mutant, m) in plants {
-        finds(&format!("{mutant:?}"), m.with(mutant), ONE_SET);
-    }
+/// Each bug planted in the current rules is found, by a test of its own,
+/// and breaks the property named.
+macro_rules! planted_bugs_are_found {
+    ($($test:ident: $mutant:ident in $scenario:ident),* $(,)?) => {$(
+        #[test]
+        #[ignore = "run by the protocol checks"]
+        fn $test() {
+            finds(
+                stringify!($mutant),
+                OutcomeModel::$scenario(Rules::Current).with(OutcomeMutant::$mutant),
+                ONE_SET,
+            );
+        }
+    )*};
+}
+
+planted_bugs_are_found! {
+    a_first_use_after_the_freeze_is_found: FirstUseAfterFreeze in growth,
+    a_carry_that_skips_its_pushes_is_found: SkipPush in growth,
+    old_members_exempt_is_found: ExemptOldMembers in shrinking,
+    void_despite_a_push_is_found: VoidDespitePush in growth,
+    a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth,
+    a_report_that_promises_nothing_is_found: DonePromisesNothing in straddle,
+    a_lost_state_that_answers_is_found: LostStateAnswers in amnesia,
+    pruned_regions_are_found: PruneRegions in pruned,
 }

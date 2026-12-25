@@ -12,6 +12,7 @@ impl OutcomeModel {
             mortal: 0,
             amnesiac: 0,
             resolvers: 1,
+            rounds: 2,
             faults: 0,
             clients: vec![0, 1],
             live: true,
@@ -91,6 +92,7 @@ impl OutcomeModel {
     pub fn rivals(rules: Rules, faults: u8) -> Self {
         Self {
             resolvers: 2,
+            rounds: 3,
             faults,
             ..Self::straddle(rules)
         }
