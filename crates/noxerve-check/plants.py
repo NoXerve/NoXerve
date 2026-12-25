@@ -80,6 +80,7 @@ MODELS = {
     "withdrawn-pre-vote-waits": "waits_model",
     "tells-a-holder-once": "waits_model",
     "keeps-a-way-made-when-granted": "hold_model",
+    "retries-a-refused-attempt-at-once": "hold_model",
     "makes-way-where-withdrawn": "waits_model",
     "releases-kept-where-made-way": "waits_model",
     "releases-where-made-way-on-a-back": "waits_model",

@@ -673,6 +673,15 @@ PLANTS = {
             f"        if spoke && !{on('makes-way-where-withdrawn')} {{",
         )
     ],
+    # A refused attempt asks again at once, not on the next event: while a
+    # voter refuses it, it asks without end within one round.
+    "retries-a-refused-attempt-at-once": [
+        (
+            HOLD,
+            "        self.stalled = stalled;\n",
+            f"        self.stalled = stalled && !{on('retries-a-refused-attempt-at-once')};\n",
+        )
+    ],
     "keeps-a-way-made-when-granted": [
         (
             HOLD,

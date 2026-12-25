@@ -53,6 +53,14 @@
 //!   hold throughout. Once calm, a candidate holds if one that wants the
 //!   hold is not behind the newest state version written: one behind waits
 //!   for its state to catch up, which the hold does not bring.
+//! - **Allowance.** With [`HoldModel::allowance`], the messages handled
+//!   in each round are counted against the allowance of protocol section
+//!   7.5 (attempts per event): `(1 + e) × c × a` with `e` the events of the
+//!   round, `c` the candidates and `a` the messages of one attempt
+//!   ([`per_attempt`]). Each action but a delivery is an event: a
+//!   candidate's round, a fault, a change of wish or view, a handover, a
+//!   write; calm is one more for each candidate and voter that it brings
+//!   back in reach.
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
@@ -107,6 +115,7 @@ use noxerve_replication::hold::{
 };
 use stateright::{Fairness, Model, Property};
 
+use crate::waits_model::per_attempt;
 use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
 
 /// The process that forges a certificate, outside the hold.
@@ -353,6 +362,12 @@ pub struct World {
     pub unwanted: u8,
     /// Changes of wish left.
     wishes: u8,
+    /// With the allowance, the messages handled in this round so far, and
+    /// the events of this round.
+    steps: u16,
+    events: u16,
+    /// A round handled more messages than its allowance.
+    pub storm: bool,
 }
 
 /// One step of the model.
@@ -433,6 +448,8 @@ pub struct HoldModel {
     pub split: bool,
     /// Changes of wish before calm.
     pub wishes: u8,
+    /// Count each round's messages against the allowance per event.
+    pub allowance: bool,
 }
 
 impl HoldModel {
@@ -456,6 +473,7 @@ impl HoldModel {
             prune: true,
             split: false,
             wishes: 0,
+            allowance: false,
         }
     }
 
@@ -523,6 +541,32 @@ impl HoldModel {
     fn wanted(&self, w: &World) -> bool {
         (w.candidates.iter().enumerate())
             .any(|(c, n)| w.unwanted & (1 << c) == 0 && n.candidate.version() >= w.version)
+    }
+
+    /// The messages one attempt of a candidate may send (protocol section
+    /// 7.5, attempts per event).
+    pub fn per_attempt(&self) -> u32 {
+        let n = self.voters().len() as u32;
+        per_attempt(n, n, self.candidates.len() as u32)
+    }
+
+    /// Counts `action` against the round's allowance: a delivery is a
+    /// message, anything else an event (see the module's allowance).
+    fn count(&self, w: &mut World, action: &Action) {
+        let c = self.candidates.len() as u32;
+        match action {
+            Action::Deliver(_) => w.steps = w.steps.saturating_add(1),
+            // A copy is a message more, and its fault an event.
+            Action::Duplicate(_) => {
+                w.steps = w.steps.saturating_add(1);
+                w.events = w.events.saturating_add(1);
+            }
+            // A new round starts its count afresh (see `new_round`).
+            Action::Round | Action::Calm => return,
+            _ => w.events = w.events.saturating_add(1),
+        }
+        let allowed = (1 + u32::from(w.events)) * c * self.per_attempt();
+        w.storm |= u32::from(w.steps) > allowed;
     }
 
     fn voter_index(&self, id: WorkerId) -> Option<usize> {
@@ -853,6 +897,8 @@ impl HoldModel {
 
     fn new_round(&self, w: &mut World) {
         w.round += 1;
+        w.steps = 0;
+        w.events = 0;
         w.net.new_round();
         for c in &mut w.candidates {
             c.ticked = false;
@@ -912,6 +958,9 @@ impl Model for HoldModel {
             split: false,
             unwanted: 0,
             wishes: self.wishes,
+            steps: 0,
+            events: 0,
+            storm: false,
         }]
         .into_iter()
         .map(|mut w| {
@@ -928,6 +977,9 @@ impl Model for HoldModel {
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        if w.storm {
+            return;
+        }
         let faulty = !w.calm && w.faults > 0;
         // Within a round: the next message, then the next candidate's round.
         if let Some(e) = w.net.next() {
@@ -1030,11 +1082,18 @@ impl Model for HoldModel {
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
         let mut w = w.clone();
+        if self.allowance {
+            self.count(&mut w, &action);
+        }
         match action {
             Action::Round => self.new_round(&mut w),
             Action::Calm => {
                 self.new_round(&mut w);
                 w.calm = true;
+                // Calm, and each candidate's news of every voter back.
+                let c = self.candidates.len();
+                let back = 1 + c * (self.voters().len() + 1);
+                w.events = u16::try_from(back).unwrap_or(u16::MAX);
                 w.calm_from = w.voters.iter().map(|v| v.durable().highest).max();
                 // Membership is right from now on: every voter is up and
                 // knows every candidate alive, in its current lifetime.
@@ -1285,6 +1344,10 @@ impl Model for HoldModel {
                 !w.sink_regressed
             }),
             Property::always(
+                "each round's messages stay within the allowance",
+                |_, w: &World| !w.storm,
+            ),
+            Property::always(
                 "two certificates for one epoch convict the liar alone",
                 |_, w: &World| !w.wrongly,
             ),
@@ -1323,9 +1386,7 @@ impl Model for HoldModel {
                 // hold: a holder may stop, but another follows.
                 Property::leads_to(
                     "once calm, some candidate holds",
-                    |m: &Self, w: &World| {
-                        w.calm && w.round + ACQUIRE <= m.horizon && m.wanted(w)
-                    },
+                    |m: &Self, w: &World| w.calm && w.round + ACQUIRE <= m.horizon && m.wanted(w),
                     |m: &Self, w: &World| !m.holders(w).is_empty(),
                 ),
                 Property::leads_to(
