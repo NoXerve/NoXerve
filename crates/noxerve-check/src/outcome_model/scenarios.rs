@@ -242,6 +242,37 @@ impl OutcomeModel {
         }
     }
 
+    /// A push that counts as taken while its receiver still runs. The
+    /// stem grows from {1} to {1, 4} and shrinks to {1} again, and the
+    /// key's first sets are {1}, {4} and {1}. A first use at 0 completes on
+    /// 1, which pushes its record to 4; membership declares 4 dead while it
+    /// still runs, and the change to 2 drops it. The push counts as taken,
+    /// so the change to 1 completes with nobody counted out. If 4 learns of
+    /// that completion before it learns of the change to 2, it holds no
+    /// record, and the lifetimes of the set at 0 outside the out set are a
+    /// write quorum: rule 8 gives it `void` at 0, and it takes a first use
+    /// at 1.
+    pub fn unreached(rules: Rules) -> Self {
+        Self {
+            returning: bit(4),
+            ..Self::scenario(vec![0b10, 0b1_0010, 0b10], vec![4, 1], 1, rules)
+        }
+    }
+
+    /// [`Self::one_returning`] where worker 3 may die as well. A stray
+    /// first use reaches only 2, and 1 is declared dead, so the completion
+    /// counts 1 out; 2 and 3 report, and 4 holds 2's record alone, which
+    /// gives it no outcome. A round after the completion hears 2 and 3, and
+    /// 3 dies. Worker 1 comes back with its state, so 1 and 2 are a write
+    /// quorum up with their state, but 1 answers no round after the
+    /// completion, and the round cannot end.
+    pub fn one_returning_mortal(rules: Rules) -> Self {
+        Self {
+            mortal: bit(3),
+            ..Self::one_returning(rules)
+        }
+    }
+
     /// A key relayed over three first sets of one: {1} at 0, {2} at 1 and
     /// {3} at 2, the stem growing at each change. A first use at 0
     /// completes on 1, whose push reaches 2; 2 must mark the epoch for 3,
