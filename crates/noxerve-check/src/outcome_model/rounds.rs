@@ -22,7 +22,7 @@ impl OutcomeModel {
         let j = (0..node.epoch as usize).find(|&j| node.known[j].is_none())?;
         // Before the completion, only for a first use it holds, and once:
         // a refused resolver waits for the completion's ballot.
-        let early = (w.complete as usize) <= j;
+        let early = (node.heard as usize) <= j;
         if early && (node.held.is_empty() || w.early) {
             return None;
         }
@@ -41,7 +41,7 @@ impl OutcomeModel {
     pub(super) fn decree_value(&self, w: &World, m: u8, j: usize) -> Option<Outcome> {
         let n = &w.members[m as usize];
         if !self.current()
-            || (w.complete as usize) <= j
+            || (n.heard as usize) <= j
             || self.residual(w, j)
             || self.place(j + 1) & bit(m) == 0
             || w.unreached[j + 1] & bit(m) != 0
@@ -61,6 +61,20 @@ impl OutcomeModel {
             .filter(|(_, b, _)| *b < COMPLETION)
             .max_by_key(|(_, b, _)| *b);
         Some(best.map_or(Outcome::Void, |(_, _, o)| o))
+    }
+
+    /// Member `to` handles a round message at `j` under `b`: it stores the
+    /// stem of `j + 1` first, and a round after the completion carries the
+    /// decree, which it stores too if it knows the completion before.
+    fn take_round(&self, w: &mut World, to: u8, j: u8, b: u8) {
+        if w.members[to as usize].epoch <= j {
+            self.learn(w, to, j + 1);
+        }
+        let node = &mut w.members[to as usize];
+        if self.since_third() && b >= COMPLETION && node.heard == j {
+            node.heard = j + 1;
+            self.carry_owed(w, to);
+        }
     }
 
     /// Whether member `to` stays out of a round at `j` under `ballot`;
@@ -91,19 +105,21 @@ impl OutcomeModel {
         if self.silent(w, to, j, b, decreed) {
             return;
         }
-        if w.members[to as usize].epoch <= j {
-            self.learn(w, to, j + 1);
-        }
+        self.take_round(w, to, j, b);
         let at = j as usize;
         let node = &mut w.members[to as usize];
-        // An equal ballot is the same round's: a copy is promised again.
-        if b < node.promised[at] {
-            if heard {
-                w.open.retain(|r| r.ballot != b);
+        // An equal ballot is the same round's: a copy is promised again. A
+        // member that knows the outcome answers with it, and keeps no
+        // promise.
+        if node.known[at].is_none() {
+            if b < node.promised[at] {
+                if heard {
+                    w.open.retain(|r| r.ballot != b);
+                }
+                return;
             }
-            return;
+            node.promised[at] = b;
         }
-        node.promised[at] = b;
         let (known, accepted) = (node.known[at], node.accepted[at]);
         let s = self.place(at);
         let Some(r) = w.open.iter_mut().find(|r| r.ballot == b && heard) else {
@@ -152,9 +168,7 @@ impl OutcomeModel {
         if self.silent(w, to, j, b, decreed) {
             return;
         }
-        if w.members[to as usize].epoch <= j {
-            self.learn(w, to, j + 1);
-        }
+        self.take_round(w, to, j, b);
         let at = j as usize;
         let node = &mut w.members[to as usize];
         let other = node.known[at].is_some_and(|k| k != value) && self.since_third();
@@ -164,8 +178,12 @@ impl OutcomeModel {
             }
             return;
         }
-        node.promised[at] = b;
-        node.accepted[at] = Some((b, value));
+        // A member that knows this outcome answers `settled` and stores
+        // nothing more.
+        if node.known[at].is_none() {
+            node.promised[at] = b;
+            node.accepted[at] = Some((b, value));
+        }
         let (done, carried) = (node.done, node.carried > j);
         self.note_chosen(w, at);
         let next = j + 1;
@@ -183,9 +201,10 @@ impl OutcomeModel {
             // Accepted after its report: pushed before it answers.
             for r in members(others) {
                 let records = &mut w.members[r as usize].records[at];
-                records.retain(|(x, _, _)| *x != to);
-                records.push((to, b, value));
-                records.sort_unstable_by_key(|x| x.0);
+                if !records.contains(&(to, b, value)) {
+                    records.push((to, b, value));
+                    records.sort_unstable();
+                }
             }
         }
         let s = self.place(at);
@@ -202,14 +221,12 @@ impl OutcomeModel {
         // and its own: each member it reaches that knows no outcome there
         // takes this one, and one that knows another shows in the
         // property that outcomes agree.
-        // The resolver stores it too, also while its lifetime is declared
-        // dead, as one that a push did not reach is.
-        let reach = s | self.place(w.members[by as usize].epoch as usize) | bit(by);
-        for m in members(reach) {
-            let n = &w.members[m as usize];
-            if !n.gone() || (m == by && n.alive && n.lost.is_none()) {
-                Self::know(w, m, at, value);
-            }
+        // The resolver stores it, also while its lifetime is declared dead,
+        // as one that a push did not reach is, and then tells the others.
+        let reach = s | self.place(w.members[by as usize].epoch as usize);
+        Self::know(w, by, at, value);
+        for m in members(reach & !bit(by)) {
+            Self::send(w, by, m, Msg::Know(j, value));
         }
         self.settle_all(w);
     }

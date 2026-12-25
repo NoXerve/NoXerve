@@ -12,7 +12,7 @@ impl OutcomeModel {
             return j as usize == e;
         }
         node.epoch as usize == e
-            && (e == 0 || self.place(e - 1) & bit(m) != 0 || w.complete as usize >= e)
+            && (e == 0 || self.place(e - 1) & bit(m) != 0 || node.heard as usize >= e)
     }
 
     /// Whether the key can be used. Under the first design: a write quorum
@@ -79,12 +79,13 @@ impl OutcomeModel {
             .map(|m| {
                 let n = &w.members[m as usize];
                 format!(
-                    "w{m}{}{}{}{}@{} carried {} done {} promised {:?} acc {:?} known {:?} pin {:?}",
+                    "w{m}{}{}{}{}@{} heard {} carried {} done {} promised {:?} acc {:?} known {:?} pin {:?}",
                     if n.alive { "" } else { " dead" },
                     if n.lost.is_some() { " lost" } else { "" },
                     if n.declared { " declared" } else { "" },
                     if n.later { " back" } else { "" },
                     n.epoch,
+                    n.heard,
                     n.carried,
                     n.done,
                     n.promised,

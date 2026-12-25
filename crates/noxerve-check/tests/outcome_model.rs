@@ -62,23 +62,19 @@
 //!   is told to, and the set the round is on is told it either way. In
 //!   `one_returning`, members resolve also where rule 8 gives them the
 //!   outcome, so that rounds after the completion run there.
-//! - **Telling.** The resolver's outcome and a client's `used` notice
-//!   reach their receivers in one step, or, for the notice, not at all: a
-//!   member told late acts meanwhile as one never told, which every run
-//!   where it is outside the resolver's reach covers. A member that knows
-//!   another outcome keeps it, and the property that outcomes agree shows
-//!   it.
+//! - **Telling.** The resolver's outcome and a client's `used` notice are
+//!   messages, handled in any order with the rest; that each member
+//!   learns the completion for itself is a step of its own. A member that
+//!   knows another outcome keeps it, and the property that outcomes agree
+//!   shows it.
 //! - **Markers** are what a worker knows when it pushes. It does not push
 //!   again what it learns later: the receiver then holds an undecided
 //!   marker and resolves, which every run covers. With two epochs, as in
 //!   most scenarios, there are no markers; `pruned`, `lazy_entry` and
 //!   `relay` have three, `relay` with first sets of one.
 //! - **What rule 13 drops.** A worker that left the first set drops what
-//!   was pushed to it, and then derives nothing from it. It keeps an
-//!   outcome it was pushed: no scenario brings a worker back into a first
-//!   set it left, where alone it would read that outcome again. Its own
-//!   record it keeps until it knows the outcome (see the model's
-//!   reductions).
+//!   was pushed to it, records and outcomes, and then derives nothing from
+//!   it. Its own record and promise it drops as it stores the outcome.
 //! - **Lifetimes.** A worker that lost its state is not taken in again by
 //!   a later change: it would be a newcomer, as `growth` and `relay`
 //!   search. Lifetimes that come back with their state do so in
@@ -104,7 +100,9 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use noxerve_check::outcome_model::{Action, Faults, OutcomeModel, OutcomeMutant, Rules, World};
+use noxerve_check::outcome_model::{
+    Action, Envelope, Faults, Msg, OutcomeModel, OutcomeMutant, Rules, World,
+};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// One exhaustive check at a time: each can take gigabytes.
@@ -345,6 +343,159 @@ breaks! {
     a_dropped_record_breaks_the_third_design: growth under Third breaks ONE_SET,
     an_unreached_receiver_breaks_the_fourth_design: unreached under Fourth breaks AGREE,
     a_silent_out_set_breaks_the_fourth_design: one_returning_mortal under Fourth breaks USABLE,
+    a_record_dropped_for_a_notice_breaks_the_current_design: notice under Current breaks ONE_SET,
+    // Searched with faults first (`faults_first`), which changes only the
+    // order of the search, not what it finds; the replay below is the
+    // execution itself.
+    an_out_set_beside_unreached_receivers_breaks_the_current_design: out_and_unreached under Current breaks USABLE,
+}
+
+/// Takes the first action enabled in `w` that `pick` accepts, and fails
+/// naming `what` if there is none.
+fn take(
+    m: &OutcomeModel,
+    w: &World,
+    what: &str,
+    pick: impl Fn(&Action) -> bool,
+    trace: &mut String,
+) -> World {
+    let mut actions = Vec::new();
+    m.actions(w, &mut actions);
+    let Some(a) = actions.into_iter().find(|a| pick(a)) else {
+        panic!("{what}: not enabled in\n{}\n{trace}", m.describe(w));
+    };
+    *trace += &format!("  {a:?}\n");
+    m.next_state(w, a).expect("a next state")
+}
+
+fn deliver(from: u8, to: u8, msg: impl Fn(&Msg) -> bool) -> impl Fn(&Action) -> bool {
+    move |a: &Action| matches!(a, Action::Deliver(Envelope { from: f, to: t, msg: x }) if *f == from && *t == to && msg(x))
+}
+
+/// The execution of `out_and_unreached`, replayed step by step: each step
+/// must be enabled, and once nothing but faults is left, the key is not
+/// usable while every first set keeps a write quorum up with its state.
+/// A stray first use reaches 1 alone, 3 is declared dead and dropped,
+/// 4 and 5 are declared dead before 1's push reaches them and dropped by
+/// the change to 2, certified early, and 2 dies once it reported. The
+/// completion of the change to 1 counts 3 out and names 4 and 5 as not
+/// reached; all three come back. Worker 1 resolves the outcome at 0, and
+/// no round knows the decree's value, so 3 stays out and the round hears
+/// 1 alone.
+#[test]
+fn an_out_set_beside_unreached_receivers_replays_against_the_current_design() {
+    let m = OutcomeModel::out_and_unreached(Rules::Current);
+    let mut w = m.init_states().remove(0);
+    let mut trace = String::new();
+    let t = &mut trace;
+    let is = |x: Action| move |a: &Action| *a == x;
+    w = take(&m, &w, "a first use at 0", is(Action::Start(0)), t);
+    w = take(
+        &m,
+        &w,
+        "it reaches 1",
+        deliver(10, 1, |x| *x == Msg::First(0, 0)),
+        t,
+    );
+    w = take(&m, &w, "3 declared", is(Action::Declare(3)), t);
+    w = take(&m, &w, "the change to 1", is(Action::Certify), t);
+    w = take(&m, &w, "3 learns of it", is(Action::Learn(3)), t);
+    w = take(
+        &m,
+        &w,
+        "3 refuses the first use",
+        deliver(10, 3, |x| *x == Msg::First(0, 0)),
+        t,
+    );
+    w = take(&m, &w, "1 learns and pushes", is(Action::Learn(1)), t);
+    w = take(&m, &w, "4 declared", is(Action::Declare(4)), t);
+    w = take(&m, &w, "5 declared", is(Action::Declare(5)), t);
+    w = take(&m, &w, "2 learns", is(Action::Learn(2)), t);
+    w = take(
+        &m,
+        &w,
+        "2 reports and dies",
+        |a| matches!(a, Action::Reported(2, then) if **then == Action::Die(2)),
+        t,
+    );
+    w = take(&m, &w, "the change to 2", is(Action::Certify), t);
+    w = take(
+        &m,
+        &w,
+        "1 reports, and the change to 1 completes",
+        |a| matches!(a, Action::Reported(1, then) if **then == Action::Complete),
+        t,
+    );
+    for r in [3, 4, 5] {
+        w = take(
+            &m,
+            &w,
+            "a declared worker comes back",
+            is(Action::Return(r)),
+            t,
+        );
+    }
+    w = take(&m, &w, "1 hears the completion", is(Action::Hear(1)), t);
+    w = take(
+        &m,
+        &w,
+        "1 learns of the change to 2",
+        is(Action::Learn(1)),
+        t,
+    );
+    w = take(
+        &m,
+        &w,
+        "1 reports, and the change to 2 completes",
+        |a| matches!(a, Action::Reported(1, then) if **then == Action::Complete),
+        t,
+    );
+    w = take(&m, &w, "1 hears that completion", is(Action::Hear(1)), t);
+    w = take(
+        &m,
+        &w,
+        "1 resolves the outcome at 0",
+        is(Action::Resolve(1)),
+        t,
+    );
+    w = take(
+        &m,
+        &w,
+        "1 promises",
+        deliver(1, 1, |x| matches!(x, Msg::Resolve(0, _, false))),
+        t,
+    );
+    w = take(
+        &m,
+        &w,
+        "3 stays out",
+        deliver(1, 3, |x| matches!(x, Msg::Resolve(0, _, false))),
+        t,
+    );
+    // Whatever is left to do, in the order the model offers it.
+    for _ in 0..10_000 {
+        let mut actions = Vec::new();
+        m.actions(&w, &mut actions);
+        let Some(a) = actions.into_iter().find(|a| !a.is_fault()) else {
+            break;
+        };
+        *t += &format!("  {a:?}\n");
+        w = m.next_state(&w, a).expect("a next state");
+    }
+    let usable = m
+        .properties()
+        .into_iter()
+        .find(|p| p.name == USABLE)
+        .expect("the property");
+    assert!(
+        !(usable.condition)(&m, &w),
+        "the key is usable after\n{trace}{}",
+        m.describe(&w)
+    );
+    eprintln!(
+        "outcome model, out_and_unreached: replayed, the key is not usable:\n{trace}{}",
+        m.describe(&w)
+    );
 }
 
 /// Lifetimes that come back after the completion counted them out break

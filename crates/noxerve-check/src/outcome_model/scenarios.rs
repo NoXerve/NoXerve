@@ -20,6 +20,7 @@ impl OutcomeModel {
             prunes: true,
             clients: vec![0, 1],
             live: true,
+            faults_first: false,
             rules,
             mutant: OutcomeMutant::None,
         }
@@ -307,6 +308,44 @@ impl OutcomeModel {
             clients: vec![0],
             rounds: 1,
             ..Self::scenario(vec![0b1_1110, 0b1_1000], vec![1, 2, 3, 4], 4, rules)
+        }
+    }
+
+    /// A first use whose `used` notice lets its records go. The first set
+    /// at 0 is {1, 2, 3}, at 1 it is {4, 5, 1}: the change adds 4 and 5,
+    /// ranked first. A first use at 0 completes on 1 and 2, which store
+    /// its notice and drop their records there (rule 13). Nothing of epoch
+    /// 0 is pushed, so 4 and 5 take `void` there by rule 8, and then a
+    /// first use at 1.
+    pub fn notice(rules: Rules) -> Self {
+        Self::scenario(vec![0b1110, 0b11_1110], vec![4, 5, 1, 2, 3], 3, rules)
+    }
+
+    /// An out set beside receivers that a push did not reach, and a death.
+    /// The first set at 0 is {1, 2, 3}, at 1 it is {4, 5, 2}, and at 2 it
+    /// is {1, 3}. A stray first use reaches 1 alone. Membership declares 3
+    /// dead, the change to 1 drops it, and its completion counts it out.
+    /// It declares 4 and 5 dead before 1's push reaches them, and 2 dies
+    /// once it reported; the change to 2, certified early, drops all three,
+    /// so the decree of the change to 1 names 4 and 5 as not reached. All
+    /// three declared come back with their state. A write quorum of each
+    /// first set is up, but no member of the set at 1 that is up took every
+    /// push, so no round knows the decree's value, and a round without it
+    /// hears only 1 of the set at 0. One round runs: nobody holds a first
+    /// use, so none runs before the completion.
+    pub fn out_and_unreached(rules: Rules) -> Self {
+        Self {
+            mortal: bit(2),
+            returning: bit(3) | bit(4) | bit(5),
+            clients: vec![0],
+            rounds: 1,
+            faults_first: true,
+            ..Self::scenario(
+                vec![0b1110, 0b11_0110, 0b1010],
+                vec![4, 5, 2, 1, 3],
+                3,
+                rules,
+            )
         }
     }
 

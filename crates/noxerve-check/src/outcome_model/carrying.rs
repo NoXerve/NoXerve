@@ -23,7 +23,7 @@ impl OutcomeModel {
                 return;
             }
             let c = node.carried + 1;
-            if self.defers() && c >= 2 && w.complete < c - 1 {
+            if self.defers() && c >= 2 && node.heard < c - 1 {
                 return;
             }
             let node = &mut w.members[m as usize];
@@ -157,19 +157,24 @@ impl OutcomeModel {
         }
         self.stems[(c - 1) as usize] & bit(m) != 0
             && node.pushing[c as usize] == 0
-            && (c < 2 || w.complete >= c - 1)
+            && (c < 2 || node.heard >= c - 1)
             && !self.silenced(w, m, c)
     }
 
     /// Worker `m` reports the next change, and its report promises the
-    /// completion's ballot for the outcome at the epoch before.
+    /// completion's ballot for the outcome at the epoch before, unless it
+    /// knows that outcome.
     pub(super) fn report(&self, w: &mut World, m: u8) {
         let node = &mut w.members[m as usize];
         node.done += 1;
-        // It names the receivers its pushes counted as taken unanswered.
-        w.unreached[node.done as usize] |= node.skipped[node.done as usize];
+        // It names the receivers its pushes counted as taken unanswered. A
+        // report after the decree counts for nothing (rule 7).
+        if w.complete < node.done {
+            w.unreached[node.done as usize] |= node.skipped[node.done as usize];
+        }
         let before = (node.done - 1) as usize;
-        if self.done_promises() && self.place(before) & bit(m) != 0 {
+        if self.done_promises() && self.place(before) & bit(m) != 0 && node.known[before].is_none()
+        {
             node.promised[before] = node.promised[before].max(COMPLETION);
         }
         // The changes it carried since from outside the set before have
@@ -180,9 +185,10 @@ impl OutcomeModel {
     }
 
     /// Whether worker `m` may drop something by rule 13: it is not in the
-    /// object's first set at its own epoch, the change that removed it is
-    /// complete, it pushed what it holds on, and it holds what was pushed
-    /// to it there, or under the third design a record of its own.
+    /// object's first set at its own epoch, it knows the change that
+    /// removed it complete, it pushed what it holds on, and it holds what
+    /// was pushed to it: records, or outcomes at epochs whose first set
+    /// does not hold it. Under the third design also a record of its own.
     pub(super) fn prunable(&self, w: &World, m: u8) -> bool {
         let n = &w.members[m as usize];
         let e = n.epoch as usize;
@@ -190,7 +196,7 @@ impl OutcomeModel {
             || !self.prunes
             || n.gone()
             || self.place(e) & bit(m) != 0
-            || (w.complete as usize) < e
+            || (n.heard as usize) < e
             || n.carried < n.epoch
             || n.pushing.iter().any(|&p| p != 0)
         {
@@ -198,8 +204,17 @@ impl OutcomeModel {
         }
         let own = self.drops_own();
         (0..e).any(|j| {
-            !n.records[j].is_empty() || (own && (n.accepted[j].is_some() || n.promised[j] != 0))
+            !n.records[j].is_empty()
+                || self.pushed_outcome(n, m, j)
+                || (own && (n.accepted[j].is_some() || n.promised[j] != 0))
         })
+    }
+
+    /// Whether `n` holds an outcome at `j` that was pushed to it: one at an
+    /// epoch whose first set does not hold it. One whose first set holds it
+    /// stands for its own record there, which it keeps (rule 13).
+    fn pushed_outcome(&self, n: &Member, m: u8, j: usize) -> bool {
+        self.since_fourth() && n.known[j].is_some() && self.place(j) & bit(m) == 0
     }
 
     /// Worker `m` drops what [`Self::prunable`] names.
@@ -209,6 +224,10 @@ impl OutcomeModel {
         for j in 0..n.epoch as usize {
             if !n.records[j].is_empty() {
                 n.records[j].clear();
+                n.pruned |= bit(j as u8);
+            }
+            if self.pushed_outcome(n, m, j) {
+                n.known[j] = None;
                 n.pruned |= bit(j as u8);
             }
             if own && (n.accepted[j].is_some() || n.promised[j] != 0) {
