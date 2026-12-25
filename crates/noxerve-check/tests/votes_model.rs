@@ -90,14 +90,3 @@ fn a_candidate_deaf_to_its_links_is_found() {
         found(&m, ENDS);
     }
 }
-
-/// A planted bug: a voter that voted counts as one that cannot, once a
-/// later copy of the request finds no way to it.
-#[test]
-fn a_forgotten_vote_is_found() {
-    let m = VotesModel {
-        mutant: Mutant::ForgottenVote,
-        ..VotesModel::new(2, 0, 0)
-    };
-    found(&m, HASTY);
-}

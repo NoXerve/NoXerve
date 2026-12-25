@@ -143,7 +143,7 @@ fn an_ack_that_brings_its_sender_back_starts_a_full_list_exchange() {
         gossip: vec![alive(2, 1)],
     };
     let out = m.receive(2, ack);
-    assert_eq!(out.events, vec![Event::Joined(2)]);
+    assert_eq!(out.events, vec![Event::Joined(2, None)]);
     assert!(
         out.messages
             .iter()
@@ -175,7 +175,7 @@ fn a_full_list_suspects_a_member_held_alive_that_it_declares_dead() {
         reply: false,
     };
     let out = m.receive(3, list);
-    assert_eq!(out.events, vec![Event::Suspected(2)]);
+    assert_eq!(out.events, vec![Event::Suspected(2, None)]);
     assert_eq!(m.status(2), Some(Status::Suspect));
     // A list's verdict applies at once to a member held suspected, and
     // gossip's verdicts always do.
@@ -184,9 +184,34 @@ fn a_full_list_suspects_a_member_held_alive_that_it_declares_dead() {
         members: vec![with(alive(2, 0), Status::Dead)],
         reply: false,
     };
-    assert_eq!(m.receive(3, list).events, vec![Event::Died(2)]);
+    assert_eq!(m.receive(3, list).events, vec![Event::Died(2, None)]);
     let out = m.receive(3, gossip(3, vec![with(alive(4, 0), Status::Dead)]));
-    assert_eq!(out.events, vec![Event::Died(4)]);
+    assert_eq!(out.events, vec![Event::Died(4, None)]);
+}
+
+/// A full list's verdict on a later start than the one held alive is a
+/// suspicion only, whatever its incarnation, as one on the start held at
+/// its incarnation or a higher one is. One on an earlier start changes
+/// nothing.
+#[test]
+fn a_full_list_suspects_a_later_start_whatever_its_incarnation() {
+    let mut m = with_members([3, 4]);
+    m.receive(2, gossip(0, vec![of_start(alive(2, 5), "20")]));
+    let sync = |heartbeat, members| Message::Sync {
+        heartbeat,
+        members,
+        reply: false,
+    };
+    let earlier = with(of_start(alive(2, 9), "10"), Status::Dead);
+    assert_eq!(m.receive(3, sync(1, vec![earlier])).events, vec![]);
+    assert_eq!(m.status(2), Some(Status::Alive));
+    let later = with(of_start(alive(2, 0), "30"), Status::Dead);
+    let out = m.receive(3, sync(2, vec![later]));
+    assert_eq!(
+        out.events,
+        vec![Event::Updated(2), Event::Suspected(2, Some(30))]
+    );
+    assert_eq!(m.status(2), Some(Status::Suspect));
 }
 
 /// A tombstone, a dead or left record with an empty address and no

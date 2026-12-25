@@ -2,11 +2,12 @@
 //! dead verdicts, the updates it applies, and the members it lost.
 
 use noxerve_placement::WorkerId;
+use noxerve_replication::starts_after;
 
 use super::probe::{CHECKS, tries};
 use super::record::{FRESH_ROUNDS, First, Lost, Record, Suspicion};
 use super::rumors::Class;
-use super::{Event, Membership, Outgoing, mix};
+use super::{Event, Membership, Outgoing, mix, start_of};
 use crate::wire::{Message, START_KEY, Status, Update};
 
 impl Membership {
@@ -30,6 +31,7 @@ impl Membership {
             } else {
                 self.in_view += 1;
                 self.arrivals += 1;
+                self.grown = self.round;
                 r.arrival = self.arrivals;
                 self.add_to_order(id);
             }
@@ -40,7 +42,9 @@ impl Membership {
         }
         if !status.in_view() {
             self.alone.remove(&id);
-            self.graves.push_back((self.progress, id, incarnation));
+            let start = start_of(&self.members[&id].meta);
+            self.graves
+                .push_back((self.progress, id, incarnation, start));
         }
         match status {
             Status::Dead if was_in => {
@@ -134,7 +138,8 @@ impl Membership {
             self.suspects.insert(id, s);
             self.unsettled = true;
             if status == Status::Alive {
-                self.out.events.push(Event::Suspected(id));
+                let start = start_of(&self.members[&id].meta);
+                self.out.events.push(Event::Suspected(id, start));
             }
             if accuser != Some(self.id) && self.joined {
                 self.maybe_observe(id);
@@ -328,7 +333,8 @@ impl Membership {
         self.set_status(id, incarnation, Status::Dead);
         let update = self.update_of(id, &self.members[&id]);
         self.rumors.push(update, Class::Failure);
-        self.out.events.push(Event::Died(id));
+        let start = start_of(&self.members[&id].meta);
+        self.out.events.push(Event::Died(id, start));
     }
 
     /// Merges gossip. The end of a member this one never knew is passed on
@@ -345,9 +351,10 @@ impl Membership {
 
     /// Merges a full member list from `from`. A list may come from the
     /// other side of a healed partition, whose dead verdicts were given
-    /// without this member's side: a member that this one holds alive, at
-    /// the incarnation the list declares dead or a higher one, is only
-    /// suspected on the list's word, accused by `from`. If it is alive it
+    /// without this member's side. A member that this one holds alive is
+    /// only suspected on the list's word, accused by `from`, when the list
+    /// declares dead the start held at its incarnation or a higher one, or
+    /// a later start at any incarnation. If it is alive it
     /// refutes, which both sides accept; if not, the suspicion ends in a
     /// verdict as any other. Gossip, unlike a list, carries verdicts as
     /// they are given, and they apply at once.
@@ -356,7 +363,7 @@ impl Membership {
             let alive = self
                 .members
                 .get(&u.id)
-                .is_some_and(|r| r.status == Status::Alive && u.incarnation >= r.incarnation);
+                .is_some_and(|r| r.status == Status::Alive && reaches(r, &u));
             if u.status == Status::Dead && alive {
                 self.apply(Update {
                     status: Status::Suspect,
@@ -445,6 +452,7 @@ impl Membership {
             match u.status {
                 Status::Alive | Status::Suspect => {
                     self.arrivals += 1;
+                    self.grown = self.round;
                     let mut r = Record::new(&Update {
                         status: Status::Alive,
                         ..u.clone()
@@ -455,7 +463,7 @@ impl Membership {
                     self.in_view += 1;
                     self.view_changed(u.id);
                     self.add_to_order(u.id);
-                    self.out.events.push(Event::Joined(u.id));
+                    self.out.events.push(Event::Joined(u.id, start_of(&u.meta)));
                     // A suspect is in every view until its verdict, so also
                     // in that of a member that first hears of it now: with a
                     // smaller view than the others it would decide too soon.
@@ -468,7 +476,9 @@ impl Membership {
                 }
                 Status::Dead | Status::Left => {
                     // Remember the verdict, so older gossip cannot add it.
-                    self.graves.push_back((self.progress, u.id, u.incarnation));
+                    let start = start_of(&u.meta);
+                    self.graves
+                        .push_back((self.progress, u.id, u.incarnation, start));
                     if u.status == Status::Left {
                         self.lost.remove(&u.id);
                     }
@@ -478,6 +488,26 @@ impl Membership {
             return;
         };
         let (old_status, old_incarnation) = (r.status, r.incarnation);
+        // Of two records of a worker that name different starts, the one of
+        // the start that comes after wins, whatever their incarnations: a
+        // suspicion, death or departure of an earlier start never ends a
+        // later one, which stays in the view, is probed, and is declared
+        // dead itself if it dies.
+        //
+        // This order is the one of `reaches`. It is one order only among
+        // records that all name a start or all name none. A worker of the
+        // runtime names its start in every record it makes, and the records
+        // others make of it copy that metadata, so no correct worker sends
+        // the mix. Over a mix it is not transitive (start 20 at incarnation
+        // 1 loses to none at 5, which loses to start 10 at 9, which loses to
+        // start 20), and the view then takes the records as they come.
+        let by_start = match (start_of(&r.meta), start_of(&u.meta)) {
+            (Some(held), Some(heard)) if held != heard => Some(starts_after(heard, held)),
+            _ => None,
+        };
+        if by_start == Some(false) {
+            return;
+        }
         // A raise of the same start; its other metadata may be new.
         let raise =
             u.status == Status::Alive && u.incarnation > old_incarnation && same_start(r, &u);
@@ -487,6 +517,22 @@ impl Membership {
             *at = (*at).max(end);
         }
         if u.status == Status::Suspect {
+            // A suspicion of a later start is one of the start it names. The
+            // record held, of an earlier start and in the view, takes that
+            // start's address and metadata and its incarnation, alive, and
+            // the suspicion is then on it, and names it. A suspicion of the
+            // earlier start that it replaces ends with no `Recovered`, unlike
+            // one that an alive record of a later start ends. That event
+            // says the start it names is alive, and here neither start is
+            // known to be. The earlier one did not refute, and the later one is
+            // suspected, which the `Suspected` event that follows tells.
+            if by_start == Some(true) && old_status.in_view() {
+                let r = self.members.get_mut(&u.id).expect("known member");
+                r.addr.clone_from(&u.addr);
+                r.meta.clone_from(&u.meta);
+                self.set_status(u.id, u.incarnation, Status::Alive);
+                self.out.events.push(Event::Updated(u.id));
+            }
             if self.accuse(u.id, u.incarnation, u.accuser) {
                 self.rumors.push(u, Class::Failure);
             } else {
@@ -494,7 +540,8 @@ impl Membership {
             }
             return;
         }
-        let wins = u.incarnation > old_incarnation
+        let wins = by_start == Some(true)
+            || u.incarnation > old_incarnation
             || (u.incarnation == old_incarnation && u.status.rank() > old_status.rank());
         if !wins {
             if u.status == Status::Dead {
@@ -531,10 +578,12 @@ impl Membership {
                 r.meta.clone_from(&u.meta);
                 self.set_status(u.id, u.incarnation, Status::Alive);
                 if !was_in {
-                    self.out.events.push(Event::Joined(u.id));
+                    self.out.events.push(Event::Joined(u.id, start_of(&u.meta)));
                 } else {
                     if old_status == Status::Suspect {
-                        self.out.events.push(Event::Recovered(u.id));
+                        self.out
+                            .events
+                            .push(Event::Recovered(u.id, start_of(&u.meta)));
                     }
                     if changed {
                         self.out.events.push(Event::Updated(u.id));
@@ -543,15 +592,19 @@ impl Membership {
             }
             Status::Suspect => unreachable!("handled above"),
             Status::Dead => {
+                self.take_start(&u);
                 self.set_status(u.id, u.incarnation, Status::Dead);
                 if was_in {
-                    self.out.events.push(Event::Died(u.id));
+                    // The start the news declares dead: the one its record
+                    // names, which may come after the one held.
+                    self.out.events.push(Event::Died(u.id, start_of(&u.meta)));
                 }
             }
             Status::Left => {
+                self.take_start(&u);
                 self.set_status(u.id, u.incarnation, Status::Left);
                 if was_in {
-                    self.out.events.push(Event::Left(u.id));
+                    self.out.events.push(Event::Left(u.id, start_of(&u.meta)));
                 }
             }
         }
@@ -616,6 +669,19 @@ impl Membership {
         }
     }
 
+    /// Takes the start that a death or departure `u` names, if it names one,
+    /// into the record it wins over, which keeps its other strings. A death
+    /// or departure only wins over a record of its own start or an earlier
+    /// one, so the record names the start that ended, and no record of an
+    /// earlier start wins over it.
+    fn take_start(&mut self, u: &Update) {
+        if let Some(start) = u.meta.get(START_KEY)
+            && let Some(r) = self.members.get_mut(&u.id)
+        {
+            r.meta.insert(START_KEY.into(), start.clone());
+        }
+    }
+
     /// Forgets dead and left members once this member has observed
     /// `tombstone_heartbeats` fresh heartbeats since their burial.
     pub(super) fn collect_graves(&mut self) {
@@ -624,20 +690,31 @@ impl Membership {
         let members = &self.members;
         self.renewed
             .retain(|id, i| members.get(id).is_some_and(|r| r.incarnation == *i));
-        while let Some(&(at, id, incarnation)) = self.graves.front() {
+        while let Some(&(at, id, incarnation, start)) = self.graves.front() {
             if self.progress < at + self.config.tombstone_heartbeats {
                 break;
             }
             self.graves.pop_front();
-            if self
-                .members
-                .get(&id)
-                .is_some_and(|r| !r.status.in_view() && r.incarnation == incarnation)
-            {
+            // The grave of an earlier start, at the same incarnation, does
+            // not forget the record of a later one before its own time.
+            let buried = |r: &Record| {
+                !r.status.in_view() && r.incarnation == incarnation && start_of(&r.meta) == start
+            };
+            if self.members.get(&id).is_some_and(buried) {
                 self.members.remove(&id);
                 self.rumors.remove(id);
             }
         }
+    }
+}
+
+/// Whether `u` is news to `r` by start first: of a later start than the one
+/// `r` names, whatever its incarnation, or, where both name the same start
+/// or one names none, at `r`'s incarnation or a higher one.
+fn reaches(r: &Record, u: &Update) -> bool {
+    match (start_of(&r.meta), start_of(&u.meta)) {
+        (Some(held), Some(heard)) if held != heard => starts_after(heard, held),
+        _ => u.incarnation >= r.incarnation,
     }
 }
 

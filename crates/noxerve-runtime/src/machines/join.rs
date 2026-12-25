@@ -548,9 +548,10 @@ impl Join {
     ) {
         let me = self.config.me;
         let passed = |y: &Start| {
-            known
-                .keys()
-                .any(|s| s.worker == y.worker && s.incarnation > y.incarnation)
+            known.keys().any(|s| {
+                s.worker == y.worker
+                    && noxerve_replication::starts_after(s.incarnation, y.incarnation)
+            })
         };
         let others: BTreeSet<Start> = set
             .iter()

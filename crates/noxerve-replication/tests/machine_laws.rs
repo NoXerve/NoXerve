@@ -102,8 +102,13 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
         incarnation,
     });
     let request = prop_oneof![
-        (round.clone(), 0u64..3)
-            .prop_map(|(round, version)| HoldRequest::PreVote { round, version }),
+        (round.clone(), 0u64..3, any::<bool>()).prop_map(|(round, version, probe)| {
+            HoldRequest::PreVote {
+                round,
+                version,
+                probe,
+            }
+        }),
         (round.clone(), token.clone(), 0u64..3).prop_map(|(round, token, version)| {
             HoldRequest::Grant {
                 round,
@@ -118,14 +123,22 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
                 version,
             }
         }),
-        (round, token, proptest::option::of(holder), 0u64..3).prop_map(
-            |(round, token, successor, version)| HoldRequest::Release {
-                round,
-                token,
-                successor,
-                version
-            }
-        ),
+        (
+            round,
+            token,
+            proptest::option::of(holder),
+            0u64..3,
+            any::<bool>()
+        )
+            .prop_map(
+                |(round, token, successor, version, waits)| HoldRequest::Release {
+                    round,
+                    token,
+                    successor,
+                    version,
+                    waits,
+                }
+            ),
     ];
     let verdict = prop_oneof![
         Just(Verdict::Alive),
@@ -133,8 +146,8 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
         Just(Verdict::Dead)
     ];
     prop_oneof![
-        4 => (1u64..4, request).prop_map(|(from, request)| VoterInput::Request { from, request }),
-        1 => (1u64..4, verdict).prop_map(|(m, v)| VoterInput::Verdict(m, v)),
+        4 => (1u64..4, request).prop_map(|(from, request)| VoterInput::Request { from, link: 0, request }),
+        1 => (1u64..4, 0u64..3, verdict).prop_map(|(m, i, v)| VoterInput::Verdict(m, i, v)),
         1 => (1u64..4, 0u64..3).prop_map(|(m, i)| VoterInput::Lifetime(m, i)),
     ]
 }

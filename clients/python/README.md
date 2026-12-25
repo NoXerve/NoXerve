@@ -53,7 +53,7 @@ with c.hold("scheduler") as hold:   # waits until granted
 
 **No clocks.** Whether this program has the hold is what the worker last answered; neither side reads a clock to decide it. The worker has the hold until a newer epoch supersedes it, which the voters grant only once membership declares the worker dead or the worker stops; then the worker stops, and says so to the program's next question. The rules are in [protocol.md, section 9.5.1](../../docs/protocol.md#951-holds-lent-to-local-clients-version-0-provisional).
 
-**Tied to the process.** The worker releases the hold at once when the program's connection closes: when it closes it, and when its process dies, since the system then closes its socket. Each question (`held`, `confirm`) is a sign of life; a program that asks nothing for a number of the worker's own rounds (`HoldOptions::stop_after`) loses the hold.
+**Tied to the process.** The worker releases the hold at once when the program's connection closes: when it closes it, and when its process dies, since the system then closes its socket. A program that stays connected keeps the hold, also when it asks nothing for a while.
 
 **Receivers.** `Fence` is the receiving side of a holder's effects. It pins the voters, got through a channel the sink trusts, and checks every certificate with Ed25519 under the strict rules of protocol.md, section 2.1:
 
@@ -94,4 +94,4 @@ cargo build -p noxerve-example-local
 
 `tests/test_cbor.py` checks the library's CBOR. The library writes frames with cbor2 and reads CBOR with a decoder of its own, so that it reads the same under every cbor2 release it supports; the tests pin the bytes of frames, and how items and floats are read, NaNs bit for bit. CI runs the tests with cbor2 5.8 and with the newest release.
 
-`tests/test_local.py` runs three workers of [`examples/local`](../../examples/local) in one group, each with its own socket: a call that sees this process from the kernel, a worker that admits another user and refuses this one, two Python processes that contend for the hold through two workers and through one, with the holder killed by `SIGKILL`, a client that stops asking and loses the hold, and a client that gives up waiting. It finds the worker in `$NOXERVE_LOCAL_BIN` or in the Cargo target directory.
+`tests/test_local.py` runs three workers of [`examples/local`](../../examples/local) in one group, each with its own socket: a call that sees this process from the kernel, a worker that admits another user and refuses this one, two Python processes that contend for the hold through two workers and through one, with the holder killed by `SIGKILL`, a client that asks nothing and keeps the hold, and a client that gives up waiting. It finds the worker in `$NOXERVE_LOCAL_BIN` or in the Cargo target directory.

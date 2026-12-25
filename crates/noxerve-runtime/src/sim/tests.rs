@@ -19,6 +19,9 @@ mod deadlines;
 mod failover;
 mod gone;
 mod holds;
+mod keeps;
+mod lifetimes;
+mod links;
 mod moves;
 mod passed;
 mod placing;
@@ -26,6 +29,7 @@ mod relayed;
 mod sizes;
 mod starts;
 mod twice;
+mod voters;
 
 const SERVICE: &str = "org.example.world";
 

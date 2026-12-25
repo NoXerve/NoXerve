@@ -666,7 +666,7 @@ impl Mesh {
     }
 
     /// The members that worker `id` lists as holding a direct link to it.
-    fn member_via(&self, id: WorkerId) -> Vec<WorkerId> {
+    pub(super) fn member_via(&self, id: WorkerId) -> Vec<WorkerId> {
         self.with_membership(|m| m.member(id)?.meta.get(META_VIA).cloned())
             .flatten()
             .map(|via| via.split(' ').filter_map(|w| w.parse().ok()).collect())
@@ -748,6 +748,12 @@ impl Mesh {
         }
     }
 
+    /// Whether a direct link to worker `id` is open (tests only).
+    #[cfg(test)]
+    pub(crate) fn holds_direct_link(&self, id: WorkerId) -> bool {
+        self.held_link(id).is_some()
+    }
+
     /// A direct link to worker `id` failed: it is unlinked.
     fn unlink(&self, id: WorkerId) {
         #[cfg(test)]
@@ -764,7 +770,10 @@ impl Mesh {
 
     /// A direct link to worker `id`: one that is open, or a new one, never
     /// a relayed one. A failure says whether the member cannot be reached.
-    async fn reach_member(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Unreached> {
+    pub(super) async fn reach_member(
+        self: &Arc<Self>,
+        id: WorkerId,
+    ) -> Result<Arc<Link>, Unreached> {
         if let Some(link) = self.held_link(id) {
             return Ok(link);
         }
@@ -1729,6 +1738,30 @@ mod tests {
         let streams = b.worker.mesh().relays.streams.lock().unwrap().bridges;
         assert!(streams >= 1, "b passes on no stream");
 
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    /// C sees a path from A, to which it has no direct link, through B:
+    /// the last link is one that C's own `via` list names, and the first
+    /// one that A's names. Membership keeps no record of C itself, so a
+    /// path read from it alone would never end at C, and a voter at C would
+    /// refuse every handover to A.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_sees_a_path_through_a_relay_its_own_via_names() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let (from, at) = (a.worker.id(), c.worker.mesh());
+        until("c sees a path from a", async || at.sees_path_from(from)).await;
+        assert!(
+            pooled(&c, &a).is_none_or(|l| l.relayed),
+            "c has a direct link to a"
+        );
         for m in [c, b, a] {
             m.worker.shutdown().await;
         }

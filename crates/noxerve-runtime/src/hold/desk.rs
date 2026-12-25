@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use noxerve_placement::WorkerId;
+use noxerve_placement::{GroupSalt, WorkerId};
 use noxerve_replication::hold::{
     HoldReply, HoldRequest, HoldVoter, Holder, RoundId, Verdict, VoterDurable, recovering,
 };
@@ -93,10 +93,12 @@ impl Stored {
 #[derive(Debug)]
 pub(crate) enum Decision {
     /// The answer, stored first if it changed anything; with the voter
-    /// set the voter pinned with this decision, if it did.
+    /// set the voter pinned with this decision, if it did, and the answers
+    /// to waiting pre-votes that are due now.
     Reply {
         reply: HoldReply,
         pinned: Option<Vec<WorkerId>>,
+        due: Vec<(From, HoldReply)>,
     },
     /// The request named a voter set other than the pinned one.
     Voters(Vec<WorkerId>),
@@ -112,6 +114,23 @@ struct DeskState {
     pinned: Option<Vec<WorkerId>>,
 }
 
+impl DeskState {
+    /// The answers to waiting pre-votes that are due now, each with the
+    /// link to send it on.
+    fn due(&mut self) -> Vec<(From, HoldReply)> {
+        let mut due = Vec::new();
+        while let Some((to, reply)) = self.voter.due() {
+            let link = self.voter.link(to).unwrap_or_default();
+            due.push(((to, link), reply));
+        }
+        due
+    }
+}
+
+/// The candidate that a request came from, and the link it came on: 0 for
+/// this worker's own.
+pub(crate) type From = (WorkerId, u64);
+
 /// One worker's voter of one hold.
 pub(crate) struct Desk {
     me: WorkerId,
@@ -120,14 +139,19 @@ pub(crate) struct Desk {
     state: Mutex<DeskState>,
     /// Held across a whole decision, write included.
     turn: tokio::sync::Mutex<()>,
-    /// The requests that wait for their answer, by candidate and round.
-    waiting: Mutex<BTreeSet<(WorkerId, RoundId)>>,
+    /// The requests that wait for their answer, by the link they came on
+    /// and their round.
+    waiting: Mutex<BTreeSet<(From, RoundId)>>,
+    /// Told of every decision taken and every membership event heard: for
+    /// the tests.
+    #[cfg(test)]
+    decided: tokio::sync::Notify,
 }
 
 /// A request that waits for its answer, until dropped.
 struct Waiting<'a> {
     desk: &'a Desk,
-    request: (WorkerId, RoundId),
+    request: (From, RoundId),
 }
 
 impl Drop for Waiting<'_> {
@@ -156,6 +180,8 @@ impl Desk {
             }),
             turn: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            decided: tokio::sync::Notify::new(),
         }
     }
 
@@ -173,9 +199,20 @@ impl Desk {
         self.lock().pinned.clone()
     }
 
-    /// Takes in membership's verdict on `member`'s lifetime.
-    pub(crate) fn verdict(&self, member: WorkerId, verdict: Verdict) {
-        self.lock().voter.verdict(member, verdict);
+    /// Takes in membership's verdict on start `start` of `member`: the one
+    /// the record that membership took the verdict on names, which may be
+    /// older than the start the voter learned from a hello since, as when
+    /// news of a death comes late. The verdict is on that lifetime alone.
+    ///
+    /// A record that names no start says nothing the voter can take, and no
+    /// worker sends one: every worker names its start in its membership
+    /// metadata (protocol.md, section 9.2), and a tombstone keeps it. A
+    /// guess at the start, as the one the voter knows, could take a later
+    /// start for dead and let another worker hold beside it.
+    pub(crate) fn verdict(&self, member: WorkerId, start: Option<u64>, verdict: Verdict) {
+        if let Some(incarnation) = start {
+            self.lock().voter.verdict_on(member, incarnation, verdict);
+        }
     }
 
     /// Takes in that `member` runs incarnation `incarnation` now.
@@ -183,21 +220,69 @@ impl Desk {
         self.lock().voter.lifetime(member, incarnation);
     }
 
-    /// Decides on `request` from `from`, which names `voters`; stores the
-    /// change, if any, before it returns the answer. A candidate sends a
-    /// request again while it has no answer: a copy of one that still waits
-    /// here is dropped, as its answer is on the way.
+    /// Ranks waiting pre-votes by the succession order of the hold `name`
+    /// in the group with salt `salt`.
+    pub(crate) fn rank_by(&self, salt: &GroupSalt, name: &str) {
+        let mut st = self.lock();
+        if !st.voter.is_ranked() {
+            st.voter.rank_by(salt.clone(), name.as_bytes());
+        }
+    }
+
+    /// `from` withdrew its pre-votes of `round` and older ones.
+    pub(crate) fn withdraw(&self, from: From, round: RoundId) {
+        self.lock().voter.withdraw(from.0, round);
+    }
+
+    /// Link `from` closed: a pre-vote that waited on it waits no more.
+    pub(crate) fn link_closed(&self, from: From) {
+        self.lock().voter.link_closed(from.0, from.1);
+    }
+
+    /// The answers to waiting pre-votes that are due now. A decision under
+    /// way gives them itself, once it is stored.
+    pub(crate) fn due(&self) -> Vec<(From, HoldReply)> {
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Vec::new();
+        };
+        self.lock().due()
+    }
+
+    /// Decides on `request` from `from`, as a voter that sees a path from
+    /// every member: for tests.
+    #[cfg(test)]
     pub(crate) async fn vote(
         &self,
         driver: &Driver,
-        from: WorkerId,
+        from: From,
         voters: &[WorkerId],
         request: &HoldRequest,
+    ) -> Decision {
+        self.vote_seeing(driver, from, voters, request, |_| true)
+            .await
+    }
+
+    /// Decides on `request` from `from`, which names `voters`; stores the
+    /// change, if any, before it returns the answer. A candidate sends a
+    /// request again while it has no answer: a copy of one that still waits
+    /// here is dropped, as its answer is on the way. One that came on
+    /// another link is answered too: the first link may have closed, and the
+    /// first answer is lost with it. `reaches` says whether this worker sees a path to it from a member:
+    /// it votes for the successor of a handover only if it sees one
+    /// ([`HoldVoter::vote_seeing`](noxerve_replication::hold::HoldVoter::vote_seeing)).
+    pub(crate) async fn vote_seeing(
+        &self,
+        driver: &Driver,
+        from: From,
+        voters: &[WorkerId],
+        request: &HoldRequest,
+        reaches: impl Fn(WorkerId) -> bool,
     ) -> Decision {
         let Some(store) = &self.store else {
             return Decision::Reply {
                 reply: recovering(request),
                 pinned: None,
+                due: Vec::new(),
             };
         };
         let request_id = (from, request.round());
@@ -216,7 +301,7 @@ impl Desk {
             {
                 return Decision::Voters(p.clone());
             }
-            let vote = st.voter.vote(from, request);
+            let vote = st.voter.vote_seeing(from.0, request, reaches);
             let pin = (vote.store.is_some() && st.pinned.is_none()).then(|| voters.to_vec());
             (vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
         };
@@ -233,10 +318,48 @@ impl Desk {
                 st.pinned.clone_from(&pin);
             }
         }
+        let mut st = self.lock();
+        st.voter.take_pre_vote(from.0, from.1, request, &vote.reply);
+        #[cfg(test)]
+        self.decided.notify_waiters();
         Decision::Reply {
             reply: vote.reply,
             pinned: pin,
+            due: st.due(),
         }
+    }
+}
+
+/// What the sim tests see of a worker's voter.
+#[cfg(test)]
+impl super::HoldRt {
+    /// Waits until `ready` holds of this worker's voter: each decision the
+    /// voter takes, and each membership event it hears, is an event to look
+    /// again on.
+    pub(crate) async fn until_voter(&self, ready: impl Fn(&HoldVoter) -> bool) {
+        loop {
+            let decided = self.desk.decided.notified();
+            tokio::pin!(decided);
+            decided.as_mut().enable();
+            // A copy, so that `ready` may take other locks.
+            let voter = self.desk.lock().voter.clone();
+            if ready(&voter) {
+                return;
+            }
+            decided.await;
+        }
+    }
+
+    /// Tells those that wait in [`until_voter`](Self::until_voter) that a
+    /// membership event came.
+    pub(super) fn heard(&self) {
+        self.desk.decided.notify_waiters();
+    }
+
+    /// Whether this worker's voter takes lifetime `incarnation` of `member`
+    /// for over by membership's verdict.
+    pub(crate) fn takes_for_dead(&self, member: WorkerId, incarnation: u64) -> bool {
+        self.desk.lock().voter.takes_for_dead(member, incarnation)
     }
 }
 
@@ -306,14 +429,14 @@ mod tests {
         let (store, _entered, _go) = hook(true);
         let desk = Desk::new(7, Some(store.clone()), None);
         for _ in 0..2 {
-            let d = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+            let d = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
             assert!(matches!(d, Decision::Failed(_)), "{d:?}");
             assert_eq!(desk.durable(), VoterDurable::default());
             assert_eq!(desk.pinned(), None);
         }
         // Another candidate is not refused for a grant that was never
         // stored.
-        let d = desk.vote(&os(), 20, &[7], &grant(1, 1)).await;
+        let d = desk.vote(&os(), (20, 1), &[7], &grant(1, 1)).await;
         assert!(matches!(d, Decision::Failed(_)));
     }
 
@@ -323,7 +446,7 @@ mod tests {
         let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
         let first = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(&os(), 10, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await }
         });
         // The write is under way, on another thread.
         while entered.try_recv().is_err() {
@@ -331,19 +454,19 @@ mod tests {
         }
         // This thread runs on, the voter's lock is free, and the voter has
         // not taken the new state.
-        desk.verdict(30, Verdict::Suspect);
+        desk.verdict(30, Some(1), Verdict::Suspect);
         assert_eq!(desk.durable(), VoterDurable::default());
         // A rival's request waits for its turn.
         let second = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(&os(), 20, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), (20, 1), &[7], &grant(1, 1)).await }
         });
         for _ in 0..100 {
             tokio::task::yield_now().await;
         }
         assert!(!first.is_finished() && !second.is_finished());
         go.send(()).unwrap();
-        let Decision::Reply { reply, pinned } = first.await.unwrap() else {
+        let Decision::Reply { reply, pinned, .. } = first.await.unwrap() else {
             panic!("the first grant is answered")
         };
         assert!(matches!(reply, HoldReply::Granted { .. }));
@@ -372,20 +495,20 @@ mod tests {
         let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
         let first = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(&os(), 10, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await }
         });
         while entered.try_recv().is_err() {
             tokio::task::yield_now().await;
         }
         for _ in 0..3 {
-            let copy = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+            let copy = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
             assert!(matches!(copy, Decision::Copy), "{copy:?}");
         }
         go.send(()).unwrap();
         assert!(matches!(first.await.unwrap(), Decision::Reply { .. }));
         // Its answer may be lost: asked again, the voter answers again, and
         // stores nothing more.
-        let again = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+        let again = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
         assert!(matches!(
             again,
             Decision::Reply {
@@ -393,6 +516,41 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(store.written.lock().unwrap().len(), 1);
+    }
+
+    /// A link closes while the voter stores: the answer to the request that
+    /// came on it is lost, and the candidate asks again on another link.
+    /// That copy has its own answer, after the same write.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_on_another_link_is_answered() {
+        let (store, entered, go) = hook(false);
+        let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
+        let ask = |link| {
+            let desk = desk.clone();
+            let vote = async move { desk.vote(&os(), (10, link), &[7], &grant(1, 1)).await };
+            tokio::spawn(vote)
+        };
+        let first = ask(1);
+        while entered.try_recv().is_err() {
+            tokio::task::yield_now().await;
+        }
+        let second = ask(2);
+        tokio::task::yield_now().await;
+        go.send(()).unwrap();
+        for answer in [first, second] {
+            let answer = answer.await.unwrap();
+            assert!(
+                matches!(
+                    answer,
+                    Decision::Reply {
+                        reply: HoldReply::Granted { .. },
+                        ..
+                    }
+                ),
+                "{answer:?}"
+            );
+        }
         assert_eq!(store.written.lock().unwrap().len(), 1);
     }
 
@@ -411,7 +569,7 @@ mod tests {
     async fn a_write_that_failed_half_way_makes_the_next_start_only_stricter() {
         let store = Arc::new(HalfWay::default());
         let desk = Desk::new(7, Some(store.clone()), None);
-        let d = desk.vote(&os(), 10, &[7], &grant(1, 5)).await;
+        let d = desk.vote(&os(), (10, 1), &[7], &grant(1, 5)).await;
         assert!(matches!(d, Decision::Failed(_)), "{d:?}");
         assert_eq!(desk.durable(), VoterDurable::default());
 
@@ -444,6 +602,7 @@ mod tests {
                 },
                 successor: None,
                 version: 0,
+                waits: false,
             },
         );
         assert_eq!(release.reply, HoldReply::Released { round });
@@ -453,7 +612,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_voter_without_storage_answers_recovering() {
         let desk = Desk::new(7, None, None);
-        let Decision::Reply { reply, pinned } = desk.vote(&os(), 10, &[7], &grant(1, 1)).await
+        let Decision::Reply { reply, pinned, .. } =
+            desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await
         else {
             panic!()
         };
@@ -474,7 +634,7 @@ mod tests {
             Some(hook(false).0),
             Some((VoterDurable::default(), Some(vec![5, 7, 9]))),
         );
-        let d = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+        let d = desk.vote(&os(), (10, 1), &[7], &grant(1, 1)).await;
         assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
     }
 

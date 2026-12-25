@@ -294,6 +294,7 @@ fn frames_round_trip() {
                     incarnation: 9,
                 }),
                 version: 4,
+                waits: false,
             },
         },
     }));
@@ -312,6 +313,16 @@ fn frames_round_trip() {
                     sequence: 0,
                 },
                 version: 3,
+            },
+        },
+    }));
+    round_trip(Frame::Hold(HoldFrame {
+        name: "leader".into(),
+        key: None,
+        message: HoldMessage::Withdraw {
+            round: HoldRound {
+                incarnation: 2,
+                seq: 7,
             },
         },
     }));

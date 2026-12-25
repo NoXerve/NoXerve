@@ -51,6 +51,7 @@ pub mod hold;
 pub mod ladder;
 pub mod lamport;
 pub mod lattice;
+pub mod links;
 pub mod log;
 pub mod machine;
 pub mod map;
@@ -71,6 +72,16 @@ use noxerve_placement::WorkerId;
 /// lifetime (operations, rounds, writes) is told apart from what it numbered
 /// in an earlier one, even when it forgot everything.
 pub type Incarnation = u64;
+
+/// Whether start `later` of a worker comes after its start `earlier`, as
+/// every part of NoXerve orders two starts of one worker: by the value of
+/// their incarnations, so that of two starts with the same count the one
+/// with the larger draw comes after (protocol.md, section 2.5). A verdict
+/// on a start ends that start and every one it comes after, and a record
+/// of a start loses to every record of a start that comes after it.
+pub fn starts_after(later: Incarnation, earlier: Incarnation) -> bool {
+    later > earlier
+}
 
 /// Orders writes: first by ownership epoch, then by sequence within it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -121,18 +132,6 @@ pub enum Error {
     /// A hold needs at least one voter.
     #[error("a hold needs at least one voter")]
     NoVoters,
-    /// Hold round counts that cannot work: a holder that stops after
-    /// `stop_after` rounds without a successful confirm must start a confirm
-    /// round sooner than that.
-    #[error(
-        "confirm every {confirm_every} rounds, stop after {stop_after}: need 0 < confirm_every < stop_after, or stop_after = 0"
-    )]
-    HoldRounds {
-        /// Rounds between the holder's confirm rounds.
-        confirm_every: u64,
-        /// Rounds without a successful confirm before the holder stops.
-        stop_after: u64,
-    },
     /// A replica set with no replicas: a log compaction and a quorum need
     /// at least one.
     #[error("the replica set is empty")]
