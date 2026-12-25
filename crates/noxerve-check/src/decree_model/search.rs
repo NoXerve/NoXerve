@@ -182,7 +182,7 @@ impl Model for DecreeModel {
             broken: 0,
         };
         self.start_clients(&mut w);
-        Self::canonical(&mut w);
+        self.canonical(&mut w);
         vec![w]
     }
 
@@ -361,7 +361,7 @@ impl Model for DecreeModel {
                 self.deliver(&mut w, e, true);
             }
         }
-        Self::canonical(&mut w);
+        self.canonical(&mut w);
         Some(w)
     }
 

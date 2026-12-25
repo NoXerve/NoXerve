@@ -153,6 +153,11 @@
 //!   ballot. So keeping a vote longer changes no step of the rules, and
 //!   dropping it at once is the case in which a reader that breaks them
 //!   misses it.
+//! - **A message whose delivery would change nothing is dropped.** A
+//!   first use whose client no longer asks at its epoch, a decision its
+//!   receiver stores already, and anything but a push to a worker that
+//!   lost its state: each is handled as nothing, so a state with it in
+//!   flight and one without it have the same runs.
 //! - **One form per state.** Held first uses, open rounds, votes cast and
 //!   replies are kept sorted: their order means nothing. A worker that
 //!   died keeps only what is read of it: its reports, and the lifetimes
@@ -712,7 +717,20 @@ impl DecreeModel {
 
     /// Brings `w` to the one form that every state with the same meaning
     /// shares (see the module's reductions).
-    fn canonical(w: &mut World) {
+    fn canonical(&self, w: &mut World) {
+        let lost_answers = self.mutant == DecreeMutant::LostStateAnswers;
+        let (members, clients) = (&w.members, &w.clients);
+        w.net.retain(|(_, e)| {
+            let n = &members[e.to as usize];
+            match e.msg {
+                Msg::First(i, k) => {
+                    !n.lost && matches!(clients[i as usize], Client::Running(x, _) if x == k)
+                }
+                Msg::Know(v) => !n.lost && n.decision != Some(v),
+                Msg::Resolve(..) | Msg::Settle(..) => !n.lost || lost_answers,
+                Msg::Push(..) => true,
+            }
+        });
         for n in w.members.iter_mut() {
             if n.alive {
                 n.held
