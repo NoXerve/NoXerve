@@ -678,7 +678,10 @@ async fn a_call_ends_by_the_deadline_of_the_call_it_runs_for() {
         "{asked:?}"
     );
     park.until(|s| s.dropped.contains("inherited")).await;
-    assert_eq!(park.parked().len(), 0);
+    // A second wait, if the read-only call was tried again on `a` in the
+    // last moment of the deadline, is dropped by the same deadline.
+    park.until(|s| s.parked.is_empty()).await;
+    assert!(park.parked().is_empty());
     let _ = b;
 }
 
