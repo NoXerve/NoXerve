@@ -1439,10 +1439,11 @@ impl Mesh {
                 }
             }
             Frame::Release(Release { export, count }) => {
-                link.exports
-                    .lock()
+                // Dropped with the lock released.
+                let given_up = (link.exports.lock())
                     .expect("exports lock")
                     .release(export, count);
+                drop(given_up);
             }
             Frame::State(StateFrame { name, message }) => {
                 if link.is_member() {
@@ -2024,11 +2025,15 @@ impl Link {
     }
 
     fn export_all(self: &Arc<Self>, handles: Vec<Handle>) -> Vec<Desc> {
+        let mut given_up = crate::callables::GivenUp::default();
         let mut exports = self.exports.lock().expect("exports lock");
-        handles
-            .into_iter()
-            .map(|h| exports.export(self, h))
-            .collect()
+        let descs = (handles.into_iter())
+            .map(|h| exports.export(self, h, &mut given_up))
+            .collect();
+        // Dropped with the lock released.
+        drop(exports);
+        drop(given_up);
+        descs
     }
 
     /// Queues a request frame. A call that presents a credential names it

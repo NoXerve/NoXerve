@@ -93,6 +93,13 @@ const EPOCH_TICK: Duration = Duration::from_millis(10);
 /// callables, since those were moved to the host with the call.
 pub const OWN_CALLABLE: &str = "own-callable:";
 
+/// How the `invalid` error begins that refuses a component's call with no
+/// other worker to run on: its worker is alone in its group. The SDK
+/// recognizes it and runs the function on its own worker if the worker is
+/// still alone when it looks again, and never for a keyed `once` function,
+/// which runs only through its effect record.
+pub const NO_OTHER_WORKER: &str = "no-other-worker:";
+
 /// How a session handle that a client holds is written in values:
 /// `session:<n>`, valid on the connection that opened it.
 pub const SESSION: &str = "session:";
@@ -138,6 +145,10 @@ pub enum HostError {
     /// the component does not export `noxerve:platform/holds`.
     #[error("{0}")]
     Holds(String),
+    /// The package needs a newer API level than this node serves: its
+    /// `min-level` is above [`noxerve_version::ApiLevel::NEWEST`].
+    #[error("{0}")]
+    Level(String),
     /// The host runs workers of another service, and runs one service
     /// only: workers of different services do not share a process.
     #[error(
@@ -156,6 +167,7 @@ impl HostError {
     pub fn failure(&self) -> Failure {
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
+            HostError::Level(_) => FailureKind::Unavailable,
             HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
             HostError::KernelMode(_) | HostError::Holds(_) | HostError::OtherService { .. } => {
                 FailureKind::Denied
@@ -381,6 +393,7 @@ impl Hosted {
         manifest: Manifest,
         config: HostedConfig,
     ) -> Result<Self, HostError> {
+        check_level(&manifest)?;
         host.claim(&manifest.service.id)?;
         check_mode(&host.engine, component, &manifest, config.kernel.is_some())?;
         let linker = if config.kernel.is_some() {
@@ -662,6 +675,12 @@ fn check_mode(
             kernel_imports.join(", ")
         ))),
     }
+}
+
+/// Refuses a package whose `min-level` is above the newest API level this
+/// node serves.
+fn check_level(manifest: &Manifest) -> Result<(), HostError> {
+    crate::packages::too_new(manifest).map_or(Ok(()), |why| Err(HostError::Level(why)))
 }
 
 /// `example:hello/greet@0.1.0` → `greet`.

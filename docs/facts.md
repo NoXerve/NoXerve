@@ -1,5 +1,7 @@
 # Facts
 
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
 What holds whatever NoXerve builds. This document lists, each under a stable id, the results that a design discussion may cite instead of deriving them again. There are two kinds, kept apart:
 
 - **Part A, proven results** from the literature (L1, L2, …). Each is a theorem with its source, the rule it forces on NoXerve, and where NoXerve obeys it, or "not yet stated" where no other document says it.
@@ -15,7 +17,7 @@ Ids are stable. A fact is never renumbered; one that stops holding keeps its id 
 
 ## Part A: proven results
 
-The results are grouped by the [layer](contract.md#layers) of the runtime library whose mathematics they belong to, as [design principle 17](README.md#design-principles) asks: each layer states its guarantees in its own mathematics. Results about the environment itself, which every layer assumes (E1 to E4 of the [contract](contract.md#the-contract)), come first.
+The results are grouped by the [layer](contract.md#layers) of NoXerve whose mathematics they belong to, as [design principle 17](README.md#design-principles) asks: each layer states its guarantees in its own mathematics. Results about the environment itself, which every layer assumes (E1 to E4 of the [contract](contract.md#the-contract)), come first.
 
 ### Beneath the stack: the environment
 

@@ -63,11 +63,18 @@ pub use relay::{
 };
 
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
-/// versions refuse each other before any other frame: raise it once for a
-/// release that changes a frame's fields, or what an answer lets its
-/// receiver do, since the release before; builds between two releases
-/// share it (docs/protocol.md).
-pub const VERSION: u32 = 11;
+/// versions refuse each other before any other frame. The number is
+/// [`ProtocolVersion::CURRENT`](noxerve_version::ProtocolVersion::CURRENT),
+/// beside the other version numbers of NoXerve: raise it there, once per
+/// release, with every change of a frame's fields, or of what an answer
+/// lets its receiver do.
+pub const VERSION: u32 = noxerve_version::ProtocolVersion::CURRENT.get();
+
+/// Whether this runtime speaks envelope version `version`: today its own
+/// only ([`ProtocolRange::SPOKEN`](noxerve_version::ProtocolRange::SPOKEN)).
+pub fn speaks(version: u32) -> bool {
+    noxerve_version::ProtocolRange::SPOKEN.contains(noxerve_version::ProtocolVersion::new(version))
+}
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";

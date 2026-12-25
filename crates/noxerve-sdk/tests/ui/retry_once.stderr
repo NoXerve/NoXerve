@@ -15,7 +15,7 @@ help: the following other types implement trait `MayRepeat`
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Idempotent`
    | impl MayRepeat for Keyed {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^ `Keyed`
-note: required by a bound in `Call::<L, D>::retry`
+note: required by a bound in `noxerve::Call::<L, D>::retry`
   --> src/call.rs
    |
    | impl<L: Law, D: DeadlineState> Call<L, D> {

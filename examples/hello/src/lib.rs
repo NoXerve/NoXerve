@@ -17,7 +17,8 @@
 //!   and `end-turn` contend for `turn`, a hold declared in the manifest.
 //!
 //! Every function declares its law in `[laws]` of `manifest.toml`. The
-//! `service!` macro refuses to compile the service if one is missing, and
+//! `#[noxerve::service]` attribute on `Hello` refuses to compile the
+//! service if one is missing, and
 //! generates `functions::greet::*`, a handle per function typed by its
 //! law: `relay` may retry `GREETER`, which is `idempotent`, but could not
 //! retry a `once` function.
@@ -29,8 +30,7 @@ use exports::example::hello::greet::{Guest, GuestSession, Tenure, WhoamiInfo};
 use noxerve::hold::{Holding, Token};
 use noxerve::{Callable, Error, Payload, State, Value, WorkerId, info, my_id};
 
-noxerve::service!(Hello);
-
+#[noxerve::service]
 struct Hello;
 
 impl noxerve::Service for Hello {

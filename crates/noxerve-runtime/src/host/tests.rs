@@ -339,10 +339,22 @@ async fn a_component_cannot_call_its_own_worker() {
             .await
             .unwrap_err();
         assert!(
-            err.starts_with("Error::Invalid(") && err.contains("its own functions directly"),
+            err.starts_with(&format!("Error::Invalid(\"{NO_OTHER_WORKER}")),
             "{to:?}: {err}"
         );
     }
+}
+
+/// The SDK knows the host's refusal of a call with no other worker by
+/// the same words: a change to one is a change to both.
+#[test]
+fn the_sdk_reads_the_refusal_of_a_call_with_no_other_worker_as_the_host_writes_it() {
+    let sdk = include_str!("../../../noxerve-sdk/src/calls.rs");
+    let constant = format!("const NO_OTHER_WORKER: &str = \"{NO_OTHER_WORKER}\";");
+    assert!(
+        sdk.contains(&constant),
+        "the SDK's calls.rs has no `{constant}`"
+    );
 }
 
 #[test]
@@ -899,4 +911,18 @@ fn the_user_world_names_no_worker() {
         naming, allowed,
         "the functions that name a worker or a node"
     );
+}
+
+/// A package whose `min-level` is above the node's API level is refused
+/// when it loads.
+#[tokio::test]
+async fn a_package_above_the_nodes_level_is_refused() {
+    use noxerve_version::ApiLevel;
+    let dir = tempfile::tempdir().unwrap();
+    let newer = ApiLevel::new(ApiLevel::NEWEST.get() + 1).unwrap();
+    let mut manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
+    manifest.service.min_level = newer;
+    manifest.service.target_level = newer;
+    let r = spawn_with(dir.path(), manifest, None).await;
+    assert!(matches!(r, Err(HostError::Level(_))), "{:?}", r.err());
 }

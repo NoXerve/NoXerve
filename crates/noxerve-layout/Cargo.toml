@@ -1,0 +1,23 @@
+[package]
+name = "noxerve-layout"
+description = "The file tree of a NoXerve node, by path only: the five roots on each operating system, the package store, each worker's folders, and the fixed folders a service sees"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+# Paths only, with no I/O. Without `node`, the crate is the guest view
+# alone, with no dependencies: the SDK builds it into every service.
+[features]
+default = ["node"]
+# The node's side: its roots, store and workers' folders.
+node = ["dep:blake3"]
+
+[dependencies]
+# Names a worker's control socket by a hash of its ids.
+blake3 = { version = "1.8.9", optional = true }

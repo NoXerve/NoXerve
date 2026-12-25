@@ -15,11 +15,14 @@ workspace = true
 blake3 = "1.8.9"
 noxerve-credential.workspace = true
 noxerve-datatype.workspace = true
+noxerve-layout.workspace = true
+noxerve-version.workspace = true
 semver = "1"
 serde = { version = "1.0.230", features = ["derive"] }
 tar = "0.4.47"
 thiserror = "2.0.21"
 toml = "1.2.3"
+wasmparser = { version = "0.264.0", default-features = false, features = ["std", "component-model"] }
 wit-component = "0.264.0"
 wit-parser = "0.264.0"
 zstd = "0.14.5"

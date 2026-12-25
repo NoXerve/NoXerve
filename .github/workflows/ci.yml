@@ -129,6 +129,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo fmt --all --check --manifest-path examples/hello/Cargo.toml
       - run: cargo fmt --all --check --manifest-path examples/files/Cargo.toml
+      - run: cargo fmt --all --check --manifest-path examples/pi/Cargo.toml
       - run: cargo fmt --all --check --manifest-path crates/noxerve-sdk/Cargo.toml
       # The behaviours of the whole system are named in the docs; code names
       # the mechanism instead (docs/style.md, "Where a name comes from").
@@ -138,6 +139,10 @@ jobs:
             echo "::error::name the mechanism instead: placement, reconciliation, recovery, eviction"
             exit 1
           fi
+      # The docs use the words of docs/model.md, never those of the model
+      # it replaced.
+      - name: Retired terms kept out of the docs
+        run: sh .github/retired-terms.sh
       # docs/style.md, "Code". The files still over the limit are listed in
       # .github/long-files.txt; the list only gets shorter.
       - name: Code files of at most 1,000 lines
@@ -403,6 +408,7 @@ jobs:
             . -> target
             examples/hello -> target
             examples/files -> target
+            examples/pi -> target
             crates/noxerve-sdk -> target
           save-if: ${{ github.ref == 'refs/heads/master' }}
       # The SDK is its own workspace (guest side): lint it for wasm32-wasip2,
@@ -426,6 +432,10 @@ jobs:
       - run: cargo clippy --locked --release --target wasm32-wasip2 --manifest-path examples/files/Cargo.toml -- -D warnings
       - run: make files
       - run: cmp examples/files/manifest.toml crates/noxerve-runtime/testdata/files.toml
+      # Hello, world: π, in the attribute form, whose laws packing reads
+      # from the component.
+      - run: cargo clippy --locked --release --target wasm32-wasip2 --manifest-path examples/pi/Cargo.toml -- -D warnings
+      - run: make pi
       - uses: actions/upload-artifact@v4
         with:
           name: hello-package

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use noxerve_example_challenges::cluster::{Cluster, eventually};
+use noxerve_example_challenges::cluster::{Cluster, eventually, say};
 use noxerve_example_challenges::history::{History, Op};
 use noxerve_example_challenges::kv::{self, Client};
 use noxerve_runtime::Worker;
@@ -284,15 +284,22 @@ async fn a_write_id_is_taken_once_across_workers_and_restarts() {
     let put = |c: &Cluster, i: usize, v: i64, write: &'static str| {
         let w = c.worker(i).clone();
         async move {
+            say(format_args!("{write} of {v} through worker {i}"));
             kv::Client { worker: &w }
                 .put("k", v, write)
                 .await
                 .unwrap_or_else(|f| panic!("{write} through {i}: {f}"));
+            say(format_args!("{write} through worker {i} returned"));
         }
     };
     let read = |c: &Cluster, i: usize| {
         let w = c.worker(i).clone();
-        async move { kv::Client { worker: &w }.get("k").await.unwrap() }
+        async move {
+            say(format_args!("a read through worker {i}"));
+            let v = kv::Client { worker: &w }.get("k").await.unwrap();
+            say(format_args!("the read through worker {i} returned {v:?}"));
+            v
+        }
     };
     put(&c, 0, 1, "write-1").await;
     put(&c, 1, 2, "write-2").await;

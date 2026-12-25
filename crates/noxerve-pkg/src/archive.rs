@@ -74,6 +74,7 @@ fn pack_checked(
         return Err(Error::MissingComponent(manifest.service.component.clone()));
     }
     let component = std::fs::read(&component_path)?;
+    let (manifest_text, manifest) = with_declared_laws(manifest_text, manifest, &component)?;
     ComponentInterfaces::of_component(&component)?.check(&manifest)?;
     let evolution = match previous {
         Some(previous) => {
@@ -119,6 +120,48 @@ fn pack_checked(
     }
     tar.into_inner()?.finish()?;
     Ok((out, evolution))
+}
+
+/// The manifest, with the laws the component's code declares added as its
+/// `[laws]` table: the package's manifest is where a host reads them. A law
+/// is declared in one place, so a manifest that has a `[laws]` table of its
+/// own next to laws in the code is refused.
+fn with_declared_laws(
+    text: String,
+    manifest: Manifest,
+    component: &[u8],
+) -> Result<(String, Manifest), Error> {
+    let Some(laws) = crate::component::declared_laws(component)? else {
+        return Ok((text, manifest));
+    };
+    let declared = laws
+        .parse::<toml::Table>()
+        .map_err(|e| Error::Component(format!("the laws the code declares: {e}")))?;
+    let own = text
+        .parse::<toml::Table>()
+        .map_err(|e| Error::Manifest(e.to_string()))?;
+    if let Some(own) = own.get("laws") {
+        let twice: Vec<&str> = declared
+            .keys()
+            .filter(|k| own.get(k.as_str()).is_some())
+            .map(String::as_str)
+            .collect();
+        let detail = if twice.is_empty() {
+            String::new()
+        } else {
+            format!("; declared twice: {}", twice.join(", "))
+        };
+        return Err(Error::Manifest(format!(
+            "the service's code declares the laws of its functions, and {MANIFEST} has a \
+             [laws] table too: declare each law in one place, the code or [laws]{detail}"
+        )));
+    }
+    let text = format!(
+        "{}\n\n# The laws the service's code declares, read from its component.\n[laws]\n{laws}",
+        text.trim_end()
+    );
+    let manifest = Manifest::parse(&text)?;
+    Ok((text, manifest))
 }
 
 fn collect(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<(), Error> {

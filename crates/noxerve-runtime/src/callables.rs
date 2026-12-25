@@ -207,6 +207,12 @@ struct Export {
     sent: u32,
 }
 
+/// References a table of exports gave up, to drop once its lock is
+/// released: the last reference to an import tells that import's link.
+#[derive(Default)]
+#[must_use = "dropped once the table's lock is released"]
+pub(crate) struct GivenUp(Vec<Exported>);
+
 /// The callables this side lent on one connection.
 #[derive(Debug, Default)]
 pub(crate) struct Exports {
@@ -225,7 +231,13 @@ pub(crate) enum ExportTarget {
 
 impl Exports {
     /// Lends `handle` on the connection `this`; returns its descriptor.
-    pub(crate) fn export(&mut self, this: &Arc<Link>, handle: Handle) -> Desc {
+    /// A reference the table does not keep goes to `given_up`.
+    pub(crate) fn export(
+        &mut self,
+        this: &Arc<Link>,
+        handle: Handle,
+        given_up: &mut GivenUp,
+    ) -> Desc {
         let name = handle.name;
         let (key, target) = match handle.route {
             Route::Named => {
@@ -235,9 +247,9 @@ impl Exports {
                 };
             }
             Route::Import(import) if Arc::ptr_eq(&import.link, this) => {
-                return Desc::Returned {
-                    export: import.export,
-                };
+                let export = import.export;
+                given_up.0.push(Exported::Proxy(import));
+                return Desc::Returned { export };
             }
             Route::Import(import) => (
                 ExportKey::Proxy(Arc::as_ptr(&import.link) as usize, import.export),
@@ -248,6 +260,7 @@ impl Exports {
         if let Some(&id) = self.index.get(&key) {
             let entry = self.entries.get_mut(&id).expect("indexed entries exist");
             entry.sent += 1;
+            given_up.0.extend(target);
             return Desc::Lent {
                 export: id,
                 owner: name.owner,
@@ -301,17 +314,20 @@ impl Exports {
         })
     }
 
-    /// The peer gave back `count` references.
-    pub(crate) fn release(&mut self, export: u64, count: u32) {
+    /// The peer gave back `count` references: the entry's target is given
+    /// up once none is left.
+    pub(crate) fn release(&mut self, export: u64, count: u32) -> GivenUp {
+        let mut given_up = GivenUp::default();
         let Some(entry) = self.entries.get_mut(&export) else {
-            return;
+            return given_up;
         };
         entry.sent = entry.sent.saturating_sub(count);
         if entry.sent == 0 {
             let entry = self.entries.remove(&export).expect("present");
             self.index.retain(|_, id| *id != export);
-            drop(entry);
+            given_up.0.push(entry.target);
         }
+        given_up
     }
 
     /// How many entries the table holds.

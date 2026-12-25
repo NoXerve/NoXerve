@@ -2,9 +2,10 @@
 //! partitions, checked at the sink.
 #![cfg(unix)]
 
-use noxerve_example_challenges::cluster::{Cluster, eventually};
+use noxerve_example_challenges::cluster::{Cluster, say};
 use noxerve_example_challenges::election::{self, Leader, Sink};
 use noxerve_runtime::{HoldError, Refusal, SinkRefusal};
+use tokio::sync::broadcast::error::RecvError;
 
 const SERVICE: &str = "org.example.challenges.election";
 
@@ -17,22 +18,52 @@ fn offer(c: &Cluster, leaders: &[Option<Leader>], job: u64) -> Vec<usize> {
         .collect()
 }
 
-/// Offers jobs from `*job` on until worker `who` (any, with `None`) has
-/// acted on one; returns the worker that acted.
+/// Offers jobs from `*job` on until a worker that `who` takes has acted on
+/// one; returns that worker. It offers one job, then another each time the
+/// hold changes on a worker that is up: a worker acts once it holds the
+/// hold, and the sink takes its effect once its epoch is the newest.
 async fn until_led(
     c: &Cluster,
     leaders: &[Option<Leader>],
     job: &mut u64,
     who: impl Fn(usize) -> bool,
 ) -> usize {
-    let mut by = None;
-    eventually("a leader acts", || {
+    let (tx, mut news) = tokio::sync::mpsc::unbounded_channel();
+    let watches: Vec<_> = (c.live().into_iter())
+        .filter_map(|i| Some((i, leaders[i].as_ref()?.hold().watch())))
+        .map(|(i, mut events)| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let event = match events.recv().await {
+                        Ok(e) => format!("{e:?}"),
+                        Err(RecvError::Lagged(n)) => format!("{n} events missed"),
+                        Err(RecvError::Closed) => return,
+                    };
+                    if tx.send((i, event)).is_err() {
+                        return;
+                    }
+                }
+            })
+        })
+        .collect();
+    let by = loop {
         *job += 1;
-        by = offer(c, leaders, *job).into_iter().find(|&i| who(i));
-        by.is_some()
-    })
-    .await;
-    by.unwrap()
+        let acting = offer(c, leaders, *job);
+        if let Some(i) = acting.iter().copied().find(|&i| who(i)) {
+            break i;
+        }
+        say(format_args!(
+            "job {job}: the sink took it from {acting:?}; waits for news of the hold"
+        ));
+        let (i, event) = news.recv().await.expect("a watch runs");
+        say(format_args!("worker {i}: {event}"));
+    };
+    for w in watches {
+        w.abort();
+    }
+    say(format_args!("worker {by} leads, at job {job}"));
+    by
 }
 
 fn start(c: &Cluster, i: usize, sink: &std::sync::Arc<std::sync::Mutex<Sink>>) -> Leader {
@@ -75,6 +106,7 @@ async fn one_acting_leader_through_crashes_and_partitions() {
     // still believe it leads for a while; the sink refuses its effects.
     let current = until_led(&c, &leaders, &mut job, |_| true).await;
     let others: Vec<usize> = (0..3).filter(|&i| i != current).collect();
+    say(format_args!("worker {current} is cut off from {others:?}"));
     c.net.partition(&[&[current], &others]);
     until_led(&c, &leaders, &mut job, |i| i != current).await;
     for _ in 0..20 {
@@ -85,6 +117,7 @@ async fn one_acting_leader_through_crashes_and_partitions() {
             "the sink took job {job} from two leaders: {acting:?}"
         );
     }
+    say("the partition heals");
     c.net.heal();
     c.until_views(&[0, 1, 2]).await;
     until_led(&c, &leaders, &mut job, |_| true).await;

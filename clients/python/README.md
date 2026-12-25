@@ -2,7 +2,9 @@
 
 A Python program on the same node as a worker of a NoXerve service connects to the worker's Unix socket, calls its functions, and has a hold through it. The worker learns who the program is from the kernel: its user, group and process id. The program is a **local client** ([concepts](../../docs/concepts.md)); it is not a worker and joins no group.
 
-Pure Python 3.10 or later. Dependencies: `cryptography` (Ed25519) and `cbor2` 5.8 or later (CBOR). Linux and macOS; Windows has no Unix sockets for the runtime library.
+This client is today's code. In NoXerve's architecture every client language loads one WebAssembly client component through a WebAssembly runtime of its own, such as wasmtime-py, so that clients share one implementation; that component replaces this library ([roadmap](../../docs/roadmap.md#the-move-to-the-webassembly-library)).
+
+Pure Python 3.10 or later. Dependencies: `cryptography` (Ed25519) and `cbor2` 5.8 or later (CBOR). Linux and macOS; Windows has no Unix sockets in today's Rust code.
 
 ```sh
 pip install ./clients/python
@@ -33,7 +35,7 @@ with Client.connect_unix("/run/app/worker.sock", call_credential=token) as c:
 
 ## Holds
 
-A worker that lends a hold (`WorkerBuilder::lend` in the runtime library, for a hold scoped to the node) holds it for one local client at a time:
+A worker that lends a hold (`WorkerBuilder::lend` in today's Rust code, for a hold scoped to the node) holds it for one local client at a time:
 
 ```python
 with c.hold("scheduler") as hold:   # waits until granted
@@ -45,7 +47,7 @@ with c.hold("scheduler") as hold:   # waits until granted
 - `hold.held()` asks the worker whether this program still has the hold. `held(refresh=False)` answers from the worker's last answer, without asking.
 - `hold.confirm()` has the worker ask a majority of the voters whether the epoch is still their newest and this worker's, and returns True once they answer yes, False if the hold was lost. Use it before an effect on a sink that cannot check epochs: it narrows the time in which a newer holder may exist unknown to the worker; it cannot close it.
 - `hold.token` is the hold's epoch, a `Token(epoch, 0)` with a newer epoch for every grant, and `hold.certificate` the certificate of its grant: the signed votes of a majority of the voters for that epoch and the lending worker. Send both with every effect, so that the receiver's `Fence` refuses a former holder's effects and any epoch nobody granted.
-- `hold.release()` stops acting and releases the hold, and another contender is granted it at once; leaving the `with` block does the same. `hold.handover()` stops acting and hands it to the worker the runtime library places next for it, which gives it to a client waiting there, or releases it if none waits or no other worker is known. The client does not choose the worker.
+- `hold.release()` stops acting and releases the hold, and another contender is granted it at once; leaving the `with` block does the same. `hold.handover()` stops acting and hands it to the worker that NoXerve places next for it, which gives it to a client waiting there, or releases it if none waits or no other worker is known. The client does not choose the worker.
 - `hold.watch()` and `c.watch(name)` stream `HoldEvent`s: `held` (with its certificate), `lost` and `holder`. `c.holder(name)` says who has it.
 - `c.voters(name)` is the hold's `VoterSet`: the bytes that name its instance and the voters' public keys, which a sink pins. It raises `CallFailed` with kind `unavailable` while the worker does not know every voter's key yet.
 

@@ -1,0 +1,5 @@
+error: `greet`'s parameter `name` is `string` in `example:ui/greet@0.1.0`; this type is `u32` in WIT
+ --> tests/ui/wit_mismatch.rs:8:31
+  |
+8 |     pub fn greet(&self, name: u32) -> String {
+  |                               ^^^
