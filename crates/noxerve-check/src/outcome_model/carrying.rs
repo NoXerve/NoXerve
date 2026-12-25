@@ -123,6 +123,11 @@ impl OutcomeModel {
         if self.done_promises() && self.place(before) & bit(m) != 0 {
             node.promised[before] = node.promised[before].max(COMPLETION);
         }
+        // The changes it carried since from outside the set before have
+        // nothing to report.
+        while node.done < node.carried && self.stems[node.done as usize] & bit(m) == 0 {
+            node.done += 1;
+        }
     }
 
     /// Whether worker `m` may drop something by rule 13: it is not in the
