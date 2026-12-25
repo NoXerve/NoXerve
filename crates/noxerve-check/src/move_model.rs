@@ -90,6 +90,7 @@ use stateright::{Model, Property};
 
 use crate::{MODEL, ModelKey, Mutant, answer};
 
+mod due;
 mod losses;
 mod names;
 mod search;
@@ -572,8 +573,8 @@ impl MoveModel {
                 }) => w.ousted = true,
                 Output::Event(_) => {}
                 // A withdrawal changes only the answers a voter sends later
-                // for pre-votes it kept ([`HoldVoter::due`]), which this
-                // model does not send.
+                // for pre-votes it kept ([`HoldVoter::due`]): a late answer
+                // to a round withdrawn is one the candidate ignores.
                 Output::Withdraw(..) => {}
             }
         }
@@ -793,6 +794,7 @@ impl MoveModel {
             to: from,
             msg: Msg::Reply(signed, life, recorded),
         });
+        Self::due(w, v, to);
     }
 
     /// A move request at a voter.
