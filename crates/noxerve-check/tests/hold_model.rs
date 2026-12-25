@@ -372,8 +372,8 @@ fn handovers_are_safe_and_live() {
     assert!(names.is_empty(), "counterexamples: {names:?}");
 }
 
-/// The two candidates start with views that disagree on their ranks: each
-/// ranks the other before itself, until one view change before calm. With
+/// The two candidates start with a view that ranks them in the order
+/// opposite to the voters', until one view change before calm. With
 /// handovers, the hold stays safe and live across it: once calm, a
 /// candidate holds. With one fault: two need more memory than a runner
 /// has.

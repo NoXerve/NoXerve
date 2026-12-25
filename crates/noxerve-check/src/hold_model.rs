@@ -26,12 +26,16 @@
 //!   postponed to a later round, or lost, or delivered with a copy left in
 //!   flight. Postponing delays and so reorders messages. A message lost
 //!   closes its link, and both ends hear of it; so does a crash.
-//! - **Peer links.** A message between candidates rides one link, as the
-//!   runtime's do: in order, once, or lost. It is never postponed past a
-//!   later one of its link, nor copied. A `back` lost is a claim not made,
+//! - **Peer links.** A message between candidates rides one link per
+//!   pair, as a direct link of the runtime does: in order, once, or lost.
+//!   It is never postponed past a later one of its link, nor copied, and a
+//!   second message like one in flight rides behind it. There is one way
+//!   per pair: no reordering between a direct link and a relay, which the
+//!   waits model covers with its ways. A `back` lost is a claim not made,
 //!   and its sender hears so ([`HoldCandidate::back_lost`]). A crash loses
-//!   every message in flight to or from the member that crashed, as its
-//!   links close with it.
+//!   every peer message in flight to or from the member that crashed, as
+//!   its peer links close with it; its requests, replies and withdrawals in
+//!   flight stay, and may come late.
 //! - **Pace.** A candidate's round stalls: it skips it, so that candidates
 //!   run at different paces, and messages take any number of a member's
 //!   rounds to arrive.
@@ -40,7 +44,9 @@
 //!   verdicts are faults: a voter told that a live holder of record is dead
 //!   (an accusation), and a holder told that it is suspected.
 //! - **Views that disagree.** With [`HoldModel::split`], the first two
-//!   candidates start with views that rank each above the other, until
+//!   candidates start with a view that ranks them in the order opposite to
+//!   the voters' (they agree with each other, and no ties are explored),
+//!   until
 //!   membership's view change (the `View` action), which comes before
 //!   calm: each takes its true rank, and tells the members named in its
 //!   attempt that now rank after it, as the runtime does
@@ -188,18 +194,37 @@ impl Net {
         matches!((&a.msg, &b.msg), (Msg::Peer(_), Msg::Peer(_))) && a.from == b.from && a.to == b.to
     }
 
+    /// Puts `e` in flight. A message like one already in flight is one
+    /// with it, but on a peer link, which carries each message it is given:
+    /// a second `back` like the first rides behind it, as its own message,
+    /// after the first's place. Copies sit next to each other, by place.
     pub(crate) fn insert(&mut self, e: Envelope) {
-        if let Err(i) = self.find(&e) {
-            let place = (self.0.iter())
-                .filter(|(_, x, _, _)| Self::same_link(x, &e))
-                .count();
-            let place = u8::try_from(place).unwrap_or(u8::MAX);
-            self.0.insert(i, (Self::key(&e), e, false, place));
-        }
+        let peer = matches!(e.msg, Msg::Peer(_));
+        let at = match self.find(&e) {
+            Err(i) => i,
+            Ok(_) if !peer => return,
+            Ok(i) => {
+                let mut i = i;
+                while self.0.get(i).is_some_and(|(_, x, _, _)| x == &e) {
+                    i += 1;
+                }
+                i
+            }
+        };
+        let place = (self.0.iter())
+            .filter(|(_, x, _, _)| Self::same_link(x, &e))
+            .count();
+        let place = u8::try_from(place).unwrap_or(u8::MAX);
+        self.0.insert(at, (Self::key(&e), e, false, place));
     }
 
+    /// Takes `e` out of flight: of copies on a peer link, the oldest.
     pub(crate) fn remove(&mut self, e: &Envelope) {
         if let Ok(i) = self.find(e) {
+            let mut i = i;
+            while i > 0 && self.0[i - 1].1 == *e {
+                i -= 1;
+            }
             let (_, gone, _, place) = self.0.remove(i);
             for (_, x, _, p) in &mut self.0 {
                 if Self::same_link(x, &gone) && *p > place {
@@ -209,11 +234,15 @@ impl Net {
         }
     }
 
-    /// Takes out every message to or from `member` but its effects, as its
-    /// links close when it crashes: the messages taken.
+    /// Takes out every peer message to or from `member`, as its peer links
+    /// close when it crashes: the messages taken. A request, a reply or a
+    /// withdrawal in flight stays, and may come late or be lost by a fault
+    /// of its own: one sent to or by the earlier lifetime that comes after
+    /// the crash is a case that the voters and candidates must take, as
+    /// one a link took before it closed and handed over after.
     fn cut(&mut self, member: WorkerId) -> Vec<Envelope> {
         let cut =
-            |e: &Envelope| (e.from == member || e.to == member) && !matches!(e.msg, Msg::Effect(_));
+            |e: &Envelope| (e.from == member || e.to == member) && matches!(e.msg, Msg::Peer(_));
         let gone: Vec<Envelope> = (self.0.iter())
             .filter(|(_, e, _, _)| cut(e))
             .map(|(_, e, _, _)| e.clone())
@@ -356,7 +385,8 @@ pub struct World {
     /// A successor took a handover while behind its former holder's state
     /// version.
     pub blind: bool,
-    /// The first two candidates' views still disagree on their ranks.
+    /// The first two candidates' view still ranks them opposite to the
+    /// voters'.
     pub split: bool,
     /// The candidates whose program does not want the hold, one bit each.
     pub unwanted: u8,
@@ -443,8 +473,8 @@ pub struct HoldModel {
     /// is under way. `false` keeps every one, to check that forgetting
     /// changes no answer.
     pub prune: bool,
-    /// The first two candidates start with views that disagree on their
-    /// ranks, until a view change before calm.
+    /// The first two candidates start with a view that ranks them in the
+    /// order opposite to the voters', until a view change before calm.
     pub split: bool,
     /// Changes of wish before calm.
     pub wishes: u8,
@@ -521,6 +551,7 @@ impl HoldModel {
                                 e.msg,
                                 Msg::Request(
                                     HoldRequest::PreVote { round, .. }
+                                    | HoldRequest::Grant { round, .. }
                                     | HoldRequest::Release { round, waits: true, .. }
                                 ) if round <= withdrawn
                             )
@@ -1236,7 +1267,7 @@ impl Model for HoldModel {
             Action::Crash(id) => {
                 w.faults -= 1;
                 w.crashed = true;
-                // Its links close: what was in flight on them is lost.
+                // Its peer links close: what was in flight on them is lost.
                 for e in w.net.cut(id) {
                     if e.to == id {
                         self.back_lost(&mut w, &e);
