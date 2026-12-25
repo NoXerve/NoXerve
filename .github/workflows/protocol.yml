@@ -359,10 +359,11 @@ jobs:
       - run: test "${{ needs.lost-set-shares.result }}" = success
 
   # Every order of one key with a loss of state while another worker is
-  # down, in six shares: the losses of workers 4, 2 and 3, and those of
+  # down, in eight shares: the losses of workers 4, 2 and 3, and those of
   # worker 1, which are the most, through worker 4, 2 and 3 (the shares of
-  # the search say how). About 1.5 times the longest share; it ran 18.7
-  # minutes with the losses of worker 4, build included.
+  # the search say how); those through 4 and 3 in two parts each, as each
+  # ran past 27 minutes whole. About 1.5 times the longest share; it ran
+  # 18.7 minutes with the losses of worker 4, build included.
   lost-set-down-shares:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.down == 'true' }}
@@ -372,7 +373,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        share: ["0/4", "2/4", "3/4", "1/16", "9/16", "13/16"]
+        share: ["0/4", "2/4", "3/4", "1/16 0/2", "1/16 1/2", "9/16", "13/16 0/2", "13/16 1/2"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
