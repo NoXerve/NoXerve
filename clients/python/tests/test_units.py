@@ -4,9 +4,9 @@ client's hold, which the worker's answers decide (protocol.md, section
 
 import pytest
 
-from noxerve import Certificate, Duplicate, SinkFence, Stale, Token
+from noxerve import Certificate, Duplicate, GivesWay, SinkFence, Stale, Token
 from noxerve._blake3 import blake3
-from noxerve.client import Hold
+from noxerve.client import Client, Hold
 
 
 def test_blake3_known_digests():
@@ -81,6 +81,13 @@ def test_the_workers_answer_decides():
     assert not hold.confirm()
     assert not hold.release()
     assert client.asked == ["held", "confirm", "held"]
+
+
+def test_a_try_that_gives_way_says_so():
+    client = _Answers("gives-way")
+    with pytest.raises(GivesWay):
+        Client.hold(client, "leader", wait=0)
+    assert client.asked == ["try"]
 
 
 def test_another_grant_ends_this_hold():

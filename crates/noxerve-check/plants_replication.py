@@ -498,9 +498,9 @@ PLANTS = {
     "a-late-release-takes-a-newer-place": [
         (
             WAIT,
-            "        let newer = self.kept_round(from).is_some_and(|r| r > round);\n",
-            "        let newer = self.kept_round(from).is_some_and(|r| r > round)\n"
-            f"            && !{on('a-late-release-takes-a-newer-place')};\n",
+            "        let newer = self.kept_round(from).is_some_and(|r| r > round)\n",
+            "        let newer = (self.kept_round(from).is_some_and(|r| r > round)\n"
+            f"            && !{on('a-late-release-takes-a-newer-place')})\n",
         )
     ],
     "keeps-a-voter-unreleased": [
@@ -671,6 +671,50 @@ PLANTS = {
             NAMED,
             "        if spoke {",
             f"        if spoke && !{on('makes-way-where-withdrawn')} {{",
+        )
+    ],
+    # A refused attempt asks again at once, not on the next event: while a
+    # voter refuses it, it asks without end within one round.
+    "retries-a-refused-attempt-at-once": [
+        (
+            HOLD,
+            "        self.stalled = stalled;\n",
+            f"        self.stalled = stalled && !{on('retries-a-refused-attempt-at-once')};\n",
+        )
+    ],
+    # A release with `waits` older than a pre-vote the voter answered and
+    # kept nowhere names its member all the same: one that then gave up is
+    # named for good, and the waiters behind it never hold.
+    "names-on-a-release-older-than-an-answer": [
+        (
+            WAIT,
+            "                .any(|seen| seen.get(&from).is_some_and(|&a| a > round));\n",
+            "                .any(|seen| seen.get(&from).is_some_and(|&a| a > round))\n"
+            f"                && !{on('names-on-a-release-older-than-an-answer')};\n",
+        )
+    ],
+    # A pre-vote that the voter tells later that it is behind, once free,
+    # is sent away unrecorded: a late release of an older round names its
+    # member all the same.
+    "forgets-a-waiter-told-behind": [
+        (
+            WAIT,
+            "                self.waiting.open.remove(&w);\n                self.waiting.send_away(w, round);\n                let reply = HoldReply::PreVote {\n                    round,\n                    refusal: Some(Refusal::Behind {\n",
+            "                self.waiting.open.remove(&w);\n"
+            f"                if !{on('forgets-a-waiter-told-behind')} {{\n"
+            "                    self.waiting.send_away(w, round);\n                }\n                let reply = HoldReply::PreVote {\n                    round,\n                    refusal: Some(Refusal::Behind {\n",
+        )
+    ],
+    # A grant refused `named` keeps its round waiting nowhere once its
+    # pre-vote was sent away: the candidate makes way where the voter will
+    # never say more.
+    "made-way-past-a-sent-away-round": [
+        (
+            WAIT,
+            "        if self.kept_round(from).is_some() || over(&w.withdrawn) || over(&w.answered) {\n",
+            "        if self.kept_round(from).is_some() || over(&w.withdrawn) || over(&w.answered)\n"
+            f"            || ({on('made-way-past-a-sent-away-round')} && over(&w.sent_away))\n"
+            "        {\n",
         )
     ],
     "keeps-a-way-made-when-granted": [
