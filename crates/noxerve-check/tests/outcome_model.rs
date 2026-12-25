@@ -5,6 +5,11 @@
 //! that a review of an earlier design found: the model finds it under the
 //! rules it was found in, and every scenario holds under the current
 //! rules. Each bug planted in the current rules is found too.
+//!
+//! Every check stops at `NOXERVE_MODEL_STATES` states and fails if it
+//! did not finish by then. The tests of ci.yml find the executions and the
+//! plants; the protocol checks also run the full checks that the current
+//! rules hold, and the two concurrent rounds with their fault budget.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -14,9 +19,6 @@ use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// One exhaustive check at a time: each can take gigabytes.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-/// A scenario's name, and the scenario under some rules.
-type Scenario = (&'static str, fn(Rules) -> OutcomeModel);
 
 const ONE_SET: &str = "a key has at most one first set";
 const USABLE: &str = "the key stays usable";
@@ -36,18 +38,39 @@ fn trace(m: &OutcomeModel, path: Path<World, Action>) -> String {
     out
 }
 
+/// The most states one check may visit: `NOXERVE_MODEL_STATES`, 5
+/// million if unset. A check that reaches it fails, naming its size, so
+/// that a scenario that grows is seen and not left to exhaust a runner.
+fn cap() -> usize {
+    std::env::var("NOXERVE_MODEL_STATES")
+        .ok()
+        .map(|v| v.parse().expect("NOXERVE_MODEL_STATES is a number"))
+        .unwrap_or(5_000_000)
+}
+
 /// Checks `m` in full: no property fails that must always hold, and a
 /// first use completes in some run.
 fn holds(what: &str, m: OutcomeModel, also: &[&'static str]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .target_state_count(cap())
+        .spawn_dfs()
+        .join();
     eprintln!(
         "outcome model, {what}: {} states ({} unique), depth {}, {:.1?}",
         c.state_count(),
         c.unique_state_count(),
         c.max_depth(),
         start.elapsed()
+    );
+    assert!(
+        c.state_count() < cap(),
+        "{what}: unfinished at {} states",
+        cap()
     );
     for name in [ONE_SET, USABLE] {
         if let Some(path) = c.discovery(name) {
@@ -71,39 +94,59 @@ fn faults() -> u8 {
         .unwrap_or(1)
 }
 
-/// Finds a counterexample in `m` to the property `name`.
+/// Finds a counterexample in `m` to the property `name`, depth first so
+/// that memory stays small.
 fn finds(what: &str, m: OutcomeModel, name: &'static str) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
     let c = m
         .clone()
         .checker()
         .threads(threads())
+        .target_state_count(cap())
         .finish_when(HasDiscoveries::AnyOf([name].into()))
-        .spawn_bfs()
+        .spawn_dfs()
         .join();
-    let path = c
-        .discovery(name)
-        .unwrap_or_else(|| panic!("{what}: the model finds no counterexample to {name}"));
-    eprintln!("{what}:\n{}", trace(&m, path));
+    let path = c.discovery(name).unwrap_or_else(|| {
+        panic!(
+            "{what}: no counterexample to {name} in {} states",
+            c.state_count()
+        )
+    });
+    eprintln!(
+        "outcome model, {what}: found after {} states, {:.1?}:\n{}",
+        c.state_count(),
+        start.elapsed(),
+        trace(&m, path)
+    );
 }
 
 /// Under the current rules, every scenario keeps one first set, and every
 /// scenario but those that lose a write quorum of a first set keeps the
-/// key usable.
-#[test]
-fn every_scenario_holds_under_the_current_rules() {
-    let scenarios: [Scenario; 7] = [
-        ("shrinking", OutcomeModel::shrinking),
-        ("lazy entry", OutcomeModel::lazy_entry),
-        ("stray", OutcomeModel::stray),
-        ("growth", OutcomeModel::growth),
-        ("straddle", OutcomeModel::straddle),
-        ("pruned", OutcomeModel::pruned),
-        ("amnesia", OutcomeModel::amnesia),
-    ];
-    for (what, scenario) in scenarios {
-        holds(what, scenario(Rules::Current), &[]);
-    }
+/// key usable. Each is a test of its own, so that one that fails or grows
+/// past the cap does not hide the others. Run by the protocol checks.
+macro_rules! holds_under_the_current_rules {
+    ($($test:ident: $scenario:ident),* $(,)?) => {$(
+        #[test]
+        #[ignore = "run by the protocol checks"]
+        fn $test() {
+            holds(
+                stringify!($scenario),
+                OutcomeModel::$scenario(Rules::Current),
+                &[],
+            );
+        }
+    )*};
+}
+
+holds_under_the_current_rules! {
+    a_shrinking_set_holds: shrinking,
+    a_lazy_entry_holds: lazy_entry,
+    a_stray_holds: stray,
+    a_growth_holds: growth,
+    a_straddling_resolution_holds: straddle,
+    pruned_stems_hold: pruned,
+    a_lost_state_holds: amnesia,
 }
 
 /// Two resolvers at once, one before the completion and one after it,
