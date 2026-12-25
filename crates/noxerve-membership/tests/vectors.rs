@@ -48,13 +48,14 @@ fn status_of(name: &str) -> Status {
 
 fn event_json(e: &Event) -> Json {
     let (kind, id) = match *e {
-        Event::Joined(id) => ("joined", id),
-        Event::Suspected(id) => ("suspected", id),
-        Event::Recovered(id) => ("recovered", id),
+        Event::Joined(id, _) => ("joined", id),
+        Event::Suspected(id, _) => ("suspected", id),
+        Event::Recovered(id, _) => ("recovered", id),
         Event::Updated(id) => ("updated", id),
-        Event::Died(id) => ("died", id),
-        Event::Left(id) => ("left", id),
+        Event::Died(id, _) => ("died", id),
+        Event::Left(id, _) => ("left", id),
         Event::Refuted { incarnation } => return json!({ "refuted": incarnation }),
+        Event::Reach => return json!("reach"),
     };
     json!({ kind: id })
 }

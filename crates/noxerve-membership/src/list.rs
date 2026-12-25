@@ -4,36 +4,41 @@
 //!
 //! # The object
 //!
-//! Names are worker ids. An [`Entry`] is an element of a chain: the larger
-//! incarnation wins; of one incarnation, left wins over dead, and dead over
-//! alive; of one state, a tombstone (below) wins over the entry it was;
-//! and of two entries that differ in address or metadata alone, the one
-//! whose strings have the larger fingerprint (61 bits of their hash), and
-//! of equal fingerprints the one that is larger as a pair of strings and
-//! pairs. A member makes no two entries of one incarnation, as its entries
-//! are signed by it (planned); the last rules make the order total for any
-//! input. Its rank ([`Item::rank`]) is the incarnation, the state, whether
-//! it is a tombstone, and the fingerprint: two entries that differ in their
-//! strings alone and share a fingerprint have one rank, and the exchange
-//! then sends them whole, as their digests still differ.
+//! Names are worker ids. An [`Entry`] is an element of a chain. The entry
+//! of the start that comes after wins, by the [`START_KEY`] its metadata
+//! names, whatever the incarnations, as in the view (protocol.md, section
+//! 9.2), and an entry that names none counts as start 0; of one start, the
+//! larger incarnation wins; of one incarnation, left wins over dead, and
+//! dead over alive; of one state, a tombstone (below) wins over the entry
+//! it was; and of two entries that differ in address or metadata alone,
+//! the one whose strings have the larger fingerprint (61 bits of their
+//! hash), and of equal fingerprints the one that is larger as a pair of
+//! strings and pairs. A member makes no two entries of one start and
+//! incarnation, as its entries are signed by it (planned); the last rules
+//! make the order total for any input. Its rank ([`Item::rank`]) is the
+//! start, the incarnation up to 2³² - 1, the state, whether it is a
+//! tombstone, and the first 29 bits of the fingerprint. Two entries that
+//! differ and share a rank, by their strings or both at an incarnation of
+//! 2³² - 1 or more, are sent whole, as their digests still differ.
 //!
 //! - **Digests count members that are alive.** Dead and left entries still
 //!   travel with a range that differs.
 //! - **A verdict is forgotten, its order kept.** A copy forgets a member that
 //!   is dead or left by keeping a **tombstone**: the entry without its
-//!   address and metadata, a few bytes. It wins over the entry it was, so
-//!   forgetting spreads by itself, and over every entry of the member with
-//!   an older incarnation: no list, however old, brings the member back
-//!   alive. Only a new incarnation does, which the member takes as it
-//!   refutes. Tombstones go when the worker id is removed for good by
-//!   agreement (planned).
+//!   address and metadata but for its start, a few bytes, so that the
+//!   verdict still names the start it is on. It wins over the entry it was, so
+//!   forgetting spreads by itself, and over every entry of the member of an
+//!   earlier start, or of its start with an older incarnation, so no list,
+//!   however old, brings the member back alive. Only a later start does, or
+//!   a new incarnation, which the member takes as it refutes. Tombstones go
+//!   when the worker id is removed for good by agreement (planned).
 //! - **A suspicion is not in the list.** A suspected member is alive there;
 //!   gossip carries the suspicion, and its verdict enters the list.
 //!
 //! The list is what members said, and not the view. One that the view holds
 //! alive and a list calls dead is suspected, as the verdict may come from
-//! the other side of a cut; the member refutes it with a larger incarnation,
-//! which wins in the list too, or a verdict follows.
+//! the other side of a cut; the member refutes it with a larger incarnation
+//! of its start, which wins in the list too, or a verdict follows.
 
 mod machine;
 
@@ -46,7 +51,8 @@ use serde::{Deserialize, Serialize, Serializer};
 
 pub use machine::{Input, List, Output};
 
-use crate::wire::{Meta, Status, Update};
+use crate::start_of;
+use crate::wire::{Meta, START_KEY, Status, Update};
 
 /// The form of an entry in a frame: an update without an accuser. Its keys
 /// are declared, and its metadata written, in the order of the
@@ -122,6 +128,12 @@ impl Entry {
         }
     }
 
+    /// The start its metadata names ([`START_KEY`]), and 0 if it names
+    /// none. The list orders entries by it first.
+    pub fn start(&self) -> u64 {
+        start_of(&self.about.1).unwrap_or(0)
+    }
+
     /// The member's incarnation.
     pub fn incarnation(&self) -> u64 {
         self.incarnation
@@ -133,17 +145,27 @@ impl Entry {
     }
 
     /// The tombstone that it leaves once a copy forgets it, if it is dead or
-    /// left: the same entry without its address and metadata.
+    /// left: the same entry without its address and metadata, but for the
+    /// start its metadata names ([`START_KEY`]). The verdict is on that
+    /// start, and a voter that hears of it by the tombstone alone takes it
+    /// on that start: one without would end no lifetime.
     pub fn forgotten(&self) -> Option<Self> {
+        let start = self.about.1.get_key_value(START_KEY);
+        let meta: Meta = start
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .into_iter()
+            .collect();
         (self.state != State::Alive).then(|| Self {
-            about: Arc::new((String::new(), Meta::new())),
+            about: Arc::new((String::new(), meta)),
             ..self.clone()
         })
     }
 
-    /// Whether it is a tombstone: dead or left, without strings.
+    /// Whether it is a tombstone: dead or left, without strings but for its
+    /// start.
     pub fn is_forgotten(&self) -> bool {
-        self.state != State::Alive && self.about.0.is_empty() && self.about.1.is_empty()
+        let (addr, meta) = &*self.about;
+        self.state != State::Alive && addr.is_empty() && meta.keys().all(|k| k == START_KEY)
     }
 
     /// 61 bits of the hash of its strings.
@@ -173,9 +195,9 @@ impl Ord for Entry {
             let fingerprints = self.fingerprint().cmp(&other.fingerprint());
             fingerprints.then_with(|| self.about.cmp(&other.about))
         };
-        (self.incarnation, self.state, self.is_forgotten())
-            .cmp(&(other.incarnation, other.state, other.is_forgotten()))
-            .then_with(strings)
+        // Starts in the order of `noxerve_replication::starts_after`.
+        let key = |e: &Self| (e.start(), e.incarnation, e.state, e.is_forgotten());
+        key(self).cmp(&key(other)).then_with(strings)
     }
 }
 
@@ -227,11 +249,22 @@ impl Item<WorkerId> for Entry {
 
     const RANKED: bool = true;
 
+    /// The start, then the low 64 bits, which hold the incarnation in 32,
+    /// the state in 2, whether it is a tombstone, and the fingerprint's
+    /// first 29 bits. Of
+    /// an incarnation of 2³² - 1 or more, the low bits are those of
+    /// 2³² - 1 and nothing else, so that a larger rank is always a larger
+    /// entry.
     fn rank(&self) -> Option<u128> {
-        let state = u128::from(self.state as u8) << 62;
-        let forgotten = u128::from(self.is_forgotten()) << 61;
-        let fingerprint = u128::from(self.fingerprint());
-        Some(u128::from(self.incarnation) << 64 | state | forgotten | fingerprint)
+        const MOST: u64 = u32::MAX as u64;
+        let low = if self.incarnation >= MOST {
+            MOST << 32
+        } else {
+            let state = u64::from(self.state as u8) << 30;
+            let forgotten = u64::from(self.is_forgotten()) << 29;
+            self.incarnation << 32 | state | forgotten | self.fingerprint() >> 32
+        };
+        Some(u128::from(self.start()) << 64 | u128::from(low))
     }
 }
 

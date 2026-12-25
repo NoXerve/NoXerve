@@ -10,155 +10,91 @@ stored seed of the bus tests something only as long as the code draws the
 same numbers under it, so CI also checks that the seeds in `tests/bus.rs`
 still find theirs.
 
-    plants.py           plants every bug in the working tree, each behind
+    plants.py --plant all
+                        plants every bug in the working tree, each behind
                         its name: NOXERVE_PLANTED=<name> turns it on
-    plants.py --tests   prints each bug with the test that finds it
+    plants.py --plant <name>...
+                        plants only the bugs named
+    plants.py --tests   prints each bug with the package and the test
+                        that find it
     plants.py --checks  prints each bug with the check that finds it
     plants.py --seeded  prints the bugs that the bus has seeds for
+    plants.py --models  prints each bug that a model finds, with the
+                        model's test target
+    plants.py --costs   prints each bug that only costs show, with a
+                        promise of the costs check that it breaks: a run
+                        of the workflow costs.yml with the input
+                        planted=<name> checks it
 
-It fails, and changes nothing, when a place to plant in is gone. It never
+It fails, and changes nothing, when a place to plant in is gone, or on an
+argument it does not know; without `--plant` it changes nothing. It never
 runs on a tree that is kept: `git checkout crates .github` removes the bugs
 again.
 """
 
+import argparse
 import pathlib
 import sys
 
+from plants_paths import (
+    ROOT,
+    REPLICATION,
+    EPOCH,
+    HOLD,
+    KEEP,
+    ATTEMPT,
+    UNRELEASED,
+    WAIT,
+    NAMED,
+    VOTES,
+    REACH,
+    MEMBERSHIP,
+    VERDICT,
+    RUNTIME,
+    PLACEMENT,
+    ISOLATION,
+    TOOL,
+    on,
+    on_runtime,
+)
 import plants_register
-
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-REPLICATION = "crates/noxerve-replication/src/"
-EPOCH = REPLICATION + "epoch/operation.rs"
-HOLD = REPLICATION + "hold.rs"
-MEMBERSHIP = "crates/noxerve-membership/src/"
-VERDICT = MEMBERSHIP + "verdict.rs"
-RUNTIME = "crates/noxerve-runtime/src/"
-PLACEMENT = "crates/noxerve-placement/src/"
-ISOLATION = RUNTIME + "host/isolation.rs"
-TOOL = "crates/cargo-noxerve/src/"
-
-
-def on(name):
-    return f'crate::planted("{name}")'
-
-
-def on_runtime(name):
-    return f'noxerve_replication::planted("{name}")'
-
+from plants_links import PLANTS as LINK_PLANTS
+from plants_replication import PLANTS as REPLICATION_PLANTS
 
 # By name: the file, the text there, and the text that plants the bug.
-PLANTS = {
-    "never-yield": [
-        (
-            REPLICATION + "contention.rs",
-            "other != me && self.precedence",
-            f"!{on('never-yield')} && other != me && self.precedence",
-        )
-    ],
-    "unread-handover": [
-        (
-            HOLD,
-            "if reading && !superseded && !behind {\n",
-            "if reading && !superseded && !behind {\n"
-            f"if {on('unread-handover')} {{ return self.hold(token, c); }}\n",
-        )
-    ],
-    "back-names-newest": [
-        (
-            HOLD,
-            "token: kept,\n",
-            f"token: if {on('back-names-newest')} "
-            "{ self.highest.max(kept) } else { kept },\n",
-        )
-    ],
-    "hands-to-one-behind": [
-        (
-            HOLD,
-            "rank < self.rank && version >= self.version =>",
-            f"rank < self.rank && (version >= self.version || {on('hands-to-one-behind')}) =>",
-        ),
-    ],
-    "takes-superseded": [
-        (
-            HOLD,
-            "let superseded = self.highest > token;",
-            f"let superseded = self.highest > token && !{on('takes-superseded')};",
-        )
-    ],
-    "takes-while-behind": [
-        (
-            HOLD,
-            "let behind = self.version < version;",
-            f"let behind = self.version < version && !{on('takes-while-behind')};",
-        )
-    ],
-    "releases-successors-epoch": [
-        (
-            HOLD,
-            "if t == h && last < h => last,",
-            f"if t == h && last < h && !{on('releases-successors-epoch')} => last,",
-        )
-    ],
-    "asks-a-refuser-once": [
-        (
-            HOLD,
-            "if round.age >= renew {",
-            f"if round.age >= renew && !{on('asks-a-refuser-once')} {{",
-        )
-    ],
-    "heeds-older-refusal": [
-        (
-            HOLD,
-            "if self.answers_older_copy(&reply) {",
-            f"if !{on('heeds-older-refusal')} && self.answers_older_copy(&reply) {{",
-        ),
-        (
-            HOLD,
-            "let behind = self.is_behind(&reply);",
-            f"let behind = self.is_behind(&reply) || ({on('heeds-older-refusal')}"
-            " && self.answers_older_copy(&reply));",
-        ),
-    ],
-    "stops-on-a-newer-token": [
-        (
-            HOLD,
-            "let me = self.lifetime();\n        let ok = match",
-            f"let behind = behind || ({on('stops-on-a-newer-token')} && matches!("
-            "(&self.state, &reply), (State::Holding { token, .. }, "
-            "HoldReply::Refused { highest, .. }) if highest > token));\n"
-            "let me = self.lifetime();\n        let ok = match",
-        )
-    ],
-    "ignores-claims": [
-        (
-            EPOCH,
-            "claim.precedes(&self.claim())",
-            f"!{on('ignores-claims')} && claim.precedes(&self.claim())",
-        )
-    ],
-    "waits-for-false-claims": [
-        (
-            EPOCH,
-            "claim.is_possible()",
-            f"(claim.is_possible() || {on('waits-for-false-claims')})",
-        )
-    ],
-    "ballot-without-operation": [
-        (
-            EPOCH,
-            "incarnation: maker.1,\n                op,\n            },",
-            "incarnation: maker.1,\n"
-            f"                op: if {on('ballot-without-operation')} {{ 0 }} else {{ op }},\n            }},",
-        )
-    ],
-    "largest-epoch-for-value": [
-        (
-            EPOCH,
-            ".max()\n            .unwrap_or_default();\n        let with",
-            f".max_by_key(|&(a, e)| if {on('largest-epoch-for-value')} {{ (e, a) }} else {{ (a, e) }})\n"
-            "            .unwrap_or_default();\n        let with",
-        )
-    ],
+PLANTS = dict(REPLICATION_PLANTS) | LINK_PLANTS
+
+# By name: the model that finds the bug, as the test target of
+# noxerve-check whose ignored test `a_planted_bug_is_found` finds it.
+MODELS = {
+    "votes-for-an-unseen-successor": "waits_model",
+    "keeps-a-voter-unreleased": "waits_model",
+    "names-past-a-holder-alive-again": "waits_model",
+    "keeps-waiting": "waits_model",
+    "names-past-a-grant": "waits_model",
+    "waits-for-a-better-claim": "waits_model",
+    "drops-any-pre-vote-on-a-close": "waits_model",
+    "probe-kept-waiting": "waits_model",
+    "older-pre-vote-replaces": "waits_model",
+    "late-no-way-counts": "waits_model",
+    "withdrawn-pre-vote-waits": "waits_model",
+    "tells-a-holder-once": "waits_model",
+    "keeps-a-way-made-when-granted": "hold_model",
+    "makes-way-where-withdrawn": "waits_model",
+    "releases-kept-where-made-way": "waits_model",
+    "releases-where-made-way-on-a-back": "waits_model",
+    "tells-waiters-no-holder": "waits_model",
+    "asks-past-a-kept-epoch": "hold_model",
+    "stays-past-holding": "waits_model",
+    "forgets-a-release-lost-in-its-round": "waits_model",
+    "sends-no-pre-vote-again-on-a-close": "waits_model",
+}
+
+# By name: a promise of crates/noxerve-runtime/src/sim/tests/costs/promises.rs
+# that the bug breaks, for a bug that costs messages and not the hold.
+COSTS = {
+    "counts-out-on-a-closed-link": "hold, replaced after a crash: asked after/frames",
+    "attempt-deadline": "hold, replaced after a crash: asked after/frames",
 }
 
 # Membership: the bugs that the guards of a refutation's priority are
@@ -323,189 +259,6 @@ PLANTS |= {
             "if self.left || !self.joined || digest == self.digest {",
             f"if self.left || (!self.joined && !{on('lists-in-limbo')}) || digest == self.digest {{",
         ),
-    ],
-}
-
-# Links: a peer whose send finds the link closed reads what is left, and a
-# refusal there is its answer (docs/protocol.md, section 9.7).
-PLANTS |= {
-    "client-unread-refusal": [
-        (
-            RUNTIME + "client.rs",
-            "Err(refused @ ClientError::Refused { .. }) => return Err(refused),",
-            "Err(refused @ ClientError::Refused { .. }) "
-            f"if !{on('client-unread-refusal')} => return Err(refused),",
-        )
-    ],
-    "ask-unread-refusal": [
-        (
-            RUNTIME + "joining.rs",
-            "&& !matches!(first, Ok(Answer::Refused(_)))",
-            f"&& ({on('ask-unread-refusal')} || !matches!(first, Ok(Answer::Refused(_))))",
-        )
-    ],
-}
-
-# Relays: a worker tries the paths through links it holds before any it
-# would dial, and one that accepted none of its links lists them all; a
-# mark only demotes a relay, and a list leaves no member out
-# (docs/placement.md, "Relays").
-PLANTS |= {
-    "no-mark": [
-        (
-            PLACEMENT + "relays.rs",
-            ".partition(|&w| !links.no_path(w, to));",
-            f".partition(|&w| {on('no-mark')} || !links.no_path(w, to));",
-        )
-    ],
-    "marks-leave-out": [
-        (
-            PLACEMENT + "relays.rs",
-            "(fresh.into_iter().chain(marked))",
-            f"(fresh.into_iter().chain(marked.into_iter().filter(|_| !{on('marks-leave-out')})))",
-        )
-    ],
-    "via-alone-cuts": [
-        (
-            PLACEMENT + "relays.rs",
-            "classes.extend([lists, to_dial, rest]);",
-            f"if {on('via-alone-cuts')} {{ classes.extend([lists, to_dial]); }} else {{ classes.extend([lists, to_dial, rest]); }}",
-        )
-    ],
-    "list-bounds-the-last-relay": [
-        (
-            PLACEMENT + "relays.rs",
-            "classes.extend([lists, rest, to_dial]);",
-            f"if {on('list-bounds-the-last-relay')} && links.via(to).len() > VIA_COUNT {{ classes.push(to_dial); }} "
-            "else { classes.extend([lists, rest, to_dial]); }",
-        )
-    ],
-    "lists-a-subset": [
-        (
-            PLACEMENT + "relays.rs",
-            "let most = if accepted {",
-            f"let most = if accepted || {on('lists-a-subset')} {{",
-        )
-    ],
-    "dial-before-held": [
-        (
-            PLACEMENT + "relays.rs",
-            "classes.extend([two, three, to_dial]);",
-            f"classes.extend(if {on('dial-before-held')} "
-            "{ [two, to_dial, three] } else { [two, three, to_dial] });",
-        )
-    ],
-}
-
-# Giving up on events: a member that could not be dialled, and an address
-# that did not answer, are worth a dial again from the next membership
-# round, the member also on news of it; a leaver asks a worker whose link
-# failed again from its next round; a relayed open gives up a worker that
-# membership doubts, and a relay hears its opener give up; an open that
-# ended asks no candidate any more, and callers to one member share one
-# open (docs/protocol.md, sections 9.2, 9.5 and 9.8).
-PLANTS |= {
-    "unlinked-past-the-round": [
-        (
-            RUNTIME + "machines/links.rs",
-            "                self.direct.clear();\n",
-            f"                if !{on('unlinked-past-the-round')} {{ self.direct.clear(); }}\n",
-        )
-    ],
-    "unlinked-past-news": [
-        (
-            RUNTIME + "machines/links.rs",
-            "            Input::News(id) => {\n                self.direct.remove(&id);",
-            "            Input::News(id) => {\n"
-            f"                if !{on('unlinked-past-news')} {{ self.direct.remove(&id); }}",
-        )
-    ],
-    "address-past-the-round": [
-        (
-            RUNTIME + "machines/links.rs",
-            "                self.failed.clear();\n",
-            f"                if !{on('address-past-the-round')} {{ self.failed.clear(); }}\n",
-        )
-    ],
-    "leaver-rests-on": [
-        (
-            RUNTIME + "machines/leave.rs",
-            "self.next.extend(std::mem::take(&mut self.resting));",
-            f"if !{on('leaver-rests-on')} {{ self.next.extend(std::mem::take(&mut self.resting)); }}",
-        )
-    ],
-    "doubt-unheard": [
-        (
-            RUNTIME + "mesh/relay/ends.rs",
-            "    pub(super) fn doubts(&self, worker: WorkerId) -> bool {\n",
-            "    pub(super) fn doubts(&self, worker: WorkerId) -> bool {\n"
-            f"        if {on('doubt-unheard')} {{ return false; }}\n",
-        )
-    ],
-    "opener-unheard": [
-        (
-            RUNTIME + "mesh/relay/ends.rs",
-            "    pub(crate) fn up(&self) {\n",
-            "    pub(crate) fn up(&self) {\n"
-            f"        if {on('opener-unheard')} {{ return; }}\n",
-        )
-    ],
-    "asks-after-the-end": [
-        (
-            RUNTIME + "mesh/relay/attempt.rs",
-            "            // Once the attempt has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
-            "            // Once the attempt has ended, no candidate is asked any more.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
-        ),
-        (
-            RUNTIME + "mesh/relay/attempt.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
-            "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
-        ),
-        (
-            RUNTIME + "mesh/relay/onward.rs",
-            "            // Once the open has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
-            "            // Once the open has ended, no candidate is asked any more.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
-        ),
-        (
-            RUNTIME + "mesh/relay/onward.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
-            "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
-        ),
-        (
-            RUNTIME + "mesh/relay/attempt.rs",
-            "            // Nor is a relay asked that is given up already.\n            if self.ended(&through) {",
-            "            // Nor is a relay asked that is given up already.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
-        ),
-        (
-            RUNTIME + "mesh/relay/onward.rs",
-            "            // Nor is a candidate asked that is given up already.\n            if self.ended(&through) {",
-            "            // Nor is a candidate asked that is given up already.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
-        ),
-    ],
-    "a-turn-each": [
-        (
-            RUNTIME + "mesh/relay/attempt.rs",
-            "        let Shared {\n",
-            f"        if {on('a-turn-each')} {{\n"
-            "            let n = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;\n"
-            "            return (n, self.relay_attempt(to, peer, direct, n).await);\n"
-            "        }\n"
-            "        let Shared {\n",
-        )
-    ],
-    "open-outlives-panic": [
-        (
-            RUNTIME + "mesh/relay/attempt.rs",
-            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
-            f"        if {on('open-outlives-panic')} {{ return; }}\n"
-            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
-        )
     ],
 }
 
@@ -818,6 +571,16 @@ CHECKS = {
     "deaf-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_is_gone_for_good_enters_through_a_member",
+    "dead-record-keeps-its-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::a_record_of_a_later_start_wins_whatever_its_incarnation",
+    "list-incarnation-first": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "list::tests::an_entry_of_a_later_start_wins_whatever_its_incarnation",
+    "grave-of-any-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::an_earlier_grave_does_not_forget_a_later_starts_tombstone",
+    "suspects-the-earlier-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::a_suspicion_of_a_later_start_names_that_start",
+    "list-verdict-by-incarnation": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::merge::a_full_list_suspects_a_later_start_whatever_its_incarnation",
     "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
     "tests::a_member_not_in_the_group_yet_gives_no_list",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
@@ -835,6 +598,8 @@ CHECKS = {
     "relays::tests::a_member_that_accepted_no_link_lists_every_link_it_holds -- --exact",
     "unlinked-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
     "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
+    "takes-a-stale-dial": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "machines::links::tests::suspicion_stops_a_dial_and_the_next_round_dials_once -- --exact",
     "unlinked-past-news": "! cargo test --release --locked -p noxerve-runtime --lib "
     "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
     "address-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
@@ -909,34 +674,125 @@ CHECKS = {
     "nonces_that_come_back_are_refused_after_a_restart -- --exact",
 }
 
-# By name: the test that finds the bug.
+# By name: the test that finds the bug, a library test of
+# noxerve-replication unless IN_RUNTIME names it.
 TESTS = {
+    "a-late-release-takes-a-newer-place": "hold::tests::place::a_late_release_leaves_a_newer_pre_vote_of_its_member_waiting",
+    "reads-its-own-via-from-membership": "mesh::relay::tests::a_worker_sees_a_path_through_a_relay_its_own_via_names",
+    "votes-for-an-unseen-successor": "hold::tests::a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from",
+    "keeps-a-voter-unreleased": "hold::tests::way::a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch",
+    "counts-out-on-a-closed-link": "hold::tests::way::a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link",
+    "frees-the-naming-when-its-member-makes-way": "hold::tests::place::a_member_that_makes_way_keeps_its_place_at_a_voter_that_took_its_release",
+    "ignores-members-apart": "hold::tests::way::a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link",
+    "counts-an-older-back-as-kept": "hold::tests::handover::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
+    "keeps-for-a-lost-claim": "hold::tests::way::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
+    "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
+    "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
+    "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",
     "never-yield": "contention::tests::the_first_ranked_proposer_never_yields",
-    "unread-handover": "hold::tests::an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists",
-    "back-names-newest": "hold::tests::a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells",
-    "hands-to-one-behind": "hold::tests::a_holder_gives_way_to_no_claim_from_behind_its_state_version",
+    "unread-handover": "hold::tests::handover::an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists",
+    "back-names-newest": "hold::tests::handover::a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells",
+    "hands-to-one-behind": "hold::tests::handover::a_holder_gives_way_to_no_claim_from_behind_its_state_version",
     "takes-superseded": "hold::tests::a_successor_refuses_a_handover_it_cannot_act_on",
     "takes-while-behind": "hold::tests::a_successor_refuses_a_handover_it_cannot_act_on",
     "releases-successors-epoch": "hold::tests::a_former_holder_never_releases_its_successors_epoch",
-    "asks-a-refuser-once": "hold::tests::a_confirm_round_asks_every_voter_again",
+    "asks-a-refuser-once": "hold::tests::an_unconfirmed_holder_asks_again_also_those_that_refused",
     "heeds-older-refusal": "hold::tests::a_holder_ignores_a_refusal_of_its_own_older_confirm",
+    "keeps-a-let-go-epoch-it-is-told-of": "hold::tests::waits::a_candidate_releases_again_its_own_epoch_a_voter_kept",
+    "keeps-a-let-go-epoch-named-to-a-later-one": "hold::tests::waits::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one",
+    "tells-a-named-holder-once": "hold::tests::waits::a_holder_named_with_a_newer_epoch_is_told_again",
+    "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
+    "waits-for-a-better-claim": "hold::tests::waits::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
+    "keeps-a-behind-waiter-silent": "hold::tests::waits::a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another",
+    "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
+    "drops-any-pre-vote-on-a-close": "hold::tests::waits::the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting",
+    "lets-a-replaced-naming-go": "hold::tests::waits::a_better_ranked_member_is_named_at_once",
+    "retries-at-once": "hold::tests::told::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
+    "grants-past-a-naming": "hold::tests::told::a_voter_that_names_a_member_grants_only_that_one",
+    "confirms-past-a-naming": "hold::tests::told::a_voter_that_names_a_member_takes_no_confirm_of_another_as_a_grant",
+    "names-past-a-holder-alive-again": "hold::tests::told::a_holder_taken_for_dead_by_mistake_holds_again_for_the_waiters",
+    "answers-a-pre-vote-on-release": "hold::tests::told::a_holder_that_asks_again_before_its_release_comes_stays_named",
+    "keeps-a-naming-past-its-release": "hold::tests::told::a_release_ends_the_naming_of_an_older_pre_vote_of_its_member",
+    "stores-a-refused-release": "hold::tests::told::a_voter_that_names_a_member_grants_only_that_one",
+    "makes-way-where-withdrawn": "hold::tests::told::a_candidate_makes_no_way_at_a_voter_that_spoke_again",
+    "keeps-a-way-made-when-granted": "hold::tests::told::a_candidate_granted_despite_a_naming_does_not_make_way",
+    "releases-kept-where-made-way": "hold::tests::told::a_kept_epoch_is_released_past_the_voters_where_its_member_made_way",
+    "releases-where-made-way-on-a-back": "hold::tests::told::a_back_from_a_better_member_releases_past_the_voters_where_it_made_way",
+    "releases-where-refused-named": "hold::tests::told::a_candidate_refused_by_a_better_naming_asks_again_only_once_the_voter_says_more",
+    "tells-a-holder-again-never": "hold::tests::a_candidate_tells_a_holder_again_when_a_voter_keeps_an_epoch_it_let_go",
+    "tells-a-holder-once": "hold::tests::told::a_waiter_hears_of_a_holder_again_under_each_epoch",
+    "tells-a-holder-to-the-best-alone": "hold::tests::told::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
+    "tells-waiters-no-holder": "hold::tests::told::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
+    "names-past-a-better-waiter": "hold::tests::waits::a_free_voter_names_a_waiter_refused_while_the_holder_held_in_its_place",
+    "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
+    "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
+    "answers-no-later-claim": "hold::tests::waits::a_later_claim_of_a_named_holder_is_answered_once",
+    "keeps-a-finished-round-open": "hold::tests::a_candidate_ignores_foreign_and_repeated_replies",
+    "tells-no-heard-member": "hold::tests::stall::a_claim_lost_before_a_way_is_back_is_sent_again",
+    "tells-no-new-rank": "hold::tests::waits::a_waiting_candidate_tells_its_new_rank",
+    "withdrawn-pre-vote-waits": "hold::tests::waits::a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere",
+    "attempt-deadline": "hold::tests::votes::a_vote_counts_however_late_it_comes",
+    "asks-waiters-again": "hold::tests::stall::a_waiting_candidate_sends_nothing_while_nothing_changes",
+    "asks-past-a-kept-epoch": "hold::tests::votes::a_successor_behind_asks_for_the_epoch_kept_for_it_and_lets_it_go",
+    "keeps-an-asked-epoch": "hold::tests::a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it",
+    "releases-a-claimed-epoch": "hold::tests::handover::a_contender_keeps_its_epoch_for_the_handover_it_asks_for",
     "stops-on-a-newer-token": "hold::tests::a_rival_that_never_won_does_not_stop_the_holder",
     "ignores-claims": "epoch::tests::the_operation_that_contends_for_longer_goes_first",
     "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
+    "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
+    "releases-once-past-its-quorum": "hold::tests::waits::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
+    "tells-every-new-rank": "hold::told::tests::a_member_that_took_a_rank_before_it_needs_no_new_one",
+    "keeps-what-it-told-across-a-reopen": "hold::told::tests::a_back_lost_on_a_link_that_closed_is_told_again",
+    "dials-no-voter": "sim::tests::voters::a_worker_cut_off_and_back_is_handed_the_hold",
+    "drops-the-start": "sim::tests::lifetimes::a_death_of_an_old_start_told_after_the_new_starts_hello_ends_the_old_one_alone",
+    "tombstone-forgets-the-start": "sim::tests::lifetimes::a_death_heard_by_its_tombstone_alone_answers_the_pre_votes_that_wait",
+    "dead-by-worker": "hold::tests::a_verdict_on_one_lifetime_never_reaches_the_next",
+    "no-dead-refusal": "hold::tests::dead::a_lifetime_taken_for_dead_is_refused_and_waits_nowhere",
+    "grants-the-dead": "hold::tests::dead::a_grant_or_confirm_of_a_lifetime_taken_for_dead_is_refused",
+    "seeds-any-start": "hold::seed::tests::a_record_ends_the_holder_only_if_it_is_of_its_start_or_a_later_one",
+    "an-old-start-wins": "sim::tests::lifetimes::a_late_death_of_an_old_start_leaves_the_next_start_to_die_on_its_own",
+    "releases-a-handed-epoch-past-stays": "hold::tests::told::a_handover_that_a_member_cannot_take_is_released_where_it_made_way",
+    "answers-no-claim-when-idle": "hold::tests::let_go::a_member_that_wants_nothing_answers_a_claim",
+    "keeps-for-a-claimant": "hold::tests::let_go::an_epoch_kept_for_a_member_that_claims_the_hold_itself_is_released",
+    "takes-no-handover-of-an-epoch-let-go": "hold::tests::told::a_handover_of_an_epoch_already_let_go_is_released_where_it_made_way",
+    "withdraws-where-made-way-on-a-stall": "hold::tests::stall::a_stall_in_a_grant_round_keeps_the_way_made",
+    "ignores-the-voters-order": "hold::tests::let_go::a_claimant_that_a_voter_names_first_is_made_way_for",
+    "stays-past-holding": "hold::tests::told::a_release_after_holding_reaches_a_voter_where_the_attempt_made_way",
+    "keeps-claims-silent": "hold::tests::let_go::a_holder_that_lets_go_tells_each_member_whose_claim_it_kept",
+    "forgets-a-release-lost-in-its-round": "hold::tests::let_go::a_release_lost_during_its_round_goes_again_once_the_voter_is_back",
+    "sends-no-pre-vote-again-on-a-close": "hold::tests::let_go::a_pre_vote_lost_with_its_link_goes_again",
+}
+
+# The bugs that `ONCE` in tests/bus.rs has seeds for.
+# The bugs whose test is a library test of noxerve-runtime.
+IN_RUNTIME = {
+    "reads-its-own-via-from-membership",
+    "tells-every-new-rank",
+    "keeps-what-it-told-across-a-reopen",
+    "dials-no-voter",
+    "drops-the-start",
+    "tombstone-forgets-the-start",
+    "seeds-any-start",
+    "an-old-start-wins",
 }
 
 PLANTS |= plants_register.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
 
-# The bugs that `ONCE` in tests/bus.rs has seeds for.
 SEEDED = [
     "ignores-claims",
     "ballot-without-operation",
-    "heeds-older-refusal",
     "largest-epoch-for-value",
+    "keeps-an-asked-epoch",
+    "asks-past-a-kept-epoch",
+    "drops-any-pre-vote-on-a-close",
+    "tells-a-holder-to-the-best-alone",
+    "tells-waiters-no-holder",
+    "tells-a-holder-once",
+    "names-past-a-holder-alive-again",
 ]
 
 SWITCH = '''
@@ -952,20 +808,41 @@ pub fn planted(name: &str) -> bool {
 
 
 def main():
-    found = TESTS.keys() | CHECKS.keys()
+    found = TESTS.keys() | MODELS.keys() | CHECKS.keys()
     if PLANTS.keys() != found or TESTS.keys() & CHECKS.keys():
         sys.exit(f"without a test or a place: {PLANTS.keys() ^ found}")
-    if sys.argv[1:] == ["--tests"]:
-        print("\n".join(f"{name} {test}" for name, test in TESTS.items()))
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--plant", nargs="+", metavar="NAME", help="the bugs to plant, or all")
+    what.add_argument("--tests", action="store_true", help="print each bug, its package and its test")
+    what.add_argument("--seeded", action="store_true", help="print the bugs the bus has seeds for")
+    what.add_argument("--checks", action="store_true", help="print each bug and the check that finds it")
+    what.add_argument("--models", action="store_true", help="print each bug and its model")
+    what.add_argument("--costs", action="store_true", help="print each bug and the promise it breaks")
+    args = parser.parse_args()
+    if args.tests:
+        for name, test in TESTS.items():
+            package = "noxerve-runtime" if name in IN_RUNTIME else "noxerve-replication"
+            print(f"{name} {package} {test}")
         return
-    if sys.argv[1:] == ["--checks"]:
+    if args.checks:
         print("\n".join(f"{name} {check}" for name, check in CHECKS.items()))
         return
-    if sys.argv[1:] == ["--seeded"]:
+    if args.seeded:
         print("\n".join(SEEDED))
         return
+    if args.models:
+        print("\n".join(f"{name} {model}" for name, model in MODELS.items()))
+        return
+    if args.costs:
+        print("\n".join(f"{name}: {promise}" for name, promise in COSTS.items()))
+        return
+    names = list(PLANTS) if args.plant == ["all"] else args.plant
+    unknown = [n for n in names if n not in PLANTS]
+    if unknown:
+        parser.error(f"no such bug: {' '.join(unknown)}")
     texts = {}
-    for name, places in PLANTS.items():
+    for name, places in ((n, PLANTS[n]) for n in names):
         for file, old, new in places:
             text = texts.get(file) or (ROOT / file).read_text()
             if text.count(old) != 1:

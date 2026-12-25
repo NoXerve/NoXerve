@@ -145,6 +145,7 @@ fn about(frame: &Frame) -> About {
         Frame::Hold(HoldFrame { name, message, .. }) => {
             let what = match message {
                 HoldMessage::Request { .. } => "a request for a vote",
+                HoldMessage::Withdraw { .. } => "a candidate's withdrawal",
                 HoldMessage::Reply { .. } | HoldMessage::Voters(_) => "a voter's answer",
                 HoldMessage::Peer { .. } => "a candidate's message",
                 HoldMessage::Holder { .. } => "the holder's announcement",
@@ -354,7 +355,11 @@ impl Mesh {
     fn send_to(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Option<Failed>) {
         let pooled = self.pool.lock().expect("pool lock").open(to);
         let refused = match pooled.map(|link| (link.post(&frame), link)) {
-            Some((Ok(()), _)) => return,
+            Some((Ok(()), _link)) => {
+                #[cfg(test)]
+                self.sent_hold(&frame, &_link);
+                return;
+            }
             Some((Err(why), link)) => Some((why, link)),
             None => None,
         };
@@ -381,12 +386,31 @@ impl Mesh {
             None => {
                 let link = self.member_link(to).await?;
                 match link.post(frame) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        #[cfg(test)]
+                        self.sent_hold(frame, &link);
+                        return Ok(());
+                    }
                     Err(why) => (why, link),
                 }
             }
         };
-        follow(frame, why, link, || self.member_link(to)).await
+        let _took = follow(frame, why, link, || self.member_link(to)).await?;
+        #[cfg(test)]
+        self.sent_hold(frame, &_took);
+        Ok(())
+    }
+
+    /// Notes that a hold frame went on `link` (tests only).
+    #[cfg(test)]
+    fn sent_hold(&self, frame: &Frame, link: &Link) {
+        if matches!(frame, Frame::Hold(_)) {
+            let seen = crate::mesh::HoldLinkSeen::Sent {
+                to: link.worker,
+                link: link.id,
+            };
+            self.hold_links.lock().expect("hold links lock").push(seen);
+        }
     }
 }
 
@@ -410,18 +434,19 @@ impl Way for Arc<Link> {
 /// goes over the link that `next` gives once it is gone. That one may be
 /// closing too, as another link to the same worker that broke with it:
 /// each that refuses the frame as it closes is followed by the next, until
-/// one takes it, or `next` fails, as when no link opens.
+/// one takes it, or `next` fails, as when no link opens. Returns the link
+/// that took it.
 async fn follow<W: Way, N: Future<Output = Result<W, Failure>>>(
     frame: &Frame,
     mut why: Failure,
     mut link: W,
     mut next: impl FnMut() -> N,
-) -> Result<(), Failure> {
+) -> Result<W, Failure> {
     while why.kind == FailureKind::Unavailable {
         link.gone().await;
         let to = next().await?;
         match to.post(frame) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(to),
             Err(refused) => (why, link) = (refused, to),
         }
     }
@@ -634,7 +659,7 @@ mod tests {
         let mut links = VecDeque::from([fake(false), fake(true)]);
         let next = || std::future::ready(links.pop_front().ok_or_else(closing));
         let sent = follow(&frame, closing(), fake(false), next).await;
-        assert_eq!(sent.map_err(|f| f.message), Ok(()));
+        assert_eq!(sent.map(|_| ()).map_err(|f| f.message), Ok(()));
         assert_eq!(took.load(Ordering::Relaxed), 1);
 
         let none = || Failure::new(FailureKind::Timeout, "no link opened");
@@ -642,7 +667,7 @@ mod tests {
         let next = || std::future::ready(links.pop_front().ok_or_else(none));
         let sent = follow(&frame, closing(), fake(false), next).await;
         assert_eq!(
-            sent.map_err(|f| f.message),
+            sent.map(|_| ()).map_err(|f| f.message),
             Err("no link opened".to_string())
         );
         assert_eq!(took.load(Ordering::Relaxed), 1);

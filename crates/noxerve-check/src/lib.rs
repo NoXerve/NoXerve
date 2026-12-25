@@ -10,6 +10,9 @@
 //! - [`votes_model`]: a Stateright model of how one attempt for a hold ends:
 //!   by its votes, or because too few voters can be reached. Messages take
 //!   any number of rounds, and no round count bounds a run.
+//! - [`waits_model`]: a Stateright model of candidates that wait for a
+//!   hold while some reach only some voters: once the holder is gone, one
+//!   that reaches a quorum gets the hold, within a bound in messages.
 //! - [`bus`]: a seeded simulation bus. One seed drives hold voters and
 //!   candidates and register replicas and clients through long runs with
 //!   loss, duplication, delay, partitions, crashes, process pauses, members
@@ -51,6 +54,7 @@ pub mod linearizable;
 pub mod reconcile_model;
 pub mod register_model;
 pub mod votes_model;
+pub mod waits_model;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
@@ -208,41 +212,43 @@ pub enum Mutant {
     /// whether or not the voters are still about to answer.
     Deadline,
     /// A candidate does not hear from its links that there is no way to a
-    /// voter.
+    /// voter, nor that a link closed.
     DeafToLinks,
-    /// A candidate counts a voter as one that cannot vote, although its vote
-    /// arrived, once the links find no way to it.
-    ForgottenVote,
 }
 
-/// Hands `request` from candidate `from` to `voter`, with the planted bug
-/// `mutant`, and returns the reply. The voter stores what it decides at
+/// Hands `request` from candidate `from`, which came on its link `link`, to
+/// `voter`, with the planted bug `mutant`, and returns the reply. The voter stores what it decides at
 /// once, as a voter whose storage never fails.
 pub fn answer(
     mutant: Mutant,
     voter: &mut HoldVoter,
     from: WorkerId,
+    link: u64,
     request: &HoldRequest,
 ) -> HoldReply {
+    let handle = |voter: &mut HoldVoter, request: &HoldRequest| {
+        voter.handle_on(from, link, request, |_| true)
+    };
     match (mutant, request) {
-        (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks | Mutant::ForgottenVote, _) => {
-            voter.handle(from, request)
-        }
+        (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks, _) => handle(voter, request),
         (
             Mutant::BlindHandover,
             &HoldRequest::Release {
                 round,
                 token,
                 successor,
+                waits,
                 ..
             },
-        ) => voter.handle(
-            from,
+        ) => handle(
+            voter,
             &HoldRequest::Release {
                 round,
                 token,
                 successor,
-                version: u64::MAX,
+                // The voter's own: it passes, and tells the voter nothing.
+                version: voter.durable().version,
+                waits,
             },
         ),
         (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => voter.vote(from, request).reply,
@@ -251,7 +257,7 @@ pub fn answer(
             let of_record =
                 durable.highest == token && durable.holder.is_some_and(|h| h.worker == from);
             let reply = if of_record {
-                voter.handle(from, request)
+                handle(voter, request)
             } else {
                 HoldReply::Refused {
                     round,
@@ -270,6 +276,6 @@ pub fn answer(
                 reply => reply,
             }
         }
-        _ => voter.handle(from, request),
+        _ => handle(voter, request),
     }
 }

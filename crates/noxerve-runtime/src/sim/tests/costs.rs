@@ -39,8 +39,10 @@ use crate::sim::meter::{Count, Of, Sent, all};
 /// How often each operation runs.
 const TIMES: u64 = 48;
 
-/// How often the hold is acquired, confirmed, handed over and released.
-const HOLDERS: u64 = 6;
+/// How often the hold is acquired, confirmed, handed over and released:
+/// often enough that the mean time to acquire, which depends on where in
+/// its round the worker drawn asks, stays the same from seed to seed.
+const HOLDERS: u64 = 24;
 
 /// The costs of a worker that does nothing, and of one while every worker
 /// waits for one hold.
@@ -659,7 +661,10 @@ fn counted_in(members: u64, seed: u64, part: Part) -> Map<String, Json> {
                 map["least"] = json!(least::least(MAP_WRITE, members));
                 costs.insert(MAP_WRITE.into(), map);
             }
-            Part::Losses => costs.extend(group.losses().await),
+            Part::Losses => {
+                let said = |what: &str| eprintln!("{members} members, seed {seed}: {what}");
+                costs.extend(group.losses(&said).await);
+            }
         }
         told();
         costs

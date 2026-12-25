@@ -29,22 +29,36 @@ pub enum VoterInput {
     Request {
         /// The candidate, as its link proved.
         from: WorkerId,
+        /// The link it came on.
+        link: u64,
         /// The request.
         request: HoldRequest,
     },
     /// A state the voter asked to store is on stable storage:
     /// [`HoldVoter::stored`].
     Stored(VoterDurable),
-    /// Membership's verdict on a member's current lifetime:
-    /// [`HoldVoter::verdict`].
-    Verdict(WorkerId, Verdict),
+    /// Membership's verdict on lifetime `incarnation` of a member:
+    /// [`HoldVoter::verdict_on`].
+    Verdict(WorkerId, Incarnation, Verdict),
     /// A member's link names the incarnation it runs:
     /// [`HoldVoter::lifetime`].
     Lifetime(WorkerId, Incarnation),
+    /// Candidate `from` withdrew what waits of its rounds up to `round`:
+    /// [`HoldVoter::withdraw`].
+    Withdraw {
+        /// The candidate, as its link proved.
+        from: WorkerId,
+        /// Its round when it withdrew.
+        round: RoundId,
+    },
+    /// The link with this id to this member closed:
+    /// [`HoldVoter::link_closed`].
+    LinkClosed(WorkerId, u64),
 }
 
 /// What a hold voter gives: a reply to a candidate, with the state to
-/// store before it leaves.
+/// store before it leaves. After any input, pre-votes that waited may be
+/// answered: [`HoldVoter::due`], each of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoterOutput {
     /// The candidate to answer.
@@ -61,8 +75,13 @@ impl Machine for HoldVoter {
 
     fn step(&mut self, input: VoterInput, out: &mut Vec<VoterOutput>) {
         match input {
-            VoterInput::Request { from, request } => {
+            VoterInput::Request {
+                from,
+                link,
+                request,
+            } => {
                 let vote = self.vote(from, &request);
+                self.take_pre_vote(from, link, &request, &vote.reply);
                 out.push(VoterOutput {
                     to: from,
                     reply: vote.reply,
@@ -70,8 +89,19 @@ impl Machine for HoldVoter {
                 });
             }
             VoterInput::Stored(durable) => self.stored(durable),
-            VoterInput::Verdict(member, verdict) => self.verdict(member, verdict),
+            VoterInput::Verdict(member, incarnation, verdict) => {
+                self.verdict_on(member, incarnation, verdict)
+            }
             VoterInput::Lifetime(member, incarnation) => self.lifetime(member, incarnation),
+            VoterInput::Withdraw { from, round } => self.withdraw(from, round),
+            VoterInput::LinkClosed(from, link) => self.link_closed(from, link),
+        }
+        while let Some((to, reply)) = self.due() {
+            out.push(VoterOutput {
+                to,
+                reply,
+                store: None,
+            });
         }
     }
 }
@@ -79,8 +109,8 @@ impl Machine for HoldVoter {
 /// One input to a hold candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CandidateInput {
-    /// One round of the candidate's loop: [`HoldCandidate::tick`].
-    Tick,
+    /// The member may want the hold now: [`HoldCandidate::resume`].
+    Resume,
     /// Ask the voters again now: [`HoldCandidate::probe`].
     Probe,
     /// A signed reply from voter `from`: [`HoldCandidate::handle`].
@@ -91,7 +121,7 @@ pub enum CandidateInput {
     Observe(Stamp),
     /// A certificate of a newer epoch: [`HoldCandidate::observe_certified`].
     ObserveCertified(Certificate),
-    /// Membership suspects this worker: [`HoldCandidate::suspected`].
+    /// Membership suspected this worker: [`HoldCandidate::suspected`].
     Suspected,
     /// The program confirms it still holds: [`HoldCandidate::confirm`].
     Confirm,
@@ -99,8 +129,18 @@ pub enum CandidateInput {
     Release,
     /// Hand the hold over: [`HoldCandidate::hand_over`].
     HandOver(Holder),
-    /// These voters left the view: [`HoldCandidate::voters_gone`].
-    VotersGone(BTreeSet<WorkerId>),
+    /// These voters are out of reach:
+    /// [`HoldCandidate::voters_out_of_reach`].
+    VotersOutOfReach(BTreeSet<WorkerId>),
+    /// These members, in membership's view, are out of reach:
+    /// [`HoldCandidate::members_apart`].
+    MembersApart(BTreeSet<WorkerId>),
+    /// The link to this voter closed: [`HoldCandidate::link_closed`].
+    LinkClosed(WorkerId),
+    /// This voter is back: [`HoldCandidate::voter_back`].
+    VoterBack(WorkerId),
+    /// Membership's heartbeat: [`HoldCandidate::heartbeat`].
+    Heartbeat,
     /// The request of this round did not reach this voter:
     /// [`HoldCandidate::unreachable`].
     Unreachable(WorkerId, RoundId),
@@ -113,6 +153,9 @@ pub enum CandidateInput {
     Evict(VoterKey),
     /// This candidate's rank among the candidates: [`HoldCandidate::set_rank`].
     SetRank(u32),
+    /// Tell a member named holder this candidate's new rank, as it now
+    /// ranks before it: [`HoldCandidate::tell_rank`].
+    TellRank(WorkerId),
     /// The version of the state this candidate has:
     /// [`HoldCandidate::set_version`].
     SetVersion(u64),
@@ -126,7 +169,7 @@ impl Machine for HoldCandidate {
 
     fn step(&mut self, input: CandidateInput, out: &mut Vec<Output>) {
         out.extend(match input {
-            CandidateInput::Tick => self.tick(),
+            CandidateInput::Resume => self.resume(),
             CandidateInput::Probe => self.probe(),
             CandidateInput::Reply(from, signed) => self.handle(from, signed),
             CandidateInput::Peer(from, message) => self.handle_peer(from, message),
@@ -136,15 +179,17 @@ impl Machine for HoldCandidate {
             CandidateInput::Confirm => self.confirm(),
             CandidateInput::Release => self.release(),
             CandidateInput::HandOver(successor) => self.hand_over(successor),
-            CandidateInput::VotersGone(gone) => self.voters_gone(&gone),
+            CandidateInput::VotersOutOfReach(gone) => self.voters_out_of_reach(gone),
+            CandidateInput::MembersApart(apart) => self.members_apart(apart),
+            CandidateInput::LinkClosed(voter) => self.link_closed(voter),
+            CandidateInput::VoterBack(voter) => self.voter_back(voter),
+            CandidateInput::Heartbeat => self.heartbeat(),
             CandidateInput::Unreachable(voter, round) => self.unreachable(voter, round),
             CandidateInput::ReleaseKept => self.release_kept(),
             CandidateInput::Abandon => self.abandon(),
             CandidateInput::Evict(key) => self.evict(key),
-            CandidateInput::SetRank(rank) => {
-                self.set_rank(rank);
-                Vec::new()
-            }
+            CandidateInput::SetRank(rank) => self.set_rank(rank),
+            CandidateInput::TellRank(holder) => self.tell_rank(holder),
             CandidateInput::SetVersion(version) => {
                 self.set_version(version);
                 Vec::new()

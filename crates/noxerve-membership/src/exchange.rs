@@ -403,6 +403,7 @@ impl Membership {
     /// this member's heartbeat.
     pub(super) fn take_output(&mut self) -> Output {
         self.settle_first();
+        self.tell_reach();
         let mut out = std::mem::take(&mut self.out);
         for o in &mut out.messages {
             o.message.set_heartbeat(self.round);
@@ -565,6 +566,7 @@ impl Membership {
         self.last_fresh = round;
         self.recent.insert(from, round);
         self.last_heard = Some(from);
+        self.note_heard(from);
         self.unanswered = 0;
         self.missed = 0;
         self.hears_nobody = false;

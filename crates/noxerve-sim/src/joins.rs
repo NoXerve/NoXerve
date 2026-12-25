@@ -142,7 +142,7 @@ fn suspected(sim: &Sim, seen: &mut usize, id: Option<WorkerId>) -> bool {
     let new = &sim.records()[*seen..];
     let found = new
         .iter()
-        .any(|r| matches!(r.event, Event::Suspected(s) if id.is_none_or(|id| id == s)));
+        .any(|r| matches!(r.event, Event::Suspected(s, _) if id.is_none_or(|id| id == s)));
     *seen = sim.records().len();
     found
 }
@@ -179,7 +179,7 @@ fn crash(seed: u64, n: u64, setting: Setting, count: u64) -> (f64, f64) {
     let first = sim
         .records()
         .iter()
-        .find(|r| r.event == Event::Died(victim))
+        .find(|r| matches!(r.event, Event::Died(v, _) if v == victim))
         .map_or(limit, |r| r.at);
     (rounds(first - since), rounds(sim.now() - since))
 }

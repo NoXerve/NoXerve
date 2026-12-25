@@ -33,7 +33,7 @@ fn a_member_that_left_finds_a_silent_watched_member_dead() {
         two_is_silent(round, o)
     });
     assert_eq!(about, BTreeSet::from([2]), "it probed others than 2");
-    assert!(events.contains(&Event::Died(2)), "{events:?}");
+    assert!(events.contains(&Event::Died(2, None)), "{events:?}");
     assert_eq!(m.status(2), Some(Status::Dead));
 }
 
@@ -45,7 +45,7 @@ fn a_member_that_left_alone_with_a_silent_watched_member_finds_it_dead() {
     m.leave();
     m.watch(BTreeSet::from([2]));
     let events = drive(&mut m, 60, |_, _| vec![]);
-    assert!(events.contains(&Event::Died(2)), "{events:?}");
+    assert!(events.contains(&Event::Died(2, None)), "{events:?}");
 }
 
 /// A watched member that answers is no suspect, and a member that left
@@ -65,7 +65,7 @@ fn a_member_that_left_probes_nobody_it_does_not_watch() {
     });
     assert!(pings > 0);
     assert!(
-        !events.iter().any(|e| matches!(e, Event::Suspected(_))),
+        !events.iter().any(|e| matches!(e, Event::Suspected(_, _))),
         "{events:?}"
     );
     m.watch(BTreeSet::new());
