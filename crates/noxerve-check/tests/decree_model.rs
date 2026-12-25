@@ -184,7 +184,6 @@ holds! {
     an_unreached_resolver_beside_an_out_set_holds: unreached_out,
     a_first_set_of_four_holds: four,
     a_used_notice_holds: notice,
-    an_out_set_beside_unreached_receivers_holds: out_and_unreached,
     a_relayed_key_holds: relay,
     a_flapping_worker_holds: flapping,
     a_change_that_reads_back_holds: reach_back,

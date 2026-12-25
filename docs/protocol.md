@@ -1888,14 +1888,14 @@ From these:
 - at most one first set per object;
 - that every certified change completes once nothing else is left to do, whatever is up;
 - that no null change is certified without a comeback since the decree before, also where a worker flaps;
-- that the key stays usable while every first set keeps a write quorum up with its state.
+- that the key stays usable while every first set keeps a write quorum up with its state: every client that started ends, told the decision by the members it asked if their votes did not agree.
 
-Each bug planted in these rules is found. The executions that reviews found against the earlier designs run in `outcome_model`, which still finds each of them under the design it broke, and run here as scenarios that hold. These combinations are not searched:
+Each bug planted in these rules is found. The executions that reviews found against the earlier designs run in `outcome_model`, which still finds each of them under the design it broke. Here they run as replays, step by step, that end with one first set and the key usable. These combinations are not searched:
 
 - Two faults of round messages in one run. One lost answer or one message handled twice is searched, each kind in a search of its own.
 - Liveness after a lost answer. The link that opens again sends the message again (rule 13), which the model does not send.
 - Pushes and first uses lost or handled twice. A link that opens again sends them again, and each is handled the same way twice.
-- A third round at one epoch, as a refused resolver would start. A refused resolver bids again above the promise shown, which is plain Paxos.
+- A third round at one epoch, as a refused resolver would start, and liveness once a scenario's rounds are spent. A refused resolver bids again above the promise shown, which is plain Paxos.
 - More objects than one. Batching over objects is argument A3, not searched.
 - Changes beyond the scenario's chain of at most three epochs, the audited action, and re-seeding.
 - Hold voter sets. The model has one register key.

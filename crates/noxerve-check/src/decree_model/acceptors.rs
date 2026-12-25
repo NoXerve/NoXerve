@@ -267,9 +267,25 @@ impl DecreeModel {
             self.learn(w, m, e);
         }
         self.hear_to(w, m, e);
+        if self.offer(w, m, i, e) {
+            w.members[m as usize].held.push(i);
+        }
+    }
+
+    /// Member `m` answers client `i`'s first use at `e` if it can, and
+    /// tells whether it holds it on: unanswered, or answered with a vote
+    /// only, so that it tells the decision once it learns it (rule 9).
+    fn offer(&self, w: &mut World, m: u8, i: u8, e: u8) -> bool {
         match self.first_use(w, m, e) {
-            Some(a) => self.answer(w, i, m, a),
-            None => w.members[m as usize].held.push(i),
+            Some(a @ Answer::Voted(..)) => {
+                self.answer(w, i, m, a);
+                true
+            }
+            Some(a) => {
+                self.answer(w, i, m, a);
+                false
+            }
+            None => true,
         }
     }
 
@@ -280,9 +296,8 @@ impl DecreeModel {
             let Client::Running(e, _) = w.clients[i as usize] else {
                 continue;
             };
-            match self.first_use(w, m, e) {
-                Some(a) => self.answer(w, i, m, a),
-                None => w.members[m as usize].held.push(i),
+            if self.offer(w, m, i, e) {
+                w.members[m as usize].held.push(i);
             }
         }
     }
@@ -292,23 +307,6 @@ impl DecreeModel {
             if w.members[m as usize].acts() {
                 self.carry_owed(w, m);
                 self.settle_held(w, m);
-            }
-        }
-    }
-
-    /// Whether member `m` holds a vote that rule 13 lets it drop: one at
-    /// an epoch below a first ballot it computed as settled.
-    pub(super) fn prunable(w: &World, m: u8) -> bool {
-        let n = &w.members[m as usize];
-        n.acts() && (0..EPOCHS).any(|j| n.votes[j].is_some() && n.settled >> (j + 1) != 0)
-    }
-
-    pub(super) fn prune(w: &mut World, m: u8) {
-        let n = &mut w.members[m as usize];
-        let settled = n.settled;
-        for (j, vote) in n.votes.iter_mut().enumerate() {
-            if settled >> (j + 1) != 0 {
-                *vote = None;
             }
         }
     }

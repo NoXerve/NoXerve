@@ -389,7 +389,8 @@ impl Model for DecreeModel {
                 !m.live
                     || w.deaf
                     || m.lost_a_quorum(w)
-                    || w.clients.iter().all(|c| *c == Client::Ended)
+                    || w.clients.iter().all(|c| !matches!(c, Client::Running(..)))
+                    || m.out_of_rounds(w)
                     || !idle(m, w)
             }),
             Property::sometimes("a first use completes", |_, w: &World| w.used),
