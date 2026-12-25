@@ -568,6 +568,8 @@ async fn a_full_queue_refuses_a_call_at_once_and_counts_it() {
     assert_eq!(refused.kind, FailureKind::Unavailable);
     assert_eq!(refused.local, tasks::refused().local, "{refused}");
     assert_eq!(a.mesh().in_flight.budget.refusals(), 1);
+    // The admitted calls still start as the test runs: the slots fill.
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
     assert_eq!(park.parked().len(), tasks::TASK_SLOTS);
     // Every admitted call runs, in turn, as slots free.
     let mut released = 0;

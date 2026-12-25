@@ -32,7 +32,6 @@ use crate::driver::{Deadline, Task};
 use crate::machines::calls::TRIES;
 use crate::mesh::{Answer, Mesh, Origin};
 use crate::pedigree::RootGuard;
-use crate::wire::Failure;
 
 /// An open `call.gather`, with the calls added to it and their answers.
 pub struct GatherRef {
@@ -420,7 +419,7 @@ impl<T: Send> call::HostGatherWithStore<T> for HasSelf<WorkerState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::FailureKind;
+    use crate::wire::{Failure, FailureKind};
 
     #[test]
     fn a_call_that_ends_by_its_deadline_is_cancelled_at_level_two() {
