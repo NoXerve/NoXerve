@@ -227,6 +227,7 @@ const SAFETY: &[&str] = &[
     "two certificates for one epoch convict the liar alone",
     "the sink takes one holder per epoch",
     "the sink takes only certified epochs",
+    "each round's messages stay within the allowance",
 ];
 
 /// Checks `m` to the end: no safety counterexample, and `sometimes`
@@ -371,6 +372,120 @@ fn handovers_are_safe_and_live() {
     assert!(names.is_empty(), "counterexamples: {names:?}");
 }
 
+/// The two candidates start with a view that ranks them in the order
+/// opposite to the voters', until one view change before calm. With
+/// handovers, the hold stays safe and live across it: once calm, a
+/// candidate holds. With one fault: two need more memory than a runner
+/// has.
+#[test]
+fn handovers_are_safe_and_live_across_views_that_disagree() {
+    let m = HoldModel {
+        handovers: true,
+        split: true,
+        ..HoldModel::new(CALM_BY, faults().min(1))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model with handovers and views that disagree, {} faults: {} states ({} unique), {:.1?}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .copied()
+        .chain([
+            "each epoch has one holder",
+            "epochs grow from tenure to tenure",
+            "once calm, some candidate holds",
+        ])
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
+/// A member that does not hold may give the hold up before calm, or want
+/// it again: with handovers, the hold stays safe and live, and once calm a
+/// candidate holds if one that wants it is not behind the state. One
+/// change of wish, with one fault: two need more memory than a runner has.
+#[test]
+fn handovers_are_safe_and_live_as_wishes_change() {
+    let m = HoldModel {
+        handovers: true,
+        wishes: 1,
+        ..HoldModel::new(CALM_BY, faults().min(1))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model with handovers and changes of wish, {} faults: {} states ({} unique), {:.1?}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .copied()
+        .chain([
+            "each epoch has one holder",
+            "epochs grow from tenure to tenure",
+            "once calm, some candidate holds",
+        ])
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
+/// Each round handles at most `(1 + e) × c × a` messages, with `e` its
+/// events, `c` the candidates and `a` the messages of one attempt (protocol
+/// section 7.5, attempts per event): with handovers, changes of wish and
+/// views that disagree, whatever the faults.
+#[test]
+fn the_messages_of_a_round_stay_within_the_allowance() {
+    let m = HoldModel {
+        handovers: true,
+        wishes: 1,
+        split: true,
+        allowance: true,
+        ..HoldModel::new(CALM_BY, faults().min(1))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model with the allowance, {} faults: {} states ({} unique), {:.1?}, a = {}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed(),
+        m.per_attempt()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .copied()
+        .chain([
+            "each epoch has one holder",
+            "once calm, some candidate holds",
+        ])
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
 /// A planted bug: a handover carries no state version. A successor behind
 /// the holder's writes takes the hold, and acts on state older than its
 /// former holder's until a voter that knows the newer version stops it.
@@ -393,11 +508,36 @@ fn a_blind_handover_is_found() {
 /// whose take-over was lost does not ask for the epoch the voters keep for
 /// it, and nobody holds; with `keeps-a-way-made-when-granted`, a member
 /// that a voter refused `named`, and that a quorum granted all the same,
-/// counts that refusal still once it let go, and never asks again.
+/// counts that refusal still once it let go, and never asks again; with
+/// `retries-a-refused-attempt-at-once`, a successor behind the state asks
+/// again within its round each time a voter refuses it, and the round
+/// handles more messages than its allowance; with
+/// `names-on-a-release-older-than-an-answer`, a voter names a member as of
+/// a release that came after the member's newer pre-vote, and the member
+/// gives the hold up: the voter names it for good, and nobody holds.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
     let bug = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
+    if bug == "retries-a-refused-attempt-at-once" {
+        let m = HoldModel {
+            handovers: true,
+            allowance: true,
+            ..HoldModel::new(CALM_BY, 0)
+        };
+        found(&m, "each round's messages stay within the allowance", &bug);
+        return;
+    }
+    if bug == "names-on-a-release-older-than-an-answer" {
+        let m = HoldModel {
+            handovers: true,
+            wishes: 1,
+            split: true,
+            ..HoldModel::new(CALM_BY, 1)
+        };
+        found(&m, "once calm, some candidate holds", &bug);
+        return;
+    }
     let m = match bug.as_str() {
         "asks-past-a-kept-epoch" | "keeps-a-way-made-when-granted" => HoldModel {
             handovers: true,

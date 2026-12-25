@@ -20,6 +20,7 @@ from .datatype import Index, Raw
 from .errors import (
     CallFailed,
     ConnectionClosed,
+    GivesWay,
     HoldRefused,
     HoldTimeout,
     NotHeld,
@@ -612,8 +613,9 @@ class Client:
         Returns a :class:`Hold`, which releases the hold when it is used as
         a context manager and the block ends. Raises
         :class:`~noxerve.errors.HoldRefused` if the voters refused the one
-        attempt, and :class:`~noxerve.errors.NotHeld` if the hold was not
-        granted.
+        attempt, :class:`~noxerve.errors.GivesWay` if they grant only a
+        worker ranked before this client's, which wants the hold, and
+        :class:`~noxerve.errors.NotHeld` if the hold was not granted.
         """
         if wait == 0:
             _, answer = self._hold_op(name, "try")
@@ -629,6 +631,8 @@ class Client:
                 raise HoldTimeout(f"the hold {name} was not granted within {wait} s") from e
         if isinstance(answer, dict) and "refused" in answer:
             raise HoldRefused(_refusal(answer["refused"]))
+        if answer == "gives-way":
+            raise GivesWay(f"a worker ranked before this one wants the hold {name}")
         if not (isinstance(answer, dict) and "held" in answer):
             raise NotHeld(f"the hold {name} was not granted: {answer!r}")
         held = answer["held"]

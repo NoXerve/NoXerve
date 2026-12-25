@@ -480,6 +480,10 @@ fn frames_round_trip() {
         result: Ok(LocalHoldAnswer::Refused(HoldRefusal::Held { holder: 4 })),
     }));
     round_trip(Frame::LocalHoldReply(LocalHoldReply {
+        id: 3,
+        result: Ok(LocalHoldAnswer::GivesWay),
+    }));
+    round_trip(Frame::LocalHoldReply(LocalHoldReply {
         id: 4,
         result: Ok(LocalHoldAnswer::Holder(Some(LocalHolder {
             worker: 4,

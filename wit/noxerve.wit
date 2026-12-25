@@ -248,6 +248,11 @@ interface hold {
         superseded,
         /// No majority of the voters answered.
         no-majority,
+        /// The voters name a worker ranked before this one in the hold's
+        /// succession order, which wants the hold: they grant only that
+        /// one, and this worker's one attempt is over. It names no worker.
+        /// `acquire` waits instead.
+        gives-way,
     }
 
     /// The pinned voters of a hold's instance, as a sink checks
@@ -286,7 +291,9 @@ interface hold {
         acquire: func() -> result<token, error>;
         /// Gets the hold if it is free, or is refused with the reason. No
         /// holder gives way to it: to take the hold over from a worker that
-        /// ranks later, use `acquire`.
+        /// ranks later, use `acquire`. While the voters name a worker ranked
+        /// before this one, which wants the hold, it is refused with
+        /// `gives-way`.
         try-acquire: func() -> result<token, refusal>;
         /// This worker's token, if it holds the hold. Sends no message.
         held: func() -> option<token>;

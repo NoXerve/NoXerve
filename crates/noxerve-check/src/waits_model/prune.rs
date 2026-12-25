@@ -30,7 +30,13 @@ impl WaitsModel {
         for (&id, voter) in VOTERS.iter().zip(voters.iter_mut()) {
             voter.forget_withdrawn_unless(|from, withdrawn| {
                 let early = |r: &HoldRequest| {
-                    matches!(r, HoldRequest::PreVote { round, .. } if *round <= withdrawn)
+                    matches!(
+                        r,
+                        HoldRequest::PreVote { round, .. }
+                            | HoldRequest::Grant { round, .. }
+                            | HoldRequest::Release { round, waits: true, .. }
+                            if *round <= withdrawn
+                    )
                 };
                 let on_link = links.get(&(from, id)).is_some_and(|queue| {
                     queue

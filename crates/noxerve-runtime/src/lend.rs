@@ -35,6 +35,7 @@ use crate::hold::{
     Hold, HoldError, HoldEvent, HoldRt, Token, certificate_to_wire, refusal_to_wire, token_to_wire,
 };
 use crate::mesh::{Link, Mesh};
+use crate::replication::hold::Refusal;
 use crate::wire::{
     Failure, FailureKind, Frame, HoldKey, LocalHoldAnswer, LocalHoldEvent, LocalHoldNews,
     LocalHoldOp, LocalHolder,
@@ -298,7 +299,7 @@ impl Lending {
                         FailureKind::Unavailable,
                         "the client or the worker went away",
                     )),
-                    Err(HoldError::Refused(r)) => Ok(LocalHoldAnswer::Refused(refusal_to_wire(r))),
+                    Err(HoldError::Refused(r)) => Ok(refused(r)),
                     Err(HoldError::NoMajority) => Err(Failure::new(
                         FailureKind::Unavailable,
                         "no majority of the voters answered the attempt",
@@ -516,6 +517,16 @@ struct Released(Arc<Lending>);
 impl Drop for Released {
     fn drop(&mut self) {
         self.0.end();
+    }
+}
+
+/// What a local client's `try` hears for the voters' refusal `r`. One that
+/// names a worker ranked before this one, which wants the hold, is
+/// "gives-way", which names no worker.
+fn refused(r: Refusal) -> LocalHoldAnswer {
+    match r {
+        Refusal::Named { .. } => LocalHoldAnswer::GivesWay,
+        r => LocalHoldAnswer::Refused(refusal_to_wire(r)),
     }
 }
 

@@ -74,6 +74,18 @@ pub(super) struct Waiting {
     /// the link that took the first closed, and its answer to the first
     /// may be lost with it: it is taken as any pre-vote.
     answered: BTreeMap<WorkerId, RoundId>,
+    /// The newest round of each candidate whose pre-vote the voter
+    /// answered with a refusal that keeps it nowhere, as `behind` or
+    /// `dead`, at once or later, without a newer one: the candidate asks
+    /// again, if at all, with a newer round. A release with `waits` of an
+    /// older round that comes after names nobody ([`keep_place`]), and an
+    /// older pre-vote that comes after came late. A grant's round is no
+    /// older than it, so a grant refused `named` keeps its round waiting
+    /// all the same ([`made_way`]).
+    ///
+    /// [`keep_place`]: HoldVoter::keep_place
+    /// [`made_way`]: HoldVoter::made_way
+    sent_away: BTreeMap<WorkerId, RoundId>,
 }
 
 impl Waiting {
@@ -96,6 +108,9 @@ impl Waiting {
         if (self.answered.get(&member)).is_some_and(earlier) {
             self.answered.remove(&member);
         }
+        if (self.sent_away.get(&member)).is_some_and(earlier) {
+            self.sent_away.remove(&member);
+        }
     }
 
     /// The pre-vote of `from` of `round` was answered and waits no more:
@@ -103,6 +118,13 @@ impl Waiting {
     fn let_go(&mut self, from: WorkerId, round: RoundId) {
         let answered = self.answered.entry(from).or_insert(round);
         *answered = (*answered).max(round);
+    }
+
+    /// The pre-vote of `from` of `round` was refused, and is kept nowhere:
+    /// its candidate asks again, if at all, with a newer round.
+    fn send_away(&mut self, from: WorkerId, round: RoundId) {
+        let sent = self.sent_away.entry(from).or_insert(round);
+        *sent = (*sent).max(round);
     }
 
     /// A stored state: a member that the voter named holds now, or held
@@ -281,8 +303,14 @@ impl HoldVoter {
         let withdrawn = w.withdrawn.get(&from).is_some_and(|&r| r >= round);
         // A release that comes after a newer pre-vote of its member, as one
         // sent again over the next link, takes nothing's place: that
-        // pre-vote waits on, and is named as any other.
-        let newer = self.kept_round(from).is_some_and(|r| r > round);
+        // pre-vote waits on, and is named as any other; or the voter
+        // answered it, and its member asked again since the release. Named
+        // as of the release, a member that then gave up would be named for
+        // good, and every worse-ranked waiter here would wait for it.
+        let newer = self.kept_round(from).is_some_and(|r| r > round)
+            || [&w.answered, &w.sent_away]
+                .iter()
+                .any(|seen| seen.get(&from).is_some_and(|&a| a > round));
         if !matches!(reply, HoldReply::Released { .. })
             || w.named.is_some()
             || better
@@ -389,7 +417,8 @@ impl HoldVoter {
         }
         // So did one of a round that the candidate withdrew already, or of
         // an older one, or of an older round than one that the voter let go
-        // of answered: it would wait here for an attempt that is over. A
+        // of answered or sent away: it would wait here for an attempt that
+        // is over. A
         // copy of the round let go of asks again, over the next link: the
         // voter answers it, and keeps it as it answered it, or the
         // candidate would wait here for nothing.
@@ -397,6 +426,7 @@ impl HoldVoter {
         let late = |&answered: &RoundId| answered > round;
         if (w.withdrawn.get(&from)).is_some_and(|&w| w >= round)
             || (w.answered.get(&from)).is_some_and(late)
+            || (w.sent_away.get(&from)).is_some_and(late)
         {
             return;
         }
@@ -434,8 +464,11 @@ impl HoldVoter {
                     None => self.waiting.made_way = false,
                 }
             }
+            // Any other answer sends it away: a release of an older round
+            // that comes after names its member nowhere ([`keep_place`]).
             _ => {
                 self.waiting.open.remove(&from);
+                self.waiting.send_away(from, round);
             }
         }
     }
@@ -466,10 +499,11 @@ impl HoldVoter {
         self.waiting.withdrawn.get(&from).copied()
     }
 
-    /// Forgets each round withdrawn, or let go of answered, for which
-    /// `under_way(candidate, round)` is false. Only a pre-vote of that round or an older one that comes
-    /// after reads it, so one that knows every message under way, as a
-    /// model does, forgets it once none is: no answer changes, and states
+    /// Forgets each round withdrawn, let go of answered, or sent away, for
+    /// which `under_way(candidate, round)` is false. Only a pre-vote, a
+    /// grant, or a release with `waits`, of that round or an older one that
+    /// comes after reads it, so one that knows every message under way, as
+    /// a model does, forgets it once none is: no answer changes, and states
     /// that differ only in it are one.
     pub fn forget_withdrawn_unless(
         &mut self,
@@ -480,6 +514,9 @@ impl HoldVoter {
             .retain(|&from, &mut round| under_way(from, round));
         self.waiting
             .answered
+            .retain(|&from, &mut round| under_way(from, round));
+        self.waiting
+            .sent_away
             .retain(|&from, &mut round| under_way(from, round));
     }
 
@@ -529,6 +566,7 @@ impl HoldVoter {
             .map(|(&w, &(r, _))| (w, r));
         if let Some((w, round)) = dead {
             self.waiting.open.remove(&w);
+            self.waiting.send_away(w, round);
             let reply = HoldReply::PreVote {
                 round,
                 refusal: Some(Refusal::Dead),
@@ -568,6 +606,7 @@ impl HoldVoter {
                 && let Some((&w, &(round, _))) = self.waiting.open.iter().next()
             {
                 self.waiting.open.remove(&w);
+                self.waiting.send_away(w, round);
                 let reply = HoldReply::PreVote {
                     round,
                     refusal: Some(Refusal::Behind {
@@ -641,6 +680,7 @@ impl HoldVoter {
             .find(|&(w, _, v)| matches!(self.check(w, v), Err(Refusal::Behind { .. })));
         let (w, round, _) = behind?;
         self.waiting.open.remove(&w);
+        self.waiting.send_away(w, round);
         let reply = HoldReply::PreVote {
             round,
             refusal: Some(Refusal::Behind {

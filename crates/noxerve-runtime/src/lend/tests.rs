@@ -153,3 +153,15 @@ fn a_give_up_whose_task_is_dropped_still_gives_the_next_client_its_turn() {
         "client 2, waiting for its turn, is never woken"
     );
 }
+
+#[test]
+fn a_try_refused_for_a_worker_named_gives_way() {
+    assert_eq!(
+        refused(Refusal::Named { holder: 7 }),
+        LocalHoldAnswer::GivesWay
+    );
+    assert!(matches!(
+        refused(Refusal::Stale),
+        LocalHoldAnswer::Refused(_)
+    ));
+}
