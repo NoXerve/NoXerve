@@ -113,6 +113,21 @@
 //!   set) and its acceptances (for the outcomes chosen). It answers
 //!   nothing and takes nothing, and messages to it are dropped, so the
 //!   rest of it is never read.
+//! - **Reports come only where they matter** ([`Action::Report`]). A
+//!   report changes the member's count of reports and its promise at the
+//!   epoch it reports for. Only the completion, the member's handling of
+//!   a round at that epoch or a later one, its upkeep and its own faults
+//!   read them; its carrying of a later change gives the same state
+//!   either side of the report, and no property reads them. So a member
+//!   reports alone only where its handling of such a round or its upkeep
+//!   may come next, where the reports that may come are all the
+//!   completion waits for, or where nothing but faults is left; and it
+//!   reports just before each of its own faults, in one step with it. A
+//!   run with a report earlier is the same run with the report moved
+//!   later, to just before the next step that reads it, through steps
+//!   that neither read nor change what it changes; each state on the way
+//!   breaks a property exactly when the state it stands for does. A
+//!   report that pushes still to come hold back moves with them.
 //! - **A record is not dropped once its outcome is known**, though rule
 //!   13 lets it go then: a member that knows the outcome answers with it
 //!   and accepts no other, so its record is not read again.
@@ -322,14 +337,16 @@ impl Member {
         !self.alive || self.lost.is_some() || (self.declared && !self.later)
     }
 
-    /// Whether it holds anything of the object.
+    /// Whether it holds anything of the object. A promise alone does not
+    /// count: it would only add markers, and fewer markers let more
+    /// workers infer `void`, so the search loses no run that breaks the
+    /// key's one first set.
     fn holds(&self) -> bool {
         self.accepted.iter().any(Option::is_some)
             || self.records.iter().any(|r| !r.is_empty())
             || self.known.iter().any(Option::is_some)
             || self.undecided != 0
             || !self.held.is_empty()
-            || self.promised.iter().any(|&p| p != 0 && p != COMPLETION)
     }
 }
 
@@ -399,6 +416,9 @@ pub enum Action {
     Learn(u8),
     /// A worker reports the next change done.
     Report(u8),
+    /// A worker reports the next change done, and then the fault happens
+    /// to it.
+    Reported(u8, Box<Action>),
     /// A worker dies for good.
     Die(u8),
     /// A worker starts again without its state.
@@ -443,6 +463,7 @@ impl Action {
                 | Action::Drop(_)
                 | Action::Mute(_)
                 | Action::Twice(_)
+                | Action::Reported(..)
         )
     }
 }

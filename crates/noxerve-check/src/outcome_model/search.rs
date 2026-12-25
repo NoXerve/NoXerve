@@ -15,6 +15,50 @@ impl OutcomeModel {
                 .any(|c| self.stems[c - 1] & bit(m) != 0 && self.stems[c] & bit(m) == 0)
     }
 
+    /// Adds the reports to `actions`, where they matter (see the module's
+    /// reductions): a member reports alone where the next step may read
+    /// its report (its handling of a round at the epoch it reports for or
+    /// a later one, its upkeep, or the completion, once the reports that
+    /// may come are all it waits for), or where nothing else is left to
+    /// do; and it reports just before each of its faults, as a step of its
+    /// own with it.
+    fn reports(&self, w: &World, actions: &mut Vec<Action>) {
+        let busy = actions.iter().any(|a| !a.is_fault());
+        let all = self.stems.iter().fold(0, |a, &s| a | s);
+        let mut holding = 0;
+        if w.complete < w.certified {
+            let c = w.complete + 1;
+            holding = members(self.stems[(c - 1) as usize])
+                .filter(|&m| {
+                    let n = &w.members[m as usize];
+                    n.done < c && !(self.outcomes() && n.gone())
+                })
+                .fold(0, |a, m| a | bit(m));
+            if !members(holding).all(|m| self.may_report(w, m)) {
+                holding = 0;
+            }
+        }
+        for m in members(all).filter(|&m| self.may_report(w, m)) {
+            let before = w.members[m as usize].done;
+            let asked = w.net.iter().any(|(_, e)| {
+                e.to == m && matches!(e.msg, Msg::Resolve(j, _) | Msg::Settle(j, ..) if j >= before)
+            });
+            if asked || !busy || holding & bit(m) != 0 || self.prunable(w, m) {
+                actions.push(Action::Report(m));
+            }
+            let own: Vec<Action> = actions
+                .iter()
+                .filter(|a| {
+                    matches!(a, Action::Die(x) | Action::Forget(x) | Action::Declare(x) | Action::Return(x) if *x == m)
+                })
+                .cloned()
+                .collect();
+            for a in own {
+                actions.insert(0, Action::Reported(m, Box::new(a)));
+            }
+        }
+    }
+
     /// The rounds of resolver `m` end with its lifetime, and leave the
     /// budget.
     fn end_rounds(w: &mut World, m: u8) {
@@ -120,9 +164,6 @@ impl Model for OutcomeModel {
             if n.epoch < w.certified && later & bit(m) != 0 {
                 actions.push(Action::Learn(m));
             }
-            if self.may_report(w, m) {
-                actions.push(Action::Report(m));
-            }
             if self.prunable(w, m) {
                 actions.push(Action::Prune(m));
             }
@@ -146,6 +187,7 @@ impl Model for OutcomeModel {
             }
         }
         actions.extend(members(dead).map(Action::Drop));
+        self.reports(w, actions);
     }
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
@@ -226,6 +268,10 @@ impl Model for OutcomeModel {
                 self.settle_all(&mut w);
             }
             Action::Report(m) => self.report(&mut w, m),
+            Action::Reported(m, then) => {
+                self.report(&mut w, m);
+                return self.next_state(&w, *then);
+            }
             Action::Prune(m) => self.prune(&mut w, m),
             Action::Start(i) => {
                 let e = self.clients[i as usize];
