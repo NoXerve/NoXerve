@@ -258,6 +258,19 @@ impl DecreeModel {
     /// drops it, so the decree of the change to 1 names it as not reached
     /// and the first ballot of 1 is not settled. The change to 2 reads
     /// back to 0, where 1 voted for a first use, and 1 may die.
+    ///
+    /// It stands in for [`Self::out_and_unreached`], too large to search,
+    /// for the plants of the region and of settling. Each of those changes
+    /// only what a change computes over an epoch whose first ballot is not
+    /// settled: which epochs a report holds, and when settling holds. Here
+    /// that epoch is the smallest it can be: unsettled because its one
+    /// receiver was not reached, beneath it a vote that a later change
+    /// must find, and a first set at the new epoch that differs from the
+    /// one voted for, so a wrong value is a second first set. With 1 dead,
+    /// the read set at 0 is lost while the one at 1 is a read quorum, which
+    /// is what settling without the region gets wrong. What it leaves to
+    /// the replay of `out_and_unreached`: an out set and unreached
+    /// receivers in one change, and first sets of three.
     pub fn reach_back() -> Self {
         Self {
             mortal: bit(1),
@@ -270,6 +283,14 @@ impl DecreeModel {
     /// A push from an out set: {1, 2, 3} at 0, {2, 3, 4} at 1, and 1,
     /// which a stray may reach, may be declared dead and pushes before the
     /// completion counts it out.
+    ///
+    /// It stands in for [`Self::one_returning`] for the plant of a reply
+    /// from outside the read sets. That plant needs a lifetime of the out
+    /// set to push its stray vote to a receiver before the completion
+    /// counts it out, which needs only these sets and this one returning
+    /// lifetime. `one_returning` adds rounds where the transfer already
+    /// gives the value, which the plant does not read, and which grow the
+    /// search past the cap.
     pub fn out_push() -> Self {
         Self {
             returning: bit(1),
@@ -281,8 +302,15 @@ impl DecreeModel {
     /// A worker that flaps beside a null change: {1, 2} at 0, {3, 4} at
     /// 1 and 2, with the stem the same at 1 and 2. Membership may declare
     /// 1 and 2 dead while they run, and each may come back and be declared
-    /// dead again, twice in all, so the region of epoch 0 may stay
+    /// dead again, twice in all, so the first ballot of 1 may stay
     /// unsettled. The change to 2 is certified only for a comeback.
+    ///
+    /// It stands for every worker that flaps: what bounds null changes is
+    /// that each needs a comeback since the decree before, of a lifetime
+    /// of the region that decree lacks, and two comebacks of one worker
+    /// are enough to show that a second comes to no second null change
+    /// unless a decree came between. Chains longer than three epochs, with
+    /// more null changes in a row, are not searched.
     pub fn flapping() -> Self {
         Self {
             returning: bit(1) | bit(2),

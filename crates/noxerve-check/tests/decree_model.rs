@@ -36,8 +36,10 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use noxerve_check::decree_model::{ALWAYS, Action, DecreeModel, DecreeMutant, Faults, World};
-use stateright::{Checker, HasDiscoveries, Model, Path};
+use noxerve_check::decree_model::{
+    ALWAYS, Action, Ballot, DecreeModel, DecreeMutant, Envelope, Faults, Msg, World,
+};
+use stateright::{Checker, Expectation, HasDiscoveries, Model, Path};
 
 /// One exhaustive check at a time: each can take gigabytes.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -244,4 +246,179 @@ plants! {
     settling_computed_without_the_region_is_found: CachedSettlingSkipsRegion in reach_back breaks SETTLED,
     a_null_change_without_a_comeback_is_found: NullWithoutComeback in flapping breaks NULLS,
     a_completion_that_waits_for_the_dead_is_found: WaitsForTheDead in lazy_entry breaks COMPLETES,
+}
+
+/// A replay: one execution, step by step, with every property that must
+/// always hold checked at every state on the way.
+struct Replay {
+    m: DecreeModel,
+    w: World,
+    trace: String,
+}
+
+impl Replay {
+    fn new(m: DecreeModel) -> Self {
+        let w = m.init_states().remove(0);
+        Self {
+            m,
+            w,
+            trace: String::new(),
+        }
+    }
+
+    fn check(&self) {
+        for p in self.m.properties() {
+            if p.expectation == Expectation::Always && !(p.condition)(&self.m, &self.w) {
+                panic!(
+                    "{}: broken after\n{}{}",
+                    p.name,
+                    self.trace,
+                    self.m.describe(&self.w)
+                );
+            }
+        }
+    }
+
+    /// Takes the first action enabled now that `pick` accepts, and fails
+    /// naming `what` if there is none.
+    fn take(&mut self, what: &str, pick: impl Fn(&Action) -> bool) {
+        let mut actions = Vec::new();
+        self.m.actions(&self.w, &mut actions);
+        let Some(a) = actions.into_iter().find(|a| pick(a)) else {
+            panic!(
+                "{what}: not enabled in\n{}\n{}",
+                self.m.describe(&self.w),
+                self.trace
+            );
+        };
+        self.trace += &format!("  {a:?}\n");
+        self.w = self.m.next_state(&self.w, a).expect("a next state");
+        self.check();
+    }
+
+    fn is(&mut self, what: &str, x: Action) {
+        self.take(what, move |a| *a == x);
+    }
+
+    /// Takes what is left to do, faults aside, in the order the model
+    /// offers it, until nothing is.
+    fn finish(&mut self) {
+        for _ in 0..10_000 {
+            let mut actions = Vec::new();
+            self.m.actions(&self.w, &mut actions);
+            let Some(a) = actions.into_iter().find(|a| !a.is_fault()) else {
+                return;
+            };
+            self.trace += &format!("  {a:?}\n");
+            self.w = self.m.next_state(&self.w, a).expect("a next state");
+            self.check();
+        }
+        panic!("no end after 10,000 steps\n{}", self.trace);
+    }
+}
+
+fn delivers(from: u8, to: u8, msg: impl Fn(&Msg) -> bool) -> impl Fn(&Action) -> bool {
+    move |a: &Action| matches!(a, Action::Deliver(Envelope { from: f, to: t, msg: x }) if *f == from && *t == to && msg(x))
+}
+
+/// The execution that breaks the fifth design in `out_and_unreached`
+/// (`outcome_model`), replayed under these rules. A stray first use
+/// reaches 1 alone; 3 is declared dead and dropped, 4 and 5 are declared
+/// dead before 1's push reaches them, and 2 dies once it reported. The
+/// change to 2, certified early, drops 2, 4 and 5, so the decree of the
+/// change to 1 counts 3 out and names 4 and 5 as not reached, and the
+/// first ballot of 1 is not settled. All three come back. With no round
+/// allowed, the change to 2 alone settles the key: it reads S_0 through 1
+/// and 3 and S_1 through 4 and 5, finds the stray, and 1 and 3 vote for
+/// it at the first ballot of 2, which is settled.
+#[test]
+fn an_out_set_beside_unreached_receivers_replays_and_ends_usable() {
+    let m = DecreeModel {
+        rounds: 0,
+        ..DecreeModel::out_and_unreached()
+    };
+    let s0 = m.place(0);
+    let mut r = Replay::new(m);
+    r.is("a first use at 0", Action::Start(0));
+    r.take("it reaches 1", delivers(10, 1, |x| *x == Msg::First(0, 0)));
+    r.is("3 declared", Action::Declare(3));
+    r.is("the change to 1", Action::Certify);
+    r.is("3 learns of it", Action::Learn(3));
+    r.take(
+        "3 answers with its epoch",
+        delivers(10, 3, |x| *x == Msg::First(0, 0)),
+    );
+    r.is("1 learns and pushes", Action::Learn(1));
+    r.take(
+        "the push reaches 2",
+        delivers(1, 2, |x| matches!(x, Msg::Push(1, _))),
+    );
+    r.is("4 declared", Action::Declare(4));
+    r.is("5 declared", Action::Declare(5));
+    r.is("2 learns", Action::Learn(2));
+    r.is("2 reports", Action::Report(2));
+    r.is("2 dies", Action::Die(2));
+    r.is("the change to 2", Action::Certify);
+    r.is("1 reports", Action::Report(1));
+    r.is("the change to 1 completes", Action::Complete);
+    let (reported, unreached) = DecreeModel::decree(&r.w, 1);
+    assert_eq!((reported, unreached), (0b110, 0b11_0000), "{}", r.trace);
+    assert_eq!(r.m.settled_first_ballots(&r.w), 0b1, "{}", r.trace);
+    for back in [3, 4, 5] {
+        r.is("a declared worker comes back", Action::Return(back));
+    }
+    r.finish();
+    let (reported, _) = DecreeModel::decree(&r.w, 2);
+    assert_eq!(reported & 0b11_1110, 0b11_1010, "{}", r.trace);
+    assert_eq!(r.m.settled_first_ballots(&r.w), 0b101, "{}", r.trace);
+    assert_eq!(
+        DecreeModel::voters(&r.w, Ballot::first(2), s0),
+        0b1010,
+        "{}",
+        r.trace
+    );
+    assert!(DecreeModel::ended(&r.w), "{}", r.trace);
+    assert_eq!(r.m.first_sets(&r.w), vec![s0], "{}", r.trace);
+    eprintln!(
+        "decree model, out_and_unreached: replayed, the key is usable:\n{}",
+        r.trace
+    );
+}
+
+/// The execution that breaks the fifth design in `unreached`
+/// (`outcome_model`), replayed under these rules. A first use at 0
+/// completes on 1, whose `used` notice lets it drop its vote; a first use
+/// at 1 then reaches 4. Under the fifth design 1 had nothing to push, and
+/// 4 took a second first use. Here 1 pushes the decision itself, and 4
+/// votes for it. The fifth design's round before the completion has no
+/// step here: a round starts only once its epoch's change is complete.
+#[test]
+fn a_used_notice_beside_a_change_replays_with_one_first_set() {
+    let m = DecreeModel::unreached();
+    let s0 = m.place(0);
+    let mut r = Replay::new(m);
+    r.is("a first use at 0", Action::Start(0));
+    r.take("it reaches 1", delivers(10, 1, |x| *x == Msg::First(0, 0)));
+    r.take(
+        "its notice reaches 1",
+        delivers(10, 1, |x| *x == Msg::Know(s0)),
+    );
+    r.is("the change to 1", Action::Certify);
+    r.is("a first use at 1", Action::Start(1));
+    r.take("it reaches 4", delivers(11, 4, |x| *x == Msg::First(1, 1)));
+    r.is("1 learns and pushes", Action::Learn(1));
+    r.take(
+        "the push reaches 4",
+        delivers(1, 4, |x| matches!(x, Msg::Push(1, _))),
+    );
+    r.is("1 reports", Action::Report(1));
+    r.is("the change to 1 completes", Action::Complete);
+    r.is("4 learns of it", Action::Hear(4));
+    r.finish();
+    assert!(DecreeModel::ended(&r.w), "{}", r.trace);
+    assert_eq!(r.m.first_sets(&r.w), vec![s0], "{}", r.trace);
+    eprintln!(
+        "decree model, unreached: replayed, one first set:\n{}",
+        r.trace
+    );
 }
