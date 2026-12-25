@@ -108,7 +108,7 @@ impl DecreeModel {
 
     /// The first sets the key may have: values chosen, learned by clients
     /// or stored as decisions.
-    pub(super) fn first_sets(&self, w: &World) -> Vec<Set> {
+    pub fn first_sets(&self, w: &World) -> Vec<Set> {
         let mut out = self.chosen(w);
         out.extend(w.learned.iter().copied());
         out.extend(
@@ -120,6 +120,30 @@ impl DecreeModel {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The epochs whose first ballot is settled by the decrees so far.
+    pub fn settled_first_ballots(&self, w: &World) -> Set {
+        self.settled_by_definition(w, w.complete)
+    }
+
+    /// The lifetimes the decree of the change to `c` names as having
+    /// reported, and those it names as not reached.
+    pub fn decree(w: &World, c: u8) -> (Set, Set) {
+        (w.reported[c as usize], w.unreached[c as usize])
+    }
+
+    /// Whether every client has ended.
+    pub fn ended(w: &World) -> bool {
+        w.clients.iter().all(|c| *c == Client::Ended)
+    }
+
+    /// The members that voted `v` at `b`.
+    pub fn voters(w: &World, b: Ballot, v: Set) -> Set {
+        w.cast
+            .iter()
+            .filter(|y| y.0 == b && y.2 == v)
+            .fold(0, |a, y| a | bit(y.1))
     }
 
     /// Whether every ballot has one value voted in it.
