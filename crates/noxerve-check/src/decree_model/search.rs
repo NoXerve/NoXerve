@@ -223,9 +223,6 @@ impl Model for DecreeModel {
             if self.reportable(w, m).is_some() {
                 actions.push(Action::Report(m));
             }
-            if Self::prunable(w, m) {
-                actions.push(Action::Prune(m));
-            }
             if self.may_resolve(w, m) {
                 actions.push(Action::Resolve(m));
             }
@@ -287,7 +284,6 @@ impl Model for DecreeModel {
                 let c = self.reportable(&w, m)?;
                 w.members[m as usize].done = c;
             }
-            Action::Prune(m) => Self::prune(&mut w, m),
             Action::Die(m) => {
                 let n = &mut w.members[m as usize];
                 n.alive = false;
