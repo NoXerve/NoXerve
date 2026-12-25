@@ -9,6 +9,37 @@
 //! Every check stops at `NOXERVE_MODEL_STATES` states and fails if it
 //! did not finish by then, naming the states it searched. They take
 //! minutes and gigabytes, so only the protocol checks run them.
+//!
+//! # What is not searched in full
+//!
+//! - **The executions as the reviews wrote them** (`shrinking`,
+//!   `growth_wide`, `straddle_wide`, `amnesia_wide`) outgrow the cap
+//!   under the current rules. Each is found under the design it breaks,
+//!   and the plants first found in them are found in them still. The
+//!   current rules are searched in full on the smallest scenario of each
+//!   execution instead (`growth`, `straddle`, `amnesia`): a first set of
+//!   two at 0 and two newcomers at 1, where the earlier designs break
+//!   the same way. What that gives up: runs that need three members at 0
+//!   and two newcomers at once. A late acceptance by a member of the set
+//!   at 0 that is not in the set at 1 is one; the report's promise, which
+//!   stops it, is a plant found in `straddle`. The class `shrinking`
+//!   stands for, members that count as resolved because they are old, has
+//!   no rule left to break under the current rules (no member is exempt),
+//!   and a set that loses a write quorum as the stem shrinks is searched
+//!   in full in `pruned` and `lazy_entry`.
+//! - **Two concurrent rounds** (`rivals`) start at most two rounds in a
+//!   run, one on each side of the completion, with one fault: an answer
+//!   lost, or a message handled twice. A third round, which a refused
+//!   resolver would start, and two faults in one run are not searched.
+//!   One round with every fault order is `straddle`; a resolver that is
+//!   refused retries above the promise it was shown, which is plain
+//!   Paxos.
+//! - **Faults** touch round messages only. Pushes and first uses are not
+//!   lost or handled twice: a link that opens again sends them again
+//!   (rule 13), and each is handled the same way twice.
+//! - **Liveness** is checked only in runs where every first set keeps a
+//!   write quorum up with its state; with fewer, the key waits as a
+//!   register that lost a majority does.
 
 use std::sync::Mutex;
 use std::time::Instant;
