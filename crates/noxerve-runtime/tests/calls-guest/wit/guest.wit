@@ -7,6 +7,9 @@ interface park {
     park: async func(tag: string) -> string;
     /// Tells the test that `what` ran.
     note: func(what: string);
+    /// Whether `lifecycle.start` calls the group: when the test asks, it
+    /// waits on the tag `start`, then calls.
+    starting: func() -> bool;
 }
 
 /// The functions the tests call, and that call each other. A function
@@ -52,10 +55,26 @@ interface probe {
     restock: async func(order: string) -> result<list<string>, string>;
     /// Law: once. `wait(tag)`, run once.
     hold: async func(tag: string) -> string;
+    /// Law: read-only. Adds `whoami(x)` to one gather, without waiting,
+    /// until the worker refuses: how many it added, and the refusal.
+    spray: async func(x: string) -> result<list<string>, string>;
+    /// Law: read-only. `bomb()` on every worker, through a gather, which
+    /// calls itself so on: the kinds of failure that ended it.
+    bomb: async func() -> result<list<string>, string>;
+    /// Law: read-only. Waits until the test releases `tag`, and gives the
+    /// subject of the call's caller, or `none`.
+    caller: async func(tag: string) -> string;
+    /// Law: read-only. `caller(tag)` on the worker for `key`.
+    relayed: async func(key: list<u8>, tag: string) -> result<list<string>, string>;
+    /// Law: read-only. `hold(tag)` on the worker for `key`.
+    commit: async func(key: list<u8>, tag: string) -> result<list<string>, string>;
+    /// Law: read-only. `wait(tag)` on the worker for `key`, shortened to
+    /// end `shorten` nanoseconds from now at the latest.
+    within: async func(key: list<u8>, tag: string, shorten: u64) -> result<list<string>, string>;
 }
 
 world guest {
-    include noxerve:platform/service-worker@0.1.0;
+    include noxerve:platform/service-worker@1.2.0;
     import park;
     export probe;
 }

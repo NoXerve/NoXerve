@@ -1,0 +1,166 @@
+/// API level 2 of the NoXerve platform: level 1 (`noxerve:platform@0.1.0`,
+/// in `../noxerve.wit`) and calls from async exports, with values as
+/// elements instead of CBOR.
+///
+/// A service at level 2 declares `min-level = 2` in its manifest and
+/// targets the world `service-worker` of this package, which imports level
+/// 1's interfaces and exports an async `lifecycle`. A host links these
+/// interfaces only into the workers of such a service, and refuses a
+/// level-1 component that imports or exports them.
+package noxerve:platform@1.2.0;
+
+/// NoxDataType values without CBOR. WIT has no recursive types, so a value
+/// is a flat list of elements in preorder: a `%list(n)` element is
+/// followed by its n items, and a `%map(n)` element by n pairs of a `text`
+/// key and a value.
+/// A value is at most 256 levels deep, and a map names each key once.
+@since(version = 1.2.0)
+interface values {
+    @since(version = 1.2.0)
+    use noxerve:platform/types@0.1.0.{callable};
+
+    /// One element of a value.
+    @since(version = 1.2.0)
+    variant element {
+        null,
+        boolean(bool),
+        int(s64),
+        float(f64),
+        text(string),
+        bytes(list<u8>),
+        /// A list of the next n values.
+        %list(u32),
+        /// A map of the next n pairs of a `text` key and a value.
+        %map(u32),
+        /// An index into the value's `callables`.
+        callable(u32),
+    }
+
+    /// A value: its elements, and the callables its `callable` elements
+    /// refer to, which go with it.
+    @since(version = 1.2.0)
+    record value {
+        elements: list<element>,
+        callables: list<callable>,
+    }
+}
+
+/// Calls to this service's own functions, from an async export. `function`
+/// is `interface.function`, and `args` is a list value with one item per
+/// parameter. No argument names a worker or counts attempts.
+///
+/// - A call ends by the deadline of the call that makes it, which is the
+///   incoming call, callable invocation or hook this task runs for, or
+///   sooner if `shorten` says so. It never ends later. A call made outside
+///   any call, in `lifecycle.start`, has no deadline to inherit, so it
+///   must give `shorten`; without it the call is refused with `invalid`.
+/// - NoXerve sends a call again, to another worker, only as the callee's
+///   declared law allows. A `read-only` or `idempotent` function, or a
+///   `once` function with an effect key, goes to three workers at most,
+///   and the first answer counts. Any other `once` goes to one.
+/// - NoXerve chooses the worker, by the key's placement or by load. It may
+///   be this one: then the call runs in place, as another task of this
+///   instance.
+/// - Dropping a call stops waiting for it. A call that ends by its
+///   deadline or is dropped gives `cancelled`, never `timeout`.
+@since(version = 1.2.0)
+interface call {
+    @since(version = 1.2.0)
+    use noxerve:platform/types@0.1.0.{error, duration};
+    @since(version = 1.2.0)
+    use values.{value};
+
+    /// Where a call goes. NoXerve chooses the worker.
+    @since(version = 1.2.0)
+    variant route {
+        /// Any worker of the group, by load.
+        any,
+        /// The worker responsible for the key, by placement.
+        key(list<u8>),
+    }
+
+    /// Calls `function`, and gives its result. With `shorten`, the call
+    /// ends that long from now if the inherited deadline is later.
+    @since(version = 1.2.0)
+    call: async func(route: route, function: string, args: value, shorten: option<duration>) -> result<value, error>;
+
+    /// Calls whose answers come back in the order they end. A call goes
+    /// out when it is added. Dropping the gather stops the calls in it
+    /// that have not answered.
+    @since(version = 1.2.0)
+    resource gather {
+        @since(version = 1.2.0)
+        constructor();
+        /// Adds a call, and gives the tag its answer carries: 0, 1, 2, ...
+        /// in the order calls are added. A worker that runs or waits on
+        /// as many calls as it may refuses the call at once, with
+        /// `refused`, and the call takes no tag.
+        @since(version = 1.2.0)
+        add: func(route: route, function: string, args: value, shorten: option<duration>) -> result<u32, error>;
+        /// Adds a call of `function` on every worker of the group, each
+        /// once, and gives the tag that all its answers carry. If the
+        /// worker may not run or wait on that many more calls, none goes
+        /// out, and the calls are refused at once with `refused`.
+        @since(version = 1.2.0)
+        add-all: func(function: string, args: value, shorten: option<duration>) -> result<u32, error>;
+        /// The next answer, or `none` once every call added has answered.
+        @since(version = 1.2.0)
+        next: async func() -> option<tuple<u32, result<value, error>>>;
+    }
+}
+
+/// How a worker begins and ends, at level 2. `start` is async, so it may
+/// wait on the calls it makes: a sync export cannot wait on anything
+/// before it returns.
+@since(version = 1.2.0)
+interface lifecycle {
+    @since(version = 1.2.0)
+    use noxerve:platform/types@0.1.0.{error};
+
+    /// Called once when this worker starts, as the first call of its own
+    /// call tree, once the worker's group can reach it. The calls it makes
+    /// have no deadline to inherit, so each gives `shorten`. Calls to this
+    /// worker wait until `start` ends, except those that `start` makes.
+    @since(version = 1.2.0)
+    start: async func() -> result<_, error>;
+
+    /// Called before this worker is stopped. It does not wait.
+    @since(version = 1.2.0)
+    stop: func();
+}
+
+/// The world of a service at level 2: level 1's imports, values and
+/// calls, and an async `start`.
+@since(version = 1.2.0)
+world service-worker {
+    @since(version = 1.2.0)
+    import noxerve:platform/group@0.1.0;
+    @since(version = 1.2.0)
+    import noxerve:platform/peer@0.1.0;
+    @since(version = 1.2.0)
+    import noxerve:platform/state@0.1.0;
+    @since(version = 1.2.0)
+    import noxerve:platform/hold@0.1.0;
+    @since(version = 1.2.0)
+    import noxerve:platform/log@0.1.0;
+    @since(version = 1.2.0)
+    import values;
+    @since(version = 1.2.0)
+    import call;
+    @since(version = 1.2.0)
+    export lifecycle;
+    @since(version = 1.2.0)
+    export noxerve:platform/callables@0.1.0;
+}
+
+/// The kernel world at level 2: the service world's, and level 1's kernel
+/// interfaces.
+@since(version = 1.2.0)
+world kernel-worker {
+    @since(version = 1.2.0)
+    include service-worker;
+    @since(version = 1.2.0)
+    import noxerve:platform/dynamic@0.1.0;
+    @since(version = 1.2.0)
+    import noxerve:platform/manage@0.1.0;
+}

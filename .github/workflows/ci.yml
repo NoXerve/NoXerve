@@ -445,7 +445,7 @@ jobs:
           rustup target add --toolchain "$release" wasm32-wasip2
           rustc "+$release" --version
           "$(rustc "+$release" --print sysroot)"/lib/rustlib/x86_64-unknown-linux-gnu/bin/wasm-component-ld --version
-          cargo "+$release" build --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/async-spike/Cargo.toml
+          cargo "+$release" build --locked --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/async-spike/Cargo.toml
           NOXERVE_ASYNC_SPIKE="$PWD/crates/noxerve-runtime/tests/async-spike/target/wasm32-wasip2/release/noxerve_async_spike.wasm" \
             cargo test --locked -p noxerve-runtime --test async_spike -- --ignored --nocapture
       # The `call` interface: a guest whose async exports call each other
@@ -453,7 +453,7 @@ jobs:
       - name: Calls from async exports
         run: |
           release="$(cat crates/noxerve-sdk/tests/ui/rustc-version)"
-          cargo "+$release" build --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/calls-guest/Cargo.toml
+          cargo "+$release" build --locked --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/calls-guest/Cargo.toml
           NOXERVE_CALLS_GUEST="$PWD/crates/noxerve-runtime/tests/calls-guest/target/wasm32-wasip2/release/noxerve_calls_guest.wasm" \
             cargo test --locked -p noxerve-runtime --lib host::tests::calls -- --ignored --nocapture
       - uses: actions/upload-artifact@v4

@@ -207,8 +207,6 @@ pub(crate) struct Mesh {
     announced: Mutex<BTreeMap<String, String>>,
     /// The calls and invocations this worker is running.
     pub(crate) in_flight: crate::nodes::InFlight,
-    /// The calls this worker refused at its limit since it started.
-    refusals: AtomicU64,
     addrs: Mutex<Vec<String>>,
     admit: Admit,
     credentials: Option<Credentials>,
@@ -312,7 +310,6 @@ impl Mesh {
             detail: Mutex::new(config.detail),
             announced: Mutex::new(config.announced),
             in_flight: Default::default(),
-            refusals: AtomicU64::new(0),
             addrs: Mutex::new(Vec::new()),
             admit: config.admit,
             credentials: config.credentials,
@@ -361,17 +358,6 @@ impl Mesh {
     /// This worker's id.
     pub fn me(&self) -> WorkerId {
         self.me
-    }
-
-    /// Counts a call this worker refused at its limit.
-    pub(crate) fn count_refusal(&self) {
-        self.refusals.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// How many calls this worker refused at its limit since it started.
-    #[cfg(test)]
-    pub(crate) fn refusals(&self) -> u64 {
-        self.refusals.load(Ordering::Relaxed)
     }
 
     /// The service id.
@@ -1622,32 +1608,6 @@ impl Mesh {
         let all = args.clone();
         let body = self.send_job(function, args, handles, from, deadline);
         effects::run(self, &key.function, &value, &all, pedigree, deadline, body).await
-    }
-
-    /// Gives a call to this worker's functions, and waits for its answer.
-    async fn send_job(
-        &self,
-        function: String,
-        args: Vec<Value>,
-        handles: Vec<Handle>,
-        from: Origin,
-        deadline: Deadline,
-    ) -> Answer {
-        let (reply, answer) = oneshot::channel();
-        self.jobs
-            .send(Job::Call {
-                function,
-                args,
-                handles,
-                sessions: from.sessions,
-                local: from.local,
-                caller: from.caller,
-                pedigree: from.pedigree,
-                deadline,
-                reply,
-            })
-            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
-        wait(&self.driver, answer, deadline).await
     }
 
     /// `Worker::call`: calls `function` on worker `target` of this service,

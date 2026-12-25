@@ -4,6 +4,7 @@ use super::*;
 use crate::mesh::{Events, MeshConfig};
 
 mod calls;
+mod levels;
 use noxerve_net::PeerKey;
 use noxerve_pkg::Law;
 use wasmtime::component::Val;
@@ -33,6 +34,7 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         counts: BTreeMap::new(),
         sessions: BTreeMap::new(),
         next_session: 0,
+        lends: Default::default(),
     }
 }
 
@@ -45,7 +47,7 @@ pub(crate) async fn call_as_component(
     function: &str,
     args: Vec<Value>,
 ) -> Result<Value, String> {
-    use bindings::noxerve::platform::peer::Host;
+    use bindings::platform::peer::Host;
     let mut s = state_on(mesh);
     let args = s.give(&Value::List(args), Vec::new()).unwrap();
     let got = match key {
@@ -95,7 +97,7 @@ impl Component {
         function: &str,
         args: Vec<Value>,
     ) -> Result<Value, String> {
-        use bindings::noxerve::platform::peer::Host;
+        use bindings::platform::peer::Host;
         let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
         let got = self.0.call_any(function.into(), args).await.unwrap();
         self.reply(got)
@@ -111,7 +113,7 @@ impl Component {
         args: Vec<Value>,
         within: u64,
     ) -> Result<Value, String> {
-        use bindings::noxerve::platform::peer::Host;
+        use bindings::platform::peer::Host;
         let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
         let f = function.to_string();
         let got = match to {
@@ -133,7 +135,7 @@ impl Component {
         args: Vec<Value>,
         within: u64,
     ) -> Vec<(WorkerId, Result<Value, String>)> {
-        use bindings::noxerve::platform::peer::Host;
+        use bindings::platform::peer::Host;
         let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
         let got = self.0.broadcast_within(function.into(), args, within).await;
         let got = got.unwrap().into_iter();
@@ -146,7 +148,7 @@ impl Component {
 
     /// `state.store.get` of `key` in `name`.
     pub(crate) async fn get(&mut self, name: &str, key: &[u8]) -> Result<Option<Value>, String> {
-        use bindings::noxerve::platform::state::HostStore;
+        use bindings::platform::state::HostStore;
         let store = self.store(name);
         let got = self.0.get(store, key.to_vec()).await.unwrap();
         match got.map_err(|e| format!("{e:?}"))? {
@@ -162,7 +164,7 @@ impl Component {
         key: &[u8],
         value: &Value,
     ) -> Result<(), String> {
-        use bindings::noxerve::platform::state::HostStore;
+        use bindings::platform::state::HostStore;
         let store = self.store(name);
         let value = self.0.give(value, Vec::new()).unwrap();
         let got = self.0.put(store, key.to_vec(), value).await.unwrap();
@@ -171,7 +173,7 @@ impl Component {
 
     /// `hold.holding.try-acquire` of the hold `name`: whether it got it.
     pub(crate) async fn try_acquire(&mut self, name: &str) -> Result<bool, String> {
-        use bindings::noxerve::platform::hold::HostHolding;
+        use bindings::platform::hold::HostHolding;
         use wasmtime::component::Resource;
         let open = self.0.open(name.into(), None).await.unwrap();
         let holding = open.map_err(|e| format!("{e:?}"))?;
@@ -187,7 +189,7 @@ impl Component {
 
     /// `hold.holding.release` of the hold it got last.
     pub(crate) async fn release(&mut self) -> Result<(), String> {
-        use bindings::noxerve::platform::hold::HostHolding;
+        use bindings::platform::hold::HostHolding;
         let (holding, token) = self.1.take().ok_or("holds nothing")?;
         let released = self.0.release(holding, token).await.unwrap();
         released.map_err(|e| format!("{e:?}"))
@@ -214,7 +216,7 @@ async fn spawn_component(
     assets: Option<PathBuf>,
 ) -> Result<Hosted, HostError> {
     let host = Host::new(None).unwrap();
-    let component = host.compile(wasm).unwrap();
+    let component = host.compile(wasm, manifest.service.min_level).unwrap();
     let key = Arc::new(PeerKey::generate().unwrap());
     let (mesh, inbox) = Mesh::new(MeshConfig {
         key: key.clone(),
@@ -877,14 +879,12 @@ fn the_user_world_names_no_worker() {
         inner.into_iter().any(|t| names_a_worker(resolve, t))
     }
 
-    // The interfaces behind features are the user world's too.
-    let mut resolve = Resolve {
-        all_features: true,
-        ..Resolve::default()
-    };
-    let (pkg, _) = resolve
-        .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
-        .unwrap();
+    // The newest level's user world, which imports every interface of
+    // the levels before it.
+    let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+    let mut resolve = Resolve::default();
+    resolve.push_dir(&wit).unwrap();
+    let (pkg, _) = resolve.push_dir(wit.join("level-2")).unwrap();
     let world = resolve
         .select_world(&[pkg], Some("service-worker"))
         .unwrap();

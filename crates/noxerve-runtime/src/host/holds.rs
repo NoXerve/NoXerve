@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use wasmtime::component::{Accessor, Resource};
 
-use super::bindings::noxerve::platform::hold;
+use super::bindings::platform::hold;
 use super::{HostError, WitError, WorkerState};
 use crate::driver::Driver;
 use crate::hold::{Assign, Certificate, Hold, HoldError, HoldEvent, HoldRt, Token};

@@ -28,9 +28,10 @@ pub const HOLDS_EXPORT: &str = "holds";
 /// service may import.
 pub const USER_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "hold", "log"];
 
-/// The platform interfaces of the user world behind the WIT feature
-/// `calls`: values as nodes, and calls from async exports. A service may
-/// import them; hosts that link them say so.
+/// The platform interfaces that API level 2's user world,
+/// `service-worker@1.2.0`, imports beyond level 1's: values as elements,
+/// and calls from async exports. A service imports them only if its
+/// manifest's `min-level` is 2 or more.
 pub const CALLS_IMPORTS: [&str; 2] = ["values", "call"];
 
 /// The platform interfaces that only the kernel world, `kernel-worker`,

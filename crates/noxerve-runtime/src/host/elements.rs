@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use noxerve_datatype::{CallableIndex, Value};
 
-use super::bindings::noxerve::platform::values::Element;
+use super::bindings::platform::values::Element;
 
 /// How deep a value may be: as deep as the CBOR decoder of the wire
 /// reads, so that every value a component gives can also be sent.

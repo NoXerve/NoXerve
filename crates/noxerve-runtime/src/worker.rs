@@ -515,7 +515,7 @@ impl Wasm {
             .map_err(|e| WorkerError::Invalid(format!("the component: {e}")))?;
         host.claim(&manifest.service.id)?;
         Ok(Wasm {
-            component: crate::driver::Engine::compile(&*host, wasm)?,
+            component: crate::driver::Engine::compile(&*host, wasm, manifest.service.min_level)?,
             host,
             manifest,
             digest,
@@ -1294,6 +1294,8 @@ impl WorkerBuilder {
         let worker = Worker { inner };
         let (ended, served) = oneshot::channel::<()>();
         *worker.inner.served.lock().expect("served lock") = Some(served);
+        // What a component's `lifecycle.start` gave, once it ends.
+        let mut started = None;
         match handler {
             Handler::Native(functions) => {
                 let laws: Vec<(String, Law)> = functions
@@ -1336,19 +1338,18 @@ impl WorkerBuilder {
                 };
                 let w = *w;
                 mesh.set_description(w.description.to_value());
-                let mut hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
-                hosted.start().await?.map_err(|e| {
-                    WorkerError::Invalid(format!("the component did not start: {e:?}"))
-                })?;
+                let hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
                 mesh.set_functions(hosted.functions(), hosted.keyed_laws(), hosted.pinned());
                 mesh.set_access(hosted.access());
                 let events = worker.inner.events.clone();
                 let host = w.host;
+                let (began, begun) = oneshot::channel();
                 worker.mesh().driver.spawn(async move {
-                    run_wasm(hosted, events, stopped).await;
+                    run_wasm(hosted, events, began, stopped).await;
                     drop(host);
                     drop(ended);
                 });
+                started = Some(begun);
             }
         }
         // The mesh serves from here on, and answers those that asked.
@@ -1356,6 +1357,20 @@ impl WorkerBuilder {
         mesh.start(listeners, member_addr, (seeds, limbo), listed, complete);
         for link in links {
             mesh.accept(link);
+        }
+        // A component's `lifecycle.start` runs once the mesh serves, so
+        // that the calls it makes reach the other workers. Calls to this
+        // worker meanwhile wait for it, in a bounded queue.
+        if let Some(begun) = started {
+            let began = begun.await.unwrap_or_else(|_| {
+                Err(WorkerError::Invalid(
+                    "the component stopped before it started".into(),
+                ))
+            });
+            if let Err(e) = began {
+                worker.shutdown().await;
+                return Err(e);
+            }
         }
         Ok(worker)
     }
@@ -2106,10 +2121,28 @@ async fn run_native(
     }
 }
 
-/// Runs a hosted component's jobs, many at once in its one instance, until
-/// the worker stops; then calls `lifecycle.stop`.
-async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Receiver<()>) {
+/// Calls a hosted component's `lifecycle.start`, and tells `began` what it
+/// gave. If it started, runs its jobs, many at once in its one instance,
+/// until the worker stops; then calls `lifecycle.stop`.
+async fn run_wasm(
+    mut hosted: Hosted,
+    events: Events,
+    began: oneshot::Sender<Result<(), WorkerError>>,
+    mut stopped: oneshot::Receiver<()>,
+) {
     let fault = |e: crate::host::HostError| events.emit(Event::Fault(e.to_string()));
+    let start = match hosted.start().await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(WorkerError::Invalid(format!(
+            "the component did not start: {e:?}"
+        ))),
+        Err(e) => Err(e.into()),
+    };
+    let failed = start.is_err();
+    let _ = began.send(start);
+    if failed {
+        return;
+    }
     if let Err(e) = hosted.serve(&mut stopped, &fault).await {
         fault(e);
     }

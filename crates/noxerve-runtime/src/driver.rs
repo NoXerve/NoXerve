@@ -92,8 +92,12 @@ pub(crate) trait Engine: Send + Sync + 'static {
     type Component: Send + Sync;
     /// An error of the engine.
     type Error;
-    /// Compiles a component.
-    fn compile(&self, wasm: &[u8]) -> Result<Self::Component, Self::Error>;
+    /// Compiles a component for a package at API level `level`.
+    fn compile(
+        &self,
+        wasm: &[u8],
+        level: noxerve_version::ApiLevel,
+    ) -> Result<Self::Component, Self::Error>;
 }
 
 /// A task the executor runs, to stop it.

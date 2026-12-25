@@ -3,18 +3,25 @@
 //! call it makes gives up the instance while it waits.
 
 wit_bindgen::generate!({
-    path: ["../../../../wit", "wit"],
+    path: ["../../../../wit", "../../../../wit/level-2", "wit"],
     world: "test:calls/guest",
-    features: ["calls"],
     generate_all,
 });
 
-use exports::noxerve::platform::{callables, lifecycle};
+use std::collections::BTreeSet;
+
+use exports::noxerve::platform0_1_0::callables;
+use exports::noxerve::platform1_2_0::lifecycle;
 use exports::test::calls::probe::{self, Item};
-use noxerve::platform::call::{self, Failure, Gather, Route};
-use noxerve::platform::types::{Error, Payload};
-use noxerve::platform::values::{Element, Value};
+use noxerve::platform0_1_0::group;
+use noxerve::platform0_1_0::types::{Error, Payload};
+use noxerve::platform1_2_0::call::{self, Gather, Route};
+use noxerve::platform1_2_0::values::{Element, Value};
 use test::calls::park;
+
+/// How long the calls of `lifecycle.start` may take, which have no
+/// deadline to inherit: a minute, in nanoseconds.
+const START_BOUND: u64 = 60_000_000_000;
 
 struct Guest;
 
@@ -79,12 +86,28 @@ fn describe(v: &Value) -> Vec<String> {
         .collect()
 }
 
-fn failure(f: &Failure) -> String {
+fn failure(f: &Error) -> String {
     format!("{f:?}")
 }
 
+/// The case of an error.
+fn kind(e: &Error) -> &'static str {
+    match e {
+        Error::NotFound(_) => "not-found",
+        Error::Unavailable(_) => "unavailable",
+        Error::Denied(_) => "denied",
+        Error::Invalid(_) => "invalid",
+        Error::Timeout => "timeout",
+        Error::Remote(_) => "remote",
+        Error::Cancelled => "cancelled",
+        Error::Refused(_) => "refused",
+        Error::Cycle(_) => "cycle",
+        Error::Fenced(_) => "fenced",
+    }
+}
+
 /// A call's answer, as text.
-fn answer(a: Result<Value, Failure>) -> Result<Vec<String>, String> {
+fn answer(a: Result<Value, Error>) -> Result<Vec<String>, String> {
     a.map(|v| describe(&v)).map_err(|f| failure(&f))
 }
 
@@ -101,31 +124,33 @@ impl probe::Guest for Guest {
     }
 
     async fn relay(key: Option<Vec<u8>>, x: Item) -> Result<Vec<String>, String> {
-        answer(call::call(route(key), "probe.echo".into(), args(vec![item(&x)])).await)
+        answer(call::call(route(key), "probe.echo".into(), args(vec![item(&x)]), None).await)
     }
 
     async fn whoami(x: String) -> String {
-        format!("{}:{x}", noxerve::platform::group::my_id())
+        format!("{}:{x}", group::my_id())
     }
 
     async fn wait(tag: String) -> String {
         let released = park::park(tag).await;
-        format!("{}:{released}", noxerve::platform::group::my_id())
+        format!("{}:{released}", group::my_id())
     }
 
     async fn ask(key: Vec<u8>, tag: String) -> Result<Vec<String>, String> {
         let a = args(vec![vec![text(&tag)]]);
-        answer(call::call(Route::Key(key), "probe.wait".into(), a).await)
+        answer(call::call(Route::Key(key), "probe.wait".into(), a, None).await)
     }
 
     async fn bounce(key: Vec<u8>, back: Vec<u8>, tag: String) -> Result<Vec<String>, String> {
         let a = args(vec![bytes(&back), vec![text(&tag)]]);
-        answer(call::call(Route::Key(key), "probe.ask".into(), a).await)
+        answer(call::call(Route::Key(key), "probe.ask".into(), a, None).await)
     }
 
     async fn every(x: String) -> Result<Vec<String>, String> {
         let gather = Gather::new();
-        gather.add_all("probe.whoami", args(vec![vec![text(&x)]]));
+        gather
+            .add_all("probe.whoami", args(vec![vec![text(&x)]]), None)
+            .map_err(|e| failure(&e))?;
         let mut out = Vec::new();
         while let Some((_, a)) = gather.next().await {
             out.extend(answer(a)?);
@@ -137,7 +162,10 @@ impl probe::Guest for Guest {
     async fn first(tags: Vec<String>) -> Result<Vec<String>, String> {
         let gather = Gather::new();
         for tag in &tags {
-            gather.add(&Route::Any, "probe.wait", args(vec![vec![text(tag)]]));
+            let a = args(vec![vec![text(tag)]]);
+            gather
+                .add(&Route::Any, "probe.wait", a, None)
+                .map_err(|e| failure(&e))?;
         }
         let mut last = Err("no answer".to_string());
         while let Some((_, a)) = gather.next().await {
@@ -152,9 +180,14 @@ impl probe::Guest for Guest {
 
     async fn failfast(tags: Vec<String>) -> Result<Vec<String>, String> {
         let gather = Gather::new();
-        gather.add(&Route::Any, "probe.fail", args(Vec::new()));
+        gather
+            .add(&Route::Any, "probe.fail", args(Vec::new()), None)
+            .map_err(|e| failure(&e))?;
         for tag in &tags {
-            gather.add(&Route::Any, "probe.wait", args(vec![vec![text(tag)]]));
+            let a = args(vec![vec![text(tag)]]);
+            gather
+                .add(&Route::Any, "probe.wait", a, None)
+                .map_err(|e| failure(&e))?;
         }
         while let Some((_, a)) = gather.next().await {
             let a = answer(a)?;
@@ -181,7 +214,7 @@ impl probe::Guest for Guest {
         for _ in 0..2 {
             let a = args(vec![vec![text(&order)]]);
             out.extend(answer(
-                call::call(Route::Any, "probe.charge".into(), a).await,
+                call::call(Route::Any, "probe.charge".into(), a, None).await,
             )?);
         }
         Ok(out)
@@ -190,10 +223,97 @@ impl probe::Guest for Guest {
     async fn hold(tag: String) -> String {
         <Self as probe::Guest>::wait(tag).await
     }
+
+    async fn spray(x: String) -> Result<Vec<String>, String> {
+        let gather = Gather::new();
+        let mut added = 0u32;
+        // No call answers meanwhile: the loop never gives up the instance.
+        let refused = loop {
+            match gather.add(&Route::Any, "probe.whoami", args(vec![vec![text(&x)]]), None) {
+                Ok(_) => added += 1,
+                Err(e) => break e,
+            }
+        };
+        drop(gather);
+        Ok(vec![added.to_string(), kind(&refused).to_string()])
+    }
+
+    async fn bomb() -> Result<Vec<String>, String> {
+        let gather = Gather::new();
+        let mut kinds = BTreeSet::new();
+        match gather.add_all("probe.bomb", args(Vec::new()), None) {
+            Ok(_) => {
+                while let Some((_, a)) = gather.next().await {
+                    match a {
+                        Ok(v) => kinds.extend(
+                            describe(&v)
+                                .into_iter()
+                                .filter_map(|e| e.strip_prefix("text:").map(str::to_string)),
+                        ),
+                        Err(e) => {
+                            kinds.insert(kind(&e).to_string());
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                kinds.insert(kind(&e).to_string());
+            }
+        }
+        Ok(kinds.into_iter().collect())
+    }
+
+    async fn caller(tag: String) -> String {
+        park::park(tag).await;
+        noxerve::platform0_1_0::peer::caller().map_or("none".into(), |c| c.subject)
+    }
+
+    async fn relayed(key: Vec<u8>, tag: String) -> Result<Vec<String>, String> {
+        let a = args(vec![vec![text(&tag)]]);
+        answer(call::call(Route::Key(key), "probe.caller".into(), a, None).await)
+    }
+
+    async fn commit(key: Vec<u8>, tag: String) -> Result<Vec<String>, String> {
+        let a = args(vec![vec![text(&tag)]]);
+        answer(call::call(Route::Key(key), "probe.hold".into(), a, None).await)
+    }
+
+    async fn within(key: Vec<u8>, tag: String, shorten: u64) -> Result<Vec<String>, String> {
+        let a = args(vec![vec![text(&tag)]]);
+        match call::call(Route::Key(key), "probe.wait".into(), a, Some(shorten)).await {
+            Ok(v) => Ok(describe(&v)),
+            Err(e) => Err(kind(&e).to_string()),
+        }
+    }
 }
 
 impl lifecycle::Guest for Guest {
-    fn start() -> Result<(), Error> {
+    /// When the test asks, waits on the tag `start`, then calls
+    /// `whoami("start")` on every worker, this one in place, and notes
+    /// each answer. A call without a bound of its own is refused here, and
+    /// so noted.
+    async fn start() -> Result<(), Error> {
+        if !park::starting() {
+            return Ok(());
+        }
+        park::park("start".into()).await;
+        let unbounded = call::call(Route::Any, "probe.whoami".into(), args(Vec::new()), None);
+        match unbounded.await {
+            Ok(_) => park::note("start-unbounded:answered"),
+            Err(e) => park::note(&format!("start-unbounded:{}:{}", kind(&e), failure(&e))),
+        }
+        let gather = Gather::new();
+        gather.add_all("probe.whoami", args(vec![vec![text("start")]]), Some(START_BOUND))?;
+        while let Some((_, a)) = gather.next().await {
+            match a {
+                Ok(v) => {
+                    for e in describe(&v) {
+                        park::note(&format!("start:{e}"));
+                    }
+                }
+                Err(e) => park::note(&format!("start-failed:{}", failure(&e))),
+            }
+        }
         Ok(())
     }
 

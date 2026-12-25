@@ -161,13 +161,24 @@ pub(crate) fn members_of(value: Value) -> Result<Vec<PeerInfo>, String> {
     }
 }
 
-/// Counts the calls and invocations a worker is running.
+/// Counts the calls and invocations a worker is running, and holds its
+/// budget of calls run or waited on at once.
 #[derive(Debug)]
-pub(crate) struct InFlight(Arc<watch::Sender<usize>>);
+pub(crate) struct InFlight {
+    running: Arc<watch::Sender<usize>>,
+    /// What a hosted worker's calls take a share of.
+    pub(crate) budget: crate::budget::Budget,
+    /// How many admitted calls wait for a slot of a hosted worker.
+    pub(crate) waiting: watch::Sender<usize>,
+}
 
 impl Default for InFlight {
     fn default() -> Self {
-        InFlight(Arc::new(watch::channel(0).0))
+        InFlight {
+            running: Arc::new(watch::channel(0).0),
+            budget: Default::default(),
+            waiting: watch::channel(0).0,
+        }
     }
 }
 
@@ -183,8 +194,8 @@ impl Drop for Running {
 impl InFlight {
     /// Counts a call until the returned guard drops.
     pub(crate) fn enter(&self) -> Running {
-        self.0.send_modify(|n| *n += 1);
-        Running(self.0.clone())
+        self.running.send_modify(|n| *n += 1);
+        Running(self.running.clone())
     }
 
     /// Waits until no call runs, and returns 0; or, at `deadline`,
@@ -194,10 +205,10 @@ impl InFlight {
         driver: &std::sync::Arc<crate::driver::Driver>,
         deadline: crate::driver::Deadline,
     ) -> usize {
-        let mut rx = self.0.subscribe();
+        let mut rx = self.running.subscribe();
         match driver.within(deadline, rx.wait_for(|&n| n == 0)).await {
             Ok(_) => 0,
-            Err(_) => *self.0.borrow(),
+            Err(_) => *self.running.borrow(),
         }
     }
 }

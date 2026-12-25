@@ -209,6 +209,10 @@ pub(crate) enum Job {
         pedigree: Option<crate::pedigree::Pedigree>,
         /// When its caller stops waiting: the calls it makes end by it.
         deadline: crate::driver::Deadline,
+        /// The functions of the chain of calls in place that made it, on
+        /// this worker, the first one called first; empty for a call from
+        /// elsewhere.
+        path: Vec<String>,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },

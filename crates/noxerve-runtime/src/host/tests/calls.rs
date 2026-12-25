@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tokio::sync::{Notify, oneshot};
 use wasmtime::StoreContextMut;
@@ -22,6 +24,7 @@ const MANIFEST: &str = r#"
 id = "org.noxerve.test.calls"
 name = "Calls"
 version = "0.1.0"
+min-level = 2
 world = "test:calls/guest@0.1.0"
 
 [interfaces]
@@ -42,6 +45,12 @@ imports = []
 "test:calls/probe@0.1.0#charge" = { law = "once", effect-key = "order" }
 "test:calls/probe@0.1.0#restock" = "idempotent"
 "test:calls/probe@0.1.0#hold" = "once"
+"test:calls/probe@0.1.0#spray" = "read-only"
+"test:calls/probe@0.1.0#bomb" = "read-only"
+"test:calls/probe@0.1.0#within" = "read-only"
+"test:calls/probe@0.1.0#commit" = "read-only"
+"test:calls/probe@0.1.0#caller" = "read-only"
+"test:calls/probe@0.1.0#relayed" = "read-only"
 "#;
 
 /// What the guest's waits and notes left, for the test to look at.
@@ -61,6 +70,9 @@ pub(crate) struct Seen {
 pub(crate) struct Park {
     seen: Mutex<Seen>,
     changed: Notify,
+    /// Whether `lifecycle.start` waits on the tag `start` and then calls
+    /// the group.
+    starting: AtomicBool,
 }
 
 impl Park {
@@ -141,7 +153,7 @@ impl Drop for Parked {
 pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
     let mut host = Host::new(None).unwrap();
     let mut linker = host
-        .user_linker()
+        .user_linker(noxerve_version::ApiLevel::new(2).unwrap())
         .instance("test:calls/park@0.1.0")
         .unwrap();
     let waits = park.clone();
@@ -169,6 +181,15 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
                     parked.release();
                     Ok((with,))
                 })
+            },
+        )
+        .unwrap();
+    let starting = park.clone();
+    linker
+        .func_wrap(
+            "starting",
+            move |_: StoreContextMut<'_, WorkerState>, (): ()| {
+                Ok((starting.starting.load(Ordering::SeqCst),))
             },
         )
         .unwrap();
@@ -435,6 +456,8 @@ async fn a_worker_at_its_limit_hears_the_answers_it_waits_for_and_finishes() {
     // One more waits in the queue, unstarted.
     let args = vec![Value::Bytes(to_b.clone()), Value::Text("late".into())];
     let late = start(a, "probe.ask", args);
+    let mut waiting = a.mesh().in_flight.waiting.subscribe();
+    waiting.wait_for(|&n| n == 1).await.unwrap();
     assert!(!park.parked().contains_key("late"), "the queued call waits");
     // The answers arrive while `a` is full, and its calls end.
     for i in 0..tasks::TASK_SLOTS {
@@ -452,7 +475,7 @@ async fn a_worker_at_its_limit_hears_the_answers_it_waits_for_and_finishes() {
     park.until(|s| s.parked.contains_key("late")).await;
     park.release("late", "ok");
     assert!(elements(late.await.unwrap()).is_ok());
-    assert_eq!(a.mesh().refusals(), 0);
+    assert_eq!(a.mesh().in_flight.budget.refusals(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -517,8 +540,8 @@ async fn a_full_queue_refuses_a_call_at_once_and_counts_it() {
     let (_, refused) = ended.recv().await.unwrap();
     let refused = refused.unwrap_err();
     assert_eq!(refused.kind, FailureKind::Unavailable);
-    assert!(refused.message.starts_with(tasks::REFUSED), "{refused}");
-    assert_eq!(a.mesh().refusals(), 1);
+    assert_eq!(refused.local, tasks::refused().local, "{refused}");
+    assert_eq!(a.mesh().in_flight.budget.refusals(), 1);
     assert_eq!(park.parked().len(), tasks::TASK_SLOTS);
     // Every admitted call runs, in turn, as slots free.
     let mut released = 0;
@@ -531,5 +554,377 @@ async fn a_full_queue_refuses_a_call_at_once_and_counts_it() {
         let (i, got) = ended.recv().await.unwrap();
         assert!(got.is_ok(), "call {i}: {got:?}");
     }
-    assert_eq!(a.mesh().refusals(), 1);
+    assert_eq!(a.mesh().in_flight.budget.refusals(), 1);
+}
+
+/// Calls `function` on worker `w` itself, with `args`, ending `within`
+/// from now.
+async fn call_within(
+    w: &Worker,
+    function: &str,
+    args: Vec<Value>,
+    within: Duration,
+) -> Result<Value, Failure> {
+    call_as(w, None, function, args, within).await
+}
+
+/// A caller whose credential names `subject`.
+fn caller(subject: &str) -> Arc<crate::credentials::Caller> {
+    let issuer = noxerve_credential::IssuerKey::from_seed(&[5; 32]);
+    let credentials = crate::Credentials::new(
+        noxerve_credential::TrustSet::new([issuer.public_key()]),
+        Default::default(),
+    );
+    let claims = noxerve_credential::Claims::new(subject, 0);
+    let bytes = noxerve_credential::Credential::issue(&issuer, &claims)
+        .unwrap()
+        .to_bytes();
+    crate::credentials::admit_call(
+        Some(&credentials),
+        &crate::credentials::Access::new(Vec::new(), vec![noxerve_pkg::Who::Authenticated]),
+        crate::credentials::Asked {
+            service: "org.noxerve.test.calls",
+            function: "probe.relayed",
+            law: noxerve_pkg::Law::ReadOnly,
+            held: Some(Arc::new(crate::credentials::Held::new(bytes))),
+            peer: noxerve_net::PeerId([1; 32]),
+            from_group: false,
+        },
+    )
+    .unwrap()
+    .expect("a caller with a credential")
+}
+
+/// Calls `function` on worker `w` itself, with `args`, for `caller`,
+/// ending `within` from now.
+async fn call_as(
+    w: &Worker,
+    caller: Option<Arc<crate::credentials::Caller>>,
+    function: &str,
+    args: Vec<Value>,
+    within: Duration,
+) -> Result<Value, Failure> {
+    let mesh = w.mesh();
+    let (pedigree, _root) = mesh.begin(None, function, &args);
+    let from = crate::mesh::Origin {
+        pedigree: Some(pedigree),
+        caller,
+        ..Default::default()
+    };
+    let deadline = mesh.driver.deadline(within);
+    mesh.call_local(function.into(), args, Vec::new(), from, deadline)
+        .await
+        .map(|(value, _)| value)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_call_ends_by_the_deadline_of_the_call_it_runs_for() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    let to_b = key_of(&workers, b.id());
+    // `a.ask` runs for a call that ends soon, and calls `b.wait`, which
+    // waits for the test. Its call ends with the call it runs for: `b`
+    // drops the wait, which frees its slot.
+    let args = vec![Value::Bytes(to_b), Value::Text("inherited".into())];
+    let asked = call_within(a, "probe.ask", args, Duration::from_millis(300)).await;
+    assert!(
+        asked.is_err() || elements(asked.clone()).is_err(),
+        "{asked:?}"
+    );
+    park.until(|s| s.dropped.contains("inherited")).await;
+    assert_eq!(park.parked().len(), 0);
+    assert_eq!(b.mesh().in_flight.budget.used(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn shortening_ends_a_call_sooner_and_never_extends_it() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    let to_b = key_of(&workers, b.id());
+    // Sooner: the call the guest makes ends by its own bound, long before
+    // the one it runs for, and the guest hears `cancelled`.
+    let soon = Duration::from_millis(200).as_nanos() as u64;
+    let args = vec![
+        Value::Bytes(to_b.clone()),
+        Value::Text("sooner".into()),
+        Value::Int(soon as i64),
+    ];
+    let got = call(a, "probe.within", args).await;
+    assert_eq!(elements(got), Err("cancelled".to_string()));
+    park.until(|s| s.dropped.contains("sooner")).await;
+    // Never later: a bound of an hour does not outlive the call it runs
+    // for, which ends soon. `b` drops the wait when that call ends.
+    let hour = Duration::from_secs(3600).as_nanos() as u64;
+    let args = vec![
+        Value::Bytes(to_b),
+        Value::Text("later".into()),
+        Value::Int(hour as i64),
+    ];
+    let got = call_within(a, "probe.within", args, Duration::from_millis(300)).await;
+    assert!(got.is_err() || elements(got.clone()).is_err(), "{got:?}");
+    park.until(|s| s.dropped.contains("later")).await;
+    assert!(park.parked().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_running_call_is_dropped_when_its_deadline_passes() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    // The export parks on a guest future. Its caller's deadline passes:
+    // the host drops its task, the wait is dropped, and its slot and its
+    // share of the budget are free again.
+    let args = vec![Value::Text("parked".into())];
+    let got = call_within(a, "probe.wait", args, Duration::from_millis(200)).await;
+    assert_eq!(got.unwrap_err().kind, FailureKind::Timeout);
+    park.until(|s| s.dropped.contains("parked")).await;
+    let seen = park.seen.lock().unwrap();
+    assert_eq!(seen.dropped, BTreeSet::from(["parked".to_string()]));
+    drop(seen);
+    assert_eq!(a.mesh().in_flight.budget.used(), 0);
+}
+
+/// Starts a group of one, then a second worker whose `start` waits for
+/// the test, which lets it go once the group sees it. Its `start` then
+/// calls every worker of the group. Gives both workers' ids, and what the
+/// second noted.
+async fn start_one_that_calls(dir: &Path) -> (WorkerId, WorkerId, Vec<String>) {
+    let park = Arc::new(Park::default());
+    let host = host(&park);
+    let workers = group(&host, dir, 1).await;
+    let a = workers[0].clone();
+    park.starting.store(true, Ordering::SeqCst);
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    let root = dir.join("w1");
+    std::fs::create_dir_all(&root).unwrap();
+    let w = Wasm::new(host.clone(), &guest(), manifest, "calls", root).unwrap();
+    let b = Worker::builder("org.noxerve.test.calls")
+        .admit_any()
+        .wasm(w)
+        .join(a.addrs()[0].clone());
+    let started = tokio::spawn(async move { b.start().await });
+    park.until(|s| s.parked.contains_key("start")).await;
+    let mut events = a.events();
+    while a.peers().len() < 2 {
+        let _ = events.recv().await;
+    }
+    let b_id = park.parked()["start"];
+    park.release("start", "go");
+    let b = started.await.unwrap().unwrap();
+    assert_eq!(b.id(), b_id);
+    let notes = park.seen.lock().unwrap().notes.clone();
+    let notes = notes
+        .into_iter()
+        .filter(|(w, _)| *w == b_id)
+        .map(|(_, n)| n)
+        .collect();
+    drop((a, b));
+    (workers[0].id(), b_id, notes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn calls_made_from_start_run_in_place_and_on_other_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, notes) = start_one_that_calls(dir.path()).await;
+    // Each call states its bound. One ran on `b` itself, in place, and
+    // one on `a`.
+    let mut answers: Vec<&String> = notes.iter().filter(|n| n.starts_with("start:")).collect();
+    answers.sort();
+    let mut expected = vec![
+        format!("start:text:{a}:start"),
+        format!("start:text:{b}:start"),
+    ];
+    expected.sort();
+    assert_eq!(answers, expected.iter().collect::<Vec<_>>(), "{notes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_call_outside_any_call_without_a_bound_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, notes) = start_one_that_calls(dir.path()).await;
+    // `start` runs for no call, so a call it makes without a bound of its
+    // own is refused, naming the rule.
+    let unbounded: Vec<&String> = notes
+        .iter()
+        .filter(|n| n.starts_with("start-unbounded:"))
+        .collect();
+    assert_eq!(unbounded.len(), 1, "{notes:?}");
+    assert!(
+        unbounded[0].starts_with("start-unbounded:invalid:") && unbounded[0].contains("shorten"),
+        "{unbounded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_loop_of_adds_is_refused_past_the_budget() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    let budget = &a.mesh().in_flight.budget;
+    // `spray` runs on one share of the budget, and adds calls without
+    // waiting, each of which takes one more, and one more again if it
+    // starts in place meanwhile. The last share goes, and the next add is
+    // refused at once.
+    let got = elements(call(a, "probe.spray", vec![Value::Text("x".into())]).await).unwrap();
+    let [added, refused] = got.as_slice() else {
+        panic!("{got:?}");
+    };
+    let added: usize = added.strip_prefix("text:").unwrap().parse().unwrap();
+    assert_eq!(refused, "text:refused");
+    assert!(
+        (crate::budget::BUDGET / 2 - 1..crate::budget::BUDGET).contains(&added),
+        "{added}"
+    );
+    // A refusal comes only once every share is taken, and never later.
+    assert_eq!(budget.peak(), crate::budget::BUDGET);
+    assert!(budget.refusals() >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_gather_of_itself_ends_refused_and_stays_bounded() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    // Alone, the bomb's call to itself comes back in place: a cycle.
+    let workers = group(&host(&park), dir.path().join("one").as_path(), 1).await;
+    let got = elements(call(&workers[0], "probe.bomb", Vec::new()).await);
+    assert_eq!(got, Ok(texts(&["text:cycle"])));
+    // Two workers call each other's bomb, back and forth. The chain ends
+    // where a worker's budget runs out, and no worker holds more.
+    let park = Arc::new(Park::default());
+    let workers = group(&host(&park), dir.path().join("two").as_path(), 2).await;
+    let got = elements(call(&workers[0], "probe.bomb", Vec::new()).await).unwrap();
+    assert!(got.contains(&"text:cycle".to_string()), "{got:?}");
+    assert!(
+        got.iter()
+            .any(|k| k == "text:refused" || k == "text:unavailable"),
+        "{got:?}"
+    );
+    let mut refusals = 0;
+    for w in &workers {
+        let budget = &w.mesh().in_flight.budget;
+        assert!(budget.peak() <= crate::budget::BUDGET);
+        refusals += budget.refusals();
+    }
+    assert!(refusals >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_queued_call_ends_by_its_deadline() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    let mut waits = Vec::new();
+    for i in 0..tasks::TASK_SLOTS {
+        waits.push(start(a, "probe.wait", vec![Value::Text(format!("w{i}"))]));
+    }
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
+    // Every slot is taken: the next call waits in the queue, unstarted,
+    // and ends there by its deadline.
+    let args = vec![Value::Text("queued".into())];
+    let late = call_within(a, "probe.wait", args, Duration::from_millis(200)).await;
+    assert_eq!(late.unwrap_err().kind, FailureKind::Timeout);
+    let mut waiting = a.mesh().in_flight.waiting.subscribe();
+    waiting.wait_for(|&n| n == 0).await.unwrap();
+    assert!(!park.parked().contains_key("queued"));
+    park.release_all("ok");
+    for got in waits {
+        assert!(got.await.unwrap().is_ok());
+    }
+    assert!(!park.seen.lock().unwrap().dropped.contains("queued"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_refused_call_goes_to_another_worker_when_its_law_allows() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    let to_b = key_of(&workers, b.id());
+    // `b` is full: every slot runs a wait, and its queue is full too.
+    let full = tasks::TASK_SLOTS + tasks::WAITING;
+    let mut waits = Vec::new();
+    for i in 0..full {
+        waits.push(start(b, "probe.wait", vec![Value::Text(format!("b{i}"))]));
+    }
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
+    let mut waiting = b.mesh().in_flight.waiting.subscribe();
+    waiting.wait_for(|&n| n == tasks::WAITING).await.unwrap();
+    // `a.ask` calls `wait`, a read-only function, by the key of `b`: `b`
+    // refuses it before it starts, and NoXerve sends it to the next
+    // worker of the key's order, `a`, where it runs.
+    let args = vec![Value::Bytes(to_b), Value::Text("moved".into())];
+    let asked = start(a, "probe.ask", args);
+    park.until(|s| s.parked.contains_key("moved")).await;
+    assert_eq!(park.parked()["moved"], a.id());
+    assert!(b.mesh().in_flight.budget.refusals() >= 1);
+    park.release("moved", "here");
+    let got = elements(asked.await.unwrap()).unwrap();
+    assert_eq!(got, [format!("text:{}:here", a.id())]);
+    // `hold` is `once`, with no effect key: it goes to one worker and is
+    // never sent again, not even after a refusal. `b` refuses it, and the
+    // caller hears so.
+    let refusals = b.mesh().in_flight.budget.refusals();
+    let args = vec![
+        Value::Bytes(key_of(&workers, b.id())),
+        Value::Text("once".into()),
+    ];
+    let failed = elements(call(a, "probe.commit", args).await).unwrap_err();
+    assert!(failed.contains("refused"), "{failed}");
+    assert_eq!(b.mesh().in_flight.budget.refusals(), refusals + 1);
+    assert!(!park.parked().contains_key("once"));
+    let mut released = 0;
+    while released < full {
+        park.until(|s| s.parked.values().any(|(_, r)| r.is_some()))
+            .await;
+        released += park.release_all("ok");
+    }
+    for got in waits {
+        assert!(got.await.unwrap().is_ok());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_nested_call_inherits_the_deadline_and_caller_of_its_own_call() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = workers[0].clone();
+    let here = key_of(&workers, a.id());
+    // Two calls run at once in the one instance, for two callers, with
+    // two deadlines. Each makes a call in place, which waits for the test.
+    let run = |who: &'static str, within: Duration| {
+        let (a, here) = (a.clone(), here.clone());
+        tokio::spawn(async move {
+            let args = vec![Value::Bytes(here), Value::Text(who.into())];
+            call_as(&a, Some(caller(who)), "probe.relayed", args, within).await
+        })
+    };
+    let ada = run("ada", Duration::from_secs(60));
+    let bob = run("bob", Duration::from_secs(2));
+    park.until(|s| s.parked.contains_key("ada")).await;
+    // Bob's call ends by its deadline, and so does the call it made: its
+    // wait is dropped, while ada's waits on.
+    assert!(bob.await.unwrap().is_err());
+    park.until(|s| s.dropped.contains("bob")).await;
+    assert!(park.parked().contains_key("ada"));
+    park.release("ada", "go");
+    let got = elements(ada.await.unwrap()).unwrap();
+    assert_eq!(got, ["text:ada"]);
 }

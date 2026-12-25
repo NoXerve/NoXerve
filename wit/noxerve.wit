@@ -73,6 +73,19 @@ interface types {
         timeout,
         /// The remote side returned an application error.
         remote(string),
+        /// The call was cancelled: the deadline of the call it runs for
+        /// passed, or its caller dropped it. Calls through level 2's
+        /// `call` end this way, never with `timeout`.
+        cancelled,
+        /// The callee's worker refused to start the call: it is at its
+        /// limit, for example. The call never started. The text says why.
+        refused(string),
+        /// The call would come back to a function still waiting on its
+        /// chain: the chain's functions, the first one called first.
+        cycle(list<string>),
+        /// A write carried a stale fencing token: the newer one. Reserved
+        /// for fenced state.
+        fenced(u64),
     }
 
     /// An untyped function handle: a NoxDataType callable. Typed handles are
@@ -191,123 +204,6 @@ interface peer {
     /// mode to other services, carry the same caller: a service acts as
     /// the caller, never as itself.
     caller: func() -> option<caller-info>;
-}
-
-/// NoxDataType values without CBOR. WIT has no recursive types, so a value
-/// is a flat list of elements in preorder: a `%list(n)` element is
-/// followed by its n items, and a `%map(n)` element by n pairs of a `text`
-/// key and a value.
-/// A value is at most 256 levels deep, and a map names each key once.
-@unstable(feature = calls)
-interface values {
-    @unstable(feature = calls)
-    use types.{callable};
-
-    /// One element of a value.
-    @unstable(feature = calls)
-    variant element {
-        null,
-        boolean(bool),
-        int(s64),
-        float(f64),
-        text(string),
-        bytes(list<u8>),
-        /// A list of the next n values.
-        %list(u32),
-        /// A map of the next n pairs of a `text` key and a value.
-        %map(u32),
-        /// An index into the value's `callables`.
-        callable(u32),
-    }
-
-    /// A value: its elements, and the callables its `callable` elements
-    /// refer to, which go with it.
-    @unstable(feature = calls)
-    record value {
-        elements: list<element>,
-        callables: list<callable>,
-    }
-}
-
-/// Calls to this service's own functions, from an async export. `function`
-/// is `interface.function`, and `args` is a list value with one item per
-/// parameter. No argument names a worker, sets a deadline or counts
-/// attempts:
-///
-/// - A call ends by the deadline of the call that makes it: the incoming
-///   call, callable invocation or hook this task runs for. A call made
-///   outside one, in `lifecycle`, has the host's own deadline.
-/// - NoXerve sends a call again, to another worker, only as the callee's
-///   declared law allows: a `read-only` or `idempotent` function, or a
-///   `once` function with an effect key, goes to three workers at most,
-///   and the first answer counts. Any other `once` goes to one.
-/// - NoXerve chooses the worker: by the key's placement, or by load.
-/// - Dropping a call stops it: its answer is no longer waited for.
-@unstable(feature = calls)
-interface call {
-    @unstable(feature = calls)
-    use values.{value};
-
-    /// Why a call failed. `types.error` stays for the functions of the
-    /// other interfaces, which cannot change within this package version.
-    /// No case is a timeout: a call ends by the deadline of the call that
-    /// makes it, and then it is `cancelled`.
-    @unstable(feature = calls)
-    variant failure {
-        /// The function, service or state does not exist.
-        not-found(string),
-        /// No worker could answer, after the repetitions the callee's law
-        /// allows. For a `once` function the text says whether it may
-        /// have run.
-        unavailable(string),
-        /// The manifest does not grant this.
-        denied(string),
-        /// The arguments do not match the callee's declared types.
-        invalid(string),
-        /// The callee's own error, as text.
-        remote(string),
-        /// The call was cancelled: the deadline of the call it runs for
-        /// passed, or its caller dropped it.
-        cancelled,
-        /// The callee's worker refused to start the call: it is at its
-        /// limit, for example. The text says why.
-        refused(string),
-        /// The call came back along this path of functions. Reserved: the
-        /// path check comes with the calls state machine in the core.
-        cycle(list<string>),
-        /// A write carried a stale fencing token; the newer one. Reserved
-        /// for fenced state.
-        fenced(u64),
-    }
-
-    /// Where a call goes. NoXerve chooses the worker.
-    @unstable(feature = calls)
-    variant route {
-        /// Any worker of the group, by load.
-        any,
-        /// The worker responsible for the key, by placement.
-        key(list<u8>),
-    }
-
-    /// Calls `function`, and gives its result.
-    @unstable(feature = calls)
-    call: async func(route: route, function: string, args: value) -> result<value, failure>;
-
-    /// Calls whose answers come back in the order they end. A call goes
-    /// out when it is added. Dropping the gather stops the calls in it
-    /// that have not answered.
-    @unstable(feature = calls)
-    resource gather {
-        constructor();
-        /// Adds a call, and gives the tag its answer carries: 0, 1, 2, ...
-        /// in the order calls are added.
-        add: func(route: route, function: string, args: value) -> u32;
-        /// Adds a call of `function` on every worker of the group, each
-        /// once, and gives the tag that all its answers carry.
-        add-all: func(function: string, args: value) -> u32;
-        /// The next answer, or `none` once every call added has answered.
-        next: async func() -> option<tuple<u32, result<value, failure>>>;
-    }
 }
 
 /// Replicated state declared in the manifest under `[state.<name>]`. The
@@ -687,10 +583,6 @@ world service-worker {
     import state;
     import hold;
     import log;
-    @unstable(feature = calls)
-    import values;
-    @unstable(feature = calls)
-    import call;
     export lifecycle;
     export callables;
 }

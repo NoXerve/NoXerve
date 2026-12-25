@@ -9,7 +9,7 @@ use noxerve_placement::WorkerId;
 use wasmtime::component::Resource;
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
-use super::bindings::noxerve::platform::{group, log, peer, state, types};
+use super::bindings::platform::{group, log, peer, state, types};
 use super::{NO_OTHER_WORKER, OWN_CALLABLE, StoreRef, WitError, WitPayload, WorkerState};
 use crate::callables::{CallableRef, Handle, Route};
 use crate::machines::calls::TRIES;

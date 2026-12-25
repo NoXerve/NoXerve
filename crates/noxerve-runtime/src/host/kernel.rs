@@ -34,7 +34,7 @@ use noxerve_datatype::Value;
 use noxerve_pkg::Law;
 use noxerve_pkg::describe::{Description, Ty, TypeKind};
 
-use super::bindings::noxerve::platform::dynamic;
+use super::bindings::platform::dynamic;
 use super::guest::arguments;
 use super::{SESSION, WitError, WitPayload, WorkerState};
 use crate::callables::Handle;

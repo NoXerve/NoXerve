@@ -10,7 +10,7 @@ use wasmtime::component::{
     Type, TypedFunc, Val,
 };
 
-use super::tasks::Context;
+use super::tasks::{Context, Lent};
 use super::{CallError, HostError, Hosted, Reply, SESSION, WitPayload, WorkerState, short_name};
 use crate::callables::Handle;
 use crate::effects::EffectKey;
@@ -19,8 +19,9 @@ use crate::effects::EffectKey;
 /// callables.
 pub(super) const CALLABLES: &str = "noxerve:platform/callables@0.1.0";
 
-/// What finds the worker's exports: its instance, and the interfaces its
-/// manifest declares. The tasks of the worker's store share it.
+/// What finds the worker's exports, which are its instance and the
+/// interfaces its manifest declares. The tasks of the worker's store
+/// share it.
 #[derive(Clone, Copy)]
 pub(super) struct Exports<'a> {
     pub(super) instance: Instance,
@@ -219,7 +220,7 @@ impl Hosted {
     /// holds no reference to one of this worker's callables, the worker's
     /// `callables.drop` frees it.
     ///
-    /// The runtime library counts the handles it holds: those it took from the
+    /// NoXerve counts the handles it holds, which are those it took from the
     /// worker, those in export tables of its connections, and those it gave
     /// the worker back. Handles the worker made itself and kept are not
     /// counted.
@@ -261,10 +262,12 @@ struct Staged {
     func: Func,
     params: Vec<Val>,
     /// The callables offered with the arguments that the guest does not
-    /// take: they come back after the call.
+    /// take, which come back after the call.
     unused: Vec<ResourceAny>,
     /// One slot per result.
     results: Vec<Val>,
+    /// The numbers of the sessions the call borrows.
+    lent: Vec<u64>,
 }
 
 /// The results of a call, converted.
@@ -272,7 +275,7 @@ struct Lifted {
     value: Value,
     /// Why a result could not be converted, if one could not.
     failed: Option<String>,
-    /// Handles in the results that nobody can hold: dropped.
+    /// Handles in the results that nobody can hold, which are dropped.
     others: Vec<ResourceAny>,
     /// The callables in the results, in order.
     taken: Vec<ResourceAny>,
@@ -303,7 +306,11 @@ impl Exports<'_> {
             params,
             unused,
             mut results,
+            lent,
         } = acc.with(|mut a| self.stage(&mut a, function, &args, handles, sessions))?;
+        // The sessions the call borrows stay until it ends, or its task is
+        // dropped, even if their connection closes meanwhile.
+        let _lent = sessions.map(|c| acc.with(|mut a| Lent::new(&a.get().lends, c, &lent)));
         let inputs: &[Val] = &params;
         let outputs: &mut [Val] = &mut results;
         let started = acc.with(move |mut a| -> Result<_, HostError> {
@@ -379,6 +386,7 @@ impl Exports<'_> {
             offered.push(Some(ResourceAny::try_from_resource(r, &mut store)?));
         }
         let mut moved_sessions: Vec<u64> = Vec::new();
+        let mut lent_sessions: Vec<u64> = Vec::new();
         let table = sessions.and_then(|c| store.data().sessions.get(&c));
         let converted = ty
             .params()
@@ -414,6 +422,8 @@ impl Exports<'_> {
                                 .ok_or_else(|| format!("no {s} on this connection"))?;
                             if owned {
                                 moved_sessions.push(n);
+                            } else {
+                                lent_sessions.push(n);
                             }
                             Ok(Val::Resource(any))
                         }
@@ -448,6 +458,7 @@ impl Exports<'_> {
             params,
             unused,
             results,
+            lent: lent_sessions,
         })
     }
 
@@ -505,7 +516,8 @@ impl Exports<'_> {
         Ok(self.instance.get_typed_func::<P, R>(&mut store, index)?)
     }
 
-    /// The exported function `function` names: see [`Hosted::call`].
+    /// The exported function that `function` names, as [`Hosted::call`]
+    /// reads it.
     pub(super) fn func(
         self,
         mut store: impl AsContextMut,
@@ -610,8 +622,8 @@ fn forget_offered(mut store: impl AsContextMut<Data = WorkerState>, unused: Vec<
     }
 }
 
-/// Reads a callable handle that a call returned: the runtime library holds
-/// it from now on.
+/// Reads a callable handle that a call returned. NoXerve holds it from
+/// now on.
 fn take_callable(
     mut store: impl AsContextMut<Data = WorkerState>,
     value: Val,

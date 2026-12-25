@@ -1,5 +1,5 @@
 //! Invoking callables, on this worker and on others (protocol.md, section
-//! 9.4).
+//! 9.4), and giving calls to this worker's own functions.
 
 use super::*;
 
@@ -10,6 +10,33 @@ use super::*;
 const INVOKE: &str = "callables.invoke";
 
 impl Mesh {
+    /// Gives a call to this worker's functions, and waits for its answer.
+    pub(super) async fn send_job(
+        &self,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        from: Origin,
+        deadline: Deadline,
+    ) -> Answer {
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job::Call {
+                function,
+                args,
+                handles,
+                sessions: from.sessions,
+                local: from.local,
+                caller: from.caller,
+                pedigree: from.pedigree,
+                deadline,
+                path: crate::host::in_place_path(),
+                reply,
+            })
+            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
+        wait(&self.driver, answer, deadline).await
+    }
+
     /// Invokes a callable held by this worker, wherever it lives, for the
     /// call `parent` if there is one, or the call this task runs: what the
     /// callable does belongs to that call's tree.
