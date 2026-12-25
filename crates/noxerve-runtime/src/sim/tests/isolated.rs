@@ -37,8 +37,9 @@ fn a_worker_cut_off_from_every_other_shuts_down() {
                     }
                 }
             };
-            // The links drop as the adds begin. That every add has ended
-            // since says that the links opened again.
+            // The links drop as the adds begin. Each add ends, done or
+            // failed on its deadline, before one worker is cut off, as the
+            // counter test's do before its crash.
             let severs = w.draw(2) == 1;
             let sever = async {
                 if severs {

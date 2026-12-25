@@ -359,7 +359,14 @@ impl Lending {
             drop(ending);
             let _ = done.send(result);
         });
-        let result = answer.await.unwrap_or(Err(HoldError::Stopped));
+        // The task ends without an answer only when the executor stops, and
+        // then the release may not have begun.
+        let Ok(result) = answer.await else {
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                "the worker stopped, and the release may not have begun",
+            ));
+        };
         match result {
             Ok(()) => Ok(LocalHoldAnswer::Done),
             // Lost already; the client is no longer the holder.
