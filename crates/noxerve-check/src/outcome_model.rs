@@ -910,39 +910,56 @@ impl OutcomeModel {
         self.settle_all(w);
     }
 
-    /// Whether member `m` serves the key on its first set at epoch `e`.
+    /// First design: whether member `m` serves the key on its first set at
+    /// epoch `e`.
     fn serves(&self, w: &World, m: u8, e: usize) -> bool {
         let node = &w.members[m as usize];
-        if node.lost.is_some() {
-            return false;
+        if let Some(j) = node.pin {
+            return j as usize == e;
         }
-        if !self.outcomes() {
-            if let Some(j) = node.pin {
-                return j as usize == e;
-            }
-            return node.epoch as usize == e
-                && (e == 0 || self.place(e - 1) & bit(m) != 0 || w.complete as usize >= e);
-        }
-        if let Some(j) = node.known.iter().position(|k| *k == Some(Outcome::Used)) {
-            return j == e;
-        }
-        if node.accepted[e].is_some_and(|(_, o)| o == Outcome::Used)
-            && node.known[e] != Some(Outcome::Void)
-        {
-            return true;
-        }
-        node.epoch as usize == e && Self::void_before(node, e)
+        node.epoch as usize == e
+            && (e == 0 || self.place(e - 1) & bit(m) != 0 || w.complete as usize >= e)
     }
 
-    /// Whether a write quorum of one of the key's first sets serves it.
+    /// Whether the key can be used. Under the first design: a write quorum
+    /// of one of its first sets serves it. Under the outcome rules: a write
+    /// quorum of the latest first set knows the key is `used` on a set of
+    /// which a write quorum is up with its state, or knows it is `void` at
+    /// every epoch before and takes a first use.
     fn usable(&self, w: &World) -> bool {
-        (0..=w.certified as usize).any(|e| {
-            let s = self.place(e);
-            let serving = members(s)
-                .filter(|&m| w.members[m as usize].alive && self.serves(w, m, e))
+        let up = |m: &u8| w.members[*m as usize].alive && w.members[*m as usize].lost.is_none();
+        if !self.outcomes() {
+            return (0..=w.certified as usize).any(|e| {
+                let s = self.place(e);
+                let serving = members(s)
+                    .filter(|m| up(m) && self.serves(w, *m, e))
+                    .count();
+                (serving as u32) >= write_quorum(s)
+            });
+        }
+        let c = w.certified as usize;
+        let s = self.place(c);
+        let quorum = |n: usize, set: Set| (n as u32) >= write_quorum(set);
+        let used = (0..=c).any(|j| {
+            let knowing = members(s)
+                .filter(|m| {
+                    let n = &w.members[*m as usize];
+                    up(m)
+                        && (n.known[j] == Some(Outcome::Used)
+                            || (n.accepted[j].is_some_and(|(_, o)| o == Outcome::Used)
+                                && n.known[j] != Some(Outcome::Void)))
+                })
                 .count();
-            (serving as u32) >= write_quorum(s)
-        })
+            let set = self.place(j);
+            quorum(knowing, s) && quorum(members(set).filter(up).count(), set)
+        });
+        let void = members(s)
+            .filter(|m| {
+                let n = &w.members[*m as usize];
+                up(m) && n.epoch as usize == c && Self::void_before(n, c)
+            })
+            .count();
+        used || quorum(void, s)
     }
 
     /// A one-line description of a state, for counterexamples.
