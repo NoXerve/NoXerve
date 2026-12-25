@@ -30,7 +30,7 @@ async fn a_call_ends_by_the_deadline_of_the_call_it_runs_for() {
     hold(&workers, false);
     // `a` hears its deadline pass, or the failure of the call it made,
     // whichever ends first.
-    ended_by_deadline(asking.await.unwrap(), "Cancelled");
+    ended_by_deadline(asking.await.unwrap(), "Failure::Cancelled");
     park.until(|s| s.dropped.contains("inherited")).await;
     // A callee that answers `timeout` is not tried again: the deadline it
     // passed is that of every attempt.
@@ -224,7 +224,7 @@ async fn a_nested_call_inherits_the_deadline_and_caller_of_its_own_call() {
     // Either way the call that bob's call made ended by bob's deadline,
     // which it inherited: it states none of its own. Ada's answer below
     // shows that each nested call sees its own call's caller.
-    ended_by_deadline(bob.await.unwrap(), "Cancelled");
+    ended_by_deadline(bob.await.unwrap(), "Failure::Cancelled");
     park.until(|s| s.dropped.contains("bob")).await;
     assert!(park.parked().contains_key("ada"));
     park.release("ada", "go");
