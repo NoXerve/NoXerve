@@ -34,6 +34,10 @@
 //!   One round with every fault order is `straddle`; a resolver that is
 //!   refused retries above the promise it was shown, which is plain
 //!   Paxos.
+//!
+//!   `rivals` fills its cap almost to the end (762 million of 800 million
+//!   states). A change that grows it past the cap comes with a reduction
+//!   that brings it back under, not with a larger cap.
 //! - **Faults** touch round messages only. Pushes and first uses are not
 //!   lost or handled twice: a link that opens again sends them again
 //!   (rule 13), and each is handled the same way twice.
