@@ -65,7 +65,9 @@
 //!   and the client asks again there. A client ends once a write quorum
 //!   of the first set it asks voted one value under one ballot, or one
 //!   member answers with the decision. A member that cannot answer yet
-//!   holds the request.
+//!   holds the request. A member handles a request the same way whether
+//!   its client still asks at that epoch or went on: the client takes only
+//!   the answers at the epoch it asks.
 //! - **Faults.** Workers in [`DecreeModel::mortal`] may die for good, and
 //!   then any message they sent may be lost. Workers in
 //!   [`DecreeModel::amnesiac`] may start again without their state.
@@ -92,8 +94,12 @@
 //!   values clients learned and decisions stored;
 //! - always: once nothing but a fault is left to do, every certified
 //!   change is complete, whatever is up;
-//! - always: null changes are at most the comebacks, also where a worker
-//!   flaps ([`DecreeModel::flaps`]);
+//! - always: every null change is certified on a comeback, since the
+//!   decree before, of a lifetime of the region that decree lacks, also
+//!   where a worker flaps ([`DecreeModel::flaps`]). That bounds null
+//!   changes by the comebacks, as each decree uses up the comebacks
+//!   before it; at most one null change fits in three epochs, so the
+//!   bound itself is argued, not searched;
 //! - always, if [`DecreeModel::live`] and every first set has a write
 //!   quorum up with its state: once nothing but a fault is left to do,
 //!   every client that started has ended, unless the search's budget of
@@ -154,10 +160,13 @@
 //!   dropping it at once is the case in which a reader that breaks them
 //!   misses it.
 //! - **A message whose delivery would change nothing is dropped.** A
-//!   first use whose client no longer asks at its epoch, a decision its
-//!   receiver stores already, and anything but a push to a worker that
-//!   lost its state: each is handled as nothing, so a state with it in
-//!   flight and one without it have the same runs.
+//!   decision its receiver stores already, and anything but a push to a
+//!   worker that lost its state: each is handled as nothing, so a state
+//!   with it in flight and one without it have the same runs. A first
+//!   use whose client went on to a later epoch is not dropped: its
+//!   member cannot know that, and votes for it as for any other. A held
+//!   one is dropped once its member can vote for it no more: it knows the
+//!   decision, a later epoch, or voted at that epoch.
 //! - **One form per state.** Held first uses, open rounds, votes cast and
 //!   replies are kept sorted: their order means nothing. A worker that
 //!   died keeps only what is read of it: its reports, and the lifetimes
@@ -393,7 +402,7 @@ struct Member {
     /// The epochs whose first ballot it computed as settled.
     settled: Set,
     /// The clients whose first use it holds.
-    held: Vec<u8>,
+    held: Vec<(u8, u8)>,
 }
 
 impl Member {
@@ -436,6 +445,7 @@ struct Round {
 /// A law a step broke.
 const UNSAFE: u8 = 1;
 const UNLIKE: u8 = 2;
+const GROUNDLESS: u8 = 4;
 
 /// A state of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -473,9 +483,6 @@ pub struct World {
     used: bool,
     /// The lifetimes that came back since the latest decree.
     back: Set,
-    /// The comebacks so far, and the null changes certified.
-    comebacks: u8,
-    nulls: u8,
     /// The declarations left of lifetimes that came back: a worker that
     /// flaps.
     flaps: u8,
@@ -723,9 +730,7 @@ impl DecreeModel {
         w.net.retain(|(_, e)| {
             let n = &members[e.to as usize];
             match e.msg {
-                Msg::First(i, k) => {
-                    !n.lost && matches!(clients[i as usize], Client::Running(x, _) if x == k)
-                }
+                Msg::First(..) => !n.lost,
                 Msg::Know(v) => !n.lost && n.decision != Some(v),
                 Msg::Resolve(..) | Msg::Settle(..) => !n.lost || lost_answers,
                 Msg::Push(..) => true,
@@ -733,8 +738,11 @@ impl DecreeModel {
         });
         for n in w.members.iter_mut() {
             if n.alive {
-                n.held
-                    .retain(|&i| matches!(w.clients[i as usize], Client::Running(..)));
+                let (votes, decision, epoch) = (n.votes, n.decision, n.epoch);
+                n.held.retain(|&(i, e)| {
+                    matches!(w.clients[i as usize], Client::Running(x, _) if x == e)
+                        || (decision.is_none() && epoch <= e && votes[e as usize].is_none())
+                });
                 n.held.sort_unstable();
                 n.held.dedup();
                 if !n.lost {

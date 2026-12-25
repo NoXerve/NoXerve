@@ -258,46 +258,41 @@ impl DecreeModel {
     }
 
     /// Member `m` handles a first use at `e` of client `i`: it answers,
-    /// or holds it.
+    /// or holds it. It cannot know whether the client went on to a later
+    /// epoch, so it handles the request the same way, votes included; only
+    /// the client, which no longer asks at `e`, takes no answer.
     pub(super) fn handle_first(&self, w: &mut World, m: u8, i: u8, e: u8) {
-        if !matches!(w.clients[i as usize], Client::Running(x, _) if x == e) {
-            return;
-        }
         if w.members[m as usize].epoch < e {
             self.learn(w, m, e);
         }
         self.hear_to(w, m, e);
         if self.offer(w, m, i, e) {
-            w.members[m as usize].held.push(i);
+            w.members[m as usize].held.push((i, e));
         }
     }
 
     /// Member `m` answers client `i`'s first use at `e` if it can, and
     /// tells whether it holds it on: unanswered, or answered with a vote
-    /// only, so that it tells the decision once it learns it (rule 9).
+    /// only while the client still asks at `e`, so that it tells the
+    /// decision once it learns it (rule 9).
     fn offer(&self, w: &mut World, m: u8, i: u8, e: u8) -> bool {
-        match self.first_use(w, m, e) {
-            Some(a @ Answer::Voted(..)) => {
-                self.answer(w, i, m, a);
-                true
-            }
-            Some(a) => {
-                self.answer(w, i, m, a);
-                false
-            }
-            None => true,
+        let asks = matches!(w.clients[i as usize], Client::Running(x, _) if x == e);
+        let Some(a) = self.first_use(w, m, e) else {
+            return true;
+        };
+        let voted = matches!(a, Answer::Voted(..));
+        if asks {
+            self.answer(w, i, m, a);
         }
+        asks && voted
     }
 
     /// Member `m` answers the first uses it holds that it can answer now.
     pub(super) fn settle_held(&self, w: &mut World, m: u8) {
         let held = std::mem::take(&mut w.members[m as usize].held);
-        for i in held {
-            let Client::Running(e, _) = w.clients[i as usize] else {
-                continue;
-            };
+        for (i, e) in held {
             if self.offer(w, m, i, e) {
-                w.members[m as usize].held.push(i);
+                w.members[m as usize].held.push((i, e));
             }
         }
     }
