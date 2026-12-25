@@ -7,9 +7,8 @@
 //! rules. Each bug planted in the current rules is found too.
 //!
 //! Every check stops at `NOXERVE_MODEL_STATES` states and fails if it
-//! did not finish by then. The tests of ci.yml find the executions and the
-//! plants; the protocol checks also run the full checks that the current
-//! rules hold, and the two concurrent rounds with their fault budget.
+//! did not finish by then, naming the states it searched. They take
+//! minutes and gigabytes, so only the protocol checks run them.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -177,6 +176,7 @@ fn two_rounds_across_the_completion_break_the_second_design() {
 /// The first design: a set that shrinks lets old members take a second
 /// first use.
 #[test]
+#[ignore = "run by the protocol checks"]
 fn a_shrinking_set_breaks_the_first_design() {
     finds(
         "shrinking",
@@ -188,6 +188,7 @@ fn a_shrinking_set_breaks_the_first_design() {
 /// The first design: a member that entered a set unresolved counts as
 /// resolved at the next epoch.
 #[test]
+#[ignore = "run by the protocol checks"]
 fn a_lazy_entry_breaks_the_first_design() {
     finds(
         "lazy entry",
@@ -198,6 +199,7 @@ fn a_lazy_entry_breaks_the_first_design() {
 
 /// The first design: a stray met by a freeze leaves the key stuck.
 #[test]
+#[ignore = "run by the protocol checks"]
 fn a_stray_breaks_the_first_design() {
     finds("stray", OutcomeModel::stray(Rules::Exempting), USABLE);
 }
@@ -205,6 +207,7 @@ fn a_stray_breaks_the_first_design() {
 /// The second design: a resolution that straddles the completion settles
 /// `used` after members took `void`.
 #[test]
+#[ignore = "run by the protocol checks"]
 fn a_straddling_resolution_breaks_the_second_design() {
     finds("straddle", OutcomeModel::straddle(Rules::Shortcut), ONE_SET);
 }
@@ -212,18 +215,21 @@ fn a_straddling_resolution_breaks_the_second_design() {
 /// The second design: pruned stems let newcomers take `void` for a key
 /// that the completion left undecided.
 #[test]
+#[ignore = "run by the protocol checks"]
 fn pruned_stems_break_the_second_design() {
     finds("pruned", OutcomeModel::pruned(Rules::Shortcut), ONE_SET);
 }
 
 /// The second design: a member that lost its state answers a resolution.
 #[test]
+#[ignore = "run by the protocol checks"]
 fn a_lost_state_answering_breaks_the_second_design() {
     finds("amnesia", OutcomeModel::amnesia(Rules::Shortcut), ONE_SET);
 }
 
 /// Each bug planted in the current rules is found.
 #[test]
+#[ignore = "run by the protocol checks"]
 fn every_planted_bug_is_found() {
     let plants = [
         (
