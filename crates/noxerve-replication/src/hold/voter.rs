@@ -123,7 +123,10 @@ impl HoldVoter {
         let held = (self.durable.holder)
             .filter(|h| h.worker == member)
             .map(|h| h.incarnation);
-        held.into_iter().chain(self.waiting.rounds_of(member)).max()
+        let latest = |a: Incarnation, b: Incarnation| if crate::starts_after(b, a) { b } else { a };
+        held.into_iter()
+            .chain(self.waiting.rounds_of(member))
+            .reduce(latest)
     }
 
     /// Whether this voter takes lifetime `incarnation` of `member` for

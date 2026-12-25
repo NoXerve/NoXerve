@@ -372,6 +372,36 @@ PLANTS = {
             f"        if by_start == Some(false) && !{on('an-old-start-wins')} {{\n",
         )
     ],
+    # The member list orders entries by incarnation first, as the view did
+    # before: a death of an old start at a higher incarnation ends the next.
+    "list-incarnation-first": [
+        (
+            MEMBERSHIP + "list.rs",
+            "        let key = |e: &Self| (e.start(), e.incarnation, e.state, e.is_forgotten());\n",
+            "        let key = |e: &Self| {\n"
+            f"            let start = if {on('list-incarnation-first')} {{ 0 }} else {{ e.start() }};\n"
+            "            (start, e.incarnation, e.state, e.is_forgotten())\n"
+            "        };\n",
+        )
+    ],
+    # A grave forgets the member's record at its incarnation, whatever start
+    # it is of: the grave of an earlier start forgets a later one too soon.
+    "grave-of-any-start": [
+        (
+            MEMBERSHIP + "verdict.rs",
+            "r.incarnation == incarnation && start_of(&r.meta) == start\n",
+            f"r.incarnation == incarnation && ({on('grave-of-any-start')} || start_of(&r.meta) == start)\n",
+        )
+    ],
+    # A suspicion of a later start is taken on the record of the earlier
+    # one: by its incarnation, and naming the earlier start.
+    "suspects-the-earlier-start": [
+        (
+            MEMBERSHIP + "verdict.rs",
+            "            if by_start == Some(true) && old_status.in_view() {\n",
+            f"            if by_start == Some(true) && old_status.in_view() && !{on('suspects-the-earlier-start')} {{\n",
+        )
+    ],
     # A verdict on one lifetime of a member reaches all of its lifetimes.
     "dead-by-worker": [
         (

@@ -42,7 +42,9 @@ impl Membership {
         }
         if !status.in_view() {
             self.alone.remove(&id);
-            self.graves.push_back((self.progress, id, incarnation));
+            let start = start_of(&self.members[&id].meta);
+            self.graves
+                .push_back((self.progress, id, incarnation, start));
         }
         match status {
             Status::Dead if was_in => {
@@ -473,7 +475,9 @@ impl Membership {
                 }
                 Status::Dead | Status::Left => {
                     // Remember the verdict, so older gossip cannot add it.
-                    self.graves.push_back((self.progress, u.id, u.incarnation));
+                    let start = start_of(&u.meta);
+                    self.graves
+                        .push_back((self.progress, u.id, u.incarnation, start));
                     if u.status == Status::Left {
                         self.lost.remove(&u.id);
                     }
@@ -504,6 +508,17 @@ impl Membership {
             *at = (*at).max(end);
         }
         if u.status == Status::Suspect {
+            // A suspicion of a later start is one of the start it names: the
+            // record held, of an earlier start and in the view, takes that
+            // start's address and metadata and its incarnation, alive, and
+            // the suspicion is then on it, and names it.
+            if by_start == Some(true) && old_status.in_view() {
+                let r = self.members.get_mut(&u.id).expect("known member");
+                r.addr.clone_from(&u.addr);
+                r.meta.clone_from(&u.meta);
+                self.set_status(u.id, u.incarnation, Status::Alive);
+                self.out.events.push(Event::Updated(u.id));
+            }
             if self.accuse(u.id, u.incarnation, u.accuser) {
                 self.rumors.push(u, Class::Failure);
             } else {
@@ -661,16 +676,17 @@ impl Membership {
         let members = &self.members;
         self.renewed
             .retain(|id, i| members.get(id).is_some_and(|r| r.incarnation == *i));
-        while let Some(&(at, id, incarnation)) = self.graves.front() {
+        while let Some(&(at, id, incarnation, start)) = self.graves.front() {
             if self.progress < at + self.config.tombstone_heartbeats {
                 break;
             }
             self.graves.pop_front();
-            if self
-                .members
-                .get(&id)
-                .is_some_and(|r| !r.status.in_view() && r.incarnation == incarnation)
-            {
+            // The grave of an earlier start, at the same incarnation, does
+            // not forget the record of a later one before its own time.
+            let buried = |r: &Record| {
+                !r.status.in_view() && r.incarnation == incarnation && start_of(&r.meta) == start
+            };
+            if self.members.get(&id).is_some_and(buried) {
                 self.members.remove(&id);
                 self.rumors.remove(id);
             }

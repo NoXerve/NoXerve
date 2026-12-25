@@ -321,6 +321,38 @@ fn a_record_of_a_later_start_wins_whatever_its_incarnation() {
     assert_eq!(out.events, vec![Event::Joined(2, Some(30))]);
 }
 
+/// A suspicion of a later start than the record held is one of that start:
+/// the record takes its address and metadata, and the suspicion and its
+/// event name the later start, at whatever incarnation, also over a
+/// suspicion of the earlier start.
+#[test]
+fn a_suspicion_of_a_later_start_names_that_start() {
+    let mut m = new(1);
+    m.join([]);
+    m.receive(2, gossip(0, vec![of_start(alive(2, 4), "10")]));
+    let next = Update {
+        addr: "test://2/next".into(),
+        ..with(of_start(alive(2, 1), "20"), Status::Suspect)
+    };
+    let out = m.receive(3, gossip(0, vec![next]));
+    assert_eq!(
+        out.events,
+        vec![Event::Updated(2), Event::Suspected(2, Some(20))]
+    );
+    let held = m.member(2).expect("held");
+    assert_eq!((held.status, held.incarnation), (Status::Suspect, 1));
+    assert_eq!(
+        (held.addr, start_of(held.meta)),
+        ("test://2/next", Some(20))
+    );
+    let after = with(of_start(alive(2, 0), "30"), Status::Suspect);
+    let out = m.receive(3, gossip(0, vec![after]));
+    assert_eq!(
+        out.events,
+        vec![Event::Updated(2), Event::Suspected(2, Some(30))]
+    );
+}
+
 #[test]
 fn a_suspicion_about_me_is_refuted() {
     let mut m = with_members([2]);
@@ -884,5 +916,39 @@ fn tombstones_expire_after_the_others_progress() {
         m.receive(3, gossip(beat, vec![]));
     }
     m.tick();
+    assert_eq!(m.status(2), None);
+}
+
+/// One incarnation may be buried in two starts. The grave of the earlier
+/// start, once its time is up, does not forget the tombstone of the later
+/// one, which is forgotten only at its own time: until then no gossip of
+/// the later start's life brings it back.
+#[test]
+fn an_earlier_grave_does_not_forget_a_later_starts_tombstone() {
+    let mut m = with_members([3, 4]);
+    let wait = m.config().tombstone_heartbeats;
+    let beats = |m: &mut Membership, from: u64, to: u64| {
+        for beat in from..=to {
+            m.receive(3, gossip(beat, vec![]));
+        }
+        m.tick();
+    };
+    m.receive(
+        3,
+        gossip(0, vec![with(of_start(alive(2, 3), "10"), Status::Dead)]),
+    );
+    beats(&mut m, 1, wait / 2);
+    m.receive(2, gossip(0, vec![of_start(alive(2, 3), "20")]));
+    assert_eq!(m.status(2), Some(Status::Alive));
+    m.receive(
+        3,
+        gossip(0, vec![with(of_start(alive(2, 3), "20"), Status::Dead)]),
+    );
+    beats(&mut m, wait / 2 + 1, wait + 1);
+    let held = m.member(2).expect("the later start's tombstone");
+    assert_eq!((held.status, start_of(held.meta)), (Status::Dead, Some(20)));
+    m.receive(4, gossip(0, vec![of_start(alive(2, 3), "20")]));
+    assert_eq!(m.status(2), Some(Status::Dead));
+    beats(&mut m, wait + 2, wait + wait / 2 + 1);
     assert_eq!(m.status(2), None);
 }

@@ -107,8 +107,11 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes.
-const MISSED_GRANT: &[u64] = &[24, 69, 202, 310];
+/// protocol as it is passes. A voter refuses the confirm of a lifetime it
+/// takes for dead with `dead`, as it refuses its grant: on seeds where the
+/// candidate's lifetime was taken for dead, the confirm no longer reaches
+/// the missed grant, and those seeds do not find the bug.
+const MISSED_GRANT: &[u64] = &[36, 120, 129, 202];
 
 /// Seeds on which nobody held after a heal: a voter, free again, kept
 /// naming the holder's own pre-vote while a better-ranked member that it

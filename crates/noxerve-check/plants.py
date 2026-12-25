@@ -573,6 +573,12 @@ CHECKS = {
     "sim::tests::starts::a_worker_whose_admitter_is_gone_for_good_enters_through_a_member",
     "dead-record-keeps-its-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
     "tests::a_record_of_a_later_start_wins_whatever_its_incarnation",
+    "list-incarnation-first": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "list::tests::an_entry_of_a_later_start_wins_whatever_its_incarnation",
+    "grave-of-any-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::an_earlier_grave_does_not_forget_a_later_starts_tombstone",
+    "suspects-the-earlier-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::a_suspicion_of_a_later_start_names_that_start",
     "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
     "tests::a_member_not_in_the_group_yet_gives_no_list",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
