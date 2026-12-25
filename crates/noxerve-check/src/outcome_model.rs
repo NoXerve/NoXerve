@@ -120,14 +120,14 @@
 //!   read them; its carrying of a later change gives the same state
 //!   either side of the report, and no property reads them. So a member
 //!   reports alone only where its handling of such a round or its upkeep
-//!   may come next, where the reports that may come are all the
-//!   completion waits for, or where nothing but faults is left; and it
-//!   reports just before each of its own faults, in one step with it. A
-//!   run with a report earlier is the same run with the report moved
-//!   later, to just before the next step that reads it, through steps
-//!   that neither read nor change what it changes; each state on the way
-//!   breaks a property exactly when the state it stands for does. A
-//!   report that pushes still to come hold back moves with them.
+//!   may come next, or where nothing but faults is left; it reports just
+//!   before each of its own faults, in one step with it; and where the
+//!   reports that may come are all the completion waits for, they and the
+//!   completion are one step. A run with a report earlier is the same run
+//!   with the report moved later, to just before the next step that reads
+//!   it, through steps that neither read nor change what it changes; each
+//!   state on the way breaks a property exactly when the state it stands
+//!   for does, and a report that may come stays one that may come.
 //! - **A record is not dropped once its outcome is known**, though rule
 //!   13 lets it go then: a member that knows the outcome answers with it
 //!   and accepts no other, so its record is not read again.
@@ -416,8 +416,8 @@ pub enum Action {
     Learn(u8),
     /// A worker reports the next change done.
     Report(u8),
-    /// A worker reports the next change done, and then the fault happens
-    /// to it.
+    /// A worker reports the next change done, and then the action comes:
+    /// one of its faults, the completion, or another such report.
     Reported(u8, Box<Action>),
     /// A worker dies for good.
     Die(u8),
@@ -454,6 +454,9 @@ impl Action {
     /// Whether the action is a fault: something that may happen, not
     /// something left to do.
     pub fn is_fault(&self) -> bool {
+        if let Action::Reported(_, then) = self {
+            return then.is_fault();
+        }
         matches!(
             self,
             Action::Die(_)
@@ -463,7 +466,6 @@ impl Action {
                 | Action::Drop(_)
                 | Action::Mute(_)
                 | Action::Twice(_)
-                | Action::Reported(..)
         )
     }
 }
