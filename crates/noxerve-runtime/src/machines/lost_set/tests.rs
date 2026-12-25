@@ -153,9 +153,9 @@ fn no_join_and_loss_miss_a_write_if_worker_3_ranks_last() {
 }
 
 /// One share of the search of a loss while another worker is down, as
-/// `NOXERVE_SHARE` says: the share and how many there are, as `0/4`
-/// ([`Share`]). Shares that together take every loss passing is the search
-/// passing.
+/// `NOXERVE_SHARE` says: the share and how many there are, as `0/4`, and
+/// a part of it and how many, as `13/16 0/2` ([`Share`]). Shares that
+/// together take every loss passing is the search passing.
 #[test]
 #[ignore = "millions of states"]
 fn no_loss_misses_a_write_while_another_worker_is_down_in_a_share() {
@@ -167,16 +167,28 @@ fn no_loss_misses_a_write_while_another_worker_is_down_in_a_share() {
     assert!(found.wrong.is_none(), "{:?}", found.wrong);
 }
 
-/// A share as `NOXERVE_SHARE` gives it, `index/of`.
+/// A share as `NOXERVE_SHARE` gives it, `index/of`, or a part of one,
+/// `index/of part/parts`.
 fn share(said: &str) -> Share {
-    let (index, of) = said.split_once('/').expect("a share of so many");
     let number = |s: &str| s.parse::<u8>().expect("a number");
-    let share = Share {
-        index: number(index),
-        of: number(of),
+    let fraction = |s: &str| {
+        let (index, of) = s.split_once('/').expect("a share of so many");
+        (number(index), number(of))
     };
-    // A share past the last searches nothing, and passes.
+    let (whole, part) = said
+        .split_once(' ')
+        .map_or((said, None), |(w, p)| (w, Some(p)));
+    let (index, of) = fraction(whole);
+    let (part, parts) = part.map_or((0, 1), fraction);
+    let share = Share {
+        index,
+        of,
+        part,
+        parts,
+    };
+    // A share or part past the last searches nothing, and passes.
     assert!(share.index < share.of, "{said}: no such share");
+    assert!(share.part < share.parts, "{said}: no such part");
     share
 }
 
