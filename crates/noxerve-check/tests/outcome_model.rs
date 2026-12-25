@@ -25,16 +25,20 @@
 //!   way. What that gives up: runs that need three members at 0 and two
 //!   newcomers at once. A late acceptance by a member of the set at 0
 //!   that is not in the set at 1 is one: with a set of two at 0, the
-//!   completion gives `void` only where both reported, so the report's
-//!   promise, which stops such an acceptance, and its push again are
-//!   plants found in `straddle_wide`. The class `shrinking`
+//!   completion gives `void` only where both reported, so the push again
+//!   of such an acceptance is a plant found in `straddle_wide`, and the
+//!   report's promise, which stops one after the report, a plant found in
+//!   `late`: without a fault the resolver tells the outcome as it hears
+//!   the acceptance that chose it, so the acceptance must go unheard. The
+//!   class `shrinking`
 //!   stands for, members that count as resolved because they are old, has
 //!   no rule left to break under the current rules (no member is exempt),
 //!   and a set that loses a write quorum as the stem shrinks is searched
 //!   in full in `pruned` and `lazy_entry`. A set of three at 0 is searched
 //!   in full in `stray` and `one_returning`.
 //! - **Faults of round messages** (an answer lost, or a message handled
-//!   twice) are searched in `rivals` only, one per run: it starts two
+//!   twice) are searched in full in `rivals` only, one per run (`late`
+//!   has one too, for a plant it is found with): `rivals` starts two
 //!   rounds at most, one on each side of the completion, and holds every
 //!   run of `straddle` with one round. A third round, which a refused
 //!   resolver would start, and two faults in one run are not searched; a
@@ -319,7 +323,7 @@ planted_bugs_are_found! {
     old_members_exempt_is_found: ExemptOldMembers in shrinking breaks ONE_SET,
     void_despite_a_push_is_found: VoidDespitePush in growth_wide breaks ONE_SET,
     a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth_wide breaks ONE_SET,
-    a_report_that_promises_nothing_is_found: DonePromisesNothing in straddle_wide breaks ONE_SET,
+    a_report_that_promises_nothing_is_found: DonePromisesNothing in late breaks ONE_SET,
     a_lost_state_that_answers_is_found: LostStateAnswers in amnesia breaks ONE_SET,
     forgotten_regions_are_found: ForgetRegions in pruned breaks ONE_SET,
     marks_only_where_accepted_are_found: MarkOnlyAtEpoch in relay breaks ONE_SET,
