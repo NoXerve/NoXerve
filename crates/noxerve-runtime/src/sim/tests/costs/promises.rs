@@ -10,13 +10,18 @@ use serde_json::{Value, json};
 use super::forms::FORMS;
 use super::lost::Loss;
 use super::{CONTESTED, EFFECT_KEPT, IDLE, KEYS_LEARNT, LOSING_SWAP, MAP_WRITE};
+use crate::hold::default_voters;
 
 /// What a cost promises.
 enum Bound {
     Grows(&'static str),
     AtMost(u32),
+    /// At most this in groups of at least so many workers.
+    AtMostFrom(u32, u64),
+    /// At most this in groups of at most so many workers.
+    AtMostUpTo(u32, u64),
 }
-use Bound::{AtMost, Grows};
+use Bound::{AtMost, AtMostFrom, AtMostUpTo, Grows};
 
 const CONSTANT: Bound = Grows("constant");
 const LOG: Bound = Grows("log n");
@@ -26,16 +31,41 @@ const LINEAR: Bound = Grows("n");
 
 const CRASH: &str = Loss::Crash.cost();
 const POWER: &str = Loss::Power.cost();
+const CUT: &str = Loss::Cut.cost();
 const PLAN: &str = Loss::Plan.cost();
 
 /// What has to change before a promise holds.
-const ANNOUNCED: &str = "the holder tells every worker of each confirm itself";
 const LISTS: &str = "workers exchange whole member lists";
 const LINKS: &str = "a worker links to every other, and closes no link";
 const BUCKETS: &str =
     "a repair of a `map` sends every entry of a bucket that differs, with a digest of all buckets";
-const WAITING: &str = "a worker that waits for a hold asks the voters again and again, also while nothing has changed";
-const ORDER: &str = "once a holder is lost, the voters grant the hold to the waiting worker that asks first, not to the next in order";
+/// The most frames a replacement asks once the voters know that the holder
+/// is lost, in a group of `n` workers with its default voters ([`AFTER`]).
+const fn asked_after(n: usize) -> u32 {
+    let v = default_voters(n) as u32;
+    3 * v + v / 2
+}
+/// The most frames that one worker other than the next and the voters
+/// asks until the voters know that the holder is lost, in a group of `n`
+/// workers with its default voters ([`ONE_OTHER`]).
+const fn one_other(n: usize) -> u32 {
+    3 * default_voters(n) as u32
+}
+/// The most frames of the hold until the voters know that the holder is
+/// lost, in a group of `n` workers with its default voters ([`UNTIL`]).
+const fn until_known(n: usize) -> u32 {
+    5 * default_voters(n) as u32
+}
+/// The direct links a contender back from a cut opens to its voters in a
+/// group of `n` workers: one to each voter but itself.
+const fn relinks(n: usize) -> u32 {
+    default_voters(n) as u32
+}
+const RELINKS: &str = "back from a cut, a contender links directly to each of its v voters once, so that each sees a path from it; it waits for none of these links: v";
+const ONE_OTHER: &str = "a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it";
+const UNTIL: &str = "until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart";
+const AFTER: &str = "once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers";
+const DRAWN: &str = "in some draws the next and a voter compete for the hold, and attempts are measured, not bounded: over seeds 1 to 6 with two draws each, a power loss asks a median of 12.5 frames at 300 workers and 10 at 1,000, and a mean of 25.3 and 17.1, and once the loss is known a median of 5 and 3.5, and a mean of 9.67 and 8.08; over seeds 1 to 3, a crash asks a median of 23.8 frames at 300 workers, and a mean of 20.2; until the nightly states these rows over seeds";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
@@ -71,28 +101,32 @@ const PROMISES: &[Promise] = &[
     (KEYS_LEARNT, "frames", LINEAR, "every worker asks each of five voters once", None),
     ("hold, acquire", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     ("hold, acquire", "syncs at one worker", AtMost(1), "one sync makes one batch of votes durable", Some(SYNCS)),
-    ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", Some(ANNOUNCED)),
+    ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", None),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", LOG, "a probe, the wait for others' progress, then gossip", None),
-    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // Known: the hold may pass through several holders while the waiting
-    // workers ask again and again, so a single run asks 10 to 88 frames at
-    // 30 or 300 workers, and whether the counted run keeps the promise turns
-    // on the draws of its seed (docs/benchmarks.md, "Replacing a lost
-    // holder"). Known until a successor waits for a handover in flight and
-    // contention ends by events; then hold it again.
-    (CRASH, "asked after/frames", CONSTANT, "the same", Some(WAITING)),
-    // Known: with each part of the count in a world of its own, seeds 2 and
-    // 3 at 300 workers grant out of order after a crash and hand the hold on
-    // (1,490 and 894 announcements), as 7 of the 10 seeds at 30 do.
-    (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
+    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(DRAWN)),
+    (CRASH, "asked until known/frames", AtMostUpTo(until_known(3), 4), UNTIL, None),
+    (CRASH, "asked until known/frames", AtMostFrom(until_known(5), 5), UNTIL, None),
+    (CRASH, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
+    (CRASH, "asked after/frames", AtMostFrom(asked_after(5), 5), AFTER, None),
+    (CRASH, "asked until known by one other/frames", AtMostUpTo(one_other(3), 4), ONE_OTHER, None),
+    (CRASH, "asked until known by one other/frames", AtMostFrom(one_other(5), 5), ONE_OTHER, None),
+    (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (POWER, "rounds/known", LOG, "a probe, the wait for others' progress, then gossip", None),
-    (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
-    // The same count after a power loss holds on these draws; when they
-    // break it, it is a known excess again, as the one above.
-    (POWER, "asked after/frames", CONSTANT, "the same", None),
-    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", Some(ORDER)),
-    (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(WAITING)),
+    (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(DRAWN)),
+    (POWER, "asked until known/frames", AtMostUpTo(until_known(3), 4), UNTIL, None),
+    (POWER, "asked until known/frames", AtMostFrom(until_known(5), 5), UNTIL, None),
+    (POWER, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
+    (POWER, "asked after/frames", AtMostFrom(asked_after(5), 5), AFTER, Some(DRAWN)),
+    (POWER, "asked until known by one other/frames", AtMostUpTo(one_other(3), 4), ONE_OTHER, None),
+    (POWER, "asked until known by one other/frames", AtMostFrom(one_other(5), 5), ONE_OTHER, None),
+    (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),
+    (CUT, "asked until known/frames", AtMostUpTo(until_known(3), 4), UNTIL, None),
+    (CUT, "asked until known/frames", AtMostFrom(until_known(5), 5), UNTIL, None),
+    (CUT, "links to voters once back", AtMostUpTo(relinks(3), 4), RELINKS, None),
+    (CUT, "links to voters once back", AtMostFrom(relinks(5), 5), RELINKS, None),
+    (CUT, "rounds/both", AtMostFrom(0, 30), "the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it. 1,000: not counted", None),
+    (PLAN, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (PLAN, "share/out of order", AtMost(0), "every worker computes the same order", None),
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
     ("blob, put of 4 KiB", "frames", AtMost(12), "each of three replicas is pinned, says so, asks once for the item and gets it", Some(ASKS)),
@@ -101,16 +135,17 @@ const PROMISES: &[Promise] = &[
     (FORMS, "rounds after whole", LOG, "the last news of a member reaches every worker in about log n rounds", Some(VIA)),
     (FORMS, "bytes", Grows("n log n"), "every worker learns the record of each other, passed on about log n times", Some(VIA)),
     (EFFECT_KEPT, "frames", CONSTANT, "only the worker that wrote it looks after it", None),
-    (IDLE, "frames", CONSTANT, "one probe, one answer and half a digest in a round", None),
+    (IDLE, "frames", AtMost(4), "one probe, one answer, half a digest, and at most one link opening in a round", None),
+    (IDLE, "kinds/link.hello/frames", AtMost(1), "links are bounded, so a probe may go to a worker it has no link to: at most one link opens in a round", None),
     (IDLE, "bytes", LOG, "news of members, each passed on about log n times", Some(LISTS)),
     (IDLE, "links", LOG, "links to the workers that it has work with", Some(LINKS)),
     (IDLE, "balance/frames", AtMost(2), "no worker has a special part", None),
     (IDLE, "balance/bytes", AtMost(2), "the same", Some(LISTS)),
     (CONTESTED, "frames", CONSTANT, "a worker that waits asks nobody", None),
     (CONTESTED, "bytes", LOG, "as without a hold", Some(LISTS)),
-    (CONTESTED, "busiest/frames", CONSTANT, "the holder asks five voters", Some(ANNOUNCED)),
-    (CONTESTED, "balance/frames", AtMost(2), "the holder does little more than the others", Some(ANNOUNCED)),
-    (CONTESTED, "balance/bytes", AtMost(2), "the same", Some(ANNOUNCED)),
+    (CONTESTED, "busiest/frames", CONSTANT, "the holder asks five voters", None),
+    (CONTESTED, "balance/frames", AtMost(2), "the holder does little more than the others", None),
+    (CONTESTED, "balance/bytes", AtMost(2), "the same", Some(LISTS)),
 ];
 
 /// The promises, as they stand in the file of the runs.
@@ -120,6 +155,14 @@ pub(super) fn promises() -> Vec<Value> {
         match bound {
             Grows(how) => promise["grows"] = json!(how),
             AtMost(most) => promise["at most"] = json!(most),
+            AtMostFrom(most, from) => {
+                promise["at most"] = json!(most);
+                promise["from"] = json!(from);
+            }
+            AtMostUpTo(most, to) => {
+                promise["at most"] = json!(most);
+                promise["to"] = json!(to);
+            }
         }
         if let Some(known) = known {
             promise["known"] = json!(known);

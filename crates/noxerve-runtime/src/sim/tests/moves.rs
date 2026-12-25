@@ -180,10 +180,14 @@ impl Ranked {
 #[test]
 fn a_late_word_to_ask_for_the_hold_changes_nothing() {
     Ranked::each(async |r| {
-        let second = r.workers[1].id();
+        let (first, second) = (r.workers[0].id(), r.workers[1].id());
         let before = r.lead(1).acquire().await.unwrap();
-        // The runtime library hands it to the worker of rank 0, the first
-        // other one of the succession order.
+        // A worker that is no voter learns the other's lifetime by the link
+        // that the holder's announcement opens; the runtime library then
+        // hands it to the worker of rank 0, the first other one of the
+        // succession order.
+        let knows = || r.lead(1).knows(first);
+        r.group.until("rank 1 knows rank 0", knows).await;
         assert_eq!(r.lead(1).handover_next().await, Ok(()));
         r.has_it(0).await;
         assert_eq!(r.lead(0).handover(second).await, Ok(()));
@@ -376,12 +380,17 @@ fn a_program_that_waits_and_tries_gets_the_hold() {
 
 /// Two voters keep an epoch for a worker that does not know of it. Who
 /// tries for the hold is refused, and tells that worker, which releases
-/// the epoch: a later try gets the hold.
+/// the epoch: a later try gets the hold, or the try itself, if the release
+/// reaches the voters while its pre-vote waits there.
 #[test]
 fn a_try_clears_an_epoch_kept_for_a_worker_that_does_not_hold() {
     Ranked::each(async |r| {
         let before = r.lead(0).try_acquire().await.unwrap();
         assert_eq!(r.lead(0).release().await, Ok(()));
+        // Two voters, among which the worker that tries if it is one.
+        let voters = r.lead(0).voters().unwrap();
+        let is_voter = |&w: &usize| voters.contains(&r.workers[w].id());
+        let keep: Vec<usize> = [0, 1, 3].into_iter().filter(is_voter).take(2).collect();
         let grant = HoldRequest::Grant {
             round: RoundId {
                 incarnation: r.workers[2].mesh().incarnation,
@@ -390,7 +399,7 @@ fn a_try_clears_an_epoch_kept_for_a_worker_that_does_not_hold() {
             token: next_token(next_token(before)),
             version: 0,
         };
-        for voter in [0, 1] {
+        for &voter in &keep {
             let message = HoldMessage::Request {
                 voters: r.lead(0).voters().unwrap(),
                 request: request_to_wire(grant.clone()),
@@ -399,6 +408,13 @@ fn a_try_clears_an_epoch_kept_for_a_worker_that_does_not_hold() {
         }
         r.sleep(Duration::from_secs(1)).await;
         let refused = r.lead(0).try_acquire().await;
+        // The voters may hear that worker release the epoch before this try
+        // ends: its pre-vote, which waits at them, is then answered, and it
+        // gets the hold above that epoch.
+        let kept = next_token(next_token(before));
+        if refused.as_ref().is_ok_and(|&token| token > kept) {
+            return;
+        }
         let held = Err(HoldError::Refused(Refusal::Held {
             holder: r.workers[2].id(),
         }));

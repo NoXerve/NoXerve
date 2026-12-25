@@ -2,7 +2,15 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod dead;
+mod handover;
+mod let_go;
+mod place;
+mod stall;
+mod told;
 mod votes;
+mod waits;
+mod way;
 
 /// A cheap signature scheme for tests: a key names its worker in its first
 /// 8 bytes, and a signature is a keyed hash of the message. Nothing here
@@ -72,25 +80,25 @@ fn lifetime(worker: WorkerId) -> Holder {
 }
 
 fn config() -> HoldConfig {
-    HoldConfig::new([1, 2, 3])
-        .unwrap()
-        .with_scheme(scheme())
-        .with_step(2)
-        .with_retry(3)
-        .with_resend(2)
-        .with_renew(6)
-        .with_confirm(3, 10)
-        .unwrap()
+    HoldConfig::new([1, 2, 3]).unwrap().with_scheme(scheme())
 }
 
 /// Three voters (1, 2, 3) and some candidates. Every message is delivered
-/// at once, except to and from voters that are down or slow.
+/// at once, except to and from voters that are down or slow. Voters rank
+/// waiting candidates by worker id.
 struct World {
     voters: BTreeMap<WorkerId, HoldVoter>,
     /// Voters to which there is no way.
     down: BTreeSet<WorkerId>,
     /// Voters that do not answer.
     slow: BTreeSet<WorkerId>,
+    /// Take-overs are lost.
+    lose_take_overs: bool,
+    /// Pairs of a candidate and a voter between which there is no way.
+    cut: BTreeSet<(WorkerId, WorkerId)>,
+    /// Pairs of candidates, sender first, whose messages are lost on the
+    /// way, as when a link breaks after it took them: nobody hears so.
+    peer_lost: BTreeSet<(WorkerId, WorkerId)>,
     cands: BTreeMap<WorkerId, HoldCandidate>,
     events: Vec<(WorkerId, HoldEvent)>,
 }
@@ -104,6 +112,9 @@ impl World {
                 .collect(),
             down: BTreeSet::new(),
             slow: BTreeSet::new(),
+            lose_take_overs: false,
+            cut: BTreeSet::new(),
+            peer_lost: BTreeSet::new(),
             cands: cands
                 .iter()
                 .map(|&(id, rank)| (id, HoldCandidate::new(id, 1, config(), rank)))
@@ -120,7 +131,7 @@ impl World {
             let (by, next) = match o {
                 Output::Request(v, _) if self.slow.contains(&v) => continue,
                 Output::Request(v, req) => {
-                    if self.down.contains(&v) {
+                    if self.down.contains(&v) || self.cut.contains(&(from, v)) {
                         // No way to the voter: the links say so.
                         if let Some(c) = self.cands.get_mut(&from) {
                             let out = c.unreachable(v, req.round());
@@ -129,11 +140,22 @@ impl World {
                         continue;
                     }
                     let reply = self.voters.get_mut(&v).unwrap().handle(from, &req);
+                    queue.extend(self.due(v));
                     match self.cands.get_mut(&from) {
                         Some(c) => (from, c.handle(v, sign(v, from, reply))),
                         None => continue,
                     }
                 }
+                Output::Withdraw(v, _) if self.slow.contains(&v) || self.down.contains(&v) => {
+                    continue;
+                }
+                Output::Withdraw(v, round) => {
+                    self.voters.get_mut(&v).unwrap().withdraw(from, round);
+                    queue.extend(self.due(v));
+                    continue;
+                }
+                Output::Peer(_, PeerMessage::TakeOver { .. }) if self.lose_take_overs => continue,
+                Output::Peer(to, _) if self.peer_lost.contains(&(from, to)) => continue,
                 Output::Peer(to, msg) => match self.cands.get_mut(&to) {
                     Some(c) => (to, c.handle_peer(from, msg)),
                     None => continue,
@@ -147,12 +169,36 @@ impl World {
         }
     }
 
+    /// The answers that voter `v` owes waiting candidates now, as they
+    /// take them.
+    fn due(&mut self, v: WorkerId) -> Vec<(WorkerId, Output)> {
+        let mut out = Vec::new();
+        if self.slow.contains(&v) || self.down.contains(&v) {
+            return out;
+        }
+        while let Some((to, reply)) = self.voters.get_mut(&v).unwrap().due() {
+            assert!(
+                !self.cut.contains(&(to, v)),
+                "a voter ranks only waiters it reaches"
+            );
+            if let Some(c) = self.cands.get_mut(&to) {
+                let next = c.handle(v, sign(v, to, reply));
+                out.extend(next.into_iter().map(|o| (to, o)));
+            }
+        }
+        out
+    }
+
+    /// Membership's heartbeat at `id`, after which it asks if it wants the
+    /// hold.
     fn tick(&mut self, id: WorkerId) {
-        let out = self.cands.get_mut(&id).unwrap().tick();
+        let c = self.cands.get_mut(&id).unwrap();
+        let mut out = c.heartbeat();
+        out.extend(c.resume());
         self.run(id, out);
     }
 
-    /// `n` rounds: every candidate ticks once per round.
+    /// `n` heartbeats of every candidate.
     fn rounds(&mut self, n: usize) {
         for _ in 0..n {
             let ids: Vec<_> = self.cands.keys().copied().collect();
@@ -183,10 +229,22 @@ impl World {
             .collect()
     }
 
-    /// Tells every voter membership's verdict on `member`.
+    /// Delivers what voter `v` owes waiting candidates now, after a change
+    /// that the test made to it directly.
+    fn owed(&mut self, v: WorkerId) {
+        let due = self.due(v);
+        for (by, o) in due {
+            self.run(by, vec![o]);
+        }
+    }
+
+    /// Tells every voter membership's verdict on `member`, and delivers
+    /// what they owe waiting candidates then.
     fn verdict(&mut self, member: WorkerId, verdict: Verdict) {
-        for v in self.voters.values_mut() {
-            v.verdict(member, verdict);
+        let voters: Vec<WorkerId> = self.voters.keys().copied().collect();
+        for v in voters {
+            self.voters.get_mut(&v).unwrap().verdict(member, verdict);
+            self.owed(v);
         }
     }
 }
@@ -214,6 +272,7 @@ fn pre_vote(seq: u64) -> HoldRequest {
     HoldRequest::PreVote {
         round: r(seq),
         version: 0,
+        probe: false,
     }
 }
 
@@ -226,7 +285,7 @@ fn refusal(reply: &HoldReply) -> Option<Refusal> {
 }
 
 #[test]
-fn config_checks_the_round_counts() {
+fn config_checks_the_voters() {
     assert_eq!(
         HoldConfig::new(Vec::<WorkerId>::new()),
         Err(Error::NoVoters)
@@ -234,15 +293,6 @@ fn config_checks_the_round_counts() {
     let c = HoldConfig::new([3, 1, 2, 1]).unwrap();
     assert_eq!(c.voters(), &[1, 2, 3]);
     assert_eq!(c.quorum(), 2);
-    for (every, stop) in [(0, 5), (5, 5), (6, 5)] {
-        assert!(matches!(
-            c.clone().with_confirm(every, stop),
-            Err(Error::HoldRounds { .. })
-        ));
-    }
-    assert!(c.clone().with_confirm(0, 0).is_ok());
-    assert!(c.clone().with_confirm(4, 0).is_ok());
-    assert_eq!(c.with_resend(0).resend(), 1);
 }
 
 #[test]
@@ -266,17 +316,22 @@ fn succession_ranks_every_member_the_same_way() {
 }
 
 #[test]
-fn a_candidate_waits_its_rank_in_rounds() {
+fn a_candidate_asks_at_once_whatever_its_rank() {
     let mut c = HoldCandidate::new(7, 1, config(), 2);
-    for _ in 0..4 {
-        assert!(c.tick().is_empty());
-    }
-    let out = c.tick();
+    assert!(c.heartbeat().is_empty(), "the heartbeat starts nothing");
+    let out = c.resume();
     assert_eq!(out.len(), 3);
     assert!(
         out.iter()
             .all(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. })))
     );
+    assert!(c.resume().is_empty(), "one attempt at a time");
+    // A member that wants nothing, or one attempt, does not ask by itself.
+    for wish in [Wish::Nothing, Wish::Attempt] {
+        let mut c = HoldCandidate::new(7, 1, config(), 0);
+        c.set_wish(wish);
+        assert!(c.resume().is_empty());
+    }
 }
 
 #[test]
@@ -341,25 +396,209 @@ fn a_holder_keeps_the_hold_until_it_lets_go_or_is_declared_dead() {
     // its next confirm finds a majority on epoch 2, and it stops.
     w.cands.insert(10, quiet);
     w.take_events();
-    w.rounds(4);
-    assert_eq!(w.stopped(), vec![(10, StopReason::Superseded)]);
-    assert_eq!(w.holders(), vec![(20, token(2))]);
+    act(&mut w, HoldCandidate::confirm);
+    superseded_then_claims(&mut w);
 }
 
-#[test]
-fn a_holder_cut_off_from_the_voters_stops_after_its_rounds() {
+/// 10 stopped, superseded by 20's epoch 2; ranked first, it asks for the
+/// hold again at once, and 20 gives way to it. Nobody holds an older
+/// epoch.
+fn superseded_then_claims(w: &mut World) {
+    let stopped = w.stopped();
+    assert_eq!(stopped[0], (10, StopReason::Superseded));
+    assert!(
+        stopped[1..]
+            .iter()
+            .all(|(id, r)| *id == 20 && matches!(r, StopReason::HandingOver { .. })),
+        "{stopped:?}"
+    );
+    assert!(w.holders().iter().all(|&(_, t)| t >= token(2)));
+}
+
+/// The unconfirmed and confirmed events since the last look, and why holds
+/// ended.
+fn said(w: &mut World) -> Vec<&'static str> {
+    let events = w.take_events();
+    let name = |(_, e): (WorkerId, HoldEvent)| match e {
+        HoldEvent::Unconfirmed { .. } => Some("unconfirmed"),
+        HoldEvent::Confirmed { .. } => Some("confirmed"),
+        HoldEvent::Stopped { reason, .. } => match reason {
+            StopReason::OutOfReach => Some("out of reach"),
+            _ => Some("stopped"),
+        },
+        _ => None,
+    };
+    events.into_iter().filter_map(name).collect()
+}
+
+/// `f` on candidate 10, and what follows from it.
+fn act(w: &mut World, f: impl FnOnce(&mut HoldCandidate) -> Vec<Output>) {
+    let out = f(w.cands.get_mut(&10).unwrap());
+    w.run(10, out);
+}
+
+/// Candidate 10 holds epoch 1, with the votes of all three voters.
+fn holder() -> World {
     let mut w = World::new(&[(10, 0)]);
-    // It acquires within its first round.
     w.rounds(1);
     assert_eq!(w.holders(), vec![(10, token(1))]);
     w.take_events();
-    w.down.extend([1, 2, 3]);
-    // Ten rounds without a confirm: it still holds.
-    w.rounds(10);
+    w
+}
+
+#[test]
+fn an_idle_hold_asks_nobody() {
+    let mut w = holder();
+    for _ in 0..500 {
+        assert!(w.cands.get_mut(&10).unwrap().heartbeat().is_empty());
+    }
     assert_eq!(w.holders(), vec![(10, token(1))]);
+}
+
+#[test]
+fn an_unconfirmed_hold_goes_on_until_voters_are_back() {
+    let mut w = holder();
+    w.down.extend([1, 2, 3]);
+    // Nobody can be asked: that is said once, and ends nothing.
+    act(&mut w, HoldCandidate::confirm);
+    act(&mut w, HoldCandidate::confirm);
+    w.rounds(500);
+    assert_eq!(said(&mut w), vec!["unconfirmed"]);
+    // One voter out of reach: the two others may still answer.
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::from([3])));
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    assert!(said(&mut w).is_empty());
+    // Two are back, one after the other: the hold goes on under the same
+    // epoch.
+    w.down.remove(&1);
+    act(&mut w, |c| c.voter_back(1));
+    assert!(said(&mut w).is_empty(), "one vote of two");
+    w.down.remove(&2);
+    act(&mut w, |c| c.voter_back(2));
+    // One round for each time the program asked.
+    assert_eq!(said(&mut w), vec!["confirmed", "confirmed"]);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+}
+
+#[test]
+fn a_holder_asks_the_others_once_voters_are_proved_to_lie() {
+    let mut w = holder();
+    act(&mut w, |c| c.evict(Key(3).bytes()));
+    assert_eq!(said(&mut w), vec!["confirmed"], "two honest voters");
+    act(&mut w, |c| c.evict(Key(2).bytes()));
+    assert_eq!(said(&mut w), vec!["stopped"], "one honest voter of three");
+}
+
+#[test]
+fn a_round_goes_on_without_a_voter_of_another_set() {
+    let mut w = holder();
+    w.down.insert(2);
+    let c = w.cands.get_mut(&10).unwrap();
+    // Voter 1 says yes, voter 2 can't be asked, and voter 3 says that it
+    // votes in another set: nobody is left to wait for.
+    let asked = c.confirm();
+    let mut out = Vec::new();
+    for o in asked {
+        let Output::Request(v, request) = o else {
+            panic!("{o:?}")
+        };
+        out.extend(match v {
+            1 => {
+                let reply = w.voters.get_mut(&1).unwrap().handle(10, &request);
+                c.handle(1, sign(1, 10, reply))
+            }
+            2 => c.unreachable(2, request.round()),
+            _ => c.abstains(3),
+        });
+    }
+    let unconfirmed = HoldEvent::Unconfirmed { token: token(1) };
+    assert_eq!(out, vec![Output::Event(unconfirmed)]);
+}
+
+#[test]
+fn a_holder_stops_once_a_quorum_neither_answers_nor_is_in_reach() {
+    let mut w = holder();
+    let two = BTreeSet::from([2, 3]);
+    // One voter out of reach: two are left, and nothing is asked.
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::from([3])));
+    assert!(said(&mut w).is_empty());
+    // A voter that answered the round under way counts as in reach.
+    w.slow.extend([1, 3]);
+    act(&mut w, HoldCandidate::confirm);
+    act(&mut w, |c| c.voters_out_of_reach(two.clone()));
+    assert!(said(&mut w).is_empty());
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    // Membership says that it reaches one voter of three, and no round
+    // has a vote: it stops at once, though no request failed yet.
+    w.slow.clear();
+    act(&mut w, |c| c.link_closed(1));
+    act(&mut w, |c| c.link_closed(3));
+    assert_eq!(said(&mut w), vec!["confirmed"]);
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::new()));
+    act(&mut w, |c| c.voters_out_of_reach(two.clone()));
+    assert_eq!(said(&mut w), vec!["out of reach"]);
+    assert!(w.holders().is_empty());
+    // Back in reach, it asks for a new epoch.
+    w.down.clear();
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::new()));
+    w.rounds(20);
+    assert_eq!(w.holders(), vec![(10, token(2))]);
+}
+
+#[test]
+fn a_holder_already_unconfirmed_stops_when_membership_gives_the_voters_up() {
+    let mut w = holder();
+    w.down.extend([2, 3]);
+    act(&mut w, HoldCandidate::confirm);
+    assert_eq!(said(&mut w), vec!["unconfirmed"]);
+    act(&mut w, |c| c.voters_out_of_reach(BTreeSet::from([2, 3])));
+    assert_eq!(said(&mut w), vec!["out of reach"]);
+}
+
+#[test]
+fn a_request_lost_with_its_link_goes_out_again() {
+    let mut w = holder();
+    // The links take the requests, and no answer comes.
+    w.slow.extend([1, 2, 3]);
+    act(&mut w, HoldCandidate::confirm);
+    w.slow.clear();
+    assert!(said(&mut w).is_empty());
+    for (voter, then) in [(1, vec![]), (2, vec!["confirmed"]), (3, vec![])] {
+        act(&mut w, |c| c.link_closed(voter));
+        assert_eq!(said(&mut w), then, "voter {voter}");
+    }
+    // With nothing owed, a link that closes asks nothing.
+    assert!(w.cands.get_mut(&10).unwrap().link_closed(1).is_empty());
+}
+
+/// However often the program asks, rounds end, and an answer that came
+/// before the question does not count for it.
+#[test]
+fn a_question_during_a_round_gets_a_round_of_its_own() {
+    let mut w = holder();
+    let c = w.cands.get_mut(&10).unwrap();
+    let asked = c.confirm();
+    assert_eq!(asked.len(), 3);
+    for _ in 0..10 {
+        assert!(c.confirm().is_empty(), "the round goes on");
+    }
+    w.run(10, asked);
+    assert_eq!(said(&mut w), vec!["confirmed", "confirmed"]);
+}
+
+#[test]
+fn a_voter_that_missed_the_grant_takes_it_when_it_is_back() {
+    let mut w = World::new(&[(10, 0)]);
+    w.down.insert(3);
     w.rounds(1);
-    assert_eq!(w.holders(), vec![]);
-    assert_eq!(w.stopped(), vec![(10, StopReason::Unconfirmed)]);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    assert_eq!(w.voters[&3].holding(), None);
+    w.down.clear();
+    act(&mut w, |c| c.voter_back(3));
+    assert_eq!(w.voters[&3].holding(), Some(lifetime(10)));
+    // One that gave its vote is not asked when it is back.
+    let asked = w.cands.get_mut(&10).unwrap().voter_back(1);
+    assert!(asked.is_empty());
 }
 
 #[test]
@@ -396,13 +635,14 @@ fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
     let d = v.durable();
     assert_eq!(d.highest, token(2));
     assert_eq!(d.holder.map(|h| h.worker), Some(20));
-    // The old holder can no longer confirm or release.
+    // The old holder can no longer confirm or release: taken for dead, it
+    // hears so.
     let confirm = HoldRequest::Confirm {
         round: r(3),
         token: token(1),
         version: 0,
     };
-    assert_eq!(refusal(&v.handle(10, &confirm)), Some(Refusal::Superseded));
+    assert_eq!(refusal(&v.handle(10, &confirm)), Some(Refusal::Dead));
     // Back from the dead, it is refused while 20 holds.
     v.verdict(10, Verdict::Alive);
     assert_eq!(
@@ -414,6 +654,68 @@ fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
         v.handle(20, &grant(5, 3)),
         HoldReply::Granted { .. }
     ));
+}
+
+#[test]
+fn a_verdict_on_one_lifetime_never_reaches_the_next() {
+    let round2 = |seq| RoundId {
+        incarnation: 2,
+        seq,
+    };
+    let mut v = HoldVoter::new();
+    v.lifetime(10, 1);
+    v.lifetime(20, 1);
+    // Lifetime 1 of 10 and of 20 dies; both come back as lifetime 2.
+    v.verdict_on(10, 1, Verdict::Dead);
+    v.verdict_on(20, 1, Verdict::Dead);
+    v.lifetime(10, 2);
+    v.lifetime(20, 2);
+    assert!(v.takes_for_dead(10, 1) && !v.takes_for_dead(10, 2));
+    // Lifetime 2 of 10 is granted the hold, and holds: 20, a rival, is
+    // refused as while any holder lives.
+    let grant10 = HoldRequest::Grant {
+        round: round2(1),
+        token: token(1),
+        version: 0,
+    };
+    assert!(matches!(v.handle(10, &grant10), HoldReply::Granted { .. }));
+    assert_eq!(
+        v.holding(),
+        Some(Holder {
+            worker: 10,
+            incarnation: 2
+        })
+    );
+    let pre_vote20 = HoldRequest::PreVote {
+        round: round2(1),
+        version: 0,
+        probe: false,
+    };
+    assert_eq!(
+        refusal(&v.handle(20, &pre_vote20)),
+        Some(Refusal::Held { holder: 10 })
+    );
+    // A verdict without a lifetime is on the one the voter knows: here 2.
+    v.verdict(10, Verdict::Dead);
+    assert!(v.takes_for_dead(10, 2));
+    assert_eq!(v.holding(), None);
+    // So is the candidate's: its pre-vote waits here, and is named now.
+    let (named, reply) = v.due().unwrap();
+    assert_eq!(named, 20);
+    assert_eq!(refusal(&reply), None);
+    // A verdict on an older lifetime, late, ends no newer one.
+    let mut w = HoldVoter::new();
+    w.lifetime(10, 2);
+    w.handle(10, &grant10);
+    w.verdict_on(10, 1, Verdict::Dead);
+    assert!(w.holding().is_some());
+    // Nor does an alive verdict on an older lifetime take back a death of
+    // a newer one.
+    w.verdict_on(10, 2, Verdict::Dead);
+    w.verdict_on(10, 1, Verdict::Alive);
+    assert_eq!(w.holding(), None);
+    w.verdict_on(10, 2, Verdict::Alive);
+    assert!(w.holding().is_some());
 }
 
 #[test]
@@ -458,6 +760,7 @@ fn a_pre_vote_records_nothing() {
             &HoldRequest::PreVote {
                 round: r(9),
                 version,
+                probe: false,
             },
         );
         assert_eq!(vote.store, None);
@@ -471,6 +774,7 @@ fn a_pre_vote_records_nothing() {
                 &HoldRequest::PreVote {
                     round: r(9),
                     version: 3,
+                    probe: false,
                 },
             )
             .reply,
@@ -493,6 +797,7 @@ fn a_restarted_voter_goes_on_at_once() {
             token: token(1),
             successor: None,
             version: 0,
+            waits: false,
         },
     );
     // The process restarts with only the durable state, and grants at once.
@@ -543,6 +848,7 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
             token: token(1),
             successor: None,
             version: 0,
+            waits: false,
         },
     );
     assert_eq!(v.durable().version, 5);
@@ -557,7 +863,8 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
             20,
             &HoldRequest::PreVote {
                 round: r(3),
-                version: 4
+                version: 4,
+                probe: false,
             }
         )),
         behind
@@ -598,7 +905,10 @@ fn epochs_grow_from_grant_to_grant() {
         assert_eq!(holders.len(), 1, "round {i}");
         let (who, t) = holders[0];
         tokens.push(t);
-        let out = w.cands.get_mut(&who).unwrap().release();
+        let c = w.cands.get_mut(&who).unwrap();
+        let out = c.release();
+        // The program asks for the hold again.
+        c.set_wish(Wish::Hold);
         w.run(who, out);
     }
     assert!(tokens.windows(2).all(|p| p[0] < p[1]), "{tokens:?}");
@@ -632,10 +942,10 @@ fn a_release_runs_until_a_quorum_took_it_or_cannot() {
     assert!(w.cands[&10].is_releasing(), "a release has no deadline");
     // One voter gone: the release can still finish once voter 2 is back.
     let c = w.cands.get_mut(&10).unwrap();
-    assert!(c.voters_gone(&BTreeSet::from([3])).is_empty());
+    assert!(c.voters_out_of_reach(BTreeSet::from([3])).is_empty());
     assert!(c.is_releasing());
     // Two gone, voter 1 having taken it: no quorum can.
-    let out = c.voters_gone(&BTreeSet::from([2, 3]));
+    let out = c.voters_out_of_reach(BTreeSet::from([2, 3]));
     w.run(10, out);
     assert!(w.cands[&10].is_idle(), "it ends unfinished");
     assert!(
@@ -646,641 +956,46 @@ fn a_release_runs_until_a_quorum_took_it_or_cannot() {
     );
 }
 
+/// 30 asks while 20 holds, and hears 10 claim the hold, which ranks
+/// before it; then it gives up asking. Handed the hold later, it keeps it:
+/// a claim it heard while it asked binds it no more, and 10, which gave up
+/// too, would only let it go.
 #[test]
-fn a_planned_handover_has_no_gap() {
-    let mut w = World::new(&[(10, 0), (20, 1), (30, 2)]);
-    w.rounds(3);
-    let (_, old) = w.holders()[0];
-    w.take_events();
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    assert!(w.cands[&10].holding().is_none(), "the holder stops first");
-    let mut v = w.voters[&1].clone();
-    w.run(10, out);
-    let events = w.take_events();
-    assert!(events.contains(&(
-        10,
-        HoldEvent::Stopped {
-            token: old,
-            reason: StopReason::HandingOver {
-                successor: lifetime(30)
-            }
-        }
-    )));
-    let next = next_token(old);
-    let handed = events
-        .iter()
-        .find_map(|(id, e)| match e {
-            HoldEvent::HandedOver {
-                token,
-                successor,
-                certificate,
-            } if *id == 10 => Some((*token, *successor, certificate.clone())),
-            _ => None,
-        })
-        .expect("handed over");
-    assert_eq!((handed.0, handed.1), (old, lifetime(30)));
-    // The successor holds the next epoch at once, under the certificate
-    // the former holder gathered, with no attempt of its own.
-    assert_eq!(w.holders(), vec![(30, next)]);
-    let acquired = events
-        .iter()
-        .find_map(|(id, e)| match e {
-            HoldEvent::Acquired { token, certificate } if *id == 30 => {
-                Some((*token, certificate.clone()))
-            }
-            _ => None,
-        })
-        .expect("the successor acquired");
-    assert_eq!(acquired, (next, handed.2.clone()));
-    assert_eq!(w.cands[&30].certificate(), Some(&handed.2));
-    assert!(
-        handed
-            .2
-            .verify_by_worker(&Instance::default(), &[1, 2, 3], Faults::Crash, scheme())
-            .is_ok()
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|(id, e)| *id == 30 && matches!(e, HoldEvent::Stopped { .. }))
-    );
-    // A voter that takes the handover grants the next epoch to the
-    // successor, and refuses others while the successor lives.
-    let handover = HoldRequest::Release {
-        round: r(50),
-        token: old,
-        successor: Some(lifetime(30)),
-        version: 0,
-    };
-    assert_eq!(
-        v.handle(10, &handover),
-        HoldReply::Granted {
-            round: r(50),
-            token: next,
-            holder: lifetime(30)
-        }
-    );
-    // A copy of the request gets the same vote again.
-    assert!(matches!(
-        v.vote(10, &handover),
-        Vote {
-            reply: HoldReply::Granted { token, holder, .. },
-            store: None,
-        } if token == next && holder == lifetime(30)
-    ));
-    assert_eq!(
-        refusal(&v.handle(20, &pre_vote(1))),
-        Some(Refusal::Held { holder: 30 })
-    );
-    v.verdict(30, Verdict::Dead);
-    assert_eq!(refusal(&v.handle(20, &pre_vote(1))), None);
-}
-
-#[test]
-fn a_handover_to_a_lifetime_that_is_over_is_a_release() {
-    let mut v = HoldVoter::new();
-    v.handle(10, &grant(1, 1));
-    v.verdict(30, Verdict::Dead);
-    let handover = HoldRequest::Release {
-        round: r(2),
-        token: token(1),
-        successor: Some(lifetime(30)),
-        version: 0,
-    };
-    assert!(matches!(
-        v.handle(10, &handover),
-        HoldReply::Released { .. }
-    ));
-    assert_eq!(v.holding(), None);
-    assert_eq!(v.durable().highest, token(1));
-    // So is one to a lifetime that the voter knows has been replaced.
-    let mut v = HoldVoter::new();
-    v.handle(10, &grant(1, 1));
-    v.lifetime(30, 2);
-    assert!(matches!(
-        v.handle(10, &handover),
-        HoldReply::Released { .. }
-    ));
-    // A member that never held the token cannot hand it over.
-    let mut v = HoldVoter::new();
-    v.handle(10, &grant(1, 1));
-    assert_eq!(refusal(&v.handle(20, &handover)), Some(Refusal::Superseded));
-}
-
-#[test]
-fn a_handover_without_a_quorum_becomes_a_release_and_the_successor_asks() {
-    let mut w = World::new(&[(10, 0), (20, 1)]);
-    w.rounds(3);
-    let (_, old) = w.holders()[0];
-    w.take_events();
-    // Voter 2 knows 20 is gone in this lifetime, voter 3 is down: only
-    // voter 1 grants the next epoch to 20.
-    w.voters.get_mut(&2).unwrap().lifetime(20, 9);
-    w.down.insert(3);
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(20));
-    w.run(10, out);
-    let events = w.take_events();
-    assert!(events.contains(&(
-        10,
-        HoldEvent::NotHandedOver {
-            token: old,
-            successor: lifetime(20)
-        }
-    )));
-    assert!(
-        !events
-            .iter()
-            .any(|(_, e)| matches!(e, HoldEvent::HandedOver { .. }))
-    );
-    // Told to ask, 20 is granted a newer epoch once voter 3 is back.
-    w.voters.get_mut(&2).unwrap().lifetime(20, 1);
-    w.down.clear();
-    w.cands.remove(&10);
-    w.rounds(10);
+fn a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up() {
+    let mut w = World::new(&[(20, 1), (30, 2)]);
+    w.rounds(6);
     assert_eq!(w.holders()[0].0, 20);
-    assert!(w.holders()[0].1 > old);
-}
-
-#[test]
-fn a_contender_keeps_its_epoch_for_the_handover_it_asks_for() {
-    // 10 holds epoch 1; 30, ranked first, came back.
-    let mut w = World::new(&[(10, 1)]);
-    w.rounds(5);
-    assert_eq!(w.holders(), vec![(10, token(1))]);
-    w.cands.insert(30, HoldCandidate::new(30, 1, config(), 0));
-    // Two voters answered its pre-vote before they heard 10 was back, and
-    // it asks for epoch 2: the one 10 would hand over.
-    let out = w.cands.get_mut(&30).unwrap().tick();
-    let mut grants = Vec::new();
-    for o in out {
-        if let Output::Request(v, HoldRequest::PreVote { round, .. }) = o
-            && v != 3
-        {
-            let reply = HoldReply::PreVote {
-                round,
-                refusal: None,
-                highest: token(1),
-            };
-            grants.extend(w.cands.get_mut(&30).unwrap().handle(v, sign(v, 30, reply)));
-        }
-    }
-    assert!(
-        grants
-            .iter()
-            .any(|o| matches!(o, Output::Request(_, HoldRequest::Grant { token: t, .. }) if *t == token(2))),
-        "{grants:?}"
-    );
-    // The voters refuse the grant, held by 10; 30 tells 10 it is back, and
-    // 10 hands it the next epoch, which 30 does not release under it.
-    w.take_events();
-    w.run(30, grants);
-    for _ in 0..6 {
-        w.tick(30);
-        w.tick(10);
-    }
-    assert_eq!(w.holders(), vec![(30, token(2))]);
-    assert!(
-        !w.stopped().iter().any(|(id, _)| *id == 30),
-        "30 keeps the hold"
-    );
-}
-
-#[test]
-fn a_contender_that_gives_up_releases_the_epoch_it_kept() {
-    // 10, ranked first, holds epoch 1, and will not hand it to 30.
-    let mut w = World::new(&[(10, 0)]);
-    w.rounds(5);
-    w.cands.insert(30, HoldCandidate::new(30, 1, config(), 5));
-    let out = loop {
-        let out = w.cands.get_mut(&30).unwrap().tick();
-        if !out.is_empty() {
-            break out;
-        }
-    };
-    let mut grants = Vec::new();
-    for o in out {
-        if let Output::Request(v, HoldRequest::PreVote { round, .. }) = o
-            && v != 3
-        {
-            let reply = HoldReply::PreVote {
-                round,
-                refusal: None,
-                highest: token(1),
-            };
-            grants.extend(w.cands.get_mut(&30).unwrap().handle(v, sign(v, 30, reply)));
-        }
-    }
-    w.run(30, grants);
-    assert_eq!(w.holders(), vec![(10, token(1))]);
-    assert!(w.cands[&30].is_idle());
-    // No longer wanting the hold, it releases the epoch it asked for.
-    let out = w.cands.get_mut(&30).unwrap().abandon();
-    assert!(
-        out.iter().any(|o| matches!(
-            o,
-            Output::Request(_, HoldRequest::Release { token: t, successor: None, .. }) if *t == token(2)
-        )),
-        "{out:?}"
-    );
-    w.run(30, out);
-    assert!(w.cands[&30].is_idle());
-    assert!(w.cands.get_mut(&30).unwrap().abandon().is_empty());
-}
-
-#[test]
-fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
-    let mut w = World::new(&[(10, 1)]);
-    w.rounds(5);
-    let (_, old) = w.holders()[0];
-    // 10 hands the hold to 30, whose take-over is late.
-    w.take_events();
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    w.run(10, out);
-    let certificate = w
-        .take_events()
-        .into_iter()
-        .find_map(|(_, e)| match e {
-            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
-            _ => None,
-        })
-        .expect("handed over");
-    let next = next_token(old);
-    // A contender refused for 30 tells it so first. 30 wants the hold: it
-    // asks for it, rather than releasing what the voters keep for it.
-    let mut c = HoldCandidate::new(30, 1, config(), 0);
-    let asked = c.handle_peer(
-        20,
-        PeerMessage::Back {
-            rank: 2,
-            version: 0,
-            incarnation: 1,
-            token: next,
-            claims: true,
-        },
-    );
-    assert!(c.is_attempting());
-    assert!(
-        !asked
-            .iter()
-            .any(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. })))
-    );
-    // The take-over then arrives while 30 reads the voters: it holds the
-    // handed epoch once their answers show no newer one.
-    let out = c.handle_peer(
-        10,
-        PeerMessage::TakeOver {
-            token: next,
-            certificate: Some(certificate),
-            version: 0,
-            back: false,
-        },
-    );
-    assert_eq!(c.holding(), None);
-    w.cands.insert(30, c);
-    w.run(30, out);
-    w.run(30, asked);
-    assert_eq!(w.cands[&30].holding(), Some(next));
-}
-
-#[test]
-fn a_late_handover_is_taken_once_enough_voters_answered() {
-    let mut w = World::new(&[(10, 1)]);
-    w.rounds(5);
-    let (_, old) = w.holders()[0];
-    // 10 hands the hold to 30 through voters 1 and 3, while voter 2 is
-    // cut off; the take-over is late.
-    w.down.insert(2);
-    w.take_events();
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    w.run(10, out);
-    let certificate = w
-        .take_events()
-        .into_iter()
-        .find_map(|(_, e)| match e {
-            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
-            _ => None,
-        })
-        .expect("handed over");
-    let next = next_token(old);
-    // Then voter 3 is slow instead. 30 asks: voter 1 says yes, voter 2
-    // names 10, and the attempt waits for voter 3.
-    w.down.clear();
-    w.slow.insert(3);
-    let mut c = HoldCandidate::new(30, 1, config(), 0);
-    let asked = c.tick();
-    w.cands.insert(30, c);
-    w.run(30, asked);
-    assert!(w.cands[&30].is_attempting());
-    // The take-over arrives: the two answers show no newer epoch, and 30
-    // holds at once.
-    let out = w.cands.get_mut(&30).unwrap().handle_peer(
-        10,
-        PeerMessage::TakeOver {
-            token: next,
-            certificate: Some(certificate),
-            version: 0,
-            back: false,
-        },
-    );
-    w.run(30, out);
-    assert_eq!(w.cands[&30].holding(), Some(next));
-}
-
-#[test]
-fn an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists() {
-    let mut w = World::new(&[(10, 1)]);
-    w.rounds(5);
-    let (_, old) = w.holders()[0];
-    // 10 hands the hold to 30, whose take-over is late.
-    w.take_events();
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    w.run(10, out);
-    let certificate = w
-        .take_events()
-        .into_iter()
-        .find_map(|(_, e)| match e {
-            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
-            _ => None,
-        })
-        .expect("handed over");
-    let next = next_token(old);
-    // Membership declares 30 dead meanwhile, and 20 is granted a newer
-    // epoch.
-    w.verdict(30, Verdict::Dead);
-    w.cands.insert(20, HoldCandidate::new(20, 1, config(), 0));
-    w.rounds(10);
-    assert!(w.holders().iter().any(|&(_, t)| t > next));
-    // 30 starts an attempt after that, and the take-over reaches it while
-    // it reads the voters: their answers show the newer epoch, and 30
-    // never holds the one handed to it.
-    let mut c = HoldCandidate::new(30, 1, config(), 0);
-    let asked = c.tick();
-    assert!(c.is_attempting());
-    let out = c.handle_peer(
-        10,
-        PeerMessage::TakeOver {
-            token: next,
-            certificate: Some(certificate),
-            version: 0,
-            back: false,
-        },
-    );
-    w.cands.insert(30, c);
-    w.run(30, out);
-    w.run(30, asked);
-    assert!(!w.take_events().iter().any(
-        |(id, e)| *id == 30 && matches!(e, HoldEvent::Acquired { token, .. } if *token == next)
-    ));
-    w.rounds(20);
-    assert!(w.holders().iter().all(|&(_, t)| t != next));
-}
-
-#[test]
-fn a_candidate_releasing_an_older_epoch_takes_a_newer_handover() {
-    let mut w = World::new(&[(10, 1)]);
-    w.rounds(5);
-    let (_, old) = w.holders()[0];
-    w.take_events();
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    w.run(10, out);
-    let certificate = w
-        .take_events()
-        .into_iter()
-        .find_map(|(_, e)| match e {
-            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
-            _ => None,
-        })
-        .expect("handed over");
-    let next = next_token(old);
-    // 30, not wanting the hold when a contender named it, releases the
-    // epoch it knew of, which is older than the handed one; then it wants
-    // the hold, and the take-over arrives.
-    let mut c = HoldCandidate::new(30, 1, config(), 0);
-    c.set_wish(Wish::Nothing);
-    c.handle_peer(
-        20,
-        PeerMessage::Back {
-            rank: 2,
-            version: 0,
-            incarnation: 1,
-            token: old,
-            claims: true,
-        },
-    );
-    assert!(c.is_releasing());
-    c.set_wish(Wish::Hold);
-    c.handle_peer(
-        10,
-        PeerMessage::TakeOver {
-            token: next,
-            certificate: Some(certificate),
-            version: 0,
-            back: false,
-        },
-    );
-    assert_eq!(c.holding(), Some(next));
-}
-
-#[test]
-fn a_successor_away_from_its_handover_clears_it_on_back() {
-    // The take-over sent to 30 is lost, and 30, ranked far back, does not
-    // ask: voters keep the next epoch for it.
-    let mut w = World::new(&[(10, 0), (20, 1)]);
-    w.rounds(3);
-    let (_, old) = w.holders()[0];
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    w.run(10, out);
-    assert_eq!(w.voters[&1].holding(), Some(lifetime(30)));
-    w.cands.remove(&10);
-    w.cands
-        .insert(30, HoldCandidate::new(30, 1, config(), 1_000));
-    // 20 asks, is held up by 30, and tells it so with the newest epoch it
-    // knows; 30, idle, releases it, and 20 holds a newer epoch.
-    w.take_events();
-    w.rounds(20);
-    assert_eq!(w.holders().len(), 1);
-    assert_eq!(w.holders()[0].0, 20);
-    assert!(w.holders()[0].1 > next_token(old));
-    // The certificate arriving late is not taken: 30 let the epoch go.
-    let mut voters: Vec<SignedVote> = Vec::new();
-    for v in [1u64, 2] {
-        voters.push(SignedVote::sign(
-            &Instance::default(),
-            0,
-            next_token(old),
-            lifetime(30),
-            &Key(v),
-        ));
-    }
-    let late = Certificate::from_votes(next_token(old), lifetime(30), voters);
-    let c30 = w.cands.get_mut(&30).unwrap();
-    assert!(c30.certified(&late));
-    c30.handle_peer(
-        10,
-        PeerMessage::TakeOver {
-            token: next_token(old),
-            certificate: Some(late),
-            version: 0,
-            back: false,
-        },
-    );
-    assert_eq!(c30.holding(), None);
-}
-
-#[test]
-fn a_holder_gives_way_only_to_a_claim() {
-    let back = |claims| PeerMessage::Back {
+    let c = w.cands.get_mut(&30).unwrap();
+    assert!(c.is_attempting(), "30 waits");
+    let back = PeerMessage::Back {
         rank: 0,
         version: 0,
         incarnation: 1,
-        token: token(1),
-        claims,
+        token: Stamp::default(),
+        claims: true,
     };
-    let mut w = World::new(&[(20, 1)]);
-    w.rounds(5);
-    let (_, held) = w.holders()[0];
-    let holder = w.cands.get_mut(&20).unwrap();
-    assert_eq!(holder.handle_peer(10, back(false)), vec![]);
-    assert_eq!(holder.holding(), Some(held));
-    holder.handle_peer(10, back(true));
-    assert!(holder.is_handing_over());
-}
-
-#[test]
-fn a_holder_gives_way_to_no_claim_from_behind_its_state_version() {
-    for (version, gives_way) in [(4, false), (5, true)] {
-        let mut w = World::new(&[(20, 1)]);
-        w.cands.get_mut(&20).unwrap().set_version(5);
-        w.rounds(5);
-        let holder = w.cands.get_mut(&20).unwrap();
-        assert!(holder.holding().is_some());
-        let back = PeerMessage::Back {
-            rank: 0,
-            version,
-            incarnation: 1,
-            token: token(1),
-            claims: true,
-        };
-        holder.handle_peer(10, back);
-        assert_eq!(holder.is_handing_over(), gives_way, "version {version}");
-    }
-}
-
-/// Voter 3 missed the handover from 10 to 30 and still names 10. A
-/// contender that 10 blocks this way tells it the epoch which voter 3 keeps
-/// for it, and not the newest it knows: that one is 30's.
-#[test]
-fn a_contender_names_the_epoch_that_is_kept_for_the_member_it_tells() {
-    let mut w = World::new(&[(10, 0), (30, 2)]);
-    w.rounds(3);
-    let (_, old) = w.holders()[0];
-    w.down.insert(3);
-    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
-    w.run(10, out);
-    assert_eq!(w.holders(), vec![(30, next_token(old))]);
-    let mut c = HoldCandidate::new(20, 1, config(), 1);
-    c.set_wish(Wish::Hold);
-    let mut told = BTreeMap::new();
-    let mut out = c.ask_now();
-    while let Some(o) = out.pop() {
-        match o {
-            Output::Request(v, request) => {
-                let reply = w.voters.get_mut(&v).unwrap().handle(20, &request);
-                out.extend(c.handle(v, sign(v, 20, reply)));
-            }
-            Output::Peer(to, PeerMessage::Back { token, .. }) => {
-                told.insert(to, token);
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(told, BTreeMap::from([(10, old), (30, next_token(old))]));
-}
-
-#[test]
-fn a_refused_attempt_claims_only_what_its_program_waits_for() {
-    for wish in [Wish::Nothing, Wish::Attempt, Wish::Hold] {
-        let mut w = World::new(&[(20, 1)]);
-        w.rounds(5);
-        // 10 ranks first, and asks while 20 holds.
-        let mut c = HoldCandidate::new(10, 1, config(), 0);
-        let asked = c.ask_now();
-        c.set_wish(wish);
-        w.cands.insert(10, c);
-        w.run(10, asked);
-        let expected = match wish {
-            Wish::Hold => 10,
-            _ => 20,
-        };
-        assert_eq!(w.holders()[0].0, expected, "{wish:?}");
-    }
-}
-
-#[test]
-fn a_take_over_needs_a_valid_certificate_for_this_lifetime() {
-    let votes = |token: Stamp, holder: Holder, voters: &[WorkerId]| {
-        Certificate::from_votes(
-            token,
-            holder,
-            voters
-                .iter()
-                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, &Key(v))),
-        )
-    };
-    let take = |c: &mut HoldCandidate, certificate: Certificate| {
-        c.handle_peer(
-            10,
-            PeerMessage::TakeOver {
-                token: certificate.token,
-                certificate: Some(certificate),
-                version: 0,
-                back: false,
-            },
-        )
-    };
-    // A minority, another lifetime, a non-voter, a forged vote: the
-    // successor asks instead of holding.
-    for bad in [
-        votes(token(4), lifetime(30), &[1]),
-        votes(
-            token(4),
-            Holder {
-                worker: 30,
-                incarnation: 2,
-            },
-            &[1, 2],
-        ),
-        votes(token(4), lifetime(30), &[1, 9]),
-        {
-            let mut c = votes(token(4), lifetime(30), &[1, 2]);
-            c.votes[1].signature[3] ^= 1;
-            c
-        },
-    ] {
-        let mut c = HoldCandidate::new(30, 1, config(), 5);
-        let out = take(&mut c, bad);
-        assert_eq!(c.holding(), None);
-        assert!(
-            out.iter()
-                .all(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. })))
-        );
-    }
-    let mut c = HoldCandidate::new(30, 1, config(), 5);
-    let good = votes(token(4), lifetime(30), &[1, 3]);
-    let out = take(&mut c, good.clone());
-    assert_eq!(
-        out,
-        vec![Output::Event(HoldEvent::Acquired {
-            token: token(4),
-            certificate: good.clone()
-        })]
+    let out = c.handle_peer(10, back);
+    w.run(30, out);
+    let c = w.cands.get_mut(&30).unwrap();
+    c.set_wish(Wish::Nothing);
+    let out = c.abandon();
+    w.run(30, out);
+    w.take_events();
+    let out = w.cands.get_mut(&20).unwrap().hand_over(lifetime(30));
+    w.run(20, out);
+    let events = w.take_events();
+    assert!(
+        !events.iter().any(|(id, e)| *id == 30
+            && matches!(
+                e,
+                HoldEvent::Stopped {
+                    reason: StopReason::HandingOver { .. },
+                    ..
+                }
+            )),
+        "{events:?}"
     );
-    // A voter evicted for lying does not count toward a certificate.
-    let mut c = HoldCandidate::new(30, 1, config(), 5);
-    c.evict(Key(3).bytes());
-    assert!(!c.certified(&good));
-    take(&mut c, good);
-    assert_eq!(c.holding(), None);
+    assert_eq!(w.holders()[0].0, 30);
 }
 
 #[test]
@@ -1331,7 +1046,10 @@ fn a_rival_that_never_won_does_not_stop_the_holder() {
     // holder's; voters 1 and 2 confirm, and the holder keeps the hold.
     w.down.clear();
     w.take_events();
-    w.rounds(100);
+    for _ in 0..100 {
+        w.rounds(1);
+        act(&mut w, HoldCandidate::confirm);
+    }
     assert_eq!(w.holders(), vec![(10, t)]);
     let events = w.take_events();
     assert!(
@@ -1353,7 +1071,7 @@ fn a_rival_that_never_won_does_not_stop_the_holder() {
         .unwrap()
         .handle(11, &grant(2, t.epoch + 2));
     w.down.clear();
-    w.rounds(4);
+    act(&mut w, HoldCandidate::confirm);
     assert_eq!(w.holders(), vec![]);
     assert_eq!(w.stopped(), vec![(10, StopReason::Superseded)]);
 }
@@ -1367,12 +1085,15 @@ fn a_holder_ignores_a_refusal_of_its_own_older_confirm() {
     w.take_events();
     let c = w.cands.get_mut(&10).unwrap();
     // A confirm round starts with version 22, and the holder's version
-    // rises to 23 before any voter answers; the resend carries 23.
+    // rises to 23 before any voter answers; then the links close, and the
+    // requests that go out again carry 23.
     let first = c.confirm();
     assert_eq!(first.len(), 3);
     c.set_version(23);
-    assert!(c.tick().is_empty());
-    let resend = c.tick();
+    let resend: Vec<Output> = [1, 2, 3]
+        .into_iter()
+        .flat_map(|v| c.link_closed(v))
+        .collect();
     assert_eq!(resend.len(), 3);
     let request = |out: &[Output], to: WorkerId| {
         out.iter()
@@ -1390,7 +1111,12 @@ fn a_holder_ignores_a_refusal_of_its_own_older_confirm() {
     let refused = v1.handle(10, &request(&first, 1));
     assert_eq!(refusal(&refused), Some(Refusal::Behind { version: 23 }));
     let c = w.cands.get_mut(&10).unwrap();
-    assert!(c.handle(1, sign(1, 10, refused)).is_empty());
+    // The refusal only asks voter 1 again, under version 23.
+    let again = c.handle(1, sign(1, 10, refused));
+    assert!(matches!(
+        again.as_slice(),
+        [Output::Request(1, HoldRequest::Confirm { version: 23, .. })]
+    ));
     assert_eq!(c.holding(), Some(t));
     assert!(c.handle(1, sign(1, 10, granted)).is_empty());
     let reply = w
@@ -1433,14 +1159,14 @@ fn a_voter_that_missed_the_grant_takes_the_confirm_as_the_grant() {
     // Voter 3 is reachable again; then voter 1 is gone for good. The holder
     // confirms with 2 and 3.
     w.down.clear();
-    w.rounds(4);
+    act(&mut w, |c| c.voter_back(3));
     let d = w.voters[&3].durable();
     assert_eq!((d.highest, d.holder.map(|h| h.worker)), (t, Some(10)));
     w.down.insert(1);
     w.take_events();
-    w.rounds(100);
+    act(&mut w, HoldCandidate::confirm);
+    assert_eq!(said(&mut w), vec!["confirmed"]);
     assert_eq!(w.holders(), vec![(10, t)]);
-    assert!(w.stopped().is_empty());
 
     // A confirm is not a grant where the voter's own check fails.
     let mut v = HoldVoter::new();
@@ -1468,6 +1194,7 @@ fn a_release_takes_a_token_before_a_late_grant_can() {
         token: token(5),
         successor: None,
         version: 0,
+        waits: false,
     };
     assert!(matches!(v.handle(10, &release), HoldReply::Released { .. }));
     assert_eq!(v.durable().highest, token(5));
@@ -1556,10 +1283,7 @@ fn an_abandoned_attempt_leaves_no_grant_behind() {
         .into_iter()
         .map(|v| (v, HoldVoter::new()))
         .collect();
-    let mut out = c.tick();
-    while !c.is_attempting() || out.is_empty() {
-        out = c.tick();
-    }
+    let out = c.resume();
     // Pre-votes: every voter would grant.
     for o in out {
         if let Output::Request(v, req) = o {
@@ -1702,15 +1426,29 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
             }
         }
     }
-    // No answer comes back, and then there is no way to the voters.
+    // No answer comes back, and then there is no way to the voters, for
+    // its grant round nor for the release of it that follows.
+    let mut out = Vec::new();
     for v in [1, 2, 3] {
-        c20.unreachable(v, asked);
+        out.extend(c20.unreachable(v, asked));
     }
-    assert!(!c20.is_attempting());
+    for o in out {
+        if let Output::Request(v, req) = o {
+            c20.unreachable(v, req.round());
+        }
+    }
+    assert!(c20.is_releasing(), "a release has no deadline");
+    c20.set_wish(Wish::Nothing);
     w.cands.insert(20, c20);
-    // 10 asks, is held up by 20 at two voters, and tells 20 it is back;
-    // 20's release, asked again, reaches them, and 10 holds.
-    w.rounds(20);
+    // 10 asks, is held up by 20 at two voters, and tells 20 it is back.
+    w.rounds(1);
+    assert!(w.holders().is_empty());
+    // A way to the voters is back: 20's release, asked again, reaches
+    // them, and 10 holds.
+    for v in [1, 2, 3] {
+        let out = w.cands.get_mut(&20).unwrap().voter_back(v);
+        w.run(20, out);
+    }
     assert_eq!(w.holders().len(), 1);
     assert_eq!(w.holders()[0].0, 10);
 }
@@ -1731,15 +1469,16 @@ fn a_minority_of_voters_is_not_enough() {
     w.down.extend([2, 3]);
     w.rounds(50);
     assert!(w.holders().is_empty());
+    // A link to voter 3 opens.
     w.down.remove(&3);
-    w.rounds(20);
+    act(&mut w, |c| c.voter_back(3));
     assert_eq!(w.holders().len(), 1);
 }
 
 #[test]
 fn a_candidate_ignores_foreign_and_repeated_replies() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);
-    let out = c.tick();
+    let out = c.resume();
     let Output::Request(_, HoldRequest::PreVote { round, .. }) = out[0] else {
         panic!()
     };
@@ -1752,7 +1491,7 @@ fn a_candidate_ignores_foreign_and_repeated_replies() {
         c.handle(99, sign(99, 10, yes(round))).is_empty(),
         "not a voter"
     );
-    assert!(
+    assert_eq!(
         c.handle(
             1,
             sign(
@@ -1763,9 +1502,15 @@ fn a_candidate_ignores_foreign_and_repeated_replies() {
                     ..round
                 })
             )
-        )
-        .is_empty(),
-        "other round"
+        ),
+        vec![Output::Withdraw(
+            1,
+            RoundId {
+                seq: round.seq + 7,
+                ..round
+            }
+        )],
+        "another round: withdrawn, as it may name this candidate"
     );
     // Signed by another voter's key, by nobody's, or for another
     // candidate: not counted.
@@ -1782,17 +1527,13 @@ fn a_candidate_ignores_foreign_and_repeated_replies() {
 }
 
 #[test]
-fn unanswered_requests_are_resent() {
+fn an_unanswered_request_goes_out_again_when_its_link_closes() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);
-    assert_eq!(c.tick().len(), 3);
-    assert!(c.tick().is_empty());
-    let again = c.tick();
+    assert_eq!(c.resume().len(), 3);
+    assert!(c.heartbeat().is_empty(), "nothing goes out again by itself");
+    let again = c.link_closed(1);
     let HoldRequest::PreVote { round, .. } = (match &again[..] {
-        [
-            Output::Request(1, r),
-            Output::Request(2, _),
-            Output::Request(3, _),
-        ] => r.clone(),
+        [Output::Request(1, r)] => r.clone(),
         other => panic!("{other:?}"),
     }) else {
         panic!()
@@ -1809,22 +1550,38 @@ fn unanswered_requests_are_resent() {
             },
         ),
     );
-    assert!(c.tick().is_empty());
-    assert_eq!(c.tick().len(), 2, "voter 2 answered");
+    // Voter 2 answered, and drops the pre-vote it keeps once it learns of
+    // the close: it goes again all the same.
+    assert_eq!(c.link_closed(2).len(), 1);
+    assert_eq!(c.link_closed(3).len(), 1);
 }
 
 #[test]
-fn a_suspected_holder_stops_and_holds_again_under_a_new_grant() {
+fn a_suspected_holder_asks_the_voters_and_holds_on_if_they_confirm() {
     let mut w = World::new(&[(10, 0), (20, 1)]);
     w.rounds(3);
     assert_eq!(w.holders(), vec![(10, token(1))]);
     w.take_events();
     let out = w.cands.get_mut(&10).unwrap().suspected();
-    assert!(w.cands[&10].holding().is_none(), "stops at once");
+    assert_eq!(out.len(), 3, "asks every voter at once");
     w.run(10, out);
-    assert_eq!(w.stopped(), vec![(10, StopReason::Suspected)]);
-    w.rounds(2);
-    assert_eq!(w.holders(), vec![(10, token(2))]);
+    assert_eq!(said(&mut w), vec!["confirmed"]);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+}
+
+#[test]
+fn a_suspected_holder_stops_if_the_voters_granted_another() {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    w.rounds(3);
+    let quiet = w.cands.remove(&10).unwrap();
+    w.verdict(10, Verdict::Dead);
+    w.rounds(10);
+    assert_eq!(w.holders(), vec![(20, token(2))]);
+    w.cands.insert(10, quiet);
+    w.take_events();
+    let out = w.cands.get_mut(&10).unwrap().suspected();
+    w.run(10, out);
+    superseded_then_claims(&mut w);
 }
 
 #[test]
@@ -1845,32 +1602,7 @@ fn a_newer_epoch_from_elsewhere_stops_the_holder() {
 }
 
 #[test]
-fn a_confirm_asked_for_is_a_round_of_its_own() {
-    let mut w = World::new(&[(10, 0)]);
-    w.rounds(3);
-    w.take_events();
-    let c = w.cands.get_mut(&10).unwrap();
-    let first = c.confirm();
-    let second = c.confirm();
-    assert_ne!(first[0], second[0], "a new round");
-    // Replies to the dropped round are ignored.
-    let Output::Request(_, old) = &first[0] else {
-        panic!()
-    };
-    let reply = w.voters.get_mut(&1).unwrap().handle(10, old);
-    assert!(
-        w.cands
-            .get_mut(&10)
-            .unwrap()
-            .handle(1, sign(1, 10, reply))
-            .is_empty()
-    );
-    w.run(10, second);
-    assert_eq!(
-        w.take_events(),
-        vec![(10, HoldEvent::Confirmed { token: token(1) })]
-    );
-    // Not holding: nothing.
+fn only_a_holder_confirms() {
     assert!(HoldCandidate::new(5, 1, config(), 0).confirm().is_empty());
 }
 
@@ -1902,6 +1634,12 @@ mod voter_properties {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// Whether the model takes `h`'s lifetime for dead.
+    fn takes_for_dead(dead: &BTreeMap<WorkerId, Option<u64>>, h: Holder) -> bool {
+        dead.get(&h.worker)
+            .is_some_and(|d| d.is_none_or(|d| h.incarnation <= d))
+    }
 
     #[derive(Clone, Debug)]
     enum Step {
@@ -1993,20 +1731,38 @@ mod voter_properties {
             steps in prop::collection::vec(step(), 1..200)
         ) {
             let mut v = HoldVoter::new();
-            // The model: the tokens granted, and the members declared dead
-            // or known to run another lifetime.
+            // The model: the tokens granted, the newest lifetime of each
+            // member declared dead (`None`: whichever, as none was known),
+            // and the lifetime each member is known to run. A verdict is on
+            // the lifetime known, by its link or else as holder of record,
+            // and ends that one and the older ones only.
             let mut granted: BTreeSet<Stamp> = BTreeSet::new();
-            let mut dead: BTreeSet<WorkerId> = BTreeSet::new();
+            let mut dead: BTreeMap<WorkerId, Option<u64>> = BTreeMap::new();
             let mut lifetimes: BTreeMap<WorkerId, u64> = BTreeMap::new();
             for s in steps {
                 let before = v.clone();
                 let request = match s {
                     Step::Verdict(m, verdict) => {
+                        let held = v.durable().holder.filter(|h| h.worker == m);
+                        let known = lifetimes.get(&m).copied().or(held.map(|h| h.incarnation));
                         v.verdict(m, verdict);
-                        if verdict == Verdict::Dead {
-                            dead.insert(m);
-                        } else {
-                            dead.remove(&m);
+                        match (verdict, known) {
+                            (Verdict::Dead, Some(i)) => {
+                                let newest = dead.get(&m).copied().flatten().map_or(i, |d| d.max(i));
+                                dead.insert(m, Some(newest));
+                            }
+                            (Verdict::Dead, None) => {
+                                dead.insert(m, None);
+                            }
+                            (_, Some(i)) => {
+                                if dead.get(&m).is_some_and(|d| d.is_none_or(|d| d == i)) {
+                                    dead.remove(&m);
+                                }
+                                lifetimes.entry(m).or_insert(i);
+                            }
+                            (_, None) => {
+                                dead.remove(&m);
+                            }
                         }
                         continue;
                     }
@@ -2021,7 +1777,7 @@ mod voter_properties {
                         lifetimes.clear();
                         continue;
                     }
-                    Step::PreVote { version, .. } => HoldRequest::PreVote { round: r(1), version },
+                    Step::PreVote { version, .. } => HoldRequest::PreVote { round: r(1), version, probe: false },
                     Step::Grant { inc, epoch, version, .. } => HoldRequest::Grant {
                         round: RoundId { incarnation: inc, seq: 1 },
                         token: token(epoch),
@@ -2037,6 +1793,7 @@ mod voter_properties {
                         token: token(epoch),
                         successor: successor.map(|(worker, incarnation)| Holder { worker, incarnation }),
                         version,
+                        waits: false,
                     },
                 };
                 let from = match s {
@@ -2066,7 +1823,7 @@ mod voter_properties {
                         if let Some(h) = d.holder
                             && h.worker != to.worker
                         {
-                            let over = dead.contains(&h.worker)
+                            let over = takes_for_dead(&dead, h)
                                 || lifetimes.get(&h.worker).is_some_and(|&i| i != h.incarnation);
                             let own = handover && h.worker == from;
                             prop_assert!(
@@ -2077,7 +1834,7 @@ mod voter_properties {
                         if handover {
                             // Only to a successor whose lifetime is not
                             // over, at the epoch after the released one.
-                            prop_assert!(!dead.contains(&to.worker));
+                            prop_assert!(!takes_for_dead(&dead, to));
                             prop_assert!(
                                 lifetimes.get(&to.worker).is_none_or(|&i| i == to.incarnation)
                             );
@@ -2115,6 +1872,7 @@ fn a_voter_with_a_newer_version_refuses_a_handover() {
         token: token(1),
         successor: Some(lifetime(30)),
         version,
+        waits: false,
     };
     let before = v.durable();
     assert_eq!(
@@ -2132,10 +1890,36 @@ fn a_voter_with_a_newer_version_refuses_a_handover() {
                 token: token(1),
                 successor: None,
                 version: 0,
+                waits: false,
             }
         ),
         HoldReply::Released { .. }
     ));
+}
+
+/// A voter that sees no path from the successor takes the release, votes
+/// for nobody, and keeps no epoch for the successor; a copy of the
+/// handover, once it sees one, is a handover again.
+#[test]
+fn a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from() {
+    let mut v = HoldVoter::new();
+    v.handle(10, &grant(1, 1));
+    let handover = HoldRequest::Release {
+        round: r(2),
+        token: token(1),
+        successor: Some(lifetime(30)),
+        version: 0,
+        waits: false,
+    };
+    let reply = v.handle_on(10, 0, &handover, |m| m != 30);
+    assert_eq!(refusal(&reply), Some(Refusal::NoPath));
+    assert_eq!(v.holding(), None, "it keeps no epoch for 30");
+    assert!(v.durable().released);
+    let reply = v.handle_on(10, 0, &handover, |_| true);
+    assert!(
+        matches!(reply, HoldReply::Granted { holder, .. } if holder == lifetime(30)),
+        "{reply:?}"
+    );
 }
 
 #[test]
@@ -2149,6 +1933,7 @@ fn a_handover_under_an_older_version_becomes_a_release() {
         &HoldRequest::PreVote {
             round: r(1),
             version: 0,
+            probe: false,
         },
     );
     let mut d = w.voters[&2].durable();
@@ -2256,7 +2041,7 @@ fn a_former_holder_never_releases_its_successors_epoch() {
 }
 
 #[test]
-fn a_confirm_round_asks_every_voter_again() {
+fn an_unconfirmed_holder_asks_again_also_those_that_refused() {
     let mut w = World::new(&[(10, 0)]);
     w.rounds(3);
     let (_, held) = w.holders()[0];
@@ -2274,10 +2059,8 @@ fn a_confirm_round_asks_every_voter_again() {
     *w.voters.get_mut(&1).unwrap() = HoldVoter::from_durable(d);
     w.down.remove(&2);
     w.take_events();
-    // Within its rounds, the holder asks voter 1 again and is confirmed.
-    for _ in 0..8 {
-        w.tick(10);
-    }
+    // Voter 2 is back: the holder asks voter 1 again too, and is confirmed.
+    act(&mut w, |c| c.voter_back(2));
     assert!(
         w.take_events()
             .iter()
@@ -2300,7 +2083,8 @@ fn a_holder_takes_its_new_rank() {
         20,
         "two candidates of rank 0: no handover"
     );
-    w.cands.get_mut(&20).unwrap().set_rank(1);
+    let out = w.cands.get_mut(&20).unwrap().set_rank(1);
+    w.run(20, out);
     w.rounds(12);
     assert_eq!(w.holders()[0].0, 10);
 }
@@ -2318,6 +2102,7 @@ fn a_release_majority_may_count_a_voter_that_keeps_another_stray_grant() {
         token: token(epoch),
         successor: None,
         version: 0,
+        waits: false,
     };
     // Candidate 20's grant of epoch 1 reached voter 0 alone; candidate 10
     // won epoch 2 at the other four.
@@ -2389,6 +2174,8 @@ mod composite {
     use proptest::prelude::*;
 
     use super::*;
+    use std::collections::BTreeSet;
+
     use crate::machine::{CandidateInput, VoterInput, VoterOutput};
 
     #[derive(Clone, Debug)]
@@ -2409,6 +2196,7 @@ mod composite {
         Request(WorkerId, WorkerId, HoldRequest),
         Reply(WorkerId, WorkerId, HoldReply),
         Peer(WorkerId, WorkerId, PeerMessage),
+        Withdraw(WorkerId, WorkerId, RoundId),
     }
 
     #[derive(Clone)]
@@ -2463,8 +2251,28 @@ mod composite {
                 match o {
                     Output::Request(v, req) => self.wire.push(Wire::Request(id, v, req)),
                     Output::Peer(to, msg) => self.wire.push(Wire::Peer(id, to, msg)),
+                    Output::Withdraw(v, round) => self.wire.push(Wire::Withdraw(id, v, round)),
                     Output::Event(e) => out.push(e),
                 }
+            }
+        }
+
+        /// Steps voter `v`, storing what it asks to before its replies
+        /// leave, and puts the replies on the wire, with those that fall
+        /// due then.
+        fn voter(&mut self, v: WorkerId, input: VoterInput) {
+            let voter = self.voters.get_mut(&v).unwrap();
+            let mut o = Vec::new();
+            voter.step(input, &mut o);
+            let mut i = 0;
+            while i < o.len() {
+                if let Some(d) = o[i].store.take() {
+                    voter.step(VoterInput::Stored(d), &mut o);
+                }
+                i += 1;
+            }
+            for VoterOutput { to, reply, .. } in o {
+                self.wire.push(Wire::Reply(v, to, reply));
             }
         }
     }
@@ -2477,7 +2285,8 @@ mod composite {
             let pick = |i: usize| CANDIDATES[i % CANDIDATES.len()];
             match step {
                 Step::Tick(i) if self.wants.contains(&pick(i)) => {
-                    self.candidate(pick(i), CandidateInput::Tick, out)
+                    self.candidate(pick(i), CandidateInput::Heartbeat, out);
+                    self.candidate(pick(i), CandidateInput::Resume, out)
                 }
                 Step::Tick(_) => {}
                 Step::Release(i) => self.candidate(pick(i), CandidateInput::Release, out),
@@ -2503,16 +2312,17 @@ mod composite {
                     let n = self.wire.len();
                     match self.wire.remove(i % n) {
                         Wire::Request(from, v, request) => {
-                            let mut o = Vec::new();
-                            let voter = self.voters.get_mut(&v).unwrap();
-                            voter.step(VoterInput::Request { from, request }, &mut o);
-                            for VoterOutput { to, reply, store } in o {
-                                // The state is stored before the reply leaves.
-                                if let Some(d) = store {
-                                    voter.step(VoterInput::Stored(d), &mut Vec::new());
-                                }
-                                self.wire.push(Wire::Reply(v, to, reply));
-                            }
+                            self.voter(
+                                v,
+                                VoterInput::Request {
+                                    from,
+                                    link: 0,
+                                    request,
+                                },
+                            );
+                        }
+                        Wire::Withdraw(from, v, round) => {
+                            self.voter(v, VoterInput::Withdraw { from, round });
                         }
                         Wire::Reply(v, to, reply) => {
                             let signed = sign(v, to, reply);
@@ -2626,33 +2436,37 @@ mod composite {
             prop_assert!(law::whole_state(Net::new(), &steps).is_ok());
             let mut net = Net::new();
             let mut held: BTreeMap<Stamp, WorkerId> = BTreeMap::new();
+            // Members whose back claimed the hold from a candidate.
+            let mut claimed: BTreeSet<(WorkerId, WorkerId)> = BTreeSet::new();
             for s in steps {
-                // A candidate hands the hold over when asked, or when one
-                // that ranks before it is back; never otherwise.
+                // A candidate hands the hold over when asked, or to one that
+                // ranks before it and claimed it by a back; never otherwise.
                 let asked = match &s {
-                    Step::HandOver(..) => None,
+                    Step::HandOver(..) => false,
                     Step::Deliver(i) if !net.wire.is_empty() => {
-                        match &net.wire[i % net.wire.len()] {
-                            Wire::Peer(from, to, PeerMessage::Back { .. }) => Some((*from, *to)),
-                            _ => Some((0, 0)),
+                        if let Wire::Peer(from, to, PeerMessage::Back { claims: true, .. }) =
+                            &net.wire[i % net.wire.len()]
+                        {
+                            claimed.insert((*from, *to));
                         }
+                        true
                     }
-                    _ => Some((0, 0)),
+                    _ => true,
                 };
                 let mut out = Vec::new();
                 net.step(s, &mut out);
                 for e in &out {
-                    if let (
-                        Some((back, holder)),
-                        HoldEvent::Stopped {
-                            reason: StopReason::HandingOver { successor },
-                            ..
-                        },
-                    ) = (asked, e)
+                    if let HoldEvent::Stopped {
+                        reason: StopReason::HandingOver { successor },
+                        ..
+                    } = e
+                        && asked
                     {
                         let rank = |w: WorkerId| CANDIDATES.iter().position(|&c| c == w);
                         prop_assert!(
-                            successor.worker == back && rank(back) < rank(holder),
+                            claimed
+                                .iter()
+                                .any(|&(b, h)| b == successor.worker && rank(b) < rank(h)),
                             "handed over to {:?} unasked", successor
                         );
                     }
@@ -2666,4 +2480,38 @@ mod composite {
             }
         }
     }
+}
+
+/// 10 waits at voters 1 and 2, as voter 3 is out of its reach. Voter 2
+/// names 20 as holder of epoch 2, and 20 hears that 10 is back; 20 lets go
+/// and voter 2 says yes. Voter 1 then names 20 at epoch 2 too: it took a
+/// handover of that epoch after 20's release came, and keeps it until it
+/// hears the release again. 20 hears once more that 10 is back.
+#[test]
+fn a_candidate_tells_a_holder_again_when_a_voter_keeps_an_epoch_it_let_go() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |refusal, e| HoldReply::PreVote {
+        round: r(1),
+        refusal,
+        highest: token(e),
+    };
+    let held = Some(Refusal::Held { holder: 20 });
+    let backs = |out: &[Output]| {
+        (out.iter())
+            .filter(|o| matches!(o, Output::Peer(20, PeerMessage::Back { claims: true, .. })))
+            .count()
+    };
+    c.voters_out_of_reach([3].into());
+    c.resume();
+    c.unreachable(3, r(1));
+    let out = c.handle(2, sign(2, 10, pre_vote(held, 2)));
+    assert_eq!(backs(&out), 1, "{out:?}");
+    assert_eq!(backs(&c.handle(2, sign(2, 10, pre_vote(None, 2)))), 0);
+    let out = c.handle(1, sign(1, 10, pre_vote(held, 2)));
+    assert_eq!(backs(&out), 1, "told again: {out:?}");
+    assert_eq!(
+        backs(&c.handle(1, sign(1, 10, pre_vote(held, 2)))),
+        0,
+        "once"
+    );
 }

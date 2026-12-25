@@ -111,6 +111,7 @@
 //! byte.
 
 mod links;
+mod waiting;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -124,7 +125,7 @@ use noxerve_replication::epoch::{
 use noxerve_replication::hold::{
     Certificate, Faults, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest,
     HoldVoter, Holder, Instance, Output, PeerMessage, Proof, RoundId, SignedReply, SinkFence,
-    SinkRefusal, StopReason, Verdict, VoteSeal, VoterDurable, VoterKey, VoterSet, next_token,
+    SinkRefusal, StopReason, Verdict, VoteSeal, VoterDurable, VoterKey, VoterSet, Wish, next_token,
 };
 use noxerve_replication::register::{
     self, Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply,
@@ -133,6 +134,7 @@ use noxerve_replication::register::{
 
 use crate::linearizable::{self, CasResult, EpochCall, Op, RegisterOp};
 use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
+use noxerve_replication::links::Links;
 
 /// SplitMix64: small, fast and the same everywhere.
 #[derive(Clone, Debug)]
@@ -308,6 +310,8 @@ fn client_id(i: usize) -> WorkerId {
 enum Msg {
     Hold(HoldRequest),
     HoldReply(SignedReply),
+    /// A candidate's pre-votes of this round and older ones wait no more.
+    Withdraw(RoundId),
     Peer(PeerMessage),
     Register(Request<u64>),
     RegisterReply(Box<Reply<u64>>),
@@ -325,11 +329,17 @@ enum Ev {
     Deliver {
         from: WorkerId,
         to: WorkerId,
-        msg: Msg,
+        msg: Box<Msg>,
+        /// The link of a hold message.
+        link: Option<u64>,
     },
     /// The links of a client found no way to a voter for a request of this
     /// round.
     NoWay(WorkerId, WorkerId, RoundId),
+    /// A client's link to a voter closed.
+    LinkClosed(WorkerId, WorkerId),
+    /// The same link, with this id, closed at the voter's end.
+    VoterLinkClosed(WorkerId, WorkerId, u64),
     Wake(WorkerId),
     /// A client's next hold round.
     Round(WorkerId),
@@ -550,6 +560,13 @@ pub struct Bus {
     /// Whether every epoch operation must complete once healed.
     epoch_live: bool,
     errors: Vec<String>,
+    /// The links between clients and voters.
+    links: Links,
+    /// Whether a run broke the waiting law already.
+    waiting_broken: bool,
+    /// What each voter said last of a pre-vote to each candidate: its
+    /// round and its refusal.
+    said: BTreeMap<(WorkerId, WorkerId), (RoundId, Option<noxerve_replication::hold::Refusal>)>,
     report: Report,
 }
 
@@ -558,15 +575,8 @@ impl Bus {
     pub fn new(p: Params, seed: u64, log: bool) -> Self {
         let servers: Vec<WorkerId> = (1..=p.servers as WorkerId).collect();
         let hold = HoldConfig::new(servers.clone())
-            .map(|c| {
-                c.with_scheme(MODEL)
-                    .with_step(2)
-                    .with_retry(4)
-                    .with_resend(2)
-                    .with_renew(10)
-            })
-            .and_then(|c| c.with_confirm(5, 40))
-            .expect("valid hold rounds");
+            .map(|c| c.with_scheme(MODEL))
+            .expect("voters");
         let register = RegisterConfig::majority(servers.clone()).expect("servers");
         let mut bus = Self {
             p,
@@ -615,6 +625,9 @@ impl Bus {
             epoch_started: Vec::new(),
             epoch_live: true,
             errors: Vec::new(),
+            links: Links::default(),
+            waiting_broken: false,
+            said: BTreeMap::new(),
             report: Report {
                 log: log.then(String::new),
                 ..Report::default()
@@ -830,10 +843,15 @@ impl Bus {
         self.at(t, Ev::Round(id));
     }
 
-    /// A client's hold round.
+    /// A client's hold round: membership's heartbeat, and the word to go
+    /// on.
     fn on_round(&mut self, id: WorkerId) {
         let Some(c) = self.client(id) else { return };
-        let out = c.candidate.tick();
+        // Every client's program wants the hold, also after it handed it
+        // over, as a program says at each step.
+        c.candidate.set_wish(Wish::Hold);
+        let mut out = c.candidate.heartbeat();
+        out.extend(c.candidate.resume());
         self.outputs(id, out);
         self.next_round(id);
         self.wake_client(id);
@@ -844,6 +862,7 @@ impl Bus {
             match o {
                 Output::Request(v, r) => self.send(id, v, Msg::Hold(r)),
                 Output::Peer(to, m) => self.send(id, to, Msg::Peer(m)),
+                Output::Withdraw(v, round) => self.send(id, v, Msg::Withdraw(round)),
                 Output::Event(e) => self.event(id, e),
             }
         }
@@ -947,6 +966,7 @@ impl Bus {
                     self.tenures[i].reason = Some(reason);
                 }
             }
+            HoldEvent::Unconfirmed { .. } => {}
             HoldEvent::HandedOver {
                 token,
                 successor,
@@ -1103,10 +1123,22 @@ impl Bus {
 
     fn handle(&mut self, ev: Ev) {
         match ev {
-            Ev::Deliver { from, to, msg } => {
+            Ev::Deliver {
+                from,
+                to,
+                msg,
+                link,
+            } => {
+                // A hold message on a link that closed since arrives
+                // nowhere, and closes nothing more.
+                if let Some(id) = link
+                    && !self.arrives(id)
+                {
+                    return;
+                }
                 let Some(node) = self.nodes.get(&to) else {
                     // The sink: never down, never paused.
-                    self.deliver(from, to, msg);
+                    self.deliver(from, to, *msg, link);
                     return;
                 };
                 if !node.up {
@@ -1114,11 +1146,19 @@ impl Bus {
                 }
                 if node.paused_until > self.now {
                     let t = node.paused_until;
-                    self.at(t, Ev::Deliver { from, to, msg });
+                    self.at(
+                        t,
+                        Ev::Deliver {
+                            from,
+                            to,
+                            msg,
+                            link,
+                        },
+                    );
                     return;
                 }
                 self.log(format_args!("{from}->{to} {msg:?}"));
-                self.deliver(from, to, msg);
+                self.deliver(from, to, *msg, link);
             }
             Ev::NoWay(id, voter, round) => {
                 let node = &self.nodes[&id];
@@ -1133,6 +1173,29 @@ impl Bus {
                 let Some(c) = self.client(id) else { return };
                 let out = c.candidate.unreachable(voter, round);
                 self.outputs(id, out);
+            }
+            Ev::LinkClosed(id, voter) => {
+                let node = &self.nodes[&id];
+                if node.paused_until > self.now {
+                    let t = node.paused_until;
+                    self.at(t, Ev::LinkClosed(id, voter));
+                    return;
+                }
+                let Some(c) = self.client(id) else { return };
+                let out = c.candidate.link_closed(voter);
+                self.outputs(id, out);
+            }
+            Ev::VoterLinkClosed(server, client, id) => {
+                let node = &self.nodes[&server];
+                if node.paused_until > self.now {
+                    let t = node.paused_until;
+                    self.at(t, Ev::VoterLinkClosed(server, client, id));
+                    return;
+                }
+                if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
+                    v.link_closed(client, id);
+                    self.due(server);
+                }
             }
             Ev::Wake(id) => {
                 let node = self.nodes.get_mut(&id).unwrap();
@@ -1183,7 +1246,8 @@ impl Bus {
                     "verdict {client}@{boot} {verdict:?} at {server}"
                 ));
                 if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
-                    v.verdict(client, verdict);
+                    v.verdict_on(client, boot, verdict);
+                    self.due(server);
                 }
             }
             Ev::WrongVerdict => {
@@ -1208,7 +1272,8 @@ impl Bus {
                     let boot = self.nodes[&client].boot;
                     self.log(format_args!("accuse {client}@{boot} at {server}"));
                     if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
-                        v.verdict(client, Verdict::Dead);
+                        v.verdict_on(client, boot, Verdict::Dead);
+                        self.due(server);
                     }
                     let t = self.now + self.rng.range(self.p.detect.0, self.p.detect.1);
                     self.at(
@@ -1222,8 +1287,13 @@ impl Bus {
                     );
                 } else if self.nodes[&client].paused_until <= self.now {
                     self.log(format_args!("suspect {client}"));
+                    let all = self.servers().into_iter().collect();
                     let c = self.client(client).unwrap();
-                    let out = c.candidate.suspected();
+                    // A client that hears no voter may be told as well that
+                    // all of them are out of reach.
+                    let mut out = c.candidate.voters_out_of_reach(all);
+                    out.extend(c.candidate.voters_out_of_reach(Default::default()));
+                    out.extend(c.candidate.suspected());
                     self.outputs(client, out);
                     self.wake_client(client);
                 }
@@ -1282,11 +1352,20 @@ impl Bus {
                 let one_way = self.rng.chance(300);
                 self.log(format_args!("partition {side:?} one-way {one_way}"));
                 self.partition = Some((side, one_way));
+                // The links that it cuts close.
+                for client in self.members().into_iter().filter(|&c| Self::is_client(c)) {
+                    for server in self.servers() {
+                        if self.cut(client, server) || self.cut(server, client) {
+                            self.close(client, server);
+                        }
+                    }
+                }
                 let t = self.now + self.rng.range(self.p.partition.0, self.p.partition.1);
                 self.at(t, Ev::Unpartition);
             }
             Ev::Unpartition => {
                 self.partition = None;
+                self.voters_back(self.servers());
                 let t = self.now + self.rng.range(1, 2 * self.p.partition_every);
                 self.at(t, Ev::Partition);
             }
@@ -1303,7 +1382,10 @@ impl Bus {
                 let t = self.now + self.rng.range(1, 2 * self.p.pause_every);
                 self.at(t, Ev::Pause);
             }
-            Ev::Heal => self.heal(),
+            Ev::Heal => {
+                self.heal();
+                self.voters_back(self.servers());
+            }
             Ev::Forge => self.forge(),
         }
     }
@@ -1350,6 +1432,8 @@ impl Bus {
         }
         self.report.crashes += 1;
         self.log(format_args!("crash {id}"));
+        // Its links close.
+        self.close_all(id);
         if let Some(i) = self.open.remove(&id) {
             self.tenures[i].stopped = Some(self.now);
         }
@@ -1388,6 +1472,28 @@ impl Bus {
         self.log(format_args!("restart {id} boot {boot}"));
         let register = RegisterConfig::majority(self.servers()).expect("servers");
         self.start(id, &register);
+        if !Self::is_client(id) {
+            self.voters_back(vec![id]);
+        }
+    }
+
+    /// The clients' links to `servers` may open again: each client that is
+    /// up hears that they are back.
+    fn voters_back(&mut self, servers: Vec<WorkerId>) {
+        let clients: Vec<WorkerId> = (self.nodes.iter())
+            .filter(|&(&c, n)| Self::is_client(c) && n.up && n.paused_until <= self.now)
+            .map(|(&c, _)| c)
+            .collect();
+        for client in clients {
+            let Some(c) = self.client(client) else {
+                continue;
+            };
+            let out: Vec<Output> = (servers.iter())
+                .flat_map(|&s| c.candidate.voter_back(s))
+                .collect();
+            self.outputs(client, out);
+            self.wake_client(client);
+        }
     }
 
     /// Ends the fault phase: a majority of the servers and every client form
@@ -1434,14 +1540,46 @@ impl Bus {
             node.pace = pace;
             if let Some(v) = node.voter.as_mut() {
                 for &(c, boot) in &lifetimes {
-                    v.verdict(c, Verdict::Alive);
+                    v.verdict_on(c, boot, Verdict::Alive);
                     v.lifetime(c, boot);
+                }
+            }
+            self.due(id);
+        }
+        // The links between clients open again: a waiting client tells each
+        // that voters named to it, and that it ranks before, that it is
+        // back, as the first `back` may have been lost.
+        let clients: Vec<WorkerId> = (self.members().into_iter())
+            .filter(|&c| Self::is_client(c) && self.nodes[&c].up)
+            .collect();
+        for &a in &clients {
+            for &b in &clients {
+                let rank = |s: &mut Self, c| s.client(c).map(|c| c.candidate.rank());
+                let (Some(ra), Some(rb)) = (rank(self, a), rank(self, b)) else {
+                    continue;
+                };
+                if a != b && ra < rb {
+                    let out = self.client(a).unwrap().candidate.holder_heard(b);
+                    self.outputs(a, out);
                 }
             }
         }
     }
 
-    fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg) {
+    /// Sends what voter `server` answers waiting pre-votes now.
+    fn due(&mut self, server: WorkerId) {
+        loop {
+            let node = self.nodes.get_mut(&server).unwrap();
+            let Some((to, reply)) = node.voter.as_mut().and_then(|v| v.due()) else {
+                return;
+            };
+            let link = node.voter.as_ref().and_then(|v| v.link(to));
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(server));
+            self.answer_on(server, to, Msg::HoldReply(signed), link);
+        }
+    }
+
+    fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg, link: Option<u64>) {
         if let Msg::Effect(certificate, id) = msg {
             self.sink(from, certificate, id);
             return;
@@ -1465,12 +1603,20 @@ impl Bus {
                 let reply = if self.liar == Some(to) {
                     lie(from, lifetime.unwrap_or_default(), &r)
                 } else {
-                    answer(mutant, voter, from, &r)
+                    answer(mutant, voter, from, link.unwrap_or_default(), &r)
                 };
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
-                self.send(to, from, Msg::HoldReply(signed));
+                self.answer_on(to, from, Msg::HoldReply(signed), link);
+                self.due(to);
+            }
+            Msg::Withdraw(round) => {
+                let node = self.nodes.get_mut(&to).unwrap();
+                if let Some(voter) = node.voter.as_mut() {
+                    voter.withdraw(from, round);
+                    self.due(to);
+                }
             }
             Msg::Register(r) => {
                 if let Request::Store { tag, value, .. } = &r {
@@ -1792,6 +1938,12 @@ impl Bus {
                 out.extend(c.candidate.release());
             } else {
                 effect = Some((token, certificate));
+                // Before some effects the program asks whether it still
+                // has the hold, as one does before a sink without a fence;
+                // the state version may rise while it asks.
+                if chance < 3_000 {
+                    out.extend(c.candidate.confirm());
+                }
                 if chance < 500 {
                     c.candidate.set_version(version + 1);
                 }
@@ -1871,14 +2023,39 @@ impl Bus {
         Ok(self.report)
     }
 
+    /// The most events a run takes, past which it ran away: each of the
+    /// m members wakes at most once in the shortest pace of a run of d
+    /// microseconds, and each wake leads to at most 8 events for each of
+    /// the m members: a request, its copy, its delivery, a reply and its
+    /// copy and delivery, and a second answer and its delivery. A run
+    /// past it has a loop of messages that feed one another, which would
+    /// otherwise grow until memory runs out. As no more events than that
+    /// are handled, no more than that are queued either.
+    fn most_events(&self) -> u64 {
+        let m = (self.p.servers + self.p.clients) as u64;
+        let d = self.p.faults + self.p.settle;
+        let pace = self.p.pace.0.min(self.p.pace_settled.0).max(1);
+        m * (d / pace + 1) * m * 8
+    }
+
     fn run_to_end(&mut self) -> Result<(), String> {
         let end = self.p.faults + self.p.settle;
+        let most = self.most_events();
+        let mut events = 0u64;
         while let Some(((t, _), ev)) = self.queue.pop_first() {
             if t > end {
                 break;
             }
+            events += 1;
+            if events > most || self.queue.len() as u64 > most {
+                return Err(format!(
+                    "ran away: more than {most} events by {t} µs, {} still queued",
+                    self.queue.len()
+                ));
+            }
             self.now = t;
             self.handle(ev);
+            self.check_waiting();
         }
         self.now = end;
         for &i in self.open.values() {
@@ -1893,6 +2070,9 @@ impl Bus {
         }
         if let Some(t) = self.tag_reused {
             return Err(format!("{t:?} was stored with two values"));
+        }
+        if let Some(law) = self.links.broken() {
+            return Err(format!("links: {law}"));
         }
         let end = self.p.faults + self.p.settle;
         let mut tenures: Vec<Tenure> = self
@@ -1954,8 +2134,8 @@ impl Bus {
                 }
             }
             // A tenure asked for once healed ends only when its holder gives
-            // the hold up, or with the run: no holder is superseded,
-            // suspected or left unconfirmed once membership is right. (A
+            // the hold up, or with the run: no holder is superseded or out
+            // of its voters' reach once membership is right. (A
             // grant asked for before may complete after healing under an
             // epoch already superseded, or with a majority that healing
             // left out; its holder stops, and asks again. A handed epoch is

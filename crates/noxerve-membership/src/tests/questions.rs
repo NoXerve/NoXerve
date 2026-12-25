@@ -69,7 +69,7 @@ fn a_verdict_is_preceded_by_a_question_to_each_witness() {
         }
         everyone_answers(round, o)
     });
-    let died = round_of(&events, &Event::Died(7)).expect("a verdict");
+    let died = round_of(&events, &Event::Died(7, None)).expect("a verdict");
     let asked: Vec<WorkerId> = pings
         .iter()
         .filter(|p| p.0 == died - 1)
@@ -101,15 +101,15 @@ fn a_witness_that_knows_better_prevents_the_verdict() {
         }
         _ => everyone_answers(round, o),
     });
-    let recovered = round_of(&events, &Event::Recovered(7));
+    let recovered = round_of(&events, &Event::Recovered(7, None));
     assert!(recovered.is_some(), "{events:?}");
-    assert_eq!(round_of(&events, &Event::Died(7)), None);
+    assert_eq!(round_of(&events, &Event::Died(7, None)), None);
 }
 
 #[test]
 fn a_question_that_nobody_answers_delays_nothing() {
     let answered = judge(7..=7, everyone_answers);
-    let died = round_of(&answered, &Event::Died(7)).expect("a verdict");
+    let died = round_of(&answered, &Event::Died(7, None)).expect("a verdict");
     // The questions are the first pings of the round before the verdict.
     let mut questions = 0;
     let unanswered = judge(7..=7, |round, o| {
@@ -122,7 +122,7 @@ fn a_question_that_nobody_answers_delays_nothing() {
         }
     });
     assert_eq!(questions, 3);
-    assert_eq!(round_of(&unanswered, &Event::Died(7)), Some(died));
+    assert_eq!(round_of(&unanswered, &Event::Died(7, None)), Some(died));
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn many_verdicts_at_once_share_the_questions() {
         }
         everyone_answers(round, o)
     });
-    let died = |e: &&(u64, Event)| matches!(e.1, Event::Died(_));
+    let died = |e: &&(u64, Event)| matches!(e.1, Event::Died(_, _));
     assert_eq!(events.iter().filter(died).count(), suspects.count());
     // Three questions, the regular probe and one out of turn.
     assert!(pings.values().all(|&n| n <= 5), "{pings:?}");

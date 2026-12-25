@@ -909,6 +909,13 @@ pub enum HoldMessage {
     /// From a voter to a candidate: the request named a voter set other
     /// than the one this voter is pinned to, which is this one.
     Voters(Vec<WorkerId>),
+    /// From a candidate to a voter: its pre-votes of this round and older
+    /// ones wait no more, and a yes to one names it no more
+    /// (protocol.md, section 7.5).
+    Withdraw {
+        /// The round it withdraws as of.
+        round: HoldRound,
+    },
     /// Between candidates.
     Peer {
         /// The voter set the sender uses, sorted.
@@ -1026,6 +1033,10 @@ pub enum HoldRequest {
         round: HoldRound,
         /// The candidate's state version.
         version: u64,
+        /// The candidate only asks for the voter's key: the pre-vote waits
+        /// nowhere. Absent when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        probe: bool,
     },
     /// "Grant me the hold under this token."
     Grant {
@@ -1057,6 +1068,10 @@ pub enum HoldRequest {
         successor: Option<HoldHolder>,
         /// The holder's state version.
         version: u64,
+        /// The sender makes way and waits for the hold still: the voter
+        /// names it. Left out when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        waits: bool,
     },
 }
 
@@ -1120,6 +1135,18 @@ pub enum HoldRefusal {
     Stale,
     /// The token is no longer the voter's newest, or is another member's.
     Superseded,
+    /// The voter sees no path from the successor of a handover: it took
+    /// the release and votes for no successor.
+    NoPath,
+    /// The voter named a better-ranked member, and grants only that one
+    /// while it names it.
+    Named {
+        /// The member named.
+        holder: WorkerId,
+    },
+    /// The voter takes the asker's lifetime for over, by membership's
+    /// verdict on it.
+    Dead,
 }
 
 /// A message between candidates.
@@ -1158,6 +1185,14 @@ pub enum HoldPeer {
         /// It answers the receiver's `back`.
         #[serde(default, skip_serializing_if = "is_false")]
         back: bool,
+    },
+    /// "My release of `token` found no way to `voter`, which keeps it for
+    /// me": to a member that claimed the sender's hold.
+    Unreleased {
+        /// The epoch released.
+        token: HoldToken,
+        /// The voter that no way took the release to.
+        voter: u64,
     },
 }
 

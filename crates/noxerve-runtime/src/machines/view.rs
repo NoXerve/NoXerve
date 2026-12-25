@@ -180,7 +180,7 @@ impl ViewMachine {
             let mut changed = false;
             for event in o.events {
                 let emitted = match event {
-                    MemberEvent::Joined(id) => self.peer_info(id).map(|info| {
+                    MemberEvent::Joined(id, _) => self.peer_info(id).map(|info| {
                         self.reported.insert(id, info.clone());
                         Event::Joined(info)
                     }),
@@ -192,11 +192,11 @@ impl ViewMachine {
                             self.reported.insert(id, info.clone()).as_ref() != Some(info)
                         })
                         .map(Event::Updated),
-                    MemberEvent::Died(id) => Some(Event::Left {
+                    MemberEvent::Died(id, _) => Some(Event::Left {
                         worker: id,
                         how: Gone::Failed,
                     }),
-                    MemberEvent::Left(id) => Some(Event::Left {
+                    MemberEvent::Left(id, _) => Some(Event::Left {
                         worker: id,
                         how: Gone::Left,
                     }),
@@ -204,10 +204,10 @@ impl ViewMachine {
                 };
                 changed |= matches!(
                     event,
-                    MemberEvent::Joined(_) | MemberEvent::Died(_) | MemberEvent::Left(_)
+                    MemberEvent::Joined(..) | MemberEvent::Died(..) | MemberEvent::Left(..)
                 );
                 let gone = match event {
-                    MemberEvent::Died(id) | MemberEvent::Left(id) => Some(id),
+                    MemberEvent::Died(id, _) | MemberEvent::Left(id, _) => Some(id),
                     _ => None,
                 };
                 out.push(Output::Member(event));

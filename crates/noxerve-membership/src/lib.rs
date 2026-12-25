@@ -147,6 +147,7 @@ mod exchange;
 pub mod list;
 pub mod machine;
 mod probe;
+mod reach;
 mod record;
 mod rng;
 mod rumors;
@@ -195,28 +196,47 @@ pub struct Outgoing {
     pub message: Message,
 }
 
+/// The start of a member's process that a record names, by its
+/// [`START_KEY`] metadata: the incarnation of that start. `None` if the
+/// record names none, or one that is not a number.
+pub type Start = Option<u64>;
+
+/// The start that `meta` names.
+pub fn start_of(meta: &Meta) -> Start {
+    meta.get(START_KEY)?.parse().ok()
+}
+
 /// Something that changed, for the caller to act on.
+///
+/// An event about a member's liveness names the start of the member's
+/// process it is about ([`Start`]), as the record it was taken on names it:
+/// a member that restarts runs a new start, and news of the old one, as a
+/// death that comes late, is no news of the new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A member entered the view: it is new, or it came back with a higher
     /// incarnation after being declared dead or gone.
-    Joined(WorkerId),
+    Joined(WorkerId, Start),
     /// A member is suspected. It stays in the view for now.
-    Suspected(WorkerId),
+    Suspected(WorkerId, Start),
     /// A suspected member refuted the suspicion.
-    Recovered(WorkerId),
+    Recovered(WorkerId, Start),
     /// A member announced a new address or new metadata.
     Updated(WorkerId),
     /// A member was declared dead and left the view.
-    Died(WorkerId),
+    Died(WorkerId, Start),
     /// A member left on purpose and left the view.
-    Left(WorkerId),
+    Left(WorkerId, Start),
     /// This member was suspected, declared dead or reported gone, and
     /// refuted it with a new incarnation.
     Refuted {
         /// The new incarnation.
         incarnation: u64,
     },
+    /// Which members are [out of reach](Membership::is_out_of_reach) may
+    /// have changed, with no other event that says so: this member no
+    /// longer hears enough others to decide anything, or does again.
+    Reach,
 }
 
 /// What a call produced: messages to send and events to handle. Two are
@@ -287,6 +307,17 @@ pub struct Membership {
     recent: BTreeMap<WorkerId, u64>,
     /// The member that sent the last fresh heartbeat.
     last_heard: Option<WorkerId>,
+    /// The members heard last, oldest first, each with the round it was
+    /// last heard in: as many as any verdict needs witnesses.
+    latest: VecDeque<(u64, WorkerId)>,
+    /// The round in which a member last came into the view.
+    grown: u64,
+    /// What [`Event::Reach`] last told: `None` while this member decides,
+    /// and otherwise the members it still hears.
+    cut_off: Option<Vec<WorkerId>>,
+    /// The round in which this member, degraded, came to hear too few,
+    /// while it does.
+    cut_at: Option<u64>,
     /// How many of this member's own probes in a row ended without an
     /// answer from anybody: no ack, no nack, and no fresh heartbeat.
     unanswered: u32,
@@ -329,8 +360,10 @@ pub struct Membership {
     watched_last: Option<WorkerId>,
     forwards: BTreeMap<u64, Forward>,
     rumors: Rumors,
-    /// Dead and left members: the progress when they were buried.
-    graves: VecDeque<(u64, WorkerId, u64)>,
+    /// Dead and left members, with the progress when they were buried and
+    /// the incarnation and start buried, as one incarnation may come again
+    /// in a later start.
+    graves: VecDeque<(u64, WorkerId, u64, Start)>,
     /// Members declared dead after they were in the view, to try again.
     lost: BTreeMap<WorkerId, Lost>,
     join: Option<Joining>,
@@ -402,6 +435,10 @@ impl Membership {
             last_fresh: 0,
             recent: BTreeMap::new(),
             last_heard: None,
+            latest: VecDeque::new(),
+            grown: 0,
+            cut_off: None,
+            cut_at: None,
             unanswered: 0,
             missed: 0,
             hears_nobody: false,

@@ -16,11 +16,11 @@
 //!
 //! - its connection closes, or its process dies: the worker releases the
 //!   hold at once;
-//! - it stops asking whether it has the hold: the worker releases the
-//!   hold once [`HoldOptions::stop_after`](crate::HoldOptions::stop_after)
-//!   of its own rounds have passed without a question;
-//! - the worker loses the hold: the lending ends, and the client learns
-//!   it on its next question.
+//! - the worker loses the hold, whatever the reason: the lending ends, and
+//!   the client learns it on its next question, or at once if it watches.
+//!
+//! A client that stays connected keeps the hold, also one that asks
+//! nothing: no count of rounds ends a lending.
 //!
 //! Each lending is a grant of its own: a client never gets the token of the
 //! client before it. The rules and frames are in protocol.md, section 9.5.1.
@@ -61,8 +61,6 @@ struct LendState {
     /// The last connection and token lent, so that its watchers learn
     /// when that token is lost.
     last: Option<(u64, Token)>,
-    /// The worker's round in which the lessee last asked.
-    asked: u64,
     /// A release is under way; no one becomes the lessee until it ends.
     releasing: bool,
     /// Clients that watch the hold: their connection and the id of their
@@ -103,8 +101,8 @@ impl Lending {
             LocalHoldOp::Acquire => self.acquire(mesh, link, false).await,
             LocalHoldOp::Try => self.acquire(mesh, link, true).await,
             LocalHoldOp::Held => {
-                let mut st = self.lock();
-                Ok(self.answer(mesh, &mut st, link.id))
+                let st = self.lock();
+                Ok(self.answer(mesh, &st, link.id))
             }
             LocalHoldOp::Confirm => self.confirm(mesh, link.id).await,
             LocalHoldOp::Release => self.give_up(mesh, link.id, false).await,
@@ -141,9 +139,8 @@ impl Lending {
         }
     }
 
-    /// Whether the client on `link` has the hold; a question from the
-    /// lessee counts as a sign of life.
-    fn answer(&self, mesh: &Arc<Mesh>, st: &mut LendState, link: u64) -> LocalHoldAnswer {
+    /// Whether the client on `link` has the hold.
+    fn answer(&self, mesh: &Arc<Mesh>, st: &LendState, link: u64) -> LocalHoldAnswer {
         let Some(lent) = st.lent.filter(|_| st.lessee == Some(link) && !st.releasing) else {
             return LocalHoldAnswer::NotHeld;
         };
@@ -151,7 +148,6 @@ impl Lending {
         let Some(certificate) = hold.certificate().filter(|c| c.token == lent) else {
             return LocalHoldAnswer::NotHeld;
         };
-        st.asked = self.rt.rounds();
         LocalHoldAnswer::Held {
             token: token_to_wire(lent),
             certificate: certificate_to_wire(&certificate),
@@ -166,16 +162,16 @@ impl Lending {
         link: u64,
     ) -> Result<LocalHoldAnswer, Failure> {
         let lent = {
-            let mut st = self.lock();
-            if self.answer(mesh, &mut st, link) == LocalHoldAnswer::NotHeld {
+            let st = self.lock();
+            if self.answer(mesh, &st, link) == LocalHoldAnswer::NotHeld {
                 return Ok(LocalHoldAnswer::NotHeld);
             }
             st.lent
         };
         let confirmed = self.hold(mesh).confirm().await;
-        let mut st = self.lock();
+        let st = self.lock();
         match confirmed {
-            Ok(token) if Some(token) == lent => Ok(self.answer(mesh, &mut st, link)),
+            Ok(token) if Some(token) == lent => Ok(self.answer(mesh, &st, link)),
             _ => Ok(LocalHoldAnswer::NotHeld),
         }
     }
@@ -217,7 +213,7 @@ impl Lending {
                 // first; then this client waits its turn like any other.
                 if st.lessee == Some(link.id) && !st.releasing {
                     return match st.lent {
-                        Some(_) => Ok(self.answer(mesh, &mut st, link.id)),
+                        Some(_) => Ok(self.answer(mesh, &st, link.id)),
                         None => Err(Failure::new(
                             FailureKind::Invalid,
                             "this connection is already acquiring the hold",
@@ -279,7 +275,7 @@ impl Lending {
                 st.lent = Some(token);
                 self.rt.set_lent(true);
                 st.last = Some((link.id, token));
-                let answer = self.answer(mesh, &mut st, link.id);
+                let answer = self.answer(mesh, &st, link.id);
                 if answer == LocalHoldAnswer::NotHeld {
                     // Lost already.
                     self.release(mesh, st);
@@ -446,10 +442,9 @@ impl Lending {
         }
     }
 
-    /// Ends a lending whose client stopped asking for the worker's
-    /// `stop_after` rounds, or whose hold the worker lost; releases a
-    /// hold the worker holds for no client, such as one handed over to it
-    /// while no client waits.
+    /// Ends a lending whose hold the worker lost; releases a hold the
+    /// worker holds for no client, such as one handed over to it while no
+    /// client waits.
     fn check(self: &Arc<Self>, mesh: &Arc<Mesh>) {
         let st = self.lock();
         if st.releasing {
@@ -458,9 +453,7 @@ impl Lending {
         let held = self.hold(mesh).held();
         match (st.lessee, st.lent) {
             (Some(_), Some(lent)) => {
-                let limit = self.rt.options().stop_rounds();
-                let silent = limit > 0 && self.rt.rounds().saturating_sub(st.asked) > limit;
-                if silent || held != Some(lent) {
+                if held != Some(lent) {
                     self.release(mesh, st);
                 }
             }
@@ -497,7 +490,10 @@ impl Lending {
                 HoldEvent::Lost(t, _) if st.last == Some((link.id, t)) => {
                     LocalHoldNews::Lost(token_to_wire(t))
                 }
-                HoldEvent::Lost(..) | HoldEvent::Confirmed(_) | HoldEvent::Evicted(_) => continue,
+                HoldEvent::Lost(..)
+                | HoldEvent::Confirmed(_)
+                | HoldEvent::Unconfirmed(_)
+                | HoldEvent::Evicted(_) => continue,
                 HoldEvent::Holder(worker, t) => LocalHoldNews::Holder {
                     worker,
                     token: token_to_wire(t),

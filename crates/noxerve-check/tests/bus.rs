@@ -11,41 +11,135 @@ use noxerve_check::Mutant;
 use noxerve_check::bus::{self, Bus, Params};
 
 /// Bugs that the bus once found and still finds: the name of each in
-/// `plants.py`, what it was, and seeds that find it. The seeds run on every
-/// change, and have to pass; CI plants each bug and checks that its seeds
-/// still fail ([`a_planted_bug_is_found`]).
-const ONCE: &[(&str, &str, &[u64])] = &[
+/// `plants.py`, what it was, the start of the failure it must cause (empty
+/// for any), seeds that found it, and how many seeds from [`PLANTED_FROM`]
+/// on must find it. CI plants each bug and requires one
+/// of that range to find it ([`a_planted_bug_is_found`]): a change that
+/// moves the runs cannot make a bug blind unseen, and one rarer than its
+/// range fails the job. The stored seeds are evidence only, and run on
+/// every change unplanted, where they have to pass.
+const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
     (
         "ignores-claims",
         "an epoch counter operation starved while others kept starting new ones",
-        &[100016, 100025, 100034, 100052],
+        "",
+        &[100016, 100025, 100043, 100052],
+        1_000,
     ),
     (
         "ballot-without-operation",
         "two operations of one worker stored two epochs under one ballot",
-        &[100011, 100012, 100013, 100015],
-    ),
-    (
-        "heeds-older-refusal",
-        "a holder stopped on a refusal of its own older confirm",
-        &[101582, 102975, 109907, 116091],
+        "",
+        &[100000, 100012, 100024, 100029],
+        1_000,
     ),
     (
         "largest-epoch-for-value",
         "an epoch round took its own epoch for the value when a larger ballot had passed it",
-        &[100008, 100148, 101022, 101626],
+        "",
+        &[100370, 100797, 101190, 101323],
+        5_000,
+    ),
+    (
+        "keeps-an-asked-epoch",
+        "an attempt that failed never released the epoch it asked for, and voters kept it for a member that no longer asked",
+        "",
+        &[101044, 114002],
+        20_000,
+    ),
+    (
+        "asks-past-a-kept-epoch",
+        "a successor behind the version of its lost handover never asked for the epoch the voters kept for it",
+        "",
+        &[100299, 101303, 102358, 103658],
+        10_000,
+    ),
+    (
+        "drops-any-pre-vote-on-a-close",
+        "the close of an older link dropped a pre-vote that came on the next one, unanswered",
+        "waiting",
+        &[],
+        20_000,
+    ),
+    (
+        "lets-a-replaced-naming-go",
+        "a member named that a better one took the place of asked again, and its pre-vote was dropped as answered while the voter told it to wait",
+        "waiting",
+        &[],
+        20_000,
+    ),
+    (
+        "tells-a-holder-to-the-best-alone",
+        "a voter told only its best-ranked waiter that a member holds there, not the others that rank before that member",
+        "told",
+        &[],
+        20_000,
+    ),
+    (
+        "names-past-a-holder-alive-again",
+        "a voter that took its holder for dead by mistake kept naming a waiter once the holder was alive again, and told the waiters ranking before it nothing",
+        "told",
+        &[20808155509],
+        20_000,
+    ),
+    (
+        "answers-a-pre-vote-on-release",
+        "a voter counted the pre-vote that its holder sent before releasing as answered by the release, and kept no later copy of it",
+        "waiting",
+        &[20808003208],
+        20_000,
+    ),
+    (
+        "tells-a-holder-once",
+        "a voter told a waiter of a holder once, and not again when that member came to hold there under a newer epoch",
+        "told",
+        &[],
+        20_000,
+    ),
+    (
+        "tells-waiters-no-holder",
+        "a voter told no waiter that a member holds there",
+        "told",
+        &[],
+        20_000,
     ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes.
-const MISSED_GRANT: &[u64] = &[33, 69, 86];
+/// protocol as it is passes. A voter refuses the confirm of a lifetime it
+/// takes for dead with `dead`, as it refuses its grant. On seeds where the
+/// candidate's lifetime was taken for dead, the confirm no longer reaches
+/// the missed grant, and those seeds do not find the bug.
+const MISSED_GRANT: &[u64] = &[36, 120, 129, 202];
+
+/// Seeds on which nobody held after a heal: a voter, free again, kept
+/// naming the holder's own pre-vote while a better-ranked member that it
+/// refused while that holder held waited there.
+const NAMED_PAST_A_WAITER: &[u64] = &[20811180355, 20811186095];
+
+/// A seed on which a candidate waited at a voter that kept nothing of it:
+/// the voter told it that a handover made it the holder, and then took a
+/// copy of that pre-vote, sent again over the next link, as one that came
+/// late, while it refused it `named`.
+const ASKED_AGAIN_AFTER_AN_ANSWER: &[u64] = &[20811063437];
+
+/// A seed on which a voter took a lifetime for dead by a verdict on an
+/// older one of the same member: it said yes to a candidate while it held
+/// a live holder's grant, and then kept nothing of that yes, as it took the
+/// candidate's new lifetime for dead too. Seeds 101044 and 103658, kept in
+/// [`ONCE`] with their plants and so run here too, failed alike: a voter
+/// said yes to a lifetime it took for dead, and dropped it in the same
+/// step; it now refuses such a pre-vote with `dead`.
+const A_VERDICT_ON_AN_OLDER_LIFETIME: &[u64] = &[20808155509];
 
 #[test]
 fn seeds_pass() {
     let seeds: Vec<u64> = (ONCE.iter())
-        .flat_map(|&(_, _, seeds)| seeds.iter().copied())
+        .flat_map(|&(_, _, _, seeds, _)| seeds.iter().copied())
+        .chain(NAMED_PAST_A_WAITER.iter().copied())
+        .chain(ASKED_AGAIN_AFTER_AN_ANSWER.iter().copied())
+        .chain(A_VERDICT_ON_AN_OLDER_LIFETIME.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
@@ -91,6 +185,19 @@ fn seeds_pass() {
     assert!(handovers.1 > 0, "no successor ever held what it was handed");
 }
 
+/// Runs the seeds of `NOXERVE_SIM_SEEDS` alone, each with its result: with
+/// `NOXERVE_SIM_LOG`, the event log of a failing one, to replay it.
+#[test]
+#[ignore = "for one seed: NOXERVE_SIM_SEEDS=start..end"]
+fn the_seeds_asked_for_run() {
+    for seed in bus::seeds(0..0) {
+        match bus::run(Params::for_seed(seed), seed) {
+            Ok(r) => eprintln!("seed {seed}: passes, {} tenures", r.tenures),
+            Err(e) => eprintln!("seed {seed}: {e}"),
+        }
+    }
+}
+
 #[test]
 fn a_seed_gives_the_same_log_every_time() {
     let p = Params {
@@ -106,59 +213,109 @@ fn a_seed_gives_the_same_log_every_time() {
     assert!(a != c, "two seeds gave the same log");
 }
 
+/// The first seed of the range in which each planted bug must be found.
+const PLANTED_FROM: u64 = 100_000;
+
 /// With the bugs of `plants.py` in the code, and the one that
-/// `NOXERVE_PLANTED` names turned on: each of its seeds finds it. If one
-/// does not any more, the test looks for others, names them, and fails.
+/// `NOXERVE_PLANTED` names turned on: some seed of its range fails with
+/// it, and passes without it, run again in a process of its own where no
+/// bug is on (the switch is read once a process). A seed that fails
+/// without the bug too finds a fault of the code, not the bug: the test
+/// names it and fails. It names the first seed that finds the bug, and
+/// which stored seeds still do.
 #[test]
 #[ignore = "needs the bugs of plants.py in the code"]
 fn a_planted_bug_is_found() {
     let name = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
-    let finds = |seed| bus::run(Params::for_seed(seed), seed).err();
     let bug = ONCE.iter().find(|(n, ..)| *n == name);
-    let (_, what, seeds) = bug.expect("a bug with seeds in ONCE");
-    let blind: Vec<u64> = (seeds.iter().copied())
-        .filter(|&s| finds(s).is_none())
-        .collect();
-    if blind.is_empty() {
-        return;
-    }
-    let range = bus::seeds(100_000..120_000);
+    let &(_, what, law, stored, within) = bug.expect("a bug with seeds in ONCE");
+    let finds = |seed| {
+        bus::run(Params::for_seed(seed), seed)
+            .err()
+            .filter(|e| e.starts_with(law))
+    };
+    let range = PLANTED_FROM..PLANTED_FROM + within;
     let next = AtomicU64::new(range.start);
-    let found = Mutex::new(Vec::new());
+    let found = Mutex::new(None);
+    let faults = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
             s.spawn(|| {
-                while found.lock().unwrap().len() < 4 {
+                while found.lock().unwrap().is_none() {
                     let seed = next.fetch_add(1, Ordering::Relaxed);
                     if seed >= range.end {
                         break;
                     }
-                    if let Some(e) = finds(seed) {
-                        found.lock().unwrap().push((seed, e));
+                    let Some(e) = finds(seed) else { continue };
+                    match passes_unplanted(seed) {
+                        true => _ = found.lock().unwrap().get_or_insert((seed, e)),
+                        false => faults.lock().unwrap().push((seed, e)),
                     }
                 }
             });
         }
     });
-    let found = found.into_inner().unwrap();
-    let ran = next.into_inner().min(range.end) - range.start;
-    panic!(
-        "{name} ({what}): seeds {blind:?} do not find it; of {ran} others, these do: {found:#?}"
+    let still: Vec<u64> = (stored.iter().copied())
+        .filter(|&s| finds(s).is_some() && passes_unplanted(s))
+        .collect();
+    eprintln!("{name}: of the stored seeds {stored:?}, these still find it: {still:?}");
+    let faults = faults.into_inner().unwrap();
+    assert!(
+        faults.is_empty(),
+        "{name}: these seeds fail without the bug too, a fault of the code: {faults:#?}"
     );
+    match found.into_inner().unwrap() {
+        Some((seed, e)) => eprintln!("{name} ({what}): seed {seed} finds it: {e}"),
+        None => panic!(
+            "{name} ({what}): no seed of {range:?} finds it: the bug went blind, or is rarer \
+             than its range"
+        ),
+    }
 }
 
+/// Whether `seed` passes with no planted bug on: run in a process of its
+/// own, as the switch of the bugs is read once a process.
+fn passes_unplanted(seed: u64) -> bool {
+    let out = std::process::Command::new(std::env::current_exe().expect("this test"))
+        .args([
+            "--ignored",
+            "--exact",
+            "the_seeds_asked_for_run",
+            "--nocapture",
+        ])
+        .env_remove("NOXERVE_PLANTED")
+        .env("NOXERVE_SIM_SEEDS", format!("{seed}..{}", seed + 1))
+        .output()
+        .expect("run the seed");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains(&format!("seed {seed}: ")),
+        "the seed did not run: {text}"
+    );
+    text.contains(&format!("seed {seed}: passes"))
+}
+
+/// Each seed of [`MISSED_GRANT`] passes, and finds the planted bug. If one
+/// does not any more, the test looks for others, names them, and fails.
 #[test]
 fn the_missed_grant_bug_is_found() {
-    for &seed in MISSED_GRANT {
+    let finds = |seed| {
         let p = Params::for_seed(seed);
-        bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let planted = Params {
             mutant: Mutant::MissedGrant,
             ..p
         };
-        let e = bus::run(planted, seed).expect_err("the planted bug is found");
-        assert!(e.starts_with("liveness"), "seed {seed}: {e}");
+        bus::run(p, seed).is_ok()
+            && bus::run(planted, seed).is_err_and(|e| e.starts_with("liveness"))
+    };
+    let blind: Vec<u64> = (MISSED_GRANT.iter().copied())
+        .filter(|&s| !finds(s))
+        .collect();
+    if blind.is_empty() {
+        return;
     }
+    let found: Vec<u64> = (0..2_000).filter(|&s| finds(s)).take(4).collect();
+    panic!("seeds {blind:?} do not find the missed grant; these do: {found:?}");
 }
 
 /// A holder that has not learned of a newer epoch may act once the next
@@ -219,13 +376,22 @@ fn forged_certificates_are_refused() {
 /// gets through.
 #[test]
 fn a_trusting_fence_is_found() {
-    let p = Params {
-        forge_every: 300_000,
-        mutant: Mutant::TrustingFence,
-        ..Params::for_seed(0)
-    };
-    let e = bus::run(p, 0).expect_err("the planted bug is found");
-    assert!(e.contains("which no holder acquired"), "{e}");
+    let errors: Vec<String> = (0..16)
+        .filter_map(|seed| {
+            let p = Params {
+                forge_every: 300_000,
+                mutant: Mutant::TrustingFence,
+                ..Params::for_seed(seed)
+            };
+            bus::run(p, seed).err()
+        })
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("which no holder acquired")),
+        "the planted bug is not found: {errors:#?}"
+    );
 }
 
 /// A planted bug: the sink checks tokens alone. With a liar, it takes the

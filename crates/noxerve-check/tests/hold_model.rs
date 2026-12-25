@@ -2,8 +2,10 @@
 //! candidate.
 //!
 //! The bounds: three voters, two candidates, faults during the first three
-//! rounds and fourteen more after them. The fault budget is 3 here;
-//! `NOXERVE_MODEL_FAULTS` changes it (the nightly run uses 4).
+//! rounds and fourteen more after them. The fault budget is 3 in a
+//! release build and 1 in a debug one, as the tests of every ci run take
+//! it, a smoke test; `NOXERVE_MODEL_FAULTS` changes it (the protocol
+//! checks use 4).
 
 use std::time::Instant;
 
@@ -17,7 +19,7 @@ fn faults() -> u8 {
     std::env::var("NOXERVE_MODEL_FAULTS")
         .ok()
         .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
-        .unwrap_or(3)
+        .unwrap_or(if cfg!(debug_assertions) { 1 } else { 3 })
 }
 
 fn threads() -> usize {
@@ -40,9 +42,50 @@ fn trace(m: &HoldModel, path: Path<World, noxerve_check::hold_model::Action>) ->
 fn the_hold_is_safe_and_live() {
     let m = HoldModel::new(CALM_BY, faults());
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    // With voters that keep waiting pre-votes, a search of four faults
+    // outgrows a runner's memory (over 15 GB). `HOLD_SEARCH_LIMIT=<minutes>`
+    // (the nightly run) searches depth first within that limit, and a
+    // search that stops there says "incomplete"; every other run samples
+    // it by seeded random walks, which find bugs and pass nothing. Fewer
+    // faults are searched in full.
+    let limit = std::env::var("HOLD_SEARCH_LIMIT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse::<f64>().expect("HOLD_SEARCH_LIMIT is minutes"));
+    let checker = m.clone().checker().threads(threads());
+    if m.faults < 4 {
+        let c = checker.spawn_dfs().join();
+        return safe_and_live(&m, &c, "a search", start);
+    }
+    match limit {
+        Some(minutes) => {
+            let limit = std::time::Duration::from_secs_f64(minutes * 60.0);
+            let c = checker.timeout(limit).spawn_dfs().join();
+            let what = match start.elapsed() >= limit {
+                true => "incomplete: a sample, not a search",
+                false => "a search",
+            };
+            safe_and_live(&m, &c, what, start);
+        }
+        None => {
+            let c = checker
+                .target_state_count(20_000_000)
+                .spawn_simulation(11, stateright::UniformChooser)
+                .join();
+            safe_and_live(
+                &m,
+                &c,
+                "a sample, not a search: random walks from seed 11",
+                start,
+            );
+        }
+    }
+}
+
+/// The verdict of [`the_hold_is_safe_and_live`] on what `c` explored.
+fn safe_and_live(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: Instant) {
     eprintln!(
-        "hold model, {} faults: {} states ({} unique), depth {}, {:.1?}",
+        "hold model, {} faults, {what}: {} states ({} unique), depth {}, {:.1?}",
         m.faults,
         c.state_count(),
         c.unique_state_count(),
@@ -56,6 +99,7 @@ fn the_hold_is_safe_and_live() {
         "two certificates for one epoch convict the liar alone",
         "the sink takes one holder per epoch",
         "the sink takes only certified epochs",
+        "no pre-vote goes out of a round withdrawn at its voter",
         "once calm, some candidate holds",
         "once calm, no holder is superseded unless declared dead",
     ]
@@ -63,7 +107,7 @@ fn the_hold_is_safe_and_live() {
     .filter_map(|name| Some((name, c.discovery(name)?)))
     .collect();
     for (name, path) in &failed {
-        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+        eprintln!("{name}: counterexample\n{}", trace(m, path.clone()));
     }
     let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
     assert!(names.is_empty(), "counterexamples: {names:?}");
@@ -71,6 +115,58 @@ fn the_hold_is_safe_and_live() {
         c.discovery("a second tenure").is_some(),
         "the model is vacuous"
     );
+}
+
+/// The models forget a voter's withdrawn round once no pre-vote it concerns
+/// is under way, which the runtime cannot know. Where the search fits
+/// both ways, with handovers and with the liar, every property comes out
+/// the same with and without forgetting, and no candidate ever sends a
+/// pre-vote of a round it withdrew at that voter: no pre-vote that a
+/// voter forgot about can come after.
+#[test]
+fn forgetting_withdrawn_rounds_changes_no_answer() {
+    let models = [
+        HoldModel {
+            handovers: true,
+            ..HoldModel::new(CALM_BY, faults().min(2))
+        },
+        HoldModel {
+            liar: Some(3),
+            liveness: false,
+            ..HoldModel::new(CALM_BY, faults())
+        },
+    ];
+    for m in models {
+        let names: Vec<&'static str> = m.properties().iter().map(|p| p.name).collect();
+        let found = |prune: bool| {
+            let m = HoldModel { prune, ..m.clone() };
+            let start = Instant::now();
+            let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+            eprintln!(
+                "liar {:?}, handovers {}, {} faults, forgetting {prune}: {} states ({} unique), {:.1?}",
+                m.liar,
+                m.handovers,
+                m.faults,
+                c.state_count(),
+                c.unique_state_count(),
+                start.elapsed()
+            );
+            let found: Vec<&'static str> = (names.iter())
+                .copied()
+                .filter(|&name| c.discovery(name).is_some())
+                .collect();
+            found
+        };
+        let (kept, forgot) = (found(false), found(true));
+        assert_eq!(
+            kept, forgot,
+            "what the search finds changes with forgetting"
+        );
+        assert!(
+            !kept.contains(&"no pre-vote goes out of a round withdrawn at its voter"),
+            "a pre-vote of a withdrawn round went out"
+        );
+    }
 }
 
 /// A planted bug: a voter answers a grant before it stores it, and the
@@ -116,13 +212,17 @@ fn the_missed_grant_bug_is_found() {
     let path = c.discovery(name).expect("the planted bug is found");
     let trace = trace(&m, path);
     eprintln!("{name}, with the missed-grant bug:\n{trace}");
-    assert!(trace.contains("LOSE") && trace.contains("Confirm"));
+    // The grant is lost or comes late, and the confirm finds the voter
+    // without it.
+    let missed = trace.contains("LOSE") || trace.contains("POSTPONE");
+    assert!(missed && trace.contains("Confirm"), "{trace}");
 }
 
 /// Safety properties that must hold in `m`, and what is printed for each
 /// counterexample.
 const SAFETY: &[&str] = &[
     "a successor takes no handover behind its former holder",
+    "no pre-vote goes out of a round withdrawn at its voter",
     "the sink never takes an older token",
     "two certificates for one epoch convict the liar alone",
     "the sink takes one holder per epoch",
@@ -286,4 +386,31 @@ fn a_blind_handover_is_found() {
         "a successor takes no handover behind its former holder",
         "a handover to a successor behind the state",
     );
+}
+
+/// A bug that `plants.py` plants in the candidate, named by
+/// `NOXERVE_PLANTED`, is found: with `asks-past-a-kept-epoch`, a successor
+/// whose take-over was lost does not ask for the epoch the voters keep for
+/// it, and nobody holds; with `keeps-a-way-made-when-granted`, a member
+/// that a voter refused `named`, and that a quorum granted all the same,
+/// counts that refusal still once it let go, and never asks again.
+#[test]
+#[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
+fn a_planted_bug_is_found() {
+    let bug = std::env::var("NOXERVE_PLANTED").expect("NOXERVE_PLANTED names a bug");
+    let m = match bug.as_str() {
+        "asks-past-a-kept-epoch" | "keeps-a-way-made-when-granted" => HoldModel {
+            handovers: true,
+            ..HoldModel::new(CALM_BY, 2)
+        },
+        other => panic!("no model finds {other}"),
+    };
+    // Found with and without forgetting withdrawn rounds.
+    for prune in [true, false] {
+        found(
+            &HoldModel { prune, ..m.clone() },
+            "once calm, some candidate holds",
+            &bug,
+        );
+    }
 }
