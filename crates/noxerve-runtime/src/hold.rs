@@ -985,6 +985,10 @@ struct RtState {
     stopped: bool,
     /// The holder another worker announced, with the newest epoch.
     holder: Option<(WorkerId, Token)>,
+    /// The newest announcement of a holder that this worker could not
+    /// check yet, having no candidate to check it with: it is checked once
+    /// there is one.
+    unheard: Option<(WorkerId, Token, Certificate)>,
     /// The refusals the current attempt got, each with the newest token its
     /// voter has granted.
     refusals: Vec<(Refusal, Token)>,
@@ -1276,6 +1280,7 @@ impl HoldRt {
                 kick: false,
                 stopped: false,
                 holder: None,
+                unheard: None,
                 refusals: Vec::new(),
                 attempting: false,
                 failures: 0,
@@ -1638,6 +1643,10 @@ impl HoldRt {
             st.cand_voters = voters;
             st.candidate = Some(candidate);
             self.tell_reach(mesh, st);
+            // An announcement that came before the candidate is checked now.
+            if let Some((from, token, certificate)) = st.unheard.take() {
+                self.take_holder(mesh, st, from, token, certificate);
+            }
             // It asks at once if the one before was asking: no round of
             // its own starts an attempt that the member made once.
             if asking && let Some(c) = st.candidate_mut() {
@@ -2717,32 +2726,18 @@ impl HoldRt {
                     if st.holder == Some((from, token)) {
                         st.holder = None;
                     }
+                    if st
+                        .unheard
+                        .as_ref()
+                        .is_some_and(|u| (u.0, u.1) == (from, token))
+                    {
+                        st.unheard = None;
+                    }
                 } else if let Some(certificate) = certificate.and_then(certificate_from_wire)
                     && certificate.token == token
                     && certificate.holder.worker == from
-                    && st
-                        .candidate
-                        .as_ref()
-                        .is_some_and(|c| c.certified(&certificate))
                 {
-                    // Only a certified announcement counts: a member that
-                    // invents an epoch stops no holder.
-                    let newest = st.holder.is_none_or(|(_, t)| token >= t);
-                    if newest && st.holder != Some((from, token)) {
-                        st.holder = Some((from, token));
-                        let _ = self.events.send(HoldEvent::Holder(from, token));
-                    }
-                    self.take_certificate(mesh, &mut st, certificate);
-                    // Only a worker that ranks before the holder tells it
-                    // again that it is back: the holder hands the hold to
-                    // that one. Those after it would tell it nothing it can
-                    // act on, and there may be a whole group of them.
-                    if self.ranks_before(mesh, from)
-                        && let Some(c) = st.candidate_mut()
-                    {
-                        let out = c.holder_heard(from);
-                        self.run(mesh, &mut st, out);
-                    }
+                    self.take_holder(mesh, &mut st, from, token, certificate);
                 }
             }
             HoldMessage::Proof(proof) => {
