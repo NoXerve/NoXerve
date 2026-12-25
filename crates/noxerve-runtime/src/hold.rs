@@ -463,7 +463,9 @@ impl Hold {
     ///
     /// A refused attempt tells the workers that the voters named. One that
     /// does not hold releases what the voters still keep for it, so a later
-    /// attempt can succeed.
+    /// attempt can succeed. [`Refusal::Named`] says that the voters grant
+    /// only a worker ranked before this one, which wants the hold: this one
+    /// gives way, and [`acquire`](Self::acquire) would wait for it.
     pub async fn try_acquire(&self) -> Result<Token, HoldError> {
         let (waiting, failures) = {
             let mut st = self.rt.lock();

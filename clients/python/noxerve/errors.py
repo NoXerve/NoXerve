@@ -54,5 +54,10 @@ class HoldRefused(HoldError):
         self.refusal = refusal
 
 
+class GivesWay(HoldError):
+    """The voters grant only a worker ranked before the one this client is
+    connected to, which wants the hold: this client's one attempt is over."""
+
+
 class NotHeld(HoldError):
     """This client does not have the hold."""

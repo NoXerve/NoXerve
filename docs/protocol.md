@@ -1849,7 +1849,7 @@ The worker is the hold's candidate (section 7.5); the voters see only the worker
 | `op` | The client asks | Answers |
 |---|---|---|
 | `"acquire"` | have the hold for this client; the worker contends until it has the hold for it, the client sends `release`, or its connection closes | `held`; `"not-held"` if the client sent `release` meanwhile |
-| `"try"` | make one attempt for this client, which gets the hold if it is free; no holder gives way to it | `held`; `refused`; `"not-held"` if another client holds it or waits first |
+| `"try"` | make one attempt for this client, which gets the hold if it is free; no holder gives way to it | `held`; `refused`; `"gives-way"`; `"not-held"` if another client holds it or waits first |
 | `"held"` | whether this client has the hold | `held`; `"not-held"` |
 | `"confirm"` | whether this client has the hold, after a confirm round of the worker (section 7.5, candidate rule 4) | `held`; `"not-held"` |
 | `"release"` | this client has stopped acting under the hold, or stops waiting for it; release it | `"done"`; `"not-held"` |
@@ -1863,6 +1863,7 @@ The worker is the hold's candidate (section 7.5); the voters see only the worker
 | `{"held": {"token": t, "certificate": c}}` | this client has the hold under epoch `t` (a map of `epoch` and `sequence`, section 9.5), which `c` certifies (section 9.5): the votes name the worker as holder |
 | `{"voters": {"instance": i, "keys": [k, ...]}}` | `i`: the instance's bytes (section 7.5); `k`: the voters' public keys, 32 bytes each, in ascending order |
 | `"not-held"` | this client does not have the hold |
+| `"gives-way"` | the attempt is over, as the voters refused it `named` (section 7.5, voter rule 3): they grant only a worker ranked before this one, which wants the hold; the answer names no worker |
 | `{"refused": refusal}` | the voters refused the attempt; `refusal` is encoded as in section 9.5, the most telling of those that counted in the attempt's own rounds (section 7.5); of those that name a holder, the one with the newest `highest` |
 | `"done"` | the request was carried out |
 | `{"holder": h}` | `h` is null, or a map of `worker` (the holder's worker id), `token` and `yours` (a boolean: the worker has the hold for the client that asked) |
