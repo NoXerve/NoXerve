@@ -182,7 +182,7 @@ These are ranked by how much boilerplate each one removes across `examples/hello
 | 7 | **No repetition settings.** | `.retry(n)` and `.hedge_after(d)`. |
 | 8 | **Hooks that are futures, cancelled when the hold is lost.** | The `thread_local!` holder state of `hello`, the `held` and `lost` bookkeeping, and the contend loop of `hold`. |
 | 9 | **One error type and `?` everywhere.** `noxerve::Result<T>`, `bail!`. | `map_err(\|e\| format!("{e:?}"))` and `Result<_, String>` conversions. |
-| 10 | **Program workers on the same surface.** `Worker::builder(..).serve::<Pair>()` | Hand-registered closures, and `peer.call(worker, "name", vec![Value::..], vec![])`. |
+| 10 | **Workers in Rust code on the same surface.** `Worker::builder(..).serve::<Pair>()` | Hand-registered closures, and `peer.call(worker, "name", vec![Value::..], vec![])`. |
 
 ### What stays explicit, on purpose
 
@@ -781,9 +781,9 @@ Methods keep their declared laws. A method that changes the object and may be re
 - **`storage::data()`, `cache()` and `assets()`** are generated only for the declared spaces. A missing declaration is therefore a compile error, not `Error::Denied` at first use.
 - **`#[noxerve::start]` and `#[noxerve::stop]`** mark one function each in the `impl`. `start` runs with the view of an unkeyed `once` call that has no caller and no deadline.
 
-### Program workers
+### Workers in Rust code
 
-A program worker is a Rust program that embeds the host. It uses the same struct and `impl`, and the builder serves them:
+A program that embeds NoXerve can also serve workers from its own Rust code, through today's `Worker::builder`. They use the same struct and `impl`, and the builder serves them:
 
 ```rust
 let worker = Worker::builder("org.example.pair")
@@ -1012,7 +1012,7 @@ What changed:
 
 ### `examples/challenges`
 
-The challenges are program workers, so they move to the same surface with `serve::<S>()`. Five of them show the largest changes.
+The challenges' workers are in Rust code, so they move to the same surface with `serve::<S>()`. Five of them show the largest changes.
 
 **8, scatter-gather (`aggregate.rs`).** Before: 187 lines, including a `Monoid` trait of its own, `place(key, 1) == me` to decide each worker's part, and `Value` maps in both directions. After:
 
@@ -1206,7 +1206,7 @@ The platform package becomes `noxerve:platform@0.2.0`. A host links 0.1 and 0.2 
 | The host knows each running call's law and refuses imports it does not allow: a write in a `read-only` call; an unkeyed `once` call from an `idempotent` call; and, in an `idempotent` call, a whole-value write to a merge key the call read first. | the floor under the grades for every language | new |
 | Each call carries its path. A call to a `read-only`, `idempotent` or unkeyed `once` function that lands on its caller's worker runs in place; a keyed `once` call that lands there runs through its effect record, written and checked as for any other worker; any other call that comes back to a waiting worker is refused with `cycle`. | calls that come back | new; lands in the calls state machine of the worker's deterministic core |
 | `wasi:random/insecure` is linked to draws by pedigree, and `wasi:clocks` is not linked for 0.2 components. | copies of a call draw alike; no clocks in service code | new; uses the seeded draws of the deterministic core |
-| `compare-and-set`, fenced writes and typed values in `state.table` | linearizable and fenced state for components | compare-and-set exists for program workers; fenced writes to keyed state are new in NoXerve |
+| `compare-and-set`, fenced writes and typed values in `state.table` | linearizable and fenced state for components | compare-and-set exists for workers in Rust code; fenced writes to keyed state are new in NoXerve |
 | Calls through imports in user mode, with the link-time check of laws | `#[import]` fields | planned in NoXerve (calls to other services) |
 | Retries and second copies follow the callee's law and counted overtakes, never a caller's count or a time. | rule 3 | retries by law exist; second copies by counted overtakes come with zero time for calls |
 
@@ -1241,7 +1241,7 @@ Every choice above, against the [design principles](README.md#design-principles)
 | Law checks on the compiled component | 2, 14 (every language), [L45](facts.md#layer-6-service-interface) | the planted-bug pack refusals listed below |
 | In-place runs and cycle refusal | 7 (a wait ends on an event), [L36](facts.md#layer-5-calls) | `a_read_only_call_to_its_own_worker_runs_in_place`, `a_call_cycle_is_refused_at_once_with_its_path` on the calls bus |
 | Keyed objects as a composition | checklist question 4 (the hold owns exclusivity), S1 | `an_object_saves_before_it_replies`, `an_object_moves_with_its_hold` |
-| Program workers on the same surface | 14 (one shape for every way of running), 15 (the program keeps only its own concerns) | `examples/hold` and `examples/pair` built on it |
+| Workers in Rust code on the same surface | 14 (one shape for every way of running), 15 (the program keeps only its own concerns) | `examples/hold` and `examples/pair` built on it |
 | Generated code inlines into the call, and the SDK stays one module | 16 (shallow nesting, deep modules), 9 (light) | `hot_paths_are_shallow`; instruction counts held to `baseline.json` |
 
 ## What does not compile, pack or run
@@ -1299,8 +1299,8 @@ Every refusal is a test:
 | `peers()` | none; `my_id()` for logs | |
 | `Error::Timeout`, `Result<_, String>` | `Error::Cancelled`, `noxerve::Result<_>` and `bail!` | |
 | `kind = "map"`, `kind = "register"` | `#[merge]`, `#[linearizable]` | accepted for one release, with a warning |
-| `Worker::builder(..).map(..).register(..).functions(Functions::new().add(..))` | `Worker::builder(..).serve::<S>()` | program workers, once step 22 lands |
-| `worker.call(peer, ..)`, `worker.place(..)`, `hold.handover(to)` | `client.f(..)`, `by_key`, `hold.handover(token)` | program workers, once step 22 lands |
+| `Worker::builder(..).map(..).register(..).functions(Functions::new().add(..))` | `Worker::builder(..).serve::<S>()` | workers in Rust code, once step 22 lands |
+| `worker.call(peer, ..)`, `worker.place(..)`, `hold.handover(to)` | `client.f(..)`, `by_key`, `hold.handover(token)` | workers in Rust code, once step 22 lands |
 
 `hello` and `files` move with the step that changes what they use, and `make testdata` rebuilds the component that NoXerve's tests run, so each step leaves them building.
 
@@ -1324,12 +1324,12 @@ Every refusal is a test:
 
 **NoxIdentity.**
 
-- Its workers are program workers, and the component steps change nothing for them.
+- Its workers are in its programs' Rust code, and the component steps change nothing for them.
 - With step 22, its publisher's check of whether placement ranks this worker among a subscriber's offerers, made with `Worker::place`, goes. Offers become the work of an assigned hold per subscriber, or of calls by the subscriber's key.
 
 **NoxSecrets.**
 
-- Its workers are program workers, and the component steps change nothing for them.
+- Its workers are in its programs' Rust code, and the component steps change nothing for them.
 - With step 22, its check that placement ranks this worker first for a register key (`Worker::place(k, 1)`) goes, and so does the in-process turn lock beside it.
 - Changes to one entry already end in a compare-and-set, which decides between them. The ranking only spared conflicts, so it becomes `modify` behind a call by key.
 - An entry that must have one writer becomes a keyed object.
@@ -1359,7 +1359,7 @@ Every refusal is a test:
 
 These questions were open in review and are now settled.
 
-1. **Async functions.** Every call to another worker is an `async` call with `.await`, and dropping its future cancels it. A plain `fn` stays allowed for a function that makes no call, as `hits` shows. A blocking form could not be cancelled by dropping it, could not run calls at once, and would differ from program workers.
+1. **Async functions.** Every call to another worker is an `async` call with `.await`, and dropping its future cancels it. A plain `fn` stays allowed for a function that makes no call, as `hits` shows. A blocking form could not be cancelled by dropping it, could not run calls at once, and would differ from workers in Rust code.
 2. **`self` is the call's view.** It carries the grade. The macro rewrites the struct into a generic one and generates type aliases for helpers outside the `impl`, such as `shop::View<'_, Keyed>`.
 3. **The interface comes from Rust.** A service's own interface is generated from its `impl`. An interface that several services share is written in WIT first, and the code is checked against it.
 4. **Laws stay out of the WIT.** They travel in the package manifest, and the packer and the host enforce them. The generated WIT shows them only as documentation.
@@ -1407,7 +1407,7 @@ It also names other runtime work that has not started. A step that waits on noth
 | 19 | Watches for components | host test of a watch that resumes from a stored cursor | step 14; watches for hosted services in NoXerve |
 | 20 | Fenced state: `#[fenced_by]`, `Error::Fenced`; then the host's clobber check | `trybuild`: `put_without_token`, `fence_a_merge_field`; `a_stale_token_is_fenced`; `an_idempotent_call_cannot_clobber` | fenced writes to keyed state in NoXerve (not started) |
 | 21 | Merge counters, sets and declared lattices | law tests through the `laws` export; host tests | counter and set kinds in NoXerve (not started) |
-| 22 | Program workers on the same surface: `serve::<S>()`, `client::<S>()`; `place`, `call(worker)`, `peers` and `handover(to)` deprecated for one release, then removed; `examples/hold`, `pair` and the challenges rewritten | the examples' end-to-end tests and the challenges' properties, unchanged | steps 1 to 9 |
+| 22 | Workers in Rust code on the same surface: `serve::<S>()`, `client::<S>()`; `place`, `call(worker)`, `peers` and `handover(to)` deprecated for one release, then removed; `examples/hold`, `pair` and the challenges rewritten | the examples' end-to-end tests and the challenges' properties, unchanged | steps 1 to 9 |
 | 23 | Imports: `#[import]` fields, `cargo noxerve add`, the link-time check of laws | `an_import_weaker_than_declared_is_not_linked` | calls to other services in user mode (not started) |
 | 24 | Keyed objects: `#[object]` and `#[noxerve::object]`; NoxShell's sessions moved | `an_object_saves_before_it_replies`; `an_object_moves_with_its_hold` | steps 5, 14 and 20; holds per key in NoXerve (not started) |
 | 25 | Shares for gathers: `on_shares()`, `in_share()`; challenge 8 rewritten | the challenge's property | select's shares in NoXerve (not started) |
