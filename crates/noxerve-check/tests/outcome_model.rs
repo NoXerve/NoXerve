@@ -15,6 +15,9 @@ use stateright::{Checker, HasDiscoveries, Model, Path};
 /// One exhaustive check at a time: each can take gigabytes.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+/// A scenario's name, and the scenario under some rules.
+type Scenario = (&'static str, fn(Rules) -> OutcomeModel);
+
 const ONE_SET: &str = "a key has at most one first set";
 const USABLE: &str = "the key stays usable";
 
@@ -89,7 +92,7 @@ fn finds(what: &str, m: OutcomeModel, name: &'static str) {
 /// key usable.
 #[test]
 fn every_scenario_holds_under_the_current_rules() {
-    let scenarios: [(&str, fn(Rules) -> OutcomeModel); 7] = [
+    let scenarios: [Scenario; 7] = [
         ("shrinking", OutcomeModel::shrinking),
         ("lazy entry", OutcomeModel::lazy_entry),
         ("stray", OutcomeModel::stray),
