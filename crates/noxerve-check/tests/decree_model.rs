@@ -58,7 +58,7 @@ const SAFE: &str = "every vote is for a value safe at its ballot";
 const VFIND: &str = "every first ballot's value is VFindSafe on the decree's read sets";
 const SETTLED: &str = "every worker computes settled as the definition gives it";
 const COMPLETES: &str = "every certified change completes";
-const NULLS: &str = "null changes are at most the comebacks";
+const NULLS: &str = "every null change follows a comeback since the decree before";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -169,6 +169,10 @@ fn one_fault() -> u8 {
 
 /// Finds a counterexample in `m` to the property `name`, depth first.
 fn finds(what: &str, m: DecreeModel, name: &'static str) {
+    assert!(
+        ALWAYS.contains(&name),
+        "{what}: no property is named {name}"
+    );
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
     let c = m
