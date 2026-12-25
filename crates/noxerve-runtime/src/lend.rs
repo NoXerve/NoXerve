@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
 use noxerve_placement::WorkerId;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::hold::{
     Hold, HoldError, HoldEvent, HoldRt, Token, certificate_to_wire, refusal_to_wire, token_to_wire,
@@ -342,15 +342,24 @@ impl Lending {
             st.lent = None;
             self.rt.set_lent(false);
         }
+        // In a task of its own, as a release that `release` starts. The
+        // release goes on if the client stops waiting for the answer, and
+        // the lending ends however the task ends.
         let hold = self.hold(mesh);
-        let result = match handover {
-            true => match hold.handover_next().await {
-                Err(HoldError::UnknownSuccessor) => hold.release().await,
-                handed => handed,
-            },
-            false => hold.release().await,
-        };
-        self.end();
+        let ending = Released(self.clone());
+        let (done, answer) = oneshot::channel();
+        mesh.driver.spawn(async move {
+            let result = match handover {
+                true => match hold.handover_next().await {
+                    Err(HoldError::UnknownSuccessor) => hold.release().await,
+                    handed => handed,
+                },
+                false => hold.release().await,
+            };
+            drop(ending);
+            let _ = done.send(result);
+        });
+        let result = answer.await.unwrap_or(Err(HoldError::Stopped));
         match result {
             Ok(()) => Ok(LocalHoldAnswer::Done),
             // Lost already; the client is no longer the holder.

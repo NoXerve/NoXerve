@@ -111,3 +111,45 @@ fn a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn() {
     );
 }
 
+/// Client 1 has the hold and client 2 waits for its turn. Client 1 gives
+/// the hold up, then stops waiting for the answer, and the executor drops
+/// the task of the release before it ends, as one that stops does. Client 2
+/// may take its turn all the same, and is woken to take it.
+#[test]
+fn a_give_up_whose_task_is_dropped_still_gives_the_next_client_its_turn() {
+    let kept = Arc::new(Kept::default());
+    let (mesh, lending) = lending(&kept);
+    {
+        let mut st = lending.lock();
+        st.lessee = Some(1);
+        st.lent = Some(Token::default());
+        st.queue.push_back(2);
+    }
+    let changed = lending.changed.notified();
+    let mut changed = std::pin::pin!(changed);
+    changed.as_mut().enable();
+
+    let before = kept.len();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut given_up = Box::pin(lending.give_up(&mesh, 1, false));
+    assert!(
+        given_up.as_mut().poll(&mut cx).is_pending(),
+        "the give-up answered before its release ran"
+    );
+    drop(given_up);
+    assert!(
+        !Lending::may_take_turn(&lending.lock(), 2),
+        "client 2 took its turn while the release was under way"
+    );
+    assert_eq!(kept.len(), before + 1, "the give-up started no task");
+    drop(kept.last());
+
+    assert!(
+        Lending::may_take_turn(&lending.lock(), 2),
+        "the give-up's task was dropped, and client 2 never gets its turn"
+    );
+    assert!(
+        changed.as_mut().poll(&mut cx).is_ready(),
+        "client 2, waiting for its turn, is never woken"
+    );
+}
