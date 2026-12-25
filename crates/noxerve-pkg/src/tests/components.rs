@@ -111,6 +111,28 @@ fn a_package_below_level_two_cannot_import_call() {
         "version = \"0.1.0\"\nmin-level = 2\n",
     );
     i.check(&Manifest::parse(&raised).unwrap()).unwrap();
+    // `call` and `values` exist at level 2 only: a version of level 1
+    // names nothing the platform offers.
+    let mut older = i.clone();
+    for name in &mut older.imports {
+        for at in ["call", "values"] {
+            if *name == format!("noxerve:platform/{at}@1.2.0") {
+                *name = format!("noxerve:platform/{at}@0.1.0");
+            }
+        }
+    }
+    let err = older
+        .check(&Manifest::parse(&raised).unwrap())
+        .unwrap_err()
+        .to_string();
+    for at in ["call", "values"] {
+        assert!(
+            err.contains(&format!(
+                "imports `noxerve:platform/{at}@0.1.0`, which the platform offers from API level 2 on only"
+            )),
+            "{err}"
+        );
+    }
 }
 
 #[test]

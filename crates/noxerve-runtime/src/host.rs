@@ -551,7 +551,8 @@ impl Hosted {
         let limits = StoreLimitsBuilder::new()
             .memory_size(manifest.limits.memory_mb as usize * 1024 * 1024)
             .build();
-        let groups: Arc<std::sync::Mutex<tasks::Groups>> = Arc::default();
+        let level_two = manifest.service.min_level >= ApiLevel::SECOND;
+        let groups = Arc::new(std::sync::Mutex::new(tasks::Groups::new(level_two)));
         let state = WorkerState {
             wasi,
             spaces,
@@ -575,7 +576,13 @@ impl Hosted {
         let mut store = Store::new(&level.engine, state);
         store.limiter(|s| &mut s.limits);
         store.task_group_hook(tasks::Hook(groups));
-        store.epoch_deadline_callback(|store| store.data().tick());
+        // Level 2 bounds a task that never waits (`tasks::TICKS_TO_END`);
+        // level 1 only yields.
+        if level_two {
+            store.epoch_deadline_callback(|store| store.data().tick());
+        } else {
+            store.epoch_deadline_async_yield_and_update(1);
+        }
 
         let instance = linker.instantiate_async(&mut store, component).await?;
         // A worker with assigned holds hears of them through its `holds`
@@ -622,7 +629,6 @@ impl Hosted {
     }
 
     /// The worker's mesh.
-    #[cfg(test)]
     pub fn mesh(&self) -> &Arc<Mesh> {
         &self.mesh
     }

@@ -1735,8 +1735,9 @@ impl Mesh {
     }
 
     /// Calls `function` on every other worker in the view, all at once, on
-    /// behalf of `caller` if the call is made for one, `wait` from now at
+    /// behalf of `caller` if the call is made for one, until `deadline` at
     /// most. Every copy carries the call's `pedigree`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn broadcast(
         self: &Arc<Self>,
         function: &str,
@@ -1744,7 +1745,7 @@ impl Mesh {
         handles: Vec<Handle>,
         caller: Option<Arc<Caller>>,
         pedigree: Pedigree,
-        wait: Duration,
+        deadline: Deadline,
     ) -> Vec<(WorkerId, Answer)> {
         let others: Vec<WorkerId> = self
             .view()
@@ -1753,7 +1754,6 @@ impl Mesh {
             .copied()
             .filter(|&w| w != self.me)
             .collect();
-        let deadline = self.driver.deadline(wait);
         let mut calls = Vec::with_capacity(others.len());
         for &w in &others {
             let mesh = self.clone();

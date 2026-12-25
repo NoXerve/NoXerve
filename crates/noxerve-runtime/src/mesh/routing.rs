@@ -3,7 +3,8 @@
 //!
 //! A call waits for every attempt that is under way, and for the machine to
 //! move it on when the worker it waits for is in doubt. The first
-//! answer is the call's. The attempts still under way then end on their
+//! answer is the call's. An attempt that a worker answers with `timeout`
+//! ends the call, as every attempt shares the deadline it saw pass. The attempts still under way then end on their
 //! own: they finish the records of an effect key, and say how the worker
 //! they went to is doing.
 
@@ -220,6 +221,11 @@ impl Mesh {
                 biased;
                 ended = ends(&mut attempts), if !attempts.is_empty() => {
                     let failure = ended.answer.as_ref().err().cloned();
+                    // A worker that answers `timeout` saw the deadline pass,
+                    // and every attempt shares that deadline: the call ends
+                    // with it, and goes to no other worker. The worker's
+                    // pacer may be a tick ahead of this one's.
+                    let late = ended.sent && failure.as_ref().is_some_and(|f| f.kind == FailureKind::Timeout);
                     answer = Some(ended.answer);
                     let ended = calls::Input::Attempted {
                         id: call.id,
@@ -230,6 +236,9 @@ impl Mesh {
                         own: self.own(),
                     };
                     next = self.step_calls(ended).pop();
+                    if late {
+                        next = Some(calls::Output::Return(call.id));
+                    }
                 }
                 Some(moved) = call.moves.recv() => next = Some(moved),
                 // The last attempt waits for news of a worker that lives.

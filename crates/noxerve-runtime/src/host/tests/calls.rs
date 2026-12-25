@@ -18,6 +18,7 @@ use wasmtime::component::Accessor;
 use super::*;
 use crate::worker::{Wasm, Worker};
 
+mod deadlines;
 mod ending;
 
 /// The guest's manifest: its laws, as its WIT states them.
@@ -54,6 +55,11 @@ imports = []
 "test:calls/probe@0.1.0#caller" = "read-only"
 "test:calls/probe@0.1.0#relayed" = "read-only"
 "test:calls/probe@0.1.0#spin" = "read-only"
+"test:calls/probe@0.1.0#settle" = "read-only"
+"test:calls/probe@0.1.0#inherited" = "read-only"
+"test:calls/probe@0.1.0#nests" = "read-only"
+"test:calls/probe@0.1.0#gathered" = "read-only"
+"test:calls/probe@0.1.0#peered" = "read-only"
 "#;
 
 /// What the guest's waits and notes left, for the test to look at.
@@ -68,8 +74,6 @@ pub(crate) struct Seen {
     notes: Vec<(WorkerId, String)>,
     /// The mesh of each worker that waited, for the test to watch.
     meshes: BTreeMap<WorkerId, Arc<crate::mesh::Mesh>>,
-    /// The tags a second worker waited on too.
-    again: BTreeSet<String>,
 }
 
 /// The `park` import's side in the test.
@@ -183,16 +187,9 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
                 {
                     let mut seen = waits.seen.lock().unwrap();
                     seen.meshes.insert(me, mesh);
-                    // A read-only call may run again on another worker, as
-                    // its law allows: that wait goes under its own tag.
-                    if seen.parked.contains_key(&tag) {
-                        seen.again.insert(tag.clone());
-                        parked.tag = format!("{tag}@{me}");
-                    }
-                    let tag = parked.tag.clone();
                     assert!(
                         seen.parked.insert(tag, (me, Some(release))).is_none(),
-                        "each worker waits on a tag once"
+                        "each tag waits once"
                     );
                 }
                 waits.changed();
@@ -224,6 +221,14 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
             "spinning",
             move |_: StoreContextMut<'_, WorkerState>, (): ()| {
                 Ok((spinning.spinning.load(Ordering::SeqCst),))
+            },
+        )
+        .unwrap();
+    linker
+        .func_wrap(
+            "deadline",
+            move |store: StoreContextMut<'_, WorkerState>, (): ()| {
+                Ok((store.data().context().deadline.map(|d| d.tick()),))
             },
         )
         .unwrap();
@@ -274,6 +279,24 @@ pub(crate) async fn group(host: &Arc<Host>, dir: &Path, n: usize) -> Vec<Worker>
         }
     }
     workers
+}
+
+/// Holds the pacer of each of `workers` while `held`, so that no deadline
+/// passes before what the test waits for, and lets go of it after.
+pub(crate) fn hold(workers: &[Worker], held: bool) {
+    for w in workers {
+        w.mesh().driver.hold(held);
+    }
+}
+
+/// How a call that ended by its deadline answers: the host's `timeout`,
+/// or, if the call it made ended first, the guest's `err` with `failed`,
+/// that call's failure.
+pub(crate) fn ended_by_deadline(got: Result<Value, Failure>, failed: &str) {
+    match got {
+        Err(late) => assert_eq!(late.kind, FailureKind::Timeout, "{late}"),
+        Ok(answer) => assert_eq!(elements(Ok(answer)), Err(failed.to_string())),
+    }
 }
 
 /// A key that placement gives to `owner` first.
@@ -660,64 +683,6 @@ async fn call_as(
         .map(|(value, _)| value)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_call_ends_by_the_deadline_of_the_call_it_runs_for() {
-    let park = Arc::new(Park::default());
-    let dir = tempfile::tempdir().unwrap();
-    let workers = group(&host(&park), dir.path(), 2).await;
-    let (a, b) = (&workers[0], &workers[1]);
-    let to_b = key_of(&workers, b.id());
-    // `a.ask` runs for a call that ends soon, and calls `b.wait`, which
-    // waits for the test. Its call ends with the call it runs for: `b`
-    // drops the wait, which frees its slot.
-    let args = vec![Value::Bytes(to_b), Value::Text("inherited".into())];
-    let asked = call_within(a, "probe.ask", args, Duration::from_millis(300)).await;
-    assert!(
-        asked.is_err() || elements(asked.clone()).is_err(),
-        "{asked:?}"
-    );
-    park.until(|s| s.dropped.contains("inherited")).await;
-    // A second wait, if the read-only call was tried again on `a` in the
-    // last moment of the deadline, is dropped by the same deadline.
-    park.until(|s| s.parked.is_empty()).await;
-    assert!(park.parked().is_empty());
-    let _ = b;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn shortening_ends_a_call_sooner_and_never_extends_it() {
-    let park = Arc::new(Park::default());
-    let dir = tempfile::tempdir().unwrap();
-    let workers = group(&host(&park), dir.path(), 2).await;
-    let (a, b) = (&workers[0], &workers[1]);
-    let to_b = key_of(&workers, b.id());
-    // Sooner: the call the guest makes ends by its own bound, long before
-    // the one it runs for, and the guest hears `cancelled`.
-    let soon = Duration::from_millis(200).as_nanos() as u64;
-    let args = vec![
-        Value::Bytes(to_b.clone()),
-        Value::Text("sooner".into()),
-        Value::Int(soon as i64),
-    ];
-    let got = call(a, "probe.within", args).await;
-    assert_eq!(elements(got), Err("cancelled".to_string()));
-    park.until(|s| s.dropped.contains("sooner")).await;
-    // Never later: a bound of an hour does not outlive the call it runs
-    // for, which ends soon. `b` drops the wait when that call ends.
-    let hour = Duration::from_secs(3600).as_nanos() as u64;
-    let args = vec![
-        Value::Bytes(to_b),
-        Value::Text("later".into()),
-        Value::Int(hour as i64),
-    ];
-    let got = call_within(a, "probe.within", args, Duration::from_millis(300)).await;
-    assert!(got.is_err() || elements(got.clone()).is_err(), "{got:?}");
-    park.until(|s| s.dropped.contains("later")).await;
-    assert!(park.parked().is_empty());
-}
-
 /// Starts a group of one, then a second worker whose `start` waits for
 /// the test, which lets it go once the group sees it. Its `start` then
 /// calls every worker of the group. Gives both workers' ids, and what the
@@ -815,12 +780,10 @@ async fn a_loop_of_adds_is_refused_past_the_budget() {
     };
     let added: usize = added.parse().unwrap();
     assert_eq!(refused, "refused");
-    assert!(
-        (crate::budget::BUDGET / 2 - 1..crate::budget::BUDGET).contains(&added),
-        "{added}"
-    );
+    let limit = budget.limit();
+    assert!((limit / 2 - 1..limit).contains(&added), "{added}");
     // A refusal comes only once every share is taken, and never later.
-    assert_eq!(budget.peak(), crate::budget::BUDGET);
+    assert_eq!(budget.peak(), limit);
     assert!(budget.refusals() >= 1);
 }
 
@@ -833,61 +796,30 @@ async fn a_gather_of_itself_ends_refused_and_stays_bounded() {
     let workers = group(&host(&park), dir.path().join("one").as_path(), 1).await;
     let got = elements(call(&workers[0], "probe.bomb", Vec::new()).await);
     assert_eq!(got, Ok(texts(&["cycle"])));
-    // Two workers call each other's bomb, back and forth. The chain ends
-    // where a worker's budget runs out, and no worker holds more.
+    // Two workers call each other's bomb, back and forth. The path does
+    // not cross workers yet, so the chain ends where a worker's budget
+    // runs out, and no worker holds more. A small budget ends it within a
+    // few hops, long before any deadline.
     let park = Arc::new(Park::default());
     let workers = group(&host(&park), dir.path().join("two").as_path(), 2).await;
-    // The path does not cross workers yet, so the chain ends by a
-    // worker's budget or by the deadline, whichever comes first. Once the
-    // call path crosses workers, the chain is refused as a cycle at its
-    // second hop, and a refused ending is the only one this accepts.
-    match call(&workers[0], "probe.bomb", Vec::new()).await {
-        Ok(answer) => {
-            let got = elements(Ok(answer)).unwrap();
-            assert!(got.contains(&"cycle".to_string()), "{got:?}");
-            assert!(
-                got.iter().any(|k| k == "refused" || k == "unavailable"),
-                "{got:?}"
-            );
-            let refusals: u64 = workers
-                .iter()
-                .map(|w| w.mesh().in_flight.budget.refusals())
-                .sum();
-            assert!(refusals >= 1);
-        }
-        Err(late) => assert_eq!(late.kind, FailureKind::Timeout, "{late}"),
-    }
-    // Either way, no worker held more than its budget.
+    const SMALL: usize = 32;
     for w in &workers {
-        assert!(w.mesh().in_flight.budget.peak() <= crate::budget::BUDGET);
+        w.mesh().in_flight.budget.set_limit(SMALL);
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_queued_call_ends_by_its_deadline() {
-    let park = Arc::new(Park::default());
-    let dir = tempfile::tempdir().unwrap();
-    let workers = group(&host(&park), dir.path(), 1).await;
-    let a = &workers[0];
-    let mut waits = Vec::new();
-    for i in 0..tasks::TASK_SLOTS {
-        waits.push(start(a, "probe.wait", vec![Value::Text(format!("w{i}"))]));
+    let got = elements(call(&workers[0], "probe.bomb", Vec::new()).await).unwrap();
+    assert!(got.contains(&"cycle".to_string()), "{got:?}");
+    assert!(
+        got.iter().any(|k| k == "refused" || k == "unavailable"),
+        "{got:?}"
+    );
+    let refusals: u64 = workers
+        .iter()
+        .map(|w| w.mesh().in_flight.budget.refusals())
+        .sum();
+    assert!(refusals >= 1);
+    for w in &workers {
+        assert!(w.mesh().in_flight.budget.peak() <= SMALL);
     }
-    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
-    // Every slot is taken: the next call waits in the queue, unstarted,
-    // and ends there by its deadline.
-    let args = vec![Value::Text("queued".into())];
-    let late = call_within(a, "probe.wait", args, Duration::from_millis(200)).await;
-    assert_eq!(late.unwrap_err().kind, FailureKind::Timeout);
-    let mut waiting = a.mesh().in_flight.waiting.subscribe();
-    waiting.wait_for(|&n| n == 0).await.unwrap();
-    assert!(!park.parked().contains_key("queued"));
-    park.release_all("ok");
-    for got in waits {
-        assert!(got.await.unwrap().is_ok());
-    }
-    assert!(!park.seen.lock().unwrap().dropped.contains("queued"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -939,44 +871,4 @@ async fn a_refused_call_goes_to_another_worker_when_its_law_allows() {
     for got in waits {
         assert!(got.await.unwrap().is_ok());
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_nested_call_inherits_the_deadline_and_caller_of_its_own_call() {
-    let park = Arc::new(Park::default());
-    let dir = tempfile::tempdir().unwrap();
-    let workers = group(&host(&park), dir.path(), 1).await;
-    let a = workers[0].clone();
-    let here = key_of(&workers, a.id());
-    // Two calls run at once in the one instance, for two callers, with
-    // two deadlines. Each makes a call in place, which waits for the test.
-    let run = |who: &'static str, within: Duration| {
-        let (a, here) = (a.clone(), here.clone());
-        tokio::spawn(async move {
-            let args = vec![Value::Bytes(here), Value::Text(who.into())];
-            call_as(&a, Some(caller(who)), "probe.relayed", args, within).await
-        })
-    };
-    let ada = run("ada", Duration::from_secs(60));
-    let bob = run("bob", Duration::from_secs(2));
-    park.until(|s| s.parked.contains_key("ada")).await;
-    // Bob's call ends by its deadline, and so does the call it made: its
-    // wait is dropped, while ada's waits on. Bob hears the deadline pass,
-    // or the failure of the call it made, whichever ends first.
-    // Either way the call that bob's call made ended by bob's deadline,
-    // which it inherited: it states none of its own. Ada's answer below
-    // shows that each nested call sees its own call's caller.
-    match bob.await.unwrap() {
-        Err(late) => assert_eq!(late.kind, FailureKind::Timeout, "{late}"),
-        Ok(answer) => {
-            let failed = elements(Ok(answer)).unwrap_err();
-            assert_eq!(failed, "Cancelled", "the nested call ended by the deadline");
-        }
-    }
-    park.until(|s| s.dropped.contains("bob")).await;
-    assert!(park.parked().contains_key("ada"));
-    park.release("ada", "go");
-    let got = elements(ada.await.unwrap()).unwrap();
-    assert_eq!(got, ["text:ada"]);
 }

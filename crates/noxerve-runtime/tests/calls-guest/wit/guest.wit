@@ -13,6 +13,9 @@ interface park {
     /// Whether `lifecycle.start` notes `start-spin`, then runs on and
     /// never waits on the host.
     spinning: func() -> bool;
+    /// The deadline of the call the guest runs now, in ticks of its
+    /// worker's pacer, if it runs for one.
+    deadline: func() -> option<u64>;
 }
 
 /// The functions the tests call, and that call each other. A function
@@ -77,6 +80,26 @@ interface probe {
     /// Law: read-only. Notes `spin:tag`, then runs on and never waits on
     /// the host.
     spin: async func(tag: string) -> string;
+    /// Law: read-only. Waits until the test releases `tag`, or its call
+    /// is cancelled; then notes `settle:tag`, and runs on and never waits
+    /// on the host.
+    settle: async func(tag: string) -> string;
+    /// Law: read-only. The deadline of the call it runs for, as
+    /// `park.deadline` gives it.
+    inherited: async func() -> string;
+    /// Law: read-only. The deadline of the call it runs for, then that of
+    /// `inherited()`, which it calls in place, shortened by `shorten`.
+    nests: async func(shorten: option<u64>) -> result<list<string>, string>;
+    /// Law: read-only. `wait(tag)` through a gather. Notes what the gather
+    /// gives, which the test expects once it cancels the call: the first
+    /// answer (`next:<tag>:<kind>` or `next:none`), what a second `add`
+    /// gives (`add:<tag>` or `add:<kind>`), then `then:none` or
+    /// `then:some`.
+    gathered: async func(tag: string) -> string;
+    /// Law: read-only. `inherited()` on the worker for `key`, through
+    /// level 1's `peer.call-key`, with `args` as its payload's data: the
+    /// data of the reply.
+    peered: async func(key: list<u8>, args: list<u8>) -> result<list<u8>, string>;
 }
 
 world guest {

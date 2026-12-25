@@ -27,12 +27,13 @@
 //!
 //! A call in place that would come back to a function still waiting on
 //! its chain in this worker is refused with a cycle, and so is a chain of
-//! calls in place deeper than [`DEPTH`]. When a running call's deadline
+//! calls in place deeper than [`DEPTH`](path::DEPTH). When a running call's deadline
 //! passes or its caller stops waiting, the host answers for it at once and
 //! cancels it ([`Cancel`]). The host cannot stop a guest task, so the
 //! task's own waits on the host end, with `cancelled`, and the task ends
-//! at its next wait. Then the slot and share it held are free again. One
-//! that reaches no wait ends its instance ([`TICKS_TO_END`]).
+//! at its next wait. Then the slot and share it held are free again. At
+//! API level 2, one that reaches no wait ends its instance once its
+//! deadline has passed ([`TICKS_TO_END`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
@@ -61,16 +62,16 @@ pub(crate) const TASK_SLOTS: usize = 64;
 /// run.
 pub(crate) const WAITING: usize = TASK_SLOTS;
 
-/// How deep a chain of calls in place may be, in functions.
-pub(crate) const DEPTH: usize = 16;
-
-/// The CPU bound: how many epoch ticks a task may run, in all, once its
-/// call is cancelled or its worker is told to stop. Its waits on the host
-/// end at once then, so a task that reaches one ends there. One that
-/// reaches none blocks every task of its instance, and the host cannot end
-/// one task, so past these ticks the instance ends, with every call on it.
-/// Those callers hear `unavailable`, and may send again as their laws
-/// allow.
+/// The CPU bound of API level 2: how many epoch ticks a task may run, in
+/// all, once its call's deadline has passed or its worker is told to
+/// stop. Its waits on the host end at once then, so a task that reaches
+/// one ends there. One that reaches none blocks every task of its
+/// instance, and the host cannot end one task, so past these ticks the
+/// instance ends, with every call on it. Those callers hear
+/// `unavailable`, and may send again as their laws allow. The worker
+/// leaves its group then, as it serves nothing more. A caller that goes
+/// away counts no tick: the waits of its call end, and its deadline still
+/// bounds it.
 pub(crate) const TICKS_TO_END: u32 = 10;
 
 /// The exports whose `start` and `stop` begin and end a worker. Level 2's
@@ -88,41 +89,11 @@ pub(crate) fn refused() -> Failure {
     Failure::refused("worker at its limit")
 }
 
-tokio::task_local! {
-    /// The path of the call whose calls the current task sends, which a
-    /// call that runs in place extends with its own function.
-    static PATH: Vec<String>;
-}
-
-/// The path of the call whose calls the current task sends, if it runs on
-/// behalf of a hosted call.
-pub(crate) fn in_place_path() -> Vec<String> {
-    PATH.try_with(Clone::clone).unwrap_or_default()
-}
-
-/// Runs `f` as the calls of a call whose path is `path`.
-pub(super) async fn with_path<F: Future>(path: Vec<String>, f: F) -> F::Output {
-    PATH.scope(path, f).await
-}
-
-/// The path of a call of `function` that arrives in place after `path`,
-/// or the refusal of a call that would come back to a function on it, or
-/// go deeper than [`DEPTH`].
-pub(crate) fn chain(path: &[String], function: &str) -> Result<Vec<String>, Failure> {
-    let mut next = path.to_vec();
-    next.push(function.to_string());
-    if path.iter().any(|f| f == function) {
-        return Err(Failure::cycle(next));
-    }
-    if path.len() >= DEPTH {
-        return Err(Failure::refused(format!(
-            "a chain of calls in place is at most {DEPTH} deep"
-        )));
-    }
-    Ok(next)
-}
-
 mod groups;
+mod path;
+
+pub(super) use path::with_path;
+pub(crate) use path::{chain, in_place_path};
 
 pub(crate) use groups::{Cancel, Context, Groups, Hook, Lends, Lent, Stuck};
 
@@ -375,13 +346,18 @@ fn task<'a>(
                                 outcome
                             }
                             Ran::Gone | Ran::Late => {
-                                // The caller hears the deadline pass, or
-                                // has gone.
+                                // The caller hears the answer if the call
+                                // gave one before its task ended, or else
+                                // the deadline pass; or it has gone.
                                 if matches!(ran, Ran::Late) {
-                                    let _ = reply.send(Err(Failure::new(
-                                        FailureKind::Timeout,
-                                        "the deadline passed while the call ran",
-                                    )));
+                                    let late = || {
+                                        Err(Failure::new(
+                                            FailureKind::Timeout,
+                                            "the deadline passed while the call ran",
+                                        ))
+                                    };
+                                    let _ =
+                                        reply.send(answered.try_recv().unwrap_or_else(|_| late()));
                                 } else {
                                     drop(reply);
                                 }
@@ -962,38 +938,5 @@ impl Exports<'_> {
             free.call_concurrent(acc, (local_id,)).await?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn path(fs: &[&str]) -> Vec<String> {
-        fs.iter().map(|f| f.to_string()).collect()
-    }
-
-    #[test]
-    fn a_call_that_comes_back_in_place_is_a_cycle_with_its_path() {
-        let refused = chain(&path(&["p.f", "p.g"]), "p.f").unwrap_err();
-        assert_eq!(
-            refused.local,
-            Some(crate::wire::Local::Cycle(path(&["p.f", "p.g", "p.f"])))
-        );
-        assert_eq!(
-            chain(&path(&["p.f"]), "p.g").unwrap(),
-            path(&["p.f", "p.g"])
-        );
-    }
-
-    #[test]
-    fn a_chain_in_place_deeper_than_its_bound_is_refused() {
-        let deep: Vec<String> = (0..DEPTH).map(|i| format!("p.f{i}")).collect();
-        let refused = chain(&deep, "p.last").unwrap_err();
-        assert!(matches!(
-            refused.local,
-            Some(crate::wire::Local::Refused(_))
-        ));
-        assert!(chain(&deep[1..], "p.last").is_ok());
     }
 }

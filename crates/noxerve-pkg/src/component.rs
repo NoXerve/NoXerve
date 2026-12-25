@@ -187,7 +187,16 @@ impl Interfaces {
                          `mode = \"kernel\"` in [service], which its host must also grant"
                     ));
                 }
-            } else if !USER_IMPORTS.contains(&name) && !CALLS_IMPORTS.contains(&name) {
+            } else if CALLS_IMPORTS.contains(&name) {
+                // They exist from level 2 on only: an older version names
+                // no interface of the platform.
+                let level = platform_level(i).flatten();
+                if level.is_none_or(|l| l < ApiLevel::SECOND) {
+                    problems.push(format!(
+                        "imports `{i}`, which the platform offers from API level 2 on only"
+                    ));
+                }
+            } else if !USER_IMPORTS.contains(&name) {
                 problems.push(format!(
                     "imports `{i}`, which the platform's worlds do not offer"
                 ));

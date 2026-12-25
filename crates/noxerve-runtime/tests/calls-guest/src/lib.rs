@@ -290,6 +290,69 @@ impl probe::Guest for Guest {
         }
     }
 
+    async fn settle(tag: String) -> String {
+        park::park(tag.clone()).await;
+        park::note(&format!("settle:{tag}"));
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+
+    async fn inherited() -> String {
+        format!("{:?}", park::deadline())
+    }
+
+    async fn nests(shorten: Option<u64>) -> Result<Vec<String>, String> {
+        let outer = format!("{:?}", park::deadline());
+        let inner = call::call(
+            Route::Any,
+            "probe.inherited".into(),
+            args(Vec::new()),
+            shorten,
+        )
+        .await
+        .map_err(|e| failure(&e))?;
+        let mut out = vec![format!("text:{outer}")];
+        out.extend(describe(&inner));
+        Ok(out)
+    }
+
+    async fn gathered(tag: String) -> String {
+        let gather = Gather::new();
+        let a = args(vec![vec![text(&tag)]]);
+        if let Err(e) = gather.add(&Route::Any, "probe.wait", a, None) {
+            return format!("add failed: {}", failure(&e));
+        }
+        let first = match gather.next().await {
+            Some((t, Ok(_))) => format!("next:{t}:ok"),
+            Some((t, Err(e))) => format!("next:{t}:{}", kind(&e)),
+            None => "next:none".to_string(),
+        };
+        park::note(&first);
+        let a = args(vec![vec![text(&tag)]]);
+        let added = match gather.add(&Route::Any, "probe.whoami", a, None) {
+            Ok(t) => format!("add:{t}"),
+            Err(e) => format!("add:{}", kind(&e)),
+        };
+        park::note(&added);
+        let then = match gather.next().await {
+            Some(_) => "then:some",
+            None => "then:none",
+        };
+        park::note(then);
+        then.to_string()
+    }
+
+    async fn peered(key: Vec<u8>, args: Vec<u8>) -> Result<Vec<u8>, String> {
+        let payload = Payload {
+            data: args,
+            callables: Vec::new(),
+        };
+        noxerve::platform0_1_0::peer::call_key(&key, 0, "probe.inherited", payload)
+            .map(|reply| reply.data)
+            .map_err(|e| format!("{e:?}"))
+    }
+
     async fn within(key: Vec<u8>, tag: String, shorten: u64) -> Result<Vec<String>, String> {
         let a = args(vec![vec![text(&tag)]]);
         match call::call(Route::Key(key), "probe.wait".into(), a, Some(shorten)).await {

@@ -13,7 +13,7 @@
 //! while it is outstanding ([`crate::budget`]), and a call that finds none
 //! left is refused at once.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,8 +55,34 @@ struct Gathered {
 struct Answers {
     /// The answers not yet taken, in the order they arrived.
     ready: VecDeque<(u32, Answer)>,
-    /// How many answers have still to arrive.
-    waiting: usize,
+    /// How many answers have still to arrive, by tag: one for a call of
+    /// `add`, one for each worker for a call of `add-all`.
+    waiting: BTreeMap<u32, usize>,
+    /// Set once the call the gather runs for is cancelled: its calls are
+    /// stopped, each answer still to arrive is `cancelled`, and the gather
+    /// sends nothing more.
+    cancelled: bool,
+}
+
+impl Answers {
+    /// Counts `n` answers to arrive for `tag`.
+    fn expect(&mut self, tag: u32, n: usize) {
+        if n > 0 {
+            *self.waiting.entry(tag).or_default() += n;
+        }
+    }
+
+    /// Takes one answer still to arrive, if there is one, and gives its
+    /// tag.
+    fn take_waiting(&mut self) -> Option<u32> {
+        let mut first = self.waiting.first_entry()?;
+        let tag = *first.key();
+        *first.get_mut() -= 1;
+        if *first.get() == 0 {
+            first.remove();
+        }
+        Some(tag)
+    }
 }
 
 impl Drop for GatherRef {
@@ -279,6 +305,9 @@ impl call::HostGather for WorkerState {
         args: WitValue,
         shorten: Option<u64>,
     ) -> wasmtime::Result<Result<u32, CallFailure>> {
+        if self.gather_cancelled(&gather)? {
+            return Ok(Err(CallFailure::Cancelled));
+        }
         let permit = match self.permit() {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
@@ -290,7 +319,7 @@ impl call::HostGather for WorkerState {
         let g = self.table.get_mut(&gather)?;
         let tag = g.next;
         g.next = g.next.wrapping_add(1);
-        g.shared.answers.lock().expect("gather lock").waiting += 1;
+        g.shared.answers.lock().expect("gather lock").expect(tag, 1);
         let shared = g.shared.clone();
         let task = self.mesh.driver.spawn(async move {
             let answer = call.routed(route, permit).await;
@@ -307,6 +336,9 @@ impl call::HostGather for WorkerState {
         args: WitValue,
         shorten: Option<u64>,
     ) -> wasmtime::Result<Result<u32, CallFailure>> {
+        if self.gather_cancelled(&gather)? {
+            return Ok(Err(CallFailure::Cancelled));
+        }
         // Every worker of the group, this one too, which runs its call in
         // place. Each takes a share of the budget, or none goes out.
         let me = self.me;
@@ -326,7 +358,7 @@ impl call::HostGather for WorkerState {
         let tag = g.next;
         g.next = g.next.wrapping_add(1);
         let shared = g.shared.clone();
-        shared.answers.lock().expect("gather lock").waiting += workers.len();
+        (shared.answers.lock().expect("gather lock")).expect(tag, workers.len());
         let call = Arc::new(call);
         let mut tasks = Vec::with_capacity(workers.len());
         for (worker, permit) in workers.into_iter().zip(permits) {
@@ -371,13 +403,50 @@ impl call::HostGather for WorkerState {
     }
 }
 
-/// Gives a gather the answer of its call `tag`.
+/// Gives a gather the answer of its call `tag`, unless the gather was
+/// cancelled: then that answer is `cancelled`, as `next` gives it.
 fn arrive(shared: &Gathered, tag: u32, answer: Answer) {
     let mut answers = shared.answers.lock().expect("gather lock");
-    answers.waiting -= 1;
+    if answers.cancelled {
+        return;
+    }
+    if let Some(n) = answers.waiting.get_mut(&tag) {
+        *n -= 1;
+        if *n == 0 {
+            answers.waiting.remove(&tag);
+        }
+    }
     answers.ready.push_back((tag, answer));
     drop(answers);
     shared.arrived.notify_waiters();
+}
+
+impl GatherRef {
+    /// Cancels the gather: its calls stop, each answer still to arrive is
+    /// `cancelled`, and it sends no more.
+    fn cancel(&self) {
+        let mut answers = self.shared.answers.lock().expect("gather lock");
+        if !answers.cancelled {
+            answers.cancelled = true;
+            drop(answers);
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl WorkerState {
+    /// Whether `gather` may send no more calls: the call it runs for is
+    /// cancelled, now or before, which cancels the gather.
+    fn gather_cancelled(&mut self, gather: &Resource<GatherRef>) -> wasmtime::Result<bool> {
+        let cancelled = self.is_cancelled();
+        let g = self.table.get(gather)?;
+        if cancelled {
+            g.cancel();
+        }
+        Ok(g.shared.answers.lock().expect("gather lock").cancelled)
+    }
 }
 
 impl<T: Send> call::HostGatherWithStore<T> for HasSelf<WorkerState> {
@@ -400,15 +469,27 @@ impl<T: Send> call::HostGatherWithStore<T> for HasSelf<WorkerState> {
                 if let Some(next) = answers.ready.pop_front() {
                     break next;
                 }
-                if answers.waiting == 0 {
+                // Each call that a cancel stopped answers `cancelled`, so
+                // that `none` still means that every call has answered.
+                if answers.cancelled {
+                    return Ok(answers
+                        .take_waiting()
+                        .map(|tag| (tag, Err(CallFailure::Cancelled))));
+                }
+                if answers.waiting.is_empty() {
                     return Ok(None);
                 }
             }
-            // Once the call this task runs for is cancelled, the gather
-            // gives no more answers.
+            // Once the call this task runs for is cancelled, the gather's
+            // calls stop, and it sends no more.
             tokio::select! {
                 () = arrived => {}
-                () = &mut cancelled => return Ok(None),
+                () = &mut cancelled => {
+                    accessor.with(|mut s| -> wasmtime::Result<()> {
+                        s.get().table.get(&gather)?.cancel();
+                        Ok(())
+                    })?;
+                }
             }
         };
         let answer = accessor.with(|mut s| s.get().give_answer(answer))?;

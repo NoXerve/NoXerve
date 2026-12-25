@@ -1753,8 +1753,9 @@ impl Worker {
     ) -> Vec<(WorkerId, Result<Reply, Failure>)> {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
+        let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
         self.mesh()
-            .broadcast(function, args, handles, None, pedigree, CALL_DEADLINE)
+            .broadcast(function, args, handles, None, pedigree, deadline)
             .await
             .into_iter()
             .map(|(w, a)| (w, a.map(Reply::from_answer)))
@@ -2164,12 +2165,18 @@ async fn run_wasm(
     if stopped.is_some()
         && let Err(e) = hosted.serve(&mut stopped, &fault).await
     {
-        // After a trap nothing runs in the instance, `stop` included.
-        let trapped = e.trapped();
-        fault(e);
-        if trapped {
+        if e.trapped() {
+            // After a trap nothing runs in the instance, `stop` included.
+            // A worker that serves nothing leaves its group: the calls
+            // queued for it end with `unavailable` as it drops them, and
+            // later ones go to the workers that stay.
+            let mesh = hosted.mesh().clone();
+            drop(hosted);
+            fault(e);
+            mesh.leave().await;
             return;
         }
+        fault(e);
     }
     if let Err(e) = hosted.stop().await {
         fault(e);

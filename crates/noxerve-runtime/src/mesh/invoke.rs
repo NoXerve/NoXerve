@@ -39,15 +39,15 @@ impl Mesh {
 
     /// Invokes a callable held by this worker, wherever it lives, for the
     /// call `parent` if there is one, or the call this task runs: what the
-    /// callable does belongs to that call's tree.
+    /// callable does belongs to that call's tree. It ends by `deadline`.
     pub(crate) async fn invoke(
         self: &Arc<Self>,
         handle: &Handle,
         args: Value,
         handles: Vec<Handle>,
         parent: Option<Pedigree>,
+        deadline: Deadline,
     ) -> Answer {
-        let deadline = self.driver.deadline(CALL_DEADLINE);
         let name = handle.name();
         // Worker ids fit a signed integer, and callables are counted from 1.
         let of = [name.owner, name.local_id].map(|n| Value::Int(n as i64));

@@ -40,7 +40,7 @@ pub(crate) struct Context {
 struct Running {
     context: Context,
     attempts: BTreeMap<RequestId, u32>,
-    /// The epoch ticks it has run since its call was cancelled or its
+    /// The epoch ticks it has run since its call's deadline passed or its
     /// worker was told to stop.
     ticks: u32,
 }
@@ -54,26 +54,41 @@ pub(crate) struct Groups {
     outside: Running,
     /// Set once the worker is told to stop, which cancels every task.
     stopping: Cancel,
+    /// Whether the component is of API level 2, whose calls end by the
+    /// deadline of the call they run for, and whose tasks the CPU bound
+    /// ends. Level 1 keeps its own rules.
+    level_two: bool,
 }
 
 impl Default for Groups {
     fn default() -> Self {
+        Groups::new(false)
+    }
+}
+
+impl Groups {
+    /// The groups of a component of API level 2, if `level_two`, or of
+    /// level 1.
+    pub(crate) fn new(level_two: bool) -> Self {
         Groups {
             current: None,
             of: BTreeMap::new(),
             outside: Running::default(),
             stopping: Arc::new(watch::channel(false).0),
+            level_two,
         }
     }
 }
 
 /// Why an instance ended: a task ran [`TICKS_TO_END`] epoch ticks once
-/// cancelled, or once its worker was told to stop, and never ended.
+/// the deadline of its call passed, or once its worker was told to stop,
+/// and never ended.
 #[derive(Debug)]
 pub(crate) struct Stuck {
     /// The function it ran, or `None` outside any call.
     function: Option<String>,
-    /// Whether its worker was told to stop, rather than its call cancelled.
+    /// Whether its worker was told to stop, rather than its deadline
+    /// passed.
     stopping: bool,
 }
 
@@ -85,7 +100,7 @@ impl std::fmt::Display for Stuck {
         }
         let since = match self.stopping {
             true => "the worker was told to stop",
-            false => "its call was cancelled or its deadline passed",
+            false => "its deadline passed",
         };
         write!(
             f,
@@ -200,20 +215,39 @@ impl WorkerState {
         groups.stopping.send_replace(true);
     }
 
-    /// What the store does at an epoch tick, while the component runs. It
-    /// yields to the other tasks of the process, unless the task that runs
-    /// has run [`TICKS_TO_END`] ticks since its call was cancelled or the
-    /// worker was told to stop: then the instance ends, with [`Stuck`].
+    /// Whether the component is of API level 2.
+    pub(in crate::host) fn level_two(&self) -> bool {
+        self.groups.lock().expect("groups lock").level_two
+    }
+
+    /// Whether the call the component runs now is cancelled, or the worker
+    /// told to stop, as [`cancelled`](Self::cancelled) ends then.
+    pub(in crate::host) fn is_cancelled(&self) -> bool {
+        let mut groups = self.groups.lock().expect("groups lock");
+        let stopping = *groups.stopping.borrow();
+        let running = groups.running();
+        stopping || (running.context.cancel.as_ref()).is_some_and(|c| *c.borrow())
+    }
+
+    /// What the store of a component of API level 2 does at an epoch tick,
+    /// while the component runs. It yields to the other tasks of the
+    /// process, unless the task that runs has run [`TICKS_TO_END`] ticks
+    /// since its call's deadline passed or the worker was told to stop:
+    /// then the instance ends, with [`Stuck`].
+    ///
+    /// A caller that goes away cancels its call, whose waits on the host
+    /// end, but counts no tick: the call's own deadline still bounds it, so
+    /// that one caller that leaves, or a gather that drops a call it no
+    /// longer needs, never ends the instance for every other caller.
     pub(in crate::host) fn tick(&self) -> wasmtime::Result<wasmtime::UpdateDeadline> {
         let mut groups = self.groups.lock().expect("groups lock");
         // The serving loop does not run while a task runs on without
         // waiting, so what ends the task is read here: the worker told to
-        // stop, the call cancelled, or its deadline passed.
+        // stop, or the call's deadline passed.
         let stopping = *groups.stopping.borrow();
         let running = groups.running();
-        let cancelled = (running.context.cancel.as_ref()).is_some_and(|c| *c.borrow())
-            || (running.context.deadline).is_some_and(|d| self.mesh.driver.passed(d));
-        if stopping || cancelled {
+        let late = (running.context.deadline).is_some_and(|d| self.mesh.driver.passed(d));
+        if stopping || late {
             running.ticks += 1;
             if running.ticks > TICKS_TO_END {
                 let function = running.context.path.last().cloned();

@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use wasmtime::component::{Accessor, Component, Linker, TaskGroupHook, TaskGroupId};
 use wasmtime::{Config, Engine, Store};
 
@@ -28,6 +28,8 @@ struct Shared {
     current: Mutex<Option<TaskGroupId>>,
     /// The waits the guest made, by tag.
     waits: Mutex<BTreeMap<u32, Wait>>,
+    /// Told when the guest makes a wait.
+    waited: Notify,
 }
 
 /// Tells `Shared` which task group runs.
@@ -53,10 +55,6 @@ impl TaskGroupHook for Hook {
     }
 }
 
-/// How many times the host yields while it waits for both calls to be
-/// inside: a count, not a time.
-const YIELDS: usize = 100_000;
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the spike's guest component, named by NOXERVE_ASYNC_SPIKE"]
 async fn two_calls_run_at_once_in_one_instance_and_each_import_knows_its_call() {
@@ -79,6 +77,7 @@ async fn two_calls_run_at_once_in_one_instance_and_each_import_knows_its_call() 
                 .lock()
                 .unwrap()
                 .insert(tag, (group, Some(release)));
+            held.waited.notify_waiters();
             Box::pin(async move { Ok((released.await.unwrap_or(0),)) })
         })
         .unwrap();
@@ -113,15 +112,16 @@ async fn two_calls_run_at_once_in_one_instance_and_each_import_knows_its_call() 
             let groups = (first.group(), second.group());
             let release = async {
                 // Both calls are inside, each waiting on the host, before
-                // either is released.
-                let mut yields = 0;
-                while waits.waits.lock().unwrap().len() < 2 {
-                    yields += 1;
-                    assert!(
-                        yields < YIELDS,
-                        "the second call did not start while the first waited"
-                    );
-                    tokio::task::yield_now().await;
+                // either is released. Were the second to start only once
+                // the first ended, this would wait for good.
+                loop {
+                    let waited = waits.waited.notified();
+                    tokio::pin!(waited);
+                    waited.as_mut().enable();
+                    if waits.waits.lock().unwrap().len() == 2 {
+                        break;
+                    }
+                    waited.await;
                 }
                 // Released in the other order: each answer is its own.
                 for (tag, with) in [(2, 20), (1, 10)] {
