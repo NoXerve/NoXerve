@@ -905,6 +905,10 @@ struct Evidence {
     proof: HoldProof,
 }
 
+/// Rounds a mover waits per place of its rank before it moves again,
+/// after a refused or given-up move.
+const MOVE_STEP: u64 = 2;
+
 /// One declared hold on one worker: its voter, its candidate and its
 /// rounds.
 pub(crate) struct HoldRt {
@@ -2898,7 +2902,7 @@ impl HoldRt {
     /// that the first in the succession order moves first.
     fn move_wait(&self, st: &RtState) -> u64 {
         let rank = st.candidate.as_ref().map_or(0, HoldCandidate::rank);
-        1 + u64::from(rank) * u64::from(self.options.step)
+        1 + u64::from(rank) * MOVE_STEP
     }
 
     /// Hands a move request from `from` to this worker's voter, in a task:

@@ -386,7 +386,7 @@ impl Task {
         self.admitter = (addr.clone(), by);
         let known = admitted.earlier.is_some() || admitted.members.contains(&mesh.me);
         if self.fresh && known && !mesh.state.is_amnesic() {
-            if let Err(e) = mesh.state.lost_since() {
+            if let Err(e) = mesh.state.mark_lost() {
                 self.fail(mesh, format!("its lost state could not be recorded: {e}"));
                 return;
             }

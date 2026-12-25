@@ -37,9 +37,10 @@ struct Losses {
 /// protocol (docs/protocol.md, section 7, "A bound in rounds"), with a
 /// frame carried within one tick, as the simulated links do.
 fn restore_bound(replicas: u64) -> u64 {
-    use crate::machines::{links::BACKOFF_TICKS, view::ROUND_TICKS};
+    use crate::machines::view::ROUND_TICKS;
     use crate::replicas::{RESEND_TICKS, resolve::AT_ONCE};
-    let (round, link, resend, frame) = (ROUND_TICKS, BACKOFF_TICKS, RESEND_TICKS, 1);
+    // A failed dial is tried again from the next membership round.
+    let (round, link, resend, frame) = (ROUND_TICKS, ROUND_TICKS, RESEND_TICKS, 1);
     let read = resend + 2 * frame;
     let join = u64::from(noxerve_membership::Config::default().join_rounds) * round;
     let keys = KEYS.div_ceil(AT_ONCE as u64) * (replicas + 1) * read;

@@ -285,7 +285,7 @@ mod joined {
         let key = || DrawKey::derive(b"leave");
         let draws = NodeDraws::new(key(), id, 1);
         let membership = Membership::new(id, addr(id), Meta::new(), Config::default(), draws);
-        let mut core = Core::new(Calls::new(key(), Default::default()), BTreeMap::new());
+        let mut core = Core::new(Calls::new(key(), Default::default()), BTreeMap::new(), None);
         core.view = Some(view::ViewMachine::new(membership, None));
         core
     }
