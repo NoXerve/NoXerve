@@ -36,7 +36,9 @@
 //!   is certified (its keepers' agreement is
 //!   [`stem_model`](crate::stem_model)'s) once the lifetimes it drops are
 //!   over. A worker of a later set learns of it, or learns of it from a
-//!   request.
+//!   request. Each worker learns for itself that a change is complete
+//!   ([`Action::Hear`]), one change at a time, or from a round after the
+//!   completion, which carries the decree.
 //! - **The object.** One key with [`OutcomeModel::replicas`] replicas,
 //!   ranked by [`OutcomeModel::rank`]: its first set at an epoch is that
 //!   many of the stem set's workers, first in that order.
@@ -44,32 +46,37 @@
 //!   accepting first uses at the epoch before, in that step. It pushes
 //!   once it knows the change before complete, under the current rules,
 //!   and at once under the others; it marks the epochs before whose
-//!   outcome it does not know if it holds anything of the object. It
-//!   reports done once every push was taken and the change before is
-//!   complete, at a time of the search's choice ([`Action::Report`]), and
-//!   the report promises the completion's ballot for the
-//!   outcome at the epoch before. Under the current rules a push to a
-//!   lifetime declared dead counts as taken only once a certified change
-//!   dropped it, and the report names it as not reached. A change is
-//!   complete once every lifetime of the set before reported, or is over
-//!   (dead, without its state, or declared dead and dropped). Those over
-//!   without having reported are the change's out set.
+//!   outcome it does not know if it holds anything of the object, a
+//!   promise that a round asked for included. It reports done once every
+//!   push was taken and it knows the change before complete, at a time of
+//!   the search's choice ([`Action::Report`]), and the report promises
+//!   the completion's ballot for the outcome at the epoch before. Under
+//!   the current rules a push to a lifetime declared dead counts as taken
+//!   only once a certified change dropped it, and the report names it as
+//!   not reached. A change is complete once every lifetime of the set
+//!   before reported, or is over (dead, without its state, or declared
+//!   dead and dropped). Those over without having reported are the
+//!   change's out set.
 //! - **Outcomes.** Each member keeps, per epoch, its promise and what it
-//!   accepted; a first use is `used` under ballot 0. Once a change is
+//!   accepted; a first use is `used` under ballot 0. A member that stores
+//!   the outcome at an epoch drops its record and promise there (rule 13),
+//!   and then answers rounds with the outcome. Once it knows a change
 //!   complete, a member knows the outcome at the epoch before from what
 //!   was pushed (rule 8), unless a push did not reach it. Otherwise it
 //!   resolves the outcome: a round of Paxos on the first set there, with
-//!   at most [`OutcomeModel::resolvers`] rounds open at once, and the
-//!   resolver tells the sets of both epochs. A round after the completion
-//!   whose resolver took every push knows the completion's value, and
-//!   asks the out set too.
-//! - **Upkeep.** A worker that left the object's first set, once the
-//!   change that removed it is complete and it pushed what it holds on,
-//!   drops what was pushed to it, and under the third design its own
+//!   at most [`OutcomeModel::resolvers`] rounds open at once. The
+//!   resolver stores the outcome and tells it to the sets of both epochs,
+//!   by messages. A round after the completion whose resolver took every
+//!   push knows the completion's value, and asks the out set too.
+//! - **Upkeep.** A worker that left the object's first set, once it knows
+//!   the change that removed it complete and it pushed what it holds on,
+//!   drops what was pushed to it: records, and outcomes at epochs whose
+//!   first set does not hold it. Under the third design it drops its own
 //!   record and promise too ([`Action::Prune`]).
 //! - **Clients.** Each client uses the key first at its epoch, once that
 //!   epoch is certified, and completes on a write quorum of the first set.
-//!   A member that cannot answer yet holds the request.
+//!   It then sends the first set its `used` notice, which the members
+//!   store. A member that cannot answer yet holds the request.
 //! - **Faults.** Workers in [`OutcomeModel::mortal`] may die for good, and
 //!   then any message they sent may be lost. Workers in
 //!   [`OutcomeModel::amnesiac`] may start again without their state.
@@ -86,8 +93,9 @@
 //!
 //! # Properties
 //!
-//! - always: the key is used at one epoch at most, counting both first
-//!   uses that complete and outcomes `used` that a write quorum accepted;
+//! - always: the key is used at one epoch at most, counting first uses
+//!   that complete, outcomes `used` that a write quorum accepted under one
+//!   ballot, and outcomes `used` that a member stored;
 //! - always: at each epoch, one outcome at most is chosen (a write quorum
 //!   accepted it under one ballot) or known by any member;
 //! - always, if [`OutcomeModel::live`] and no first set of the key lost a
@@ -101,28 +109,25 @@
 //!
 //! # Reductions
 //!
-//! Each makes the search smaller without losing an execution that a
-//! property can tell apart; the counterexamples that reviews found are
-//! tests, and each must still be found.
+//! Each makes the search smaller. Each argument says why every run of the
+//! rules, on the scenario's chain of stems, is a run of the model, or
+//! stands for one that breaks a property exactly when it does.
 //!
-//! - **Pushes are batched per receiver**, as rule 6 says: one message per
-//!   sender, receiver and change carries the record and the markers. A
-//!   receiver that took one item of a batch and not another is not a
-//!   state the protocol has.
-//! - **A dead lifetime is dropped as it dies.** Rule 7 counts a lifetime
-//!   out once a certified change dropped it, and a dead one is always
-//!   dropped by a later change, which the fixed chain of stems may not
-//!   hold. A dead lifetime takes nothing and answers nothing, so its drop
-//!   changes only when pushes to it count as taken and when the completion
-//!   may count it out. Both stay the search's choice after that, so every
-//!   run with a later drop is a run here too.
+//! - **A dead lifetime counts as dropped from its death on.** Under the
+//!   rules a push to a dead lifetime counts as taken, and the completion
+//!   counts it out, once a certified change dropped it, which rule 3
+//!   proposes since it is dead. The model lets both happen from its death
+//!   on. What that changes only enables steps: the pusher's report and
+//!   upkeep, and the completion, which the search may still take as late
+//!   as the drop would come, and the pusher names the same lifetime as not
+//!   reached either way. No property reads the pushes waiting. So a run of
+//!   the rules, cut to the scenario's epochs, is a run here with the steps
+//!   that the drop enables taken after it. What the change that drops it
+//!   does at an epoch beyond the chain is not searched.
 //! - **A dead worker's messages are lost all at once** ([`Action::Drop`]).
 //!   Any of them may be delivered first, one by one, so every subset of
 //!   them is lost in some run. Losing them one at a time only adds orders
 //!   of losses, which no worker can see, since none of them arrives.
-//! - **A sender's record with the larger ballot stands.** Records carry
-//!   their ballot, and a member's acceptances only rise, so an older
-//!   record that arrives late says nothing the newer one does not.
 //! - **One form per state.** Held first uses and completed first uses are
 //!   kept sorted, and open rounds sorted by ballot: their order means
 //!   nothing. A worker that died keeps only what is read of it: whether
@@ -131,23 +136,33 @@
 //!   nothing and takes nothing, and messages to it are dropped, so the
 //!   rest of it is never read.
 //! - **Reports come only where they matter** ([`Action::Report`]). A
-//!   report changes the member's count of reports and its promise at the
-//!   epoch it reports for. Only the completion, the member's handling of
-//!   a round at that epoch or a later one, its upkeep and its own faults
-//!   read them; its carrying of a later change gives the same state
-//!   either side of the report, and no property reads them. So a member
-//!   reports alone only where its handling of such a round or its upkeep
-//!   may come next, or where nothing but faults is left; it reports just
-//!   before each of its own faults, in one step with it; and where the
-//!   reports that may come are all the completion waits for, they and the
-//!   completion are one step. A run with a report earlier is the same run
-//!   with the report moved later, to just before the next step that reads
-//!   it, through steps that neither read nor change what it changes; each
-//!   state on the way breaks a property exactly when the state it stands
-//!   for does, and a report that may come stays one that may come.
-//! - **A record is not dropped once its outcome is known**, though rule
-//!   13 lets it go then: a member that knows the outcome answers with it
-//!   and accepts no other, so its record is not read again.
+//!   report changes three things: the member's count of reports, its
+//!   promise at the epoch it reports for, and the lifetimes that the
+//!   completion names as not reached. The count is read by the completion,
+//!   by the member's handling of a `settle` at that epoch or a later one
+//!   (whether it pushes again), by its next report and by its own faults.
+//!   The promise is read by its handling of a round at that epoch, and by
+//!   nothing once it knows the outcome there. The names are read only
+//!   once the member knows the change complete, and the completion either
+//!   waits for the report or counts the member out, when a report after it
+//!   names nobody. Its carrying of a later change reads the count only to
+//!   pass over changes it has no report for, which the report itself does
+//!   too. So a member reports alone where its handling of a round at that
+//!   epoch or a later one, or its upkeep, may come next, where the
+//!   completion may count it out instead (the report decides whether it
+//!   is in the out set), or where nothing but faults is left; it reports
+//!   just before each of its own faults, in one step with it; and where
+//!   the reports that may come are all the completion waits for, they and
+//!   the completion are one step. A run with a report earlier is the same
+//!   run with the report moved later, to just before the next step that
+//!   reads it, through steps that neither read nor change what it
+//!   changes; each state on the way breaks a property exactly when the
+//!   state it stands for does, since no property reads what a report
+//!   changes, and a report that may come stays one that may come.
+//!
+//! Not reductions but the rules: pushes are batched per receiver (rule
+//! 6), and a receiver keeps every record it is pushed, a sender's older
+//! ones too.
 //!
 //! Not used: symmetry, since few workers of a scenario share a role (its
 //! rank decides the sets that hold it, and whether it may die is its
@@ -267,7 +282,7 @@ pub enum OutcomeMutant {
 }
 
 /// An object's outcome at an epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Outcome {
     /// Used there, on the first set there.
     Used,
@@ -305,6 +320,9 @@ pub enum Msg {
     Resolve(u8, u8, bool),
     /// Phase 2, with the outcome, and as above.
     Settle(u8, u8, Outcome, bool),
+    /// An outcome at an epoch that the sender stored: a client's `used`
+    /// notice, or what a resolver tells (rules 8 and 9).
+    Know(u8, Outcome),
 }
 
 /// A message with its sender and receiver.
@@ -346,6 +364,8 @@ struct Member {
     carried: u8,
     /// The latest change to an epoch it reported done for.
     done: u8,
+    /// The latest change it knows complete.
+    heard: u8,
     /// Per change, the workers whose `taken` its pushes wait for.
     pushing: [Set; EPOCHS],
     /// Per change, the workers its pushes counted as taken without an
@@ -375,12 +395,12 @@ impl Member {
         !self.alive || self.lost.is_some() || (self.declared && !self.later)
     }
 
-    /// Whether it holds anything of the object. A promise alone does not
-    /// count: it would only add markers, and fewer markers let more
-    /// workers infer `void`, so the search loses no run that breaks the
-    /// key's one first set.
+    /// Whether it holds anything of the object: a promise that a round
+    /// asked for counts, the completion's ballot that every report
+    /// promises does not.
     fn holds(&self) -> bool {
         self.accepted.iter().any(Option::is_some)
+            || self.promised.iter().any(|&p| p != 0 && p != COMPLETION)
             || self.records.iter().any(|r| !r.is_empty())
             || self.known.iter().any(Option::is_some)
             || self.undecided != 0
@@ -471,6 +491,9 @@ pub enum Action {
     Learn(u8),
     /// A worker reports the next change done.
     Report(u8),
+    /// A worker learns that the next change is complete: from `complete`,
+    /// or the answer to a `query`.
+    Hear(u8),
     /// A worker reports the next change done, and then the action comes:
     /// one of its faults, the completion, or another such report.
     Reported(u8, Box<Action>),
@@ -562,6 +585,11 @@ pub struct OutcomeModel {
     pub clients: Vec<u8>,
     /// Whether the key must stay usable once nothing is left to do.
     pub live: bool,
+    /// Whether the search tries faults before the steps left to do: for
+    /// an execution that needs many faults, which the search otherwise
+    /// reaches last. The order changes how soon a counterexample is found,
+    /// not what is.
+    pub faults_first: bool,
     /// The rules.
     pub rules: Rules,
     /// The planted bug.
@@ -677,12 +705,15 @@ impl OutcomeModel {
         }
     }
 
-    /// Member `m` learns outcome `o` at `j`, unless it knows one already;
-    /// either way the outcome counts as told.
+    /// Member `m` stores outcome `o` at `j`, unless it knows one already,
+    /// and drops its own record there with its promise (rule 13); either
+    /// way the outcome counts as told.
     fn know(w: &mut World, m: u8, j: usize, o: Outcome) {
-        let k = &mut w.members[m as usize].known[j];
-        if k.is_none() {
-            *k = Some(o);
+        let n = &mut w.members[m as usize];
+        if n.known[j].is_none() {
+            n.known[j] = Some(o);
+            n.accepted[j] = None;
+            n.promised[j] = 0;
         }
         w.told[o as usize] |= bit(j as u8);
     }
@@ -706,74 +737,6 @@ impl OutcomeModel {
                 if o == Outcome::Used {
                     w.chosen |= bit(j as u8);
                 }
-            }
-        }
-    }
-
-    /// Whether every outcome before epoch `e` is known to be `void`.
-    fn void_before(node: &Member, e: usize) -> bool {
-        (0..e).all(|j| node.known[j] == Some(Outcome::Void))
-    }
-
-    /// Member `m`'s answer to a first use at `e`, or `None` while it holds
-    /// it.
-    fn decide(&self, w: &mut World, m: u8, e: u8) -> Option<Answer> {
-        let e = e as usize;
-        let old = e > 0 && self.place(e - 1) & bit(m) != 0;
-        let complete = w.complete;
-        let node = &mut w.members[m as usize];
-        let frozen = (node.epoch as usize) > e && self.mutant != OutcomeMutant::FirstUseAfterFreeze;
-        if !self.outcomes() {
-            if let Some(j) = node.pin {
-                return Some(if j as usize == e {
-                    Answer::Accepted
-                } else {
-                    Answer::Refused
-                });
-            }
-            if frozen {
-                return Some(Answer::Refused);
-            }
-            if e == 0 || old || complete as usize >= e {
-                node.pin = Some(e as u8);
-                return Some(Answer::Accepted);
-            }
-            return None;
-        }
-        if let Some(j) = node.known.iter().position(|k| *k == Some(Outcome::Used)) {
-            return Some(if j == e {
-                Answer::Accepted
-            } else {
-                Answer::Refused
-            });
-        }
-        if node.accepted[e] == Some((0, Outcome::Used)) {
-            return Some(Answer::Accepted);
-        }
-        if frozen || node.accepted[e].is_some() {
-            return Some(Answer::Refused);
-        }
-        let exempt = old && self.mutant == OutcomeMutant::ExemptOldMembers;
-        if node.lost.is_none() && (Self::void_before(node, e) || exempt) {
-            node.accepted[e] = Some((0, Outcome::Used));
-            self.note_chosen(w, e);
-            return Some(Answer::Accepted);
-        }
-        None
-    }
-
-    fn answer(&self, w: &mut World, client: u8, m: u8, answer: Answer) {
-        let i = client as usize;
-        let e = self.clients[i];
-        let set = self.place(e as usize);
-        let Client::Running(accepted) = &mut w.clients[i] else {
-            return;
-        };
-        if answer == Answer::Accepted {
-            *accepted |= bit(m);
-            if accepted.count_ones() >= write_quorum(set) {
-                w.clients[i] = Client::Ended;
-                w.firsts.push(e);
             }
         }
     }
@@ -821,84 +784,6 @@ impl OutcomeModel {
         }
     }
 
-    /// The outcomes that rule 8 gives member `m` now, if any.
-    fn conclusion(&self, w: &World, m: u8) -> Option<Vec<(usize, Outcome)>> {
-        let node = &w.members[m as usize];
-        if !self.outcomes()
-            || !node.alive
-            || node.lost.is_some()
-            || node.known.contains(&Some(Outcome::Used))
-        {
-            return None;
-        }
-        let epoch = node.epoch as usize;
-        let e = (0..epoch).find(|&e| node.known[e].is_none() && self.place(e + 1) & bit(m) != 0)?;
-        // A worker that dropped what was pushed to it there derives
-        // nothing from it.
-        if (w.complete as usize) < e + 1 || node.pruned & bit(e as u8) != 0 {
-            return None;
-        }
-        // Under the current rules, nor does one that a push of the change
-        // to `c` did not reach, at `c - 1` or before.
-        if self.current() && self.mutant != OutcomeMutant::UnnamedReceivers {
-            let first = (0..=e).find(|&j| node.known[j].is_none()).unwrap_or(e);
-            if (first + 1..=e + 1).any(|c| w.unreached[c] & bit(m) != 0) {
-                return None;
-            }
-        }
-        let s = self.place(e);
-        let few_out = !self.residual(w, e);
-        let mut found = Vec::new();
-        for (j, k) in node.known.iter().enumerate().take(e) {
-            if k.is_some() {
-                continue;
-            }
-            // A member of the set at `e` learned the epochs before when it
-            // was in that set; a newcomer to it learns them from the
-            // markers that set's members push, and, since the third
-            // design, from the undecided epochs whose stems it keeps.
-            let region = self.keeps_regions() && self.residual(w, j);
-            if s & bit(m) != 0 || node.undecided & bit(j as u8) != 0 || region || !few_out {
-                return None;
-            }
-            found.push((j, Outcome::Void));
-        }
-        let mut records: Vec<(u8, u8, Outcome)> = node.records[e]
-            .iter()
-            .filter(|(from, _, _)| s & bit(*from) != 0)
-            .copied()
-            .collect();
-        let own = node.accepted[e];
-        if let Some((b, o)) = own
-            && s & bit(m) != 0
-        {
-            records.retain(|(from, _, _)| *from != m);
-            records.push((m, b, o));
-        }
-        let chosen = records.iter().find(|(_, b, o)| {
-            let same = records.iter().filter(|(_, x, y)| x == b && y == o).count();
-            (same as u32) >= write_quorum(s)
-        });
-        let outcome = match chosen {
-            Some(&(_, _, o)) => o,
-            None => {
-                // Under the current rules the completion's value is `void`
-                // where no lifetime outside the out set pushed a record: a
-                // record that one of the out set pushed late counts for
-                // nothing (see `decree_value`).
-                let out = if self.current() { w.outs[e + 1] } else { 0 };
-                let empty = records.iter().all(|(from, _, _)| out & bit(*from) != 0)
-                    || (self.mutant == OutcomeMutant::VoidDespitePush && own.is_none());
-                if !(empty && few_out) {
-                    return None;
-                }
-                Outcome::Void
-            }
-        };
-        found.push((e, outcome));
-        Some(found)
-    }
-
     /// Handles `e`; the sender of a round message hears the answer if
     /// `heard`.
     fn deliver(&self, w: &mut World, e: Envelope, heard: bool) {
@@ -926,14 +811,13 @@ impl OutcomeModel {
                     let node = &mut w.members[to as usize];
                     match item {
                         Item::Record(j, b, o) => {
-                            // A sender's record with the larger ballot stands.
+                            // Every record it gets is kept, a sender's older
+                            // ones too.
                             let r = &mut node.records[j as usize];
-                            if r.iter().any(|(x, y, _)| *x == from && *y >= b) {
-                                continue;
+                            if !r.contains(&(from, b, o)) {
+                                r.push((from, b, o));
+                                r.sort_unstable();
                             }
-                            r.retain(|(x, _, _)| *x != from);
-                            r.push((from, b, o));
-                            r.sort_unstable_by_key(|x| x.0);
                         }
                         Item::UsedAt(j) => Self::know(w, to, j as usize, Outcome::Used),
                         Item::Undecided(j) => node.undecided |= bit(j),
@@ -955,6 +839,10 @@ impl OutcomeModel {
                 }
                 self.settle_held(w, to);
             }
+            Msg::Know(j, o) => {
+                Self::know(w, to, j as usize, o);
+                self.settle_held(w, to);
+            }
             Msg::Resolve(j, b, d) => self.resolve(w, to, j, b, d, heard),
             Msg::Settle(j, b, value, d) => self.settle(w, to, j, b, value, d, heard),
         }
@@ -962,6 +850,7 @@ impl OutcomeModel {
 }
 
 mod carrying;
+mod outcomes;
 mod properties;
 mod rounds;
 mod scenarios;

@@ -48,7 +48,11 @@ impl OutcomeModel {
                     e.to == m
                         && matches!(e.msg, Msg::Resolve(j, ..) | Msg::Settle(j, ..) if j >= before)
                 });
-                asked || !busy || self.prunable(w, m)
+                // A lifetime that the completion may count out decides by
+                // its report whether it is in the out set.
+                let c = before + 1;
+                let out = w.complete < c && self.counts_out(w, m, c);
+                asked || out || !busy || self.prunable(w, m)
             })
             .fold(0, |a, m| a | bit(m));
         if w.complete < w.certified {
@@ -187,6 +191,9 @@ impl Model for OutcomeModel {
             if n.epoch < w.certified && later & bit(m) != 0 {
                 actions.push(Action::Learn(m));
             }
+            if n.heard < w.complete {
+                actions.push(Action::Hear(m));
+            }
             if self.prunable(w, m) {
                 actions.push(Action::Prune(m));
             }
@@ -211,6 +218,13 @@ impl Model for OutcomeModel {
         }
         actions.extend(members(dead).map(Action::Drop));
         self.reports(w, actions);
+        if self.faults_first {
+            // The search takes the last action first.
+            let (faults, rest): (Vec<Action>, Vec<Action>) =
+                actions.drain(..).partition(Action::is_fault);
+            actions.extend(rest);
+            actions.extend(faults);
+        }
     }
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
@@ -297,6 +311,11 @@ impl Model for OutcomeModel {
                 self.settle_all(&mut w);
             }
             Action::Report(m) => self.report(&mut w, m),
+            Action::Hear(m) => {
+                w.members[m as usize].heard += 1;
+                self.carry_owed(&mut w, m);
+                self.settle_held(&mut w, m);
+            }
             Action::Reported(m, then) => {
                 self.report(&mut w, m);
                 return self.next_state(&w, *then);
@@ -319,8 +338,9 @@ impl Model for OutcomeModel {
                 let j = self.to_resolve(&w, m)?;
                 w.rounds += 1;
                 w.ballots += 1;
-                w.early |= w.complete <= j;
-                let after = self.since_third() && w.complete > j;
+                let heard = w.members[m as usize].heard;
+                w.early |= heard <= j;
+                let after = self.since_third() && heard > j;
                 let ballot = if after {
                     COMPLETION + w.ballots
                 } else {
@@ -366,11 +386,12 @@ impl Model for OutcomeModel {
             Property::always(
                 "a key has at most one first set",
                 |_: &OutcomeModel, w: &World| {
+                    let used = w.chosen | w.told[Outcome::Used as usize];
                     let mut epochs = w
                         .firsts
                         .iter()
                         .map(|&e| e as usize)
-                        .chain((0..EPOCHS).filter(|&j| w.chosen & bit(j as u8) != 0));
+                        .chain((0..EPOCHS).filter(|&j| used & bit(j as u8) != 0));
                     match epochs.next() {
                         Some(first) => epochs.all(|e| e == first),
                         None => true,
