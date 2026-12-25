@@ -202,9 +202,12 @@ impl OutcomeModel {
         // and its own: each member it reaches that knows no outcome there
         // takes this one, and one that knows another shows in the
         // property that outcomes agree.
+        // The resolver stores it too, also while its lifetime is declared
+        // dead, as one that a push did not reach is.
         let reach = s | self.place(w.members[by as usize].epoch as usize) | bit(by);
         for m in members(reach) {
-            if !w.members[m as usize].gone() {
+            let n = &w.members[m as usize];
+            if !n.gone() || (m == by && n.alive && n.lost.is_none()) {
                 Self::know(w, m, at, value);
             }
         }
