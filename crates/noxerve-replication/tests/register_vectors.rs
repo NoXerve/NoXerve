@@ -108,6 +108,7 @@ fn request_json(r: &Request<Vec<u8>>) -> Json {
             "value": value_json(value.as_ref()), "lineage": lineage_json(lineage),
             "adopted": adopted, "from": from
         } }),
+        Request::Finished { ballot, .. } => json!({ "finished": { "ballot": tag_json(*ballot) } }),
     }
 }
 
@@ -177,6 +178,11 @@ fn request_of(j: &Json) -> Request<Vec<u8>> {
             adopted: b["adopted"].as_bool().unwrap(),
             from: set_of(&b["from"]),
         }
+    } else if let Some(b) = j.get("finished") {
+        Request::Finished {
+            id,
+            ballot: tag_of(&b["ballot"]),
+        }
     } else {
         let b = &j["store"];
         Request::Store {
@@ -206,9 +212,10 @@ fn answer_json(a: &Answer<Vec<u8>>) -> Json {
             lineage,
             adopted,
             promised,
+            finished,
         } => json!({ "query": {
             "tag": tag_json(*tag), "value": value_json(value.as_ref()), "lineage": lineage_json(lineage),
-            "adopted": adopted, "promised": tag_json(*promised)
+            "adopted": adopted, "promised": tag_json(*promised), "finished": tag_json(*finished)
         } }),
         Answer::Record { resolved, state } => {
             let mut record = json!({
@@ -328,6 +335,7 @@ fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
         adopted,
         from: from.to_vec(),
     };
+    let f = |ballot| (10, set(), Request::Finished { id, ballot });
     let recover = |from, incarnation| {
         (
             from,
@@ -439,6 +447,45 @@ fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
                 recover(2, 3),
                 q(1),
             ],
+        ),
+        (
+            "a notice that a round is over is not answered, changes nothing stored, and is named in queries until a later one",
+            false,
+            vec![
+                s(1, tag(1, 1, 10), Some(b"a")),
+                p(1, tag(1, 3, 20)),
+                f(tag(1, 3, 20)),
+                q(1),
+                f(tag(1, 2, 30)),
+                q(1),
+                p(1, tag(1, 4, 30)),
+                f(tag(1, 4, 30)),
+                q(1),
+            ],
+        ),
+        (
+            "a notice is ignored from another set and of a ballot the replica never promised or holds",
+            false,
+            vec![
+                s(1, tag(1, 1, 10), Some(b"a")),
+                p(1, tag(1, 3, 20)),
+                (
+                    10,
+                    vec![1, 2],
+                    Request::Finished {
+                        id,
+                        ballot: tag(1, 3, 20),
+                    },
+                ),
+                q(1),
+                f(tag(9, 9, 9)),
+                q(1),
+            ],
+        ),
+        (
+            "a replica without its state ignores a notice",
+            true,
+            vec![f(tag(1, 3, 20)), q(1)],
         ),
         (
             "a replica without its state answers nothing until it recovers",
@@ -661,7 +708,8 @@ fn run(mut r: RegisterReplica<Vec<u8>>, steps: &[Step]) -> Vec<Json> {
         .iter()
         .map(|(from, set, req)| {
             let reply = r.handle(*from, set, req.clone());
-            json!({ "from": from, "set": set, "request": request_json(req), "reply": reply_json(&reply) })
+            let reply = reply.as_ref().map_or(Json::Null, reply_json);
+            json!({ "from": from, "set": set, "request": request_json(req), "reply": reply })
         })
         .collect()
 }
@@ -709,7 +757,7 @@ fn generate_vectors() {
         json!({ "name": name, "recovering": false, "learned": { "set": learned.set, "from": learned.from, "lost": learned.lost }, "steps": steps })
     }));
     let vectors = json!({
-        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica of worker 2 at incarnation 7, which starts without its state when `recovering` is true, or, with `learned`, as a worker starts it that caught up and learned the key's set, the set that one grew from, if it did, and whether it lost its state, and lists the reply to each: the replica's incarnation, the recoveries it recorded as [worker, incarnation] pairs, the set that its own grew from, if it did, and its answer. `from` of a step is the sender and `set` the replica set the request names. A tag or ballot is [epoch, sequence, writer, incarnation, op], and a lineage a list of tags, newest first; a value is hex bytes, or null for a register never written. Request ids are left out, except the incarnation of a recover request: a reply carries its request's.",
+        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica of worker 2 at incarnation 7, which starts without its state when `recovering` is true, or, with `learned`, as a worker starts it that caught up and learned the key's set, the set that one grew from, if it did, and whether it lost its state, and lists the reply to each (null for a notice, which is not answered): the replica's incarnation, the recoveries it recorded as [worker, incarnation] pairs, the set that its own grew from, if it did, and its answer. `from` of a step is the sender and `set` the replica set the request names. A tag or ballot is [epoch, sequence, writer, incarnation, op], and a lineage a list of tags, newest first; a value is hex bytes, or null for a register never written. Request ids are left out, except the incarnation of a recover request: a reply carries its request's.",
         "replica": replica,
     });
     let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";

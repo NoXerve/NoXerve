@@ -1,6 +1,8 @@
 //! Membership as a [`Machine`]: one input per call of [`Membership`]'s
 //! methods that change it, one [`Output`] per step.
 
+use std::collections::BTreeSet;
+
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 
@@ -26,6 +28,9 @@ pub enum Input {
     CheckOn(WorkerId),
     /// Leave the group: [`Membership::leave`].
     Leave,
+    /// Once left, keep detecting the failures of these members:
+    /// [`Membership::watch`].
+    Watch(BTreeSet<WorkerId>),
     /// Announce this metadata: [`Membership::set_meta`].
     SetMeta(Meta),
     /// A join request to this address could not go out:
@@ -45,6 +50,7 @@ impl Machine for Membership {
             Input::Tick => self.tick(),
             Input::CheckOn(member) => self.check_on(member),
             Input::Leave => self.leave(),
+            Input::Watch(members) => self.watch(members),
             Input::SetMeta(meta) => self.set_meta(meta),
             Input::Unreachable(addr) => self.unreachable(&addr),
         });

@@ -8,7 +8,7 @@ fn recover(rs: &mut Replicas, i: WorkerId, incarnation: Incarnation, from: &[Wor
     let (mut rec, out) = Recovery::<u32>::start(i, &mine, &[1, 2, 3], 1);
     rs[i as usize - 1].1 = mine;
     for (to, req) in out.into_iter().filter(|(to, _)| from.contains(to)) {
-        let reply = rs[to as usize - 1].1.handle(i, &[1, 2, 3], req);
+        let reply = rs[to as usize - 1].1.handle(i, &[1, 2, 3], req).unwrap();
         rec.handle(to, reply);
     }
     let found = rec.done().expect("recovered");
@@ -146,7 +146,7 @@ fn an_answer_lost_in_a_recovery_does_not_count() {
     recover(&mut rs, 1, 2, &[2, 3]);
     assert_eq!(rs[0].1.value(), None);
     let (_, s2) = stores.iter().find(|(to, _)| *to == 2).unwrap();
-    let ack2 = rs[1].1.handle(99, &[1, 2, 3], s2.clone());
+    let ack2 = rs[1].1.handle(99, &[1, 2, 3], s2.clone()).unwrap();
     assert_eq!(ack2.recovered, vec![(1, 2)]);
     assert!(w.handle(2, ack2).is_empty());
     assert_eq!(w.outcome(), None, "replica 1's lost answer must not count");

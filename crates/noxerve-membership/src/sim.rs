@@ -167,6 +167,20 @@ pub struct Stats {
     pub false_deaths_of: BTreeMap<WorkerId, u64>,
 }
 
+/// A suspicion one member began: when, by whom, of whom and of which
+/// incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Suspicion {
+    /// Virtual time.
+    pub at: Duration,
+    /// The member that suspects.
+    pub observer: WorkerId,
+    /// The member suspected.
+    pub suspect: WorkerId,
+    /// Its incarnation suspected.
+    pub incarnation: u64,
+}
+
 /// A recorded event: when, who noticed, and what.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -273,6 +287,7 @@ pub struct Sim {
     seq: u64,
     stats: Stats,
     records: Vec<Record>,
+    suspicions: Vec<Suspicion>,
 }
 
 impl Sim {
@@ -292,6 +307,7 @@ impl Sim {
             seq: 0,
             stats: Stats::default(),
             records: Vec::new(),
+            suspicions: Vec::new(),
         }
     }
 
@@ -535,6 +551,12 @@ impl Sim {
         &self.records
     }
 
+    /// Every suspicion a member began, also one of a member it already
+    /// suspected at a lower incarnation.
+    pub fn suspicions(&self) -> &[Suspicion] {
+        &self.suspicions
+    }
+
     /// Whether every running worker's view holds exactly the running
     /// workers.
     pub fn converged(&self) -> bool {
@@ -566,7 +588,9 @@ impl Sim {
         let cluster = self.cluster(victim);
         let (mut inside, mut across) = (Duration::ZERO, Duration::ZERO);
         for r in &self.records {
-            if r.at >= since && matches!(r.event, Event::Died(v) | Event::Left(v) if v == victim) {
+            if r.at >= since
+                && matches!(r.event, Event::Died(v, _) | Event::Left(v, _) if v == victim)
+            {
                 let t = r.at - since;
                 if self.cluster(r.observer) == cluster {
                     inside = inside.max(t);
@@ -685,9 +709,17 @@ impl Sim {
         for o in out.messages {
             self.send(id, o);
         }
+        for (suspect, incarnation) in out.suspicions {
+            self.suspicions.push(Suspicion {
+                at: self.now,
+                observer: id,
+                suspect,
+                incarnation,
+            });
+        }
         for event in out.events {
             match event {
-                Event::Suspected(s) if self.is_running(s) => {
+                Event::Suspected(s, _) if self.is_running(s) => {
                     let incarnation = self.nodes[&s].m.incarnation();
                     if self.suspected.insert((s, incarnation)) {
                         self.stats.false_suspicions += 1;
@@ -697,14 +729,14 @@ impl Sim {
                         }
                     }
                 }
-                Event::Died(s) if self.is_running(s) => {
+                Event::Died(s, _) if self.is_running(s) => {
                     self.stats.false_deaths += 1;
                     *self.stats.false_deaths_of.entry(s).or_default() += 1;
                     if self.is_slow(s) {
                         self.stats.false_deaths_of_slow += 1;
                     }
                 }
-                Event::Joined(_) | Event::Updated(_) => continue,
+                Event::Joined(_, _) | Event::Updated(_) => continue,
                 _ => {}
             }
             self.records.push(Record {

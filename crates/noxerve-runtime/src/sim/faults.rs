@@ -7,10 +7,16 @@ impl World {
     /// Process `home` ends at once, as when its machine loses power: its
     /// tasks stop where they are, and its links break.
     pub(crate) fn crash(&self, home: &Home) {
+        self.lock().ended.insert(home.id);
         self.end(|_, h| h == home.id);
         let mut s = self.lock();
-        s.listeners.retain(|_, l| l.home != home.id);
+        let ports: Vec<u16> = (s.listeners.iter())
+            .filter(|(_, l)| l.home == home.id)
+            .map(|(&port, _)| port)
+            .collect();
+        let gone: Vec<_> = (ports.iter()).map(|p| s.listeners.remove(p)).collect();
         drop(s);
+        drop(gone);
         self.break_pipes(|p| p.homes.0 == home.id || p.homes.1 == home.id);
     }
 
@@ -29,6 +35,7 @@ impl World {
             .collect();
         s.dark.extend(ports.iter().copied());
         s.dead.insert(home.id);
+        s.ended.insert(home.id);
         let gone: Vec<_> = (ports.iter()).map(|p| s.listeners.remove(p)).collect();
         drop(s);
         drop(gone);
@@ -48,6 +55,12 @@ impl World {
     /// Gives `machine` other files, such as none, or a copy it had.
     pub(crate) fn set_files(&self, machine: u64, files: BTreeMap<PathBuf, Vec<u8>>) {
         self.lock().files.insert(machine, files);
+    }
+
+    /// An attempt to open a link to `port` gets no answer, until a worker
+    /// listens there.
+    pub(crate) fn darken(&self, port: u16) {
+        self.lock().dark.insert(port);
     }
 
     /// From now on, work on a machine's disk takes up to `most`.

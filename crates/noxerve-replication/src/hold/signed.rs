@@ -293,8 +293,11 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
         Some(Refusal::Held { holder }) => (3, holder),
         Some(Refusal::Stale) => (4, 0),
         Some(Refusal::Superseded) => (5, 0),
-        Some(Refusal::Moving) => (6, 0),
-        Some(Refusal::Unproven) => (7, 0),
+        Some(Refusal::NoPath) => (6, 0),
+        Some(Refusal::Named { holder }) => (7, holder),
+        Some(Refusal::Dead) => (8, 0),
+        Some(Refusal::Moving) => (9, 0),
+        Some(Refusal::Unproven) => (10, 0),
     }
 }
 
@@ -309,10 +312,11 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
 /// with `kind` one byte (1 for a pre-vote, 2 for a release, 3 for a
 /// refusal, 4 for a confirm answered yes without a vote); `refusal` one byte
 /// (0 for none, then `recovering`, `behind`, `held`, `stale`, `superseded`,
-/// `moving`, `unproven` as 1 to 7); `parameter` the version of `behind`, the
-/// holder of `held`, 0 otherwise; `highest` zero for a release, and the
-/// token confirmed for a confirm, whose holder is the candidate's lifetime
-/// in the round; every other integer as 8 bytes, big-endian. `None` for a
+/// `no-path`, `named`, `dead`, `moving`, `unproven` as 1 to 10);
+/// `parameter` the version of `behind`, the holder of `held` or `named`, 0
+/// otherwise; `highest` zero for a release, and the token confirmed for a
+/// confirm, whose holder is the candidate's lifetime in the round; every
+/// other integer as 8 bytes, big-endian. `None` for a
 /// vote, which is signed by [`vote_message`].
 pub fn answer_message(
     instance: &Instance,

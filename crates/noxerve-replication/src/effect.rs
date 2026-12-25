@@ -170,7 +170,7 @@ pub struct Floor {
 impl Floor {
     /// Whether the floor closes `root`, a root of the floor's worker.
     pub fn closes(&self, root: &Root) -> bool {
-        root.incarnation < self.incarnation
+        crate::starts_after(self.incarnation, root.incarnation)
             || (root.incarnation == self.incarnation && root.number < self.number)
     }
 }
@@ -330,7 +330,7 @@ pub fn collect(slot: &Slot, known: &impl Knowledge, retain: u64) -> Slot {
     for record in slot.records.values() {
         for r in &record.users {
             let f = floors.entry(r.worker).or_default();
-            if r.incarnation > f.incarnation {
+            if crate::starts_after(r.incarnation, f.incarnation) {
                 *f = Floor {
                     incarnation: r.incarnation,
                     number: 0,

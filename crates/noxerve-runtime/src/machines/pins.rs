@@ -595,26 +595,6 @@ impl Pins {
         self.count(out);
     }
 
-    /// Asks `workers` too, those not asked yet, while this worker catches
-    /// up.
-    fn ask_also(&mut self, workers: &[WorkerId], out: &mut Vec<Output>) {
-        let me = self.me;
-        let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned) else {
-            return;
-        };
-        let Some(pending) = c.pending.as_mut() else {
-            return;
-        };
-        let asked = &mut self.asked;
-        let new: Vec<WorkerId> = (workers.iter().copied())
-            .filter(|&to| to != me && asked.insert(to))
-            .collect();
-        if self.declares {
-            pending.extend(&new);
-            self.ask_each(new.iter(), out);
-        }
-    }
-
     /// Whether this worker waits for an answer of `worker`.
     fn waits_for(&self, worker: WorkerId) -> bool {
         match &self.catch_up {
@@ -863,6 +843,9 @@ impl Machine for Pins {
                 members,
                 lost,
             } => {
+                if self.admitted_again(&members, lost, out) {
+                    return;
+                }
                 let Some(c) = self.catch_up.as_mut().filter(|c| c.pending.is_none()) else {
                     return;
                 };

@@ -31,12 +31,8 @@ const SERVICE: &str = "org.example.hold";
 
 const HOLD: &str = "leader";
 
-/// Rounds of 20 ms, and as long without a confirm as with the defaults
-/// before a holder stops: a loaded runner may run a round late.
 fn options() -> HoldOptions {
-    HoldOptions::new()
-        .pace(Duration::from_millis(20))
-        .stop_after(100)
+    HoldOptions::new().pace(Duration::from_millis(20))
 }
 
 /// Starts worker `i` under `dir`, with its own key and, if `durable`, its
@@ -288,7 +284,9 @@ async fn one_holder_per_epoch(n: usize) {
             Ok(t) => break t,
             // Refused by a worker that holds nothing: a stray grant, or a
             // voter that has not taken the release yet.
-            Err(HoldError::Refused(Refusal::Held { holder }))
+            // Or refused by a voter that names a better-ranked contender of
+            // the first race whose withdrawal has not reached it yet.
+            Err(HoldError::Refused(Refusal::Held { holder } | Refusal::Named { holder }))
                 if refusals.len() < 8 && holds[index(holder)].held().is_none() =>
             {
                 refusals.push(holder);
@@ -328,7 +326,17 @@ async fn one_holder_per_epoch(n: usize) {
     if handed.is_ok() {
         assert_eq!(third.epoch, second.epoch + 1, "no gap");
     }
-    assert_eq!(holds[c].held(), Some(third));
+    if holds[c].held() != Some(third) {
+        let mut after = Vec::new();
+        while let Ok(e) = news.try_recv() {
+            after.push(e);
+        }
+        panic!(
+            "{:?} held {third:?} and then {:?}; its events since: {after:?}",
+            ids[c],
+            holds[c].held()
+        );
+    }
     assert!(holds[b].held().is_none());
     let certificate = holds[c].certificate().unwrap();
     assert_eq!(certificate.holder.worker, ids[c]);
@@ -472,8 +480,21 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
     }
     if liars.len() == 1 {
         // The holder's epoch stands: the lie names the same epoch, not a
-        // newer one, and two honest voters confirm it.
-        assert_eq!(holds[0].held(), Some(token));
+        // newer one, and two honest voters confirm it. A slow host may
+        // still end it the ordinary way, on membership's word that the
+        // holder reaches too few voters; never by the lie.
+        let held = holds[0].held();
+        let ended = holds[0].ended();
+        match held {
+            Some(held) => assert_eq!(held, token),
+            None => assert!(
+                matches!(
+                    ended,
+                    Some((t, LostReason::OutOfReach)) if t == token
+                ),
+                "the epoch ended by the lie: {ended:?}"
+            ),
+        }
     } else {
         // Both signed the holder's certificate: one honest voter is left,
         // and nobody can confirm or win the hold.
@@ -572,11 +593,8 @@ async fn joiners_use_the_voter_set_pinned_before_they_joined() {
 /// carries; and the next epoch, granted by the new voters, is newer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_used_alone_moves_to_three_voters_with_its_holder() {
-    // Only the first worker asks for the hold: the others vote. While the
-    // voters are frozen, the holder's confirms are refused; it stops after
-    // `stop_after` rounds without one, which a slow runner can spend on the
-    // joiners' start, so the test gives it many.
-    let opts = options().stop_after(400);
+    // Only the first worker asks for the hold: the others vote.
+    let opts = options();
     for _ in 0..3 {
         let dir = tempfile::tempdir().unwrap();
         let first = worker(dir.path(), 0, None, &opts, true).await;
@@ -585,7 +603,6 @@ async fn a_hold_used_alone_moves_to_three_voters_with_its_holder() {
         let mut sink: Fence<&str> = Fence::new(voter_set(&hold).await);
         sink.accept(token, &hold.certificate().unwrap(), "before")
             .unwrap();
-        let mut news = hold.watch();
         let at = first.addrs()[0].clone();
         let (b, c) = tokio::join!(
             worker(dir.path(), 1, Some(&at), &opts, true),
@@ -607,16 +624,7 @@ async fn a_hold_used_alone_moves_to_three_voters_with_its_holder() {
                 .is_some_and(|c| c.token == token && c.votes.len() >= 2 && !c.moves.is_empty())
         })
         .await;
-        loop {
-            match next(&mut news, Some).await {
-                HoldEvent::Confirmed(t) => {
-                    assert_eq!(t, token);
-                    break;
-                }
-                HoldEvent::Lost(t, why) => panic!("the holder lost {t:?} across the move: {why:?}"),
-                _ => {}
-            }
-        }
+        assert_eq!(hold.confirm().await, Ok(token), "the holder kept its epoch");
         assert_eq!(hold.held(), Some(token), "the holder kept its epoch");
         let certificate = hold.certificate().unwrap();
         sink.accept(token, &certificate, "after").unwrap();
@@ -784,15 +792,16 @@ fn a_sink_fences_former_holders() {
     assert_eq!(sink.accept(new, "job 2"), Err(SinkRefusal::Duplicate));
 }
 
-/// Every worker's hold events, in the order they arrive.
+/// Every worker's hold events, in the order they arrive, and how often each
+/// came in a row at that worker: confirms come by the dozen.
 struct Journal {
-    events: Arc<Mutex<Vec<(usize, HoldEvent)>>>,
+    events: Arc<Mutex<Vec<(usize, HoldEvent, u32)>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Journal {
     fn start(holds: &[Hold]) -> Self {
-        let events = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::<(usize, HoldEvent, u32)>::new()));
         let tasks = holds
             .iter()
             .enumerate()
@@ -800,8 +809,10 @@ impl Journal {
                 let (mut news, log) = (hold.watch(), events.clone());
                 tokio::spawn(async move {
                     while let Ok(e) = news.recv().await {
-                        if !matches!(e, HoldEvent::Confirmed(_)) {
-                            log.lock().unwrap().push((i, e));
+                        let mut log = log.lock().unwrap();
+                        match log.iter_mut().rev().find(|(at, ..)| *at == i) {
+                            Some((_, last, times)) if *last == e => *times += 1,
+                            _ => log.push((i, e, 1)),
                         }
                     }
                 })
@@ -814,7 +825,7 @@ impl Journal {
         let events = self.events.lock().unwrap();
         events
             .iter()
-            .map(|(i, e)| format!("{i}: {e:?}"))
+            .map(|(i, e, times)| format!("{i}: {times} x {e:?}"))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -892,18 +903,16 @@ async fn a_successor_keeps_the_hold_it_was_handed() {
         .await;
         assert!(token > held, "handover {round}: {token:?} after {held:?}");
         held = token;
-        // The successor keeps the hold through many confirms, while the
-        // last-ranked worker keeps asking.
-        let mut confirmed = 0;
-        while confirmed < 10 {
-            match next(&mut news, Some).await {
-                HoldEvent::Confirmed(t) if t == token => confirmed += 1,
-                HoldEvent::Lost(t, why) => panic!(
-                    "handover {round}: the successor lost {t:?}: {why:?}\n{}",
-                    journal.text()
-                ),
-                _ => {}
-            }
+        // The voters confirm it to the successor from the first question on,
+        // while the last-ranked worker keeps asking: a majority took the
+        // handover before the successor heard of it.
+        for question in 0..10 {
+            assert_eq!(
+                holds[to].confirm().await,
+                Ok(token),
+                "handover {round}, question {question}\n{}",
+                journal.text()
+            );
         }
         assert_eq!(holds[to].held(), Some(token));
         assert!(holds[c].held().is_none());

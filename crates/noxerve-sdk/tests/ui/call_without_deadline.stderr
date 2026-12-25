@@ -1,8 +1,8 @@
 error[E0277]: this call has no deadline
- --> tests/ui/call_without_deadline.rs:9:31
+ --> tests/ui/call_without_deadline.rs:9:32
   |
-9 |     let _ = GET.call(1, args).send();
-  |                               ^^^^ add `.within(duration)` or `.by(deadline)` before sending it
+9 |     let _ = GET.call_any(args).send();
+  |                                ^^^^ add `.within(duration)` or `.by(deadline)` before sending it
   |
   = help: the trait `HasDeadline` is not implemented for `NoDeadline`
   = note: rule S3: every call has a deadline, including the calls a service makes
@@ -11,7 +11,7 @@ help: the trait `HasDeadline` is implemented for `Deadline`
   |
   | impl HasDeadline for Deadline {}
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `Call::<L, D>::send`
+note: required by a bound in `noxerve::Call::<L, D>::send`
  --> src/call.rs
   |
   | impl<L: Law, D: DeadlineState> Call<L, D> {

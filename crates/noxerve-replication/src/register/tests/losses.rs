@@ -19,7 +19,13 @@ impl Losses {
     }
 
     /// Delivers one request.
-    fn serve(&mut self, from: WorkerId, set: &Set, to: WorkerId, r: Request<u32>) -> Reply<u32> {
+    fn serve(
+        &mut self,
+        from: WorkerId,
+        set: &Set,
+        to: WorkerId,
+        r: Request<u32>,
+    ) -> Option<Reply<u32>> {
         self.g.ws.get_mut(&to).unwrap().handle(from, set, r)
     }
 
@@ -71,8 +77,9 @@ impl Losses {
                     let mut next = Vec::new();
                     let now = op.config().replicas().to_vec();
                     for (to, q) in out {
-                        if up.contains(&to) {
-                            let reply = self.serve(client, &now, to, q);
+                        if up.contains(&to)
+                            && let Some(reply) = self.serve(client, &now, to, q)
+                        {
                             next.extend(op.handle(to, reply));
                         }
                     }
@@ -113,8 +120,9 @@ impl Losses {
     /// Delivers the installs for `to`.
     fn install(&mut self, op: &mut Operation<u32>, installs: &Outgoing<u32>, to: &Set) {
         for (w, q) in installs.clone() {
-            if to.contains(&w) {
-                let reply = self.serve(op.client, &T, w, q);
+            if to.contains(&w)
+                && let Some(reply) = self.serve(op.client, &T, w, q)
+            {
                 op.handle(w, reply);
             }
         }
@@ -280,8 +288,9 @@ fn a_set_goes_on_while_its_growth_waits_for_the_new_one() {
         let (mut grow, mut out) = Operation::grow((9, 1), majority(old), 1, no, all.to_vec());
         for value in 1..40 {
             for (to, q) in std::mem::take(&mut out) {
-                let reply = l.serve(9, old, to, q);
-                assert_eq!(grow.handle(to, reply), []);
+                if let Some(reply) = l.serve(9, old, to, q) {
+                    assert_eq!(grow.handle(to, reply), []);
+                }
             }
             assert_eq!(grow.outcome(), None);
             assert!(written(l.go(1, old, old, Some(value), old)), "{value}");
@@ -342,7 +351,9 @@ fn a_record_holds_one_value() {
         op: 1,
         attempt: 0,
     };
-    let reply = l.serve(3, &S, 1, Request::Recover { id });
+    let reply = l
+        .serve(3, &S, 1, Request::Recover { id })
+        .expect("an answer");
     let Answer::Record { state, .. } = reply.answer else {
         panic!("{reply:?}");
     };

@@ -1,0 +1,794 @@
+//! `#[noxerve::service]` on a service's struct and on its `impl`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proc_macro2::{Literal, Span, TokenStream};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
+use syn::spanned::Spanned;
+
+use crate::interface::{given_interface, own_interface};
+use crate::wit;
+use crate::{bindings, service_world};
+
+/// The attribute's expansion, on a struct or an `impl`.
+pub(crate) fn expand(args: TokenStream, item: TokenStream) -> TokenStream {
+    match syn::parse2::<syn::Item>(item.clone()) {
+        Ok(syn::Item::Struct(s)) => on_struct(args, s),
+        Ok(syn::Item::Impl(i)) => on_impl(args, i),
+        Ok(other) => {
+            let e = syn::Error::new_spanned(
+                &other,
+                "`#[noxerve::service]` goes on a service's struct and on its `impl`",
+            );
+            with_error(other.into_token_stream(), e)
+        }
+        Err(e) => with_error(item, e),
+    }
+}
+
+/// `item`, followed by the compile error `e`.
+fn with_error(item: TokenStream, e: syn::Error) -> TokenStream {
+    let e = e.to_compile_error();
+    quote!(#item #e)
+}
+
+/// Adds `e` to the errors found so far.
+pub(crate) fn push(errors: &mut Option<syn::Error>, e: syn::Error) {
+    match errors {
+        Some(errors) => errors.combine(e),
+        None => *errors = Some(e),
+    }
+}
+
+/// The attribute's arguments: `name = "value"` pairs, of the names `allowed`.
+fn args(args: TokenStream, allowed: &[&str]) -> syn::Result<BTreeMap<String, String>> {
+    let mut found = BTreeMap::new();
+    let parser = syn::meta::parser(|meta| {
+        let name = meta
+            .path
+            .get_ident()
+            .map(ToString::to_string)
+            .filter(|n| allowed.contains(&n.as_str()));
+        let Some(name) = name else {
+            let expected: Vec<String> = allowed.iter().map(|a| format!("`{a} = \"..\"`")).collect();
+            return Err(meta.error(format!("expected {}", expected.join(" or "))));
+        };
+        found.insert(name, meta.value()?.parse::<syn::LitStr>()?.value());
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, args)?;
+    Ok(found)
+}
+
+/// On the struct: the view a service's functions run with, the bindings
+/// and the platform exports.
+fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
+    let world = match args(arguments, &["world"]) {
+        Ok(mut a) => a.remove("world"),
+        Err(e) => return with_error(item.into_token_stream(), e),
+    };
+    if let Some(field) = item.fields.iter().next() {
+        let (span, name) = match &field.ident {
+            Some(ident) => (ident.span(), ident.to_string()),
+            None => (field.span(), "0".to_string()),
+        };
+        let e = syn::Error::new(
+            span,
+            format!(
+                "`{name}`: a service's struct has no fields in this version of the SDK; \
+                 declare state, holds and imports in manifest.toml"
+            ),
+        );
+        return with_error(item.into_token_stream(), e);
+    }
+    if !item.generics.params.is_empty() {
+        let e = syn::Error::new_spanned(
+            &item.generics,
+            "a service's struct has no generic parameters",
+        );
+        return with_error(item.into_token_stream(), e);
+    }
+    let sw = match service_world(world) {
+        Ok(sw) => sw,
+        Err(msg) => return with_error(item.into_token_stream(), at_attribute(msg)),
+    };
+    let ty = &item.ident;
+    let parse = |code: String| -> syn::Result<TokenStream> {
+        code.parse()
+            .map_err(|e| at_attribute(format!("bad expansion: {e}")))
+    };
+
+    // The second form: laws in [laws], and a `Guest` written by hand for
+    // the struct itself.
+    if sw.manifest.contains_key("laws") {
+        return match parse(bindings(&ty.to_string(), &sw)) {
+            Ok(code) => quote!(#item #code),
+            Err(e) => with_error(item.into_token_stream(), e),
+        };
+    }
+
+    if sw.items.platform_exports.iter().any(|e| e == "holds") {
+        let e = at_attribute(
+            "a service whose laws are in its code has no `holds` export in this version of the \
+             SDK; implement `noxerve::Holds` with its laws in [laws] and its `Guest` by hand",
+        );
+        return with_error(item.into_token_stream(), e);
+    }
+    let exports = exports_type(ty);
+    let hooks = format_ident!("__{}Hooks", ty);
+    let code = match parse(bindings(&exports.to_string(), &sw)) {
+        Ok(code) => code,
+        Err(e) => return with_error(item.into_token_stream(), e),
+    };
+    let attrs = &item.attrs;
+    let vis = &item.vis;
+    let law = quote!(::noxerve::law::Law);
+    let scope = quote!(::noxerve::__private::CallScope);
+    let once = quote!(::noxerve::law::Once);
+    quote! {
+        #(#attrs)*
+        #vis struct #ty<'call, G: #law = ::noxerve::law::ReadOnly> {
+            __scope: &'call #scope,
+            __law: ::core::marker::PhantomData<fn() -> G>,
+        }
+
+        impl<'call, G: #law> ::core::clone::Clone for #ty<'call, G> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<'call, G: #law> ::core::marker::Copy for #ty<'call, G> {}
+
+        // A call is made from a view, and checked against its grade.
+        impl<'call, G: #law> ::noxerve::calls::OfGrade for #ty<'call, G> {
+            type Grade = G;
+        }
+
+        #[allow(dead_code)]
+        impl<'call, G: #law> #ty<'call, G> {
+            #[doc(hidden)]
+            pub fn __noxerve_view(scope: &'call #scope) -> Self {
+                Self { __scope: scope, __law: ::core::marker::PhantomData }
+            }
+
+            #[doc(hidden)]
+            pub fn __noxerve_as<L: #law>(&self) -> #ty<'call, L>
+            where
+                L: ::noxerve::law::CallableFrom<G> + ::noxerve::law::RunsHere,
+            {
+                #ty { __scope: self.__scope, __law: ::core::marker::PhantomData }
+            }
+        }
+
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        struct #exports;
+
+        // The hooks' defaults; an `impl` with `#[start]` or `#[stop]`
+        // gives the view methods of the same names, which come first.
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        trait #hooks {
+            fn __noxerve_start(&self) -> ::core::result::Result<(), ::noxerve::Error> {
+                ::core::result::Result::Ok(())
+            }
+            fn __noxerve_stop(&self) {}
+        }
+
+        impl<'call> #hooks for #ty<'call, #once> {}
+
+        impl ::noxerve::Service for #exports {
+            fn start() -> ::core::result::Result<(), ::noxerve::Error> {
+                let scope = #scope::new();
+                let view = <#ty<'_, #once>>::__noxerve_view(&scope);
+                view.__noxerve_start()
+            }
+
+            fn stop() {
+                let scope = #scope::new();
+                let view = <#ty<'_, #once>>::__noxerve_view(&scope);
+                view.__noxerve_stop()
+            }
+        }
+
+        #code
+    }
+}
+
+/// The type the generated exports are implemented for, beside the view.
+fn exports_type(ty: &syn::Ident) -> syn::Ident {
+    format_ident!("__{}Exports", ty)
+}
+
+/// A function's law, as its attribute states it.
+#[derive(Clone)]
+pub(crate) enum Law {
+    ReadOnly,
+    Idempotent,
+    /// `once`, with the parameter that is its effect key, if any.
+    Once(Option<syn::Ident>),
+}
+
+/// What an attribute in the `impl` marks a function as.
+enum Mark {
+    Law(Law),
+    Start,
+    Stop,
+}
+
+/// The marks the attribute reads, bare or under `noxerve::`.
+const MARKS: [&str; 5] = ["read_only", "idempotent", "once", "start", "stop"];
+
+/// The mark `path` names, if it names one.
+fn mark_name(path: &syn::Path) -> Option<String> {
+    let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let name = match segments.as_slice() {
+        [name] => name,
+        [ns, name] if ns == "noxerve" => name,
+        _ => return None,
+    };
+    MARKS.contains(&name.as_str()).then(|| name.clone())
+}
+
+fn parse_mark(name: &str, attr: &syn::Attribute) -> syn::Result<Mark> {
+    let bare = matches!(attr.meta, syn::Meta::Path(_));
+    match name {
+        "once" if !bare => {
+            let mut key = None;
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("key") {
+                    key = Some(meta.value()?.parse::<syn::Ident>()?);
+                    Ok(())
+                } else {
+                    Err(meta.error("expected `#[once(key = <parameter>)]`"))
+                }
+            })?;
+            Ok(Mark::Law(Law::Once(key)))
+        }
+        _ if !bare => Err(syn::Error::new_spanned(
+            attr,
+            format!("`#[{name}]` takes no arguments"),
+        )),
+        "read_only" => Ok(Mark::Law(Law::ReadOnly)),
+        "idempotent" => Ok(Mark::Law(Law::Idempotent)),
+        "once" => Ok(Mark::Law(Law::Once(None))),
+        "start" => Ok(Mark::Start),
+        _ => Ok(Mark::Stop),
+    }
+}
+
+/// Removes the marks from `attrs`, and returns them.
+fn take_marks(attrs: &mut Vec<syn::Attribute>) -> syn::Result<Vec<(Mark, Span)>> {
+    let mut marks = Vec::new();
+    let mut errors = None;
+    attrs.retain(|attr| {
+        let Some(name) = mark_name(attr.path()) else {
+            return true;
+        };
+        match parse_mark(&name, attr) {
+            Ok(mark) => marks.push((mark, attr.path().span())),
+            Err(e) => push(&mut errors, e),
+        }
+        false
+    });
+    match errors {
+        Some(e) => Err(e),
+        None => Ok(marks),
+    }
+}
+
+/// A function of the `impl` that the service exports, or runs as a hook.
+pub(crate) struct Function {
+    pub(crate) ident: syn::Ident,
+    pub(crate) asyncness: bool,
+    /// Its parameters' types, after `&self`.
+    pub(crate) params: Vec<syn::Type>,
+    /// Its parameters' names, where a parameter is a plain name.
+    pub(crate) names: Vec<Option<syn::Ident>>,
+    pub(crate) output: syn::ReturnType,
+    /// Its documentation, line by line.
+    pub(crate) docs: Vec<String>,
+}
+
+impl Function {
+    /// The call of the function from its export: on a view of its law,
+    /// which borrows a scope that ends with the call.
+    fn call(&self, ty: &syn::Ident, law_ty: &TokenStream, args: &[syn::Ident]) -> TokenStream {
+        let name = &self.ident;
+        let body = body_name(name);
+        let mut call = quote!(__view.#body(#(#args),*));
+        if self.asyncness {
+            call = quote!(::noxerve::__private::block_on(#call));
+        }
+        quote! {
+            let __scope = ::noxerve::__private::CallScope::new();
+            let __view = <#ty<'_, #law_ty>>::__noxerve_view(&__scope);
+            #call
+        }
+    }
+}
+
+/// Reads a function the attribute exports or runs: it takes `&self`, has
+/// no generic parameters, and is not `const` or `unsafe`.
+fn function(f: &syn::ImplItemFn) -> syn::Result<Function> {
+    let sig = &f.sig;
+    let by_ref = matches!(
+        sig.receiver().map(|r| &r.kind),
+        Some(syn::ReceiverKind::Reference(_, _, None))
+    );
+    if !by_ref {
+        return Err(syn::Error::new_spanned(
+            &sig.ident,
+            format!("`{}` takes `&self`, the service, first", sig.ident),
+        ));
+    }
+    if !sig.generics.params.is_empty() || sig.constness.is_some() || sig.variadic.is_some() {
+        return Err(syn::Error::new_spanned(
+            &sig.ident,
+            format!(
+                "`{}` is called through the service's interface: no generic parameters, \
+                 `const` or variadic parameters",
+                sig.ident
+            ),
+        ));
+    }
+    let mut params = Vec::new();
+    let mut names = Vec::new();
+    for arg in sig.inputs.iter().skip(1) {
+        if let syn::FnArg::Typed(pt) = arg {
+            params.push((*pt.ty).clone());
+            names.push(match &*pt.pat {
+                syn::Pat::Ident(p) => Some(p.ident.clone()),
+                _ => None,
+            });
+        }
+    }
+    Ok(Function {
+        ident: sig.ident.clone(),
+        asyncness: sig.asyncness.is_some(),
+        params,
+        names,
+        output: sig.output.clone(),
+        docs: wit::doc_lines(&f.attrs),
+    })
+}
+
+/// A Rust name as its WIT name: `left_in_all` gives `left-in-all`.
+pub(crate) fn wit_name(ident: &syn::Ident) -> String {
+    wit::kebab(&ident.to_string())
+}
+
+/// A WIT name as wit-bindgen names its module: snake case, and a Rust
+/// keyword followed by `_`.
+fn bindgen_ident(name: &str) -> syn::Ident {
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
+        "move", "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait",
+        "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do",
+        "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+    ];
+    let snake = name.replace('-', "_");
+    if KEYWORDS.contains(&snake.as_str()) {
+        format_ident!("{snake}_")
+    } else {
+        format_ident!("{snake}")
+    }
+}
+
+/// The path of the `Guest` trait wit-bindgen generates for the exported
+/// interface `full` (`example:pi/pi@0.1.0`).
+fn guest_path(full: &str) -> TokenStream {
+    let unversioned = full.split_once('@').map_or(full, |(n, _)| n);
+    let (package, interface) = unversioned.split_once('/').unwrap_or(("", unversioned));
+    let (namespace, package) = package.split_once(':').unwrap_or(("", package));
+    let [namespace, package, interface] = [namespace, package, interface].map(bindgen_ident);
+    quote!(self::exports::#namespace::#package::#interface::Guest)
+}
+
+/// The law's type, which is the grade of the view a function runs with.
+fn law_type(law: &Law) -> TokenStream {
+    match law {
+        Law::ReadOnly => quote!(::noxerve::law::ReadOnly),
+        Law::Idempotent => quote!(::noxerve::law::Idempotent),
+        Law::Once(None) => quote!(::noxerve::law::Once),
+        Law::Once(Some(_)) => quote!(::noxerve::law::Keyed),
+    }
+}
+
+/// The name of the function that holds an exported function's or a hook's
+/// body, on the view of its grade.
+fn body_name(ident: &syn::Ident) -> syn::Ident {
+    format_ident!("__noxerve_{}", ident)
+}
+
+/// On the `impl`: the functions, on the view of each one's grade; the
+/// interface's `Guest` implementation; and the laws, kept in the component.
+///
+/// An exported function's body runs on the view of its own law, and the
+/// export runs it there. The `pub` method of its name is on every view
+/// whose law may call it (`noxerve::law::CallableFrom`), and gives a typed
+/// `Call` of the function. A helper is on every view, and a helper with a
+/// law on the views of the laws that may do what it does.
+fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
+    let mut errors = None;
+    let named = match args(arguments, &["world", "interface", "wit"]) {
+        Ok(named) => named,
+        Err(e) => {
+            push(&mut errors, e);
+            BTreeMap::new()
+        }
+    };
+    let ty = match &*item.self_ty {
+        syn::Type::Path(p) if p.qself.is_none() => p.path.get_ident().cloned(),
+        _ => None,
+    };
+    let ty = match ty {
+        Some(ty) if item.trait_.is_none() && item.generics.params.is_empty() => ty,
+        _ => {
+            return syn::Error::new_spanned(
+                &item.self_ty,
+                "`#[noxerve::service]` goes on `impl <Service>`, without a trait or generic \
+                 parameters",
+            )
+            .to_compile_error();
+        }
+    };
+
+    let law_bound = quote!(::noxerve::law::Law);
+    let mut on_every_view: Vec<TokenStream> = Vec::new();
+    let mut on_own_view: Vec<TokenStream> = Vec::new();
+    let mut exported: Vec<(Function, Law)> = Vec::new();
+    let mut stubs: Vec<(syn::ImplItemFn, Law)> = Vec::new();
+    for impl_item in item.items {
+        let mut f = match impl_item {
+            syn::ImplItem::Fn(f) => f,
+            other => {
+                on_every_view.push(other.into_token_stream());
+                continue;
+            }
+        };
+        let marks = match take_marks(&mut f.attrs) {
+            Ok(marks) => marks,
+            Err(e) => {
+                push(&mut errors, e);
+                continue;
+            }
+        };
+        let is_pub = matches!(f.vis, syn::Visibility::Public(_));
+        let ident = f.sig.ident.clone();
+        let mut marks = marks.into_iter();
+        let Some((mark, mark_span)) = marks.next() else {
+            if is_pub {
+                push(
+                    &mut errors,
+                    syn::Error::new_spanned(
+                        &ident,
+                        "every exported function needs a law: add `#[read_only]`, \
+                         `#[idempotent]` or `#[once]`",
+                    ),
+                );
+            }
+            on_every_view.push(f.into_token_stream());
+            continue;
+        };
+        if let Some((_, span)) = marks.next() {
+            push(
+                &mut errors,
+                syn::Error::new(span, format!("`{ident}` has one law, or is one hook")),
+            );
+            continue;
+        }
+        let hook = match &mark {
+            Mark::Start => "start",
+            Mark::Stop => "stop",
+            Mark::Law(_) => "",
+        };
+        match mark {
+            // A helper with a law: on the views that may do what it does.
+            Mark::Law(law) if !is_pub => {
+                let bound = match &law {
+                    Law::ReadOnly => None,
+                    // At the law, so that an error names it.
+                    Law::Idempotent => {
+                        Some(quote_spanned!(mark_span=> G: ::noxerve::law::MayMerge))
+                    }
+                    Law::Once(None) => Some(quote_spanned!(mark_span=> G: ::noxerve::law::MayAct)),
+                    Law::Once(Some(key)) => {
+                        push(
+                            &mut errors,
+                            syn::Error::new_spanned(
+                                key,
+                                "an effect key belongs to an exported function: a helper \
+                                 states `#[once]`",
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                if let Some(bound) = bound {
+                    match syn::parse2::<syn::WherePredicate>(bound) {
+                        Ok(p) => f.sig.generics.make_where_clause().predicates.push(p),
+                        Err(e) => push(&mut errors, e),
+                    }
+                }
+                on_every_view.push(f.into_token_stream());
+            }
+            Mark::Law(law) => {
+                let function = match function(&f) {
+                    Ok(function) => function,
+                    Err(e) => {
+                        push(&mut errors, e);
+                        continue;
+                    }
+                };
+                if let Law::Once(Some(key)) = &law
+                    && !function.names.iter().flatten().any(|n| n == key)
+                {
+                    push(
+                        &mut errors,
+                        syn::Error::new_spanned(
+                            key,
+                            format!("the effect key `{key}` is not a parameter of `{ident}`"),
+                        ),
+                    );
+                    continue;
+                }
+                let law_ty = law_type(&law);
+                stubs.push((f.clone(), law.clone()));
+                on_own_view.push(body(f, &ty, &law_ty));
+                exported.push((function, law));
+            }
+            Mark::Start | Mark::Stop => {
+                let function = match function(&f) {
+                    Ok(function) => function,
+                    Err(e) => {
+                        push(&mut errors, e);
+                        continue;
+                    }
+                };
+                if !function.params.is_empty() {
+                    push(
+                        &mut errors,
+                        syn::Error::new_spanned(&ident, format!("`{ident}` takes only `&self`")),
+                    );
+                    continue;
+                }
+                let mut f = f;
+                f.sig.ident = format_ident!("__noxerve_{hook}");
+                f.vis = syn::Visibility::Inherited;
+                on_own_view.push(quote! {
+                    impl<'call> #ty<'call, ::noxerve::law::Once> {
+                        #f
+                    }
+                });
+            }
+        }
+    }
+    if named.contains_key("wit") && named.contains_key("interface") {
+        push(
+            &mut errors,
+            at_attribute(
+                "`wit` names an interface written in WIT, and `interface` one the `impl` writes: \
+                 give one",
+            ),
+        );
+    }
+    if let Some(e) = errors {
+        return e.to_compile_error();
+    }
+    let docs = wit::doc_lines(&item.attrs);
+    let (full, uncarried, generated) = match generate(&ty, &named, &docs, &exported) {
+        Ok(generated) => generated,
+        Err(e) => return e.to_compile_error(),
+    };
+    let interface = crate::short_name(&full);
+    // A function whose types a typed call cannot carry, such as resources,
+    // has no call: it is called through the second form's handles.
+    let stubs = stubs
+        .iter()
+        .zip(&exported)
+        .filter(|(_, (function, _))| !uncarried.contains(&wit_name(&function.ident)))
+        .map(|((f, law), (function, _))| stub(f, function, law, interface));
+    let attrs = &item.attrs;
+    quote! {
+        #(#attrs)*
+        impl<'call, G: #law_bound> #ty<'call, G> {
+            #(#on_every_view)*
+        }
+
+        // The calls of the exported functions, on every view whose law may
+        // call them.
+        #[allow(dead_code)]
+        impl<'call, G: #law_bound> #ty<'call, G> {
+            #(#stubs)*
+        }
+
+        #(#on_own_view)*
+
+        #generated
+    }
+}
+
+/// The call of an exported function: on every view whose law may call
+/// it, the method of its name gives a `Call` of the function, which runs
+/// it on a worker the runtime library chooses, or in place.
+fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) -> TokenStream {
+    let docs = f.attrs.iter().filter(|a| a.path().is_ident("doc"));
+    let vis = &f.vis;
+    let name = &f.sig.ident;
+    let body = body_name(name);
+    let law_ty = law_type(law);
+    let args: Vec<syn::Ident> = (0..function.params.len())
+        .map(|i| format_ident!("__arg{i}"))
+        .collect();
+    let params = &function.params;
+    let call_name = format!("{interface}.{}", wit_name(name));
+    let (result, flat) = call_result(&function.output);
+    let decode = if flat {
+        quote!(::noxerve::calls::decode_flat::<#result>)
+    } else {
+        quote!(::noxerve::calls::decode::<#result>)
+    };
+    // The body, for a call that runs on this worker: alone in its group,
+    // or this worker's own share of `on_all`.
+    let wait = function.asyncness.then(|| quote!(.await));
+    let run = quote!(__view.#body(#(#args),*) #wait);
+    let run = if flat {
+        run
+    } else {
+        quote!(::core::result::Result::Ok(#run))
+    };
+    let here = quote! {
+        ::std::boxed::Box::new(move || -> ::noxerve::calls::Task<'call, #result> {
+            ::std::boxed::Box::pin(async move { #run })
+        })
+    };
+    // A keyed `once` function runs only through its effect record: its
+    // call has no body to run on this worker.
+    let make = if matches!(law, Law::Once(Some(_))) {
+        quote!(::noxerve::calls::Call::__keyed(self, #call_name, __args, #decode))
+    } else {
+        quote! {
+            let __view = self.__noxerve_as::<#law_ty>();
+            ::noxerve::calls::Call::__new(self, #call_name, __args, #here, #decode)
+        }
+    };
+    quote! {
+        #(#docs)*
+        #vis fn #name(&self, #(#args: #params),*) -> ::noxerve::calls::Call<'call, #law_ty, #result>
+        where
+            #law_ty: ::noxerve::law::CallableFrom<G>,
+        {
+            let __args = ::noxerve::calls::args([
+                #(::noxerve::value::ToValue::to_value(&#args)),*
+            ]);
+            #make
+        }
+    }
+}
+
+/// What awaiting a call of a function that returns `output` gives, and
+/// whether its result is flattened: a function that returns
+/// `Result<T, Error>` (`noxerve::Result<T>`) gives `T`, and its error is
+/// the call's.
+fn call_result(output: &syn::ReturnType) -> (TokenStream, bool) {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return (quote!(()), false);
+    };
+    if let syn::Type::Path(p) = &**ty
+        && let Some(last) = p.path.segments.last()
+        && last.ident == "Result"
+        && let syn::PathArguments::AngleBracketed(a) = &last.arguments
+    {
+        let types: Vec<&syn::Type> = a
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                syn::GenericArgument::Type(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let is_error = |t: &syn::Type| matches!(t, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Error"));
+        match types.as_slice() {
+            [t] => return (t.to_token_stream(), true),
+            [t, e] if is_error(e) => return (t.to_token_stream(), true),
+            _ => {}
+        }
+    }
+    (ty.to_token_stream(), false)
+}
+
+/// An exported function's body, on the view of its law.
+fn body(mut f: syn::ImplItemFn, ty: &syn::Ident, law_ty: &TokenStream) -> TokenStream {
+    f.sig.ident = body_name(&f.sig.ident);
+    f.vis = syn::Visibility::Inherited;
+    f.attrs.retain(|a| !a.path().is_ident("doc"));
+    quote! {
+        impl<'call> #ty<'call, #law_ty> {
+            #f
+        }
+    }
+}
+
+/// The code the attribute adds after the `impl`.
+fn generate(
+    ty: &syn::Ident,
+    named: &BTreeMap<String, String>,
+    docs: &[String],
+    exported: &[(Function, Law)],
+) -> syn::Result<(String, BTreeSet<String>, TokenStream)> {
+    // The interface, and what else the `impl` needs: written from the
+    // `impl` and checked against wit/, or written in WIT and the `impl`
+    // checked against it.
+    let (full, uncarried, extra) = match named.get("wit") {
+        Some(given) => {
+            let (full, uncarried) = given_interface(named, given, exported)?;
+            (full, uncarried, TokenStream::new())
+        }
+        None => {
+            let (full, extra) = own_interface(named, docs, exported)?;
+            (full, BTreeSet::new(), extra)
+        }
+    };
+    let full = &full;
+
+    // The `Guest` implementation: each function runs its body on the view
+    // of its law.
+    let guest = guest_path(full);
+    let exports = exports_type(ty);
+    let methods = exported.iter().map(|(f, law)| {
+        let name = &f.ident;
+        let args: Vec<syn::Ident> = (0..f.params.len())
+            .map(|i| format_ident!("__arg{i}"))
+            .collect();
+        let params = &f.params;
+        let output = &f.output;
+        let call = f.call(ty, &law_type(law), &args);
+        quote! {
+            fn #name(#(#args: #params),*) #output {
+                #call
+            }
+        }
+    });
+
+    // The laws, as `[laws]` lines in a custom section of the component,
+    // which `cargo noxerve pack` reads into the package's manifest.
+    let mut laws = String::new();
+    for (f, law) in exported {
+        let key = format!("{full}#{}", wit_name(&f.ident));
+        let law = match law {
+            Law::ReadOnly => "\"read-only\"".to_string(),
+            Law::Idempotent => "\"idempotent\"".to_string(),
+            Law::Once(None) => "\"once\"".to_string(),
+            Law::Once(Some(p)) => format!("{{ law = \"once\", effect-key = \"{}\" }}", wit_name(p)),
+        };
+        laws.push_str(&format!("{key:?} = {law}\n"));
+    }
+    let len = Literal::usize_unsuffixed(laws.len());
+    let bytes = syn::LitByteStr::new(laws.as_bytes(), Span::call_site());
+    let section = format_ident!(
+        "__NOXERVE_LAWS_OF_{}_{}",
+        ty.to_string().to_uppercase(),
+        crate::short_name(full).replace('-', "_").to_uppercase()
+    );
+
+    let code = quote! {
+        impl #guest for #exports {
+            #(#methods)*
+        }
+
+        #extra
+
+        #[cfg_attr(target_family = "wasm", unsafe(link_section = "noxerve:laws"))]
+        #[doc(hidden)]
+        pub static #section: [u8; #len] = *#bytes;
+    };
+    Ok((full.clone(), uncarried, code))
+}
+
+/// The error at the attribute, with `msg`.
+pub(crate) fn at_attribute(msg: impl std::fmt::Display) -> syn::Error {
+    syn::Error::new(Span::call_site(), msg)
+}

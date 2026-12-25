@@ -15,7 +15,8 @@ fn grant(from_incarnation: u64, epoch: u64) -> HoldRequest {
     }
 }
 
-/// What `desk` answers to a request that shows no certificate.
+/// What `desk` answers to a request that shows no certificate, which came
+/// on link 1, as a voter that sees a path from every member.
 async fn vote(
     desk: &Desk,
     from: WorkerId,
@@ -23,8 +24,19 @@ async fn vote(
     request: &HoldRequest,
     agreed: Option<&[WorkerId]>,
 ) -> Decision {
-    desk.vote(&os(), from, voters, request, agreed, |_, _| false)
-        .await
+    vote_on(desk, (from, 1), voters, request, agreed).await
+}
+
+/// The same, for a request that came on the link `from` names.
+async fn vote_on(
+    desk: &Desk,
+    from: From,
+    voters: &[WorkerId],
+    request: &HoldRequest,
+    agreed: Option<&[WorkerId]>,
+) -> Decision {
+    let proves = |_: &[WorkerId], _: &[MoveCertificate]| false;
+    (desk.vote(&os(), from, voters, request, agreed, proves, |_| true)).await
 }
 
 /// A store that fails, or blocks each write until the test lets it go.
@@ -97,7 +109,7 @@ async fn a_slow_write_holds_the_answer_and_the_next_decision_but_no_thread() {
     }
     // This thread runs on, the voter's lock is free, and the voter has
     // not taken the new state.
-    desk.verdict(30, Verdict::Suspect);
+    desk.verdict(30, Some(1), Verdict::Suspect);
     assert_eq!(desk.durable(), VoterDurable::default());
     // A rival's request waits for its turn.
     let second = tokio::spawn({
@@ -109,7 +121,7 @@ async fn a_slow_write_holds_the_answer_and_the_next_decision_but_no_thread() {
     }
     assert!(!first.is_finished() && !second.is_finished());
     go.send(()).unwrap();
-    let Decision::Reply { reply, pinned } = first.await.unwrap() else {
+    let Decision::Reply { reply, pinned, .. } = first.await.unwrap() else {
         panic!("the first grant is answered")
     };
     assert!(matches!(reply, HoldReply::Granted { .. }));
@@ -159,6 +171,41 @@ async fn a_copy_of_a_request_that_waits_is_dropped() {
             ..
         }
     ));
+    assert_eq!(store.written.lock().unwrap().len(), 1);
+}
+
+/// A link closes while the voter stores: the answer to the request that
+/// came on it is lost, and the candidate asks again on another link. That
+/// copy has its own answer, after the same write.
+#[tokio::test(flavor = "current_thread")]
+async fn a_copy_on_another_link_is_answered() {
+    let (store, entered, go) = hook(false);
+    let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
+    let ask = |link| {
+        let desk = desk.clone();
+        let vote = async move { vote_on(&desk, (10, link), &[7], &grant(1, 1), Some(&[7])).await };
+        tokio::spawn(vote)
+    };
+    let first = ask(1);
+    while entered.try_recv().is_err() {
+        tokio::task::yield_now().await;
+    }
+    let second = ask(2);
+    tokio::task::yield_now().await;
+    go.send(()).unwrap();
+    for answer in [first, second] {
+        let answer = answer.await.unwrap();
+        assert!(
+            matches!(
+                answer,
+                Decision::Reply {
+                    reply: HoldReply::Granted { .. },
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+    }
     assert_eq!(store.written.lock().unwrap().len(), 1);
 }
 
@@ -218,6 +265,7 @@ async fn a_write_that_failed_half_way_makes_the_next_start_only_stricter() {
             },
             successor: None,
             version: 0,
+            waits: false,
         },
         false,
     );
@@ -228,7 +276,8 @@ async fn a_write_that_failed_half_way_makes_the_next_start_only_stricter() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_voter_without_storage_answers_recovering() {
     let desk = Desk::new(7, None, None);
-    let Decision::Reply { reply, pinned } = vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await
+    let Decision::Reply { reply, pinned, .. } =
+        vote(&desk, 10, &[7], &grant(1, 1), Some(&[7])).await
     else {
         panic!()
     };
@@ -555,7 +604,8 @@ async fn a_voter_that_lost_its_state_recovers_from_the_others() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_voter_answers_recovering_while_its_worker_catches_up() {
     let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
-    let Decision::Reply { reply, pinned } = vote(&desk, 10, &[7], &grant(1, 1), None).await else {
+    let Decision::Reply { reply, pinned, .. } = vote(&desk, 10, &[7], &grant(1, 1), None).await
+    else {
         panic!()
     };
     assert_eq!(pinned, None);

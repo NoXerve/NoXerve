@@ -16,6 +16,7 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
     let n = 3 + below(4);
     let crashes = below(3) as u32;
     let raises = below(3) as u32;
+    let (falls, lates) = (below(3) as u32, below(3) as u32);
     let founding: Vec<Option<Founding>> = (0..n)
         .map(|i| match (i, below(6)) {
             (0, _) => FOUND,
@@ -43,8 +44,14 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
         attempts: ATTEMPTS,
         crashes,
         raises,
+        falls,
+        lates,
         limbo: true,
+        rising: None,
+        amnesia: false,
         frames: true,
+        losses: 0,
+        downs: 0,
     };
     let mut world = s.world();
     let mut path = Vec::new();

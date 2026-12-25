@@ -186,7 +186,10 @@
 //!   make it take effect twice.
 //!
 //! A round decides afresh each time: a value it stored again on a minority
-//! may be overtaken by a round that never saw it.
+//! may be overtaken by a round that never saw it. A round that ends without
+//! storing under its ballot, because a write quorum held the value found or
+//! in a conflict, sends the replicas [`Request::Finished`], so that an
+//! operation waiting for it goes on (see [`crate::contention`]).
 //!
 //! # Replicas that lose their state
 //!
@@ -212,6 +215,9 @@ use noxerve_placement::WorkerId;
 use crate::contention::{Next, Ranking, Wait};
 use crate::sets::precedes;
 use crate::{Error, Incarnation, Quorum, Stamp};
+
+mod answers;
+use answers::{Answers, Seen};
 
 pub use crate::contention::PATIENCE;
 pub use recovery::Recovery;
@@ -356,6 +362,17 @@ pub enum Request<V> {
         /// set that loses its state reads, if it finds nobody installed.
         from: Vec<WorkerId>,
     },
+    /// "The round of `ballot` is over." A notice, not answered: the
+    /// replica keeps the largest such ballot in memory only, if it is
+    /// pinned to the set named, not recovering, and promised or holds that
+    /// ballot or a newer one; an operation that waits for that round bids
+    /// at its next poll.
+    Finished {
+        /// The request of the operation that ran the round.
+        id: RequestId,
+        /// The round's ballot.
+        ballot: Tag,
+    },
 }
 
 impl<V> Request<V> {
@@ -368,7 +385,8 @@ impl<V> Request<V> {
             | Request::Store { id, .. }
             | Request::Freeze { id, .. }
             | Request::Seal { id, .. }
-            | Request::Install { id, .. } => *id,
+            | Request::Install { id, .. }
+            | Request::Finished { id, .. } => *id,
         }
     }
 }
@@ -388,6 +406,9 @@ pub enum Answer<V> {
         adopted: bool,
         /// The largest ballot the replica promised.
         promised: Tag,
+        /// The largest ballot it was told is over ([`Request::Finished`]);
+        /// kept in memory only.
+        finished: Tag,
     },
     /// The answer to [`Request::Recover`]: all that the replica holds of
     /// the key, but for the recoveries, which the reply names. One that
@@ -662,6 +683,8 @@ pub struct RegisterReplica<V> {
     /// While it recovers: the other sets that workers took for the key's
     /// first one.
     rivals: Vec<Vec<WorkerId>>,
+    /// The largest ballot it was told is over: not stored.
+    finished: Tag,
 }
 
 impl<V: Clone> Default for RegisterReplica<V> {
@@ -678,6 +701,7 @@ impl<V: Clone> RegisterReplica<V> {
             durable: RegisterDurable::default(),
             recovering: false,
             rivals: Vec::new(),
+            finished: Tag::default(),
         }
     }
 
@@ -688,6 +712,7 @@ impl<V: Clone> RegisterReplica<V> {
             durable,
             recovering: false,
             rivals: Vec::new(),
+            finished: Tag::default(),
         }
     }
 
@@ -706,6 +731,7 @@ impl<V: Clone> RegisterReplica<V> {
             durable,
             recovering: true,
             rivals: Vec::new(),
+            finished: Tag::default(),
         }
     }
 
@@ -785,6 +811,11 @@ impl<V: Clone> RegisterReplica<V> {
     /// The largest epoch seen.
     pub fn epoch(&self) -> u64 {
         self.durable.epoch
+    }
+
+    /// The largest ballot it was told is over.
+    pub fn finished(&self) -> Tag {
+        self.finished
     }
 
     /// The tag held.
@@ -873,13 +904,28 @@ impl<V: Clone> RegisterReplica<V> {
     }
 
     /// Handles a request from worker `from`, sent for the replica set `set`
-    /// (sorted; empty to claim none), and returns the reply. If
-    /// [`durable`](Self::durable) changed, store it before sending the
-    /// reply.
-    pub fn handle(&mut self, from: WorkerId, set: &[WorkerId], request: Request<V>) -> Reply<V> {
+    /// (sorted; empty to claim none), and returns the reply, or `None` for
+    /// a notice. If [`durable`](Self::durable) changed, store it before
+    /// sending the reply.
+    pub fn handle(
+        &mut self,
+        from: WorkerId,
+        set: &[WorkerId],
+        request: Request<V>,
+    ) -> Option<Reply<V>> {
+        if let Request::Finished { ballot, .. } = request {
+            // A notice from another view, or of a ballot it never saw,
+            // would have waiters bid against rounds that still run.
+            let d = &self.durable;
+            let pinned = set.is_empty() || d.set == set;
+            if !self.recovering && pinned && ballot <= d.promised.max(d.tag) {
+                self.finished = self.finished.max(ballot);
+            }
+            return None;
+        }
         let id = request.id();
         let answer = self.answer(from, set, request);
-        Reply {
+        Some(Reply {
             id,
             incarnation: self.incarnation,
             recovered: self.durable.recovered.clone(),
@@ -888,10 +934,11 @@ impl<V: Clone> RegisterReplica<V> {
                 false => self.durable.from.clone(),
             },
             answer,
-        }
+        })
     }
 
     fn answer(&mut self, from: WorkerId, set: &[WorkerId], request: Request<V>) -> Answer<V> {
+        let finished = self.finished;
         let d = &mut self.durable;
         if let Request::Recover { id } = &request {
             d.record(from, id.incarnation);
@@ -938,6 +985,7 @@ impl<V: Clone> RegisterReplica<V> {
             lineage: d.lineage.clone(),
             adopted: d.adopted,
             promised: d.promised,
+            finished,
         };
         let epoch = match &request {
             Request::Recover { .. } => d.epoch,
@@ -947,6 +995,7 @@ impl<V: Clone> RegisterReplica<V> {
             | Request::Freeze { epoch, .. }
             | Request::Seal { epoch, .. }
             | Request::Install { epoch, .. } => *epoch,
+            Request::Finished { .. } => unreachable!("a notice is not answered"),
         };
         if epoch < d.epoch {
             return Answer::Fenced { epoch: d.epoch };
@@ -963,7 +1012,10 @@ impl<V: Clone> RegisterReplica<V> {
                     to: seal.to.clone(),
                 }
             }
-            Request::Recover { .. } | Request::Query { .. } | Request::Install { .. } => query(d),
+            Request::Recover { .. }
+            | Request::Query { .. }
+            | Request::Install { .. }
+            | Request::Finished { .. } => query(d),
             // A replica frozen for a growth lets no ordinary operation
             // change anything: none can complete on the old set.
             Request::Prepare { .. } | Request::Store { .. } if !d.moving.is_empty() => {
@@ -1252,37 +1304,6 @@ enum Phase {
     Done,
 }
 
-/// What one replica reported in the current phase.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Seen<V> {
-    incarnation: Incarnation,
-    tag: Tag,
-    value: Option<V>,
-    lineage: Vec<Tag>,
-    adopted: bool,
-    promised: Tag,
-    /// A seal record: its ballot and new set.
-    sealed: Option<(Tag, Vec<WorkerId>)>,
-    /// The set that the operation's grew from, if a growth installed the
-    /// replica in it; empty otherwise.
-    from: Vec<WorkerId>,
-}
-
-impl<V> Seen<V> {
-    fn stored(incarnation: Incarnation) -> Self {
-        Self {
-            incarnation,
-            tag: Tag::default(),
-            value: None,
-            lineage: Vec::new(),
-            adopted: false,
-            promised: Tag::default(),
-            sealed: None,
-            from: Vec::new(),
-        }
-    }
-}
-
 /// Why a replica did not take part in the current phase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Refusal {
@@ -1304,60 +1325,6 @@ pub struct Standing {
     pub pinned: Vec<(WorkerId, Vec<WorkerId>)>,
     /// The others.
     pub quiet: Vec<WorkerId>,
-}
-
-/// The recoveries an operation has learned of, and the answers of the
-/// current phase that still stand.
-#[derive(Clone, Debug)]
-struct Answers<V> {
-    recovered: BTreeMap<WorkerId, Incarnation>,
-    current: BTreeMap<WorkerId, Seen<V>>,
-    /// For a growth, in any phase: the ballot each replica of the old set
-    /// last sealed under, with the incarnation that said so.
-    seals: BTreeMap<WorkerId, (Incarnation, Tag)>,
-}
-
-impl<V: Clone> Answers<V> {
-    /// Takes in the recoveries a reply names, and drops the answers they
-    /// make void. Returns whether the reply itself still stands.
-    fn learn(&mut self, from: WorkerId, reply: &Reply<V>) -> bool {
-        for &(w, inc) in &reply.recovered {
-            let known = self.recovered.entry(w).or_default();
-            *known = (*known).max(inc);
-        }
-        let recovered = &self.recovered;
-        self.current
-            .retain(|w, s| recovered.get(w).is_none_or(|r| s.incarnation >= *r));
-        self.seals
-            .retain(|w, (inc, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
-        recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
-    }
-
-    /// The tag, value and lineage reported with the largest tag.
-    fn found(&self) -> (Tag, Option<V>, Vec<Tag>) {
-        self.current
-            .values()
-            .max_by_key(|s| s.tag)
-            .map(|s| (s.tag, s.value.clone(), s.lineage.clone()))
-            .unwrap_or_default()
-    }
-
-    /// How many answers report `tag` as stored by the replica itself.
-    fn held(&self, tag: Tag) -> usize {
-        self.current
-            .values()
-            .filter(|s| s.tag == tag && !s.adopted)
-            .count()
-    }
-
-    /// The largest promise reported.
-    fn promised(&self) -> Tag {
-        self.current
-            .values()
-            .map(|s| s.promised)
-            .max()
-            .unwrap_or_default()
-    }
 }
 
 /// What an installed replica holds: tag, value and lineage, and the set its
@@ -1658,6 +1625,11 @@ impl<V: Clone + PartialEq> Operation<V> {
             self.go(Outcome::Pinned { set });
         }
         arrived
+    }
+
+    /// The ballot of its latest round of Paxos, if it prepared one.
+    pub fn ballot(&self) -> Tag {
+        self.ballot
     }
 
     /// The requests of the current phase, for every replica that has not
@@ -2162,6 +2134,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised,
+                    finished,
                 },
             ) => {
                 self.above = self.above.max(tag).max(promised);
@@ -2172,6 +2145,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised,
+                    finished,
                     sealed: None,
                     from: grew_from,
                 };
@@ -2208,6 +2182,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised: Tag::default(),
+                    finished: Tag::default(),
                     sealed: None,
                     from: grew_from,
                 };
@@ -2244,6 +2219,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted: false,
                     promised: promised.max(ballot),
+                    finished: Tag::default(),
                     sealed: Some((ballot, to)),
                     from: grew_from,
                 };
@@ -2375,10 +2351,12 @@ impl<V: Clone + PartialEq> Operation<V> {
             return self.prepare();
         };
         let (tag, _, _) = self.answers.found();
+        let over = tag.max(self.answers.finished());
         let promised = self.answers.promised();
-        match w.polled(tag, promised, |b| self.yields_to(b)) {
-            // The round stored its value, or a round of a proposer that
-            // does not go first passed it: go on, and find the value.
+        match w.polled(over, promised, |b| self.yields_to(b)) {
+            // The round stored its value or said it is over, or a round of
+            // a proposer that does not go first passed it: go on, and find
+            // the value.
             Next::Bid => self.prepare(),
             _ => {
                 self.waiting = Some(w);
@@ -2425,10 +2403,7 @@ impl<V: Clone + PartialEq> Operation<V> {
         };
         let based = took.is_some();
         match self.kind.clone() {
-            Kind::Read if chosen => {
-                self.finish();
-                Vec::new()
-            }
+            Kind::Read if chosen => self.chosen(),
             Kind::Read => self.write_back(),
             Kind::Write(v) if own || unseen => self.store_own(Some(v)),
             Kind::Cas { new, .. } if own => {
@@ -2444,8 +2419,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                 if self.swaps {
                     self.store_own(Some(new))
                 } else if chosen && self.mine.is_empty() {
-                    self.finish();
-                    Vec::new()
+                    self.chosen()
                 } else {
                     // Store the value found again under the ballot: a value
                     // that a minority holds might vanish, and the mismatch
@@ -2458,7 +2432,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             _ => {
                 self.phase = Phase::Done;
                 self.outcome = Some(Outcome::Conflict);
-                Vec::new()
+                self.notice()
             }
         }
     }
@@ -2513,6 +2487,22 @@ impl<V: Clone + PartialEq> Operation<V> {
         let (_, value, lineage) = self.found.clone();
         self.store = (self.ballot, value, lineage);
         self.enter(Phase::Store)
+    }
+
+    /// Ends with the value found, which a write quorum holds.
+    fn chosen(&mut self) -> Outgoing<V> {
+        self.finish();
+        self.notice()
+    }
+
+    /// Tells the replicas that the round is over, which it ended without
+    /// storing under its ballot: an operation that yielded to the ballot
+    /// bids at its next poll instead of waiting out its patience. Nothing
+    /// is stored for it; a notice lost leaves the waiter to its patience.
+    fn notice(&self) -> Outgoing<V> {
+        let (id, ballot) = (self.id, self.ballot);
+        let notice = |&r| (r, Request::Finished { id, ballot });
+        self.config.replicas.iter().map(notice).collect()
     }
 
     /// Stores the operation's own value under the ballot.

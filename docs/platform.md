@@ -1,23 +1,68 @@
 # Platform assumptions
 
-This document lists what the runtime library needs from the node and the program it runs in, and what it deliberately does not assume. The goal is a library that works wherever a worker can send a frame to a neighbour.
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
 
-## What the runtime library needs from below
+This document lists what NoXerve needs from the host and the node it runs on, and what it deliberately does not assume. The goal is a library that works wherever a worker can send a frame to a neighbour.
 
-| Need | Why | Notes |
+## What crosses the host interface
+
+NoXerve is WebAssembly, and it reaches the operating system only through the capabilities its host gives it, since every call to the operating system belongs to the host (rule H2 in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)). A capability is a handle the host grants to one component for one resource, such as a directory, a socket or a key; nothing is reachable without one. Each capability is mechanism. The host carries out what NoXerve asks and decides nothing about it: who, when, where and how often are NoXerve's choices, made inside WebAssembly, where they are deterministic (D1).
+
+| Capability | What NoXerve uses it for | Notes |
 |---|---|---|
-| A clock | the pacer: the one source of ticks from which the runtime library counts its rounds and waits | A local monotonic clock, read only by the driver ([architecture.md](architecture.md#the-deterministic-core)). Not a synchronized wall clock. |
-| Randomness | peer keys, and an incarnation without storage | A cryptographic source, read only by the driver; every other choice is a draw by pedigree. |
-| A task executor | run many calls and timers at once | Any async executor; threads are not required. |
-| Frames to a neighbour | everything between workers | Send and receive bounded byte frames over some link. |
-| Memory | everything | Bounded; no assumption of 64-bit pointers. |
-| Storage | packages, `/data`, replicated state on disk | **Optional.** On a node without storage, workers keep state in memory and rely on their replicas. |
+| The network | frames to a neighbour, for everything between workers on different nodes and from clients | The host's link drivers, QUIC with its TLS among them, listen, dial, and send and receive bounded frames, on many threads ([below](#links-are-drivers)). Each worker's own NoXerve sends and receives its own frames, and runs its own membership and links in its service's group, so nothing of a node is a choke point ([architecture.md](architecture.md#parallelism-on-a-node)). What the frames mean (hellos, admission, relays) is NoXerve's, and the bytes that arrive are parsed inside WebAssembly, or in the host by memory-safe code with no `unsafe` in the parser, fuzzed in CI (S1). Which peer a TLS handshake accepts is NoXerve's answer to a callback from the host. |
+| The clock | the pacer, the one source of ticks from which NoXerve counts its rounds and waits | A local monotonic clock, read only by the host, which gives NoXerve a tick every `PACE` ([architecture.md](architecture.md#the-deterministic-core)). Not a synchronized wall clock. |
+| Entropy | new keys, and an incarnation without storage | A cryptographic source; every other choice is a draw by pedigree. |
+| Keys | signing with peer keys, TLS, and verifying packages and the revocation list | Secret-key operations are the host's, as machine code: it keeps secret keys and gives NoXerve only handles, in hardware where the node has it (H3); no import returns a secret key's bytes. Checking signatures and BLAKE3 digests over public data stays in WebAssembly, unless the `crypto-placement` benchmark shows a need for the host (H4). |
+| Files | packages, storage spaces, replicated state on disk, compiled code, logs | Five roots, one for each class of the node's tree: `config`, `state`, `cache`, `logs` and `run`, each mapped by the host to the operating system's convention ([architecture.md](architecture.md#storage-spaces)). **Optional** for `map`, `log` and `blob` copies, which recover from their replicas. A worker that votes for a hold needs `state`, since without durable state it never votes. So does `register` state that must survive a restart of every replica of its key. The host writes whole files atomically under the roots and resolves paths beneath each space's directory; what a space may hold is NoXerve's to check. |
+| Processes | the kernel interfaces `process` and `exec` (planned) | Only for components granted kernel mode ([architecture.md](architecture.md#kernel-mode-and-user-mode)). |
+| Devices | per-node services that wrap a GPU, a disk or another device (planned) | Granted to the service that wraps the device, which others call like any service ([architecture.md](architecture.md#distributed-protocol-local-edges)). |
 
-The design assumes no operating system (the code does, today; see [below](#where-the-code-is-today)).
+Two more things come from below without being capabilities. **Memory** is the virtual machine's, bounded, with no assumption of 64-bit pointers. **Running work** is the host's too. It runs each worker in its own WebAssembly VM instance on wasmtime, with NoXerve linked in, across as many processes and threads as it chooses. Workers share only files: NoXerve's compiled code in the code cache, the package store and the node's folders. WebAssembly threads stay off inside a component: what runs inside WebAssembly takes its order from its inputs, so a simulated host replays it, and parallelism comes from many workers ([architecture.md](architecture.md#parallelism-on-a-node)).
+
+The design assumes no operating system (the code does, today; see [below](#where-the-code-is-today)), since NoXerve needs only a host that gives it these capabilities.
+
+### The host interface
+
+The **host interface** is the set of WIT imports NoXerve takes from the host, and the one export through which the host drives it. It is today's four driver interfaces written as WIT. The names below are a sketch. A first draft, [`wit/host/host.wit`](../wit/host/host.wit) (`noxerve:host@0.1.0`, unstable), imports `clock`, `random`, `files`, `keys`, `link` and `log`, one function for each method of today's traits that crosses, and a test fails when the two drift apart. It has no `loop` export and no `services` interface yet, and it does not batch crossings, so the table below is where it is headed.
+
+| Interface | Functions | Today |
+|---|---|---|
+| `noxerve:host/loop`, exported by NoXerve | `step(events) -> actions`; `export-state() -> snapshot`; `import-state(snapshot, from)`; `accept-peer(peer-key, exporter) -> bool`, which the TLS verifier calls | the driver's loop over the core |
+| `noxerve:host/link` | `listen`, `dial(addr, expected-peer)`, `send(conn, frames)`, `close`; events for links opened and closed and frames that arrive | `Link` |
+| `noxerve:host/storage` | `write` (whole files, atomically), `read`, `remove`, `list` under the roots of the node's tree; `sync` | `Platform` storage |
+| `noxerve:host/entropy` | `bytes(n)`, for new keys and incarnations only | `Platform` randomness |
+| `noxerve:host/keys` | `sign(key-handle, msg)`, `public(key-handle)`, `new-key() -> key-handle`; `verify-package`, `verify-revocations` | keys in the worker process's memory |
+| `noxerve:host/services` | `instantiate(service, digest, level, grants)`, `call-export(worker, function, args)`, `drop`; events for a worker that trapped or ended | `Engine` |
+| ticks | a `tick` event in `step` every `PACE` | the pacer |
+
+Two rules shape it:
+
+- **Crossings are batched (C1).** Events go in and actions come out, one crossing per batch, never one per frame or per member. The costs harness is to count crossings for each call by key and hold them to its baseline.
+- **State is in one place (M1).** NoXerve's state is in its own memory, or in host storage at keys NoXerve names. The host's memory holds only handles, transport state and caches it can rebuild, so a recorded run replays exactly (D1) and NoXerve can be replaced without losing anything ([updates.md](updates.md)).
+
+The host interface has versions, as the services' interfaces have API levels, and a NoXerve package names the lowest version of the host interface it needs ([packages.md](packages.md)).
+
+### The host in the code
+
+The host is to be the crate `noxerve-host` (planned): the virtual machine, the link drivers, storage, keys, the kernel interfaces, forwarding between stores, the cache of compiled code, staging and replacing NoXerve, and a test mode in which a simulated clock and simulated links run components under one seed. A file in it, `PLACEMENT.toml`, is to list every module of the host with the rule (H1 to H4) that keeps it out of WebAssembly, each H4 entry with its benchmark and the condition on which it is reviewed. A check in CI is to fail when a module is missing from that list, or when the host depends on a crate that holds protocol logic, such as membership, placement or replication (rule W1). The host is to stay small, with a size budget in CI (U1).
+
+### Today's Rust traits
+
+Today's code draws the same line inside each worker process: its driver acts only through four Rust traits ([architecture.md](architecture.md#the-deterministic-core)). In the one method each becomes part of the host interface above:
+
+| Today's trait | Gives | In the one method |
+|---|---|---|
+| `Platform` | the clock, storage (whole files, written atomically), randomness for keys | `noxerve:host/storage`, `entropy` and ticks |
+| `Link` | dialing and listening by address, connections that carry frames | `noxerve:host/link`, over the link drivers below |
+| `Engine` | runs the calls of a component (wasmtime) | `noxerve:host/services`, on the host's virtual machine, which runs NoXerve itself as well as the services |
+| `Executor` | runs tasks, and work that blocks its thread (tokio) | the host's scheduling |
+
+Turning these traits into the host interface is step 3 of the move ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library)). The QUIC link and its TLS stay in the host as machine code, an H4 standard transport, so QUIC fixes follow the host's update track; in WebAssembly they would cost 3 to 9 times the CPU at bulk rates, allow ChaCha20-Poly1305 only, and carry QUIC's state in every replacement of NoXerve.
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
+Every transport is an optional **link driver**: today QUIC, Unix sockets and shared memory, and later TCP, Bluetooth Low Energy, serial lines or LoRa. NoXerve uses the drivers its host gives it, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Workers in one process reach each other through their own NoXerve and the host, with no link. Two processes on one node, such as two programs, or two of the processes into which a host groups its workers ([security.md](security.md#process-groupings-the-programs-policy)), talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between. In today's code, where every worker is its own process, workers on one node use these links too.
 
 A driver declares what it provides:
 
@@ -30,16 +75,20 @@ A driver declares what it provides:
 | authenticated | the connection proves the peer's peer ID |
 | same node only | the link reaches only workers on the same node |
 
-The runtime library adds only what is missing (planned): framing, retries, fragmentation, and encryption (Noise, or EDHOC on constrained links).
+NoXerve adds only what is missing (planned): framing, retries, fragmentation, and encryption (Noise, or EDHOC on constrained links).
 
 ```mermaid
 flowchart TD
-    core["NoXerve runtime library<br/>membership, placement, state, calls"]
-    adapt["link layer<br/>adds framing, retries, fragmentation,<br/>encryption only where a driver lacks them"]
-    quic["QUIC<br/>reliable, ordered, encrypted"]
-    tcp["TCP<br/>reliable, ordered"]
-    shm["shared memory<br/>reliable, ordered, same node"]
-    lora["LoRa (later)<br/>small frames, lossy"]
+    subgraph nx["NoXerve (WebAssembly)"]
+        core["membership, placement, state, calls"]
+        adapt["links layer<br/>adds framing, retries, fragmentation,<br/>encryption only where a driver lacks them"]
+    end
+    subgraph host["the host's network capability (machine code)"]
+        quic["QUIC<br/>reliable, ordered, encrypted"]
+        tcp["TCP (planned)<br/>reliable, ordered"]
+        shm["shared memory<br/>reliable, ordered, same node"]
+        lora["LoRa (later)<br/>small frames, lossy"]
+    end
     core --> adapt
     adapt --> quic
     adapt --> tcp
@@ -49,27 +98,18 @@ flowchart TD
 
 For example, QUIC already provides everything, so the library adds nothing; over plain TCP it would add framing and encryption; over LoRa, fragmentation, retries and encryption.
 
-Addresses name their link explicitly. The program gives the runtime library link-qualified addresses to listen on and to join through:
+Addresses name their link explicitly. The program gives its host link-qualified addresses to listen on, such as `quic://[::]:43100` and `unix:///run/greeter.sock`, an address to advertise when the others must dial another one, such as `quic://[2001:db8::11]:43100`, and addresses to join through, such as `quic://192.168.1.10:43100` ([architecture.md](architecture.md#what-a-program-gives-the-host)).
 
-```rust
-Worker::builder("org.example.greeter")
-    .admit(admit)
-    .listen("quic://[::]:43100")
-    .advertise("quic://[2001:db8::11]:43100")
-    .listen("unix:///run/greeter.sock")
-    .join("quic://192.168.1.10:43100")
-```
-
-IP addresses belong to the links that use IP, not to the protocol. Each worker has its own links and addresses; on a node with several workers, the program that starts them (a service manager's daemon) gives each its own.
+IP addresses belong to the links that use IP, not to the protocol. In today's code each worker is its own process with its own links and addresses, which the program that starts it gives. How the workers of one host share the node's addresses is the open question above.
 
 ## Relayed links
 
-Two workers of a group do not always share a link: one is behind a NAT, one is a small device on a serial or radio link to a single other worker, its hub, or a partition cuts some pairs and not others. The runtime library then reaches the worker through one or two workers that link to both, like a USB hub, but with failover: when a relay fails, the next one takes over.
+Two workers of a group do not always share a link: one is behind a NAT, one is a small device on a serial or radio link to a single other worker, its hub, or a partition cuts some pairs and not others. NoXerve then reaches the worker through one or two workers that link to both, like a USB hub, but with failover: when a relay fails, the next one takes over.
 
 - **What it needs from the links.** Nothing more than frames to a neighbour. A relay passes the bytes of a stream from one of its links to another; each hop may be a different driver: today QUIC or a Unix socket, and later, for example, a serial line from the relay to a device.
 - **End to end.** The two ends run TLS 1.3 inside the stream, with the same self-signed Ed25519 certificates and peer checks as the QUIC link, so the result is encrypted and authenticated end to end whatever the hops provide. The relays see ciphertext and the routing fields only. Admission stays with the two ends.
-- **Bounded buffers.** On each hop, the receiver of a stream's bytes grants the sender credit, a window at a time. A relay holds at most a window for each direction of each stream it passes on, and accepts a stream only while both windows fit in its total (128 KiB and 64 MiB by default, `WorkerBuilder::relay_limits`). A fast sender behind a slow hop waits for credit; a sender that ignores its credit loses the stream.
-- **Choosing a relay.** Each worker lists in its membership metadata up to three workers that hold a direct link to it. A worker that cannot link to another ranks candidate relays by a rendezvous score keyed by the destination, the listed ones first, and tries them in that order. At most two relays sit on a path.
+- **Bounded buffers.** On each hop, the receiver of a stream's bytes grants the sender credit, a window at a time. A relay holds at most a window for each direction of each stream it passes on, and accepts a stream only while both windows fit in its total (128 KiB and 64 MiB by default, `WorkerBuilder::relay_limits` in today's code). A fast sender behind a slow hop waits for credit; a sender that ignores its credit loses the stream.
+- **Choosing a relay.** Each worker lists in its membership metadata up to three workers that hold a direct link to it, and up to eight if it dialled all of its links, as a worker that accepts none does. A worker that cannot link to another orders candidate relays by a rendezvous score keyed by the destination: the listed ones it links to first, then the workers it links to that a listed link joins to them, then its other links, and only then the listed ones it would dial: no dial comes before a path it holds ([placement.md, "Relays"](placement.md#relays)). Whenever a listed path exists, the first stream takes one; an attempt opens at most three streams and dials at most six workers. At most two relays sit on a path.
 - **Invisible to services.** A service names a function, a key or a worker of its group, never a path. Calls, callables, sessions, state and membership use a relayed link as they use a direct one.
 
 ```mermaid
@@ -91,17 +131,17 @@ The frames and rules are in [protocol.md](protocol.md), sections 4.4 and 9.8.
 
 ## Link drivers in the code
 
-[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory, and the end-to-end session of relayed links. The runtime library uses QUIC and Unix sockets between worker processes, for admission, membership, calls, callables and state ([protocol.md](protocol.md) section 9), and relays over them between workers that share no link; it does not use shared memory yet. TCP, and the library's own framing and encryption for links that lack them, are planned.
+[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory, and the end-to-end session of relayed links. Today's `noxerve-runtime` uses QUIC and Unix sockets between worker processes, for admission, membership, calls, callables and state ([protocol.md](protocol.md) section 9), and relays over them between workers that share no link; it does not use shared memory yet. In the one method these drivers are the host's network capability. TCP, and NoXerve's own framing and encryption for links that lack them, are planned.
 
 ### The interface
 
 - A **`Link`** is a driver. It declares its `LinkProperties` (the table above), can `listen(addr)`, and can `connect(addr, expected_peer)`.
 - A **`Listener`** `accept()`s connections. Handshakes run in the background, so a slow or failing peer does not hold up others.
 - A **`Connection`** carries frames both ways: `send(frame)`, `recv()` (which returns nothing once the peer has closed), `peer_id()` and `close()`. Frames arrive whole and in order. A frame above the link's maximum is refused: by the sender before anything is sent, and by the receiver before it reads the frame, after which the connection is unusable. The default maximum is 1 MiB.
-- A **`RelaySession`** runs the session of a relayed link over a **`Carrier`**, anything that delivers chunks of bytes in order (the runtime library's relayed streams), and gives a `Connection` like any driver's: reliable, ordered, encrypted and authenticated end to end. A carrier with flow control holds back what it may not pass on yet, and the session waits for it (`ready`) before each frame.
+- A **`RelaySession`** runs the session of a relayed link over a **`Carrier`**, anything that delivers chunks of bytes in order (NoXerve's relayed streams), and gives a `Connection` like any driver's: reliable, ordered, encrypted and authenticated end to end. A carrier with flow control holds back what it may not pass on yet, and the session waits for it (`ready`) before each frame.
 - A **`LinkAddr`** is a link-qualified address: `quic://host:port` (IPv6 in brackets, as in `quic://[::1]:43100`), `unix:///absolute/path` or `shm:///absolute/path`.
 
-Every connection is authenticated, whatever the driver: `peer_id()` is the ID the other side proved it holds the peer key for. Only once the peer has proved its key, in either direction, does the driver look at its ID: with `expected_peer`, `connect` fails unless the peer has that ID, and the driver asks an **admission hook** whether to accept it. The hook is a filter on peer IDs; the runtime library leaves it open and decides on the hello that follows, with the program's admission decision, which every worker must have.
+Every connection is authenticated, whatever the driver: `peer_id()` is the ID the other side proved it holds the peer key for. Only once the peer has proved its key, in either direction, does the driver look at its ID: with `expected_peer`, `connect` fails unless the peer has that ID, and the driver asks an **admission hook** whether to accept it. The hook is a filter on peer IDs; NoXerve leaves it open and decides on the hello that follows, by whom its host was told to admit, which every worker must have.
 
 ### Peer keys and peer IDs
 
@@ -127,9 +167,11 @@ sequenceDiagram
 
 The driver uses rustls with the *ring* crypto provider, which builds on every platform CI runs. It has no post-quantum key exchange; moving to a provider with one changes one function.
 
+In the design, this driver is part of the host, as machine code on many threads, and its TLS verifier asks the worker's own NoXerve, through `accept-peer`, whether to accept the peer, so the decision stays NoXerve's (H2). Each worker's NoXerve keeps its own links in its service's group, as the protocol says, and the host carries their connections on many threads ([architecture.md](architecture.md#what-workers-on-a-node-share)).
+
 ### Unix sockets
 
-The Unix-socket driver (Unix only) links two workers on the same node. Its properties: reliable, ordered, authenticated, same node only, not encrypted. It relies on the operating system's process isolation, as described in [security.md](security.md); the socket's directory should be private to the workers' account. Dropping a listener removes its socket file.
+The Unix-socket driver (Unix only) links two processes on the same node: today two worker processes, and in the one method two programs, or a program outside WebAssembly and a host, as the [`local`](../examples/local) example's clients do. Its properties: reliable, ordered, authenticated, same node only, not encrypted. It relies on the operating system's process isolation, as described in [security.md](security.md); the socket's directory should be private to the account the processes run under. Dropping a listener removes its socket file.
 
 A socket proves nothing about the process at the other end, so the two sides prove their peer keys with a signed challenge before any frame:
 
@@ -150,7 +192,7 @@ Each signature covers a label naming the signer's role, both challenges and both
 
 ### Shared memory
 
-The shared-memory driver (Unix only; tested on Linux and macOS) is the fast path between two worker processes on the same node. Its properties are the Unix-socket driver's: reliable, ordered, authenticated, same node only, not encrypted. It implements the same `Link`, `Listener` and `Connection` interface, so it is a drop-in driver. Shared memory is pairwise: each connection has its own region, mapped by its two processes only. There is no hub or daemon on the node.
+The shared-memory driver (Unix only; tested on Linux and macOS) is the fast path between two processes on the same node. In the design it joins workers in the different processes into which a host groups them, so calls between workers in different processes of one node cross it ([architecture.md](architecture.md#processes-on-a-node)). Today it joins worker processes. Its properties are the Unix-socket driver's: reliable, ordered, authenticated, same node only, not encrypted. It implements the same `Link`, `Listener` and `Connection` interface, so it is a drop-in driver. Shared memory is pairwise: each connection has its own region, mapped by its two processes only. There is no hub or daemon on the node.
 
 An address `shm:///path` names a Unix socket. A connection starts there with the Unix-socket driver's signed-challenge handshake (under its own header), so `peer_id()` is authenticated and the admission hook decides, as on that driver. Then the accepting side creates the region and passes it over the socket:
 
@@ -173,7 +215,7 @@ The region holds two single-producer, single-consumer rings, one per direction. 
 
 Each side chooses the capacity of the ring it sends on (2 MiB by default, a power of two between 4 KiB and 1 GiB), and its `max_frame_size` is at most that capacity less 4 bytes, so every frame it agrees to send fits. As on the other links, a larger frame is refused by the sender, and a frame above the receiver's own maximum is refused by the receiver before it reads it.
 
-**Wake-ups.** A side that finds its ring empty (or full, when sending) polls it for up to 50 µs, yielding to the executor between bursts. Then it sets a waiting flag in the region, checks the ring once more, and sleeps reading a socket. The other side checks that flag after each frame it writes or frees, and only when it was set writes one byte to the socket. So frames cost no system call while both sides keep up, and a sleeping side is woken by one byte per batch. There are two doorbells, so that sending and receiving never read each other's bytes: the handshake socket says "a frame is in your ring", and the socket pair says "there is room in your ring". Sockets rather than a futex or an eventfd: they plug into the async executor on Linux and macOS alike, need no thread blocked in the kernel, and tell when the peer is gone.
+**Wake-ups.** A side that finds its ring empty (or full, when sending) spins on it for up to 50 µs, yielding to the executor between bursts. Then it sets a waiting flag in the region, checks the ring once more, and sleeps reading a socket. The other side checks that flag after each frame it writes or frees, and only when it was set writes one byte to the socket. So frames cost no system call while both sides keep up, and a sleeping side is woken by one byte per batch. There are two doorbells, so that sending and receiving never read each other's bytes: the handshake socket says "a frame is in your ring", and the socket pair says "there is room in your ring". Sockets rather than a futex or an eventfd: they plug into the async executor on Linux and macOS alike, need no thread blocked in the kernel, and tell when the peer is gone.
 
 **A peer that dies** closes its sockets, whatever the cause. The sleeping side wakes on end of file: `recv` returns the frames still in the ring, then `Ok(None)`, and a `send` waiting for room fails with `Closed`. `close` shuts down the sending half of the handshake socket, which the peer's `recv` sees the same way.
 
@@ -195,10 +237,10 @@ The shared-memory link is clearly the fastest. Its median round trip is 7 to 20 
 
 ## Assumptions the design avoids
 
-The runtime library is designed not to assume:
+NoXerve is designed not to assume:
 
-- **filesystem paths.** Hosted services see fixed spaces (`/data`, `/cache`, `/assets`), and the host decides where they live, or whether they exist. See [packages.md](packages.md).
-- **threads or processes.** Inside a worker process, work is tasks on an executor. On an operating system each worker is one process, but the runtime library starts no processes itself; starting worker processes is the job of a service manager's daemon (see [architecture.md](architecture.md#starting-services-the-service-managers-job)).
+- **filesystem paths.** Services see fixed folders (`/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>`), and the host maps the node's tree to the operating system's own directories. See [packages.md](packages.md#storage-fixed-places-not-arbitrary-paths).
+- **threads or processes inside WebAssembly.** NoXerve is a library, never a process, and inside it work is tasks that the host runs. The program decides how many processes and threads run its workers; NoXerve starts no processes itself; starting workers is the job of a service manager, through its host ([architecture.md](architecture.md#starting-services-the-service-managers-job)), and a process only ever starts through the kernel-mode `process` and `exec` capabilities (planned).
 - **DNS.** Services are found by id; peers are found by link address or through gossip.
 - **a synchronized wall clock.** Ordering uses logical clocks and stamps; the pacer reads a local monotonic clock, and every wait is a count of its ticks.
 - **64-bit pointers.**
@@ -206,20 +248,20 @@ The runtime library is designed not to assume:
 
 ## How NoXerve ships
 
-**Supported now: on an operating system.** Each worker is an ordinary process on Linux, macOS or Windows. CI runs the tests on all three. One copy of the library and one engine per worker process costs memory; compiled components are cached on disk and shared between processes through the OS page cache.
+**The one method.** NoXerve ships as one signed WebAssembly package for each release ([packages.md](packages.md#noxerve-itself-as-a-package)), which the host verifies before loading (H3), compiles to machine code on the node and caches, so one build of NoXerve runs on every chip and system and updates without a new build of any program ([updates.md](updates.md)). The host is machine code built for each operating system and chip. It is small and changes rarely, because what changes often lives in WebAssembly (U1), and it has a track of its own, through the release channel of the program that embeds it: NoxSystem ships `noxsysd` as a signed package of its own, and an app updates through wherever it is installed from. A restart of the host reuses what exists: the node port, which two versions of a program share while one passes the role to the other, the durable state that the old process releases, and links that are dialled again while the old process drains. The move is staged in [roadmap.md](roadmap.md#the-move-to-the-webassembly-library).
 
-**Future possibilities, not planned work:**
+**Built now: on an operating system.** Today's Rust code runs each worker as an ordinary process on Linux, macOS or Windows, and CI runs the tests on all three. How a host groups workers into processes is its own policy ([architecture.md](architecture.md#processes-on-a-node)).
 
-- an appliance OS image that boots straight into a program that embeds the runtime library;
-- a unikernel build;
-- bare-metal and embedded builds.
+**Planned through the hardening list:** a host without an operating system (principle 12; [hardening list](security.md#principles-not-yet-enforced)). NoXerve itself needs only a host that gives it its capabilities.
 
-The node's own kernel handling interrupts, devices and scheduling is fine. So is the operating system's service manager (systemd, launchd) starting a NoXerve service manager's daemon at boot. Both are local to one node, not a center of the network.
+**Not planned:** an appliance OS image that boots straight into a program, and a unikernel build.
+
+The node's own kernel handling interrupts, devices and scheduling is fine. So is the operating system's service manager (systemd, launchd) starting a NoXerve service manager's node program at boot. Both are local to one node, not a center of the network.
 
 ## Small devices
 
-Two further kinds of node are kept in mind but not designed: **Embedded**, a microcontroller as a node, running one small worker, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the protocol should rule them out, which is why the runtime library is designed to assume so little. There is no work planned on them yet.
+Two further kinds of node are kept in mind but not designed: **Embedded**, a microcontroller as a node, running one small worker, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the protocol should rule them out, which is why NoXerve is designed to assume so little, and a small device needs only a host whose virtual machine fits it. There is no work planned on them yet.
 
 ## Where the code is today
 
-The separation above is the target. The current crates use the Rust standard library and tokio, and run on Linux, macOS and Windows only. The pure crates ([placement](../crates/noxerve-placement/src/lib.rs), [replication](../crates/noxerve-replication/src/lib.rs), [datatype](../crates/noxerve-datatype/src/lib.rs)) do no I/O, which keeps them portable. The link drivers in [`noxerve-net`](../crates/noxerve-net/src/lib.rs) run on tokio, the operating system's sockets and, between processes on one node, shared memory; the `Link`, `Listener` and `Connection` interface itself depends on neither.
+The separation above is the target. The current crates are Rust, use the standard library and tokio, and run on Linux, macOS and Windows only, as one library in each worker process. The pure crates ([placement](../crates/noxerve-placement/src/lib.rs), [replication](../crates/noxerve-replication/src/lib.rs), [datatype](../crates/noxerve-datatype/src/lib.rs)) do no I/O, which keeps them portable and ready to move into the WebAssembly library ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library)). The link drivers in [`noxerve-net`](../crates/noxerve-net/src/lib.rs) run on tokio, the operating system's sockets and, between processes on one node, shared memory; the `Link`, `Listener` and `Connection` interface itself depends on neither.

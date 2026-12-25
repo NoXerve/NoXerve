@@ -469,15 +469,8 @@ impl MoveModel {
     /// A candidate's configuration with the voters `set`.
     fn config_on(set: &[WorkerId]) -> HoldConfig {
         HoldConfig::new(set.iter().copied())
-            .map(|c| {
-                c.with_scheme(MODEL)
-                    .with_step(1)
-                    .with_retry(2)
-                    .with_resend(1)
-                    .with_renew(3)
-            })
-            .and_then(|c| c.with_confirm(2, 8))
-            .expect("valid hold rounds")
+            .map(|c| c.with_scheme(MODEL))
+            .expect("voters")
     }
 
     fn voter_index(&self, id: WorkerId) -> Option<usize> {
@@ -578,6 +571,10 @@ impl MoveModel {
                     ..
                 }) => w.ousted = true,
                 Output::Event(_) => {}
+                // A withdrawal changes only the answers a voter sends later
+                // for pre-votes it kept ([`HoldVoter::due`]), which this
+                // model does not send.
+                Output::Withdraw(..) => {}
             }
         }
         let c = &w.candidates[i].candidate;
@@ -775,14 +772,14 @@ impl MoveModel {
                 promised: Ballot::default(),
                 ..voter.moving().clone()
             });
-            let reply = answer(Mutant::None, &mut thawed, from, &request, false);
+            let reply = answer(Mutant::None, &mut thawed, from, 0, &request, false);
             voter.stored(thawed.durable());
             reply
         } else {
             let (moves, config) = (&voter.moving().moves, self.config());
             let at = config.instance();
             let proven = request.proves(from, at, pinned, moves, config.faults(), MODEL);
-            answer(Mutant::None, voter, from, &request, proven)
+            answer(Mutant::None, voter, from, 0, &request, proven)
         };
         if let HoldReply::Granted { token, holder, .. } = reply {
             w.lied |= *w.signed.entry((to, token)).or_insert(holder) != holder;
@@ -971,7 +968,11 @@ impl MoveModel {
             if w.candidates[0].candidate.holding().is_some() {
                 break;
             }
-            let out = w.candidates[0].candidate.tick();
+            // Its program wants the hold: it takes a heartbeat and goes on.
+            let c = &mut w.candidates[0].candidate;
+            c.set_wish(Wish::Hold);
+            let mut out = c.heartbeat();
+            out.extend(c.resume());
             self.outputs(w, 0, out);
             while let Some(e) = w.net.next().cloned() {
                 w.net.remove(&e);

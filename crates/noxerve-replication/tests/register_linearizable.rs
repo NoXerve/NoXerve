@@ -404,8 +404,7 @@ impl Sim {
             }
             Event::ToReplica { to, from, request } => {
                 let (replica, up) = &mut self.replicas[to as usize - 1];
-                if *up {
-                    let reply = replica.handle(from as u64, &[], request);
+                if *up && let Some(reply) = replica.handle(from as u64, &[], request) {
                     self.send(|| Event::ToClient {
                         to: from,
                         from: to,

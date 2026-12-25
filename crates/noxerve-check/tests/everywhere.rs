@@ -14,13 +14,13 @@ use stateright::{Checker, Model};
 
 /// The hash of the event log of seed 7 of the bus over the hold and the
 /// register.
-const BUS: &str = "feda1c359331b8b131b746678836edca6928c89c92d9f84d9b1b1f768a29b237";
+const BUS: &str = "b0c24a1c96847b577c30cffdade41ce235b88d27c76c22677cedd9ef222a5db6";
 
 /// The hash of the event log of seed 7 of the bus of calls.
-const CALLS: &str = "e71a899eb63975c807ab154f3e41eda03ccfec6a75945eb9c6a5f32ca972f2ee";
+const CALLS: &str = "4e0e3520498f39255daadd1315ea09866f411da119920c1457582df89a20ca1e";
 
 /// The distinct states of the votes model without faults.
-const VOTES: usize = 4_273;
+const VOTES: usize = 222;
 
 #[test]
 fn one_seed_gives_the_same_run_on_every_os() {

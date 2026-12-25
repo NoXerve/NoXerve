@@ -198,3 +198,195 @@ fn beyond_the_bound_a_worker_reports_that_anyone_may_admit_it() {
     );
     assert_eq!(out[..2], [Output::Drop(0), Output::Pause(0)]);
 }
+
+/// After a raise, an admission counts only once every request made before
+/// it has been answered or its link closed: another member may know a
+/// still later start, and its refusal raises the start again. A request
+/// that is late is waited for; its answer to the start before admits
+/// nothing.
+#[test]
+fn an_admission_after_a_raise_waits_for_the_requests_made_before() {
+    let raised = |at, count: u64| Input::Raised {
+        at: Some(at),
+        incarnation: count << 32,
+    };
+    let joined = |out: &[Output]| out.iter().any(|o| matches!(o, Output::Joined(_)));
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    assert_eq!(
+        step(&mut join, Input::Start),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    // Address 0 knows a later start; address 1 has not answered yet.
+    let out = step(&mut join, raised(0, 2));
+    assert!(out.contains(&Output::Ask(0)) && !out.contains(&Output::Drop(1)));
+    assert!(!joined(&step(&mut join, Input::Admitted(0))));
+    assert!(!joined(&step(&mut join, Input::Late(1))));
+    // Address 1 knew a still later start: the admission of the start
+    // before counts for nothing.
+    let out = step(&mut join, raised(1, 3));
+    assert!(out.contains(&Output::Ask(0)) && out.contains(&Output::Ask(1)));
+    assert!(joined(&step(&mut join, Input::Admitted(1))));
+
+    // An answer to the start before admits nothing; a closed link ends
+    // the wait.
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    step(&mut join, Input::Start);
+    step(&mut join, raised(0, 2));
+    let out = step(&mut join, Input::Admitted(1));
+    assert!(!joined(&out) && out.contains(&Output::Drop(1)));
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    step(&mut join, Input::Start);
+    step(&mut join, raised(0, 2));
+    step(&mut join, Input::Admitted(0));
+    let out = step(&mut join, Input::Unanswered(1, "the link closed".into()));
+    assert!(out.contains(&Output::Joined(0)));
+}
+
+/// An admission in hand, or a request whose answer it waits for, keeps
+/// the join going, however settled their addresses were: B admits while C,
+/// asked before a raise, has not answered, and A, which raised the start,
+/// went down. The join neither fails nor founds, its report says that it
+/// may still be admitted, and it joins through B once C answers.
+#[test]
+fn a_join_with_an_admission_in_hand_does_not_end_otherwise() {
+    let ended = |o: &Output| {
+        matches!(
+            o,
+            Output::Joined(_) | Output::Found | Output::Unreachable(_) | Output::Refused(_)
+        )
+    };
+    for founding in [Founding::Fail, Founding::Found] {
+        let (a, b, c) = (0, 1, 2);
+        let mut join = Join::new(config(1, founding), vec![a, b, c]);
+        let mut out = step(&mut join, Input::Asked(7));
+        out.extend(step(&mut join, Input::Start));
+        // Attempts that get no answer, up to the pause after the last.
+        let attempts = |join: &mut Join, at: usize, out: &mut Vec<Output>| {
+            out.extend(step(join, silent(at)));
+            for _ in 1..ATTEMPTS {
+                out.extend(step(join, Input::Paused(at)));
+                out.extend(step(join, silent(at)));
+            }
+        };
+        // B and C are down, and settled; C is asked again, and goes silent.
+        attempts(&mut join, b, &mut out);
+        attempts(&mut join, c, &mut out);
+        out.extend(step(&mut join, Input::Paused(c)));
+        // A knows a later start, and then goes down.
+        let raised = Input::Raised {
+            at: Some(a),
+            incarnation: 2 << 32,
+        };
+        out.extend(step(&mut join, raised));
+        attempts(&mut join, a, &mut out);
+        assert!(!out.iter().any(ended), "{founding:?}: {out:?}");
+        // B comes back, is asked as the later start, and admits it.
+        out.extend(step(&mut join, Input::Paused(b)));
+        assert_eq!(out.last(), Some(&Output::Ask(b)), "{founding:?}");
+        out.extend(step(&mut join, Input::Admitted(b)));
+        assert!(!out.iter().any(ended), "{founding:?}: {out:?}");
+        assert_eq!(join.report.on, None, "{founding:?}");
+        let out = step(&mut join, silent(c));
+        assert!(out.contains(&Output::Joined(b)), "{founding:?}: {out:?}");
+    }
+}
+
+/// A current request that is late is given up as an attempt without an
+/// answer: its link is closed, and the address is asked again after a
+/// pause.
+#[test]
+fn a_late_current_request_counts_as_an_attempt_without_an_answer() {
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    step(&mut join, Input::Start);
+    assert_eq!(
+        step(&mut join, Input::Late(0)),
+        [Output::Drop(0), Output::Pause(0)]
+    );
+    assert_eq!(join.addresses[0].failed, 1);
+    assert_eq!(join.addresses[0].why, "no answer");
+    // An answer on the link closed counts for nothing.
+    assert_eq!(step(&mut join, Input::Admitted(0)), []);
+    assert_eq!(step(&mut join, Input::Paused(0)), [Output::Ask(0)]);
+}
+
+#[test]
+fn a_worker_whose_admitter_is_gone_joins_again_and_goes_on_telling_those_that_asked() {
+    let mut join = Join::new(config(1, Founding::Wait), vec![0, 1]);
+    let me = |number, on| report(1, number, on);
+    step(&mut join, Input::Asked(7));
+    assert_eq!(
+        step(&mut join, Input::Start),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    assert_eq!(step(&mut join, Input::Admitted(1)), [Output::Joined(1)]);
+    // Admitted, and not in the group yet: nothing comes but its asks.
+    assert_eq!(step(&mut join, Input::Paused(0)), []);
+    assert_eq!(
+        step(&mut join, Input::Again(None)),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    // Both answer that they are joining: it says what it depends on, past
+    // what it said before.
+    let joining = |at, worker| Input::Joining {
+        at,
+        from: start(worker, 1),
+        reports: vec![report(worker, 1, Some(&[]))],
+    };
+    step(&mut join, joining(0, 2));
+    assert_eq!(
+        step(&mut join, joining(1, 3)),
+        [Output::Answer(
+            7,
+            vec![
+                me(2, Some(&[2, 3])),
+                report(2, 1, Some(&[])),
+                report(3, 1, Some(&[])),
+            ]
+        )]
+    );
+    // Admitted again: anyone may admit it, and once more its admitter
+    // may be gone.
+    assert_eq!(
+        step(&mut join, Input::Admitted(0)),
+        [Output::Joined(0), Output::Answer(7, vec![me(3, None)])]
+    );
+    assert_eq!(
+        step(&mut join, Input::Again(None)),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+}
+
+/// A worker that a member told that its admitter's start is gone joins
+/// again and keeps that start's address: no silence settles it, so it
+/// neither fails nor founds by it, and tells those that ask that anyone
+/// may still admit it. A refusal there settles it.
+#[test]
+fn a_worker_that_joins_again_on_a_members_word_keeps_its_admitters_address() {
+    let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
+    step(&mut join, Input::Asked(7));
+    step(&mut join, Input::Start);
+    assert_eq!(step(&mut join, Input::Admitted(0)), [Output::Joined(0)]);
+    assert_eq!(
+        step(&mut join, Input::Again(Some(0))),
+        [Output::Ask(0), Output::Ask(1)]
+    );
+    let ends = |o: &Output| matches!(o, Output::Refused(_) | Output::Unreachable(_));
+    for _ in 0..2 * ATTEMPTS {
+        for at in [0, 1] {
+            assert!(!step(&mut join, silent(at)).iter().any(ends));
+            assert!(!step(&mut join, Input::Paused(at)).iter().any(ends));
+        }
+    }
+    assert!(!join.is_settled(0) && join.is_settled(1));
+    assert_eq!(join.report.on, None, "anyone may still admit it");
+    assert_eq!(
+        step(
+            &mut join,
+            Input::Refused {
+                at: 0,
+                denied: false
+            }
+        ),
+        [Output::Pause(0), Output::Refused(0)]
+    );
+}

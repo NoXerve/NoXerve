@@ -18,6 +18,7 @@ disallowed-methods = [
     { path = "std::collections::hash_map::RandomState::new", reason = "OS randomness; draw by pedigree" },
     { path = "std::thread::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::block" },
     { path = "tokio::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::run for its result" },
+    { path = "tokio::runtime::Handle::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::run for its result" },
     { path = "tokio::task::spawn_blocking", reason = "run it on the driver's executor: Driver::block" },
 ]
 disallowed-types = [

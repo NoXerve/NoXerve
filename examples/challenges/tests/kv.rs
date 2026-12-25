@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use noxerve_example_challenges::cluster::{Cluster, eventually};
+use noxerve_example_challenges::cluster::{Cluster, eventually, say};
 use noxerve_example_challenges::history::{History, Op};
 use noxerve_example_challenges::kv::{self, Client};
 use noxerve_runtime::Worker;
@@ -259,7 +259,9 @@ async fn a_replica_restarted_without_data_does_not_bring_back_an_old_value() {
     c.net.heal();
     // Worker 2 loses its disk; worker 1 is slow, so 0 and 2 answer first.
     // A worker that starts without state learns every key's pin before
-    // its replicas answer: once it has, worker 1 slows down.
+    // its replicas answer, and it is slowed once that is done and its
+    // links are open: the read is about who answers first, not about
+    // catching up or opening links to a slow worker.
     c.crash(2).await;
     c.restart(2, false).await;
     c.until_views(&[0, 1, 2]).await;
@@ -267,6 +269,8 @@ async fn a_replica_restarted_without_data_does_not_bring_back_an_old_value() {
         !c.worker(2).is_catching_up()
     })
     .await;
+    c.net.until_linked(1, 0).await;
+    c.net.until_linked(1, 2).await;
     c.net.slow(1, Some(std::time::Duration::from_millis(500)));
     let call = history.now();
     let read = kv::get_local(c.worker(0), "k").await.unwrap();
@@ -286,15 +290,22 @@ async fn a_write_id_is_taken_once_across_workers_and_restarts() {
     let put = |c: &Cluster, i: usize, v: i64, write: &'static str| {
         let w = c.worker(i).clone();
         async move {
+            say(format_args!("{write} of {v} through worker {i}"));
             kv::Client { worker: &w }
                 .put("k", v, write)
                 .await
                 .unwrap_or_else(|f| panic!("{write} through {i}: {f}"));
+            say(format_args!("{write} through worker {i} returned"));
         }
     };
     let read = |c: &Cluster, i: usize| {
         let w = c.worker(i).clone();
-        async move { kv::Client { worker: &w }.get("k").await.unwrap() }
+        async move {
+            say(format_args!("a read through worker {i}"));
+            let v = kv::Client { worker: &w }.get("k").await.unwrap();
+            say(format_args!("the read through worker {i} returned {v:?}"));
+            v
+        }
     };
     put(&c, 0, 1, "write-1").await;
     put(&c, 1, 2, "write-2").await;

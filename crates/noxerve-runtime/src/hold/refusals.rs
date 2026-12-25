@@ -166,9 +166,29 @@ impl HoldRt {
         });
     }
 
-    /// A voter said it is pinned to `set`, a first set: use it, unless this
-    /// worker's own voter is pinned to another one, or refused it for good.
+    /// Voter `from` said that it is pinned to `set`, a first set, or to
+    /// none: use it, unless this worker's own voter is pinned to another
+    /// one, or refused it for good. A candidate that goes on with another
+    /// set goes on without that voter's vote.
     pub(super) fn adopt(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        set: Vec<WorkerId>,
+        asked: &[WorkerId],
+    ) {
+        self.take_named(mesh, st, from, set.clone(), asked);
+        if st.cand_voters != set
+            && let Some(c) = st.candidate_mut()
+        {
+            let out = c.abstains(from);
+            self.run(mesh, st, out);
+        }
+    }
+
+    /// What [`adopt`](Self::adopt) makes of the set `from` named.
+    fn take_named(
         &self,
         mesh: &Arc<Mesh>,
         st: &mut RtState,
@@ -228,7 +248,9 @@ impl HoldRt {
     }
 
     /// A candidate under way with a set no longer used gives its round up;
-    /// a new one with the set used now goes on from it.
+    /// a new one with the set used now goes on from it, and asks at once if
+    /// the old one was asking: no round of its own starts an attempt that
+    /// the member made once.
     pub(super) fn go_on(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
         if let Some(c) = st.candidate.as_ref()
             && (c.is_idle() || c.is_attempting())
@@ -237,9 +259,17 @@ impl HoldRt {
             st.candidate = None;
             st.attempting = false;
             self.refresh(mesh, st);
-            if let Some(c) = st.candidate_mut() {
-                c.continue_from(&earlier);
-            }
+            let out = match st.candidate_mut() {
+                Some(c) => {
+                    c.continue_from(&earlier);
+                    match earlier.is_attempting() {
+                        true => c.ask_now(),
+                        false => Vec::new(),
+                    }
+                }
+                None => Vec::new(),
+            };
+            self.run(mesh, st, out);
         }
     }
 

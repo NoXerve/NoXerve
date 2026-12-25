@@ -85,9 +85,12 @@ fn about(frame: &Frame) -> About {
     use Tells::{Caller, Part, Program};
     let (what, which, tells) = match frame {
         Frame::Hello(_) => ("this worker's hello".into(), vec![], Program),
-        Frame::Join(_) | Frame::Joining(_) | Frame::Admitted(_) | Frame::Refused(_) => {
-            ("a message of a join".into(), vec![], Program)
-        }
+        Frame::Join(_)
+        | Frame::Joining(_)
+        | Frame::Admitted(_)
+        | Frame::Refused(_)
+        | Frame::WatchStart(_)
+        | Frame::StartGone(_) => ("a message of a join".into(), vec![], Program),
         Frame::Membership(Message::Sync { .. }) => ("the list of members".into(), vec![], Program),
         Frame::Membership(m) => (
             format!("the membership message {}", m.kind()),
@@ -139,6 +142,7 @@ fn about(frame: &Frame) -> About {
         Frame::Hold(HoldFrame { name, message, .. }) => {
             let what = match message {
                 HoldMessage::Request { .. } => "a request for a vote",
+                HoldMessage::Withdraw { .. } => "a candidate's withdrawal",
                 HoldMessage::Reply { .. } | HoldMessage::Voters { .. } => "a voter's answer",
                 HoldMessage::Peer { .. } => "a candidate's message",
                 HoldMessage::Holder { .. } => "the holder's announcement",
@@ -165,7 +169,7 @@ fn about(frame: &Frame) -> About {
                 BlobMessage::Pin { .. } | BlobMessage::Unpin { .. } => "a request to keep a blob",
                 BlobMessage::Pinned { .. } | BlobMessage::Unpinned { .. } => "a replica's answer",
                 BlobMessage::Get { .. } => "a request for a blob",
-                BlobMessage::Item { .. } | BlobMessage::Missing(_) => "a piece of a blob",
+                BlobMessage::Item { .. } | BlobMessage::Missing { .. } => "a piece of a blob",
             };
             (format!("{what} of [state.{name}]"), vec![], Program)
         }
@@ -181,6 +185,8 @@ fn about(frame: &Frame) -> About {
         Frame::EffectWait(_) | Frame::EffectDone(_) => {
             ("a message about an effect".into(), vec![], Program)
         }
+        Frame::Echo(_) | Frame::Echoed(_) => ("an echo".into(), vec![], Program),
+        Frame::Drain(_) => ("a drain".into(), vec![], Program),
     };
     About { what, which, tells }
 }
@@ -358,10 +364,13 @@ impl Mesh {
     /// a task. A task calls `failed`, if given, when no link takes the
     /// frame: never the caller, which may hold a lock that it needs.
     fn send_to(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Option<Failed>) {
-        let pooled = self.pool.lock().expect("pool lock").get(&to).cloned();
-        let pooled = pooled.filter(|l| !l.is_closed());
+        let pooled = self.pool.lock().expect("pool lock").open(to);
         let refused = match pooled.map(|link| (link.post(&frame), link)) {
-            Some((Ok(()), _)) => return,
+            Some((Ok(()), _link)) => {
+                #[cfg(test)]
+                self.sent_hold(&frame, &_link);
+                return;
+            }
             Some((Err(why), link)) => Some((why, link)),
             None => None,
         };
@@ -388,18 +397,71 @@ impl Mesh {
             None => {
                 let link = self.member_link(to).await?;
                 match link.post(frame) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        #[cfg(test)]
+                        self.sent_hold(frame, &link);
+                        return Ok(());
+                    }
                     Err(why) => (why, link),
                 }
             }
         };
-        if why.kind != FailureKind::Unavailable {
-            return Err(why);
-        }
-        // The link closes: once it is gone, a new one is opened.
-        link.gone().await;
-        self.member_link(to).await?.post(frame)
+        let _took = follow(frame, why, link, || self.member_link(to)).await?;
+        #[cfg(test)]
+        self.sent_hold(frame, &_took);
+        Ok(())
     }
+
+    /// Notes that a hold frame went on `link` (tests only).
+    #[cfg(test)]
+    fn sent_hold(&self, frame: &Frame, link: &Link) {
+        if matches!(frame, Frame::Hold(_)) {
+            let seen = crate::mesh::HoldLinkSeen::Sent {
+                to: link.worker,
+                link: link.id,
+            };
+            self.hold_links.lock().expect("hold links lock").push(seen);
+        }
+    }
+}
+
+/// A link that takes frames, and that closes.
+trait Way {
+    fn post(&self, frame: &Frame) -> Result<(), Failure>;
+    fn gone(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl Way for Arc<Link> {
+    fn post(&self, frame: &Frame) -> Result<(), Failure> {
+        Link::post(self, frame)
+    }
+
+    fn gone(&self) -> impl Future<Output = ()> + Send {
+        Link::gone(self)
+    }
+}
+
+/// `link` refused `frame` for `why`. If it refused as it closes, the frame
+/// goes over the link that `next` gives once it is gone. That one may be
+/// closing too, as another link to the same worker that broke with it:
+/// each that refuses the frame as it closes is followed by the next, until
+/// one takes it, or `next` fails, as when no link opens. Returns the link
+/// that took it.
+async fn follow<W: Way, N: Future<Output = Result<W, Failure>>>(
+    frame: &Frame,
+    mut why: Failure,
+    mut link: W,
+    mut next: impl FnMut() -> N,
+) -> Result<W, Failure> {
+    while why.kind == FailureKind::Unavailable {
+        link.gone().await;
+        let to = next().await?;
+        match to.post(frame) {
+            Ok(()) => return Ok(to),
+            Err(refused) => (why, link) = (refused, to),
+        }
+    }
+    Err(why)
 }
 
 impl Link {
@@ -440,10 +502,9 @@ impl Link {
 
     /// Queues the frames of one large item on the bulk queue. They go out
     /// in order, one at a time, whenever no other frame waits, so that the
-    /// item does not hold up calls on the link. They are dropped, unsent,
-    /// if the first cannot go out by `start_by`. Fails if a frame is too
+    /// item does not hold up calls on the link. Fails if a frame is too
     /// large, the bulk queue is full or the link is closed.
-    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Deadline) -> Result<(), Failure> {
+    pub(crate) fn post_bulk(&self, frames: &[Frame]) -> Result<(), Failure> {
         let mut pieces = VecDeque::with_capacity(frames.len());
         let mut bytes = 0;
         for frame in frames {
@@ -465,16 +526,61 @@ impl Link {
                 "the link's bulk queue is full",
             ));
         }
-        self.bulk
-            .send(Bulk {
-                pieces,
-                start_by,
-                bytes,
-            })
-            .map_err(|_| {
-                self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
-                Failure::new(FailureKind::Unavailable, "the link closed")
-            })
+        self.bulk.send(Bulk { pieces }).map_err(|_| {
+            self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+            Failure::new(FailureKind::Unavailable, "the link closed")
+        })
+    }
+
+    /// Sends the request that `frame` makes of its id, and waits for its
+    /// answer. A link that drains takes no new request (protocol.md,
+    /// section 9.2).
+    pub(super) async fn request(
+        &self,
+        frame: impl FnOnce(u64) -> Frame,
+        presenting: Option<&Presenting>,
+        deadline: Deadline,
+    ) -> Answer {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("pending lock").insert(id, tx);
+        let posted = self.drain.unless_closing(|| {
+            if self.is_closed() {
+                return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
+            }
+            self.post_presenting(frame(id), presenting)
+        });
+        if let Err(f) = posted {
+            self.settle(id);
+            return Err(f);
+        }
+        let answer = self.driver.within(deadline, rx).await;
+        self.settle(id);
+        match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(Failure::new(
+                FailureKind::Unavailable,
+                format!(
+                    "the link to worker {} closed before it answered; whether the call ran is not known",
+                    self.worker
+                ),
+            )),
+            Err(_) => Err(Failure::new(
+                FailureKind::Timeout,
+                format!(
+                    "the deadline passed before worker {} answered; whether the call ran is not known",
+                    self.worker
+                ),
+            )),
+        }
+    }
+
+    /// Takes request `id` out of those that wait for an answer, if it is
+    /// there, and returns its waiter: the link's drain may end with it.
+    pub(super) fn settle(&self, id: u64) -> Option<oneshot::Sender<Answer>> {
+        let waiter = self.pending.lock().expect("pending lock").remove(&id);
+        self.drain.step();
+        waiter
     }
 
     /// Answers request `id`.
@@ -486,12 +592,97 @@ impl Link {
         if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
             let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
         }
+        self.drain.answered();
+    }
+}
+
+/// A request of the peer's that this worker owes an answer to. Dropped
+/// unanswered, as when the task that runs it panics, it answers with a
+/// failure: the peer is not left waiting, and the link's drain can end.
+pub(super) struct Owed {
+    link: Arc<Link>,
+    id: u64,
+    answered: bool,
+}
+
+impl Owed {
+    pub(super) fn new(link: &Arc<Link>, id: u64) -> Self {
+        Owed {
+            link: link.clone(),
+            id,
+            answered: false,
+        }
+    }
+
+    /// Answers the request.
+    pub(super) fn answer(mut self, answer: Answer) {
+        self.answered = true;
+        self.link.reply(self.id, answer);
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if !self.answered {
+            let why = "the call ended without an answer";
+            (self.link).reply(self.id, Err(Failure::new(FailureKind::Failed, why)));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link that takes frames or refuses them as it closes, and is gone.
+    struct Fake {
+        takes: bool,
+        took: Arc<AtomicUsize>,
+    }
+
+    impl Way for Fake {
+        fn post(&self, _: &Frame) -> Result<(), Failure> {
+            if !self.takes {
+                return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
+            }
+            self.took.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        async fn gone(&self) {}
+    }
+
+    /// Two links that broke at once both refuse a frame as they close: it
+    /// goes over a third. When no link opens, the request ends with that
+    /// failure.
+    #[tokio::test]
+    async fn a_frame_follows_the_links_that_close_until_one_takes_it() {
+        let frame = Frame::Release(crate::wire::Release {
+            export: 1,
+            count: 1,
+        });
+        let closing = || Failure::new(FailureKind::Unavailable, "the link closed");
+        let took = Arc::new(AtomicUsize::new(0));
+        let fake = |takes| Fake {
+            takes,
+            took: took.clone(),
+        };
+        let mut links = VecDeque::from([fake(false), fake(true)]);
+        let next = || std::future::ready(links.pop_front().ok_or_else(closing));
+        let sent = follow(&frame, closing(), fake(false), next).await;
+        assert_eq!(sent.map(|_| ()).map_err(|f| f.message), Ok(()));
+        assert_eq!(took.load(Ordering::Relaxed), 1);
+
+        let none = || Failure::new(FailureKind::Timeout, "no link opened");
+        let mut links = VecDeque::from([fake(false)]);
+        let next = || std::future::ready(links.pop_front().ok_or_else(none));
+        let sent = follow(&frame, closing(), fake(false), next).await;
+        assert_eq!(
+            sent.map(|_| ()).map_err(|f| f.message),
+            Err("no link opened".to_string())
+        );
+        assert_eq!(took.load(Ordering::Relaxed), 1);
+    }
     use crate::wire::{
         MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterRecord, RegisterReply,
         RegisterRequest, RegisterSeal, RegisterTag,
@@ -623,6 +814,7 @@ mod tests {
                 lineage: lineage.clone(),
                 adopted: true,
                 promised: TAG,
+                finished: TAG,
             }),
             reply(RegisterAnswer::Promise {
                 tag: TAG,

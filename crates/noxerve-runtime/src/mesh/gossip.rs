@@ -20,30 +20,25 @@ impl Mesh {
             }
             (None, Some(id), None) => {
                 let mesh = self.clone();
-                let written = self.leaving.farewell();
+                let farewell = self.leaving.farewell();
                 self.driver.spawn(async move {
+                    let _farewell = farewell;
                     if let Ok(link) = mesh.member_link(id).await {
-                        let _ = link.post_then(&frame, written);
+                        let _ = link.post(&frame);
                     }
                 });
             }
             (None, None, None) => {}
             (Some(addr), to, _) => {
-                let pooled = to.and_then(|id| {
-                    self.pool
-                        .lock()
-                        .expect("pool lock")
-                        .get(&id)
-                        .filter(|l| !l.is_closed())
-                        .cloned()
-                });
+                let pooled = to.and_then(|id| self.pool.lock().expect("pool lock").open(id));
                 if let Some(link) = pooled {
                     let _ = link.post(&frame);
                     return;
                 }
                 let mesh = self.clone();
-                let written = self.leaving.farewell();
+                let farewell = self.leaving.farewell();
                 self.driver.spawn(async move {
+                    let _farewell = farewell;
                     match mesh.dial(&addr).await {
                         // A join request to a worker of another group, as
                         // its hello says, would not be answered.
@@ -51,7 +46,7 @@ impl Mesh {
                             mesh.step_view(view::Input::Unreachable(addr));
                         }
                         Ok(link) if to.is_none_or(|id| id == link.worker) => {
-                            let _ = link.post_then(&frame, written);
+                            let _ = link.post(&frame);
                         }
                         Ok(_) => {}
                         // A join request that could not go out: the join

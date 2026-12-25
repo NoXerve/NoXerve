@@ -1,0 +1,26 @@
+error[E0277]: a `once` function with an effect key runs only through its effect record, never in place on the calling worker
+  --> tests/ui/keyed/on_all_keyed.rs:23:52
+   |
+23 |         let charged: Sum<u64> = self.charge(order).on_all().all().await?;
+   |                                                    ^^^^^^ a keyed `once` function
+   |
+   = help: the trait `RunsHere` is not implemented for `Keyed`
+   = note: `on_all` runs this worker's own share in place, which would write no effect record and could run the function twice for one key; call it with `.by_key(..)`, or without a route, so that it runs through its record
+help: the following other types implement trait `RunsHere`
+  --> src/law.rs
+   |
+   | impl RunsHere for ReadOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `ReadOnly`
+   | impl RunsHere for Idempotent {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Idempotent`
+   | impl RunsHere for Once {}
+   | ^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Once`
+note: required by a bound in `noxerve::calls::Call::<'call, L, R>::on_all`
+  --> src/calls.rs
+   |
+   | impl<'call, L: Law, R: 'call> Call<'call, L, R> {
+...
+   |     pub fn on_all(self) -> AllWorkers<'call, R>
+   |     where
+   |         L: RunsHere,
+   |            ^^^^^^^^ required by this bound in `Call::<'call, L, R>::on_all`

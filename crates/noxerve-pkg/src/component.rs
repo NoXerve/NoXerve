@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use noxerve_version::ApiLevel;
+
 use crate::{Error, Manifest, Mode};
 
 /// The interface namespace every node provides.
@@ -32,12 +34,46 @@ pub const USER_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "hold", 
 /// granted it kernel mode.
 pub const KERNEL_IMPORTS: [&str; 2] = ["dynamic", "manage"];
 
+/// The custom section in which a service's code declares the laws of its
+/// functions, as lines of a `[laws]` table. The SDK's
+/// `#[noxerve::service]` writes it; packing reads it into the package's
+/// manifest.
+pub const LAWS_SECTION: &str = "noxerve:laws";
+
+/// The `[laws]` lines the component's code declares, from every
+/// [`LAWS_SECTION`] custom section of its core modules, in order. `None`
+/// when its code declares no law.
+pub fn declared_laws(wasm: &[u8]) -> Result<Option<String>, Error> {
+    let mut laws: Option<String> = None;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(|e| Error::Component(e.to_string()))?;
+        if let wasmparser::Payload::CustomSection(section) = payload
+            && section.name() == LAWS_SECTION
+        {
+            let text = std::str::from_utf8(section.data()).map_err(|_| {
+                Error::Component(format!("the {LAWS_SECTION} custom section is not UTF-8"))
+            })?;
+            laws.get_or_insert_with(String::new).push_str(text);
+        }
+    }
+    Ok(laws)
+}
+
 /// The interface's name inside `noxerve:platform`, without the version:
 /// `noxerve:platform/dynamic@0.1.0` gives `dynamic`. `None` outside the
 /// platform.
 pub fn platform_interface(name: &str) -> Option<&str> {
     let rest = name.strip_prefix(PLATFORM)?;
     Some(rest.split_once('@').map_or(rest, |(n, _)| n))
+}
+
+/// The API level that `name`, an interface of the platform with its
+/// version, belongs to: `noxerve:platform/log@0.1.0` gives level 1.
+/// `None` outside the platform or without a version, `Some(None)` for a
+/// version of the platform that is no level.
+pub fn platform_level(name: &str) -> Option<Option<ApiLevel>> {
+    let (_, version) = name.strip_prefix(PLATFORM)?.split_once('@')?;
+    Some(ApiLevel::of_platform_version(version))
 }
 
 /// Whether `name` (`namespace:package/interface@version`) is a kernel
@@ -125,6 +161,8 @@ impl Interfaces {
     /// * Every exported function has a law in `[laws]`, every law names an
     ///   exported function, and an effect key names one of its parameters.
     /// * Every `[access]` entry but `*` names an exported function.
+    /// * Every platform interface it imports or exports is of an API level
+    ///   no higher than `[service] min-level`.
     /// * Platform imports are those of the user world, and the kernel
     ///   interfaces only with `[service] mode = "kernel"`; the platform
     ///   exports are `lifecycle` and `callables`, and `holds` exactly when
@@ -147,6 +185,18 @@ impl Interfaces {
                 problems.push(format!(
                     "imports `{i}`, which the platform's worlds do not offer"
                 ));
+            }
+        }
+        let min = manifest.service.min_level;
+        for name in self.imports.iter().chain(&self.exports) {
+            match platform_level(name) {
+                Some(None) => problems.push(format!(
+                    "uses `{name}`, a version of the platform that is no API level"
+                )),
+                Some(Some(level)) if level > min => problems.push(format!(
+                    "uses `{name}`, which needs API level {level}; [service] min-level is {min}"
+                )),
+                _ => {}
             }
         }
         let assigned: Vec<&String> = manifest

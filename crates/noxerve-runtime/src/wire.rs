@@ -6,12 +6,13 @@
 //! specification with versioning and size limits will replace it.
 //!
 //! Every frame is one CBOR data item: a [`Frame`], in serde's externally
-//! tagged form (`{"call": {...}}`). Each side sends [`Hello`] first. The
+//! tagged form (`{"call": {...}}`). The side that opened the connection
+//! sends [`Hello`] first, the other its own once it has admitted that one. The
 //! kinds of frame share one connection:
 //!
 //! | Frame | Purpose |
 //! |---|---|
-//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential and detail |
+//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential, proof and detail |
 //! | [`Frame::Join`] | a newcomer asks the member it contacted to let it into the group |
 //! | [`Frame::Joining`] | the answer of a worker that is joining itself: wait on this link; what it and the workers it waits for depend on |
 //! | [`Frame::Admitted`] | the member's yes to a [`Frame::Join`]: what the newcomer needs to start |
@@ -47,22 +48,37 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+mod hello;
+mod invoke;
+mod join;
+mod pins;
+mod record;
+mod relay;
+
+pub use hello::{Asks, Hello};
 pub use invoke::{Invoke, Target};
+pub use join::{
+    Admitted, Join, Joining, MAX_JOIN_ADDRESSES, MAX_REPORTS, Report, Start, StartGone, WatchStart,
+};
 pub use pins::{KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage};
 pub use record::{RegisterRecord, RegisterSeal};
 pub use relay::{
     RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
 };
 
-mod invoke;
-mod pins;
-mod record;
-mod relay;
-
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
-/// versions refuse each other before any other frame: raise it with every
-/// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 8;
+/// versions refuse each other before any other frame. The number is
+/// [`ProtocolVersion::CURRENT`](noxerve_version::ProtocolVersion::CURRENT),
+/// beside the other version numbers of NoXerve: raise it there, once per
+/// release, with every change of a frame's fields, or of what an answer
+/// lets its receiver do.
+pub const VERSION: u32 = noxerve_version::ProtocolVersion::CURRENT.get();
+
+/// Whether this runtime speaks envelope version `version`: today its own
+/// only ([`ProtocolRange::SPOKEN`](noxerve_version::ProtocolRange::SPOKEN)).
+pub fn speaks(version: u32) -> bool {
+    noxerve_version::ProtocolRange::SPOKEN.contains(noxerve_version::ProtocolVersion::new(version))
+}
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -96,6 +112,10 @@ pub enum Frame {
     /// The receiver refused the sender's hello or join. The sender closes
     /// the link after it.
     Refused(Refused),
+    /// A worker in limbo asks a member to say when a start leaves its view.
+    WatchStart(WatchStart),
+    /// The answer to a [`WatchStart`]: that start left the sender's view.
+    StartGone(StartGone),
     /// A membership message, accepted only between workers of the same
     /// service and package.
     Membership(noxerve_membership::Message),
@@ -140,118 +160,26 @@ pub enum Frame {
     EffectWait(EffectWait),
     /// No attempt runs under the claim on the sender any more.
     EffectDone(EffectDone),
+    /// Asks the receiver to send `echoed` back on the same link: proof
+    /// that the link carries frames both ways (protocol.md, section 9.2).
+    Echo(Echo),
+    /// The answer to an [`Echo`], with its id.
+    Echoed(Echo),
+    /// The sender opens no request on this link any more, and closes it
+    /// once every request on it is answered (protocol.md, section 9.2).
+    Drain(Drain),
 }
 
-/// Who the sender is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Hello {
-    /// The envelope version, [`VERSION`].
-    pub version: u32,
-    /// The service the sending worker runs; `None` for a client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
-    /// The digest of the sending worker's package (hex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
-    /// The sending worker's listen address, its member address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listen: Option<String>,
-    /// The sending worker's incarnation: names this start of its process
-    /// (protocol.md, section 2.5). Absent for a client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incarnation: Option<u64>,
-    /// What the sender presents for admission, such as a token. Its meaning
-    /// is up to the programs on both sides; the protocol only carries it.
-    /// Links are encrypted and authenticated, so it travels to the peer
-    /// that proved its peer ID and to no one else.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "plain_bytes")]
-    pub credential: Vec<u8>,
-    /// Facts about the sender for people and programs, such as a name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub detail: BTreeMap<String, String>,
-}
+/// A drain of a link; it carries nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drain {}
 
-/// A newcomer's request to join the receiver's group. The receiver has
-/// already admitted the newcomer's [`Hello`]; it answers with
-/// [`Frame::Admitted`] or [`Frame::Refused`], or first with
-/// [`Frame::Joining`] if it is joining a group itself.
+/// An echo between two workers, and its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct Join {
-    /// Matches the answer.
+pub struct Echo {
+    /// Chosen by the side that asks; the answer carries it back.
     pub id: u64,
-}
-
-/// The most addresses a worker may join through, and so the most starts a
-/// [`Report`] names (protocol.md, section 9.7).
-pub const MAX_JOIN_ADDRESSES: usize = 64;
-
-/// The most reports a [`Joining`] frame carries, and the most a newcomer
-/// keeps from one link (protocol.md, section 9.7).
-pub const MAX_REPORTS: usize = 256;
-
-/// One start of a worker: its id and the incarnation of that start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Start {
-    /// The worker.
-    pub worker: WorkerId,
-    /// Its incarnation.
-    pub incarnation: u64,
-}
-
-/// What one start of a worker that is joining says of its join: which
-/// starts it waits for. Of two reports of one start, the one with the
-/// larger number holds.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Report {
-    /// The start the report is of.
-    pub of: Start,
-    /// Grows with every change of the report.
-    pub number: u64,
-    /// Whether it starts a group when no admission can reach it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub founds: bool,
-    /// The starts that can still admit it, all of them joining themselves;
-    /// `None` while anyone else can.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on: Option<Vec<Start>>,
-}
-
-/// The answer to a [`Join`] of a worker that is joining itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Joining {
-    /// The request's id.
-    pub id: u64,
-    /// The sender's own report and those of the starts it depends on, as
-    /// far as they changed since it last sent them on this link.
-    pub reports: Vec<Report>,
-}
-
-/// What a newcomer needs to start: the answer to a [`Join`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Admitted {
-    /// The request's id.
-    pub id: u64,
-    /// The newcomer's worker id, as the group knows it.
-    pub worker: WorkerId,
-    /// The epoch of the member's view.
-    pub epoch: u64,
-    /// The workers in the member's view.
-    pub members: Vec<WorkerId>,
-    /// The group's placement seed, from which every member derives the
-    /// same placement salt.
-    #[serde(with = "plain_bytes")]
-    pub seed: Vec<u8>,
-    /// If the member has heard of the newcomer's worker id before this
-    /// start, the newest start it knows of; 0 if it knows none. A newcomer
-    /// without state then lost what it had.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub earlier: Option<noxerve_replication::Incarnation>,
 }
 
 /// A refusal, and why.
@@ -895,6 +823,14 @@ pub enum RegisterRequest {
         /// The set the new one grew from, sorted.
         from: Vec<WorkerId>,
     },
+    /// "The round of `ballot` is over": a notice, not answered, that the
+    /// replica keeps in memory only.
+    Finished {
+        /// The request of the operation that ran the round.
+        id: RegisterId,
+        /// The round's ballot.
+        ballot: RegisterTag,
+    },
 }
 
 /// What a register replica answers.
@@ -917,6 +853,9 @@ pub enum RegisterAnswer {
         /// The largest ballot it promised; absent means none.
         #[serde(default, skip_serializing_if = "is_zero_tag")]
         promised: RegisterTag,
+        /// The largest ballot it was told is over; absent means none.
+        #[serde(default, skip_serializing_if = "is_zero_tag")]
+        finished: RegisterTag,
     },
     /// All that the replica holds of the key: the answer to a recovery.
     Record {
@@ -1066,6 +1005,13 @@ pub enum HoldMessage {
         /// not pinned yet that does not place the request's set.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         placed: Vec<WorkerId>,
+    },
+    /// From a candidate to a voter: its pre-votes of this round and older
+    /// ones wait no more, and a yes to one names it no more
+    /// (protocol.md, section 7.5).
+    Withdraw {
+        /// The round it withdraws as of.
+        round: HoldRound,
     },
     /// Between candidates.
     Peer {
@@ -1421,6 +1367,10 @@ pub enum HoldRequest {
         round: HoldRound,
         /// The candidate's state version.
         version: u64,
+        /// The candidate only asks for the voter's key: the pre-vote waits
+        /// nowhere. Absent when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        probe: bool,
     },
     /// "Grant me the hold under this token."
     Grant {
@@ -1455,6 +1405,10 @@ pub enum HoldRequest {
         successor: Option<HoldHolder>,
         /// The holder's state version.
         version: u64,
+        /// The sender makes way and waits for the hold still: the voter
+        /// names it. Left out when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        waits: bool,
     },
 }
 
@@ -1528,6 +1482,18 @@ pub enum HoldRefusal {
     Stale,
     /// The token is no longer the voter's newest, or is another member's.
     Superseded,
+    /// The voter sees no path from the successor of a handover: it took
+    /// the release and votes for no successor.
+    NoPath,
+    /// The voter named a better-ranked member, and grants only that one
+    /// while it names it.
+    Named {
+        /// The member named.
+        holder: WorkerId,
+    },
+    /// The voter takes the asker's lifetime for over, by membership's
+    /// verdict on it.
+    Dead,
     /// The voter promised a move of its voter set: it grants, confirms
     /// and releases nothing for this set any more.
     Moving,
@@ -1572,6 +1538,14 @@ pub enum HoldPeer {
         /// It answers the receiver's `back`.
         #[serde(default, skip_serializing_if = "is_false")]
         back: bool,
+    },
+    /// "My release of `token` found no way to `voter`, which keeps it for
+    /// me": to a member that claimed the sender's hold.
+    Unreleased {
+        /// The epoch released.
+        token: HoldToken,
+        /// The voter that no way took the release to.
+        voter: u64,
     },
 }
 
@@ -1675,13 +1649,14 @@ pub enum BlobMessage {
     },
     /// "Send me the item stored under this hash": a manifest under its
     /// blob id, or a chunk under its own hash. Answered with
-    /// [`BlobMessage::Item`] pieces or [`BlobMessage::Missing`].
+    /// [`BlobMessage::Item`] pieces or [`BlobMessage::Missing`], which
+    /// carry `request` back.
     Get {
         /// The hash.
         #[serde(with = "plain_bytes")]
         hash: Vec<u8>,
-        /// How long the asker waits for the first piece, in milliseconds.
-        deadline_ms: u64,
+        /// The asker's number for the request, at least 1.
+        request: u64,
     },
     /// One piece of an item: bytes `offset .. offset + data.len()` of the
     /// `size` bytes stored under `hash`.
@@ -1689,6 +1664,8 @@ pub enum BlobMessage {
         /// The hash.
         #[serde(with = "plain_bytes")]
         hash: Vec<u8>,
+        /// The number of the `get` it answers.
+        request: u64,
         /// Where the piece starts.
         offset: u64,
         /// The whole item's size.
@@ -1697,8 +1674,18 @@ pub enum BlobMessage {
         #[serde(with = "plain_bytes")]
         data: Vec<u8>,
     },
-    /// "I do not have this item, or cannot send it now."
-    Missing(#[serde(with = "plain_bytes")] Vec<u8>),
+    /// "I do not have this item, or cannot send it now; these members may
+    /// have it": the sources and pinners of the blobs that use it on the
+    /// answering worker.
+    Missing {
+        /// The hash.
+        #[serde(with = "plain_bytes")]
+        hash: Vec<u8>,
+        /// The number of the `get` it answers; 0 if it answers a `pin`.
+        request: u64,
+        /// Where the item may still be found.
+        sources: Vec<WorkerId>,
+    },
 }
 
 /// A local client's request about the hold `name`, which the receiving
@@ -1732,11 +1719,9 @@ pub enum LocalHoldOp {
     Confirm,
     /// "I have stopped acting; release it."
     Release,
-    /// "I have stopped acting; hand it over to worker `to`."
-    Handover {
-        /// The worker of the same service that takes the hold.
-        to: WorkerId,
-    },
+    /// "I have stopped acting; hand it over to the worker the runtime
+    /// library places next for it, or release it if none is known."
+    Handover,
     /// "Who holds it?"
     Holder,
     /// "Send me its news on this connection."
@@ -1769,6 +1754,9 @@ pub enum LocalHoldAnswer {
     },
     /// The client does not have the hold.
     NotHeld,
+    /// The voters name a worker ranked before this one, which wants the
+    /// hold: this worker's one attempt for a `try` is over.
+    GivesWay,
     /// The voters refused the attempt; the most telling reason.
     Refused(HoldRefusal),
     /// Done.
@@ -1916,6 +1904,9 @@ impl Failure {
 
 /// Encodes a frame.
 pub fn encode(frame: &Frame) -> Result<Bytes, Failure> {
+    // Where the depth check reads the stack of a hot path.
+    #[cfg(test)]
+    crate::depth::encoded();
     let mut out = Vec::new();
     ciborium::into_writer(frame, &mut out)
         .map_err(|e| Failure::new(FailureKind::Invalid, format!("cannot encode: {e}")))?;
@@ -1972,6 +1963,10 @@ pub(crate) const META_PEER: &str = "peer";
 /// a worker, at most three, by worker id in decimal, separated by spaces:
 /// the relays others try first when they cannot link to it.
 pub(crate) const META_VIA: &str = "via";
+/// The membership metadata key a worker sets to `1` when it dialled every
+/// direct link it holds: it accepted none, so only the members it dialled,
+/// which its `via` lists as many as fit, can reach it.
+pub(crate) const META_VIA_DIALLED: &str = "via-dialled";
 
 /// A metadata map for membership: the service, the package digest, the
 /// other addresses and the detail.
@@ -2075,839 +2070,4 @@ pub(crate) mod opt_bytes {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn round_trip(frame: Frame) {
-        assert_eq!(decode(&encode(&frame).unwrap()).unwrap(), frame);
-    }
-
-    /// A refusal reason this version does not know reads as `unknown`.
-    #[test]
-    fn unknown_refusal_reasons_read_as_unknown() {
-        let mut bytes = Vec::new();
-        ciborium::into_writer(
-            &BTreeMap::from([(
-                "refused",
-                BTreeMap::from([
-                    ("id", ciborium::Value::Integer(4.into())),
-                    ("reason", ciborium::Value::Text("collision".into())),
-                    ("message", ciborium::Value::Text("old".into())),
-                ]),
-            )]),
-            &mut bytes,
-        )
-        .unwrap();
-        let Frame::Refused(refused) = decode(&bytes).unwrap() else {
-            panic!("not a refusal");
-        };
-        assert_eq!(refused.reason, RefusedReason::Unknown);
-        assert_eq!(refused.id, 4);
-    }
-
-    #[test]
-    fn frames_round_trip() {
-        round_trip(Frame::Hello(Hello {
-            version: VERSION,
-            service: Some("org.example.a".into()),
-            digest: Some("ab".into()),
-            listen: Some("quic://127.0.0.1:1".into()),
-            incarnation: Some(3),
-            credential: b"secret".to_vec(),
-            detail: [("name".to_string(), "a".to_string())].into(),
-        }));
-        round_trip(Frame::Hello(Hello {
-            version: VERSION,
-            service: None,
-            digest: None,
-            listen: None,
-            incarnation: None,
-            credential: vec![],
-            detail: BTreeMap::new(),
-        }));
-        round_trip(Frame::Join(Join { id: 1 }));
-        let start = |worker| Start {
-            worker,
-            incarnation: 2,
-        };
-        round_trip(Frame::Joining(Joining {
-            id: 1,
-            reports: vec![
-                Report {
-                    of: start(1),
-                    number: 3,
-                    founds: true,
-                    on: Some(vec![start(4)]),
-                },
-                Report {
-                    of: start(4),
-                    number: 1,
-                    founds: false,
-                    on: None,
-                },
-            ],
-        }));
-        round_trip(Frame::Admitted(Admitted {
-            id: 1,
-            worker: 7,
-            epoch: 3,
-            members: vec![1, 7],
-            seed: b"lab".to_vec(),
-            earlier: Some(6),
-        }));
-        round_trip(Frame::Refused(Refused {
-            id: 0,
-            reason: RefusedReason::NotAnnounced,
-            message: "not in a group".into(),
-            incarnation: None,
-        }));
-        round_trip(Frame::Refused(Refused {
-            id: 0,
-            reason: RefusedReason::Superseded,
-            message: "start 9 is known".into(),
-            incarnation: Some(9),
-        }));
-        round_trip(Frame::Call(Call {
-            id: 3,
-            function: "greet.echo".into(),
-            args: vec![
-                Value::Text("hi".into()),
-                Value::Callable(noxerve_datatype::CallableIndex(0)),
-            ],
-            callables: vec![Desc::Returned { export: 4 }],
-            key: Some(b"k".to_vec()),
-            deadline_ms: 10_000,
-            idempotent: true,
-            any: true,
-            credential: Some(b"token".to_vec()),
-            credential_ref: Some(2),
-            caller_peer: Some(vec![7; 32]),
-            request: Some(vec![5; 16]),
-            root: Some(Root {
-                worker: 7,
-                incarnation: 2,
-                number: 40,
-            }),
-            mark: Some(38),
-        }));
-        round_trip(Frame::Call(Call {
-            id: 4,
-            function: "greet.echo".into(),
-            args: vec![],
-            callables: vec![],
-            key: None,
-            deadline_ms: 10,
-            idempotent: false,
-            any: false,
-            credential: None,
-            credential_ref: Some(2),
-            caller_peer: None,
-            request: None,
-            root: None,
-            mark: None,
-        }));
-        round_trip(Frame::Reply(Reply {
-            id: 3,
-            result: Ok(Returned {
-                value: Value::Callable(noxerve_datatype::CallableIndex(0)),
-                callables: vec![Desc::Lent {
-                    export: 1,
-                    owner: 9,
-                    local_id: 2,
-                }],
-            }),
-        }));
-        round_trip(Frame::Reply(Reply {
-            id: 4,
-            result: Err(Failure::new(FailureKind::Timeout, "late")),
-        }));
-        round_trip(Frame::Invoke(Invoke {
-            id: 5,
-            target: Target::Named(7),
-            args: Value::Null,
-            callables: vec![Desc::Named {
-                owner: 1,
-                local_id: 2,
-            }],
-            deadline_ms: 1,
-            request: Some(vec![7; 16]),
-            root: Some(Root {
-                worker: 1,
-                incarnation: 2,
-                number: 3,
-            }),
-            mark: Some(3),
-        }));
-        round_trip(Frame::Release(Release {
-            export: 1,
-            count: 2,
-        }));
-        round_trip(Frame::State(StateFrame {
-            name: "visitors".into(),
-            message: StateMessage::MapRepair {
-                delta: vec![MapEntry {
-                    key: b"ada".to_vec(),
-                    counter: 1,
-                    writer: 3,
-                    incarnation: 2,
-                    value: None,
-                }],
-                digest: vec![0; 16],
-            },
-        }));
-        for message in [
-            StateMessage::MapHandOver { id: 3 },
-            StateMessage::MapHeld {
-                id: 3,
-                digest: vec![0; 16],
-            },
-            StateMessage::MapLeaving { id: 3 },
-        ] {
-            round_trip(Frame::State(StateFrame {
-                name: "visitors".into(),
-                message,
-            }));
-        }
-        round_trip(Frame::State(StateFrame {
-            name: "visitors".into(),
-            message: StateMessage::WatchOpen {
-                id: 4,
-                prefix: b"room/".to_vec(),
-                digest: vec![0; 16],
-            },
-        }));
-        round_trip(Frame::State(StateFrame {
-            name: "visitors".into(),
-            message: StateMessage::WatchBatch {
-                id: 4,
-                entries: vec![MapEntry {
-                    key: b"room/1".to_vec(),
-                    counter: 1,
-                    writer: 3,
-                    incarnation: 2,
-                    value: Some(vec![1]),
-                }],
-                synced: true,
-            },
-        }));
-        round_trip(Frame::State(StateFrame {
-            name: "visitors".into(),
-            message: StateMessage::WatchClose { id: 4 },
-        }));
-        round_trip(Frame::State(StateFrame {
-            name: "config".into(),
-            message: StateMessage::RegisterRequest {
-                key: vec![],
-                set: vec![1, 2, 3],
-                request: RegisterRequest::Store {
-                    id: RegisterId {
-                        incarnation: 0x5eed,
-                        op: 1,
-                        attempt: 0,
-                    },
-                    epoch: 2,
-                    tag: RegisterTag {
-                        epoch: 2,
-                        sequence: 1,
-                        writer: 3,
-                        incarnation: 0x5eed,
-                        op: 1,
-                    },
-                    value: Some(vec![1, 2]),
-                    lineage: vec![RegisterTag {
-                        epoch: 2,
-                        sequence: 1,
-                        writer: 3,
-                        incarnation: 0x5eed,
-                        op: 1,
-                    }],
-                },
-            },
-        }));
-        round_trip(Frame::State(StateFrame {
-            name: "config".into(),
-            message: StateMessage::RegisterReply {
-                key: vec![],
-                reply: RegisterReply {
-                    id: RegisterId {
-                        incarnation: 0x5eed,
-                        op: 1,
-                        attempt: 0,
-                    },
-                    incarnation: 4,
-                    recovered: vec![Recovered {
-                        worker: 2,
-                        incarnation: 9,
-                    }],
-                    from: vec![1],
-                    answer: RegisterAnswer::Pinned { set: vec![1, 2, 3] },
-                },
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::Request {
-                voters: vec![1, 2, 3],
-                request: HoldRequest::Release {
-                    round: HoldRound {
-                        incarnation: 7,
-                        seq: 2,
-                    },
-                    token: HoldToken {
-                        epoch: 1,
-                        sequence: 4,
-                    },
-                    successor: Some(HoldHolder {
-                        worker: 2,
-                        incarnation: 9,
-                    }),
-                    version: 4,
-                },
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::Request {
-                voters: vec![1, 2, 3],
-                request: HoldRequest::Confirm {
-                    round: HoldRound {
-                        incarnation: 7,
-                        seq: 4,
-                    },
-                    token: HoldToken {
-                        epoch: 5,
-                        sequence: 0,
-                    },
-                    version: 3,
-                    certificate: Some(certificate()),
-                },
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::Holder {
-                token: HoldToken {
-                    epoch: 5,
-                    sequence: 0,
-                },
-                holding: true,
-                certificate: Some(certificate()),
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::Reply {
-                reply: HoldReply::Refused {
-                    round: HoldRound {
-                        incarnation: 7,
-                        seq: 3,
-                    },
-                    refusal: HoldRefusal::Held { holder: 3 },
-                    highest: HoldToken::default(),
-                },
-                seal: seal(1),
-                recovered: Vec::new(),
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: Some(b"order-7".to_vec()),
-            message: HoldMessage::Reply {
-                reply: HoldReply::Granted {
-                    round: HoldRound {
-                        incarnation: 7,
-                        seq: 4,
-                    },
-                    token: HoldToken {
-                        epoch: 5,
-                        sequence: 0,
-                    },
-                    holder: HoldHolder {
-                        worker: 2,
-                        incarnation: 9,
-                    },
-                },
-                seal: seal(2),
-                recovered: vec![HoldRecovery {
-                    worker: 4,
-                    incarnation: 2,
-                }],
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::Proof(HoldProof {
-                first: HoldVote {
-                    token: HoldToken {
-                        epoch: 5,
-                        sequence: 0,
-                    },
-                    holder: HoldHolder {
-                        worker: 2,
-                        incarnation: 9,
-                    },
-                    seal: seal(3),
-                },
-                second: HoldVote {
-                    token: HoldToken {
-                        epoch: 5,
-                        sequence: 0,
-                    },
-                    holder: HoldHolder {
-                        worker: 4,
-                        incarnation: 1,
-                    },
-                    seal: seal(3),
-                },
-            }),
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::Peer {
-                voters: vec![1, 2, 3],
-                from: vec![1],
-                message: HoldPeer::TakeOver {
-                    token: HoldToken {
-                        epoch: 5,
-                        sequence: 0,
-                    },
-                    certificate: Some(certificate()),
-                    version: 6,
-                    back: true,
-                },
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::Peer {
-                voters: vec![1, 2, 3],
-                from: vec![1],
-                message: HoldPeer::Back {
-                    rank: 0,
-                    version: 0,
-                    incarnation: 4,
-                    token: HoldToken::default(),
-                    claims: true,
-                },
-            },
-        }));
-        round_trip(Frame::LocalHold(LocalHold {
-            id: 1,
-            name: "leader".into(),
-            op: LocalHoldOp::Acquire,
-        }));
-        round_trip(Frame::LocalHold(LocalHold {
-            id: 6,
-            name: "leader".into(),
-            op: LocalHoldOp::Confirm,
-        }));
-        round_trip(Frame::LocalHold(LocalHold {
-            id: 2,
-            name: "leader".into(),
-            op: LocalHoldOp::Handover { to: 7 },
-        }));
-        round_trip(Frame::LocalHoldReply(LocalHoldReply {
-            id: 1,
-            result: Ok(LocalHoldAnswer::Held {
-                token: HoldToken {
-                    epoch: 5,
-                    sequence: 0,
-                },
-                certificate: certificate(),
-            }),
-        }));
-        round_trip(Frame::LocalHoldReply(LocalHoldReply {
-            id: 8,
-            result: Ok(LocalHoldAnswer::Voters {
-                instance: b"leader".to_vec(),
-                keys: vec![HoldKey(vec![1; 32]), HoldKey(vec![2; 32])],
-            }),
-        }));
-        round_trip(Frame::LocalHoldEvent(LocalHoldEvent {
-            id: 5,
-            name: "leader".into(),
-            event: LocalHoldNews::Held {
-                token: HoldToken {
-                    epoch: 5,
-                    sequence: 0,
-                },
-                certificate: certificate(),
-            },
-        }));
-        round_trip(Frame::LocalHoldReply(LocalHoldReply {
-            id: 3,
-            result: Ok(LocalHoldAnswer::Refused(HoldRefusal::Held { holder: 4 })),
-        }));
-        round_trip(Frame::LocalHoldReply(LocalHoldReply {
-            id: 4,
-            result: Ok(LocalHoldAnswer::Holder(Some(LocalHolder {
-                worker: 4,
-                token: HoldToken::default(),
-                yours: false,
-            }))),
-        }));
-        round_trip(Frame::LocalHoldEvent(LocalHoldEvent {
-            id: 5,
-            name: "leader".into(),
-            event: LocalHoldNews::Holder {
-                worker: 4,
-                token: HoldToken::default(),
-            },
-        }));
-        assert!(decode(b"\xff").is_err());
-    }
-
-    fn seal(i: u8) -> HoldSeal {
-        HoldSeal {
-            key: vec![i; 32],
-            trust: 0,
-            signature: vec![i; 64],
-        }
-    }
-
-    fn certificate() -> HoldCertificate {
-        HoldCertificate {
-            token: HoldToken {
-                epoch: 5,
-                sequence: 0,
-            },
-            holder: HoldHolder {
-                worker: 2,
-                incarnation: 9,
-            },
-            votes: vec![seal(1), seal(2)],
-            moves: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn local_hold_frames_have_the_documented_form() {
-        use ciborium::Value as Cbor;
-        use ciborium::cbor;
-        // protocol.md, section 9.5.1.
-        let frame = Frame::LocalHold(LocalHold {
-            id: 1,
-            name: "leader".into(),
-            op: LocalHoldOp::Held,
-        });
-        let mut expected = Vec::new();
-        ciborium::into_writer(
-            &cbor!({"local-hold" => {"id" => 1, "name" => "leader", "op" => "held"}}).unwrap(),
-            &mut expected,
-        )
-        .unwrap();
-        assert_eq!(encode(&frame).unwrap().as_ref(), expected.as_slice());
-        let frame = Frame::LocalHoldReply(LocalHoldReply {
-            id: 1,
-            result: Ok(LocalHoldAnswer::Held {
-                token: HoldToken {
-                    epoch: 5,
-                    sequence: 0,
-                },
-                certificate: HoldCertificate {
-                    votes: vec![seal(1)],
-                    ..certificate()
-                },
-            }),
-        });
-        let k = Cbor::Bytes(vec![1; 32]);
-        let sig = Cbor::Bytes(vec![1; 64]);
-        let mut expected = Vec::new();
-        ciborium::into_writer(
-            &cbor!({"local-hold-reply" => {"id" => 1, "result" => {"Ok" => {"held" => {
-            "token" => {"epoch" => 5, "sequence" => 0},
-            "certificate" => {
-                "token" => {"epoch" => 5, "sequence" => 0},
-                "holder" => {"worker" => 2, "incarnation" => 9},
-                "votes" => [{"key" => k, "trust" => 0, "signature" => sig}]
-            }}}}}})
-            .unwrap(),
-            &mut expected,
-        )
-        .unwrap();
-        assert_eq!(encode(&frame).unwrap().as_ref(), expected.as_slice());
-    }
-
-    #[test]
-    fn relay_frames_have_the_documented_form() {
-        use ciborium::Value as Cbor;
-        // protocol.md, section 9.8.
-        let bytes = |b: &[u8]| Cbor::Bytes(b.to_vec());
-        let text = |t: &str| Cbor::Text(t.into());
-        let map = |kind: &str, fields: Vec<(&str, Cbor)>| {
-            Cbor::Map(vec![(
-                text(kind),
-                Cbor::Map(fields.into_iter().map(|(k, v)| (text(k), v)).collect()),
-            )])
-        };
-        let cbor = |v: Cbor| {
-            let mut out = Vec::new();
-            ciborium::into_writer(&v, &mut out).unwrap();
-            out
-        };
-        let cases = [
-            (
-                Frame::RelayOpen(RelayOpen {
-                    stream: 1,
-                    to: vec![0xc; 32],
-                    from: vec![0xa; 32],
-                    hops: 2,
-                    deadline_ms: 5000,
-                }),
-                map(
-                    "relay-open",
-                    vec![
-                        ("stream", 1.into()),
-                        ("to", bytes(&[0xc; 32])),
-                        ("from", bytes(&[0xa; 32])),
-                        ("hops", 2.into()),
-                        ("deadline-ms", 5000.into()),
-                    ],
-                ),
-            ),
-            (
-                Frame::RelayOpened(RelayOpened {
-                    stream: 1,
-                    credit: 131072,
-                }),
-                map(
-                    "relay-opened",
-                    vec![("stream", 1.into()), ("credit", 131072.into())],
-                ),
-            ),
-            (
-                Frame::RelayRefused(RelayRefused {
-                    stream: 1,
-                    reason: RelayRefusal::HopLimit,
-                    message: "no".into(),
-                }),
-                map(
-                    "relay-refused",
-                    vec![
-                        ("stream", 1.into()),
-                        ("reason", text("hop-limit")),
-                        ("message", text("no")),
-                    ],
-                ),
-            ),
-            (
-                Frame::RelayData(RelayData {
-                    stream: 1,
-                    opener: true,
-                    data: vec![1, 2, 3],
-                }),
-                map(
-                    "relay-data",
-                    vec![
-                        ("stream", 1.into()),
-                        ("opener", true.into()),
-                        ("data", bytes(&[1, 2, 3])),
-                    ],
-                ),
-            ),
-            (
-                Frame::RelayData(RelayData {
-                    stream: 4,
-                    opener: false,
-                    data: vec![],
-                }),
-                map(
-                    "relay-data",
-                    vec![("stream", 4.into()), ("data", bytes(&[]))],
-                ),
-            ),
-            (
-                Frame::RelayCredit(RelayCredit {
-                    stream: 1,
-                    opener: false,
-                    bytes: 65536,
-                }),
-                map(
-                    "relay-credit",
-                    vec![("stream", 1.into()), ("bytes", 65536.into())],
-                ),
-            ),
-            (
-                Frame::RelayClose(RelayClose {
-                    stream: 1,
-                    opener: true,
-                }),
-                map(
-                    "relay-close",
-                    vec![("stream", 1.into()), ("opener", true.into())],
-                ),
-            ),
-        ];
-        for (frame, expected) in cases {
-            assert_eq!(encode(&frame).unwrap().as_ref(), cbor(expected).as_slice());
-            round_trip(frame);
-        }
-    }
-
-    #[test]
-    fn blob_frames_have_the_documented_form() {
-        use ciborium::Value as Cbor;
-        // protocol.md, section 9.5.
-        let bytes = |b: &[u8]| Cbor::Bytes(b.to_vec());
-        let text = |t: &str| Cbor::Text(t.into());
-        let kind = |kind: &str, value: Cbor| Cbor::Map(vec![(text(kind), value)]);
-        let fields = |fields: Vec<(&str, Cbor)>| {
-            Cbor::Map(fields.into_iter().map(|(k, v)| (text(k), v)).collect())
-        };
-        let frame = |message: Cbor| {
-            kind(
-                "blob",
-                fields(vec![("name", text("files")), ("message", message)]),
-            )
-        };
-        let cbor = |v: Cbor| {
-            let mut out = Vec::new();
-            ciborium::into_writer(&v, &mut out).unwrap();
-            out
-        };
-        let id = vec![0xb; 32];
-        let number = PinNumber {
-            incarnation: 5,
-            count: 2,
-        };
-        let numbered = || {
-            Cbor::Map(vec![
-                (text("incarnation"), 5.into()),
-                (text("count"), 2.into()),
-            ])
-        };
-        let cases = [
-            (
-                BlobMessage::Pin {
-                    blob: id.clone(),
-                    manifest: Some(vec![1, 2]),
-                    holder: b"h".to_vec(),
-                    number,
-                    sources: vec![3, 4],
-                },
-                kind(
-                    "pin",
-                    fields(vec![
-                        ("blob", bytes(&id)),
-                        ("manifest", bytes(&[1, 2])),
-                        ("holder", bytes(b"h")),
-                        ("number", numbered()),
-                        ("sources", Cbor::Array(vec![3.into(), 4.into()])),
-                    ]),
-                ),
-            ),
-            (
-                BlobMessage::Pin {
-                    blob: id.clone(),
-                    manifest: None,
-                    holder: vec![],
-                    number,
-                    sources: vec![],
-                },
-                kind(
-                    "pin",
-                    fields(vec![
-                        ("blob", bytes(&id)),
-                        ("holder", bytes(&[])),
-                        ("number", numbered()),
-                        ("sources", Cbor::Array(vec![])),
-                    ]),
-                ),
-            ),
-            (
-                BlobMessage::Unpinned {
-                    blob: id.clone(),
-                    holder: b"h".to_vec(),
-                    number,
-                },
-                kind(
-                    "unpinned",
-                    fields(vec![
-                        ("blob", bytes(&id)),
-                        ("holder", bytes(b"h")),
-                        ("number", numbered()),
-                    ]),
-                ),
-            ),
-            (
-                BlobMessage::Get {
-                    hash: id.clone(),
-                    deadline_ms: 2000,
-                },
-                kind(
-                    "get",
-                    fields(vec![("hash", bytes(&id)), ("deadline-ms", 2000.into())]),
-                ),
-            ),
-            (
-                BlobMessage::Item {
-                    hash: id.clone(),
-                    offset: 65536,
-                    size: 70000,
-                    data: vec![7; 3],
-                },
-                kind(
-                    "item",
-                    fields(vec![
-                        ("hash", bytes(&id)),
-                        ("offset", 65536.into()),
-                        ("size", 70000.into()),
-                        ("data", bytes(&[7; 3])),
-                    ]),
-                ),
-            ),
-            (
-                BlobMessage::Missing(id.clone()),
-                kind("missing", bytes(&id)),
-            ),
-        ];
-        for (message, expected) in cases {
-            let f = Frame::Blob(BlobFrame {
-                name: "files".into(),
-                message,
-            });
-            assert_eq!(
-                encode(&f).unwrap().as_ref(),
-                cbor(frame(expected)).as_slice()
-            );
-            round_trip(f);
-        }
-    }
-
-    #[test]
-    fn byte_strings_are_compact() {
-        let frame = Frame::State(StateFrame {
-            name: "m".into(),
-            message: StateMessage::MapDigest(vec![0xab; 1024]),
-        });
-        // A byte string, not an array of integers.
-        assert!(encode(&frame).unwrap().len() < 1100);
-    }
-
-    #[test]
-    fn names_are_kebab_case() {
-        let frame = Frame::Reply(Reply {
-            id: 1,
-            result: Ok(Returned {
-                value: Value::Null,
-                callables: vec![Desc::Lent {
-                    export: 1,
-                    owner: 2,
-                    local_id: 3,
-                }],
-            }),
-        });
-        let bytes = encode(&frame).unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        for name in ["reply", "Ok", "lent", "local-id"] {
-            assert!(text.contains(name), "{name} in {text:?}");
-        }
-    }
-}
+mod tests;

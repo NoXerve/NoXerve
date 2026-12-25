@@ -1,0 +1,24 @@
+error[E0277]: this needs a `once` function, and this function's law is `noxerve::law::Idempotent`
+  --> tests/ui/calls/once_from_idempotent.rs:22:14
+   |
+22 |         self.charge(item).await
+   |              ^^^^^^ needs a `once` function
+   |
+   = help: the trait `MayAct` is not implemented for `noxerve::law::Idempotent`
+   = note: a second copy of an `idempotent` or `read-only` call may run after other writes: a linearizable write, a compare-and-set, a hold or an unkeyed `once` call would act twice; declare the function `#[once]`, or `#[once(key = ..)]`
+help: the following other types implement trait `MayAct`
+  --> src/law.rs
+   |
+   | impl MayAct for Keyed {}
+   | ^^^^^^^^^^^^^^^^^^^^^ `Keyed`
+   | impl MayAct for Once {}
+   | ^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Once`
+   = note: required for `noxerve::law::Once` to implement `CallableFrom<noxerve::law::Idempotent>`
+note: required by a bound in `Shop::<'call, G>::charge`
+  --> tests/ui/calls/once_from_idempotent.rs:8:1
+   |
+ 8 | #[noxerve::service]
+   | ^^^^^^^^^^^^^^^^^^^ required by this bound in `Shop::<'call, G>::charge`
+...
+16 |     pub fn charge(&self, order: String) -> u64 {
+   = note: this error originates in the attribute macro `noxerve::service` (in Nightly builds, run with -Z macro-backtrace for more info)

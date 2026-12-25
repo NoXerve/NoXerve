@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,11 +54,15 @@ struct State {
     delay: Vec<Option<Duration>>,
     /// Public key to slot.
     keys: HashMap<[u8; 32], usize>,
-    /// Open connections: (from, to, the tasks that carry them).
-    open: Vec<(Option<usize>, usize, [AbortHandle; 2])>,
+    /// Open connections.
+    open: Vec<Open>,
     /// How many times each slot listened anew.
     generation: Vec<u32>,
 }
+
+/// An open connection: from, to, the tasks that carry it, and the pieces
+/// carried back to the side that connected.
+type Open = (Option<usize>, usize, [AbortHandle; 2], Arc<AtomicUsize>);
 
 impl State {
     fn blocked(&self, from: Option<usize>, to: usize) -> bool {
@@ -73,6 +78,8 @@ impl State {
 pub struct Net {
     dir: tempfile::TempDir,
     state: Arc<Mutex<State>>,
+    /// Sends after each piece carried back to a side that connected.
+    carried: Arc<tokio::sync::watch::Sender<u64>>,
     proxies: Mutex<Vec<AbortHandle>>,
 }
 
@@ -93,6 +100,7 @@ impl Net {
         Net {
             dir,
             state: Arc::default(),
+            carried: Arc::new(tokio::sync::watch::Sender::new(0)),
             proxies: Mutex::default(),
         }
     }
@@ -115,7 +123,12 @@ impl Net {
         st.generation.push(0);
         let path = self.dir.path().join(format!("{index}.s"));
         let listener = UnixListener::bind(&path).expect("the proxy's socket");
-        let task = tokio::spawn(proxy(listener, index, self.state.clone()));
+        let task = tokio::spawn(proxy(
+            listener,
+            index,
+            self.state.clone(),
+            self.carried.clone(),
+        ));
         self.proxies
             .lock()
             .expect("proxies lock")
@@ -222,6 +235,28 @@ impl Net {
         self.state.lock().expect("net lock").delay[index] = delay;
     }
 
+    /// Waits until slots `a` and `b` have a link that is open: a connection
+    /// between them on which the side that accepted it has said hello. That
+    /// side sends nothing before the hello but the second message of the
+    /// handshake, so a second piece carried back to the side that
+    /// connected is its hello.
+    pub async fn until_linked(&self, a: usize, b: usize) {
+        let mut carried = self.carried.subscribe();
+        loop {
+            let linked = {
+                let st = self.state.lock().expect("net lock");
+                st.open.iter().any(|(from, to, tasks, back)| {
+                    let ends = (*from == Some(a) && *to == b) || (*from == Some(b) && *to == a);
+                    ends && !tasks[1].is_finished() && back.load(Ordering::Relaxed) >= 2
+                })
+            };
+            if linked {
+                return;
+            }
+            carried.changed().await.expect("the net is up");
+        }
+    }
+
     /// The number of slots.
     pub fn len(&self) -> usize {
         self.state.lock().expect("net lock").side.len()
@@ -257,9 +292,9 @@ fn cut(st: &mut State, doomed: impl Fn(&State, Option<usize>, usize) -> bool) {
     let open = std::mem::take(&mut st.open);
     let (cut, kept): (Vec<_>, Vec<_>) = open
         .into_iter()
-        .filter(|(_, _, tasks)| !tasks[0].is_finished() || !tasks[1].is_finished())
-        .partition(|&(from, to, _)| doomed(st, from, to));
-    for (_, _, tasks) in cut {
+        .filter(|(_, _, tasks, _)| !tasks[0].is_finished() || !tasks[1].is_finished())
+        .partition(|&(from, to, _, _)| doomed(st, from, to));
+    for (_, _, tasks, _) in cut {
         for t in tasks {
             t.abort();
         }
@@ -269,16 +304,19 @@ fn cut(st: &mut State, doomed: impl Fn(&State, Option<usize>, usize) -> bool) {
 
 /// Accepts connections for slot `to` and passes them on while the net
 /// allows it.
-async fn proxy(listener: UnixListener, to: usize, state: Arc<Mutex<State>>) {
+async fn proxy(listener: UnixListener, to: usize, state: Arc<Mutex<State>>, carried: Carried) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        tokio::spawn(carry(stream, to, state.clone()));
+        tokio::spawn(carry(stream, to, state.clone(), carried.clone()));
     }
 }
 
-async fn carry(mut inbound: UnixStream, to: usize, state: Arc<Mutex<State>>) {
+/// Told of each piece carried back to a side that connected.
+type Carried = Arc<tokio::sync::watch::Sender<u64>>;
+
+async fn carry(mut inbound: UnixStream, to: usize, state: Arc<Mutex<State>>, carried: Carried) {
     let mut hello = [0u8; HELLO];
     if inbound.read_exact(&mut hello).await.is_err() {
         return;
@@ -314,17 +352,25 @@ async fn carry(mut inbound: UnixStream, to: usize, state: Arc<Mutex<State>>) {
             from.and_then(|f| st.delay[f]).max(st.delay[to])
         }
     };
-    let up = tokio::spawn(pump(in_r, out_w, delay.clone()));
-    let down = tokio::spawn(pump(out_r, in_w, delay));
+    let back = Arc::new(AtomicUsize::new(0));
+    let counted = back.clone();
+    let piece = move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+        carried.send_modify(|n| *n += 1);
+    };
+    let up = tokio::spawn(pump(in_r, out_w, delay.clone(), || {}));
+    let down = tokio::spawn(pump(out_r, in_w, delay, piece));
     st.open
-        .push((from, to, [up.abort_handle(), down.abort_handle()]));
+        .push((from, to, [up.abort_handle(), down.abort_handle()], back));
 }
 
-/// Copies bytes from `r` to `w`, waiting `delay()` before each piece.
+/// Copies bytes from `r` to `w`, waiting `delay()` before each piece, and
+/// calls `carried` after each.
 async fn pump(
     mut r: tokio::net::unix::OwnedReadHalf,
     mut w: tokio::net::unix::OwnedWriteHalf,
     delay: impl Fn() -> Option<Duration>,
+    carried: impl Fn(),
 ) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -338,5 +384,6 @@ async fn pump(
         if w.write_all(&buf[..n]).await.is_err() {
             return;
         }
+        carried();
     }
 }

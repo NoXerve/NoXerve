@@ -1,6 +1,8 @@
 //! What the platform imports do for the component: callables, its group,
 //! calls to other workers, declared state and the log.
 
+use std::time::Duration;
+
 use noxerve_datatype::Value;
 use noxerve_pkg::StateKind;
 use noxerve_placement::WorkerId;
@@ -8,10 +10,10 @@ use wasmtime::component::Resource;
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
 use super::bindings::noxerve::platform::{group, log, peer, state, types};
-use super::{OWN_CALLABLE, StoreRef, WitError, WitPayload, WorkerState};
+use super::{NO_OTHER_WORKER, OWN_CALLABLE, StoreRef, WitError, WitPayload, WorkerState};
 use crate::callables::{CallableRef, Handle, Route};
 use crate::machines::calls::TRIES;
-use crate::mesh::Answer;
+use crate::mesh::{Answer, CALL_DEADLINE};
 use crate::pedigree::Pedigree;
 use crate::spaces::wasi::SpacesView;
 use crate::wire::Stored;
@@ -145,10 +147,6 @@ impl group::Host for WorkerState {
     async fn peers(&mut self) -> wasmtime::Result<Vec<WorkerId>> {
         Ok(self.mesh.view().members().to_vec())
     }
-
-    async fn place(&mut self, key: Vec<u8>, k: u32) -> wasmtime::Result<Vec<WorkerId>> {
-        Ok(self.mesh.place(&key, k as usize))
-    }
 }
 
 /// The arguments of a peer call: the payload's value is the list of
@@ -162,7 +160,26 @@ pub(super) fn arguments(value: Value) -> Result<Vec<Value>, WitError> {
     }
 }
 
+/// The longest deadline a component may give a call to other workers: a
+/// day. A longer one is refused, never shortened.
+pub(crate) const MAX_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl WorkerState {
+    /// How long a call to other workers may take: `within` nanoseconds, as
+    /// the component gives it, or the host's own deadline if it gives none.
+    fn wait(within: Option<u64>) -> Result<Duration, WitError> {
+        let Some(within) = within else {
+            return Ok(CALL_DEADLINE);
+        };
+        let within = Duration::from_nanos(within);
+        if within > MAX_WITHIN {
+            return Err(WitError::Invalid(format!(
+                "a deadline {within:?} away is past the host's limit of a day, {MAX_WITHIN:?}"
+            )));
+        }
+        Ok(within)
+    }
+
     /// The pedigree of a call of `function` with `args` that the component
     /// makes: a child of the call it runs, or a new root; and the attempt
     /// it is, counting the times the component sent the same call while
@@ -179,29 +196,32 @@ impl WorkerState {
         (pedigree, root, attempt)
     }
 
-    /// Sends a peer call to other workers as any call is routed, with the
-    /// deadline of every peer call. It is the component's try number
-    /// `attempt`, or else the number of times it sent the same call. With a
-    /// `key`, that many workers of the key's order are left out.
+    /// Sends a peer call to other workers as any call is routed, ending
+    /// `within` nanoseconds from now, or by the host's own deadline. It is
+    /// the component's try number `attempt`, or else the number of times it
+    /// sent the same call. With a `key`, that many workers of the key's
+    /// order are left out.
     async fn call_routed(
         &mut self,
         key: Option<(Vec<u8>, u32)>,
         function: String,
         args: WitPayload,
+        within: Option<u64>,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
         let (value, handles) = match self.take(args)? {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
-        let args = match arguments(value) {
-            Ok(args) => args,
+        let (args, wait) = match arguments(value).and_then(|a| Ok((a, Self::wait(within)?))) {
+            Ok(both) => both,
             Err(e) => return Ok(Err(e)),
         };
+        let deadline = self.mesh.driver.deadline(wait);
         let (pedigree, _root, again) = self.begin(&function, &args);
         let others = self.mesh.view().members().len().saturating_sub(1);
         if others == 0 {
             return Ok(Err(WitError::Invalid(format!(
-                "`{function}` has no other worker to run on; this worker calls its own functions directly"
+                "{NO_OTHER_WORKER} `{function}` has no other worker to run on; this worker calls its own functions directly"
             ))));
         }
         let first = key.as_ref().map_or(again, |&(_, attempt)| attempt);
@@ -210,7 +230,6 @@ impl WorkerState {
             let order = self.mesh.key_order(&key, false, at + TRIES);
             order[at.min(order.len())..].to_vec()
         });
-        let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
         let from = crate::mesh::Origin {
             caller: self.caller.clone(),
             pedigree: Some(pedigree),
@@ -222,65 +241,14 @@ impl WorkerState {
             .await;
         self.answer(answer)
     }
-}
 
-impl peer::Host for WorkerState {
-    async fn call(
-        &mut self,
-        target: WorkerId,
-        function: String,
-        args: WitPayload,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let (value, handles) = match self.take(args)? {
-            Ok(taken) => taken,
-            Err(e) => return Ok(Err(e)),
-        };
-        if target == self.me {
-            return Ok(Err(WitError::Invalid(format!(
-                "`{function}` is this worker's own function; call it directly"
-            ))));
-        }
-        let args = match arguments(value) {
-            Ok(args) => args,
-            Err(e) => return Ok(Err(e)),
-        };
-        let (pedigree, _root, _) = self.begin(&function, &args);
-        let answer = self
-            .mesh
-            .peer_call(
-                target,
-                &function,
-                args,
-                handles,
-                self.caller.as_deref(),
-                pedigree,
-            )
-            .await;
-        self.answer(answer)
-    }
-
-    async fn call_any(
+    /// `peer.broadcast` of `function`, ending `within` nanoseconds from
+    /// now, or by the host's own deadline.
+    async fn broadcast_by(
         &mut self,
         function: String,
         args: WitPayload,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.call_routed(None, function, args).await
-    }
-
-    async fn call_key(
-        &mut self,
-        key: Vec<u8>,
-        attempt: u32,
-        function: String,
-        args: WitPayload,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.call_routed(Some((key, attempt)), function, args).await
-    }
-
-    async fn broadcast(
-        &mut self,
-        function: String,
-        args: WitPayload,
+        within: Option<u64>,
     ) -> wasmtime::Result<Vec<(WorkerId, Result<WitPayload, WitError>)>> {
         let others: Vec<WorkerId> = self
             .mesh
@@ -294,20 +262,80 @@ impl peer::Host for WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
-        let args = match arguments(value) {
-            Ok(args) => args,
+        let (args, wait) = match arguments(value).and_then(|a| Ok((a, Self::wait(within)?))) {
+            Ok(both) => both,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
         let (pedigree, _root, _) = self.begin(&function, &args);
+        let caller = self.caller.clone();
         let answers = self
             .mesh
-            .broadcast(&function, args, handles, self.caller.clone(), pedigree)
+            .broadcast(&function, args, handles, caller, pedigree, wait)
             .await;
         let mut out = Vec::with_capacity(answers.len());
         for (w, answer) in answers {
             out.push((w, self.answer(answer)?));
         }
         Ok(out)
+    }
+}
+
+impl peer::Host for WorkerState {
+    async fn call_any(
+        &mut self,
+        function: String,
+        args: WitPayload,
+    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        self.call_routed(None, function, args, None).await
+    }
+
+    async fn call_any_within(
+        &mut self,
+        function: String,
+        args: WitPayload,
+        within: u64,
+    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        self.call_routed(None, function, args, Some(within)).await
+    }
+
+    async fn call_key(
+        &mut self,
+        key: Vec<u8>,
+        attempt: u32,
+        function: String,
+        args: WitPayload,
+    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        self.call_routed(Some((key, attempt)), function, args, None)
+            .await
+    }
+
+    async fn call_key_within(
+        &mut self,
+        key: Vec<u8>,
+        attempt: u32,
+        function: String,
+        args: WitPayload,
+        within: u64,
+    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        self.call_routed(Some((key, attempt)), function, args, Some(within))
+            .await
+    }
+
+    async fn broadcast(
+        &mut self,
+        function: String,
+        args: WitPayload,
+    ) -> wasmtime::Result<Vec<(WorkerId, Result<WitPayload, WitError>)>> {
+        self.broadcast_by(function, args, None).await
+    }
+
+    async fn broadcast_within(
+        &mut self,
+        function: String,
+        args: WitPayload,
+        within: u64,
+    ) -> wasmtime::Result<Vec<(WorkerId, Result<WitPayload, WitError>)>> {
+        self.broadcast_by(function, args, Some(within)).await
     }
 
     async fn caller(&mut self) -> wasmtime::Result<Option<peer::CallerInfo>> {

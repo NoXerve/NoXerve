@@ -48,7 +48,11 @@ impl MoveModel {
                 let out = match (node.awaits.is_some(), active) {
                     (true, _) => continue,
                     _ if i != c && node.candidate.holding().is_some() => node.candidate.release(),
-                    (false, true) => node.candidate.tick(),
+                    (false, true) => {
+                        let mut out = node.candidate.heartbeat();
+                        out.extend(node.candidate.resume());
+                        out
+                    }
                     (false, false) => node.candidate.release_kept(),
                 };
                 self.outputs(&mut w, i, out);

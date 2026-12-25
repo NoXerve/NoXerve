@@ -1,6 +1,10 @@
 //! Directories that only the account running this process can open: where
 //! a worker keeps its peer key, its files and its Unix sockets.
 //!
+//! A symbolic link in a private directory's place is refused, and so, on
+//! Unix, is a directory another account owns: either would let another
+//! account choose what the worker reads there.
+//!
 //! On Unix a private directory has mode `0700`. On Windows it has a
 //! protected access list with a single entry: full control for the account
 //! that runs this process, inherited by everything created in it. Nothing
@@ -11,20 +15,48 @@ use std::io;
 use std::path::Path;
 
 /// Creates `dir` and its parents, then makes `dir` itself private to the
-/// account running this process.
+/// account running this process. Refuses, with
+/// [`io::ErrorKind::PermissionDenied`], a symbolic link in `dir`'s place
+/// and, on Unix, a directory that another account owns.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     restrict(dir)
 }
 
+fn refused(dir: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{}: {why}", dir.display()),
+    )
+}
+
+/// Opens `dir` itself, never what a link there points to, checks that this
+/// account owns it, and sets its mode on that same open directory: nothing
+/// can be put in its place between the check and the change.
 #[cfg(unix)]
 fn restrict(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(dir, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(refused(dir, "a symbolic link, not a directory"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let stat = rustix::fs::fstat(&fd)?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(refused(dir, "another account owns it"));
+    }
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700))?;
+    Ok(())
 }
 
 #[cfg(windows)]
 fn restrict(dir: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        return Err(refused(dir, "a symbolic link, not a directory"));
+    }
     windows::restrict(dir)
 }
 

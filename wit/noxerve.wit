@@ -56,6 +56,9 @@ interface types {
     /// also fits a signed 64-bit integer.
     type worker-id = u64;
 
+    /// A span of time, in nanoseconds, as `wasi:clocks` counts one.
+    type duration = u64;
+
     /// Errors returned by the platform and by dynamic calls.
     variant error {
         /// The target (service, function, worker, state) does not exist.
@@ -95,7 +98,9 @@ interface types {
     }
 }
 
-/// This worker, its group, and where things live.
+/// This worker and its group, for logs and status. No function takes a
+/// worker id, so a service cannot pick the worker that runs a call or
+/// holds a hold. The runtime library places work, by key and by load.
 interface group {
     use types.{worker-id};
 
@@ -105,24 +110,28 @@ interface group {
     /// The workers of this service in the current view, this one included:
     /// the members that membership reports alive or suspected.
     peers: func() -> list<worker-id>;
-
-    /// Deterministic placement: the `k` distinct workers of this service
-    /// responsible for `key`, over the current view. Every worker with the
-    /// same view computes the same answer without communicating.
-    place: func(key: list<u8>, k: u32) -> list<worker-id>;
 }
 
 /// Calling other workers of the same service. `function` names one of this
 /// service's own exports as `interface.function`; the host converts the
 /// NoxDataType arguments to its declared types. The value of `args` is a
 /// list with one value per parameter, in order, and its callables go with
-/// it. A call to a worker that is not in the current view fails with
-/// `not-found`.
+/// it. No call names its worker. The runtime library chooses it, by key or
+/// by load, and a call with no other worker to run on fails with an
+/// `invalid` error that begins `no-other-worker:`, as a worker calls its
+/// own functions directly.
+///
+/// Every call has a deadline. The `-within` form of each call takes the
+/// caller's own as `within`, the time left until it, and the host ends the
+/// call by it, sends on to other workers only while it allows, and fails
+/// the call with `timeout` when it passes. The time is left, not a moment,
+/// because the component's clock is not the host's. A deadline longer than
+/// a day is refused with `invalid`, which names the limit; a zero one has
+/// passed already. The forms without `within` end by the host's own
+/// deadline, 10 seconds in the reference runtime. The Rust SDK uses the
+/// `-within` forms.
 interface peer {
-    use types.{worker-id, payload, error};
-
-    /// Calls one peer.
-    call: func(target: worker-id, function: string, args: payload) -> result<payload, error>;
+    use types.{worker-id, payload, error, duration};
 
     /// Calls one other worker of the current view, which the runtime
     /// library chooses by load: the cheaper of two workers drawn at random,
@@ -138,6 +147,9 @@ interface peer {
     /// function ran.
     call-any: func(function: string, args: payload) -> result<payload, error>;
 
+    /// `call-any`, ending by the caller's deadline, `within` from now.
+    call-any-within: func(function: string, args: payload, within: duration) -> result<payload, error>;
+
     /// Calls the other worker responsible for `key`: the first worker of
     /// placement's ranking, this one left out, whose load stays within the
     /// bound, then the rest in rank order. `attempt` n begins with the
@@ -146,9 +158,16 @@ interface peer {
     /// of `call-any`.
     call-key: func(key: list<u8>, attempt: u32, function: string, args: payload) -> result<payload, error>;
 
+    /// `call-key`, ending by the caller's deadline, `within` from now.
+    call-key-within: func(key: list<u8>, attempt: u32, function: string, args: payload, within: duration) -> result<payload, error>;
+
     /// Calls every other worker in the current view, all at once, and
     /// collects the replies.
     broadcast: func(function: string, args: payload) -> list<tuple<worker-id, result<payload, error>>>;
+
+    /// `broadcast`, ending by the caller's deadline, `within` from now: a
+    /// worker that has not answered by then fails with `timeout`.
+    broadcast-within: func(function: string, args: payload, within: duration) -> list<tuple<worker-id, result<payload, error>>>;
 
     /// Who made a call, as the caller's credential says. The runtime
     /// library checked the credential against the deployment's trust set
@@ -229,6 +248,11 @@ interface hold {
         superseded,
         /// No majority of the voters answered.
         no-majority,
+        /// The voters name a worker ranked before this one in the hold's
+        /// succession order, which wants the hold: they grant only that
+        /// one, and this worker's one attempt is over. It names no worker.
+        /// `acquire` waits instead.
+        gives-way,
     }
 
     /// The pinned voters of a hold's instance, as a sink checks
@@ -267,7 +291,9 @@ interface hold {
         acquire: func() -> result<token, error>;
         /// Gets the hold if it is free, or is refused with the reason. No
         /// holder gives way to it: to take the hold over from a worker that
-        /// ranks later, use `acquire`.
+        /// ranks later, use `acquire`. While the voters name a worker ranked
+        /// before this one, which wants the hold, it is refused with
+        /// `gives-way`.
         try-acquire: func() -> result<token, refusal>;
         /// This worker's token, if it holds the hold. Sends no message.
         held: func() -> option<token>;
@@ -276,10 +302,14 @@ interface hold {
         confirm: func() -> result<token, error>;
         /// Releases the hold, if `token` is the one this worker holds.
         release: func(token: borrow<token>) -> result<_, error>;
-        /// Hands the hold to the worker `to`, which holds the next epoch
-        /// with no gap and no overlap. A handover that too few voters took
-        /// becomes a release, and `to` is told to ask.
-        handover: func(token: borrow<token>, to: worker-id) -> result<_, error>;
+        /// Hands the hold on to the worker the runtime library places next
+        /// for it, the first live candidate of its succession order, this
+        /// worker left out. That worker holds the next epoch with no gap
+        /// and no overlap, and contends from then on. Fails with
+        /// `not-found` if no other candidate is known yet. A handover that
+        /// too few voters took becomes a release, and the successor is
+        /// told to ask.
+        handover: func(token: borrow<token>) -> result<_, error>;
         /// The pinned voters, once this worker knows all their keys.
         voters: func() -> option<voter-set>;
     }
