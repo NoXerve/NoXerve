@@ -801,8 +801,8 @@ async fn a_loop_of_adds_is_refused_past_the_budget() {
     let [added, refused] = got.as_slice() else {
         panic!("{got:?}");
     };
-    let added: usize = added.strip_prefix("text:").unwrap().parse().unwrap();
-    assert_eq!(refused, "text:refused");
+    let added: usize = added.parse().unwrap();
+    assert_eq!(refused, "refused");
     assert!(
         (crate::budget::BUDGET / 2 - 1..crate::budget::BUDGET).contains(&added),
         "{added}"
@@ -820,16 +820,15 @@ async fn a_gather_of_itself_ends_refused_and_stays_bounded() {
     // Alone, the bomb's call to itself comes back in place: a cycle.
     let workers = group(&host(&park), dir.path().join("one").as_path(), 1).await;
     let got = elements(call(&workers[0], "probe.bomb", Vec::new()).await);
-    assert_eq!(got, Ok(texts(&["text:cycle"])));
+    assert_eq!(got, Ok(texts(&["cycle"])));
     // Two workers call each other's bomb, back and forth. The chain ends
     // where a worker's budget runs out, and no worker holds more.
     let park = Arc::new(Park::default());
     let workers = group(&host(&park), dir.path().join("two").as_path(), 2).await;
     let got = elements(call(&workers[0], "probe.bomb", Vec::new()).await).unwrap();
-    assert!(got.contains(&"text:cycle".to_string()), "{got:?}");
+    assert!(got.contains(&"cycle".to_string()), "{got:?}");
     assert!(
-        got.iter()
-            .any(|k| k == "text:refused" || k == "text:unavailable"),
+        got.iter().any(|k| k == "refused" || k == "unavailable"),
         "{got:?}"
     );
     let mut refusals = 0;
