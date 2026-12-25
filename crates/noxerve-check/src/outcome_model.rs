@@ -164,13 +164,18 @@ pub enum Item {
     Pin(u8),
 }
 
+/// The items of one push, at most one record and one marker per earlier
+/// epoch.
+pub type Batch = [Option<Item>; EPOCHS];
+
 /// A message in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Msg {
     /// From a client: a first use at an epoch.
     First(u8, u8),
-    /// What a worker pushes, carrying the change to an epoch.
-    Push(u8, Item),
+    /// What a worker pushes, carrying the change to an epoch: one batch
+    /// per receiver (rule 6).
+    Push(u8, Batch),
     /// Phase 1 of a resolution of the outcome at an epoch, with a ballot.
     Resolve(u8, u8),
     /// Phase 2, with the outcome.
@@ -298,8 +303,10 @@ pub enum Action {
     Resolve(u8),
     /// A message is handled.
     Deliver(Envelope),
-    /// A message from a worker that died is lost.
-    Drop(Envelope),
+    /// The messages still in flight from a worker that died are lost.
+    /// Those it was to deliver are delivered first, one by one, so every
+    /// subset of them is lost in some run.
+    Drop(u8),
     /// A round message is handled and its answer lost, from the fault
     /// budget.
     Mute(Envelope),
@@ -406,7 +413,7 @@ impl OutcomeModel {
 
     /// Worker `m` pushes `item` for the change to `c` to `to`, and waits
     /// for it to be taken.
-    fn push(&self, w: &mut World, m: u8, c: u8, to: u8, item: Item) {
+    fn push(&self, w: &mut World, m: u8, c: u8, to: u8, items: Batch) {
         let gone = !w.members[to as usize].alive || w.members[to as usize].lost.is_some();
         // A push to a lifetime that is over counts as taken; the first
         // design waited for it.
@@ -415,7 +422,7 @@ impl OutcomeModel {
         }
         w.members[m as usize].pushing[c as usize] |= bit(to);
         if w.members[to as usize].alive {
-            Self::send(w, m, to, Msg::Push(c, item));
+            Self::send(w, m, to, Msg::Push(c, items));
         }
     }
 
@@ -455,8 +462,14 @@ impl OutcomeModel {
                 sends.push((to, Item::Pin(j)));
             }
         }
-        for (to, item) in sends {
-            self.push(w, m, c, to, item);
+        for to in members(s1 & !bit(m)) {
+            let mut items: Batch = [None; EPOCHS];
+            for (slot, (_, item)) in items.iter_mut().zip(sends.iter().filter(|(r, _)| *r == to)) {
+                *slot = Some(*item);
+            }
+            if items[0].is_some() {
+                self.push(w, m, c, to, items);
+            }
         }
     }
 
@@ -711,20 +724,26 @@ impl OutcomeModel {
                     }
                 }
             }
-            Msg::Push(c, item) => {
+            Msg::Push(c, items) => {
                 let node = &mut w.members[to as usize];
-                match item {
-                    Item::Record(j, b, o) => {
-                        let r = &mut node.records[j as usize];
-                        r.retain(|(x, _, _)| *x != from);
-                        r.push((from, b, o));
-                        r.sort_unstable_by_key(|x| x.0);
-                    }
-                    Item::UsedAt(j) => node.known[j as usize] = Some(Outcome::Used),
-                    Item::Undecided(j) => node.undecided |= bit(j),
-                    Item::Pin(j) => {
-                        if node.pin.is_none() {
-                            node.pin = Some(j);
+                for item in items.into_iter().flatten() {
+                    match item {
+                        Item::Record(j, b, o) => {
+                            // A sender's record with the larger ballot stands.
+                            let r = &mut node.records[j as usize];
+                            if r.iter().any(|(x, y, _)| *x == from && *y >= b) {
+                                continue;
+                            }
+                            r.retain(|(x, _, _)| *x != from);
+                            r.push((from, b, o));
+                            r.sort_unstable_by_key(|x| x.0);
+                        }
+                        Item::UsedAt(j) => node.known[j as usize] = Some(Outcome::Used),
+                        Item::Undecided(j) => node.undecided |= bit(j),
+                        Item::Pin(j) => {
+                            if node.pin.is_none() {
+                                node.pin = Some(j);
+                            }
                         }
                     }
                 }
@@ -811,7 +830,9 @@ impl OutcomeModel {
             // Accepted after it carried and before it reported: it pushes
             // the record again, and reports once it was taken.
             for r in members(others) {
-                self.push(w, to, next, r, Item::Record(j, b, value));
+                let mut items: Batch = [None; EPOCHS];
+                items[0] = Some(Item::Record(j, b, value));
+                self.push(w, to, next, r, items);
             }
         } else if self.rules == Rules::Shortcut && done > j {
             // Accepted after its report: pushed before it answers.

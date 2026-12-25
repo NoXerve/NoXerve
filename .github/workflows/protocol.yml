@@ -112,7 +112,7 @@ jobs:
         timeout-minutes: 50
         env:
           NOXERVE_MODEL_FAULTS: "2"
-          NOXERVE_MODEL_STATES: "60000000"
+          NOXERVE_MODEL_STATES: "400000000"
         run: cargo test --release --locked -p noxerve-check --test outcome_model -- --include-ignored --nocapture --test-threads 1
       - name: How an attempt for a hold ends, two faults
         if: ${{ matrix.check == 'model' }}

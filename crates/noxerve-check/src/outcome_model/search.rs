@@ -81,15 +81,17 @@ impl Model for OutcomeModel {
                 actions.push(Action::Start(i as u8));
             }
         }
+        let mut dead: Set = 0;
         for (_, e) in &w.net {
             actions.push(Action::Deliver(*e));
             if e.from < 10 && !w.members[e.from as usize].alive {
-                actions.push(Action::Drop(*e));
+                dead |= bit(e.from);
             }
             if w.faults > 0 && matches!(e.msg, Msg::Resolve(..) | Msg::Settle(..)) {
                 actions.extend([Action::Mute(*e), Action::Twice(*e)]);
             }
         }
+        actions.extend(members(dead).map(Action::Drop));
     }
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
@@ -180,7 +182,7 @@ impl Model for OutcomeModel {
                 w.net.retain(|(_, x)| *x != e);
                 self.deliver(&mut w, e, true);
             }
-            Action::Drop(e) => w.net.retain(|(_, x)| *x != e),
+            Action::Drop(m) => w.net.retain(|(_, x)| x.from != m),
             Action::Mute(e) => {
                 w.faults -= 1;
                 w.deaf = true;
