@@ -177,6 +177,33 @@ pub enum HostError {
 }
 
 impl HostError {
+    /// Why the instance ended, if this error ended it: then nothing runs
+    /// in it again.
+    pub(crate) fn ended(&self) -> Option<String> {
+        let HostError::Wasm(e) = self else {
+            return None;
+        };
+        if let Some(stuck) = e.downcast_ref::<tasks::Stuck>() {
+            return Some(stuck.to_string());
+        }
+        let trap = e.downcast_ref::<wasmtime::Trap>()?;
+        Some(format!("the component trapped: {trap}"))
+    }
+
+    /// Whether the instance ended with this error.
+    pub(crate) fn trapped(&self) -> bool {
+        self.ended().is_some()
+    }
+
+    /// What a fault of this error says: why the instance ended, if it
+    /// did, so that the program can start the worker again and say why.
+    pub(crate) fn fault(&self) -> String {
+        match self.ended() {
+            Some(why) => format!("the worker's instance ended, and it serves no more: {why}"),
+            None => self.to_string(),
+        }
+    }
+
     /// The failure a caller sees.
     pub fn failure(&self) -> Failure {
         let kind = match self {
@@ -517,7 +544,7 @@ impl Hosted {
         let mut store = Store::new(&level.engine, state);
         store.limiter(|s| &mut s.limits);
         store.task_group_hook(tasks::Hook(groups));
-        store.epoch_deadline_callback(|store| Ok(store.data().tick()));
+        store.epoch_deadline_callback(|store| store.data().tick());
 
         let instance = linker.instantiate_async(&mut store, component).await?;
         // A worker with assigned holds hears of them through its `holds`

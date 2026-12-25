@@ -303,8 +303,14 @@ impl lifecycle::Guest for Guest {
     /// When the test asks, waits on the tag `start`, then calls
     /// `whoami("start")` on every worker, this one in place, and notes
     /// each answer. A call without a bound of its own is refused here, and
-    /// so noted.
+    /// so noted. Or, when the test asks, runs on and never waits.
     async fn start() -> Result<(), Error> {
+        if park::spinning() {
+            park::note("start-spin");
+            loop {
+                std::hint::spin_loop();
+            }
+        }
         if !park::starting() {
             return Ok(());
         }

@@ -216,6 +216,19 @@ async fn spawn_component(
     assets: Option<PathBuf>,
 ) -> Result<Hosted, HostError> {
     let host = Host::new(None).unwrap();
+    spawn_on(&host, root, wasm, manifest, kernel, assets).await
+}
+
+/// Hosts `wasm` on `host`, as [`spawn_component`] does. The host's epoch
+/// advances while the caller keeps it.
+pub(super) async fn spawn_on(
+    host: &Host,
+    root: &Path,
+    wasm: &[u8],
+    manifest: Manifest,
+    kernel: Option<crate::kernel::Kernel>,
+    assets: Option<PathBuf>,
+) -> Result<Hosted, HostError> {
     let component = host.compile(wasm, manifest.service.min_level).unwrap();
     let key = Arc::new(PeerKey::generate().unwrap());
     let (mesh, inbox) = Mesh::new(MeshConfig {
@@ -255,7 +268,7 @@ async fn spawn_component(
         assets,
         kernel,
     };
-    Hosted::spawn(&host, &component, manifest, config).await
+    Hosted::spawn(host, &component, manifest, config).await
 }
 
 async fn hello(root: &Path) -> Hosted {

@@ -10,6 +10,9 @@ interface park {
     /// Whether `lifecycle.start` calls the group: when the test asks, it
     /// waits on the tag `start`, then calls.
     starting: func() -> bool;
+    /// Whether `lifecycle.start` notes `start-spin`, then runs on and
+    /// never waits on the host.
+    spinning: func() -> bool;
 }
 
 /// The functions the tests call, and that call each other. A function

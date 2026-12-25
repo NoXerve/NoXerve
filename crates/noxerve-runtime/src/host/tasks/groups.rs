@@ -8,7 +8,7 @@ use noxerve_replication::effect::RequestId;
 use tokio::sync::watch;
 use wasmtime::component::{ResourceAny, TaskGroupHook, TaskGroupId};
 
-use super::GRACE_TICKS;
+use super::TICKS_TO_END;
 use crate::driver::Deadline;
 use crate::host::WorkerState;
 use crate::pedigree::Pedigree;
@@ -40,19 +40,61 @@ pub(crate) struct Context {
 struct Running {
     context: Context,
     attempts: BTreeMap<RequestId, u32>,
-    /// The epoch ticks the call's task has run since it was cancelled.
-    late: u32,
+    /// The epoch ticks it has run since its call was cancelled or its
+    /// worker was told to stop.
+    ticks: u32,
 }
 
 /// The context of each group of tasks, and which group runs now.
-#[derive(Default)]
 pub(crate) struct Groups {
     current: Option<TaskGroupId>,
     of: BTreeMap<TaskGroupId, Running>,
     /// The context of what runs outside a job, which is `lifecycle.start`
-    /// while it runs, and the hooks of holds.
+    /// while it runs, the hooks of holds and `lifecycle.stop`.
     outside: Running,
+    /// Set once the worker is told to stop, which cancels every task.
+    stopping: Cancel,
 }
+
+impl Default for Groups {
+    fn default() -> Self {
+        Groups {
+            current: None,
+            of: BTreeMap::new(),
+            outside: Running::default(),
+            stopping: Arc::new(watch::channel(false).0),
+        }
+    }
+}
+
+/// Why an instance ended: a task ran [`TICKS_TO_END`] epoch ticks once
+/// cancelled, or once its worker was told to stop, and never ended.
+#[derive(Debug)]
+pub(crate) struct Stuck {
+    /// The function it ran, or `None` outside any call.
+    function: Option<String>,
+    /// Whether its worker was told to stop, rather than its call cancelled.
+    stopping: bool,
+}
+
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.function {
+            Some(function) => write!(f, "`{function}`")?,
+            None => write!(f, "a hook of a hold or `lifecycle.stop`")?,
+        }
+        let since = match self.stopping {
+            true => "the worker was told to stop",
+            false => "its call was cancelled",
+        };
+        write!(
+            f,
+            " ran {TICKS_TO_END} epoch ticks after {since} without ending"
+        )
+    }
+}
+
+impl std::error::Error for Stuck {}
 
 impl Groups {
     fn running(&mut self) -> &mut Running {
@@ -118,37 +160,56 @@ impl WorkerState {
     }
 
     /// A future that ends once the call the component runs now is
-    /// cancelled, and never outside a call. An import that waits ends its
-    /// wait by it.
+    /// cancelled, or once the worker is told to stop. An import that waits
+    /// ends its wait by it.
     pub(crate) fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
-        let cancel = self.context().cancel;
+        let (cancel, stopping) = {
+            let mut groups = self.groups.lock().expect("groups lock");
+            let cancel = groups.running().context.cancel.clone();
+            (cancel, groups.stopping.subscribe())
+        };
+        let cancel = cancel.map(|c| c.subscribe());
         async move {
-            match cancel {
-                Some(cancel) => {
-                    let mut cancelled = cancel.subscribe();
-                    drop(cancel);
-                    let _ = cancelled.wait_for(|&c| c).await.is_ok();
+            let mut stopping = stopping;
+            let cancelled = async move {
+                match cancel {
+                    Some(mut cancel) => {
+                        let _ = cancel.wait_for(|&c| c).await.is_ok();
+                    }
+                    None => std::future::pending().await,
                 }
-                None => std::future::pending().await,
+            };
+            tokio::select! {
+                _ = stopping.wait_for(|&s| s) => {}
+                () = cancelled => {}
             }
         }
     }
 
+    /// Tells every task that the worker stops: their waits end, and each
+    /// that runs on counts its ticks from now.
+    pub(in crate::host) fn told_to_stop(&self) {
+        let groups = self.groups.lock().expect("groups lock");
+        groups.stopping.send_replace(true);
+    }
+
     /// What the store does at an epoch tick, while the component runs. It
     /// yields to the other tasks of the process, unless the task that runs
-    /// was cancelled and has run [`GRACE_TICKS`] since without waiting:
-    /// then the instance traps.
-    pub(in crate::host) fn tick(&self) -> wasmtime::UpdateDeadline {
+    /// has run [`TICKS_TO_END`] ticks since its call was cancelled or the
+    /// worker was told to stop: then the instance ends, with [`Stuck`].
+    pub(in crate::host) fn tick(&self) -> wasmtime::Result<wasmtime::UpdateDeadline> {
         let mut groups = self.groups.lock().expect("groups lock");
+        let stopping = *groups.stopping.borrow();
         let running = groups.running();
         let cancelled = (running.context.cancel.as_ref()).is_some_and(|c| *c.borrow());
-        if cancelled {
-            running.late += 1;
-            if running.late > GRACE_TICKS {
-                return wasmtime::UpdateDeadline::Interrupt;
+        if stopping || cancelled {
+            running.ticks += 1;
+            if running.ticks > TICKS_TO_END {
+                let function = running.context.path.last().cloned();
+                return Err(wasmtime::Error::new(Stuck { function, stopping }));
             }
         }
-        wasmtime::UpdateDeadline::Yield(1)
+        Ok(wasmtime::UpdateDeadline::Yield(1))
     }
 
     /// Gives the call that `group` started the context it runs for.

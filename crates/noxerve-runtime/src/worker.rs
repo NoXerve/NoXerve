@@ -2128,14 +2128,21 @@ async fn run_wasm(
     mut hosted: Hosted,
     events: Events,
     began: oneshot::Sender<Result<(), WorkerError>>,
-    mut stopped: oneshot::Receiver<()>,
+    stopped: oneshot::Receiver<()>,
 ) {
-    let fault = |e: crate::host::HostError| events.emit(Event::Fault(e.to_string()));
-    let start = match hosted.start().await {
+    let fault = |e: crate::host::HostError| events.emit(Event::Fault(e.fault()));
+    let mut stopped = Some(stopped);
+    let start = match hosted.start_unless_stopped(&mut stopped).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(WorkerError::Invalid(format!(
             "the component did not start: {e:?}"
         ))),
+        Err(e) if e.trapped() => {
+            let failed =
+                WorkerError::Invalid(format!("the component did not start: {}", e.fault()));
+            fault(e);
+            Err(failed)
+        }
         Err(e) => Err(e.into()),
     };
     let failed = start.is_err();
@@ -2143,7 +2150,10 @@ async fn run_wasm(
     if failed {
         return;
     }
-    if let Err(e) = hosted.serve(&mut stopped, &fault).await {
+    // Told to stop while `start` ran, it serves nothing.
+    if stopped.is_some()
+        && let Err(e) = hosted.serve(&mut stopped, &fault).await
+    {
         // After a trap nothing runs in the instance, `stop` included.
         let trapped = e.trapped();
         fault(e);

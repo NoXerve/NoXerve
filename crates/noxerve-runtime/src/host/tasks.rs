@@ -31,7 +31,8 @@
 //! passes or its caller stops waiting, the host answers for it at once and
 //! cancels it ([`Cancel`]). The host cannot stop a guest task, so the
 //! task's own waits on the host end, with `cancelled`, and the task ends
-//! at its next wait. Then the slot and share it held are free again.
+//! at its next wait. Then the slot and share it held are free again. One
+//! that reaches no wait ends its instance ([`TICKS_TO_END`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
@@ -63,11 +64,14 @@ pub(crate) const WAITING: usize = TASK_SLOTS;
 /// How deep a chain of calls in place may be, in functions.
 pub(crate) const DEPTH: usize = 16;
 
-/// How many epoch ticks a cancelled call's task may still run, in all,
-/// without waiting on the host. The host cannot stop one task, so past
-/// them the instance traps, which ends every task in it, and the worker
-/// stops serving. A task that reaches a wait first ends there.
-pub(crate) const GRACE_TICKS: u32 = 10;
+/// The CPU bound: how many epoch ticks a task may run, in all, once its
+/// call is cancelled or its worker is told to stop. Its waits on the host
+/// end at once then, so a task that reaches one ends there. One that
+/// reaches none blocks every task of its instance, and the host cannot end
+/// one task, so past these ticks the instance ends, with every call on it.
+/// Those callers hear `unavailable`, and may send again as their laws
+/// allow.
+pub(crate) const TICKS_TO_END: u32 = 10;
 
 /// The exports whose `start` and `stop` begin and end a worker. Level 2's
 /// `start` is async; level 1's is not.
@@ -120,7 +124,7 @@ pub(crate) fn chain(path: &[String], function: &str) -> Result<Vec<String>, Fail
 
 mod groups;
 
-pub(crate) use groups::{Cancel, Context, Groups, Hook, Lends, Lent};
+pub(crate) use groups::{Cancel, Context, Groups, Hook, Lends, Lent, Stuck};
 
 /// What a running piece of work holds.
 #[derive(Clone, Copy, Default)]
@@ -250,14 +254,6 @@ async fn until(driver: &Arc<Driver>, deadline: Option<Deadline>) {
     match deadline {
         Some(deadline) => driver.until(deadline).await,
         None => std::future::pending().await,
-    }
-}
-
-impl HostError {
-    /// Whether this is a trap of the instance, after which nothing runs in
-    /// it.
-    pub(crate) fn trapped(&self) -> bool {
-        matches!(self, HostError::Wasm(e) if e.downcast_ref::<wasmtime::Trap>().is_some())
     }
 }
 
@@ -507,10 +503,10 @@ impl Hosted {
     /// one piece of work goes to `fault`, and the others go on.
     pub(crate) async fn serve(
         &mut self,
-        stopped: &mut oneshot::Receiver<()>,
+        stopped: &mut Option<oneshot::Receiver<()>>,
         fault: &(dyn Fn(HostError) + Send + Sync),
     ) -> Result<(), HostError> {
-        self.serving(Some(stopped), None, fault).await?;
+        self.serving(stopped, None, fault).await?;
         Ok(())
     }
 
@@ -519,6 +515,16 @@ impl Hosted {
     /// for [`serve`](Self::serve). The calls `start` makes have no deadline
     /// to inherit, so each states its own.
     pub async fn start(&mut self) -> Result<Result<(), CallError>, HostError> {
+        self.start_unless_stopped(&mut None).await
+    }
+
+    /// [`start`](Self::start), until `stopped` fires. Then `stopped` is
+    /// taken, `start`'s waits end, and it ends, at its next wait or with
+    /// its instance ([`TICKS_TO_END`]).
+    pub(crate) async fn start_unless_stopped(
+        &mut self,
+        stopped: &mut Option<oneshot::Receiver<()>>,
+    ) -> Result<Result<(), CallError>, HostError> {
         let (pedigree, root) = self.mesh.begin(None, START, &[]);
         let context = Context {
             pedigree: Some(pedigree),
@@ -527,7 +533,7 @@ impl Hosted {
         };
         let faults = Mutex::new(Vec::new());
         let collect = |e: HostError| faults.lock().expect("faults lock").push(e);
-        let started = self.serving(None, Some(context), &collect).await?;
+        let started = self.serving(stopped, Some(context), &collect).await?;
         drop(root);
         if let Some(e) = faults.into_inner().expect("faults lock").into_iter().next() {
             return Err(e);
@@ -538,10 +544,11 @@ impl Hosted {
     /// The serving loop. With `start`, it runs `lifecycle.start` in that
     /// context and the calls of its tree, sets the other jobs aside, and
     /// ends with what `start` gave; without, it serves every job until
-    /// `stopped` fires or the mesh gives no more.
+    /// `stopped` fires or the mesh gives no more. Once `stopped` fires, it
+    /// is taken, and every task is told the worker stops.
     async fn serving(
         &mut self,
-        mut stopped: Option<&mut oneshot::Receiver<()>>,
+        stopped: &mut Option<oneshot::Receiver<()>>,
         start: Option<Context>,
         fault: &(dyn Fn(HostError) + Send + Sync),
     ) -> Result<Option<Result<(), CallError>>, HostError> {
@@ -604,7 +611,7 @@ impl Hosted {
                         break;
                     }
                     let stop = async {
-                        match stopped.as_deref_mut() {
+                        match stopped.as_mut() {
                             Some(stopped) => {
                                 let _ = stopped.await;
                             }
@@ -628,7 +635,14 @@ impl Hosted {
                         },
                     };
                     match step {
-                        Step::Stop => break,
+                        Step::Stop => {
+                            *stopped = None;
+                            acc.with(|mut a| a.get().told_to_stop());
+                            // `start` runs on to its end, which comes soon.
+                            if !starting {
+                                break;
+                            }
+                        }
                         Step::Late => {}
                         Step::Closed => open = false,
                         Step::Ended(ended) => {
@@ -668,7 +682,9 @@ impl Hosted {
             .map_err(HostError::from)?
     }
 
-    /// Calls `lifecycle.stop`.
+    /// Calls `lifecycle.stop`. Every task is told that the worker stops
+    /// first, so that what still runs, `stop` too, ends within
+    /// [`TICKS_TO_END`].
     pub async fn stop(&mut self) -> Result<(), HostError> {
         let exports = Exports {
             instance: self.instance,
@@ -676,6 +692,11 @@ impl Hosted {
         };
         self.store
             .run_concurrent(async move |acc| {
+                acc.with(|mut a| {
+                    let state = a.get();
+                    state.told_to_stop();
+                    state.set_outside(Context::default());
+                });
                 let stop = acc.with(|mut a| {
                     let lifecycle = exports.lifecycle(&mut a);
                     exports.typed::<(), ()>(&mut a, lifecycle, "stop")
