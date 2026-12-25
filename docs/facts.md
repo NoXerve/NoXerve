@@ -1,5 +1,7 @@
 # Facts
 
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
 What holds whatever NoXerve builds. This document lists, each under a stable id, the results that a design discussion may cite instead of deriving them again. There are two kinds, kept apart:
 
 - **Part A, proven results** from the literature (L1, L2, …). Each is a theorem with its source, the rule it forces on NoXerve, and where NoXerve obeys it, or "not yet stated" where no other document says it.
@@ -15,7 +17,7 @@ Ids are stable. A fact is never renumbered; one that stops holding keeps its id 
 
 ## Part A: proven results
 
-The results are grouped by the [layer](contract.md#layers) of the runtime library whose mathematics they belong to, as [design principle 17](README.md#design-principles) asks: each layer states its guarantees in its own mathematics. Results about the environment itself, which every layer assumes (E1 to E4 of the [contract](contract.md#the-contract)), come first.
+The results are grouped by the [layer](contract.md#layers) of NoXerve whose mathematics they belong to, as [design principle 17](README.md#design-principles) asks: each layer states its guarantees in its own mathematics. Results about the environment itself, which every layer assumes (E1 to E4 of the [contract](contract.md#the-contract)), come first.
 
 ### Beneath the stack: the environment
 
@@ -46,7 +48,7 @@ Join-semilattices for the membership, state machines for verdicts and joining, d
 
 | Id | Result | Statement | Rule it forces on NoXerve | Where NoXerve obeys it |
 |---|---|---|---|---|
-| L10 | Rumor spreading (Frieze and Grimmett, 1985; Pittel, 1987; Karp, Schindelhauer, Shenker and Vöcking, 2000) | When each process that knows a piece of news tells one other at random each round, the news reaches all n in log₂ n + ln n + O(1) rounds with high probability; when processes also ask, in log₃ n + O(log log n). | News reaches every worker within O(log n) rounds, and no protocol of one message a round does much better. A rumor is passed on a number of times that grows with log n, and stops there. | The adaptation law of spread ([foundations.md](foundations.md#correctness-data-and-adaptation)); each rumor is sent at most 4⌈log₁₀(n + 1)⌉ times ([placement.md](placement.md#gossip-membership)). The push bound is not yet stated |
+| L10 | Rumor spreading (Frieze and Grimmett, 1985; Pittel, 1987; Karp, Schindelhauer, Shenker and Vöcking, 2000) | When each process that knows a piece of news tells one other at random each round, the news reaches all n in log₂ n + ln n + O(1) rounds with high probability; when processes also ask, in log₃ n + O(log log n). | News reaches every worker within O(log n) rounds, and no protocol of one message a round does much better. A rumor is passed on a number of times that grows with log n, and stops there. | The adaptation law of spread ([foundations.md](foundations.md#correctness-data-and-adaptation)); each rumor is sent at most 4⌈log₁₀(n + 1)⌉ times ([placement.md](placement.md#gossip-membership)). The rounds until a loss is known, and until every worker drops a crashed one, are declared to grow with ln n, as Pittel's bound gives and as the infection-style spread of SWIM does (Das, Gupta and Motivala, 2002), not with the digits of n: from 30 to 300 workers that allows ln 300 / ln 30 = 1.68 times the rounds ([benchmarks.md](benchmarks.md#growth)). The push bound is not yet stated |
 | L11 | Self-stabilization (Dijkstra, 1974) | A system is self-stabilizing when it reaches a legitimate state from any state in finitely many steps, and stays among legitimate states. | Views, copies and, once built, the worker count converge from whatever state crashes and partitions left, once they end, with no reset. A state that a lying process wrote is outside this. | The steps of a service manager ([foundations.md, section 17](foundations.md#17-behaviours-of-the-whole)); views merging after a partition ([placement.md](placement.md#gossip-membership)) |
 
 ### Layer 3: placement
@@ -230,6 +232,7 @@ Statements of the other documents that no test or count shows yet, or that a cou
 - B. Charron-Bost. Concerning the size of logical clocks in distributed systems. Information Processing Letters 39(1), 1991.
 - A. T. Clements, M. F. Kaashoek, N. Zeldovich, R. T. Morris, E. Kohler. The scalable commutativity rule: designing scalable software for multicore processors. SOSP 2013.
 - E. G. Coffman, M. Elphick, A. Shoshani. System deadlocks. ACM Computing Surveys 3(2), 1971.
+- A. Das, I. Gupta, A. Motivala. SWIM: scalable weakly-consistent infection-style process group membership protocol. DSN 2002.
 - E. W. Dijkstra. Self-stabilizing systems in spite of distributed control. CACM 17(11), 1974.
 - A. G. Dimakis, P. B. Godfrey, Y. Wu, M. J. Wainwright, K. Ramchandran. Network coding for distributed storage systems. IEEE Transactions on Information Theory 56(9), 2010.
 - D. Dolev. The Byzantine generals strike again. Journal of Algorithms 3(1), 1982.
