@@ -959,8 +959,10 @@ async fn a_nested_call_inherits_the_deadline_and_caller_of_its_own_call() {
     let bob = run("bob", Duration::from_secs(2));
     park.until(|s| s.parked.contains_key("ada")).await;
     // Bob's call ends by its deadline, and so does the call it made: its
-    // wait is dropped, while ada's waits on.
-    assert!(bob.await.unwrap().is_err());
+    // wait is dropped, while ada's waits on. Bob hears the deadline pass,
+    // or the failure of the call it made, whichever ends first.
+    let bob = bob.await.unwrap();
+    assert!(bob.is_err() || elements(bob.clone()).is_err(), "{bob:?}");
     park.until(|s| s.dropped.contains("bob")).await;
     assert!(park.parked().contains_key("ada"));
     park.release("ada", "go");
