@@ -6,6 +6,18 @@ use stateright::{Model, Property};
 use super::*;
 
 impl DecreeModel {
+    /// Every client whose epoch is certified starts its first use.
+    fn start_clients(&self, w: &mut World) {
+        for (i, &e) in self.clients.iter().enumerate() {
+            if w.clients[i] == Client::Waiting && e <= w.certified {
+                w.clients[i] = Client::Running(e, Vec::new());
+                for m in members(self.place(e as usize)) {
+                    Self::send(w, 10 + i as u8, m, Msg::First(i as u8, e));
+                }
+            }
+        }
+    }
+
     /// Whether member `m` counts out of a completion: dead (see the
     /// reductions), without its state, or dropped and not come back.
     fn counts_out(&self, w: &World, m: u8) -> bool {
@@ -146,7 +158,7 @@ impl Model for DecreeModel {
             n.alive = self.all() & (1 << m) != 0;
             n.settled = bit(0);
         }
-        vec![World {
+        let mut w = World {
             members,
             clients: vec![Client::Waiting; self.clients.len()],
             net: Vec::new(),
@@ -168,7 +180,10 @@ impl Model for DecreeModel {
             nulls: 0,
             flaps: self.flaps,
             broken: 0,
-        }]
+        };
+        self.start_clients(&mut w);
+        Self::canonical(&mut w);
+        vec![w]
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
@@ -227,11 +242,6 @@ impl Model for DecreeModel {
                 actions.push(Action::Resolve(m));
             }
         }
-        for (i, &e) in self.clients.iter().enumerate() {
-            if w.clients[i] == Client::Waiting && e <= w.certified {
-                actions.push(Action::Start(i as u8));
-            }
-        }
         let mut dead: Set = 0;
         for (_, e) in &w.net {
             actions.push(Action::Deliver(*e));
@@ -251,6 +261,7 @@ impl Model for DecreeModel {
                     w.nulls += 1;
                 }
                 w.certified = c as u8;
+                self.start_clients(&mut w);
                 for m in members(self.stems[c - 1] & !self.stems[c]) {
                     if self.unreachable(&w, m) {
                         Self::give_up_pushes(&mut w, m);
@@ -274,6 +285,8 @@ impl Model for DecreeModel {
             Action::Learn(m) => {
                 let to = w.members[m as usize].epoch + 1;
                 self.learn(&mut w, m, to);
+                let complete = w.complete;
+                self.hear_to(&mut w, m, complete);
                 self.settle_held(&mut w, m);
             }
             Action::Hear(m) => {
@@ -327,13 +340,6 @@ impl Model for DecreeModel {
                 w.back |= bit(m);
                 w.comebacks += 1;
                 self.settle_all(&mut w);
-            }
-            Action::Start(i) => {
-                let e = self.clients[i as usize];
-                w.clients[i as usize] = Client::Running(e, Vec::new());
-                for m in members(self.place(e as usize)) {
-                    Self::send(&mut w, 10 + i, m, Msg::First(i, e));
-                }
             }
             Action::Resolve(m) => {
                 let k = w.members[m as usize].epoch;
