@@ -339,7 +339,6 @@ fn an_out_set_beside_unreached_receivers_replays_and_ends_usable() {
     };
     let s0 = m.place(0);
     let mut r = Replay::new(m);
-    r.is("a first use at 0", Action::Start(0));
     r.take("it reaches 1", delivers(10, 1, |x| *x == Msg::First(0, 0)));
     r.is("3 declared", Action::Declare(3));
     r.is("the change to 1", Action::Certify);
@@ -397,14 +396,12 @@ fn a_used_notice_beside_a_change_replays_with_one_first_set() {
     let m = DecreeModel::unreached();
     let s0 = m.place(0);
     let mut r = Replay::new(m);
-    r.is("a first use at 0", Action::Start(0));
     r.take("it reaches 1", delivers(10, 1, |x| *x == Msg::First(0, 0)));
     r.take(
         "its notice reaches 1",
         delivers(10, 1, |x| *x == Msg::Know(s0)),
     );
     r.is("the change to 1", Action::Certify);
-    r.is("a first use at 1", Action::Start(1));
     r.take("it reaches 4", delivers(11, 4, |x| *x == Msg::First(1, 1)));
     r.is("1 learns and pushes", Action::Learn(1));
     r.take(

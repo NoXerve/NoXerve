@@ -60,7 +60,7 @@
 //!   above that epoch is settled, in the step in which it computes that.
 //!   A member that answered a first use with a vote holds it still, and
 //!   answers it again once it learns the decision (rule 9).
-//! - **Clients.** Each client uses the key first at its epoch, once that
+//! - **Clients.** Each client uses the key first at its epoch, as that
 //!   epoch is certified. A member whose epoch is later answers with it,
 //!   and the client asks again there. A client ends once a write quorum
 //!   of the first set it asks voted one value under one ballot, or one
@@ -129,6 +129,23 @@
 //!   way, since a round only settles a value safe at its ballot. An
 //!   answer lost is [`Action::Mute`]. The same holds for a client's
 //!   answers, which only the client reads.
+//! - **A client starts as its epoch is certified.** Until its requests
+//!   arrive, no step reads whether it started, and the search delivers
+//!   them as late as it likes: a run in which it starts later is one in
+//!   which they arrive later.
+//! - **A worker that learns of a change hears, in that step, of every
+//!   completion it has not heard of.** Rules let it hear of the completion
+//!   of the change to `c` after it learned of the change to `c + 1`. In
+//!   between, it differs only in its epoch, as it can push nothing for
+//!   `c + 1` before it heard of `c`. Each step that could reach it in
+//!   between reads it the same way once it heard: a first use, `resolve`
+//!   and `settle` make it hear first; a push answers each first use it
+//!   holds with the later epoch either way; a decision, a death, a
+//!   declaration or a comeback reads nothing of it that the learning
+//!   changed, so it may come before the learning instead. A worker that
+//!   lost its state keeps an epoch and completions heard that no step
+//!   reads. The other order, hearing of `c` before learning of `c + 1`,
+//!   is kept: in between it answers rounds at `c`.
 //! - **Votes below a settled first ballot are dropped at once.** Rule 13
 //!   lets a lifetime drop them at any time after. A reader that keeps to
 //!   the rules never reads one: a transfer reads no epoch below the
@@ -494,8 +511,6 @@ pub enum Action {
     /// A worker declared dead comes back with its state, as a later
     /// lifetime, once a change dropped it.
     Return(u8),
-    /// A client starts its first use.
-    Start(u8),
     /// A worker starts a round.
     Resolve(u8),
     /// A message is handled.
