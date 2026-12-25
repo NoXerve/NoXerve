@@ -66,12 +66,20 @@ impl OutcomeModel {
     /// Two newcomers win places in the first set, which could make a
     /// write quorum on their own. The stem grows from {1, 2} to
     /// {1, 2, 3, 4}: the first set at 0 is {1, 2}, at 1 it is {3, 4, 1}.
-    /// Newcomer 3 may die and newcomer 4 may start again without its
-    /// state: either leaves a write quorum of every first set up, so the
-    /// key must stay usable through it.
+    /// Newcomer 3 may die, which leaves a write quorum of every first set
+    /// up, so the key must stay usable through it.
     pub fn growth(rules: Rules) -> Self {
         Self {
             mortal: bit(3),
+            ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 1, 2], 3, rules)
+        }
+    }
+
+    /// [`Self::growth`] where newcomer 4 may start again without its
+    /// state instead, which leaves a write quorum of every first set up
+    /// too.
+    pub fn growth_lost(rules: Rules) -> Self {
+        Self {
             amnesiac: bit(4),
             ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 1, 2], 3, rules)
         }

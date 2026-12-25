@@ -86,9 +86,10 @@
 //! - **Liveness** is checked only in runs where every first set keeps a
 //!   write quorum up with its state, counting a lifetime declared dead
 //!   and not back as down; with fewer, the key waits as a register that
-//!   lost a majority does. A death or loss of state that leaves every
-//!   write quorum is checked in `growth`, and a lifetime that stays away
-//!   in `one_returning`.
+//!   lost a majority does. A death that leaves every write quorum is
+//!   checked in `growth`, a loss of state that does in `growth_lost`, and
+//!   a lifetime that stays away in `one_returning`; the two newcomers'
+//!   faults in one run are not searched.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -228,6 +229,7 @@ holds_under_the_current_rules! {
     a_lazy_entry_holds: lazy_entry,
     a_stray_holds: stray,
     a_growth_holds: growth,
+    a_growth_with_a_lost_state_holds: growth_lost,
     a_straddling_resolution_holds: straddle,
     pruned_stems_hold: pruned,
     a_lost_state_holds: amnesia,
