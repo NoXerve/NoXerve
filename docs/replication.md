@@ -521,7 +521,7 @@ A worker that left every view before another joined is not waited for, so it kee
   - each member's report on the change promises the completion's ballot.
 
   A replica takes a first use at `e+1` only once it knows the outcome is `void` at every epoch before. No member is exempt.
-- **Carrying.** Each member of `T_e` that learns of `T_e+1` first stops accepting first uses at `e`, in the same step. It then pushes:
+- **Carrying.** Each member of `T_e` that learns of `T_e+1` first stops accepting first uses at `e`, in the same step. Once the change to `e` is complete, so that every push of that change has reached it, it pushes, for each object it holds anything of:
   - what it accepted at `e`, to the rest of the object's set at `e+1`;
   - to the members of the set at `e+1` that are new to it, an earlier `used`, or an **undecided** marker for an earlier epoch whose outcome it does not know.
 
@@ -531,14 +531,14 @@ A worker that left every view before another joined is not waited for, so it kee
 
   After the completion a member knows the outcome at `e` without a question in two cases:
   - a write quorum of the set at `e` pushed the same thing;
-  - nothing was pushed, fewer than a write quorum of that set are in `O_e`, and it holds no marker.
+  - nothing was pushed, at least a write quorum of that set are outside `O_e`, and it holds no marker.
 
-  Any other object takes one round of Paxos on its set at `e`: strays, undecided objects, and first uses before the completion. A round after the completion leaves out the lifetimes in `O_e`, and a lifetime that lost its state takes part in no round of an epoch before its loss. A client that completed a first use tells its set, so a used key's outcome travels decided.
-- **What is kept.** An epoch whose `O_e` could hold a write quorum of some first set is kept, its `T_e` and `O_e`, by every worker. Its region ends in one of two ways:
+  Any other object takes one round of Paxos on its set at `e`: strays, undecided objects, and first uses before the completion. A round after the completion leaves out the lifetimes in `O_e`, unless fewer than a write quorum of the set are outside it: those that come back with their state then answer from what they stored. A lifetime that lost its state takes part in no round of an epoch before its loss. A member keeps its own acceptance and promise until it knows the outcome, also after it left the set: the rounds ask it. A client that completed a first use tells its set, so a used key's outcome travels decided.
+- **What is kept.** An epoch whose `O_e` could leave fewer than a write quorum of some first set outside it is kept, its `T_e` and `O_e`, by every worker. Its region ends in one of two ways:
   - each of those lifetimes comes back with its state and pushes what it held;
   - an audited action, run by a component in kernel mode through the service manager, declares that epoch's undecided keys `void` at once.
 
-  Until then a key waits if fewer than a write quorum of its set are left outside `O_e` and nothing pushed gives its outcome. That is a loss of a majority of its set, as for any register; for a set of two, one is enough. With sets spread over the hierarchy, it takes more than one cluster.
+  Until then a key waits if fewer than a write quorum of its set are left outside `O_e` and nothing pushed gives its outcome: it waits for those lifetimes to come back with their state, and they answer. That is a loss of a majority of its set, as for any register; for a set of two, one is enough. With sets spread over the hierarchy, it takes more than one cluster. The audited action gives up what fewer than a write quorum outside `O_e` may still hold.
 - **Workers that lose their state** take the stem from the keepers and ask forward to the latest epoch. Their earlier lifetime counts out, and a change takes the new lifetime in as a newcomer. A group with one keeper whose state is lost needs an audited re-seed, unless its workers keep no state at all.
 - **Groups that formed apart** have two chains from two founders, and each may have placed a first set of one key. The stem set does not merge them; that case stays open ([protocol.md, section 13](protocol.md#13-open-questions), item 26).
 
