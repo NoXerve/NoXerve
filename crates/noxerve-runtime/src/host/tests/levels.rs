@@ -49,7 +49,7 @@ world kernel {
 ";
 
 /// The platform interfaces a component imports.
-fn platform_imports(host: &Host, component: &Component) -> BTreeSet<String> {
+fn platform_imports(host: &Host, component: &wasmtime::component::Component) -> BTreeSet<String> {
     component
         .component_type()
         .imports(&host.second.engine)
@@ -105,7 +105,7 @@ fn a_component_of_a_level_one_package_cannot_use_level_two() {
     );
     // Level 1's engine has no component-model async, so it could not
     // compile the component either.
-    assert!(Component::new(&host.first.engine, &wasm).is_err());
+    assert!(wasmtime::component::Component::new(&host.first.engine, &wasm).is_err());
 }
 
 #[tokio::test]

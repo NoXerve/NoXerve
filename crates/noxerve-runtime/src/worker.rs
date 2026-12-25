@@ -1338,7 +1338,7 @@ impl WorkerBuilder {
                 };
                 let w = *w;
                 mesh.set_description(w.description.to_value());
-                let hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
+                let mut hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
                 mesh.set_functions(hosted.functions(), hosted.keyed_laws(), hosted.pinned());
                 mesh.set_access(hosted.access());
                 let events = worker.inner.events.clone();

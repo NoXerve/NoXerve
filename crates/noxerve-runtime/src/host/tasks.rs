@@ -375,13 +375,16 @@ fn task<'a>(
                                 outcome
                             }
                             Ran::Gone | Ran::Late => {
+                                // The caller hears the deadline pass, or
+                                // has gone.
                                 if matches!(ran, Ran::Late) {
                                     let _ = reply.send(Err(Failure::new(
                                         FailureKind::Timeout,
                                         "the deadline passed while the call ran",
                                     )));
+                                } else {
+                                    drop(reply);
                                 }
-                                drop(reply);
                                 // The component's task runs on to its next
                                 // wait on the host, which now ends.
                                 cancel.send_replace(true);

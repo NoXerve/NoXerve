@@ -162,7 +162,7 @@ impl WorkerState {
     /// A future that ends once the call the component runs now is
     /// cancelled, or once the worker is told to stop. An import that waits
     /// ends its wait by it.
-    pub(crate) fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
+    pub(crate) fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let (cancel, stopping) = {
             let mut groups = self.groups.lock().expect("groups lock");
             let cancel = groups.running().context.cancel.clone();
