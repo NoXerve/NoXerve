@@ -2,7 +2,9 @@
 //! them: a verdict ends the start its record names, never a later one, and
 //! the news of a death ends it however it comes.
 
-use noxerve_membership::{Event as MemberEvent, Message, START_KEY, Status, Update};
+use noxerve_membership::{
+    Event as MemberEvent, Membership, Message, START_KEY, Status, Update, start_of,
+};
 use noxerve_replication::hold::{HoldVoter, Holder};
 
 use super::*;
@@ -114,8 +116,9 @@ fn a_death_of_an_old_start_told_after_the_new_starts_hello_ends_the_old_one_alon
     }
 }
 
-/// While a worker's new start holds, the others hear that its old start
-/// died, by gossip at a higher incarnation than they hold of the new start.
+/// While a worker's new start holds, and the others' records of the worker
+/// name it, they hear that its old start died, by gossip at a higher
+/// incarnation than they hold of the new start.
 /// Membership's record of the new start wins over it: the new start stays
 /// in the view and is probed. So when the new start crashes in turn,
 /// membership declares it dead, and the hold moves on, long before a record
@@ -129,7 +132,16 @@ fn a_late_death_of_an_old_start_leaves_the_next_start_to_die_on_its_own() {
         let group = Group::new(seed, &world);
         world.run(async move {
             let (old, held) = held_by_a_new_start(&group).await;
-            let id = lifetime(&group, 1).worker;
+            let new = lifetime(&group, 1);
+            let id = new.worker;
+            for machine in [2, 3] {
+                let mesh = group.worker(machine).unwrap().mesh().clone();
+                let named = move |_: &HoldVoter| {
+                    let start = |m: &Membership| start_of(m.member(id)?.meta);
+                    mesh.with_membership(start).flatten() == Some(new.incarnation)
+                };
+                voter(&group, machine).until_voter(named).await;
+            }
             hear_a_late_death(&group, 2, 3, id, old);
             hear_a_late_death(&group, 3, 2, id, old);
             for machine in [2, 3] {

@@ -142,7 +142,8 @@ pub(crate) struct Desk {
     /// The requests that wait for their answer, by the link they came on
     /// and their round.
     waiting: Mutex<BTreeSet<(From, RoundId)>>,
-    /// Told of every decision taken: for the tests.
+    /// Told of every decision taken and every membership event heard: for
+    /// the tests.
     #[cfg(test)]
     decided: tokio::sync::Notify,
 }
@@ -333,17 +334,26 @@ impl Desk {
 #[cfg(test)]
 impl super::HoldRt {
     /// Waits until `ready` holds of this worker's voter: each decision the
-    /// voter takes is an event to look again on.
+    /// voter takes, and each membership event it hears, is an event to look
+    /// again on.
     pub(crate) async fn until_voter(&self, ready: impl Fn(&HoldVoter) -> bool) {
         loop {
             let decided = self.desk.decided.notified();
             tokio::pin!(decided);
             decided.as_mut().enable();
-            if ready(&self.desk.lock().voter) {
+            // A copy, so that `ready` may take other locks.
+            let voter = self.desk.lock().voter.clone();
+            if ready(&voter) {
                 return;
             }
             decided.await;
         }
+    }
+
+    /// Tells those that wait in [`until_voter`](Self::until_voter) that a
+    /// membership event came.
+    pub(super) fn heard(&self) {
+        self.desk.decided.notify_waiters();
     }
 
     /// Whether this worker's voter takes lifetime `incarnation` of `member`

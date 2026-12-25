@@ -28,6 +28,8 @@ impl HoldRt {
             MemberEvent::Refuted { .. } => self.step(mesh, HoldCandidate::suspected),
             MemberEvent::Updated(_) => {}
         }
+        #[cfg(test)]
+        self.heard();
     }
 
     /// Link `link` to `worker` closed, and with it what it carried and

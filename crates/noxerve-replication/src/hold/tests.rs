@@ -635,13 +635,14 @@ fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
     let d = v.durable();
     assert_eq!(d.highest, token(2));
     assert_eq!(d.holder.map(|h| h.worker), Some(20));
-    // The old holder can no longer confirm or release.
+    // The old holder can no longer confirm or release: taken for dead, it
+    // hears so.
     let confirm = HoldRequest::Confirm {
         round: r(3),
         token: token(1),
         version: 0,
     };
-    assert_eq!(refusal(&v.handle(10, &confirm)), Some(Refusal::Superseded));
+    assert_eq!(refusal(&v.handle(10, &confirm)), Some(Refusal::Dead));
     // Back from the dead, it is refused while 20 holds.
     v.verdict(10, Verdict::Alive);
     assert_eq!(
