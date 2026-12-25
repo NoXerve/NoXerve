@@ -61,22 +61,50 @@ impl OutcomeModel {
     }
 
     /// Two newcomers win places in the first set, which could make a
-    /// write quorum on their own, and worker 3 of the set at 0 may die.
+    /// write quorum on their own, and worker 2 of the set at 0 may die.
+    /// The stem grows from {1, 2} to {1, 2, 3, 4}: the first set at 0 is
+    /// {1, 2}, at 1 it is {3, 4, 1}.
     pub fn growth(rules: Rules) -> Self {
+        Self {
+            mortal: bit(2),
+            ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 1, 2], 3, rules)
+        }
+    }
+
+    /// [`Self::growth`] with three workers at 0 and five at 1: the first
+    /// set at 0 is {1, 2, 3}, at 1 it is {4, 5, 1}, and 3 may die. Too
+    /// large to search in full; the plants it was first found with are
+    /// found in it still.
+    pub fn growth_wide(rules: Rules) -> Self {
         Self {
             mortal: bit(3),
             ..Self::scenario(vec![0b1110, 0b11_1110], vec![4, 5, 1, 2, 3], 3, rules)
         }
     }
 
-    /// A resolution that straddles the completion. The first set at 0 is
+    /// A resolution that straddles the completion, the review's execution
+    /// at its smallest. The first set at 0 is {1, 2}, at 1 it is
+    /// {3, 4, 2}. A stray first use reaches only 1; 3 resolves the
+    /// outcome at 0 before the completion, hears 1 (a read quorum of two)
+    /// and settles `used`, which 1 accepts; 1 dies before its push
+    /// arrives, and 2 reports with nothing. Under the second design 2 and
+    /// 4 take `void` from the completion and take a first use at 1, and
+    /// then 3's settle reaches 2, which accepts it: `used` at both epochs.
+    pub fn straddle(rules: Rules) -> Self {
+        Self {
+            mortal: bit(1),
+            ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 2, 1], 3, rules)
+        }
+    }
+
+    /// The review's execution as it was written: the first set at 0 is
     /// {1, 2, 3}, at 1 it is {2, 4, 5}. A stray first use reaches only 1;
     /// 4 resolves the outcome at 0, sees 1's record and settles `used`;
     /// 1 dies before its push arrives, and 2 and 3 report with nothing.
     /// Under the second design 2 and 5 take `void` from the completion and
     /// take a first use at 1, and then 4's settle reaches 2 and 3, which
-    /// accept it: `used` at both epochs.
-    pub fn straddle(rules: Rules) -> Self {
+    /// accept it. Too large to search in full.
+    pub fn straddle_wide(rules: Rules) -> Self {
         Self {
             mortal: bit(1),
             ..Self::scenario(vec![0b1110, 0b11_1110], vec![4, 5, 2, 3, 1], 3, rules)
@@ -84,9 +112,9 @@ impl OutcomeModel {
     }
 
     /// Two resolvers at once, one on each side of the completion, as in
-    /// [`Self::straddle`]: 4 resolves before the completion for the first
-    /// use it holds, and another member of the set at 1, finding one
-    /// record and no quorum, resolves after it. Round messages may be
+    /// [`Self::straddle`]: 3 resolves before the completion for the first
+    /// use it holds, and another member of the set at 1 that does not
+    /// know the outcome from the completion resolves after it. Round messages may be
     /// answered into the void or handled twice, up to `faults`, and a
     /// message of a round given up is still handled.
     pub fn rivals(rules: Rules, faults: u8) -> Self {
@@ -118,12 +146,27 @@ impl OutcomeModel {
         }
     }
 
-    /// A member that lost its state answers a resolution. A first use at 0
+    /// A member that lost its state answers a resolution, at its
+    /// smallest. The first set at 0 is {1, 2}, at 1 it is {3, 4, 1}. A
+    /// first use at 0 completes on 1 and 2, and 1 starts again without
+    /// its state; 3 resolves the outcome at 0 and hears 1 alone (a read
+    /// quorum of two). Under the second design 1 shows nothing, the round
+    /// settles `void`, which 1 and 2 accept, and 3 and 4 take a second
+    /// first use.
+    pub fn amnesia(rules: Rules) -> Self {
+        Self {
+            amnesiac: bit(1),
+            ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 1, 2], 3, rules)
+        }
+    }
+
+    /// The review's execution as it was written. A first use at 0
     /// completes on 1 and 2, and 1 starts again without its state; 4
     /// resolves the outcome at 0 and is answered by 1 and 3. Under the
     /// second design they show nothing, the round settles `void`, and 4
-    /// and 5 take a second first use while 2 still holds the first.
-    pub fn amnesia(rules: Rules) -> Self {
+    /// and 5 take a second first use while 2 still holds the first. Too
+    /// large to search in full.
+    pub fn amnesia_wide(rules: Rules) -> Self {
         Self {
             amnesiac: bit(1),
             ..Self::scenario(vec![0b1110, 0b11_1110], vec![4, 5, 1, 2, 3], 3, rules)

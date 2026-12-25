@@ -138,8 +138,11 @@ macro_rules! holds_under_the_current_rules {
     )*};
 }
 
+// Not searched in full: `shrinking`, `growth_wide`, `straddle_wide` and
+// `amnesia_wide`, which outgrow the cap. Their executions are found under
+// the designs they break, below; the current rules are searched in full
+// on the smaller scenarios of the same executions.
 holds_under_the_current_rules! {
-    a_shrinking_set_holds: shrinking,
     a_lazy_entry_holds: lazy_entry,
     a_stray_holds: stray,
     a_growth_holds: growth,
@@ -173,58 +176,28 @@ fn two_rounds_across_the_completion_break_the_second_design() {
     );
 }
 
-/// The first design: a set that shrinks lets old members take a second
-/// first use.
-#[test]
-#[ignore = "run by the protocol checks"]
-fn a_shrinking_set_breaks_the_first_design() {
-    finds(
-        "shrinking",
-        OutcomeModel::shrinking(Rules::Exempting),
-        ONE_SET,
-    );
+/// Each execution that a review found breaks the design it was found in,
+/// in the scenario it was written as and, where there is one, in its
+/// smallest scenario too.
+macro_rules! breaks {
+    ($($test:ident: $scenario:ident under $rules:ident breaks $property:ident),* $(,)?) => {$(
+        #[test]
+        #[ignore = "run by the protocol checks"]
+        fn $test() {
+            finds(stringify!($scenario), OutcomeModel::$scenario(Rules::$rules), $property);
+        }
+    )*};
 }
 
-/// The first design: a member that entered a set unresolved counts as
-/// resolved at the next epoch.
-#[test]
-#[ignore = "run by the protocol checks"]
-fn a_lazy_entry_breaks_the_first_design() {
-    finds(
-        "lazy entry",
-        OutcomeModel::lazy_entry(Rules::Exempting),
-        ONE_SET,
-    );
-}
-
-/// The first design: a stray met by a freeze leaves the key stuck.
-#[test]
-#[ignore = "run by the protocol checks"]
-fn a_stray_breaks_the_first_design() {
-    finds("stray", OutcomeModel::stray(Rules::Exempting), USABLE);
-}
-
-/// The second design: a resolution that straddles the completion settles
-/// `used` after members took `void`.
-#[test]
-#[ignore = "run by the protocol checks"]
-fn a_straddling_resolution_breaks_the_second_design() {
-    finds("straddle", OutcomeModel::straddle(Rules::Shortcut), ONE_SET);
-}
-
-/// The second design: pruned stems let newcomers take `void` for a key
-/// that the completion left undecided.
-#[test]
-#[ignore = "run by the protocol checks"]
-fn pruned_stems_break_the_second_design() {
-    finds("pruned", OutcomeModel::pruned(Rules::Shortcut), ONE_SET);
-}
-
-/// The second design: a member that lost its state answers a resolution.
-#[test]
-#[ignore = "run by the protocol checks"]
-fn a_lost_state_answering_breaks_the_second_design() {
-    finds("amnesia", OutcomeModel::amnesia(Rules::Shortcut), ONE_SET);
+breaks! {
+    a_shrinking_set_breaks_the_first_design: shrinking under Exempting breaks ONE_SET,
+    a_lazy_entry_breaks_the_first_design: lazy_entry under Exempting breaks ONE_SET,
+    a_stray_breaks_the_first_design: stray under Exempting breaks USABLE,
+    a_straddling_resolution_breaks_the_second_design: straddle_wide under Shortcut breaks ONE_SET,
+    a_small_straddling_resolution_breaks_the_second_design: straddle under Shortcut breaks ONE_SET,
+    pruned_stems_break_the_second_design: pruned under Shortcut breaks ONE_SET,
+    a_lost_state_answering_breaks_the_second_design: amnesia_wide under Shortcut breaks ONE_SET,
+    a_small_lost_state_answering_breaks_the_second_design: amnesia under Shortcut breaks ONE_SET,
 }
 
 /// Each bug planted in the current rules is found, by a test of its own,
@@ -245,10 +218,10 @@ macro_rules! planted_bugs_are_found {
 
 planted_bugs_are_found! {
     a_first_use_after_the_freeze_is_found: FirstUseAfterFreeze in growth,
-    a_carry_that_skips_its_pushes_is_found: SkipPush in growth,
+    a_carry_that_skips_its_pushes_is_found: SkipPush in growth_wide,
     old_members_exempt_is_found: ExemptOldMembers in shrinking,
-    void_despite_a_push_is_found: VoidDespitePush in growth,
-    a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth,
+    void_despite_a_push_is_found: VoidDespitePush in growth_wide,
+    a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth_wide,
     a_report_that_promises_nothing_is_found: DonePromisesNothing in straddle,
     a_lost_state_that_answers_is_found: LostStateAnswers in amnesia,
     pruned_regions_are_found: PruneRegions in pruned,
