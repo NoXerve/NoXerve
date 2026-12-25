@@ -66,6 +66,8 @@ pub(crate) struct Seen {
     dropped: BTreeSet<String>,
     /// What the guest noted, with the worker that noted it.
     notes: Vec<(WorkerId, String)>,
+    /// The mesh of each worker that waited, for the test to watch.
+    meshes: BTreeMap<WorkerId, Arc<crate::mesh::Mesh>>,
 }
 
 /// The `park` import's side in the test.
@@ -166,7 +168,10 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
         .func_wrap_concurrent(
             "park",
             move |accessor: &Accessor<WorkerState>, (tag,): (String,)| {
-                let (me, cancelled) = accessor.with(|mut s| (s.get().me, s.get().cancelled()));
+                let (me, cancelled, mesh) = accessor.with(|mut s| {
+                    let state = s.get();
+                    (state.me, state.cancelled(), state.mesh.clone())
+                });
                 let (release, released) = oneshot::channel();
                 let mut parked = Parked {
                     park: waits.clone(),
@@ -175,6 +180,7 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
                 };
                 {
                     let mut seen = waits.seen.lock().unwrap();
+                    seen.meshes.insert(me, mesh);
                     assert!(
                         seen.parked.insert(tag, (me, Some(release))).is_none(),
                         "each tag waits once"
@@ -724,7 +730,13 @@ async fn start_one_that_calls(dir: &Path) -> (WorkerId, WorkerId, Vec<String>) {
     while a.peers().len() < 2 {
         let _ = events.recv().await;
     }
+    // `b` sees `a` too, so that a call of every worker reaches both.
     let b_id = park.parked()["start"];
+    let b_mesh = park.seen.lock().unwrap().meshes[&b_id].clone();
+    let mut b_events = b_mesh.events.channel.subscribe();
+    while b_mesh.view().members().len() < 2 {
+        let _ = b_events.recv().await;
+    }
     park.release("start", "go");
     let b = started.await.unwrap().unwrap();
     assert_eq!(b.id(), b_id);

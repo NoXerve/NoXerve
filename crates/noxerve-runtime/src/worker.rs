@@ -1344,8 +1344,18 @@ impl WorkerBuilder {
                 let events = worker.inner.events.clone();
                 let host = w.host;
                 let (began, begun) = oneshot::channel();
+                // The stop reaches the tasks through their flag first: the
+                // serving loop does not run while a task runs on without
+                // waiting.
+                let stopping = hosted.stopping();
+                let (forward, forwarded) = oneshot::channel();
                 worker.mesh().driver.spawn(async move {
-                    run_wasm(hosted, events, began, stopped).await;
+                    let _ = stopped.await;
+                    stopping.send_replace(true);
+                    let _ = forward.send(());
+                });
+                worker.mesh().driver.spawn(async move {
+                    run_wasm(hosted, events, began, forwarded).await;
                     drop(host);
                     drop(ended);
                 });

@@ -681,6 +681,13 @@ impl Hosted {
             .map_err(HostError::from)?
     }
 
+    /// The flag that tells this worker's tasks it stops: set it before
+    /// `stopped` fires, from outside the serving loop, which does not run
+    /// while a task runs on without waiting.
+    pub(crate) fn stopping(&self) -> Cancel {
+        self.store.data().stopping()
+    }
+
     /// Calls `lifecycle.stop`. Every task is told that the worker stops
     /// first, so that what still runs, `stop` too, ends within
     /// [`TICKS_TO_END`].

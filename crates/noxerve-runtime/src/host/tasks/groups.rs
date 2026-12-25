@@ -85,7 +85,7 @@ impl std::fmt::Display for Stuck {
         }
         let since = match self.stopping {
             true => "the worker was told to stop",
-            false => "its call was cancelled",
+            false => "its call was cancelled or its deadline passed",
         };
         write!(
             f,
@@ -186,6 +186,13 @@ impl WorkerState {
         }
     }
 
+    /// The flag that tells every task the worker stops. It is set from
+    /// outside the store too, since the serving loop does not run while a
+    /// task runs on without waiting.
+    pub(in crate::host) fn stopping(&self) -> Cancel {
+        self.groups.lock().expect("groups lock").stopping.clone()
+    }
+
     /// Tells every task that the worker stops: their waits end, and each
     /// that runs on counts its ticks from now.
     pub(in crate::host) fn told_to_stop(&self) {
@@ -199,9 +206,13 @@ impl WorkerState {
     /// worker was told to stop: then the instance ends, with [`Stuck`].
     pub(in crate::host) fn tick(&self) -> wasmtime::Result<wasmtime::UpdateDeadline> {
         let mut groups = self.groups.lock().expect("groups lock");
+        // The serving loop does not run while a task runs on without
+        // waiting, so what ends the task is read here: the worker told to
+        // stop, the call cancelled, or its deadline passed.
         let stopping = *groups.stopping.borrow();
         let running = groups.running();
-        let cancelled = (running.context.cancel.as_ref()).is_some_and(|c| *c.borrow());
+        let cancelled = (running.context.cancel.as_ref()).is_some_and(|c| *c.borrow())
+            || (running.context.deadline).is_some_and(|d| self.mesh.driver.passed(d));
         if stopping || cancelled {
             running.ticks += 1;
             if running.ticks > TICKS_TO_END {

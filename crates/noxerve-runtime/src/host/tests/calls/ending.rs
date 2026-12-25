@@ -71,7 +71,7 @@ async fn a_cancelled_call_that_never_waits_ends_its_instance() {
         }
     };
     assert!(
-        why.contains("`probe.spin` ran") && why.contains("its call was cancelled"),
+        why.contains("`probe.spin` ran") && why.contains("its deadline passed"),
         "{why}"
     );
     let notes = park.seen.lock().unwrap().notes.clone();
@@ -95,9 +95,13 @@ async fn a_start_that_never_waits_ends_when_the_worker_is_told_to_stop() {
     // does `start`.
     let (stop, stopped) = oneshot::channel();
     let mut stopped = Some(stopped);
+    let stopping = w.stopping();
     let told = async {
         park.until(|s| s.notes.iter().any(|(_, n)| n == "start-spin"))
             .await;
+        // As the worker does: the flag, which the spinning task reads,
+        // then the signal, which the serving loop reads once it runs.
+        stopping.send_replace(true);
         stop.send(()).unwrap();
     };
     let (started, ()) = tokio::join!(w.start(&mut stopped), told);
@@ -107,5 +111,4 @@ async fn a_start_that_never_waits_ends_when_the_worker_is_told_to_stop() {
         why.contains("`lifecycle.start` ran") && why.contains("told to stop"),
         "{why}"
     );
-    assert!(stopped.is_none(), "the stop was taken");
 }
