@@ -190,25 +190,25 @@ fn faults() -> u8 {
 /// Finds a counterexample in `m` to the property `name`, depth first so
 /// that memory stays small.
 fn finds(what: &str, m: OutcomeModel, name: &'static str) {
-    finds_within(what, m, name, None);
+    finds_by(what, m, name, false);
 }
 
-/// [`finds`], searching runs of at most `steps` steps if given: a
-/// depth-first search can spend its cap deep in the space before it
-/// tries a short run.
-fn finds_within(what: &str, m: OutcomeModel, name: &'static str, steps: Option<usize>) {
+/// [`finds`], breadth first if `breadth`: a depth-first search can spend
+/// its cap deep in the space before it tries a short run.
+fn finds_by(what: &str, m: OutcomeModel, name: &'static str, breadth: bool) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
-    let mut checker = m
+    let checker = m
         .clone()
         .checker()
         .threads(threads())
         .target_state_count(cap())
         .finish_when(HasDiscoveries::AnyOf([name].into()));
-    if let Some(steps) = steps {
-        checker = checker.target_max_depth(steps + 1);
-    }
-    let c = checker.spawn_dfs().join();
+    let c = if breadth {
+        checker.spawn_bfs().join()
+    } else {
+        checker.spawn_dfs().join()
+    };
     let path = c.discovery(name).unwrap_or_else(|| {
         panic!(
             "{what}: no counterexample to {name} in {} states",
@@ -353,17 +353,16 @@ macro_rules! planted_bugs_are_found {
     )*};
 }
 
-/// The report's promise, in the runs of `late` of 21 steps at most: the
-/// run that breaks it, as `late` tells it, takes some 14, and the
-/// scenario's runs go on far longer.
+/// The report's promise, breadth first: the run of `late` that breaks it
+/// is short, and the scenario's runs go on far longer.
 #[test]
 #[ignore = "run by the protocol checks"]
 fn a_report_that_promises_nothing_is_found() {
-    finds_within(
+    finds_by(
         "DonePromisesNothing",
         OutcomeModel::late(Rules::Current).with(OutcomeMutant::DonePromisesNothing),
         AGREE,
-        Some(21),
+        true,
     );
 }
 
