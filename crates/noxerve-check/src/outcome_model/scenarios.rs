@@ -148,11 +148,13 @@ impl OutcomeModel {
     /// report with nothing, and 2 accepts the settle after it reported,
     /// unheard. The report's promise stops that acceptance; without it
     /// 3 and 4 take `void` from the completion and a first use at 1. One
-    /// round message may be answered into the void or handled twice.
+    /// round runs, and one of its answers may be lost.
     pub fn late(rules: Rules) -> Self {
         Self {
             mortal: bit(1),
+            rounds: 1,
             faults: 1,
+            kinds: Faults::Lost,
             ..Self::scenario(vec![0b1110, 0b1_1110], vec![4, 3, 2, 1], 3, rules)
         }
     }
