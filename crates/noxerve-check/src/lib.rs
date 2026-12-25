@@ -33,9 +33,11 @@
 //!   the content from several sources, while links close, sources crash and
 //!   the joining worker's program writes.
 //!
-//! - [`stem_model`]: a Stateright model of the stem set: a change agreed by
-//!   its keepers, and first uses of a key across it. The stem set is not
-//!   built yet, so this model states its rules itself.
+//! - [`stem_model`] and [`outcome_model`]: Stateright models of the stem
+//!   set. The first covers a change agreed by its keepers; the second, the
+//!   outcome of an object at each epoch across changes, under the current
+//!   rules and the two designs before them that reviews found unsound. The
+//!   stem set is not built yet, so these models state its rules themselves.
 //!
 //! [`linearizable`] checks the register and epoch counter histories the bus
 //! and the models record.
@@ -53,6 +55,7 @@ pub mod epoch_model;
 pub mod hold_model;
 pub mod linearizable;
 pub mod move_model;
+pub mod outcome_model;
 pub mod reconcile_model;
 pub mod register_model;
 pub mod stem_model;
