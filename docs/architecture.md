@@ -406,7 +406,7 @@ The host runs each worker in its own WebAssembly VM instance on wasmtime, runs Q
 
 **The node's file tree (planned).** One tree per node, in five classes (`config`, `state`, `cache`, `logs` and `run`), which the host maps to the operating system's own directories and NoXerve lays out the same way everywhere; its paths, the package store with its `current` and `previous` pointers, and each worker's folders are in [model.md](model.md#the-nodes-file-tree-design).
 
-**What a service sees.** A service sees fixed folders only: `/data`, `/cache`, `/tmp`, `/assets` and `/spaces/<name>`, each only if its manifest declares it, through accessors that the SDK generates ([packages.md](packages.md#storage-fixed-places-not-arbitrary-paths)). Today's code gives each worker the spaces its manifest declares under one data directory.
+**What a service sees.** A service sees fixed folders only: `/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>` and `/content/<kind>/<id>`, each only if its manifest declares it, through accessors that the SDK generates ([packages.md](packages.md#storage-fixed-places-not-arbitrary-paths)). Today's code gives each worker the spaces its manifest declares under one data directory.
 
 A component reaches files only through `wasi:filesystem`, and NoXerve implements that interface itself; the rest of WASI comes from wasmtime. One owner, `Spaces`, decides every file operation of a worker: it resolves the descriptor, checks that the space may change, counts what the change costs against the space's size, and only then asks a backend to do it. Nothing else touches the files, so the count cannot drift from what the files hold.
 

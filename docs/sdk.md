@@ -450,7 +450,7 @@ let ui = noxerve::storage::assets()?;  // /assets, read-only
 
 Each function returns the fixed path of a space (see [packages.md](packages.md#storage-fixed-places-not-arbitrary-paths)). If the manifest does not declare the space, or the package has no `assets/` directory, it returns `Error::Denied` with the line to add. A missing declaration then shows up at the first use, not as a file error later. Use `std::fs` for the files themselves.
 
-A service sees five fixed folders, `/data`, `/cache`, `/tmp`, `/assets` and `/spaces/<name>`, and nothing else of the node. Accessors generated from the manifest are to replace these functions (planned), so that a folder the manifest does not declare has no accessor and its use does not compile. Today `/data`, `/cache` and `/assets` exist.
+A service sees fixed folders only, `/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>` and, for the content it accepts, `/content/<kind>/<id>` ([content.md](content.md), planned), and nothing else of the node. Accessors generated from the manifest are to replace these functions (planned), so that a folder the manifest does not declare has no accessor and its use does not compile. Today `/data`, `/cache` and `/assets` exist.
 
 ### Holds
 
