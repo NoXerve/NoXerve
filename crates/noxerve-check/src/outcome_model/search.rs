@@ -3,6 +3,27 @@
 
 use super::*;
 
+impl OutcomeModel {
+    /// Whether worker `m` may come back: it was declared dead, has not
+    /// come back yet, and a certified change dropped it.
+    fn may_return(&self, w: &World, m: u8) -> bool {
+        let n = &w.members[m as usize];
+        n.alive
+            && n.declared
+            && !n.later
+            && (1..=w.certified as usize)
+                .any(|c| self.stems[c - 1] & bit(m) != 0 && self.stems[c] & bit(m) == 0)
+    }
+
+    /// The rounds of resolver `m` end with its lifetime, and leave the
+    /// budget.
+    fn end_rounds(w: &mut World, m: u8) {
+        let ended = w.open.iter().filter(|r| r.by == m).count() as u8;
+        w.rounds -= ended;
+        w.open.retain(|r| r.by != m);
+    }
+}
+
 impl Model for OutcomeModel {
     type State = World;
     type Action = Action;
@@ -23,10 +44,12 @@ impl Model for OutcomeModel {
             open: Vec::new(),
             rounds: 0,
             early: false,
+            ballots: 0,
             faults: self.faults,
             deaf: false,
             firsts: Vec::new(),
             chosen: 0,
+            told: [0; 2],
         }]
     }
 
@@ -39,12 +62,36 @@ impl Model for OutcomeModel {
                 actions.extend([Action::Mute(*e), Action::Twice(*e)]);
             }
         }
-        let over = |m: u8| !w.members[m as usize].alive || w.members[m as usize].lost.is_some();
+        let all = self.stems.iter().fold(0, |a, &s| a | s);
+        for m in members(all) {
+            let n = &w.members[m as usize];
+            if !n.alive {
+                continue;
+            }
+            if self.mortal & bit(m) != 0 {
+                actions.push(Action::Die(m));
+            }
+            if self.amnesiac & bit(m) != 0 && n.lost.is_none() {
+                actions.push(Action::Forget(m));
+            }
+            if self.returning & bit(m) != 0 && !n.declared && n.lost.is_none() {
+                actions.push(Action::Declare(m));
+            }
+            if self.may_return(w, m) {
+                actions.push(Action::Return(m));
+            }
+        }
+        // A lifetime a change may drop: dead, without its state, or
+        // declared dead; a later one replaces none of these.
+        let over = |m: u8| {
+            let n = &w.members[m as usize];
+            !n.alive || n.lost.is_some() || n.declared
+        };
         let next = w.certified as usize + 1;
         if next < self.stems.len() {
             let dropped = self.stems[next - 1] & !self.stems[next];
             // The second design proposed a change only once the one before
-            // was complete; the current one runs them one after another.
+            // was complete; the later ones run them one after another.
             let waits = self.rules == Rules::Shortcut && w.certified > 0;
             if members(dropped).all(over) && (!waits || w.complete == w.certified) {
                 actions.push(Action::Certify);
@@ -52,13 +99,15 @@ impl Model for OutcomeModel {
         }
         if w.complete < w.certified {
             let c = w.complete + 1;
-            let ready = members(self.stems[(c - 1) as usize])
-                .all(|m| w.members[m as usize].done >= c || (self.outcomes() && over(m)));
+            // A later lifetime with its state is waited for (rule 7).
+            let ready = members(self.stems[(c - 1) as usize]).all(|m| {
+                let n = &w.members[m as usize];
+                n.done >= c || (self.outcomes() && n.gone())
+            });
             if ready {
                 actions.push(Action::Complete);
             }
         }
-        let all = self.stems.iter().fold(0, |a, &s| a | s);
         for m in members(all) {
             let n = &w.members[m as usize];
             if !n.alive {
@@ -71,11 +120,11 @@ impl Model for OutcomeModel {
             if n.epoch < w.certified && later & bit(m) != 0 {
                 actions.push(Action::Learn(m));
             }
-            if self.mortal & bit(m) != 0 {
-                actions.push(Action::Die(m));
+            if self.may_report(w, m) {
+                actions.push(Action::Report(m));
             }
-            if self.amnesiac & bit(m) != 0 && n.lost.is_none() {
-                actions.push(Action::Forget(m));
+            if self.prunable(w, m) {
+                actions.push(Action::Prune(m));
             }
             if self.conclusion(w, m).is_some() {
                 actions.push(Action::Conclude(m));
@@ -108,7 +157,7 @@ impl Model for OutcomeModel {
                 let out = members(self.stems[(c - 1) as usize])
                     .filter(|&m| {
                         let n = &w.members[m as usize];
-                        (!n.alive || n.lost.is_some()) && n.done < c
+                        n.gone() && n.done < c
                     })
                     .fold(0, |a, m| a | bit(m));
                 w.complete = c;
@@ -129,6 +178,7 @@ impl Model for OutcomeModel {
                         alive: true,
                         lost: Some(epoch),
                         epoch,
+                        carried: epoch,
                         done: node.done,
                         ..Member::default()
                     };
@@ -137,7 +187,7 @@ impl Model for OutcomeModel {
                     node.held.clear();
                     w.net.retain(|(_, e)| e.to != m);
                 }
-                w.open.retain(|r| r.by != m);
+                Self::end_rounds(&mut w, m);
                 if self.outcomes() {
                     for n in w.members.iter_mut() {
                         for p in n.pushing.iter_mut() {
@@ -147,6 +197,36 @@ impl Model for OutcomeModel {
                 }
                 self.settle_all(&mut w);
             }
+            Action::Declare(m) => {
+                // Its lifetime is over for the stem, so pushes to it count
+                // as taken. It still runs, and may still hear and answer.
+                w.members[m as usize].declared = true;
+                for n in w.members.iter_mut() {
+                    for p in n.pushing.iter_mut() {
+                        *p &= !bit(m);
+                    }
+                }
+                self.settle_all(&mut w);
+            }
+            Action::Return(m) => {
+                let ignores = self.return_ignores();
+                let outs = w.outs;
+                let n = &mut w.members[m as usize];
+                n.later = true;
+                // Its own records at the epochs up to the last whose
+                // completion counted it out, under the third design.
+                let last = (0..EPOCHS - 1).rev().find(|&j| outs[j + 1] & bit(m) != 0);
+                if let Some(last) = last.filter(|_| ignores) {
+                    let own = n.accepted.iter_mut().zip(n.promised.iter_mut());
+                    for (a, p) in own.take(last + 1) {
+                        *a = None;
+                        *p = 0;
+                    }
+                }
+                self.settle_all(&mut w);
+            }
+            Action::Report(m) => self.report(&mut w, m),
+            Action::Prune(m) => self.prune(&mut w, m),
             Action::Start(i) => {
                 let e = self.clients[i as usize];
                 w.clients[i as usize] = Client::Running(0);
@@ -156,19 +236,20 @@ impl Model for OutcomeModel {
             }
             Action::Conclude(m) => {
                 for (j, o) in self.conclusion(&w, m)? {
-                    w.members[m as usize].known[j] = Some(o);
+                    Self::know(&mut w, m, j, o);
                 }
                 self.settle_held(&mut w, m);
             }
             Action::Resolve(m) => {
                 let j = self.to_resolve(&w, m)?;
                 w.rounds += 1;
+                w.ballots += 1;
                 w.early |= w.complete <= j;
-                let after = self.current() && w.complete > j;
+                let after = self.since_third() && w.complete > j;
                 let ballot = if after {
-                    COMPLETION + w.rounds
+                    COMPLETION + w.ballots
                 } else {
-                    w.rounds
+                    w.ballots
                 };
                 w.open.push(Round {
                     by: m,
@@ -207,17 +288,21 @@ impl Model for OutcomeModel {
         vec![
             Property::always(
                 "a key has at most one first set",
-                |m: &OutcomeModel, w: &World| {
-                    let mut sets = w.firsts.iter().map(|&e| m.place(e as usize)).chain(
-                        (0..EPOCHS)
-                            .filter(|&j| w.chosen & bit(j as u8) != 0)
-                            .map(|j| m.place(j)),
-                    );
-                    match sets.next() {
-                        Some(first) => sets.all(|s| s == first),
+                |_: &OutcomeModel, w: &World| {
+                    let mut epochs = w
+                        .firsts
+                        .iter()
+                        .map(|&e| e as usize)
+                        .chain((0..EPOCHS).filter(|&j| w.chosen & bit(j as u8) != 0));
+                    match epochs.next() {
+                        Some(first) => epochs.all(|e| e == first),
                         None => true,
                     }
                 },
+            ),
+            Property::always(
+                "an outcome is one at each epoch",
+                |_: &OutcomeModel, w: &World| w.told[0] & w.told[1] == 0,
             ),
             Property::always("the key stays usable", |m: &OutcomeModel, w: &World| {
                 if !m.live || w.deaf || m.lost_a_quorum(w) {
@@ -225,7 +310,7 @@ impl Model for OutcomeModel {
                 }
                 let mut next = Vec::new();
                 m.actions(w, &mut next);
-                !next.is_empty() || m.usable(w)
+                next.iter().any(|a| !a.is_fault()) || m.usable(w)
             }),
             Property::sometimes("a first use completes", |_, w: &World| !w.firsts.is_empty()),
             Property::sometimes("two rounds straddle the completion", |_, w: &World| {
