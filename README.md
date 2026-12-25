@@ -172,6 +172,7 @@ Each of these is left out on purpose; [docs/decisions.md](docs/decisions.md#what
 
 ```text
 wit/noxerve.wit           the contract between a hosted service and its host (WIT)
+wit/host/                 noxerve:host, unstable: what NoXerve, linked into each worker, imports from its host (WIT)
 spec/vectors/             test vectors for the protocol
 crates/
   noxerve-runtime         NoXerve's logic in Rust today: workers, clients, admission, routing, state; it splits into the WebAssembly library, the host (`noxerve-host`, planned) and the client component (planned)
@@ -183,6 +184,8 @@ crates/
   noxerve-replication     the coordination ladder: map (CRDT), log, blob, register (ABD), hold, stamps and quorums; queries labelled monotone or linear
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack, signatures
+  noxerve-version         the four version numbers: protocol version, API level, NoXerve's release, a service's version
+  noxerve-layout          a node's file tree, as paths: the five roots on each system, the store, each worker's folders, what a service sees
   noxerve-sdk             the Rust SDK hosted services use (`#[noxerve::service]`; see docs/sdk.md)
   noxerve-sim             scale simulations, deterministic by seed: placement, balance, fan-out, relays, membership and failure detection under stress
   noxerve-bench           benchmarks of the hot paths, counted in instructions and held to a committed baseline

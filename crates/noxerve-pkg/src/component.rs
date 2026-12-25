@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use noxerve_version::ApiLevel;
+
 use crate::{Error, Manifest, Mode};
 
 /// The interface namespace every node provides.
@@ -68,6 +70,15 @@ pub fn declared_laws(wasm: &[u8]) -> Result<Option<String>, Error> {
 pub fn platform_interface(name: &str) -> Option<&str> {
     let rest = name.strip_prefix(PLATFORM)?;
     Some(rest.split_once('@').map_or(rest, |(n, _)| n))
+}
+
+/// The API level that `name`, an interface of the platform with its
+/// version, belongs to: `noxerve:platform/log@0.1.0` gives level 1.
+/// `None` outside the platform or without a version, `Some(None)` for a
+/// version of the platform that is no level.
+pub fn platform_level(name: &str) -> Option<Option<ApiLevel>> {
+    let (_, version) = name.strip_prefix(PLATFORM)?.split_once('@')?;
+    Some(ApiLevel::of_platform_version(version))
 }
 
 /// Whether `name` (`namespace:package/interface@version`) is a kernel
@@ -155,6 +166,8 @@ impl Interfaces {
     /// * Every exported function has a law in `[laws]`, every law names an
     ///   exported function, and an effect key names one of its parameters.
     /// * Every `[access]` entry but `*` names an exported function.
+    /// * Every platform interface it imports or exports is of an API level
+    ///   no higher than `[service] min-level`.
     /// * Platform imports are those of the user world, and the kernel
     ///   interfaces only with `[service] mode = "kernel"`; the platform
     ///   exports are `lifecycle` and `callables`, and `holds` exactly when
@@ -177,6 +190,18 @@ impl Interfaces {
                 problems.push(format!(
                     "imports `{i}`, which the platform's worlds do not offer"
                 ));
+            }
+        }
+        let min = manifest.service.min_level;
+        for name in self.imports.iter().chain(&self.exports) {
+            match platform_level(name) {
+                Some(None) => problems.push(format!(
+                    "uses `{name}`, a version of the platform that is no API level"
+                )),
+                Some(Some(level)) if level > min => problems.push(format!(
+                    "uses `{name}`, which needs API level {level}; [service] min-level is {min}"
+                )),
+                _ => {}
             }
         }
         let assigned: Vec<&String> = manifest

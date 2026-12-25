@@ -201,6 +201,8 @@ fn defaults_apply() {
     assert_eq!(m.limits.memory_mb, 64);
     assert!(!m.capabilities.process);
     assert_eq!(m.service.mode, Mode::User);
+    assert_eq!(m.service.min_level, noxerve_version::ApiLevel::FIRST);
+    assert_eq!(m.service.target_level, noxerve_version::ApiLevel::FIRST);
     assert_eq!(m.state["greetings"].kind, StateKind::Counter);
     assert_eq!(m.state["rooms"].key.as_deref(), Some("room-id"));
     assert_eq!(m.storage.data, Some(Space { size_mb: 16 }));
@@ -470,9 +472,56 @@ fn rejects_bad_manifests() {
         format!("{base}[holds.leader]\nper-key=true"),
         format!("{base}[holds.leader]\nfences=[\"jobs\"]"),
         format!("{base}[holds.rooms]\n[state.rooms]\nkind=\"map\""),
+        format!("{base}min-level=0"),
+        format!("{base}min-level=3\ntarget-level=2"),
     ] {
         assert!(Manifest::parse(&bad).is_err(), "accepted:\n{bad}");
     }
+}
+
+/// A service id names folders on every node, so it is one lowercase path
+/// segment that means one file on every system.
+#[test]
+fn service_ids_are_names_for_every_file_system() {
+    let manifest = |id: &str| format!("[service]\nid=\"{id}\"\nname=\"x\"\nversion=\"1\"\n");
+    for bad in [
+        "",
+        "Org.Example.Shop",
+        "con",
+        "nul.txt",
+        "com0",
+        "lpt0.txt",
+        "a.",
+        ".",
+        "..",
+        "a/b",
+    ] {
+        assert!(Manifest::parse(&manifest(bad)).is_err(), "accepted {bad:?}");
+    }
+    for good in ["org.example.shop", "a", "x-1_y", "console"] {
+        Manifest::parse(&manifest(good)).unwrap();
+    }
+}
+
+/// `target-level` defaults to `min-level`, so `min-level` alone may name
+/// a level above the first.
+#[test]
+fn target_level_defaults_to_min_level() {
+    use noxerve_version::ApiLevel;
+    let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n";
+    let level = |n| ApiLevel::new(n).unwrap();
+    let m = Manifest::parse(&format!("{base}min-level=2")).unwrap();
+    assert_eq!(
+        (m.service.min_level, m.service.target_level),
+        (level(2), level(2))
+    );
+    let m = Manifest::parse(&format!("{base}min-level=2\ntarget-level=3")).unwrap();
+    assert_eq!(m.service.target_level, level(3));
+    let m = Manifest::parse(&format!("{base}target-level=3")).unwrap();
+    assert_eq!(
+        (m.service.min_level, m.service.target_level),
+        (ApiLevel::FIRST, level(3))
+    );
 }
 
 #[test]

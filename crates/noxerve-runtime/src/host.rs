@@ -147,6 +147,10 @@ pub enum HostError {
     /// the component does not export `noxerve:platform/holds`.
     #[error("{0}")]
     Holds(String),
+    /// The package needs a newer API level than this node serves: its
+    /// `min-level` is above [`noxerve_version::ApiLevel::NEWEST`].
+    #[error("{0}")]
+    Level(String),
     /// The host runs workers of another service, and runs one service
     /// only: workers of different services do not share a process.
     #[error(
@@ -165,6 +169,7 @@ impl HostError {
     pub fn failure(&self) -> Failure {
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
+            HostError::Level(_) => FailureKind::Unavailable,
             HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
             HostError::KernelMode(_) | HostError::Holds(_) | HostError::OtherService { .. } => {
                 FailureKind::Denied
@@ -400,6 +405,7 @@ impl Hosted {
         manifest: Manifest,
         config: HostedConfig,
     ) -> Result<Self, HostError> {
+        check_level(&manifest)?;
         host.claim(&manifest.service.id)?;
         check_mode(&host.engine, component, &manifest, config.kernel.is_some())?;
         let linker = if config.kernel.is_some() {
@@ -557,6 +563,12 @@ fn check_mode(
             kernel_imports.join(", ")
         ))),
     }
+}
+
+/// Refuses a package whose `min-level` is above the newest API level this
+/// node serves.
+fn check_level(manifest: &Manifest) -> Result<(), HostError> {
+    crate::packages::too_new(manifest).map_or(Ok(()), |why| Err(HostError::Level(why)))
 }
 
 /// `example:hello/greet@0.1.0` → `greet`.

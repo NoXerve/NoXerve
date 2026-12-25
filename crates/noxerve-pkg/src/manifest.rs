@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use noxerve_version::ApiLevel;
 use serde::{Deserialize, Serialize};
 
 use super::access::Who;
@@ -91,6 +92,17 @@ pub struct Service {
     /// kernel mode; the package asks, it never grants.
     #[serde(default)]
     pub mode: Mode,
+    /// The oldest API level the service runs at: the packer refuses a
+    /// component that imports the platform above it, and a node whose
+    /// level is below it refuses to load it. Default 1, the level of
+    /// `noxerve:platform@0.1.0`.
+    #[serde(default = "first_level")]
+    pub min_level: ApiLevel,
+    /// The API level whose behaviour the service was built and tested for;
+    /// at least `min-level`. Default `min-level`: [`Manifest::parse`] sets
+    /// it, since serde's default cannot read another field.
+    #[serde(default = "first_level")]
+    pub target_level: ApiLevel,
 }
 
 /// `[service] mode`: which platform interfaces a hosted service may import.
@@ -240,6 +252,10 @@ impl Default for Limits {
     }
 }
 
+fn first_level() -> ApiLevel {
+    ApiLevel::FIRST
+}
+
 fn sixty_four() -> u32 {
     64
 }
@@ -247,7 +263,16 @@ fn sixty_four() -> u32 {
 impl Manifest {
     /// Parses and validates a manifest.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let m: Manifest = toml::from_str(text).map_err(|e| Error::Manifest(e.to_string()))?;
+        let parse_error = |e: toml::de::Error| Error::Manifest(e.to_string());
+        let mut m: Manifest = toml::from_str(text).map_err(parse_error)?;
+        let table: toml::Table = toml::from_str(text).map_err(parse_error)?;
+        let target_given = table
+            .get("service")
+            .and_then(|s| s.get("target-level"))
+            .is_some();
+        if !target_given {
+            m.service.target_level = m.service.min_level;
+        }
         m.validate()?;
         Ok(m)
     }
@@ -255,16 +280,19 @@ impl Manifest {
     /// Checks fields that serde cannot.
     pub fn validate(&self) -> Result<(), Error> {
         let s = &self.service;
-        if s.id.is_empty()
-            || !s
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
-        {
-            return Err(Error::Manifest(format!("invalid service id `{}`", s.id)));
+        // The id names the service's folders on every node, so it follows
+        // the node's rule for names in paths.
+        if let Err(e) = noxerve_layout::check_name("service id", &s.id) {
+            return Err(Error::Manifest(format!("invalid service id: {e}")));
         }
         if s.version.is_empty() {
             return Err(Error::Manifest("version must not be empty".into()));
+        }
+        if s.target_level < s.min_level {
+            return Err(Error::Manifest(format!(
+                "target-level {} is below min-level {}",
+                s.target_level, s.min_level
+            )));
         }
         safe_relative(&s.component)?;
         if let Some(max) = self.workers.max
