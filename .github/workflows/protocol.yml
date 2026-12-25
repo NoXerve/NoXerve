@@ -139,7 +139,7 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "1"
           NOXERVE_MODEL_STATES: "800000000"
-        run: cargo test --release --locked -p noxerve-check --test decree_model -- two_rounds --include-ignored --nocapture --test-threads 1
+        run: cargo test --release --locked -p noxerve-check --test decree_model -- two_rounds_hold --include-ignored --nocapture --test-threads 1
       - name: An object's decree across stem changes, the planted bugs
         if: ${{ matrix.check == 'decree plants' }}
         timeout-minutes: 50
