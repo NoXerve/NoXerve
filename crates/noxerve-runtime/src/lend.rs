@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
 use noxerve_placement::WorkerId;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::hold::{
     Hold, HoldError, HoldEvent, HoldRt, Token, certificate_to_wire, refusal_to_wire, token_to_wire,
@@ -177,6 +177,13 @@ impl Lending {
         }
     }
 
+    /// Whether the client on `link` may become the lessee now. It may if
+    /// no client is, no release is under way, and no client waits before
+    /// it.
+    fn may_take_turn(st: &LendState, link: u64) -> bool {
+        st.lessee.is_none() && !st.releasing && st.queue.front().is_none_or(|&f| f == link)
+    }
+
     /// Whether the client on `link` gave up waiting; forgets it if so.
     fn take_cancel(st: &mut LendState, link: u64) -> bool {
         let before = st.cancelled.len();
@@ -214,8 +221,7 @@ impl Lending {
                         )),
                     };
                 }
-                let turn = st.queue.front().is_none_or(|&f| f == link.id);
-                if st.lessee.is_none() && !st.releasing && turn {
+                if Self::may_take_turn(&st, link.id) {
                     st.queue.retain(|&l| l != link.id);
                     st.lessee = Some(link.id);
                     break;
@@ -333,15 +339,31 @@ impl Lending {
             st.lent = None;
             self.rt.set_lent(false);
         }
+        // In a task of its own, as a release that `release` starts. The
+        // release goes on if the client stops waiting for the answer, and
+        // the lending ends however the task ends.
         let hold = self.hold(mesh);
-        let result = match handover {
-            true => match hold.handover_next().await {
-                Err(HoldError::UnknownSuccessor) => hold.release().await,
-                handed => handed,
-            },
-            false => hold.release().await,
+        let ending = Released(self.clone());
+        let (done, answer) = oneshot::channel();
+        mesh.driver.spawn(async move {
+            let result = match handover {
+                true => match hold.handover_next().await {
+                    Err(HoldError::UnknownSuccessor) => hold.release().await,
+                    handed => handed,
+                },
+                false => hold.release().await,
+            };
+            drop(ending);
+            let _ = done.send(result);
+        });
+        // The task ends without an answer only when the executor stops, and
+        // then the release may not have begun.
+        let Ok(result) = answer.await else {
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                "the worker stopped, and the release may not have begun",
+            ));
         };
-        self.end();
         match result {
             Ok(()) => Ok(LocalHoldAnswer::Done),
             // Lost already; the client is no longer the holder.
@@ -365,14 +387,15 @@ impl Lending {
         self.rt.set_lent(false);
         drop(st);
         let hold = self.hold(mesh);
-        let this = self.clone();
+        let released = Released(self.clone());
         mesh.driver.spawn(async move {
             let _ = hold.release().await;
-            this.end();
+            drop(released);
         });
     }
 
-    /// A release ended: the next client may take its turn.
+    /// A release ended, or its task was dropped. The next client may take
+    /// its turn.
     fn end(&self) {
         {
             let mut st = self.lock();
@@ -486,6 +509,17 @@ impl Lending {
     }
 }
 
+/// A release under way, until its task ends however it ends, also if it
+/// is dropped before it runs, as by an executor that stops. Then the next
+/// client may take its turn.
+struct Released(Arc<Lending>);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// What a local client's `try` hears for the voters' refusal `r`. One that
 /// names a worker ranked before this one, which wants the hold, is
 /// "gives-way", which names no worker.
@@ -497,18 +531,4 @@ fn refused(r: Refusal) -> LocalHoldAnswer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_try_refused_for_a_worker_named_gives_way() {
-        assert_eq!(
-            refused(Refusal::Named { holder: 7 }),
-            LocalHoldAnswer::GivesWay
-        );
-        assert!(matches!(
-            refused(Refusal::Stale),
-            LocalHoldAnswer::Refused(_)
-        ));
-    }
-}
+mod tests;

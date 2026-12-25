@@ -69,8 +69,14 @@ impl Worker {
         if let Some(served) = served {
             let _ = served.await;
         }
-        self.inner.native.lock().expect("native lock").clear();
+        // Dropped with the lock released. What a function keeps may take
+        // locks as it goes, this one among them.
+        let functions = std::mem::take(&mut *self.inner.native.lock().expect("native lock"));
+        drop(functions);
         self.inner.claim.end().await;
         handover
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;
