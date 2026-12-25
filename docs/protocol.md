@@ -1714,41 +1714,155 @@ A worker that receives `query` MUST, in this order: add the sender to its univer
 
 For each key listed, the catching-up worker takes, of the sets listed, those in `unsure` included: the largest one that grew from another; else the largest that a majority of its members listed without `unsure`; else the largest of which a majority are members that listed it, members that were not asked, members that listed any set of the key with `unsure`, or the worker itself if it lost its state, one without the worker itself before one with it; else none. For a key it takes a set for and holds no pin for, it stores a replica that knows that set and the one it grew from. If the worker lost its state, the replica is **recovering** if any set listed for the key, as `set` or `sealed`, holds the worker, or if the worker has not heard somebody yet (below); and the worker stores with it the other first sets listed. If neither is so, the worker was in no set of the key: a set is installed only once a write quorum of the one before sealed it, and one of those lists it. If the set holds the worker otherwise, and grew, the replica **awaits** an install. Otherwise it holds nothing but the set. The worker has then caught up. Every key that was not listed starts at zero: a key that a worker that lost its state kept before is listed, since another replica of each quorum that counted it keeps the key, or is kept by a worker it has not heard. A worker that started with its state starts nothing at zero that it kept.
 
-**Stem set (designed, not built yet).** This replaces the universe as what first sets are placed over, and the catch-up of a worker that joins (above): [foundations.md, section 8](foundations.md#8-replica-sets-and-quorum-systems) defines it, and [replication.md](replication.md#register-leaderless-quorum) gives its costs. A **lifetime** is a worker id and an incarnation (section 2.5); a lifetime is **over** once membership declared it dead, or once a later start of its worker is known.
+**Stem set (designed, not built yet).** This replaces the universe as what first sets are placed over, and the catch-up of a worker that joins (above): [foundations.md, section 8](foundations.md#8-replica-sets-and-quorum-systems) defines it, and [replication.md](replication.md#register-leaderless-quorum) gives its costs. A **lifetime** is a worker id and an incarnation (section 2.5). A lifetime is **over** once membership declared it dead, once a later start of its worker is known, or once it left. That is for good: a lifetime that learns it was declared dead does not refute it, and goes on as a later lifetime.
 
-State. Every worker keeps, stored before it uses it, the **stem**: an epoch `e`, the set `T_e` of lifetimes, at most one per worker, and the certificate of `e`, the founder's lifetime alone at epoch 0 with no certificate. The **keepers** of `T_e` are `place(salt, ids of T_e, "stem", t)`, `t` the largest odd number at most `min(5, |T_e|)`. A keeper also keeps, stored, for the next epoch, the largest ballot it promised and the change it accepted with its ballot. A change names the lifetimes it adds and those it drops; a **certificate** of epoch `e + 1` is the `accepted` answers, each signed with the keeper's peer key over the group's seed digest, `e + 1`, the digest of `T_e` and that of `T_e+1`, of a write quorum of the keepers of `T_e`.
+State. Every worker keeps, stored before it uses it, the **stem**: an epoch `e`, the set `T_e` of lifetimes, at most one per worker, the certificate of `e`, and the decree that completed the change to `e` (rule 7). At epoch 0, `T_0` is the founder's lifetime, with neither. The **keepers** `K_e` are `place(salt, ids of T_e, "stem", t)`, spread over the hierarchy as a replica set is, with `t` the largest odd number at most `min(5, |T_e|)`. Keepers agree on two decrees per epoch, each in a **slot** of its own: `K_e` decide the change to `e + 1`, and `K_e+1` decide its completion. For each slot, a keeper keeps, stored, the largest ballot it promised and the value it accepted with its ballot. A **certificate** of a slot is the `accepted` answers of a write quorum of its keepers. Each answer is signed with the keeper's peer key over the group's seed digest, the slot, and the digests of `T_e` and of the value.
+
+Every replica and voter keeps, with its pin, the **outcome** of its object at each epoch it knows it for:
+- `used` there, with the first set;
+- or `void`, when no first use took effect there.
+
+For an epoch `j` whose first set `S_j` holds its worker, and whose outcome it does not know, it keeps a **record**: the largest ballot it promised for that outcome, and the outcome it accepted with its ballot. A first use at `j` is an acceptance of `used` under ballot 0. Every first use at `j` proposes the same set, so they can share that ballot.
 
 The frame `stem` carries these messages, each a map with one entry:
 
 | Message | Fields | Answer |
 |---|---|---|
-| `{"query": {...}}` | `epoch`: the sender's | `changes`: each certified change after `epoch`, in order, with its certificate |
-| `{"prepare": {...}}` | `epoch`: the next one; `ballot` | `promise`, with the change accepted and its ballot, if any; or `rejected` with the keeper's promise |
-| `{"accept": {...}}` | `epoch`; `ballot`; `change` | `accepted`, signed; or `rejected` with the keeper's promise |
+| `{"query": {...}}` | `epoch`: the sender's | `changes`: each certified change after `epoch`, in order, with its certificate, and its completion's if decided |
+| `{"prepare": {...}}` | `slot`; `ballot`; `base`: the certificate of the stem the slot follows | `promise`, with the value accepted and its ballot, if any; `rejected` with the keeper's promise; or `changes`, if the slot is decided |
+| `{"accept": {...}}` | `slot`; `ballot`; `value`; `base` | `accepted`, signed; `rejected` with the keeper's promise; or `changes` |
 | `{"changed": {...}}` | `epoch`; `change`; `certificate` | `done` with `epoch`, once the receiver did what rule 6 says |
-| `{"push": {...}}` | `epoch`; pins, as an `answer` of the frame `pins` names them | `taken` with `epoch` |
-| `{"resolve": {...}}` | `epoch`; the object and the key | `resolved` with the key's pin, or none |
-| `{"carried": {...}}` | `epoch`: of a change that is complete (rule 7) | none |
+| `{"push": {...}}` | `epoch`; for each object, what rule 6 names | `taken` with `epoch` |
+| `{"complete": {...}}` | `epoch`; the decree; its certificate | none |
+| `{"resolve": {...}}` | the object; `epoch`: that of the outcome asked; `ballot` | `resolved`, with the outcome if the receiver knows it, else its record; or `rejected` with its promise |
+| `{"settle": {...}}` | the object; `epoch`; `ballot`; the outcome | `settled`; or `rejected` with the receiver's promise |
 
 Rules:
 
-1. A key's first set at `e` is `place(salt, ids of T_e, service_id || "/state/" || name, key, min([workers] replicas, |T_e|))`; a hold's first voters at `e` are placed so with the hold's domain and `min(5, |T_e|)`. They take the place of the placement over the universe in the register replica set and voter set rules above; nothing is placed again because a universe grew. A hold's voter set smaller than its count moves to itself and the lifetimes of `T_e` that placement ranks first outside it, so a move still goes to a set that holds the one it leaves, whatever `T_e` dropped.
-2. Every request that names a first set names the epoch it was placed at. A replica or voter with no pin whose stem is older asks the sender with `query` and takes the changes before it answers. One whose stem is newer answers `pinned` with the first set at its own epoch, and `changes` from the request's epoch on. A client that learns a later epoch places again.
-3. A keeper proposes a change, if none is open in its view, once any of these holds for its stem and its view:
-   - a keeper's lifetime is over or left;
-   - the members of the view whose first view is complete and that `T_e` does not hold are at least `ceil(|T_e| / 2)`, or at least one while `|T_e| < 10`;
-   - the lifetimes of `T_e` that are over or left are at least `ceil(|T_e| / 4)`.
+1. **First sets.**
+   - A key's first set at `e` is `place(salt, ids of T_e, service_id || "/state/" || name, key, min([workers] replicas, |T_e|))`.
+   - A hold's first voters at `e` are placed the same way, with the hold's domain and the largest odd number at most `min(5, |T_e|)`.
+   - These replace the placement over the universe in the register replica set and voter set rules above. Nothing is placed again because a universe grew.
+   - A hold's voter set smaller than its count moves to itself plus the lifetimes of `T_e` that placement ranks first outside it. So a move still goes to a set that holds the one it leaves, whatever `T_e` dropped.
+2. **Epochs.** Every request that names a first set names the epoch it was placed at.
+   - A replica or voter with no pin, whose stem is older, asks the sender with `query` and takes the changes before it answers.
+   - One whose stem is newer answers `pinned` with the first set at its own epoch, and with `changes` from the request's epoch on.
+   - A client that learns a later epoch places again.
+3. **Triggers.** A keeper proposes a change when three conditions hold together: it knows the change to `e` complete (rule 7); no change is open in its view; and its stem and view show one of these:
+   - a lifetime of `T_e` is over, or has announced that it is leaving (`health` `draining`, section 9.2);
+   - the members of the view that `T_e` does not hold, and whose metadata says `whole`, are at least `ceil(|T_e| / 2)`, or at least one while `|T_e| < 10`.
 
-   The change drops every lifetime of `T_e` that is over or left. It adds those newcomers, and each later lifetime of a worker of `T_e` that is in the view, in place of the earlier one. The first-ranked keeper in the view proposes; another proposes once every keeper ranked above it is out of its view. A rejected proposer waits for one ranked above it as a register's proposer does (above, operations), and otherwise bids again above the promise it was shown.
-4. A proposer runs one round of single-decree Paxos for `e + 1` on the keepers of `T_e`: `prepare` to all, and, once a write quorum promised, `accept` of the change accepted with the largest ballot among the promises, or its own if none, to all. A keeper decides, stores, and only then answers, as a register replica does. Once a write quorum accepted, the proposer has the certificate.
-5. The proposer sends `changed` to every lifetime of `T_e` and of `T_e+1` but itself. A keeper's metadata names its epoch (`stem`, section 9.2); a worker that sees a later one asks that keeper with `query`.
-6. A worker of `T_e` that learns of `T_e+1`, from `changed`, `changes` or a request, first stores the new stem: from then on it accepts no first use at `e`. Then, for each pin it holds of a key or hold whose first set at `e + 1` holds members that the set at `e` did not, it sends those members `push`. A member pushed to stores the pins before it answers `taken`. The worker answers `done` once each push was taken, and once the change to `e` is complete for it (rule 7), unless `e` is 0. A later lifetime of a worker of `T_e` answers `changed` for the earlier one: it pushes the pins it holds if its worker kept its state, and answers `done` with nothing if it lost it.
-7. A change to `e + 1` is **complete** once every lifetime of `T_e` answered `done`, itself or through a later lifetime of its worker. Its proposer sends `changed` again to those that have not, each time one of them enters its view, and once the change is complete, sends `carried` to every lifetime of `T_e+1` but itself. If the proposer is over first, the first-ranked keeper of `T_e+1` in the view does this in its place.
-8. A replica or voter with no pin whose worker is in the first set of an object at `e + 1`, and was not in its first set at `e`, accepts a first use at `e + 1` only once the object is **resolved** there: a pin of it was pushed, or the change to `e + 1` is complete, or a read quorum of the first set at `e` answered `resolve`. A member that answers `resolve` first stores the stem of the request's epoch, as rule 6 says. If it is not resolved itself for the epoch it entered the object's first set at, it resolves it there by the same rule before it answers. A pin found is the object's set, and the request is answered `pinned` with it. A worker that has the object's first set at `e + 1` by the same rule, as one in it at `e` too, is resolved already: it has been since it entered.
-9. A later lifetime of a keeper whose worker has not lost its state holds the earlier lifetime's keeper state, and answers as that keeper for the epoch the state is for: its promises and acceptances were stored before it answered, so they stand. One whose worker lost its state answers no `prepare` or `accept` until a change takes it in: a keeper that forgot what it promised could break a round. Either way the earlier lifetime is over, so rule 3 proposes a change at once, which takes the later lifetime in its place; until that change, the later lifetime that kept its state answers for the open epoch.
-10. A worker that joins takes the stem with its `admitted` answer (section 9.7). `T_e` is marked on the member list as a bit per member, set if `T_e` holds the lifetime listed, followed by the lifetimes of `T_e` that the list does not hold. It catches up on nothing: it holds no first set until a change takes it in. A worker that lost its state takes the stem from a read quorum of the keepers named in its `admitted` answer's stem, and catches up as above, asking the workers of `T_e` only.
+   The change drops every lifetime of `T_e` that is over or leaving. It adds those newcomers, and each later lifetime of a worker of `T_e` that is in the view, in place of the earlier one.
 
-A key's set changes by no rule here once it is used: a stem change only changes the first set of an object that is not used yet. Rule 8 keeps two first uses from placing two sets. A read quorum that answered `resolve` meets the write quorum of any first use at `e`, whose members stored the later stem before they could answer it. A complete change means that every worker of `T_e` pushed each pin it held, and by induction over the complete changes before it, each held every pin of its sets at `e`. Only a worker whose state was lost holds less, and a key that only such workers held was lost with them, as in a catch-up (above). Once a lifetime is down without a later one, the changes after it do not complete, and first uses on members newly placed go by `resolve` questions. Those cost a read quorum each, and stop only for an object of which a majority of the first set at some epoch is down. Such an object could not have been served then either. Groups that formed apart keep two chains of stems; item 26 of section 13 stays open for them.
+   A keeper accepts no change that drops half of `T_e` or more. That way, keepers on the smaller side of a partition cannot drop the larger side; a larger loss needs a re-seed (rule 12).
+
+   A keeper learns all of this from membership: the verdicts on lifetimes, and two metadata entries (section 9.2). `stem` is the worker's epoch. `whole` is set once the worker's first view is complete.
+
+   Who proposes: the first-ranked keeper in the view. Another keeper proposes only while every keeper ranked above it is out of its view.
+
+   A proposer that gets `rejected` bids again, above the promise shown, if that promise came from a keeper ranked below it or out of its view. Otherwise it waits until it learns the decision, or until that keeper leaves its view. No time ends a wait.
+4. **Agreeing.** A proposer runs one round of single-decree Paxos for a slot, on that slot's keepers:
+   - `prepare` to all;
+   - once a write quorum promised, `accept` to all: of the value accepted with the largest ballot among the promises, or its own value if there is none.
+
+   Both messages carry the certificate of the stem the slot follows. A keeper whose stem is older takes that stem first. A keeper that knows the slot is decided answers with `changes`.
+
+   A keeper decides, stores, and only then answers, as a register replica does. Once a write quorum accepted, the proposer has the certificate.
+5. **Telling.** The proposer sends `changed` to every lifetime of `T_e` and of `T_e+1` but itself. A worker that sees a later `stem` in a member's metadata or in a request asks that member, not a keeper, with `query`: any member can answer it.
+6. **Carrying.** A worker of `T_e` learns of `T_e+1` from `changed`, `changes` or a request. It stores the new stem in the same step in which it handles that message. Every first use it accepted before is stored by then. From then on it accepts no first use at `e`: it acts as if it had promised ballot 1 for every outcome at `e`.
+
+   Then it pushes, batched per receiver. For each object whose first set `S_e` holds it, with `S_e+1` as that object's first set at `e + 1`:
+   - to each member of `S_e+1` but itself: its record at `e`, if it has one;
+   - to each member of `S_e+1` that `S_e` does not hold: the outcome it knows if that is `used` at an earlier epoch; or, for an earlier epoch whose outcome it does not know, what it holds there, marked `undecided`.
+
+   A worker that is pushed to stores what it gets before it answers `taken`. A push to a lifetime that is over counts as taken.
+
+   The worker answers `done` once each push was taken and it knows the change to `e` complete, except at `e` = 0. It waits for no resolution. If it accepts a `settle` at `e` after its `done`, it pushes that record the same way before it answers.
+
+   A later lifetime of a worker of `T_e` that kept its state answers `changed` for the earlier lifetime, from that state. One that lost its state does not answer, and the earlier lifetime is counted out (rule 7).
+
+   A worker that leaves on purpose announces it first, answers `done` for each change open with it, and leaves once the change that drops it is complete.
+7. **Completing.** The proposer keeps the `done` answers. Once every lifetime of `T_e` has answered `done` (itself or through a later lifetime), or is over without having answered, the proposer puts a decree in the completion slot. The decree says that the change is complete, and names `O_e`: the lifetimes of `T_e` that are over and did not answer.
+
+   Once the decree is decided, the proposer sends `complete`, with the decree and its certificate, to every lifetime of `T_e+1` but itself. A `done` from a lifetime in `O_e` that comes after the decree counts for nothing.
+
+   If the proposer is over first, the first-ranked keeper of `K_e+1` in the view takes over. It sends `changed` again to every lifetime of `T_e` whose `done` it does not have, and they answer again.
+
+   Every lifetime of `T_e` either answers or is declared dead, so the decree comes without waiting for any one worker or object.
+8. **Outcomes.** A replica or voter accepts a first use at `e + 1` only once it has stored `void` as the outcome at every epoch up to `e`. This holds whether or not its worker was in the object's first set at `e`.
+
+   Once it knows the change to `e + 1` is complete and has taken every push, it knows the outcome at `e` of each object whose first set at `e + 1` holds it, with `S_e` the object's first set at `e`:
+   - an outcome pushed as `used` at an earlier epoch: that outcome;
+   - records at `e` with one ballot and outcome, from a write quorum of `S_e` (its own record counts): that outcome. First uses count as `used` under ballot 0.
+   - no record of the object pushed, and fewer lifetimes of `S_e` in `O_e` than a write quorum of `S_e`: `void`, provided the outcome at each epoch before is `void`;
+   - otherwise: none. It resolves the outcome (rule 9) before it accepts a first use.
+
+   A later lifetime of a lifetime in `O_j` answers `resolve` and `settle` at `j` only for an object that has at least a write quorum of its first set at `j` in `O_j`. For any other object it holds nothing at `j`.
+9. **Resolving.** A worker that needs the outcome at `j` of an object, and does not know it by rule 8, runs one round of single-decree Paxos on that object's first set `S_j`:
+   - `resolve`, with a ballot above 0, to `S_j`, until a read quorum promised;
+   - `settle` of an outcome to `S_j`, until a write quorum answered `settled`.
+
+   Before it answers `resolve`, a member stores the stem of `j + 1` as rule 6 says, and knows the outcome before `j`, resolving it first if it does not. If the ballot is above its promise, it promises, and answers with the outcome if it knows it, otherwise with its record.
+
+   The outcome to settle:
+   - the one known, if a promise named it;
+   - else the one accepted with the largest ballot;
+   - else `void`.
+
+   A member that accepts `used` pins the object to `S_j`, though it still accepts no first use at `j`: the freeze refuses ballot 0 only. One that accepts `void` drops a pin to `S_j` as a first set. No operation completed on that pin, since `used` would then have had a write quorum under ballot 0.
+
+   The resolver stores the outcome and pushes it to the object's first set at its own epoch, as rule 6 says.
+
+   Resolvers are ranked by the order placement gives that first set, and a rejected one bids again or waits as a proposer does in rule 3.
+10. **Keepers that start again.** A later lifetime of a keeper whose worker kept its state holds the earlier lifetime's keeper state, and answers as that keeper in its open slots. Its promises and acceptances were stored before it answered, so they stand.
+
+    One whose worker lost its state answers no `prepare` or `accept` in a slot opened before it read, from a read quorum of the keepers, the latest certificate. In practice that means only once the change its loss triggers takes it in. A keeper that forgot what it promised could break a round.
+
+    Either way the earlier lifetime is over, so rule 3 proposes a change at once, also while a later lifetime answers in its place.
+11. **Joining.** A worker that joins takes the stem with its `admitted` answer (section 9.7). It trusts the stem as it trusts the member list that the answer comes with. It checks each later change against the keepers of the stem it holds.
+
+    `T_e` is marked on the member list as a bit per member, set if `T_e` holds the lifetime listed. After the list come the lifetimes of `T_e` that the list does not hold.
+
+    A newcomer catches up on nothing: it holds no first set until a change takes it in, and the pushes of that change carry what it needs.
+
+    A worker that lost its state takes the stem from a read quorum of the keepers named in its `admitted` answer's stem, and asks forward with `query` to the latest epoch. It holds no outcome and no record, and is taken in by a change as a newcomer is.
+
+    Replicas of a used set whose workers left `T` are the register's concern (above), not the stem's: they keep answering for their set.
+12. **Re-seeding.** No rule here moves the stem in three cases:
+    - a quorum of `K_e` lost its state;
+    - a quorum of `K_e` is over with no later lifetime;
+    - a change would drop half of `T_e` or more.
+
+    A component in kernel mode can then ask the service manager (section 9.10) to re-seed the group. The request names the epoch and the lifetimes to keep. The manager certifies the change with its own signature, decides its completion with every lifetime not kept in `O_e`, and records both as effect records (section 9.11). This never happens on its own.
+
+    An object that has a write quorum of its first set at some epoch out for good waits. It is undecided, because it may have been used and lost with them. It is decided when one of them comes back with its state, or when the same audited action declares it `void`.
+13. **Upkeep.**
+    - When a link to a worker opens again, each worker sends again what that worker has not answered of `changed`, `push`, `prepare`, `accept`, `resolve` and `settle`. Every one of them is answered the same way twice.
+    - A worker drops a record, and an outcome it was pushed, once it is not in the object's first set at its own epoch, the change that removed it is complete, and it pushed them on.
+    - A worker drops a record once it stored the outcome at that epoch.
+    - Of the stem it keeps only the latest certificate and completion.
+
+**Why this holds.** The argument covers one stem per epoch, a single outcome per object and epoch, stray first uses, and liveness.
+
+- **One stem per epoch.** A stem change and its completion are each one Paxos decree, and a keeper that lost its state votes in no slot it may have voted in before.
+- **One outcome per object and epoch.** The outcome of an object at `j` is the value of one single-decree Paxos on `S_j`. Ballot 0 carries the first uses, which all propose `used` with `S_j`; the freeze at the change to `j + 1` is everyone's promise of ballot 1. Each way a worker learns the outcome agrees with that value:
+  - A resolution is a round of that Paxos.
+  - The rule-8 outcome `used` is a write quorum that accepted one ballot, so it is chosen.
+  - The rule-8 outcome `void` holds only when no member outside `O_j` pushed a record. If `used` was chosen, either under ballot 0 or in a later round, then a write quorum of `S_j` accepted it. That write quorum holds a member outside `O_j`, since fewer than a write quorum are in it. That member pushed its record before its `done`, or, for a `settle` after it, before it answered. So nothing chosen is missed.
+  - A round that starts later finds no record to adopt: members outside `O_j` hold none, and later lifetimes of those in `O_j` hold nothing at `j`. So it settles `void` too.
+- **At most one first set per object.** A first use at `j′` needs a write quorum of `S_j′` holding `void` at every epoch before. So by induction no two epochs both settle `used`. No member is exempt, whether it was in `S_j` or not, whether the set shrank, or however it entered. This closes the cases where a lazily resolved member, or a set that became smaller, let a second first use through.
+- **Stray first uses.** A first use stored by fewer than a write quorum before the freeze is decided like any other:
+  - adopted by a resolution, after which every member that settles pins the set, though frozen;
+  - or outvoted, after which its holder drops it.
+
+  A key is never stuck between a holder that waits for its set and members that refuse it.
+- **Liveness.**
+  - A change needs a quorum of `K_e` up with its state.
+  - Its completion needs every lifetime of `T_e` to answer or be declared dead, and the completion of the change before, which is live by the same argument.
+  - An outcome comes from the decree without a question, or from one resolution, which needs a read quorum and a write quorum of `S_j` up.
+  - An object stays undecided only when a write quorum of its first set at one epoch went out together before carrying it. That object may have been used and lost with them, as a register that lost a majority is.
+
+Groups that formed apart keep two chains of stems; item 26 of section 13 stays open for them.
 
 **Unheard workers.** A worker that lost its state, and has caught up, keeps the workers of its universe whose complete answer it never got since the loss, stored. It asks each as it enters the view, and stores the pins that it names. Until none is left, it accepts a first set only if it has heard more than half of the set's other members; it answers any other with `recovering`. If the key was used before the loss, a quorum of its first set held it: one of those was heard and named it, or the set is refused. Two workers that lost their state would wait for each other: to one of them, an answer with `lost` true counts as that of a worker that is down, and it asks again. What such an answer names is not taken, though its worker may hold a replica that it recovered since and that a later write quorum counted: it may also leave out what it does not know yet. Its worker stays not heard instead. So every first set of which the asker and the workers it has not heard may be a quorum is refused, that key's included, and once that worker has caught up and answers in full, the pins it names are stored: what it holds is not lost, the key only waits for it. A key that no worker heard names, on a set of which the asker and those not heard cannot be a quorum, held a heard worker in every quorum that counted it, and that worker named it.
 
@@ -2365,7 +2479,7 @@ The points below describe what the code does today where its behaviour looks acc
 23. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
 24. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
 25. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
-26. **Two sets for one key or one hold.** A first set is agreed only among workers that are up and in one group (section 9.5). Three cases stay open. A set pinned only by workers that are down or cut off, as a set of one is when its member is down or started again and not yet back in the view of the worker that admits another, is named to no worker that joins meanwhile, or that was still catching up, which can then pin a second set. And two groups that formed apart and then merged can each have pinned a set. The majorities of the two sets need not meet. And a **stray** first set, which fewer than a quorum pinned, is dropped by those that join, and never made void: a member that lost its state, and cannot tell whether it belonged to it, stays unresolved until the key has a quorum on one set without it; and a replica pinned to it counts in no quorum of the key's set until one names that set to it. Neither loses a write, but the key may stop. A replica or voter that recovers with two first sets in use, both of which a quorum may hold, does not choose: it stays unresolved until the object is dropped. A worker that learns of two first sets of a hold in use, from any source, holds neither, and its program is told so (voter-set rule 3). The remedy is an agreed stem set that placement ranks, started as the founding worker alone and changed by its keepers (section 9.5, designed, not built yet); it also ends the rule on unheard workers. It does not merge two groups that formed apart, so that case stays open. Until then, whatever the size of the group, an operator adds a worker only while every other one is up, caught up and in the view of all the others, and stops none of them until the newcomer is restored: it has caught up, has recovered every key and hold, and has heard everyone. A crash meanwhile breaks nothing, but for two narrow cases: a worker chooses a set and answers in full only once its first view is complete, the newcomer waits for every worker it asked, also one that is down, a later start of a newcomer that had not caught up asks whom the earlier start was listed or asked (section 9.5), and a worker that completed an operation on a set grants no other first set of the key, nor one that held the hold on a set, was shown a certificate of it, or knew a first set in use, another first set of the hold. The two cases are a newcomer that crashes after its admission and before it stored the list, and comes back while the only workers that know a key's set are down; and a set known only to workers that are down and to workers that used the key without a replica of it, or held the hold without being a voter of it, which keep that set in memory alone, if two of the three members that placement gives are such workers and started again since; or a set that a worker knew a first set in use beside, in memory alone, and started again before its voter answered on that knowledge. The agreed stem set closes both, and removes the dead first sets that voter-set rule 7 cannot drop, of which the worker's program is told (section 9.5). A dead first set needs no worker down or without its state: voters pinned to a first set refuse a larger one, then drop their own by rule 7 and refuse it too, and when those are most of each set, every first set that placement gives is refused for good, while every worker is up. Only a person forces it until the stem set makes it impossible. A group of three or more needs it too: if two of three are cut off and out of the third's view, a newcomer that joins through the third is told of neither, and both sides can each pin a set with a majority of its own.
+26. **Two sets for one key or one hold.** A first set is agreed only among workers that are up and in one group (section 9.5). Three cases stay open. A set pinned only by workers that are down or cut off, as a set of one is when its member is down or started again and not yet back in the view of the worker that admits another, is named to no worker that joins meanwhile, or that was still catching up, which can then pin a second set. And two groups that formed apart and then merged can each have pinned a set. The majorities of the two sets need not meet. And a **stray** first set, which fewer than a quorum pinned, is dropped by those that join, and never made void: a member that lost its state, and cannot tell whether it belonged to it, stays unresolved until the key has a quorum on one set without it; and a replica pinned to it counts in no quorum of the key's set until one names that set to it. Neither loses a write, but the key may stop. A replica or voter that recovers with two first sets in use, both of which a quorum may hold, does not choose: it stays unresolved until the object is dropped. A worker that learns of two first sets of a hold in use, from any source, holds neither, and its program is told so (voter-set rule 3). The remedy is an agreed stem set that placement ranks, started as the founding worker alone and changed by its keepers (section 9.5, designed, not built yet); it also ends the rule on unheard workers, and decides every stray: the outcome of an object at each epoch is agreed, `used` or `void`, so a stray first use is either taken in by its set or dropped. It does not merge two groups that formed apart, so that case stays open. Until then, whatever the size of the group, an operator adds a worker only while every other one is up, caught up and in the view of all the others, and stops none of them until the newcomer is restored: it has caught up, has recovered every key and hold, and has heard everyone. A crash meanwhile breaks nothing, but for two narrow cases: a worker chooses a set and answers in full only once its first view is complete, the newcomer waits for every worker it asked, also one that is down, a later start of a newcomer that had not caught up asks whom the earlier start was listed or asked (section 9.5), and a worker that completed an operation on a set grants no other first set of the key, nor one that held the hold on a set, was shown a certificate of it, or knew a first set in use, another first set of the hold. The two cases are a newcomer that crashes after its admission and before it stored the list, and comes back while the only workers that know a key's set are down; and a set known only to workers that are down and to workers that used the key without a replica of it, or held the hold without being a voter of it, which keep that set in memory alone, if two of the three members that placement gives are such workers and started again since; or a set that a worker knew a first set in use beside, in memory alone, and started again before its voter answered on that knowledge. The agreed stem set closes both, and removes the dead first sets that voter-set rule 7 cannot drop, of which the worker's program is told (section 9.5). A dead first set needs no worker down or without its state: voters pinned to a first set refuse a larger one, then drop their own by rule 7 and refuse it too, and when those are most of each set, every first set that placement gives is refused for good, while every worker is up. Only a person forces it until the stem set makes it impossible. A group of three or more needs it too: if two of three are cut off and out of the third's view, a newcomer that joins through the third is told of neither, and both sides can each pin a set with a majority of its own.
 27. **Shedding members of a set.** A pinned set only grows (section 9.5), so a key or a hold whose set has lost a majority for good can no longer be used.
 28. **Hold parameters.** Nothing checks that the workers of a group run a hold with the same parameters.
 29. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Workers do not report their load to each other, so a caller cannot see the load that other callers put on a worker, and a worker's own load counts only the calls it chose to run itself.
