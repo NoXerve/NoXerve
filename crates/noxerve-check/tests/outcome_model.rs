@@ -35,7 +35,7 @@ fn trace(m: &OutcomeModel, path: Path<World, Action>) -> String {
 
 /// Checks `m` in full: no property fails that must always hold, and a
 /// first use completes in some run.
-fn holds(what: &str, m: OutcomeModel, also: &[&str]) {
+fn holds(what: &str, m: OutcomeModel, also: &[&'static str]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_dfs().join();
@@ -51,7 +51,10 @@ fn holds(what: &str, m: OutcomeModel, also: &[&str]) {
             panic!("{what}: {name}: counterexample\n{}", trace(&m, path));
         }
     }
-    for name in ["a first use completes"].iter().chain(also) {
+    for name in ["a first use completes"]
+        .into_iter()
+        .chain(also.iter().copied())
+    {
         assert!(c.discovery(name).is_some(), "{what}: never: {name}");
     }
 }
