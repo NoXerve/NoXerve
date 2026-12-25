@@ -174,7 +174,6 @@ mod split;
 mod told;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -931,8 +930,6 @@ pub(crate) struct HoldRt {
     /// checked: its voter's pin is advertised once it is certified so, or
     /// a move made it.
     certified: Mutex<Option<Vec<WorkerId>>>,
-    /// Rounds this worker ran.
-    rounds: AtomicU64,
     /// Notified after every round.
     ticked: Notify,
     changed: Notify,
@@ -1313,7 +1310,6 @@ impl HoldRt {
                 looked: None,
             }),
             certified: Mutex::default(),
-            rounds: AtomicU64::new(0),
             ticked: Notify::new(),
             changed: Notify::new(),
             wake: Notify::new(),
@@ -1354,11 +1350,6 @@ impl HoldRt {
     /// The options this worker runs the hold with.
     pub(crate) fn options(&self) -> &HoldOptions {
         &self.options
-    }
-
-    /// Rounds this worker ran so far.
-    pub(crate) fn rounds(&self) -> u64 {
-        self.rounds.load(Ordering::Relaxed)
     }
 
     /// Waits for this worker's next round.
@@ -1504,7 +1495,6 @@ impl HoldRt {
     /// One round: the candidate's, if it contends or has a round under
     /// way.
     pub(crate) fn round(&self, mesh: &Arc<Mesh>) {
-        self.rounds.fetch_add(1, Ordering::Relaxed);
         let mut st = self.lock();
         if !st.stopped {
             self.refresh(mesh, &mut st);
