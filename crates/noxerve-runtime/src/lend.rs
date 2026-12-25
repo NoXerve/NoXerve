@@ -368,14 +368,15 @@ impl Lending {
         self.rt.set_lent(false);
         drop(st);
         let hold = self.hold(mesh);
-        let this = self.clone();
+        let released = Released(self.clone());
         mesh.driver.spawn(async move {
             let _ = hold.release().await;
-            this.end();
+            drop(released);
         });
     }
 
-    /// A release ended: the next client may take its turn.
+    /// A release ended, or its task was dropped: the next client may take
+    /// its turn.
     fn end(&self) {
         {
             let mut st = self.lock();
@@ -486,5 +487,16 @@ impl Lending {
                 event: news,
             }));
         }
+    }
+}
+
+/// A release under way, until its task ends however it ends, also if it
+/// is dropped before it runs, as by an executor that stops: then the next
+/// client may take its turn.
+struct Released(Arc<Lending>);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
