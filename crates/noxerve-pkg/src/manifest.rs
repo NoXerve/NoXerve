@@ -280,13 +280,10 @@ impl Manifest {
     /// Checks fields that serde cannot.
     pub fn validate(&self) -> Result<(), Error> {
         let s = &self.service;
-        if s.id.is_empty()
-            || !s
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
-        {
-            return Err(Error::Manifest(format!("invalid service id `{}`", s.id)));
+        // The id names the service's folders on every node, so it follows
+        // the node's rule for names in paths.
+        if let Err(e) = noxerve_layout::check_name("service id", &s.id) {
+            return Err(Error::Manifest(format!("invalid service id: {e}")));
         }
         if s.version.is_empty() {
             return Err(Error::Manifest("version must not be empty".into()));

@@ -391,6 +391,14 @@ exports = ["example:tiny/echo@0.1.0"]
             format!("{base}min-level = 3\ntarget-level = 2\n"),
         ),
         ("API level 0", format!("{base}min-level = 0\n")),
+        (
+            "service id with capitals",
+            base.replace("org.example.x", "Org.Example.X"),
+        ),
+        (
+            "service id that is a Windows device",
+            base.replace("org.example.x", "nul.x"),
+        ),
     ];
     let manifests: Vec<Json> = manifest_inputs
         .iter()

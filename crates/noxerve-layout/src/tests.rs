@@ -262,6 +262,8 @@ fn a_name_means_one_file_on_every_system() {
         "nul.txt",
         "com1",
         "com9.tar.gz",
+        "com0",
+        "lpt0.txt",
         "lpt1",
         "lpt9.log",
     ];
@@ -339,6 +341,7 @@ fn every_control_socket_fits_a_unix_socket() {
     // this length, Linux uids have at most 10 digits, Windows user names
     // at most 20 characters.
     let long = "s".repeat(255);
+    let long_worker = "w".repeat(crate::WORKER_ID_MAX);
     let cases = [
         roots(Os::Linux, Mode::System, &[]),
         roots(
@@ -372,7 +375,7 @@ fn every_control_socket_fits_a_unix_socket() {
         ),
     ];
     for roots in cases {
-        let w = roots.worker(&long, &long).unwrap();
+        let w = roots.worker(&long, &long_worker).unwrap();
         let control = w.control().unwrap();
         assert!(
             control.as_os_str().len() <= crate::SOCKET_MAX,
@@ -385,6 +388,12 @@ fn every_control_socket_fits_a_unix_socket() {
     }
 
     let roots = Roots::under("/n");
+    let w = roots.worker("s", &long_worker).unwrap();
+    assert_eq!(w.log().file_name().unwrap().len(), 255);
+    assert!(matches!(
+        roots.worker("s", &"w".repeat(crate::WORKER_ID_MAX + 1)),
+        Err(Error::Name { .. })
+    ));
     let a = roots.worker("a", "1").unwrap();
     assert_eq!(
         a.control().unwrap().parent(),

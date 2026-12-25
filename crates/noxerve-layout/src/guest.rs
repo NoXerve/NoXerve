@@ -11,7 +11,8 @@
 //!
 //! A service never names any other path: not the node's, not its own
 //! folders on the node, not another worker's. The host backs each folder
-//! with one of the worker's folders ([`crate::Worker::backing`]).
+//! with one of the worker's folders (`Worker::backing`, on the node's
+//! side).
 
 use crate::{Class, Error, space_name};
 

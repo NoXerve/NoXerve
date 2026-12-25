@@ -40,6 +40,9 @@
 //! a service sees, which the SDK re-exports.
 
 #![forbid(unsafe_code)]
+// The overview above links the node's side, which is not built without
+// `node`.
+#![cfg_attr(not(feature = "node"), allow(rustdoc::broken_intra_doc_links))]
 
 use std::fmt;
 #[cfg(feature = "node")]
@@ -58,10 +61,18 @@ pub use roots::{Mode, Os, Roots};
 #[cfg(feature = "node")]
 pub use store::{Generations, HASH, Store};
 #[cfg(feature = "node")]
-pub use worker::{SOCKET_MAX, Worker};
+pub use worker::Worker;
 
 /// The version of this layout, which a node keeps in `state/FORMAT`.
 pub const FORMAT: u32 = 1;
+
+/// The most bytes a Unix socket's path may have on every system: macOS
+/// holds 104 with the closing NUL, Linux 108.
+pub const SOCKET_MAX: usize = 103;
+
+/// The most bytes a worker id may have, so that its log's name,
+/// `<worker-id>.log`, is still one path segment of at most 255.
+pub const WORKER_ID_MAX: usize = 251;
 
 /// The five classes of a node's files, by what may happen to them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -94,7 +105,7 @@ impl Class {
         Class::Run,
     ];
 
-    /// The class's name, which is also its folder under [`Roots::under`].
+    /// The class's name, which is also its folder under `Roots::under`.
     pub fn name(self) -> &'static str {
         match self {
             Class::Config => "config",
@@ -111,7 +122,8 @@ impl Class {
 pub enum Error {
     /// A name that is not one plain path segment: lowercase letters,
     /// digits, `.`, `-` and `_`, not ending in `.`, and not `..` or a
-    /// Windows device name such as `nul` or `com1.txt`.
+    /// Windows device name such as `nul` or `com1.txt`; a worker id also
+    /// has at most [`WORKER_ID_MAX`] bytes.
     Name {
         /// What the name names, such as "service id".
         what: &'static str,
@@ -127,7 +139,7 @@ pub enum Error {
     /// WebAssembly: give them with `Roots::under`.
     NoSystem,
     /// A control socket's path, this many bytes long, is longer than a
-    /// Unix socket's may be (`SOCKET_MAX`): give the run class a shorter
+    /// Unix socket's may be ([`SOCKET_MAX`]): give the run class a shorter
     /// root.
     Socket(usize),
 }
@@ -151,7 +163,7 @@ impl fmt::Display for Error {
             Error::Socket(len) => write!(
                 f,
                 "a control socket's path would be {len} bytes, and a Unix socket's holds \
-                 at most 103: give the run folder a shorter root"
+                 at most {SOCKET_MAX}: give the run folder a shorter root"
             ),
         }
     }
@@ -161,9 +173,9 @@ impl std::error::Error for Error {}
 
 /// The names Windows gives its devices: a file named one of them, with or
 /// without an extension and in any case, opens the device instead.
-const DEVICES: [&str; 22] = [
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+const DEVICES: [&str; 24] = [
+    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 /// `name`, if it is one plain path segment that means the same file on
@@ -188,6 +200,14 @@ fn segment<'a>(what: &'static str, name: &'a str) -> Result<&'a str, Error> {
             name: name.into(),
         })
     }
+}
+
+/// Whether `name`, which names `what` (such as "service id"), may be part
+/// of a path in the node's tree: one plain path segment that means the
+/// same file on every system. A manifest checks its service id with it,
+/// so that a node never installs a package it cannot lay out.
+pub fn check_name(what: &'static str, name: &str) -> Result<(), Error> {
+    segment(what, name).map(|_| ())
 }
 
 /// `name`, if a named space may have it: one plain path segment, and not
@@ -247,13 +267,16 @@ impl Roots {
     }
 
     /// The folders of worker `worker_id` of service `service_id`, in
-    /// every class.
+    /// every class. A worker id has at most [`WORKER_ID_MAX`] bytes.
     pub fn worker(&self, service_id: &str, worker_id: &str) -> Result<Worker, Error> {
-        Worker::new(
-            self,
-            segment("service id", service_id)?,
-            segment("worker id", worker_id)?,
-        )
+        let worker_id = segment("worker id", worker_id)?;
+        if worker_id.len() > WORKER_ID_MAX {
+            return Err(Error::Name {
+                what: "worker id",
+                name: worker_id.into(),
+            });
+        }
+        Worker::new(self, segment("service id", service_id)?, worker_id)
     }
 
     /// `cache/compiled/<engine-hash>/<digest>.cwasm`: the component with

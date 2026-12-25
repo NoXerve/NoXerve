@@ -125,7 +125,7 @@ The SDK fixes where everything in a service's project lives, the same for every 
 
 An **API level** is a version of NoXerve's WIT package: level L is `noxerve:platform@1.L.0`, and every item carries the level that introduced it ([packages.md](packages.md#api-levels)). A service declares `[service] min-level`, the oldest level it runs at, and `target-level`, the level it was built and tested for. The SDK holds the service to `min-level` at compile time (planned, step 13 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)):
 
-- **A call above `min` does not compile** unless it sits under a typed guard, which proves that the group's level has the item, and the error names the item and its level.
+- **A call above `min-level` does not compile** unless it sits under a typed guard, which proves that the group's level has the item, and the error names the item and its level.
 - **A guard reads the group's level**, not the node's: each service group runs at one level between `min-level` and `target-level`, raised by a fenced write once every node that hosts it can serve it, so a guard gives the same answer on every worker at one epoch, and a call reads the level once, when it starts.
 - **The packer checks the same rule** against the component's imports, so the level a service needs is read from the binary, not taken on trust.
 

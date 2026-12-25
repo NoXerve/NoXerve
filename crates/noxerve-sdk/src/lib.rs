@@ -84,7 +84,7 @@ pub use state::State;
 
 /// The files a service sees: the fixed folders of [`layout::guest`].
 pub mod layout {
-    pub use noxerve_layout::guest;
+    pub use noxerve_layout::{Error, guest};
 }
 
 /// Bindings for the platform imports. The exports (`lifecycle`,

@@ -390,6 +390,30 @@ fn rejects_bad_manifests() {
     }
 }
 
+/// A service id names folders on every node, so it is one lowercase path
+/// segment that means one file on every system.
+#[test]
+fn service_ids_are_names_for_every_file_system() {
+    let manifest = |id: &str| format!("[service]\nid=\"{id}\"\nname=\"x\"\nversion=\"1\"\n");
+    for bad in [
+        "",
+        "Org.Example.Shop",
+        "con",
+        "nul.txt",
+        "com0",
+        "lpt0.txt",
+        "a.",
+        ".",
+        "..",
+        "a/b",
+    ] {
+        assert!(Manifest::parse(&manifest(bad)).is_err(), "accepted {bad:?}");
+    }
+    for good in ["org.example.shop", "a", "x-1_y", "console"] {
+        Manifest::parse(&manifest(good)).unwrap();
+    }
+}
+
 /// `target-level` defaults to `min-level`, so `min-level` alone may name
 /// a level above the first.
 #[test]

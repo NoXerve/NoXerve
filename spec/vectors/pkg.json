@@ -600,6 +600,14 @@
     {
       "name": "API level 0",
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin-level = 0\n"
+    },
+    {
+      "name": "service id with capitals",
+      "text": "[service]\nid = \"Org.Example.X\"\nname = \"X\"\nversion = \"1.0.0\"\n"
+    },
+    {
+      "name": "service id that is a Windows device",
+      "text": "[service]\nid = \"nul.x\"\nname = \"X\"\nversion = \"1.0.0\"\n"
     }
   ],
   "package": {

@@ -18,7 +18,7 @@
 //! run/control/<hash>                                        its control socket
 //! ```
 //!
-//! A Unix socket's path holds at most [`SOCKET_MAX`] bytes, which a
+//! A Unix socket's path holds at most [`crate::SOCKET_MAX`] bytes, which a
 //! worker's folder may pass, so its control socket sits directly under the
 //! run root, named by 24 hexadecimal digits of a BLAKE3 hash of the
 //! service and worker ids.
@@ -30,11 +30,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::guest::View;
-use crate::{Error, Roots, Store, join, space_name};
-
-/// The most bytes a Unix socket's path may have on every system: macOS
-/// holds 104 with the closing NUL, Linux 108.
-pub const SOCKET_MAX: usize = 103;
+use crate::{Error, Roots, SOCKET_MAX, Store, join, space_name};
 
 /// What the hash that names a control socket is derived for.
 const SOCKET_CONTEXT: &str = "noxerve-layout 1 control socket";

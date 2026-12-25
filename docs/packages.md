@@ -22,7 +22,7 @@ A publisher signs the digest; the signature is a small file next to the package,
 
 ```toml
 [service]
-id = "org.noxerve.example.hello"       # reverse-DNS; letters, digits, . - _
+id = "org.noxerve.example.hello"       # reverse-DNS; lowercase letters, digits, . - _
 name = "Hello"
 version = "0.1.0"
 description = "Echoes text, opens greeting sessions and hands out a callable greeter."
