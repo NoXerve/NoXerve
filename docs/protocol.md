@@ -1789,9 +1789,11 @@ Rules:
 5. **Telling.** The proposer sends `changed`, and later `complete`, to the lifetimes of `T_e` and `T_e+1` over the group's fan-out tree. A worker that sees a later `stem` in a member's metadata or in a request asks that member, not a keeper, with `query`.
 6. **Carrying.** A worker of `T_e` learns of `T_e+1` from `changed`, `changes` or a request. It stores the new stem in the same step in which it handles that message, and with it the freeze for every outcome at `e`. Every first use it accepted before is stored by then, and it accepts none at `e` from then on.
 
-   Then it pushes, batched per receiver. For each object whose first set `S_e` holds it, with `S_e+1` that object's first set at `e + 1`:
+   Then, once it knows the change to `e` complete (at once for `e` = 0), it pushes, batched per receiver: by then every push of that change has reached it. For each object it holds anything of whose first set `S_e` holds it, with `S_e+1` that object's first set at `e + 1`:
    - to each member of `S_e+1` but itself: its record at `e`, if it has one;
-   - to each member of `S_e+1` that `S_e` does not hold: for each earlier epoch, `used` if it knows the outcome is `used` (the receiver pins `S_j` on it), or an **undecided** marker if it does not know the outcome, also when it holds nothing there.
+   - to each member of `S_e+1` that `S_e` does not hold: for each earlier epoch, `used` if it knows the outcome is `used` (the receiver pins `S_j` on it), or an **undecided** marker if it does not know the outcome, also when it holds nothing at that epoch.
+
+   An object it holds nothing of needs no push: if it was used at an earlier epoch, the pushes of the changes since reached every worker of its first sets that kept its state, unless too few of one of those sets were outside the out set, and then a retained region (rule 13) covers that epoch.
 
    A worker that is pushed to stores what it gets before it answers `taken`. A push to a lifetime that is over counts as taken.
 
@@ -1817,10 +1819,12 @@ Rules:
    Once it knows the change to `e + 1` complete and has taken every push, it knows the outcome at `e` of each object whose first set at `e + 1` holds it, with `S_e` the object's first set at `e`:
    - `used` pushed for an epoch: that outcome.
    - Records at `e` with one ballot and outcome, from a write quorum of `S_e`, its own record counted: that outcome. First uses count as `used` under ballot 0.
-   - No record of the object pushed, fewer lifetimes of `S_e` in `O_e` than a write quorum of `S_e`, and `void` at every earlier epoch: `void`.
+   - No record of the object pushed, at least a write quorum of `S_e` outside `O_e`, and `void` at every earlier epoch: `void`.
    - Otherwise: none. It resolves the outcome (rule 9) before it accepts a first use.
 
-   It knows `void` at every earlier epoch exactly when two things hold: it holds no `used` and no undecided marker of the object for an earlier epoch, and no epoch whose stem it keeps by rule 13 has a write quorum of the object's first set there in its `O`. A worker computes that from the stems it keeps, also for a key that no worker holds anything of.
+   It knows `void` at every earlier epoch exactly when two things hold: it holds no `used` and no undecided marker of the object for an earlier epoch, and no epoch whose stem it keeps by rule 13 leaves fewer than a write quorum of the object's first set there outside its `O`. A worker computes that from the stems it keeps, also for a key that no worker holds anything of.
+
+   A worker that dropped what was pushed to it for an epoch (rule 13) derives nothing there by this rule: it resolves the outcome if it needs it.
 
    A client whose first use at `e` completed, on a write quorum of answers, sends `used` to the first set, with its next request or alone. That outcome is decided, since a write quorum accepted it under ballot 0, so the members store it.
 9. **Resolving.** A worker that needs the outcome at `j` of an object, and does not know it by rule 8, runs a round of single-decree Paxos on `S_j`:
@@ -1831,7 +1835,7 @@ Rules:
 
    A member answers neither `resolve` nor `settle` in two cases:
    - its lifetime lost its state at or after `j`, as rule 10 keeps a keeper from voting;
-   - the round is after the decree, and the member is in `O_j` or a later lifetime of one, unless a write quorum of `S_j` is in `O_j`.
+   - the round is after the decree, and the member is in `O_j` or a later lifetime of one, unless fewer than a write quorum of `S_j` are outside `O_j`: the outcome is then theirs to give, and a later lifetime with its state answers from what it stored.
 
    Before it answers either, a member stores the stem of `j + 1` as rule 6 says, with the freeze. If the ballot is above its promise, it promises, and answers `resolve` with the outcome if it knows it, otherwise with its record.
 
@@ -1864,39 +1868,39 @@ Rules:
 
     A worker that lost its state takes the stem from a read quorum of the keepers named in its `admitted` answer's stem, and asks forward with `query` to the latest epoch. It holds no outcome and no record, and is taken in by a change as a newcomer is.
 
-    A later lifetime of a lifetime in some `O_j` ignores only its own outcome records at the epochs up to `j`. It keeps its replicas' pins and values, which are the register's (above).
+    A later lifetime of a lifetime in some `O_j` keeps its outcome records, and its replicas' pins and values, which are the register's (above). Rule 9 says in which rounds it answers.
 12. **Re-seeding.** No rule here moves the stem in two cases:
     - a quorum of `K_e` lost its state, or is over with no later lifetime;
     - the stem has to move on a side without a quorum of keepers.
 
     A component in kernel mode can then ask the service manager (section 9.10) to re-seed the group. The request names the epoch and the lifetimes to keep. The manager certifies the change with its own signature, decides its completion with every lifetime not kept in `O_e`, and records both as effect records (section 9.11). This never happens on its own.
 
-    An object waits if fewer than a write quorum of its first set at some epoch `j` are outside `O_j` and rule 8 does not give its outcome there: a round needs a write quorum, and after the decree it hears nobody in `O_j`. For a first set of odd size, that means a write quorum of it is in `O_j`; for one of even size, one lifetime fewer is enough. Such an object may have been used and lost with them. One audited action, `void (j, O_j)`, declares `void` every such object of that epoch at once, and ends the epoch's region (rule 13).
+    An object waits if fewer than a write quorum of its first set at some epoch `j` are outside `O_j` and rule 8 does not give its outcome there: a round after the decree needs lifetimes of `O_j`, which answer once they come back with their state (rule 9). If they never come back, the object may have been used, and what the members outside `O_j` hold of it is then fewer than a write quorum, which can complete no write either. One audited action, `void (j, O_j)`, gives up every such object of that epoch at once: it declares them `void`, whatever the members outside `O_j` hold of them, and ends the epoch's region (rule 13). A lifetime of `O_j` that comes back after it takes `void` from it.
 13. **Upkeep.**
     - When a link to a worker opens again, each worker sends again what that worker has not answered of `changed`, `push`, `prepare`, `accept`, `resolve` and `settle`. Every one of them is answered the same way twice.
-    - **Retained regions.** A worker keeps `(T_j, O_j)` of every epoch whose `O_j` can hold a write quorum of the first set of an object the group declares. Without it, nobody could tell which keys are undecided there, since a key that nobody used has no state anywhere.
+    - **Retained regions.** A worker keeps `(T_j, O_j)` of every epoch whose `O_j` can leave fewer than a write quorum of the first set of an object the group declares outside it. Without it, nobody could tell which keys are undecided there, since a key that nobody used has no state anywhere.
 
       It keeps the region until one of two things ends it: an audited `void (j, O_j)`; or each lifetime of `O_j` is answered for by a later lifetime with its state, which pushes its records at `j`, as at a `done`, to each object's first set at the current epoch.
-    - A worker drops a record, and an outcome it was pushed, once it is not in the object's first set at its own epoch, the change that removed it is complete, and it pushed them on.
-    - A worker drops a record once it stored the outcome at that epoch.
+    - A worker drops the records and outcomes pushed to it once it is not in the object's first set at its own epoch, the change that removed it is complete, and it pushed them on.
+    - It keeps its own record at an epoch, and its promise, until it stores the outcome there, wherever it is: a round on `S_j` asks it, not those it pushed to. It drops it then.
     - Of the other stems it keeps only the latest certificate and completion.
 
 **Why this holds.** The argument covers one stem per epoch, one outcome per object and epoch, at most one first set per object, and liveness.
 
 - **One stem per epoch.** A stem change and its completion are each one Paxos decree. A keeper votes only in slots whose base stem lists its current lifetime, so one that lost its state never votes again where it may have voted before.
-- **One outcome per object and epoch.** The outcome of an object at `j` is the value of one single-decree Paxos on `S_j`, under the ballots above. The reports are phase 1 of ballot `C_j` for every object at once: each promises `C_j`, and its pushes carry what it accepted. For an object with fewer than a write quorum of `S_j` in `O_j`, the reports of the others are a read quorum. A worker learns the outcome in these ways, and each agrees with that one value:
-  - **A resolution** is a round of that Paxos. A lifetime that lost its state, or that `O_j` names after the decree, takes no part. A quorum without them still meets every write quorum whose members can show what they accepted.
+- **One outcome per object and epoch.** The outcome of an object at `j` is the value of one single-decree Paxos on `S_j`, under the ballots above. The reports are phase 1 of ballot `C_j` for every object at once: each promises `C_j`, and its pushes carry what it accepted. For an object with at least a write quorum of `S_j` outside `O_j`, the reports of those are a read quorum. Every member keeps its record and promise until it stores the outcome, so a round hears them wherever the member went. A worker learns the outcome in these ways, and each agrees with that one value:
+  - **A resolution** is a round of that Paxos. A lifetime that lost its state, or that `O_j` names after the decree, takes no part. A quorum without them still meets every write quorum whose members can show what they accepted. Where fewer than a write quorum of `S_j` are outside `O_j`, rule 8 gives no `void`, so nothing was decided at `C_j` but what a write quorum accepted; the lifetimes of `O_j` that come back with their state then answer from what they stored, as acceptors of plain Paxos do.
   - **The rule-8 outcome `used`** is a write quorum's acceptance under one ballot, so it is chosen.
-  - **The rule-8 outcome `void`** is the free choice at `C_j`. Suppose a write quorum of `S_j` accepted `used` under a ballot below `C_j`. That quorum holds a member outside `O_j`, which accepted before its `done`, and so pushed its record before it. A later acceptance is refused below `C_j`. A round above `C_j` hears no member of `O_j` and finds no record among the others, so it adopts nothing and settles `void`.
+  - **The rule-8 outcome `void`** is the free choice at `C_j`. Suppose a write quorum of `S_j` accepted `used` under a ballot below `C_j`. At least a write quorum is outside `O_j`, so `O_j` holds fewer than a write quorum, and that quorum holds a member outside `O_j`, which accepted before its `done`, and so pushed its record before it. A later acceptance is refused below `C_j`. A round above `C_j` hears no member of `O_j` and finds no record among the others, so it adopts nothing and settles `void`.
 - **At most one first set per object.** A first use at `j′` needs a write quorum of `S_j′` holding `void` at every epoch before. No member is exempt: not one that was in `S_j`, not after a set shrank, not however it entered.
 
-  A member infers `void` at earlier epochs only where no epoch it keeps by rule 13 leaves the object undecided, and every worker whose knowledge it inherits pushed a marker where it did not know. So by induction no two epochs are `used`.
+  A member infers `void` at earlier epochs only where no epoch it keeps by rule 13 leaves the object undecided, and every worker whose knowledge it inherits pushed a marker where it did not know. Each pushed once every push of the change before had reached it, so it held the object if it was used at an earlier epoch that no region covers. So by induction no two epochs are `used`.
 - **Strays.** A first use stored by fewer than a write quorum before the freeze is decided like any other: adopted by a round, after which the set's members pin it though frozen; or outvoted, after which its holders drop it. A key is never stuck between a holder that waits for its set and members that refuse it.
 - **Liveness.**
   - Changes need a quorum of `K_e` up with its state, and wait for no completion.
   - A completion needs every lifetime of `T_e` to report, be dropped, or have lost its state. A dead worker is dropped, and one that cannot store says so and is dropped, so no single worker holds the stem.
   - An outcome comes from the decree without a question, or from one round on a read quorum and a write quorum of `S_j` outside `O_j`.
-  - An object stays undecided only where fewer than a write quorum of its first set at one epoch are outside `O_j` (rule 12). For a set of odd size, that is a write quorum in `O_j`. It waits for them to come back with their state, or for the audited void of that epoch. First sets spread over the hierarchy make that a loss of more than one cluster.
+  - An object stays undecided only where fewer than a write quorum of its first set at one epoch are outside `O_j` (rule 12). It waits for those of `O_j` to come back with their state, which then answer, or for the audited void of that epoch. First sets spread over the hierarchy make that a loss of more than one cluster.
 
 Groups that formed apart keep two chains of stems; item 26 of section 13 stays open for them.
 
