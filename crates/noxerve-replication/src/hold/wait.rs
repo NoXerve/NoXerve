@@ -281,8 +281,12 @@ impl HoldVoter {
         let withdrawn = w.withdrawn.get(&from).is_some_and(|&r| r >= round);
         // A release that comes after a newer pre-vote of its member, as one
         // sent again over the next link, takes nothing's place: that
-        // pre-vote waits on, and is named as any other.
-        let newer = self.kept_round(from).is_some_and(|r| r > round);
+        // pre-vote waits on, and is named as any other; or the voter
+        // answered it, and its member asked again since the release. Named
+        // as of the release, a member that then gave up would be named for
+        // good, and every worse-ranked waiter here would wait for it.
+        let newer = self.kept_round(from).is_some_and(|r| r > round)
+            || w.answered.get(&from).is_some_and(|&a| a > round);
         if !matches!(reply, HoldReply::Released { .. })
             || w.named.is_some()
             || better
@@ -434,8 +438,11 @@ impl HoldVoter {
                     None => self.waiting.made_way = false,
                 }
             }
+            // Any other answer lets it go: a release of an older round
+            // that comes after names its member nowhere ([`keep_place`]).
             _ => {
                 self.waiting.open.remove(&from);
+                self.waiting.let_go(from, round);
             }
         }
     }
@@ -467,10 +474,11 @@ impl HoldVoter {
     }
 
     /// Forgets each round withdrawn, or let go of answered, for which
-    /// `under_way(candidate, round)` is false. Only a pre-vote of that round or an older one that comes
-    /// after reads it, so one that knows every message under way, as a
-    /// model does, forgets it once none is: no answer changes, and states
-    /// that differ only in it are one.
+    /// `under_way(candidate, round)` is false. Only a pre-vote, or a
+    /// release with `waits`, of that round or an older one that comes after
+    /// reads it, so one that knows every message under way, as a model
+    /// does, forgets it once none is: no answer changes, and states that
+    /// differ only in it are one.
     pub fn forget_withdrawn_unless(
         &mut self,
         mut under_way: impl FnMut(WorkerId, RoundId) -> bool,

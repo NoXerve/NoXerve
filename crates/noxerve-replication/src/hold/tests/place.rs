@@ -189,3 +189,32 @@ fn a_late_release_leaves_a_newer_pre_vote_of_its_member_waiting() {
         other => panic!("20 is named as of its pre-vote: {other:?}"),
     }
 }
+
+/// A release with `waits` that comes after a newer pre-vote of its member
+/// that the voter answered, and kept nowhere, takes nothing's place either:
+/// its member asked again since. Named as of the release, a member that
+/// then gave up would be named for good, and every worse-ranked waiter
+/// there would wait for it.
+#[test]
+fn a_late_release_names_nobody_once_a_newer_pre_vote_was_answered() {
+    let mut v = HoldVoter::new();
+    v.handle(10, &pre_vote(1));
+    v.handle(10, &grant(1, 1));
+    // The holder's lifetime ends: the voter is free.
+    v.lifetime(10, r(1).incarnation + 1);
+    v.stored(v.observe_version(1).expect("a newer version"));
+    // 20 asks, behind the version: the voter answers, and keeps that
+    // pre-vote nowhere.
+    assert_eq!(
+        refusal(&v.handle(20, &pre_vote(5))),
+        Some(Refusal::Behind { version: 1 })
+    );
+    assert_eq!(v.kept_round(20), None);
+    // A release of 20 with `waits`, sent before, comes now.
+    assert!(matches!(
+        v.handle(20, &release(4, 2, true)),
+        HoldReply::Released { .. }
+    ));
+    assert_eq!(v.named(), None);
+    assert_eq!(v.kept_round(20), None);
+}

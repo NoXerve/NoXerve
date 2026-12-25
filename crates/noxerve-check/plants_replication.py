@@ -498,9 +498,9 @@ PLANTS = {
     "a-late-release-takes-a-newer-place": [
         (
             WAIT,
-            "        let newer = self.kept_round(from).is_some_and(|r| r > round);\n",
-            "        let newer = self.kept_round(from).is_some_and(|r| r > round)\n"
-            f"            && !{on('a-late-release-takes-a-newer-place')};\n",
+            "        let newer = self.kept_round(from).is_some_and(|r| r > round)\n",
+            "        let newer = (self.kept_round(from).is_some_and(|r| r > round)\n"
+            f"            && !{on('a-late-release-takes-a-newer-place')})\n",
         )
     ],
     "keeps-a-voter-unreleased": [
@@ -680,6 +680,16 @@ PLANTS = {
             HOLD,
             "        self.stalled = stalled;\n",
             f"        self.stalled = stalled && !{on('retries-a-refused-attempt-at-once')};\n",
+        )
+    ],
+    # A release with `waits` older than a pre-vote the voter answered and
+    # kept nowhere names its member all the same: one that then gave up is
+    # named for good, and the waiters behind it never hold.
+    "names-on-a-release-older-than-an-answer": [
+        (
+            WAIT,
+            "            || w.answered.get(&from).is_some_and(|&a| a > round);\n",
+            f"            || (!{on('names-on-a-release-older-than-an-answer')} && w.answered.get(&from).is_some_and(|&a| a > round));\n",
         )
     ],
     "keeps-a-way-made-when-granted": [

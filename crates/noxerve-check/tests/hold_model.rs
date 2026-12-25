@@ -511,7 +511,10 @@ fn a_blind_handover_is_found() {
 /// counts that refusal still once it let go, and never asks again; with
 /// `retries-a-refused-attempt-at-once`, a successor behind the state asks
 /// again within its round each time a voter refuses it, and the round
-/// handles more messages than its allowance.
+/// handles more messages than its allowance; with
+/// `names-on-a-release-older-than-an-answer`, a voter names a member as of
+/// a release that came after the member's newer pre-vote, and the member
+/// gives the hold up: the voter names it for good, and nobody holds.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
@@ -523,6 +526,16 @@ fn a_planted_bug_is_found() {
             ..HoldModel::new(CALM_BY, 0)
         };
         found(&m, "each round's messages stay within the allowance", &bug);
+        return;
+    }
+    if bug == "names-on-a-release-older-than-an-answer" {
+        let m = HoldModel {
+            handovers: true,
+            wishes: 1,
+            split: true,
+            ..HoldModel::new(CALM_BY, 1)
+        };
+        found(&m, "once calm, some candidate holds", &bug);
         return;
     }
     let m = match bug.as_str() {

@@ -81,6 +81,7 @@ MODELS = {
     "tells-a-holder-once": "waits_model",
     "keeps-a-way-made-when-granted": "hold_model",
     "retries-a-refused-attempt-at-once": "hold_model",
+    "names-on-a-release-older-than-an-answer": "hold_model",
     "makes-way-where-withdrawn": "waits_model",
     "releases-kept-where-made-way": "waits_model",
     "releases-where-made-way-on-a-back": "waits_model",
@@ -678,6 +679,7 @@ CHECKS = {
 # By name: the test that finds the bug, a library test of
 # noxerve-replication unless IN_RUNTIME names it.
 TESTS = {
+    "names-on-a-release-older-than-an-answer": "hold::tests::place::a_late_release_names_nobody_once_a_newer_pre_vote_was_answered",
     "a-late-release-takes-a-newer-place": "hold::tests::place::a_late_release_leaves_a_newer_pre_vote_of_its_member_waiting",
     "reads-its-own-via-from-membership": "mesh::relay::tests::a_worker_sees_a_path_through_a_relay_its_own_via_names",
     "votes-for-an-unseen-successor": "hold::tests::a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from",

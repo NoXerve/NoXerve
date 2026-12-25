@@ -517,7 +517,13 @@ impl HoldModel {
                     net.0.iter().any(|(_, e, _, _)| {
                         e.from == from
                             && e.to == id
-                            && matches!(e.msg, Msg::Request(HoldRequest::PreVote { round, .. }) if round <= withdrawn)
+                            && matches!(
+                                e.msg,
+                                Msg::Request(
+                                    HoldRequest::PreVote { round, .. }
+                                    | HoldRequest::Release { round, waits: true, .. }
+                                ) if round <= withdrawn
+                            )
                     })
                 });
             }
