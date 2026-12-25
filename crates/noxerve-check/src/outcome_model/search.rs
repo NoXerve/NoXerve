@@ -220,7 +220,7 @@ impl Model for OutcomeModel {
                 },
             ),
             Property::always("the key stays usable", |m: &OutcomeModel, w: &World| {
-                if !m.live || w.deaf {
+                if !m.live || w.deaf || m.lost_a_quorum(w) {
                     return true;
                 }
                 let mut next = Vec::new();

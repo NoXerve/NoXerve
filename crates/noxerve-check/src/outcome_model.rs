@@ -62,8 +62,8 @@
 //!
 //! - always: the key has at most one first set, counting both first uses
 //!   that complete and outcomes `used` that a write quorum accepted;
-//! - always, if [`OutcomeModel::live`]: once nothing is left to do, the
-//!   key can be used: under the first design, a write quorum of one of
+//! - always, if [`OutcomeModel::live`] and no first set of the key lost a
+//!   write quorum: once nothing is left to do, the key can be used: under the first design, a write quorum of one of
 //!   its first sets serves it; under the outcome rules, a write quorum of
 //!   its latest first set knows it `used` on a set with a write quorum
 //!   up, or knows it `void` before and takes a first use;
@@ -863,6 +863,23 @@ impl OutcomeModel {
             })
             .count();
         used || quorum(void, s)
+    }
+
+    /// Whether a first set of the key at some epoch has fewer than a write
+    /// quorum up with its state. A key used there is then lost with them,
+    /// as a register is that lost a majority, and one undecided there
+    /// waits: a round needs a write quorum of that set (rule 9), and its
+    /// members that the completion counted out answer none after it. For
+    /// a set of three that is a write quorum in the out set; for a set of
+    /// two it is one.
+    fn lost_a_quorum(&self, w: &World) -> bool {
+        (0..=w.certified as usize).any(|j| {
+            let s = self.place(j);
+            let up = members(s)
+                .filter(|m| w.members[*m as usize].alive && w.members[*m as usize].lost.is_none())
+                .count();
+            (up as u32) < write_quorum(s)
+        })
     }
 
     /// A one-line description of a state, for counterexamples.
