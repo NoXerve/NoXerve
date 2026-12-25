@@ -23,9 +23,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use noxerve_bench::compare::{Counts as Instructions, read_baseline};
-use noxerve_bench::counts::Counts;
-use noxerve_bench::docs::{Judged, filled, graphs, judge, tables};
-use noxerve_bench::drift::{drift, tolerance};
+use noxerve_bench::counts::{BySeed, Counts, by_seed, seeds_of};
+use noxerve_bench::docs::{filled, graphs, judge, tables};
+use noxerve_bench::drift::{drift, missing, tolerance};
 use noxerve_bench::{crashes, instructions};
 
 const COUNTS: &str = "crates/noxerve-bench/counts.json";
@@ -82,8 +82,15 @@ fn check(
     let instructions = baseline(Path::new(BASELINE))?;
     let committed = with_instructions(counts.clone(), &instructions);
 
+    let mut seeds = BySeed::new();
     if !runs.is_empty() {
-        let new = counted_in(runs)?;
+        let (new, of_seeds) = counted_in(runs)?;
+        seeds = of_seeds;
+        // A part of the count that did not run at a size that the runs
+        // counted, as when the matrix of CI leaves one out.
+        let sizes = seeds.keys().filter(|(cost, ..)| !crashes::counts(cost));
+        let sizes: std::collections::BTreeSet<u64> = sizes.map(|&(_, _, n)| n).collect();
+        faults.extend(missing(&counts, &new, &sizes));
         if !write {
             faults.extend(drift(&counts, &new));
         }
@@ -92,7 +99,15 @@ fn check(
     let counted = baseline(counted)?;
     let now = with_instructions(counts.clone(), &counted);
     let judged = judge(&now, tolerance);
-    faults.extend(judged.iter().filter_map(Judged::fault));
+    // A promise that breaks shows the seeds that its medians are of.
+    faults.extend(judged.iter().filter_map(|j| {
+        let fault = j.fault()?;
+        let seeds = seeds_of(&seeds, &j.declared.cost, &j.declared.metric);
+        Some(match seeds.is_empty() {
+            true => fault,
+            false => format!("{fault}; by seed {seeds}"),
+        })
+    }));
     let tables_now = tables(&now, &judged, &counted);
     let summary: String = ([
         "operations",
@@ -141,19 +156,22 @@ fn check(
     Ok(faults)
 }
 
-/// The counts in files of runs, and in reports of `noxerve-sim`.
-fn counted_in(files: &[PathBuf]) -> Result<Counts, String> {
+/// The counts in files of runs, and in reports of `noxerve-sim`, each the
+/// median of its seeds, and the value of each seed.
+fn counted_in(files: &[PathBuf]) -> Result<(Counts, BySeed), String> {
     let texts: Vec<String> = files.iter().map(|p| read(p)).collect::<Result<_, _>>()?;
     let (reports, runs): (Vec<String>, Vec<String>) =
         texts.into_iter().partition(|t| t.contains("\"checks\""));
-    let mut counts = match runs.is_empty() {
-        true => Counts::default(),
-        false => Counts::of_runs(&runs)?,
+    let (mut counts, mut seeds) = match runs.is_empty() {
+        true => (Counts::default(), BySeed::new()),
+        false => (Counts::of_runs(&runs)?, by_seed(&runs)?),
     };
-    for report in reports {
-        counts.update(crashes::read(&report)?);
+    if !reports.is_empty() {
+        let (crashes, of_crashes) = crashes::of_reports(&reports)?;
+        counts.update(crashes);
+        seeds.extend(of_crashes);
     }
-    Ok(counts)
+    Ok((counts, seeds))
 }
 
 fn with_instructions(mut counts: Counts, counted: &Instructions) -> Counts {

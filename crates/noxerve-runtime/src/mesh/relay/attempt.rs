@@ -84,29 +84,37 @@ impl Mesh {
             number,
             mut outcome,
         } = {
-            let mut attempts = self.relays.attempts.lock().expect("attempts lock");
-            match attempts.get(&to) {
-                Some(under_way) => under_way.clone(),
-                None => {
-                    let number = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;
-                    let (tell, outcome) = watch::channel(None);
-                    let shared = Shared { number, outcome };
-                    attempts.insert(to, shared.clone());
-                    let entry = Entry {
-                        mesh: self.clone(),
-                        to,
-                        number,
-                        tell,
-                    };
-                    self.driver.spawn(async move {
-                        let got = entry.mesh.relay_attempt(to, peer, direct, number).await;
-                        // A caller that comes after this starts the next
-                        // attempt.
-                        entry.end(got);
-                    });
-                    shared
+            let (shared, entry) = {
+                let mut attempts = self.relays.attempts.lock().expect("attempts lock");
+                match attempts.get(&to) {
+                    Some(under_way) => (under_way.clone(), None),
+                    None => {
+                        let number = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;
+                        let (tell, outcome) = watch::channel(None);
+                        let shared = Shared { number, outcome };
+                        attempts.insert(to, shared.clone());
+                        let entry = Entry {
+                            mesh: self.clone(),
+                            to,
+                            number,
+                            tell,
+                        };
+                        (shared, Some(entry))
+                    }
                 }
+            };
+            // Started with the lock released: an executor that is stopping
+            // drops the task as it is given it, and the entry's drop takes
+            // the lock.
+            if let Some(entry) = entry {
+                self.driver.spawn(async move {
+                    let number = entry.number;
+                    let got = entry.mesh.relay_attempt(to, peer, direct, number).await;
+                    // A caller that comes after this starts the next attempt.
+                    entry.end(got);
+                });
             }
+            shared
         };
         let got = match outcome.wait_for(Option::is_some).await {
             Ok(got) => got.clone().expect("an outcome"),

@@ -1,6 +1,8 @@
 # Zero center
 
-NoXerve has zero center: no node, process or group of them that the rest depends on. The rule binds the protocol and the runtime library, and every service built on them inherits it. This document states the rule, the tools that make it possible, and the limits that physics and theory put on it.
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
+NoXerve has zero center: no node, process or group of them that the rest depends on. The rule binds the protocol and NoXerve, the WebAssembly library, and every service built on them inherits it. This document states the rule, the tools that make it possible, and the limits that physics and theory put on it.
 
 ## The rule
 
@@ -43,7 +45,7 @@ flowchart TD
 
 **Rung 1: computed.** When every worker can work out the answer from inputs it already has (the group's salt, the membership view, the node profiles), it does not ask anyone. Rendezvous placement is the main example. It sends nothing, but ranking a key whose ranking is not kept hashes every worker in the view: about 2 million instructions at 3,000 workers ([benchmarks.md](benchmarks.md#what-an-operation-costs)). See [placement.md](placement.md).
 
-**Rung 2: coordination-free.** A CRDT (conflict-free replicated data type) accepts writes on any replica and merges replicas in any order to the same result. A `map` entry carries a tag of (counter, writer id, incarnation), where the counter is the writer's Lamport counter; on merge, the higher tag wins. A write made from a `register` value also names that value's tag as its premise, which ranks before the tag, so the map keeps the register's order ([foundations.md](foundations.md#mixing-rungs)). No wall clock enters either (see [platform.md](platform.md)). In the runtime library every worker keeps a full copy of each `map`: a write goes first to the key's replica set, and anti-entropy, a comparison of digests with one random worker every 2 seconds, brings it to every other worker. A map is therefore bounded by one worker's memory, and the group stores it once per worker.
+**Rung 2: coordination-free.** A CRDT (conflict-free replicated data type) accepts writes on any replica and merges replicas in any order to the same result. A `map` entry carries a tag of (counter, writer id, incarnation), where the counter is the writer's Lamport counter; on merge, the higher tag wins. A write made from a `register` value also names that value's tag as its premise, which ranks before the tag, so the map keeps the register's order ([foundations.md](foundations.md#mixing-rungs)). No wall clock enters either (see [platform.md](platform.md)). In NoXerve every worker keeps a full copy of each `map`: a write goes first to the key's replica set, and anti-entropy, a comparison of digests with one random worker every 2 seconds, brings it to every other worker. A map is therefore bounded by one worker's memory, and the group stores it once per worker.
 
 **Rung 3: leaderless quorum.** A `register` gives linearizable reads and writes without a leader, as in the ABD algorithm (Attiya, Bar-Noy and Dolev, 1995). A write asks a majority for the highest tag, then stores the value with a higher tag on a majority; a tag is a (epoch, sequence) stamp and the writer. A read collects a majority, takes the highest tag, and writes it back to a majority before it returns, so a later read cannot see an older value. The epoch that fences a key's operations comes from an epoch counter on the same replicas, run the same way, so every worker shares it. A hold is such an epoch counter whose increments name their holder: at most one holder per epoch.
 
@@ -75,6 +77,6 @@ Gossip means two workers may briefly hold different views. Rendezvous placement 
 
 ## What "center" does not mean
 
-The node's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one node, not a center of the root cluster. The same holds for a service manager's daemon on a node, which starts and stops worker processes there: no other node depends on state only it holds, and workers that are already running keep running if it fails. Zero center is about the root cluster. No node in it is needed by the others.
+The node's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one node, not a center of the root cluster. The same holds for the host on a node, which carries its workers' links and files, and for a program that embeds the host, such as a service manager's node program that starts and stops workers there. No other node depends on state only it holds, and if it fails, only the workers on its node stop. Zero center is about the root cluster. No node in it is needed by the others.
 
 References: SWIM (2002), CRDTs (Shapiro et al., 2011), ABD (1995), EPaxos (2013), CASPaxos (2018), fencing as described by Kleppmann (2016), static stability as described in the AWS Builders' Library.

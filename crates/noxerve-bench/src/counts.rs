@@ -149,6 +149,50 @@ impl Counts {
     }
 }
 
+/// The value of each seed, by cost, metric and size: what a median was
+/// taken of.
+pub type BySeed = BTreeMap<(String, String, u64), Vec<(u64, f64)>>;
+
+/// The values of each seed in the runs in `texts`, each a file of runs.
+pub fn by_seed(texts: &[String]) -> Result<BySeed, String> {
+    let mut found = BySeed::new();
+    for text in texts {
+        let file: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        for run in file["runs"].as_array().ok_or("no runs")? {
+            let n = run["members"].as_u64().ok_or("a run without members")?;
+            let seed = run["seed"].as_u64().ok_or("a run without a seed")?;
+            for (cost, tree) in run["costs"].as_object().ok_or("a run without costs")? {
+                for (metric, value) in flat(tree) {
+                    let values = found.entry((cost.clone(), metric, n)).or_default();
+                    values.push((seed, rounded(value)));
+                }
+            }
+        }
+    }
+    for values in found.values_mut() {
+        values.sort_by_key(|&(seed, _)| seed);
+    }
+    Ok(found)
+}
+
+/// The values of each seed of `metric` of `cost`, at each size, as text:
+/// `at 30: 10.28, 10.68 (seeds 1, 2)`.
+pub fn seeds_of(found: &BySeed, cost: &str, metric: &str) -> String {
+    let sizes = found
+        .iter()
+        .filter(|((c, m, _), _)| c == cost && m == metric);
+    let text = sizes.map(|((_, _, n), values)| {
+        let numbers: Vec<String> = values.iter().map(|(_, v)| v.to_string()).collect();
+        let seeds: Vec<String> = values.iter().map(|(s, _)| s.to_string()).collect();
+        format!(
+            "at {n}: {} (seeds {})",
+            numbers.join(", "),
+            seeds.join(", ")
+        )
+    });
+    text.collect::<Vec<_>>().join("; ")
+}
+
 fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
     let list = list.as_array().ok_or("nothing is declared")?;
     let text = |v: &Value, name: &str| {
@@ -190,7 +234,7 @@ fn flat(tree: &Value) -> Vec<(String, f64)> {
     out
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
+pub(crate) fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     let n = values.len();
     match n % 2 {
@@ -243,6 +287,13 @@ mod tests {
         assert_eq!(counts.series("a call", "kinds/x/frames"), [(3, 0.0)].into());
         assert_eq!(counts.declared[0].bound, Bound::Grows(Growth::Log));
         assert_eq!(counts.declared[1].known.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn keeps_each_seed() {
+        let found = by_seed(&[file()]).unwrap();
+        let text = seeds_of(&found, "a call", "frames");
+        assert_eq!(text, "at 3: 4, 1, 2 (seeds 1, 2, 3); at 30: 7 (seeds 1)");
     }
 
     #[test]
