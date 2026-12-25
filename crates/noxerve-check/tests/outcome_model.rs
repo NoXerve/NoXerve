@@ -35,7 +35,7 @@ fn trace(m: &OutcomeModel, path: Path<World, Action>) -> String {
 
 /// Checks `m` in full: no property fails that must always hold, and a
 /// first use completes in some run.
-fn holds(what: &str, m: OutcomeModel) {
+fn holds(what: &str, m: OutcomeModel, also: &[&str]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_dfs().join();
@@ -51,10 +51,18 @@ fn holds(what: &str, m: OutcomeModel) {
             panic!("{what}: {name}: counterexample\n{}", trace(&m, path));
         }
     }
-    assert!(
-        c.discovery("a first use completes").is_some(),
-        "{what}: no first use completes"
-    );
+    for name in ["a first use completes"].iter().chain(also) {
+        assert!(c.discovery(name).is_some(), "{what}: never: {name}");
+    }
+}
+
+/// The fault budget of the concurrent rounds: `NOXERVE_MODEL_FAULTS`, 1
+/// if unset.
+fn faults() -> u8 {
+    std::env::var("NOXERVE_MODEL_FAULTS")
+        .ok()
+        .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
+        .unwrap_or(1)
 }
 
 /// Finds a counterexample in `m` to the property `name`.
@@ -88,8 +96,33 @@ fn every_scenario_holds_under_the_current_rules() {
         ("amnesia", OutcomeModel::amnesia),
     ];
     for (what, scenario) in scenarios {
-        holds(what, scenario(Rules::Current));
+        holds(what, scenario(Rules::Current), &[]);
     }
+}
+
+/// Two resolvers at once, one before the completion and one after it,
+/// with round messages answered into the void and handled twice:
+/// the current rules keep one first set and the key usable. Run by the
+/// protocol checks, with their fault budget.
+#[test]
+#[ignore = "run by the protocol checks"]
+fn two_rounds_across_the_completion_hold_under_the_current_rules() {
+    holds(
+        "rivals",
+        OutcomeModel::rivals(Rules::Current, faults()),
+        &["two rounds straddle the completion"],
+    );
+}
+
+/// The second design, with the same two resolvers and faults.
+#[test]
+#[ignore = "run by the protocol checks"]
+fn two_rounds_across_the_completion_break_the_second_design() {
+    finds(
+        "rivals",
+        OutcomeModel::rivals(Rules::Shortcut, faults()),
+        ONE_SET,
+    );
 }
 
 /// The first design: a set that shrinks lets old members take a second

@@ -39,8 +39,9 @@
 //! - **Outcomes.** Each member keeps, per epoch, its promise and what it
 //!   accepted; a first use is `used` under ballot 0. Once a change is
 //!   complete, a member knows the outcome at the epoch before from what
-//!   was pushed (rule 8). Otherwise it resolves the outcome: one round of
-//!   Paxos on the first set there, one round at a time, and the resolver
+//!   was pushed (rule 8). Otherwise it resolves the outcome: a round of
+//!   Paxos on the first set there, with at most
+//!   [`OutcomeModel::resolvers`] rounds open at once, and the resolver
 //!   tells the sets of both epochs.
 //! - **Clients.** Each client uses the key first at its epoch, once that
 //!   epoch is certified, and completes on a write quorum of the first set.
@@ -48,16 +49,26 @@
 //! - **Faults.** Workers in [`OutcomeModel::mortal`] may die for good, and
 //!   then any message they sent may be lost. Workers in
 //!   [`OutcomeModel::amnesiac`] may start again without their state.
-//!   Nothing else is lost or duplicated: a link that opens again sends
-//!   again (rule 13).
+//!   Up to [`OutcomeModel::faults`] round messages (`resolve`, `settle`)
+//!   are handled with their answer lost, or handled twice, and a message
+//!   of a round its resolver gave up is still handled. A request that is
+//!   lost is one never handled, which every run already covers: the
+//!   properties that always hold are checked in every state. Nothing
+//!   else is lost or duplicated: a link that opens again sends again
+//!   (rule 13), so the key need stay usable only in runs that lost no
+//!   answer.
 //!
 //! # Properties
 //!
 //! - always: the key has at most one first set, counting both first uses
 //!   that complete and outcomes `used` that a write quorum accepted;
-//! - always, if [`OutcomeModel::live`]: once nothing is left to do, a
-//!   write quorum of one of the key's first sets serves it;
-//! - sometimes: a first use completes.
+//! - always, if [`OutcomeModel::live`]: once nothing is left to do, the
+//!   key can be used: under the first design, a write quorum of one of
+//!   its first sets serves it; under the outcome rules, a write quorum of
+//!   its latest first set knows it `used` on a set with a write quorum
+//!   up, or knows it `void` before and takes a first use;
+//! - sometimes: a first use completes;
+//! - sometimes: two rounds are open, one on each side of the completion.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -248,8 +259,17 @@ pub struct World {
     complete: u8,
     /// Per change, the lifetimes its completion counted out.
     outs: [Set; EPOCHS],
-    round: Option<Round>,
+    /// The rounds open.
+    open: Vec<Round>,
+    /// The rounds started, and whether one started before a completion.
     rounds: u8,
+    early: bool,
+    /// Round messages that may still be answered into the void or handled
+    /// twice.
+    faults: u8,
+    /// Whether an answer was lost: the link's resend (rule 13) is not
+    /// modelled, so the key need not stay usable.
+    deaf: bool,
     /// The epochs of the first uses that completed.
     firsts: Vec<u8>,
     /// The epochs at which a write quorum accepted `used` under one
@@ -280,6 +300,12 @@ pub enum Action {
     Deliver(Envelope),
     /// A message from a worker that died is lost.
     Drop(Envelope),
+    /// A round message is handled and its answer lost, from the fault
+    /// budget.
+    Mute(Envelope),
+    /// A round message is handled and stays in flight, to be handled
+    /// again, from the budget.
+    Twice(Envelope),
 }
 
 /// A scenario, with its rules.
@@ -295,6 +321,11 @@ pub struct OutcomeModel {
     pub mortal: Set,
     /// The workers that may start again without their state.
     pub amnesiac: Set,
+    /// The most resolution rounds open at once.
+    pub resolvers: usize,
+    /// The budget of round messages answered into the void or handled
+    /// twice.
+    pub faults: u8,
     /// The epoch of each client's first use.
     pub clients: Vec<u8>,
     /// Whether the key must stay usable once nothing is left to do.
@@ -313,6 +344,8 @@ impl OutcomeModel {
             replicas,
             mortal: 0,
             amnesiac: 0,
+            resolvers: 1,
+            faults: 0,
             clients: vec![0, 1],
             live: true,
             rules,
@@ -379,6 +412,20 @@ impl OutcomeModel {
         Self {
             mortal: bit(1),
             ..Self::scenario(vec![0b1110, 0b11_1110], vec![4, 5, 2, 3, 1], 3, rules)
+        }
+    }
+
+    /// Two resolvers at once, one on each side of the completion, as in
+    /// [`Self::straddle`]: 4 resolves before the completion for the first
+    /// use it holds, and another member of the set at 1, finding one
+    /// record and no quorum, resolves after it. Round messages may be
+    /// answered into the void or handled twice, up to `faults`, and a
+    /// message of a round given up is still handled.
+    pub fn rivals(rules: Rules, faults: u8) -> Self {
+        Self {
+            resolvers: 2,
+            faults,
+            ..Self::straddle(rules)
         }
     }
 
@@ -733,7 +780,8 @@ impl OutcomeModel {
         if !self.outcomes()
             || !node.alive
             || node.lost.is_some()
-            || w.round.is_some()
+            || w.open.len() >= self.resolvers
+            || w.open.iter().any(|r| r.by == m)
             || w.rounds >= ROUNDS
             || self.place(node.epoch as usize) & bit(m) == 0
             || node.known.contains(&Some(Outcome::Used))
@@ -745,7 +793,7 @@ impl OutcomeModel {
         // Before the completion, only for a first use it holds, and once:
         // a refused resolver waits for the completion's ballot.
         let early = (w.complete as usize) <= j;
-        if early && (node.held.is_empty() || w.rounds > 0) {
+        if early && (node.held.is_empty() || w.early) {
             return None;
         }
         Some(j as u8)
@@ -765,7 +813,9 @@ impl OutcomeModel {
             && !self.residual(w, at)
     }
 
-    fn deliver(&self, w: &mut World, e: Envelope) {
+    /// Handles `e`; the sender of a round message hears the answer if
+    /// `heard`.
+    fn deliver(&self, w: &mut World, e: Envelope, heard: bool) {
         let (from, to) = (e.from, e.to);
         if !w.members[to as usize].alive {
             return;
@@ -806,14 +856,16 @@ impl OutcomeModel {
                 self.try_done(w, from);
                 self.settle_held(w, to);
             }
-            Msg::Resolve(j, b) => self.resolve(w, to, j, b),
-            Msg::Settle(j, b, value) => self.settle(w, to, j, b, value),
+            Msg::Resolve(j, b) => self.resolve(w, to, j, b, heard),
+            Msg::Settle(j, b, value) => self.settle(w, to, j, b, value, heard),
         }
     }
 
-    /// Member `to` handles phase 1 of the round under `b` at `j`.
-    fn resolve(&self, w: &mut World, to: u8, j: u8, b: u8) {
-        if w.round.as_ref().is_none_or(|r| r.ballot != b) || self.silent(w, to, j, b) {
+    /// Member `to` handles phase 1 of the round under `b` at `j`. The
+    /// resolver hears the answer if `heard`, and if it still runs the
+    /// round: a message of a round given up is still handled.
+    fn resolve(&self, w: &mut World, to: u8, j: u8, b: u8, heard: bool) {
+        if self.silent(w, to, j, b) {
             return;
         }
         if w.members[to as usize].epoch <= j {
@@ -821,14 +873,17 @@ impl OutcomeModel {
         }
         let at = j as usize;
         let node = &mut w.members[to as usize];
-        if b <= node.promised[at] {
-            w.round = None;
+        // An equal ballot is the same round's: a copy is promised again.
+        if b < node.promised[at] {
+            if heard {
+                w.open.retain(|r| r.ballot != b);
+            }
             return;
         }
         node.promised[at] = b;
         let (known, accepted) = (node.known[at], node.accepted[at]);
         let s = self.place(at);
-        let Some(r) = w.round.as_mut() else {
+        let Some(r) = w.open.iter_mut().find(|r| r.ballot == b && heard) else {
             return;
         };
         r.promised |= bit(to);
@@ -852,9 +907,10 @@ impl OutcomeModel {
         }
     }
 
-    /// Member `to` handles phase 2 of the round under `b` at `j`.
-    fn settle(&self, w: &mut World, to: u8, j: u8, b: u8, value: Outcome) {
-        if w.round.as_ref().is_none_or(|r| r.ballot != b) || self.silent(w, to, j, b) {
+    /// Member `to` handles phase 2 of the round under `b` at `j`, as
+    /// [`Self::resolve`] does phase 1.
+    fn settle(&self, w: &mut World, to: u8, j: u8, b: u8, value: Outcome, heard: bool) {
+        if self.silent(w, to, j, b) {
             return;
         }
         if w.members[to as usize].epoch <= j {
@@ -864,7 +920,9 @@ impl OutcomeModel {
         let node = &mut w.members[to as usize];
         let other = node.known[at].is_some_and(|k| k != value) && self.current();
         if b < node.promised[at] || other {
-            w.round = None;
+            if heard {
+                w.open.retain(|r| r.ballot != b);
+            }
             return;
         }
         node.promised[at] = b;
@@ -889,7 +947,7 @@ impl OutcomeModel {
             }
         }
         let s = self.place(at);
-        let Some(r) = w.round.as_mut() else {
+        let Some(r) = w.open.iter_mut().find(|r| r.ballot == b && heard) else {
             return;
         };
         r.settled |= bit(to);
@@ -897,7 +955,7 @@ impl OutcomeModel {
             return;
         }
         let by = r.by;
-        w.round = None;
+        w.open.retain(|r| r.ballot != b);
         // The resolver tells the set at `j`, where strays drop their pins,
         // and its own.
         let reach = s | self.place(w.members[by as usize].epoch as usize) | bit(by);
@@ -1010,8 +1068,11 @@ impl Model for OutcomeModel {
             certified: 0,
             complete: 0,
             outs: [0; EPOCHS],
-            round: None,
+            open: Vec::new(),
             rounds: 0,
+            early: false,
+            faults: self.faults,
+            deaf: false,
             firsts: Vec::new(),
             chosen: 0,
         }]
@@ -1073,6 +1134,9 @@ impl Model for OutcomeModel {
             if e.from < 10 && !w.members[e.from as usize].alive {
                 actions.push(Action::Drop(*e));
             }
+            if w.faults > 0 && matches!(e.msg, Msg::Resolve(..) | Msg::Settle(..)) {
+                actions.extend([Action::Mute(*e), Action::Twice(*e)]);
+            }
         }
     }
 
@@ -1114,9 +1178,7 @@ impl Model for OutcomeModel {
                     node.held.clear();
                     w.net.retain(|(_, e)| e.to != m);
                 }
-                if w.round.as_ref().is_some_and(|r| r.by == m) {
-                    w.round = None;
-                }
+                w.open.retain(|r| r.by != m);
                 if self.outcomes() {
                     for n in w.members.iter_mut() {
                         for p in n.pushing.iter_mut() {
@@ -1142,13 +1204,14 @@ impl Model for OutcomeModel {
             Action::Resolve(m) => {
                 let j = self.to_resolve(&w, m)?;
                 w.rounds += 1;
+                w.early |= w.complete <= j;
                 let after = self.current() && w.complete > j;
                 let ballot = if after {
                     COMPLETION + w.rounds
                 } else {
                     w.rounds
                 };
-                w.round = Some(Round {
+                w.open.push(Round {
                     by: m,
                     ballot,
                     promised: 0,
@@ -1163,9 +1226,19 @@ impl Model for OutcomeModel {
             }
             Action::Deliver(e) => {
                 w.net.retain(|(_, x)| *x != e);
-                self.deliver(&mut w, e);
+                self.deliver(&mut w, e, true);
             }
             Action::Drop(e) => w.net.retain(|(_, x)| *x != e),
+            Action::Mute(e) => {
+                w.faults -= 1;
+                w.deaf = true;
+                w.net.retain(|(_, x)| *x != e);
+                self.deliver(&mut w, e, false);
+            }
+            Action::Twice(e) => {
+                w.faults -= 1;
+                self.deliver(&mut w, e, true);
+            }
         }
         Some(w)
     }
@@ -1187,7 +1260,7 @@ impl Model for OutcomeModel {
                 },
             ),
             Property::always("the key stays usable", |m: &OutcomeModel, w: &World| {
-                if !m.live {
+                if !m.live || w.deaf {
                     return true;
                 }
                 let mut next = Vec::new();
@@ -1195,6 +1268,10 @@ impl Model for OutcomeModel {
                 !next.is_empty() || m.usable(w)
             }),
             Property::sometimes("a first use completes", |_, w: &World| !w.firsts.is_empty()),
+            Property::sometimes("two rounds straddle the completion", |_, w: &World| {
+                w.open.iter().any(|r| r.ballot < COMPLETION)
+                    && w.open.iter().any(|r| r.ballot > COMPLETION)
+            }),
         ]
     }
 }
