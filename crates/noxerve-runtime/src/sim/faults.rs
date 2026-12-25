@@ -121,7 +121,7 @@ impl World {
         self.lock().refuse_cut = true;
     }
 
-    /// Breaks every link, as when the network drops them all at once: the
+    /// Breaks every link, as when the network drops them all at once. The
     /// workers open them again.
     pub(crate) fn sever(&self) {
         self.break_pipes(|_| true);

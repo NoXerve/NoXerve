@@ -180,8 +180,9 @@ impl Lending {
         }
     }
 
-    /// Whether the client on `link` may become the lessee now: no client
-    /// is, no release is under way, and no client waits before it.
+    /// Whether the client on `link` may become the lessee now. It may if
+    /// no client is, no release is under way, and no client waits before
+    /// it.
     fn may_take_turn(st: &LendState, link: u64) -> bool {
         st.lessee.is_none() && !st.releasing && st.queue.front().is_none_or(|&f| f == link)
     }
@@ -380,7 +381,7 @@ impl Lending {
         });
     }
 
-    /// A release ended, or its task was dropped: the next client may take
+    /// A release ended, or its task was dropped. The next client may take
     /// its turn.
     fn end(&self) {
         {
@@ -496,7 +497,7 @@ impl Lending {
 }
 
 /// A release under way, until its task ends however it ends, also if it
-/// is dropped before it runs, as by an executor that stops: then the next
+/// is dropped before it runs, as by an executor that stops. Then the next
 /// client may take its turn.
 struct Released(Arc<Lending>);
 

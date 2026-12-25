@@ -604,11 +604,11 @@ impl Link for Home {
                     None => return Err(LinkError::Handshake("nothing listens there".into())),
                     Some(l) => {
                         let (home, peer, accepted) = (l.home, l.peer, l.accepted.clone());
-                        s.heard(home, "took a link");
                         let machine = s.machines[&home];
                         if s.refuse_cut && s.is_cut((self.machine, machine)) {
                             return Err(LinkError::Handshake("the link was cut".into()));
                         }
+                        s.heard(home, "took a link");
                         (!s.is_cut((self.machine, machine))).then(|| {
                             let (out, into) = (s.id(), s.id());
                             let last = s.now;

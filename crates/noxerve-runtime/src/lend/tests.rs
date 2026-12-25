@@ -76,7 +76,7 @@ fn lending(kept: &Arc<Kept>) -> (Arc<Mesh>, Arc<Lending>) {
 
 /// Client 1 has the hold and client 2 waits for its turn. The lending is
 /// released, as when client 1 goes away, and the executor drops the task
-/// of the release before it ends, as one that stops does: client 2 may take
+/// of the release before it ends, as one that stops does. Client 2 may take
 /// its turn all the same, and is woken to take it.
 #[test]
 fn a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn() {
@@ -110,3 +110,4 @@ fn a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn() {
         "client 2, waiting for its turn, is never woken"
     );
 }
+

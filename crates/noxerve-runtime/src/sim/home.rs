@@ -1,6 +1,6 @@
-//! What a [`Home`] gives the driver of a worker that runs there: the
-//! world's clock and randomness, the files of its machine, and the world's
-//! executor for its tasks.
+//! What a [`Home`] gives the driver of a worker that runs there. That is
+//! the world's clock and randomness, the files of its machine, and the
+//! world's executor for its tasks.
 
 use super::*;
 

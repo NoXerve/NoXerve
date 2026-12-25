@@ -1,8 +1,8 @@
-"""The bugs of what a worker drops as it stops that plants.py plants, each
-with the check that must find it: a lending whose release task is dropped
-before it ends, and native functions dropped under their own lock. Each
-check builds first: a plant that does not build fails as itself, not as
-found.
+"""The bugs that plants.py plants in what a worker drops as it stops, each
+with the check that must find it. They are a lending's release whose task
+is dropped before it ends, and the functions of a worker's callables
+dropped under their own lock. Each check builds first, so that a
+plant that does not build fails as itself and not as found.
 """
 
 RUNTIME = "crates/noxerve-runtime/src/"
@@ -42,7 +42,8 @@ TESTS = {}
 CHECKS = {
     "native-dropped-under-lock": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
     "&& ! cargo test --release --locked -p noxerve-runtime --lib "
-    "worker::tests::a_shutdown_drops_native_functions_with_their_lock_released -- --exact",
+    "worker::stop::tests::a_shutdown_drops_the_functions_of_its_callables_with_their_lock_released "
+    "-- --exact",
     "release-ends-when-run": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
     "&& ! cargo test --release --locked -p noxerve-runtime --lib "
     "lend::tests::a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn -- --exact",
