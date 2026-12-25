@@ -75,10 +75,19 @@ fn finds_a_bug(m: StemModel) {
         .finish_when(HasDiscoveries::AnyOf([ONE_SET].into()))
         .spawn_bfs()
         .join();
-    let path = c
-        .discovery(ONE_SET)
-        .expect("the model finds the planted bug");
-    eprintln!("{:?}:\n{}", m.mutant, trace(&m, path));
+    let path = c.discovery(ONE_SET).unwrap_or_else(|| {
+        panic!(
+            "{:?}: no counterexample to \"{ONE_SET}\" in {} states",
+            m.mutant,
+            c.state_count()
+        )
+    });
+    eprintln!(
+        "stem model, {:?}: breaks \"{ONE_SET}\" after {} states:\n{}",
+        m.mutant,
+        c.state_count(),
+        trace(&m, path)
+    );
 }
 
 /// A change certified by one keeper: two proposers certify two sets.
