@@ -961,8 +961,16 @@ async fn a_nested_call_inherits_the_deadline_and_caller_of_its_own_call() {
     // Bob's call ends by its deadline, and so does the call it made: its
     // wait is dropped, while ada's waits on. Bob hears the deadline pass,
     // or the failure of the call it made, whichever ends first.
-    let bob = bob.await.unwrap();
-    assert!(bob.is_err() || elements(bob.clone()).is_err(), "{bob:?}");
+    // Either way the call that bob's call made ended by bob's deadline,
+    // which it inherited: it states none of its own. Ada's answer below
+    // shows that each nested call sees its own call's caller.
+    match bob.await.unwrap() {
+        Err(late) => assert_eq!(late.kind, FailureKind::Timeout, "{late}"),
+        Ok(answer) => {
+            let failed = elements(Ok(answer)).unwrap_err();
+            assert_eq!(failed, "Cancelled", "the nested call ended by the deadline");
+        }
+    }
     park.until(|s| s.dropped.contains("bob")).await;
     assert!(park.parked().contains_key("ada"));
     park.release("ada", "go");
