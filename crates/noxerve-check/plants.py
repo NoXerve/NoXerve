@@ -427,6 +427,15 @@ PLANTS |= {
             f"                if !{on('address-past-the-round')} {{ self.failed.clear(); }}\n",
         )
     ],
+    "native-dropped-under-lock": [
+        (
+            RUNTIME + "worker/stop.rs",
+            "        let functions = std::mem::take(",
+            f"        if {on('native-dropped-under-lock')} "
+            "{ self.inner.native.lock().expect(\"native lock\").clear(); }\n"
+            "        let functions = std::mem::take(",
+        )
+    ],
     "release-ends-when-run": [
         (
             RUNTIME + "lend.rs",
@@ -854,7 +863,11 @@ CHECKS = {
     "machines::links::tests::a_failed_address_is_dialed_again_from_the_next_round -- --exact",
     "leaver-rests-on": "! cargo test --release --locked -p noxerve-runtime --lib "
     "machines::leave::tests::a_worker_is_tried_three_times_before_the_leave_ends_without_it -- --exact",
-    # Built first: a plant that does not build fails here, not as found.
+    # These two build first: a plant that does not build fails as itself,
+    # not as found.
+    "native-dropped-under-lock": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
+    "&& ! cargo test --release --locked -p noxerve-runtime --lib "
+    "worker::tests::a_shutdown_drops_native_functions_with_their_lock_released -- --exact",
     "release-ends-when-run": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
     "&& ! cargo test --release --locked -p noxerve-runtime --lib "
     "lend::tests::a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn -- --exact",
