@@ -371,6 +371,43 @@ fn handovers_are_safe_and_live() {
     assert!(names.is_empty(), "counterexamples: {names:?}");
 }
 
+/// The two candidates start with views that disagree on their ranks: each
+/// ranks the other before itself, until one view change before calm. With
+/// handovers, the hold stays safe and live across it: once calm, a
+/// candidate holds.
+#[test]
+fn handovers_are_safe_and_live_across_views_that_disagree() {
+    let m = HoldModel {
+        handovers: true,
+        split: true,
+        ..HoldModel::new(CALM_BY, faults().min(2))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model with handovers and views that disagree, {} faults: {} states ({} unique), {:.1?}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .copied()
+        .chain([
+            "each epoch has one holder",
+            "epochs grow from tenure to tenure",
+            "once calm, some candidate holds",
+        ])
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
 /// A planted bug: a handover carries no state version. A successor behind
 /// the holder's writes takes the hold, and acts on state older than its
 /// former holder's until a voter that knows the newer version stops it.

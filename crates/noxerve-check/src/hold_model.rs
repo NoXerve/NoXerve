@@ -26,6 +26,12 @@
 //!   postponed to a later round, or lost, or delivered with a copy left in
 //!   flight. Postponing delays and so reorders messages. A message lost
 //!   closes its link, and both ends hear of it; so does a crash.
+//! - **Peer links.** A message between candidates rides one link, as the
+//!   runtime's do: in order, once, or lost. It is never postponed past a
+//!   later one of its link, nor copied. A `back` lost is a claim not made,
+//!   and its sender hears so ([`HoldCandidate::back_lost`]). A crash loses
+//!   every message in flight to or from the member that crashed, as its
+//!   links close with it.
 //! - **Pace.** A candidate's round stalls: it skips it, so that candidates
 //!   run at different paces, and messages take any number of a member's
 //!   rounds to arrive.
@@ -33,6 +39,12 @@
 //!   every message it gets from it, as from the link's handshake. Wrong
 //!   verdicts are faults: a voter told that a live holder of record is dead
 //!   (an accusation), and a holder told that it is suspected.
+//! - **Views that disagree.** With [`HoldModel::split`], the first two
+//!   candidates start with views that rank each above the other, until
+//!   membership's view change (the `View` action), which comes before
+//!   calm: each takes its true rank, and tells the members named in its
+//!   attempt that now rank after it, as the runtime does
+//!   ([`HoldCandidate::tell_rank`]). The voters' order never changes.
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
@@ -128,9 +140,11 @@ pub struct Envelope {
 }
 
 /// The messages in flight: a set in one fixed order (by a hash that is the
-/// same in every run), each marked if postponed to the next round.
+/// same in every run), each marked if postponed to the next round. A peer
+/// message also has its place on its link, from the oldest: only the
+/// oldest of a link is handled next, as a link delivers in order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Net(Vec<(u64, Envelope, bool)>);
+pub(crate) struct Net(Vec<(u64, Envelope, bool, u8)>);
 
 impl Net {
     fn key(e: &Envelope) -> u64 {
@@ -141,7 +155,7 @@ impl Net {
 
     fn find(&self, e: &Envelope) -> Result<usize, usize> {
         let key = Self::key(e);
-        self.0.binary_search_by(|(k, x, _)| {
+        self.0.binary_search_by(|(k, x, _, _)| {
             k.cmp(&key).then_with(|| {
                 if x == e {
                     std::cmp::Ordering::Equal
@@ -152,16 +166,44 @@ impl Net {
         })
     }
 
+    /// Whether `a` and `b` are peer messages on one link.
+    fn same_link(a: &Envelope, b: &Envelope) -> bool {
+        matches!((&a.msg, &b.msg), (Msg::Peer(_), Msg::Peer(_))) && a.from == b.from && a.to == b.to
+    }
+
     pub(crate) fn insert(&mut self, e: Envelope) {
         if let Err(i) = self.find(&e) {
-            self.0.insert(i, (Self::key(&e), e, false));
+            let place = (self.0.iter())
+                .filter(|(_, x, _, _)| Self::same_link(x, &e))
+                .count();
+            let place = u8::try_from(place).unwrap_or(u8::MAX);
+            self.0.insert(i, (Self::key(&e), e, false, place));
         }
     }
 
     pub(crate) fn remove(&mut self, e: &Envelope) {
         if let Ok(i) = self.find(e) {
-            self.0.remove(i);
+            let (_, gone, _, place) = self.0.remove(i);
+            for (_, x, _, p) in &mut self.0 {
+                if Self::same_link(x, &gone) && *p > place {
+                    *p -= 1;
+                }
+            }
         }
+    }
+
+    /// Takes out every message to or from `member` but its effects, as its
+    /// links close when it crashes: the messages taken.
+    fn cut(&mut self, member: WorkerId) -> Vec<Envelope> {
+        let cut =
+            |e: &Envelope| (e.from == member || e.to == member) && !matches!(e.msg, Msg::Effect(_));
+        let gone: Vec<Envelope> = (self.0.iter())
+            .filter(|(_, e, _, _)| cut(e))
+            .map(|(_, e, _, _)| e.clone())
+            .collect();
+        // No link of `member` is left, so no place on one changes.
+        self.0.retain(|(_, e, _, _)| !cut(e));
+        gone
     }
 
     fn postpone(&mut self, e: &Envelope) {
@@ -174,13 +216,13 @@ impl Net {
     fn next(&self) -> Option<&Envelope> {
         self.0
             .iter()
-            .find(|(_, _, later)| !later)
-            .map(|(_, e, _)| e)
+            .find(|(_, _, later, place)| !later && *place == 0)
+            .map(|(_, e, _, _)| e)
     }
 
     /// Every message in flight.
     pub(crate) fn all(&self) -> impl Iterator<Item = &Envelope> {
-        self.0.iter().map(|(_, e, _)| e)
+        self.0.iter().map(|(_, e, _, _)| e)
     }
 
     fn new_round(&mut self) {
@@ -297,6 +339,8 @@ pub struct World {
     /// A successor took a handover while behind its former holder's state
     /// version.
     pub blind: bool,
+    /// The first two candidates' views still disagree on their ranks.
+    pub split: bool,
 }
 
 /// One step of the model.
@@ -337,6 +381,8 @@ pub enum Action {
     HandOver(WorkerId, WorkerId),
     /// The holder writes: its state version rises past the others'.
     Write(WorkerId),
+    /// Membership's view change: the views agree on the ranks again.
+    View,
 }
 
 /// The hold model: the configuration, the bounds and the fault budget.
@@ -368,6 +414,9 @@ pub struct HoldModel {
     /// is under way. `false` keeps every one, to check that forgetting
     /// changes no answer.
     pub prune: bool,
+    /// The first two candidates start with views that disagree on their
+    /// ranks, until a view change before calm.
+    pub split: bool,
 }
 
 impl HoldModel {
@@ -389,6 +438,7 @@ impl HoldModel {
             liar: None,
             forge: false,
             prune: true,
+            split: false,
         }
     }
 
@@ -429,13 +479,24 @@ impl HoldModel {
         for (&id, voter) in self.voters().iter().zip(&mut w.voters) {
             if let Voter::Up(voter) = voter {
                 voter.forget_withdrawn_unless(|from, withdrawn| {
-                    net.0.iter().any(|(_, e, _)| {
+                    net.0.iter().any(|(_, e, _, _)| {
                         e.from == from
                             && e.to == id
                             && matches!(e.msg, Msg::Request(HoldRequest::PreVote { round, .. }) if round <= withdrawn)
                     })
                 });
             }
+        }
+    }
+
+    /// A `back` that a link lost: its sender hears that no way took it, as
+    /// the runtime tells it.
+    fn back_lost(&self, w: &mut World, e: &Envelope) {
+        if let Msg::Peer(PeerMessage::Back { .. }) = e.msg
+            && let Some(c) = self.candidate_index(e.from)
+        {
+            let out = w.candidates[c].candidate.back_lost(e.to);
+            self.outputs(w, c, out);
         }
     }
 
@@ -823,7 +884,20 @@ impl Model for HoldModel {
             wrote: false,
             version: 0,
             blind: false,
+            split: false,
         }]
+        .into_iter()
+        .map(|mut w| {
+            if self.split {
+                w.split = true;
+                for (c, node) in w.candidates.iter_mut().enumerate() {
+                    let out = node.candidate.set_rank(1 - c as u32);
+                    assert!(out.is_empty(), "an idle candidate sends nothing");
+                }
+            }
+            w
+        })
+        .collect()
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
@@ -831,9 +905,12 @@ impl Model for HoldModel {
         // Within a round: the next message, then the next candidate's round.
         if let Some(e) = w.net.next() {
             actions.push(Action::Deliver(e.clone()));
-            if faulty {
+            // A peer message rides a link: in order, once, or lost.
+            if faulty && !matches!(e.msg, Msg::Peer(_)) {
                 actions.push(Action::Postpone(e.clone()));
                 actions.push(Action::Duplicate(e.clone()));
+            }
+            if faulty {
                 actions.push(Action::Lose(e.clone()));
             }
             return;
@@ -883,7 +960,12 @@ impl Model for HoldModel {
         if w.round < self.calm_by {
             actions.push(Action::Round);
         }
-        actions.push(Action::Calm);
+        if w.split {
+            // Membership's view change comes before calm.
+            actions.push(Action::View);
+        } else {
+            actions.push(Action::Calm);
+        }
         if w.faults > 0 {
             for c in 0..w.candidates.len() {
                 for v in 0..w.voters.len() {
@@ -970,6 +1052,7 @@ impl Model for HoldModel {
                 if let Some((candidate, voter)) = between {
                     self.link_closed(&mut w, candidate, voter);
                 }
+                self.back_lost(&mut w, &e);
             }
             Action::Tick(id) => {
                 let c = self.candidate_index(id)?;
@@ -1049,6 +1132,12 @@ impl Model for HoldModel {
             Action::Crash(id) => {
                 w.faults -= 1;
                 w.crashed = true;
+                // Its links close: what was in flight on them is lost.
+                for e in w.net.cut(id) {
+                    if e.to == id {
+                        self.back_lost(&mut w, &e);
+                    }
+                }
                 if let Some(v) = self.voter_index(id) {
                     let d = w.voters[v].durable();
                     w.voters[v] = Voter::Down(d);
@@ -1071,6 +1160,11 @@ impl Model for HoldModel {
                         ..self.new_candidate(c, incarnation)
                     };
                     w.candidates[c].candidate.set_version(version);
+                    // It starts again with the view it had.
+                    if w.split && c < 2 {
+                        let out = w.candidates[c].candidate.set_rank(1 - c as u32);
+                        assert!(out.is_empty(), "an idle candidate sends nothing");
+                    }
                     // The voters' links to it close.
                     for v in 0..w.voters.len() {
                         if let Voter::Up(voter) = &mut w.voters[v] {
@@ -1099,6 +1193,24 @@ impl Model for HoldModel {
                 };
                 let out = w.candidates[c].candidate.hand_over(successor);
                 self.outputs(&mut w, c, out);
+            }
+            Action::View => {
+                w.split = false;
+                for c in 0..2 {
+                    let rank = c as u32;
+                    let mut out = w.candidates[c].candidate.set_rank(rank);
+                    // It tells each member named in its attempt that now
+                    // ranks after it, as the runtime does.
+                    for holder in w.candidates[c].candidate.named_holders() {
+                        if self
+                            .candidate_index(holder)
+                            .is_some_and(|h| h as u32 > rank)
+                        {
+                            out.extend(w.candidates[c].candidate.tell_rank(holder));
+                        }
+                    }
+                    self.outputs(&mut w, c, out);
+                }
             }
             Action::Write(id) => {
                 w.wrote = true;
