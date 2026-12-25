@@ -688,8 +688,33 @@ PLANTS = {
     "names-on-a-release-older-than-an-answer": [
         (
             WAIT,
-            "            || w.answered.get(&from).is_some_and(|&a| a > round);\n",
-            f"            || (!{on('names-on-a-release-older-than-an-answer')} && w.answered.get(&from).is_some_and(|&a| a > round));\n",
+            "                .any(|seen| seen.get(&from).is_some_and(|&a| a > round));\n",
+            "                .any(|seen| seen.get(&from).is_some_and(|&a| a > round))\n"
+            f"                && !{on('names-on-a-release-older-than-an-answer')};\n",
+        )
+    ],
+    # A pre-vote that the voter tells later that it is behind, once free,
+    # is sent away unrecorded: a late release of an older round names its
+    # member all the same.
+    "forgets-a-waiter-told-behind": [
+        (
+            WAIT,
+            "                self.waiting.open.remove(&w);\n                self.waiting.send_away(w, round);\n                let reply = HoldReply::PreVote {\n                    round,\n                    refusal: Some(Refusal::Behind {\n",
+            "                self.waiting.open.remove(&w);\n"
+            f"                if !{on('forgets-a-waiter-told-behind')} {{\n"
+            "                    self.waiting.send_away(w, round);\n                }\n                let reply = HoldReply::PreVote {\n                    round,\n                    refusal: Some(Refusal::Behind {\n",
+        )
+    ],
+    # A grant refused `named` keeps its round waiting nowhere once its
+    # pre-vote was sent away: the candidate makes way where the voter will
+    # never say more.
+    "made-way-past-a-sent-away-round": [
+        (
+            WAIT,
+            "        if self.kept_round(from).is_some() || over(&w.withdrawn) || over(&w.answered) {\n",
+            "        if self.kept_round(from).is_some() || over(&w.withdrawn) || over(&w.answered)\n"
+            f"            || ({on('made-way-past-a-sent-away-round')} && over(&w.sent_away))\n"
+            "        {\n",
         )
     ],
     "keeps-a-way-made-when-granted": [

@@ -33,6 +33,7 @@ impl WaitsModel {
                     matches!(
                         r,
                         HoldRequest::PreVote { round, .. }
+                            | HoldRequest::Grant { round, .. }
                             | HoldRequest::Release { round, waits: true, .. }
                             if *round <= withdrawn
                     )

@@ -218,3 +218,67 @@ fn a_late_release_names_nobody_once_a_newer_pre_vote_was_answered() {
     assert_eq!(v.named(), None);
     assert_eq!(v.kept_round(20), None);
 }
+
+/// The same once the voter answers a waiting pre-vote `behind` later, as
+/// a second answer, and keeps it nowhere: here once the holder's lifetime
+/// ends and the voter is free, under a newer state version than the
+/// waiter's. A late release with `waits` of an older round names nobody.
+#[test]
+fn a_late_release_names_nobody_once_a_waiter_was_told_it_is_behind() {
+    let mut v = HoldVoter::new();
+    v.handle(10, &pre_vote(1));
+    v.handle(10, &grant(1, 1));
+    assert_eq!(
+        refusal(&v.handle(20, &pre_vote(5))),
+        Some(Refusal::Held { holder: 10 })
+    );
+    while v.due().is_some() {}
+    v.stored(v.observe_version(1).expect("a newer version"));
+    while v.due().is_some() {}
+    assert_eq!(v.kept_round(20), Some(r(5)), "it waits while 10 holds");
+    v.lifetime(10, r(1).incarnation + 1);
+    match v.due() {
+        Some((20, HoldReply::PreVote { round, refusal, .. })) => {
+            assert_eq!(round, r(5));
+            assert_eq!(refusal, Some(Refusal::Behind { version: 1 }));
+        }
+        other => panic!("20 hears that it is behind: {other:?}"),
+    }
+    assert_eq!(v.kept_round(20), None);
+    assert!(matches!(
+        v.handle(20, &release(4, 2, true)),
+        HoldReply::Released { .. }
+    ));
+    assert_eq!(v.named(), None);
+    assert_eq!(v.kept_round(20), None);
+}
+
+/// A pre-vote refused `behind` and kept nowhere does not stop the grant
+/// of that round from waiting once refused `named`: the candidate caught
+/// up, won its pre-vote round elsewhere, and makes way here, so the
+/// voter's next word must reach it.
+#[test]
+fn a_grant_refused_named_waits_after_its_pre_vote_was_told_it_is_behind() {
+    let mut v = HoldVoter::new();
+    v.stored(v.observe_version(1).expect("a newer version"));
+    assert_eq!(
+        refusal(&v.handle(20, &pre_vote(5))),
+        Some(Refusal::Behind { version: 1 })
+    );
+    let caught_up = |seq| HoldRequest::PreVote {
+        round: r(seq),
+        version: 1,
+        probe: false,
+    };
+    assert!(yes(&v.handle(10, &caught_up(1))));
+    let grant = HoldRequest::Grant {
+        round: r(5),
+        token: token(1),
+        version: 1,
+    };
+    assert_eq!(
+        refusal(&v.handle(20, &grant)),
+        Some(Refusal::Named { holder: 10 })
+    );
+    assert_eq!(v.kept_round(20), Some(r(5)), "its grant's round waits");
+}
