@@ -9,7 +9,12 @@
 //! expects a failure holds how; it fails once that is repaired, and then
 //! expects none.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::sync::broadcast::error::RecvError;
+
 use super::*;
+use crate::Event;
 
 /// The keys of a run, each used first by one worker alone.
 const KEYS: u8 = 40;
@@ -50,6 +55,8 @@ enum Read {
 }
 
 /// The groups of these tests: a worker per machine, with one register.
+/// Each machine's program does what a program must once its worker's
+/// start was passed: it starts the worker again ([`Strays::keep_up`]).
 #[derive(Clone)]
 struct Strays {
     seed: u64,
@@ -57,6 +64,9 @@ struct Strays {
     replicas: usize,
     world: World,
     up: Arc<Mutex<BTreeMap<u64, (Home, Worker)>>>,
+    /// How many starts the programs began again, since a later start of
+    /// their worker passed them.
+    again: Arc<AtomicUsize>,
 }
 
 impl Strays {
@@ -66,6 +76,7 @@ impl Strays {
             replicas,
             world: world.clone(),
             up: Arc::default(),
+            again: Arc::default(),
         }
     }
 
@@ -78,6 +89,14 @@ impl Strays {
     }
 
     async fn begin(&self, machine: u64, dir: &str) {
+        let (home, worker) = self.launch(machine, dir).await;
+        self.keep_up(machine, dir, &worker);
+        self.up.lock().unwrap().insert(machine, (home, worker));
+    }
+
+    /// Starts the worker of `machine` with the data directory `dir`,
+    /// through the others that are up.
+    async fn launch(&self, machine: u64, dir: &str) -> (Home, Worker) {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let mut builder = Worker::builder("org.example.strays")
@@ -89,11 +108,43 @@ impl Strays {
             .register("sums")
             .driver(home.driver());
         let others: Vec<u64> = self.up.lock().unwrap().keys().copied().collect();
-        for other in others {
+        for other in others.into_iter().filter(|&m| m != machine) {
             builder = builder.join(format!("quic://127.0.0.1:{other}"));
         }
         let worker = builder.start().await.expect("a start");
-        self.up.lock().unwrap().insert(machine, (home, worker));
+        (home, worker)
+    }
+
+    /// What the program of `machine` does once a member of the group knows
+    /// a later start of its worker than `worker`'s, which then ends
+    /// ([`Event::Superseded`]): it starts the worker again with its data
+    /// directory, and that start goes on past the one the member knows. A
+    /// worker that comes back without its state may be admitted by members
+    /// that know none of its starts, as one that lost its own.
+    fn keep_up(&self, machine: u64, dir: &str, worker: &Worker) {
+        let (g, dir, mut events) = (self.clone(), dir.to_string(), worker.events());
+        let start = worker.mesh().incarnation;
+        self.world.spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(Event::Superseded { .. }) => break,
+                    Err(RecvError::Closed) => return,
+                    _ => {}
+                }
+            }
+            // The ended start stays in its place until the next is up.
+            let home = {
+                let up = g.up.lock().unwrap();
+                match up.get(&machine) {
+                    Some((home, w)) if w.mesh().incarnation == start => home.clone(),
+                    // The test stopped this start meanwhile.
+                    _ => return,
+                }
+            };
+            g.world.crash(&home);
+            g.again.fetch_add(1, Ordering::Relaxed);
+            g.begin(machine, &dir).await;
+        });
     }
 
     async fn becomes_whole(&self) {
@@ -113,7 +164,7 @@ impl Strays {
     fn is_whole(&self) -> bool {
         let up = self.up.lock().unwrap();
         up.values()
-            .all(|(_, w)| w.peers().len() == up.len() && !w.is_catching_up())
+            .all(|(_, w)| w.peers().len() == up.len() && !w.is_catching_up() && !w.mesh().is_over())
     }
 
     async fn start(&self, machine: u64) {
@@ -462,7 +513,9 @@ fn a_replica_leaves_a_stray_first_set() {
 /// state while only worker 2 is up, which says the key is on the first
 /// three. Their catch-ups wait, and name whom they wait for, so each key is
 /// read again only if workers 1 and 3 take in the wider set once workers 4
-/// and 5 are back.
+/// and 5 are back. Worker 1, which knows none of 3's starts, may admit 3 at
+/// a start that the one worker 2 knows passes: 3 then starts again
+/// ([`admitted_by_one_that_knows_none_of_its_starts`]).
 async fn a_growth_heard_of_late(g: Strays) -> Wrong {
     for m in 1..=3 {
         g.start(m).await;
@@ -513,6 +566,47 @@ async fn a_growth_heard_of_late(g: Strays) -> Wrong {
         assert_eq!(g.one(m).unresolved(), 0, "seed {}: worker {m}", g.seed);
     }
     wrong
+}
+
+/// Worker 3 comes back without its state while it is cut off from worker
+/// 2, which knows its last start, so only worker 1 admits it, which lost
+/// its own state and knows none of 3's starts. So 3 goes on as a start of
+/// the same count as the last, which that one passes (protocol.md, section
+/// 2.5). Once 3 reaches 2, 2 refuses it, 3 ends, and its program starts it
+/// again: past the start that 2 knows, and the group becomes whole.
+async fn admitted_by_one_that_knows_none_of_its_starts(g: Strays) {
+    for m in 1..=3 {
+        g.start(m).await;
+    }
+    let last = g.one(3).mesh().incarnation;
+    for m in [3, 1] {
+        g.crash(m);
+        let (two, left) = (g.one(2), g.up.lock().unwrap().len().max(2));
+        g.until("worker 2 sees it gone", || two.peers().len() == left)
+            .await;
+    }
+    g.start_from(1, "empty").await;
+    g.world.cut(2, 3);
+    g.begin(3, "empty").await;
+    let admitted = g.one(3).mesh().incarnation;
+    let count = |incarnation: u64| incarnation >> 32;
+    assert_eq!(count(admitted), count(last), "seed {}", g.seed);
+    assert_eq!(g.again.load(Ordering::Relaxed), 0, "seed {}", g.seed);
+    g.world.heal(2, 3);
+    g.becomes_whole().await;
+    assert_eq!(g.again.load(Ordering::Relaxed), 1, "seed {}", g.seed);
+    let now = g.one(3).mesh().incarnation;
+    assert!(count(now) > count(last), "seed {}", g.seed);
+}
+
+#[test]
+fn a_worker_admitted_at_a_start_that_was_passed_starts_again() {
+    for seed in 1..=RUNS {
+        let world = World::new(seed);
+        world.run(admitted_by_one_that_knows_none_of_its_starts(Strays::new(
+            seed, &world, 3,
+        )));
+    }
 }
 
 #[test]
