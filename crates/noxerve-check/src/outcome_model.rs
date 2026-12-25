@@ -1,11 +1,12 @@
 //! A Stateright model of what stem changes do to the first set of one
 //! object: its outcome at each epoch, carried by the changes and
-//! resolved by questions (docs/protocol.md, section 9.5, "Stem set",
-//! rules 6 to 13).
+//! resolved by questions, as the designs before the current rules of
+//! docs/protocol.md, section 9.5, "Stem set", had it.
 //!
 //! The stem set is designed and not built yet, so this model states the
 //! protocol's rules itself. It runs five sets of rules, the design as it
-//! stands and the four before it that reviews found unsound:
+//! stood before the current one, and the four before it, all of which
+//! reviews found unsound:
 //!
 //! - [`Rules::Exempting`], the first design: a member that was in the
 //!   object's first set at the epoch before counts as resolved, and a
@@ -24,11 +25,15 @@
 //!   and a lifetime the completion counted out answers no round after it
 //!   where enough of the first set are outside the out set, so a round
 //!   stalls once one of those dies;
-//! - [`Rules::Current`], the design as it stands.
+//! - [`Rules::Fifth`], the fifth: a client's `used` notice lets members
+//!   drop the records that the pushes would carry, and a round without
+//!   the decree's value stalls beside an out set and unreached receivers.
 //!
-//! Each scenario is an execution that a review found, or the ground of a
-//! planted bug. Under the rules it was found in, the model finds it;
-//! under the current rules it holds.
+//! The current rules, a mapping onto Vertical Paxos, are
+//! [`decree_model`](crate::decree_model)'s. Each scenario here is an
+//! execution that a review found: under the rules it was found in, the
+//! model finds it. Where this model says "the current rules", it means
+//! the fifth design's, and its plants are planted in them.
 //!
 //! # What is modelled
 //!
@@ -211,8 +216,9 @@ pub enum Rules {
     Third,
     /// The fourth design.
     Fourth,
-    /// The design as it stands.
-    Current,
+    /// The fifth, which the Vertical Paxos mapping replaced
+    /// ([`decree_model`](crate::decree_model)).
+    Fifth,
 }
 
 /// A bug planted in the current rules, to show that the model finds it.
@@ -617,20 +623,20 @@ impl OutcomeModel {
     }
 
     fn current(&self) -> bool {
-        self.rules == Rules::Current
+        self.rules == Rules::Fifth
     }
 
     /// The fourth design or the current one: pushes wait for the change
     /// before, the out set is decided by the lifetimes outside it, and
     /// workers keep their own records.
     fn since_fourth(&self) -> bool {
-        matches!(self.rules, Rules::Fourth | Rules::Current)
+        matches!(self.rules, Rules::Fourth | Rules::Fifth)
     }
 
     /// The third design or the current one: reports promise, lost states
     /// are silent, rounds after the completion carry it.
     fn since_third(&self) -> bool {
-        matches!(self.rules, Rules::Third | Rules::Current)
+        matches!(self.rules, Rules::Third | Rules::Fifth)
     }
 
     /// Whether a report promises the completion's ballot.
@@ -673,7 +679,7 @@ impl OutcomeModel {
     fn marks(&self, node: &Member, j: usize) -> bool {
         match self.rules {
             Rules::Third => true,
-            Rules::Fourth | Rules::Current if self.mutant != OutcomeMutant::MarkOnlyAtEpoch => {
+            Rules::Fourth | Rules::Fifth if self.mutant != OutcomeMutant::MarkOnlyAtEpoch => {
                 node.holds()
             }
             _ => node.accepted[j].is_some(),
