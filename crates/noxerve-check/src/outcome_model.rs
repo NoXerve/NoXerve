@@ -80,9 +80,6 @@ pub type Set = u8;
 /// The most epochs a scenario has.
 pub const EPOCHS: usize = 3;
 
-/// The most resolution rounds in a run.
-const ROUNDS: u8 = 3;
-
 /// The completion's ballot: above every round before the completion, and
 /// below every round after it.
 const COMPLETION: u8 = 100;
@@ -330,6 +327,8 @@ pub struct OutcomeModel {
     pub amnesiac: Set,
     /// The most resolution rounds open at once.
     pub resolvers: usize,
+    /// The most resolution rounds started in a run.
+    pub rounds: u8,
     /// The budget of round messages answered into the void or handled
     /// twice.
     pub faults: u8,
@@ -671,7 +670,7 @@ impl OutcomeModel {
             || node.lost.is_some()
             || w.open.len() >= self.resolvers
             || w.open.iter().any(|r| r.by == m)
-            || w.rounds >= ROUNDS
+            || w.rounds >= self.rounds
             || self.place(node.epoch as usize) & bit(m) == 0
             || node.known.contains(&Some(Outcome::Used))
             || self.conclusion(w, m).is_some()
