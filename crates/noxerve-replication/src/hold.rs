@@ -929,7 +929,12 @@ impl HoldCandidate {
         }
         self.config.voters = end;
         // The round under way starts again on the new set, under a new
-        // id: no answer from the old set counts there.
+        // id: no answer from the old set counts there. A holder with no
+        // confirm under way confirms its epoch there at once: no rhythm
+        // asks it to later.
+        if self.round_mut().is_none() && self.holding().is_some() {
+            return self.start_confirm();
+        }
         let id = self.next_id();
         if let Some(round) = self.round_mut() {
             *round = Round::new(id);
