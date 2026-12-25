@@ -2,9 +2,10 @@
 //! Stateright.
 //!
 //! Every order of every message is explored. Each scenario is an execution
-//! that a review of an earlier design found: the model finds it under the
-//! rules it was found in, and every scenario holds under the current
-//! rules. Each bug planted in the current rules is found too.
+//! that a review of an earlier design found, or the ground of a planted
+//! bug: the model finds the execution under the rules it was found in,
+//! and every scenario holds under the current rules. Each bug planted in
+//! the current rules is found too, and breaks the property its test names.
 //!
 //! Every check stops at `NOXERVE_MODEL_STATES` states and fails if it
 //! did not finish by then, naming the states it searched. They take
@@ -12,38 +13,77 @@
 //!
 //! # What is not searched in full
 //!
+//! Each cut names what covers it instead.
+//!
 //! - **The executions as the reviews wrote them** (`shrinking`,
 //!   `growth_wide`, `straddle_wide`, `amnesia_wide`) outgrow the cap
 //!   under the current rules. Each is found under the design it breaks,
-//!   and the plants first found in them are found in them still. The
-//!   current rules are searched in full on the smallest scenario of each
-//!   execution instead (`growth`, `straddle`, `amnesia`): a first set of
-//!   two at 0 and two newcomers at 1, where the earlier designs break
-//!   the same way. What that gives up: runs that need three members at 0
-//!   and two newcomers at once. A late acceptance by a member of the set
-//!   at 0 that is not in the set at 1 is one; the report's promise, which
-//!   stops it, is a plant found in `straddle`. The class `shrinking`
+//!   and the plants found in them are found in them still. The current
+//!   rules are searched in full on the smallest scenario of each
+//!   execution instead (`straddle`, `amnesia`): a first set of two at 0
+//!   and two newcomers at 1, where the earlier designs break the same
+//!   way. What that gives up: runs that need three members at 0 and two
+//!   newcomers at once. A late acceptance by a member of the set at 0
+//!   that is not in the set at 1 is one; the report's promise, which
+//!   stops it, is a plant found in `straddle`, and the push again of such
+//!   an acceptance one found in `straddle_wide`. The class `shrinking`
 //!   stands for, members that count as resolved because they are old, has
 //!   no rule left to break under the current rules (no member is exempt),
 //!   and a set that loses a write quorum as the stem shrinks is searched
-//!   in full in `pruned` and `lazy_entry`.
-//! - **Two concurrent rounds** (`rivals`) start at most two rounds in a
-//!   run, one on each side of the completion, with one fault: an answer
-//!   lost, or a message handled twice. A third round, which a refused
-//!   resolver would start, and two faults in one run are not searched.
-//!   One round with every fault order is `straddle`; a resolver that is
-//!   refused retries above the promise it was shown, which is plain
-//!   Paxos.
+//!   in full in `pruned` and `lazy_entry`. A set of three at 0 is searched
+//!   in full in `stray` and `one_returning`.
+//! - **Faults of round messages** (an answer lost, or a message handled
+//!   twice) are searched in `rivals` only, one per run: it starts two
+//!   rounds at most, one on each side of the completion, and holds every
+//!   run of `straddle` with one round. A third round, which a refused
+//!   resolver would start, and two faults in one run are not searched; a
+//!   resolver that is refused retries above the promise it was shown,
+//!   which is plain Paxos. So is a round before the completion beside the
+//!   one that a first use held there starts: one runs per scenario.
 //!
-//!   `rivals` fills its cap almost to the end (762 million of 800 million
-//!   states). A change that grows it past the cap comes with a reduction
-//!   that brings it back under, not with a larger cap.
-//! - **Faults** touch round messages only. Pushes and first uses are not
-//!   lost or handled twice: a link that opens again sends them again
-//!   (rule 13), and each is handled the same way twice.
+//!   `rivals` fills its cap almost to the end. A change that grows it
+//!   past the cap comes with a reduction that brings it back under, not
+//!   with a larger cap.
+//! - **Pushes and first uses** are not lost or handled twice: a link that
+//!   opens again sends them again (rule 13), and each is handled the same
+//!   way twice.
+//! - **Who resolves.** A member of the latest first set resolves, as a
+//!   newcomer to it must before it takes a first use. Another worker that
+//!   needs the outcome, such as a stray holder outside it, runs the same
+//!   round with another sender; the sender decides only whom the outcome
+//!   is told to, and the set the round is on is told it either way. In
+//!   `one_returning`, members resolve also where rule 8 gives them the
+//!   outcome, so that rounds after the completion run there.
+//! - **Telling.** The resolver's outcome and a client's `used` notice
+//!   reach their receivers in one step, or, for the notice, not at all: a
+//!   member told late acts meanwhile as one never told, which every run
+//!   where it is outside the resolver's reach covers. A member that knows
+//!   another outcome keeps it, and the property that outcomes agree shows
+//!   it.
+//! - **Markers** are what a worker knows when it pushes. It does not push
+//!   again what it learns later: the receiver then holds an undecided
+//!   marker and resolves, which every run covers. With two epochs, as in
+//!   most scenarios, there are no markers; `pruned`, `lazy_entry` and
+//!   `relay` have three.
+//! - **What rule 13 drops.** A worker that left the first set drops what
+//!   was pushed to it, and then derives nothing from it. It keeps an
+//!   outcome it was pushed: no scenario brings a worker back into a first
+//!   set it left, where alone it would read that outcome again. Its own
+//!   record it keeps until it knows the outcome (see the model's
+//!   reductions).
+//! - **Lifetimes.** A worker that lost its state is not taken in again by
+//!   a later change: it would be a newcomer, as `growth` and `relay`
+//!   search. Lifetimes that come back with their state do so in
+//!   `returning` and `one_returning`, before or after the completion that
+//!   counted them out; a region that ends because they came back, or by
+//!   an audited `void`, is not searched: the region is kept for good,
+//!   and the key waits.
 //! - **Liveness** is checked only in runs where every first set keeps a
-//!   write quorum up with its state; with fewer, the key waits as a
-//!   register that lost a majority does.
+//!   write quorum up with its state, counting a lifetime declared dead
+//!   and not back as down; with fewer, the key waits as a register that
+//!   lost a majority does. A death or loss of state that leaves every
+//!   write quorum is checked in `growth`, and a lifetime that stays away
+//!   in `one_returning`.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -56,6 +96,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 const ONE_SET: &str = "a key has at most one first set";
 const USABLE: &str = "the key stays usable";
+const AGREE: &str = "an outcome is one at each epoch";
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -106,7 +147,7 @@ fn holds(what: &str, m: OutcomeModel, also: &[&'static str]) {
         "{what}: unfinished at {} states",
         cap()
     );
-    for name in [ONE_SET, USABLE] {
+    for name in [ONE_SET, AGREE, USABLE] {
         if let Some(path) = c.discovery(name) {
             panic!("{what}: {name}: counterexample\n{}", trace(&m, path));
         }
@@ -155,10 +196,11 @@ fn finds(what: &str, m: OutcomeModel, name: &'static str) {
     );
 }
 
-/// Under the current rules, every scenario keeps one first set, and every
-/// scenario but those that lose a write quorum of a first set keeps the
-/// key usable. Each is a test of its own, so that one that fails or grows
-/// past the cap does not hide the others. Run by the protocol checks.
+/// Under the current rules, every scenario keeps one first set and one
+/// outcome per epoch, and every scenario but those that lose a write
+/// quorum of a first set keeps the key usable. Each is a test of its own,
+/// so that one that fails or grows past the cap does not hide the
+/// others. Run by the protocol checks.
 macro_rules! holds_under_the_current_rules {
     ($($test:ident: $scenario:ident),* $(,)?) => {$(
         #[test]
@@ -184,6 +226,9 @@ holds_under_the_current_rules! {
     a_straddling_resolution_holds: straddle,
     pruned_stems_hold: pruned,
     a_lost_state_holds: amnesia,
+    lifetimes_that_return_hold: returning,
+    one_lifetime_that_returns_holds: one_returning,
+    a_relayed_key_holds: relay,
 }
 
 /// Two resolvers at once, one before the completion and one after it,
@@ -233,31 +278,41 @@ breaks! {
     pruned_stems_break_the_second_design: pruned under Shortcut breaks ONE_SET,
     a_lost_state_answering_breaks_the_second_design: amnesia_wide under Shortcut breaks ONE_SET,
     a_small_lost_state_answering_breaks_the_second_design: amnesia under Shortcut breaks ONE_SET,
+    a_dropped_record_breaks_the_third_design: growth under Third breaks ONE_SET,
+    a_lifetime_back_breaks_the_third_design: returning under Third breaks ONE_SET,
 }
 
 /// Each bug planted in the current rules is found, by a test of its own,
 /// and breaks the property named.
 macro_rules! planted_bugs_are_found {
-    ($($test:ident: $mutant:ident in $scenario:ident),* $(,)?) => {$(
+    ($($test:ident: $mutant:ident in $scenario:ident breaks $property:ident),* $(,)?) => {$(
         #[test]
         #[ignore = "run by the protocol checks"]
         fn $test() {
             finds(
                 stringify!($mutant),
                 OutcomeModel::$scenario(Rules::Current).with(OutcomeMutant::$mutant),
-                ONE_SET,
+                $property,
             );
         }
     )*};
 }
 
 planted_bugs_are_found! {
-    a_first_use_after_the_freeze_is_found: FirstUseAfterFreeze in growth,
-    a_carry_that_skips_its_pushes_is_found: SkipPush in growth_wide,
-    old_members_exempt_is_found: ExemptOldMembers in shrinking,
-    void_despite_a_push_is_found: VoidDespitePush in growth_wide,
-    a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth_wide,
-    a_report_that_promises_nothing_is_found: DonePromisesNothing in straddle,
-    a_lost_state_that_answers_is_found: LostStateAnswers in amnesia,
-    pruned_regions_are_found: PruneRegions in pruned,
+    a_first_use_after_the_freeze_is_found: FirstUseAfterFreeze in straddle breaks ONE_SET,
+    a_carry_that_skips_its_pushes_is_found: SkipPush in growth_wide breaks ONE_SET,
+    old_members_exempt_is_found: ExemptOldMembers in shrinking breaks ONE_SET,
+    void_despite_a_push_is_found: VoidDespitePush in growth_wide breaks ONE_SET,
+    a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth_wide breaks ONE_SET,
+    a_report_that_promises_nothing_is_found: DonePromisesNothing in straddle breaks ONE_SET,
+    a_lost_state_that_answers_is_found: LostStateAnswers in amnesia breaks ONE_SET,
+    forgotten_regions_are_found: ForgetRegions in pruned breaks ONE_SET,
+    marks_only_where_accepted_are_found: MarkOnlyAtEpoch in relay breaks ONE_SET,
+    pushes_before_the_completion_are_found: PushAtOnce in relay breaks ONE_SET,
+    a_late_settle_not_pushed_again_is_found: SkipRepush in straddle_wide breaks ONE_SET,
+    an_out_set_that_answers_is_found: OutSetAnswers in one_returning breaks AGREE,
+    an_out_set_silent_where_it_must_answer_is_found: NoResidualAnswers in returning breaks USABLE,
+    the_old_boundary_is_found: OldBoundary in returning breaks USABLE,
+    a_dropped_own_record_is_found: DropOwnRecord in growth breaks ONE_SET,
+    a_return_that_ignores_its_records_is_found: ReturnIgnoresRecords in returning breaks ONE_SET,
 }

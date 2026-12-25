@@ -1,0 +1,166 @@
+//! What a worker does as the stem changes: it learns of a change, pushes
+//! what it holds (rule 6), reports, and drops what it no longer needs
+//! (rule 13).
+
+use super::*;
+
+impl OutcomeModel {
+    /// Worker `m` learns of the epochs up to `to`, and carries each change
+    /// it may carry yet.
+    pub(super) fn learn(&self, w: &mut World, m: u8, to: u8) {
+        let node = &mut w.members[m as usize];
+        node.epoch = node.epoch.max(to);
+        self.carry_owed(w, m);
+    }
+
+    /// Worker `m` pushes for each change it learned of and has not pushed
+    /// for: under the current rules only once it knows the change before
+    /// complete, so that every push of that change has reached it.
+    pub(super) fn carry_owed(&self, w: &mut World, m: u8) {
+        loop {
+            let node = &w.members[m as usize];
+            if node.carried >= node.epoch {
+                return;
+            }
+            let c = node.carried + 1;
+            if self.defers() && c >= 2 && w.complete < c - 1 {
+                return;
+            }
+            let node = &mut w.members[m as usize];
+            node.carried = c;
+            // A worker outside the set before has nothing to report.
+            if self.stems[(c - 1) as usize] & bit(m) == 0 && node.done == c - 1 {
+                node.done = c;
+            }
+            if node.lost.is_none() {
+                self.carry(w, m, c);
+            }
+        }
+    }
+
+    /// Worker `m` pushes `items` for the change to `c` to `to`, and waits
+    /// for them to be taken.
+    pub(super) fn push(&self, w: &mut World, m: u8, c: u8, to: u8, items: Batch) {
+        // A push to a lifetime that is over counts as taken; the first
+        // design waited for it.
+        if w.members[to as usize].gone() && self.outcomes() {
+            return;
+        }
+        w.members[m as usize].pushing[c as usize] |= bit(to);
+        if w.members[to as usize].alive {
+            Self::send(w, m, to, Msg::Push(c, items));
+        }
+    }
+
+    /// Worker `m` pushes what rule 6 says for the change to `c`.
+    fn carry(&self, w: &mut World, m: u8, c: u8) {
+        let before = (c - 1) as usize;
+        let s0 = self.place(before);
+        if self.stems[before] & bit(m) == 0 || s0 & bit(m) == 0 {
+            return;
+        }
+        if self.mutant == OutcomeMutant::SkipPush {
+            return;
+        }
+        let s1 = self.place(c as usize);
+        let node = &w.members[m as usize];
+        let mut sends = Vec::new();
+        if self.outcomes() {
+            if let Some((b, o)) = node.accepted[before] {
+                for to in members(s1 & !bit(m)) {
+                    sends.push((to, Item::Record(before as u8, b, o)));
+                }
+            }
+            let used = node.known[..before].contains(&Some(Outcome::Used));
+            for (j, k) in node.known.iter().enumerate().take(before) {
+                let item = match k {
+                    Some(Outcome::Used) => Item::UsedAt(j as u8),
+                    None if !used && self.marks(node, j) => Item::Undecided(j as u8),
+                    _ => continue,
+                };
+                for to in members(s1 & !s0) {
+                    sends.push((to, item));
+                }
+            }
+        } else if let Some(j) = node.pin {
+            for to in members(s1 & !s0) {
+                sends.push((to, Item::Pin(j)));
+            }
+        }
+        for to in members(s1 & !bit(m)) {
+            let mut items: Batch = [None; EPOCHS];
+            for (slot, (_, item)) in items.iter_mut().zip(sends.iter().filter(|(r, _)| *r == to)) {
+                *slot = Some(*item);
+            }
+            if items[0].is_some() {
+                self.push(w, m, c, to, items);
+            }
+        }
+    }
+
+    /// Whether worker `m` may report the next change: it pushed for it,
+    /// each push was taken, and it knows the change before complete. A
+    /// worker that died or lost its state reports nothing more. When it
+    /// reports is the search's choice: in the protocol its pushes of other
+    /// objects may hold its report back as long.
+    pub(super) fn may_report(&self, w: &World, m: u8) -> bool {
+        let node = &w.members[m as usize];
+        let c = node.done + 1;
+        if !node.alive || node.lost.is_some() || c > node.carried {
+            return false;
+        }
+        self.stems[(c - 1) as usize] & bit(m) != 0
+            && node.pushing[c as usize] == 0
+            && (c < 2 || w.complete >= c - 1)
+    }
+
+    /// Worker `m` reports the next change, and its report promises the
+    /// completion's ballot for the outcome at the epoch before.
+    pub(super) fn report(&self, w: &mut World, m: u8) {
+        let node = &mut w.members[m as usize];
+        node.done += 1;
+        let before = (node.done - 1) as usize;
+        if self.done_promises() && self.place(before) & bit(m) != 0 {
+            node.promised[before] = node.promised[before].max(COMPLETION);
+        }
+    }
+
+    /// Whether worker `m` may drop something by rule 13: it is not in the
+    /// object's first set at its own epoch, the change that removed it is
+    /// complete, it pushed what it holds on, and it holds what was pushed
+    /// to it there, or under the third design a record of its own.
+    pub(super) fn prunable(&self, w: &World, m: u8) -> bool {
+        let n = &w.members[m as usize];
+        let e = n.epoch as usize;
+        if !self.since_third()
+            || n.gone()
+            || self.place(e) & bit(m) != 0
+            || (w.complete as usize) < e
+            || n.carried < n.epoch
+            || n.pushing.iter().any(|&p| p != 0)
+        {
+            return false;
+        }
+        let own = self.drops_own();
+        (0..e).any(|j| {
+            !n.records[j].is_empty() || (own && (n.accepted[j].is_some() || n.promised[j] != 0))
+        })
+    }
+
+    /// Worker `m` drops what [`Self::prunable`] names.
+    pub(super) fn prune(&self, w: &mut World, m: u8) {
+        let own = self.drops_own();
+        let n = &mut w.members[m as usize];
+        for j in 0..n.epoch as usize {
+            if !n.records[j].is_empty() {
+                n.records[j].clear();
+                n.pruned |= bit(j as u8);
+            }
+            if own && (n.accepted[j].is_some() || n.promised[j] != 0) {
+                n.accepted[j] = None;
+                n.promised[j] = 0;
+                n.pruned |= bit(j as u8);
+            }
+        }
+    }
+}

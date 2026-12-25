@@ -11,8 +11,10 @@ impl OutcomeModel {
             replicas,
             mortal: 0,
             amnesiac: 0,
+            returning: 0,
             resolvers: 1,
             rounds: 2,
+            eager: false,
             faults: 0,
             clients: vec![0, 1],
             live: true,
@@ -61,20 +63,23 @@ impl OutcomeModel {
     }
 
     /// Two newcomers win places in the first set, which could make a
-    /// write quorum on their own, and worker 2 of the set at 0 may die.
-    /// The stem grows from {1, 2} to {1, 2, 3, 4}: the first set at 0 is
-    /// {1, 2}, at 1 it is {3, 4, 1}.
+    /// write quorum on their own. The stem grows from {1, 2} to
+    /// {1, 2, 3, 4}: the first set at 0 is {1, 2}, at 1 it is {3, 4, 1}.
+    /// Newcomer 3 may die and newcomer 4 may start again without its
+    /// state: either leaves a write quorum of every first set up, so the
+    /// key must stay usable through it.
     pub fn growth(rules: Rules) -> Self {
         Self {
-            mortal: bit(2),
+            mortal: bit(3),
+            amnesiac: bit(4),
             ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 1, 2], 3, rules)
         }
     }
 
-    /// [`Self::growth`] with three workers at 0 and five at 1: the first
-    /// set at 0 is {1, 2, 3}, at 1 it is {4, 5, 1}, and 3 may die. Too
-    /// large to search in full; the plants it was first found with are
-    /// found in it still.
+    /// A growth with three workers at 0 and five at 1: the first set at 0
+    /// is {1, 2, 3}, at 1 it is {4, 5, 1}, and 3 may die. Too large to
+    /// search in full; the plants it was first found with are found in it
+    /// still.
     pub fn growth_wide(rules: Rules) -> Self {
         Self {
             mortal: bit(3),
@@ -151,10 +156,11 @@ impl OutcomeModel {
     /// its state; 3 resolves the outcome at 0 and hears 1 alone (a read
     /// quorum of two). Under the second design 1 shows nothing, the round
     /// settles `void`, which 1 and 2 accept, and 3 and 4 take a second
-    /// first use.
+    /// first use. Worker 2 may die too, in the same run.
     pub fn amnesia(rules: Rules) -> Self {
         Self {
             amnesiac: bit(1),
+            mortal: bit(2),
             ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 1, 2], 3, rules)
         }
     }
@@ -169,6 +175,53 @@ impl OutcomeModel {
         Self {
             amnesiac: bit(1),
             ..Self::scenario(vec![0b1110, 0b11_1110], vec![4, 5, 1, 2, 3], 3, rules)
+        }
+    }
+
+    /// Lifetimes the completion counted out come back with their state.
+    /// The first set at 0 is {1, 2}, at 1 it is {3, 4}: the change drops
+    /// 1 and 2, which membership declared dead while they still ran. A
+    /// first use at 0 completes on 1 and 2, the completion counts both
+    /// out, and they come back as later lifetimes and answer the round
+    /// after it, as the outcome is theirs to give. Under the third design
+    /// they ignore their records, the round settles `void`, and 3 and 4
+    /// take a second first use.
+    pub fn returning(rules: Rules) -> Self {
+        Self {
+            returning: bit(1) | bit(2),
+            ..Self::scenario(vec![0b110, 0b1_1000], vec![3, 4, 1, 2], 2, rules)
+        }
+    }
+
+    /// One lifetime of three that the completion counted out comes back
+    /// with its state. The first set at 0 is {1, 2, 3}, at 1 it is
+    /// {3, 4, 2}; the change drops 1, which membership declared dead
+    /// while it still ran, and which may hold a first use it never
+    /// pushed. The others are a write quorum, so a round after the
+    /// completion leaves it out, and members resolve even what the
+    /// completion gives them, so that such a round runs.
+    pub fn one_returning(rules: Rules) -> Self {
+        Self {
+            returning: bit(1),
+            eager: true,
+            ..Self::scenario(vec![0b1110, 0b1_1100], vec![3, 4, 2, 1], 3, rules)
+        }
+    }
+
+    /// A key relayed over three first sets of two: {1, 2} at 0, {3, 4} at
+    /// 1 and {5, 6} at 2, the stem growing at each change. A first use at
+    /// 0 completes on 1 and 2, whose pushes reach 3 and 4; 3 and 4 must
+    /// mark the epoch for 5 and 6, though they accepted nothing there,
+    /// and must push only once those pushes reached them.
+    pub fn relay(rules: Rules) -> Self {
+        Self {
+            clients: vec![0, 2],
+            ..Self::scenario(
+                vec![0b110, 0b1_1110, 0b111_1110],
+                vec![5, 6, 3, 4, 1, 2],
+                2,
+                rules,
+            )
         }
     }
 }
