@@ -126,6 +126,12 @@ world rich-service {
 /// Builds a component for one of the worlds in `TEST_WIT`, against the
 /// real platform WIT.
 fn component(world: &str) -> Vec<u8> {
+    component_with(world, &[])
+}
+
+/// Builds a component as [`component`] does, with `section` appended to its
+/// core module.
+fn component_with(world: &str, section: &[u8]) -> Vec<u8> {
     let mut resolve = wit_parser::Resolve::default();
     resolve
         .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
@@ -146,12 +152,37 @@ fn component(world: &str) -> Vec<u8> {
         false,
     )
     .unwrap();
+    module.extend_from_slice(section);
     wit_component::ComponentEncoder::default()
         .module(&module)
         .unwrap()
         .validate(true)
         .encode()
         .unwrap()
+}
+
+/// A custom section named `name` holding `data`, as a core module encodes
+/// it.
+fn custom_section(name: &str, data: &[u8]) -> Vec<u8> {
+    fn leb128(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    let mut body = Vec::new();
+    leb128(name.len(), &mut body);
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(data);
+    let mut section = vec![0];
+    leb128(body.len(), &mut section);
+    section.extend(body);
+    section
 }
 
 fn source(manifest: &str, world: &str) -> tempfile::TempDir {
@@ -269,6 +300,64 @@ fn pack_refuses_functions_without_laws() {
         err.to_string().contains("not one of its parameters (name)"),
         "{err}"
     );
+}
+
+/// The laws of `MANIFEST_TEXT`, as the SDK writes them into the component.
+const DECLARED_LAWS: &str = "\"test:hello/greet@0.1.0#echo\" = \"read-only\"\n\
+    \"test:hello/greet@0.1.0#[constructor]session\" = { law = \"once\", effect-key = \"name\" }\n";
+const DECLARED_LAWS_MORE: &str =
+    "\"test:hello/greet@0.1.0#[method]session.greet\" = \"idempotent\"\n";
+
+#[test]
+fn pack_reads_the_laws_the_code_declares() {
+    let out = tempfile::tempdir().unwrap();
+    let (without, _) = MANIFEST_TEXT.split_once("[laws]").unwrap();
+    let src = source(without, "service");
+    // Two sections, as two `impl`s write them: their lines are joined.
+    let mut sections = custom_section(component::LAWS_SECTION, DECLARED_LAWS.as_bytes());
+    sections.extend(custom_section(
+        component::LAWS_SECTION,
+        DECLARED_LAWS_MORE.as_bytes(),
+    ));
+    std::fs::write(
+        src.path().join("service.wasm"),
+        component_with("service", &sections),
+    )
+    .unwrap();
+    let package = pack(src.path(), out.path()).unwrap();
+    let info = inspect(&package).unwrap();
+    assert_eq!(
+        info.manifest.laws,
+        Manifest::parse(MANIFEST_TEXT).unwrap().laws
+    );
+
+    // A component without the section packs as before.
+    assert_eq!(
+        component::declared_laws(&component("service")).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn pack_refuses_laws_declared_twice() {
+    let out = tempfile::tempdir().unwrap();
+    let src = source(MANIFEST_TEXT, "service");
+    std::fs::write(
+        src.path().join("service.wasm"),
+        component_with(
+            "service",
+            &custom_section(component::LAWS_SECTION, DECLARED_LAWS.as_bytes()),
+        ),
+    )
+    .unwrap();
+    let err = pack(src.path(), out.path()).unwrap_err().to_string();
+    assert!(err.contains("declare each law in one place"), "{err}");
+    for twice in [
+        "test:hello/greet@0.1.0#echo",
+        "test:hello/greet@0.1.0#[constructor]session",
+    ] {
+        assert!(err.contains(twice), "{err}");
+    }
 }
 
 #[test]

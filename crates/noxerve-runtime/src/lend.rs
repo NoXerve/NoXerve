@@ -276,7 +276,7 @@ impl Lending {
                 let answer = self.answer(mesh, &mut st, link.id);
                 if answer == LocalHoldAnswer::NotHeld {
                     // Lost already.
-                    self.release(mesh, &mut st);
+                    self.release(mesh, st);
                 }
                 Ok(answer)
             }
@@ -284,7 +284,7 @@ impl Lending {
                 if link.is_closed() || gave_up || other.is_ok() {
                     // The client went away, or gave up: give up what this
                     // attempt may have won.
-                    self.release(mesh, &mut st);
+                    self.release(mesh, st);
                 } else {
                     st.lessee = None;
                     drop(st);
@@ -357,14 +357,16 @@ impl Lending {
     }
 
     /// Ends the lending in a task: releases the hold, then frees the
-    /// lessee's place. The caller holds the state's lock.
-    fn release(self: &Arc<Self>, mesh: &Arc<Mesh>, st: &mut LendState) {
+    /// lessee's place. The caller gives the state's lock, which goes before
+    /// the task starts: an executor that stops drops the task at once.
+    fn release(self: &Arc<Self>, mesh: &Arc<Mesh>, mut st: std::sync::MutexGuard<'_, LendState>) {
         if st.releasing {
             return;
         }
         st.releasing = true;
         st.lent = None;
         self.rt.set_lent(false);
+        drop(st);
         let hold = self.hold(mesh);
         let this = self.clone();
         mesh.driver.spawn(async move {
@@ -394,9 +396,10 @@ impl Lending {
         st.watchers.retain(|(l, _)| l.id != link);
         // A lessee that is still acquiring cleans up after itself.
         if st.lessee == Some(link) && st.lent.is_some() {
-            self.release(mesh, &mut st);
+            self.release(mesh, st);
+        } else {
+            drop(st);
         }
-        drop(st);
         self.changed.notify_waiters();
     }
 
@@ -425,7 +428,7 @@ impl Lending {
     /// hold the worker holds for no client, such as one handed over to it
     /// while no client waits.
     fn check(self: &Arc<Self>, mesh: &Arc<Mesh>) {
-        let mut st = self.lock();
+        let st = self.lock();
         if st.releasing {
             return;
         }
@@ -435,12 +438,12 @@ impl Lending {
                 let limit = self.rt.options().stop_rounds();
                 let silent = limit > 0 && self.rt.rounds().saturating_sub(st.asked) > limit;
                 if silent || held != Some(lent) {
-                    self.release(mesh, &mut st);
+                    self.release(mesh, st);
                 }
             }
             (None, _) if held.is_some() => {
                 if st.queue.is_empty() {
-                    self.release(mesh, &mut st);
+                    self.release(mesh, st);
                 } else {
                     drop(st);
                     self.changed.notify_waiters();

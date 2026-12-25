@@ -1,0 +1,18 @@
+[package]
+name = "noxerve-example-pi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Build with: cargo build --release --target wasm32-wasip2
+# then:       cargo noxerve pack . (after copying the .wasm to ./service.wasm),
+#             or `make pi` from the repository's root
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+noxerve-sdk = { path = "../../crates/noxerve-sdk" }
+
+[workspace]

@@ -1,0 +1,12 @@
+# The service of the cases in this directory, which call each other's
+# functions: the attribute finds this file, the nearest manifest.toml above
+# the case, and reads the WIT in wit/.
+[service]
+id = "org.noxerve.test.calls"
+name = "Calls cases"
+version = "0.1.0"
+world = "example:calls/service@0.1.0"
+
+[interfaces]
+exports = ["example:calls/shop@0.1.0"]
+imports = []

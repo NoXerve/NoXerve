@@ -3,7 +3,7 @@
 //! A callable handle names this worker and a local id. The runtime library
 //! routes every
 //! call of the handle back here, to the platform's `callables.invoke`, which
-//! [`service!`](crate::service) implements with [`invoke`]: it runs the
+//! [`#[noxerve::service]`](crate::service) implements with [`invoke`]: it runs the
 //! closure registered under that id. When no handle to an id remains
 //! anywhere, the host calls `callables.drop` and the closure is freed.
 //!
@@ -61,7 +61,7 @@ pub fn new(f: impl Fn(Payload) -> Result<Payload, Error> + 'static) -> Callable 
 }
 
 /// Runs the closure registered under `local_id`. This is the platform's
-/// `callables.invoke`; [`service!`](crate::service) wires it up.
+/// `callables.invoke`; [`#[noxerve::service]`](crate::service) wires it up.
 pub fn invoke(local_id: u64, args: Payload) -> Result<Payload, Error> {
     // Release the registry before calling: the closure may register more.
     let f = REGISTRY.with_borrow(|r| r.functions.get(&local_id).cloned());
@@ -112,7 +112,7 @@ fn own_callable(message: &str) -> Option<u64> {
 
 /// Frees the closure registered under `local_id`. This is the platform's
 /// `callables.drop`, called when no handle to it remains anywhere;
-/// [`service!`](crate::service) wires it up.
+/// [`#[noxerve::service]`](crate::service) wires it up.
 pub fn drop(local_id: u64) {
     let f = REGISTRY.with_borrow_mut(|r| r.functions.remove(&local_id));
     // Dropped here, outside the borrow: dropping captured values may

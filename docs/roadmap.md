@@ -167,7 +167,7 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [ ] Each worker's package version in membership, and a per-service serving epoch written by fenced quorum
 - [x] Health in membership (serving, degraded, draining): keyed calls prefer healthier workers; a draining worker finishes its calls, then leaves
 - [ ] `health` and `drain` lifecycle exports; `cargo noxerve pack` requires them
-- [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo noxerve pack` refuse a function without one, and the callee's law alone decides retries
+- [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `#[noxerve::service]` and `cargo noxerve pack` refuse a function without one, and the callee's law alone decides retries
 - [x] Effect keys: a `once` function's key taken once by the callee, so that callers may retry it
 - [x] Draws by pedigree: every random choice a function of the group's seed and the position of the computation that makes it, so a retried call draws the same workers for the same attempt
 - [ ] A `destructive` flag per function for shells and AI tools to show, orthogonal to the laws

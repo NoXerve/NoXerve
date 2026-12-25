@@ -179,6 +179,10 @@ dependencies = [
 name = "noxerve-sdk-macros"
 version = "0.1.0-dev"
 dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
  "toml",
  "wit-parser",
 ]
