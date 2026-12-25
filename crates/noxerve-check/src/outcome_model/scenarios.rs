@@ -251,10 +251,13 @@ impl OutcomeModel {
     /// that completion before it learns of the change to 2, it holds no
     /// record, and the lifetimes of the set at 0 outside the out set are a
     /// write quorum: rule 8 gives it `void` at 0, and it takes a first use
-    /// at 1.
+    /// at 1. Three rounds may run: one before the completion for a first
+    /// use held there, and one for each epoch after it, since the epoch of
+    /// 4's set may be left to its out set.
     pub fn unreached(rules: Rules) -> Self {
         Self {
             returning: bit(4),
+            rounds: 3,
             ..Self::scenario(vec![0b10, 0b1_0010, 0b10], vec![4, 1], 1, rules)
         }
     }
@@ -270,6 +273,40 @@ impl OutcomeModel {
         Self {
             mortal: bit(3),
             ..Self::one_returning(rules)
+        }
+    }
+
+    /// A receiver that a push did not reach resolves beside an out set.
+    /// The first set at 0 is {1, 2, 3}, at 1 it is {4, 2, 3}, at 2 it is
+    /// {2, 3}. Membership may declare 1 and 4 dead while they still run;
+    /// the change to 1 drops 1, and the change to 2 drops 4. A stray first
+    /// use may reach 1 alone, which the completion then counts out, so 2
+    /// and 3 take `void` at 0 from it. Worker 4, which the pushes of the
+    /// change to 1 may not have reached, knows no decree's value, so its
+    /// round after the completion must leave 1 out.
+    pub fn unreached_out(rules: Rules) -> Self {
+        Self {
+            returning: bit(1) | bit(4),
+            clients: vec![0],
+            rounds: 1,
+            ..Self::scenario(vec![0b1110, 0b1_1100, 0b1100], vec![4, 1, 2, 3], 3, rules)
+        }
+    }
+
+    /// A first set of four, whose write quorum is three and read quorum
+    /// two: the first set at 0 is {1, 2, 3, 4}, at 1 it is {3, 4}, and
+    /// the change drops 1 and 2, which membership may declare dead while
+    /// they still run and which may come back with their state. With one
+    /// of them counted out, the reports of the other three are a write
+    /// quorum; with both, the two left are a read quorum but no write
+    /// quorum, and the outcome is the out set's to give. One client uses
+    /// the key first, at 0, and one round runs.
+    pub fn four(rules: Rules) -> Self {
+        Self {
+            returning: bit(1) | bit(2),
+            clients: vec![0],
+            rounds: 1,
+            ..Self::scenario(vec![0b1_1110, 0b1_1000], vec![1, 2, 3, 4], 4, rules)
         }
     }
 

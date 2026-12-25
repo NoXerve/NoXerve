@@ -38,13 +38,59 @@ impl OutcomeModel {
         }
     }
 
+    /// Whether a certified change dropped lifetime `m`.
+    pub(super) fn dropped(&self, w: &World, m: u8) -> bool {
+        (1..=w.certified as usize)
+            .any(|c| self.stems[c - 1] & bit(m) != 0 && self.stems[c] & bit(m) == 0)
+    }
+
+    /// Under the current rules, whether a push to `m` counts as taken
+    /// without an answer: its worker died or lost its state, or it was
+    /// declared dead and a certified change dropped it. A dead lifetime is
+    /// taken as dropped when it dies (see the module's reductions).
+    pub(super) fn unanswered(&self, w: &World, m: u8) -> bool {
+        let n = &w.members[m as usize];
+        !n.alive || n.lost.is_some() || (n.declared && !n.later && self.dropped(w, m))
+    }
+
+    /// Whether the completion of the change to `c` counts lifetime `m` of
+    /// the set before out, without its report. Under the current rules: as
+    /// for [`Self::unanswered`], and a later lifetime is waited for unless
+    /// a push of an earlier change did not reach it, since it then reports
+    /// nothing more. Before: once it is over.
+    pub(super) fn counts_out(&self, w: &World, m: u8, c: u8) -> bool {
+        let n = &w.members[m as usize];
+        if !self.current() {
+            return self.outcomes() && n.gone();
+        }
+        !n.alive
+            || n.lost.is_some()
+            || (n.declared && self.dropped(w, m) && (!n.later || self.silenced(w, m, c)))
+    }
+
+    /// Whether a push of a change before `c` did not reach `m`, which then
+    /// reports no change from `c` on, under the current rules.
+    pub(super) fn silenced(&self, w: &World, m: u8, c: u8) -> bool {
+        self.current()
+            && self.mutant != OutcomeMutant::UnreachedReports
+            && (1..c).any(|x| w.unreached[x as usize] & bit(m) != 0)
+    }
+
     /// Worker `m` pushes `items` for the change to `c` to `to`, and waits
     /// for them to be taken.
     pub(super) fn push(&self, w: &mut World, m: u8, c: u8, to: u8, items: Batch) {
         // A push to a lifetime that is over counts as taken; the first
-        // design waited for it.
+        // design waited for it. The current rules count it so only once
+        // the lifetime was dropped or lost its state, and the report names
+        // it.
         if w.members[to as usize].gone() && self.outcomes() {
-            return;
+            if !self.current() {
+                return;
+            }
+            if self.unanswered(w, to) {
+                w.members[m as usize].skipped[c as usize] |= bit(to);
+                return;
+            }
         }
         w.members[m as usize].pushing[c as usize] |= bit(to);
         if w.members[to as usize].alive {
@@ -112,6 +158,7 @@ impl OutcomeModel {
         self.stems[(c - 1) as usize] & bit(m) != 0
             && node.pushing[c as usize] == 0
             && (c < 2 || w.complete >= c - 1)
+            && !self.silenced(w, m, c)
     }
 
     /// Worker `m` reports the next change, and its report promises the
@@ -119,6 +166,8 @@ impl OutcomeModel {
     pub(super) fn report(&self, w: &mut World, m: u8) {
         let node = &mut w.members[m as usize];
         node.done += 1;
+        // It names the receivers its pushes counted as taken unanswered.
+        w.unreached[node.done as usize] |= node.skipped[node.done as usize];
         let before = (node.done - 1) as usize;
         if self.done_promises() && self.place(before) & bit(m) != 0 {
             node.promised[before] = node.promised[before].max(COMPLETION);

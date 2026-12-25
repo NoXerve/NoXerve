@@ -29,28 +29,66 @@ impl OutcomeModel {
         Some(j as u8)
     }
 
-    /// Whether member `to` stays out of a round at `j` under `ballot`.
-    fn silent(&self, w: &World, to: u8, j: u8, ballot: u8) -> bool {
+    /// The completion's value at `j`, as resolver `m` knows it, under the
+    /// current rules: once the change after `j` is complete, if `m` is in
+    /// the first set after `j`, took every push of that change, and enough
+    /// of the first set at `j` are outside the out set that their reports
+    /// are a read quorum. It is the outcome of the record with the largest
+    /// ballot that a lifetime outside the out set pushed, its own counted,
+    /// or `void` if none did: those reports are phase 1 of the
+    /// completion's ballot. A record that a lifetime of the out set pushes
+    /// late does not count, as rule 8 may have given `void` before it came.
+    pub(super) fn decree_value(&self, w: &World, m: u8, j: usize) -> Option<Outcome> {
+        let n = &w.members[m as usize];
+        if !self.current()
+            || (w.complete as usize) <= j
+            || self.residual(w, j)
+            || self.place(j + 1) & bit(m) == 0
+            || w.unreached[j + 1] & bit(m) != 0
+            || n.pruned & bit(j as u8) != 0
+        {
+            return None;
+        }
+        let reported = self.place(j) & !w.outs[j + 1];
+        let own = n.accepted[j]
+            .filter(|_| reported & bit(m) != 0)
+            .map(|(b, o)| (m, b, o));
+        let best = n.records[j]
+            .iter()
+            .copied()
+            .filter(|(from, _, _)| reported & bit(*from) != 0)
+            .chain(own)
+            .filter(|(_, b, _)| *b < COMPLETION)
+            .max_by_key(|(_, b, _)| *b);
+        Some(best.map_or(Outcome::Void, |(_, _, o)| o))
+    }
+
+    /// Whether member `to` stays out of a round at `j` under `ballot`;
+    /// `decreed` if the round knows the completion's value.
+    fn silent(&self, w: &World, to: u8, j: u8, ballot: u8, decreed: bool) -> bool {
         let node = &w.members[to as usize];
         let at = j as usize;
         if node.lost.is_some_and(|l| j <= l) && self.lost_silent() {
             return true;
         }
         // A round after the completion leaves out the lifetimes it counted
-        // out, and their later ones, unless the outcome is theirs to give.
+        // out, and their later ones, unless the outcome is theirs to give,
+        // or, under the current rules, the round knows the completion's
+        // value, which outranks what they accepted before it.
         let residual = self.residual(w, at) && self.mutant != OutcomeMutant::NoResidualAnswers;
         self.since_third()
             && self.mutant != OutcomeMutant::OutSetAnswers
             && ballot >= COMPLETION
             && w.outs[at + 1] & bit(to) != 0
             && !residual
+            && !decreed
     }
 
     /// Member `to` handles phase 1 of the round under `b` at `j`. The
     /// resolver hears the answer if `heard`, and if it still runs the
     /// round: a message of a round given up is still handled.
-    pub(super) fn resolve(&self, w: &mut World, to: u8, j: u8, b: u8, heard: bool) {
-        if self.silent(w, to, j, b) {
+    pub(super) fn resolve(&self, w: &mut World, to: u8, j: u8, b: u8, decreed: bool, heard: bool) {
+        if self.silent(w, to, j, b, decreed) {
             return;
         }
         if w.members[to as usize].epoch <= j {
@@ -81,21 +119,37 @@ impl OutcomeModel {
         if r.value.is_some() || r.promised.count_ones() < read_quorum(s) {
             return;
         }
-        let value = match self.mutant {
-            OutcomeMutant::ResolveIgnoresAccepts => r.known.unwrap_or(Outcome::Void),
+        // A round that knows the completion's value takes it unless a
+        // promise shows an acceptance above the completion's ballot.
+        let above = r.best.filter(|(x, _)| *x > COMPLETION).map(|(_, o)| o);
+        let value = match (self.mutant, r.decreed) {
+            (OutcomeMutant::ResolveIgnoresAccepts, _) => r.known.unwrap_or(Outcome::Void),
+            (m, Some(d)) if m != OutcomeMutant::DecreeValueIgnored => {
+                r.known.or(above).unwrap_or(d)
+            }
             _ => r.known.or(r.best.map(|(_, o)| o)).unwrap_or(Outcome::Void),
         };
         r.value = Some(value);
         let by = r.by;
         for m in members(s) {
-            Self::send(w, by, m, Msg::Settle(j, b, value));
+            Self::send(w, by, m, Msg::Settle(j, b, value, decreed));
         }
     }
 
     /// Member `to` handles phase 2 of the round under `b` at `j`, as
     /// [`Self::resolve`] does phase 1.
-    pub(super) fn settle(&self, w: &mut World, to: u8, j: u8, b: u8, value: Outcome, heard: bool) {
-        if self.silent(w, to, j, b) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settle(
+        &self,
+        w: &mut World,
+        to: u8,
+        j: u8,
+        b: u8,
+        value: Outcome,
+        decreed: bool,
+        heard: bool,
+    ) {
+        if self.silent(w, to, j, b, decreed) {
             return;
         }
         if w.members[to as usize].epoch <= j {
