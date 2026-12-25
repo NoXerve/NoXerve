@@ -180,6 +180,12 @@ impl Lending {
         }
     }
 
+    /// Whether the client on `link` may become the lessee now: no client
+    /// is, no release is under way, and no client waits before it.
+    fn may_take_turn(st: &LendState, link: u64) -> bool {
+        st.lessee.is_none() && !st.releasing && st.queue.front().is_none_or(|&f| f == link)
+    }
+
     /// Whether the client on `link` gave up waiting; forgets it if so.
     fn take_cancel(st: &mut LendState, link: u64) -> bool {
         let before = st.cancelled.len();
@@ -217,8 +223,7 @@ impl Lending {
                         )),
                     };
                 }
-                let turn = st.queue.front().is_none_or(|&f| f == link.id);
-                if st.lessee.is_none() && !st.releasing && turn {
+                if Self::may_take_turn(&st, link.id) {
                     st.queue.retain(|&l| l != link.id);
                     st.lessee = Some(link.id);
                     break;
@@ -500,3 +505,6 @@ impl Drop for Released {
         self.0.end();
     }
 }
+
+#[cfg(test)]
+mod tests;

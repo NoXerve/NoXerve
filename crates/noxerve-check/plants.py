@@ -427,6 +427,19 @@ PLANTS |= {
             f"                if !{on('address-past-the-round')} {{ self.failed.clear(); }}\n",
         )
     ],
+    "release-ends-when-run": [
+        (
+            RUNTIME + "lend.rs",
+            "            drop(released);\n",
+            f"            if {on('release-ends-when-run')} {{ released.0.end(); }}\n"
+            "            drop(released);\n",
+        ),
+        (
+            RUNTIME + "lend.rs",
+            "        self.0.end();\n",
+            f"        if !{on('release-ends-when-run')} {{ self.0.end(); }}\n",
+        ),
+    ],
     "leaver-rests-on": [
         (
             RUNTIME + "machines/leave.rs",
@@ -841,6 +854,10 @@ CHECKS = {
     "machines::links::tests::a_failed_address_is_dialed_again_from_the_next_round -- --exact",
     "leaver-rests-on": "! cargo test --release --locked -p noxerve-runtime --lib "
     "machines::leave::tests::a_worker_is_tried_three_times_before_the_leave_ends_without_it -- --exact",
+    # Built first: a plant that does not build fails here, not as found.
+    "release-ends-when-run": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
+    "&& ! cargo test --release --locked -p noxerve-runtime --lib "
+    "lend::tests::a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn -- --exact",
     "doubt-unheard": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected",
