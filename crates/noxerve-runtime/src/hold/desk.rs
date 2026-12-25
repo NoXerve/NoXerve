@@ -142,6 +142,9 @@ pub(crate) struct Desk {
     /// The requests that wait for their answer, by the link they came on
     /// and their round.
     waiting: Mutex<BTreeSet<(From, RoundId)>>,
+    /// Told of every decision taken: for the tests.
+    #[cfg(test)]
+    decided: tokio::sync::Notify,
 }
 
 /// A request that waits for its answer, until dropped.
@@ -176,6 +179,8 @@ impl Desk {
             }),
             turn: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            decided: tokio::sync::Notify::new(),
         }
     }
 
@@ -314,11 +319,37 @@ impl Desk {
         }
         let mut st = self.lock();
         st.voter.take_pre_vote(from.0, from.1, request, &vote.reply);
+        #[cfg(test)]
+        self.decided.notify_waiters();
         Decision::Reply {
             reply: vote.reply,
             pinned: pin,
             due: st.due(),
         }
+    }
+}
+
+/// What the sim tests see of a worker's voter.
+#[cfg(test)]
+impl super::HoldRt {
+    /// Waits until `ready` holds of this worker's voter: each decision the
+    /// voter takes is an event to look again on.
+    pub(crate) async fn until_voter(&self, ready: impl Fn(&HoldVoter) -> bool) {
+        loop {
+            let decided = self.desk.decided.notified();
+            tokio::pin!(decided);
+            decided.as_mut().enable();
+            if ready(&self.desk.lock().voter) {
+                return;
+            }
+            decided.await;
+        }
+    }
+
+    /// Whether this worker's voter takes lifetime `incarnation` of `member`
+    /// for over by membership's verdict.
+    pub(crate) fn takes_for_dead(&self, member: WorkerId, incarnation: u64) -> bool {
+        self.desk.lock().voter.takes_for_dead(member, incarnation)
     }
 }
 

@@ -89,14 +89,11 @@ impl Waiting {
     /// `member` runs `incarnation` now: what an older lifetime withdrew
     /// is older than every round of this one.
     pub(super) fn forget_withdrawn(&mut self, member: WorkerId, incarnation: super::Incarnation) {
-        if self
-            .withdrawn
-            .get(&member)
-            .is_some_and(|w| w.incarnation < incarnation)
-        {
+        let earlier = |w: &RoundId| crate::starts_after(incarnation, w.incarnation);
+        if self.withdrawn.get(&member).is_some_and(earlier) {
             self.withdrawn.remove(&member);
         }
-        if (self.answered.get(&member)).is_some_and(|w| w.incarnation < incarnation) {
+        if (self.answered.get(&member)).is_some_and(earlier) {
             self.answered.remove(&member);
         }
     }

@@ -215,6 +215,22 @@ fn statements() -> Json {
                 highest: token(5),
             },
         ),
+        (
+            "pre-vote, the candidate's lifetime taken for dead",
+            HoldReply::PreVote {
+                round,
+                refusal: Some(Refusal::Dead),
+                highest: token(3),
+            },
+        ),
+        (
+            "refused, the candidate's lifetime taken for dead",
+            HoldReply::Refused {
+                round,
+                refusal: Refusal::Dead,
+                highest: token(5),
+            },
+        ),
     ]
     .into_iter()
     .map(|(name, reply)| {

@@ -260,30 +260,16 @@ fn precedence_follows_incarnation_then_status() {
 }
 
 /// An event on a member names the start that the record it was taken on
-/// names: news of an old start's death that wins over the record of the
-/// next start, as one at a higher incarnation does, is of the old start,
-/// and a record that names no start, as a tombstone of a list that
+/// names, and a record that names no start, as a tombstone of a list that
 /// forgot it would be, names none.
 #[test]
 fn an_event_names_the_start_of_its_record() {
-    let start = |u: Update, start: &str| {
-        let mut u = u;
-        u.meta.insert(START_KEY.into(), start.into());
-        u
-    };
     let mut m = new(1);
     m.join([]);
-    let out = m.receive(2, gossip(0, vec![start(alive(2, 1), "20")]));
+    let out = m.receive(2, gossip(0, vec![of_start(alive(2, 1), "20")]));
     assert_eq!(out.events, vec![Event::Joined(2, Some(20))]);
-    let late = with(start(alive(2, 4), "10"), Status::Dead);
-    let out = m.receive(3, gossip(0, vec![late]));
-    assert_eq!(out.events, vec![Event::Died(2, Some(10))]);
-    let out = m.receive(2, gossip(0, vec![start(alive(2, 5), "20")]));
-    assert_eq!(out.events, vec![Event::Joined(2, Some(20))]);
-    let out = m.receive(
-        3,
-        gossip(0, vec![with(start(alive(2, 5), "20"), Status::Suspect)]),
-    );
+    let suspect = with(of_start(alive(2, 1), "20"), Status::Suspect);
+    let out = m.receive(3, gossip(0, vec![suspect]));
     assert_eq!(out.events, vec![Event::Suspected(2, Some(20))]);
     let tombstone = Update {
         addr: String::new(),
@@ -292,6 +278,47 @@ fn an_event_names_the_start_of_its_record() {
     };
     let out = m.receive(3, gossip(0, vec![tombstone]));
     assert_eq!(out.events, vec![Event::Died(2, None)]);
+}
+
+/// `u` with start `start` in its metadata.
+fn of_start(mut u: Update, start: &str) -> Update {
+    u.meta.insert(START_KEY.into(), start.into());
+    u
+}
+
+/// Of two records of a member that name different starts, the one of the
+/// later start wins, whatever their incarnations. News of an old start's
+/// death, at a higher incarnation than the record of the next start,
+/// changes nothing: the next start stays alive, and is suspected and
+/// declared dead on its own. A death of a later start ends the record of
+/// an earlier one, and the record then names the start that died, so a
+/// late record of the earlier start, at any incarnation, brings back
+/// nothing; the later start does, with a higher incarnation.
+#[test]
+fn a_record_of_a_later_start_wins_whatever_its_incarnation() {
+    let mut m = new(1);
+    m.join([]);
+    m.receive(2, gossip(0, vec![of_start(alive(2, 1), "20")]));
+    let late = with(of_start(alive(2, 4), "10"), Status::Dead);
+    let out = m.receive(3, gossip(0, vec![late]));
+    assert_eq!(out.events, vec![]);
+    assert_eq!(m.status(2), Some(Status::Alive));
+    let late = with(of_start(alive(2, 4), "10"), Status::Suspect);
+    let out = m.receive(3, gossip(0, vec![late]));
+    assert_eq!(out.events, vec![]);
+    let suspect = with(of_start(alive(2, 1), "20"), Status::Suspect);
+    let out = m.receive(3, gossip(0, vec![suspect]));
+    assert_eq!(out.events, vec![Event::Suspected(2, Some(20))]);
+    let later = with(of_start(alive(2, 0), "30"), Status::Dead);
+    let out = m.receive(3, gossip(0, vec![later]));
+    assert_eq!(out.events, vec![Event::Died(2, Some(30))]);
+    let late = of_start(alive(2, 9), "20");
+    let out = m.receive(3, gossip(0, vec![late]));
+    assert_eq!(out.events, vec![]);
+    assert_eq!(m.status(2), Some(Status::Dead));
+    let back = of_start(alive(2, 1), "30");
+    let out = m.receive(2, gossip(0, vec![back]));
+    assert_eq!(out.events, vec![Event::Joined(2, Some(30))]);
 }
 
 #[test]

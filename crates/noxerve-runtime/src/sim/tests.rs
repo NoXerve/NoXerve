@@ -20,6 +20,7 @@ mod failover;
 mod gone;
 mod holds;
 mod keeps;
+mod lifetimes;
 mod links;
 mod moves;
 mod passed;

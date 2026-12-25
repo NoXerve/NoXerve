@@ -64,3 +64,36 @@ fn a_lifetime_taken_for_dead_is_refused_and_waits_nowhere() {
     assert_eq!(v.due(), None);
     assert_eq!(v.named(), None);
 }
+
+/// A grant or a confirm of a lifetime taken for dead is refused with
+/// `dead` before any check, as its pre-vote is: a copy of the grant the
+/// voter gave that lifetime too, which counts no more, and a confirm that
+/// would take a grant the voter missed. Another lifetime of the member is
+/// answered as before.
+#[test]
+fn a_grant_or_confirm_of_a_lifetime_taken_for_dead_is_refused() {
+    let confirm = |seq, epoch| HoldRequest::Confirm {
+        round: r(seq),
+        token: token(epoch),
+        version: 0,
+    };
+    let mut v = held(None);
+    v.verdict_on(9, 1, Verdict::Dead);
+    assert_eq!(refusal(&v.handle(9, &grant(1, 1))), Some(Refusal::Dead));
+    assert_eq!(refusal(&v.handle(9, &confirm(1, 1))), Some(Refusal::Dead));
+    assert_eq!(refusal(&v.handle(9, &confirm(1, 2))), Some(Refusal::Dead));
+    // Another member is not held from: the dead holder's epoch is over.
+    assert_eq!(refusal(&v.handle(10, &grant(1, 2))), None);
+    // A later lifetime of the dead one is not refused for it.
+    let mut v = held(None);
+    v.verdict_on(9, 1, Verdict::Dead);
+    let later = HoldRequest::Grant {
+        round: RoundId {
+            incarnation: 2,
+            seq: 1,
+        },
+        token: token(2),
+        version: 0,
+    };
+    assert_ne!(refusal(&v.handle(9, &later)), Some(Refusal::Dead));
+}

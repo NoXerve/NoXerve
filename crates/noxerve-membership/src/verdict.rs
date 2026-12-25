@@ -2,6 +2,7 @@
 //! dead verdicts, the updates it applies, and the members it lost.
 
 use noxerve_placement::WorkerId;
+use noxerve_replication::starts_after;
 
 use super::probe::{CHECKS, tries};
 use super::record::{FRESH_ROUNDS, First, Lost, Record, Suspicion};
@@ -482,6 +483,18 @@ impl Membership {
             return;
         };
         let (old_status, old_incarnation) = (r.status, r.incarnation);
+        // Of two records of a worker that name different starts, the one of
+        // the start that comes after wins, whatever their incarnations: a
+        // suspicion, death or departure of an earlier start never ends a
+        // later one, which stays in the view, is probed, and is declared
+        // dead itself if it dies.
+        let by_start = match (start_of(&r.meta), start_of(&u.meta)) {
+            (Some(held), Some(heard)) if held != heard => Some(starts_after(heard, held)),
+            _ => None,
+        };
+        if by_start == Some(false) {
+            return;
+        }
         // A raise of the same start; its other metadata may be new.
         let raise =
             u.status == Status::Alive && u.incarnation > old_incarnation && same_start(r, &u);
@@ -498,7 +511,8 @@ impl Membership {
             }
             return;
         }
-        let wins = u.incarnation > old_incarnation
+        let wins = by_start == Some(true)
+            || u.incarnation > old_incarnation
             || (u.incarnation == old_incarnation && u.status.rank() > old_status.rank());
         if !wins {
             if u.status == Status::Dead {
@@ -553,7 +567,7 @@ impl Membership {
                 self.set_status(u.id, u.incarnation, Status::Dead);
                 if was_in {
                     // The start the news declares dead: the one its record
-                    // names, which may be older than the one held.
+                    // names, which may come after the one held.
                     self.out.events.push(Event::Died(u.id, start_of(&u.meta)));
                 }
             }
@@ -627,11 +641,10 @@ impl Membership {
     }
 
     /// Takes the start that a death or departure `u` names, if it names one,
-    /// into the record it wins over, which keeps its other strings: the
-    /// record is of the start that ended, which may be older than the one
-    /// held, as when news of an old start's death comes late. Whoever reads
-    /// the record, as a hold voter that restarted, so reads which start is
-    /// over.
+    /// into the record it wins over, which keeps its other strings. A death
+    /// or departure only wins over a record of its own start or an earlier
+    /// one, so the record names the start that ended, and no record of an
+    /// earlier start wins over it.
     fn take_start(&mut self, u: &Update) {
         if let Some(start) = u.meta.get(START_KEY)
             && let Some(r) = self.members.get_mut(&u.id)

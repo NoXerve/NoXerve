@@ -6,6 +6,7 @@ from plants_paths import (
     REPLICATION,
     EPOCH,
     HOLD,
+    VOTER,
     KEEP,
     ATTEMPT,
     UNRELEASED,
@@ -348,18 +349,58 @@ PLANTS = {
     # verdict on the holder, whatever start the record names.
     "seeds-any-start": [
         (
-            RUNTIME + "hold.rs",
-            "            Some(Status::Dead | Status::Left) => start.is_some_and(of_the_holder),\n",
-            f"            Some(Status::Dead | Status::Left) => {on('seeds-any-start')} || start.is_some_and(of_the_holder),\n",
+            RUNTIME + "hold/seed.rs",
+            "        Some(Status::Dead | Status::Left) => start.is_some_and(of_the_holder),\n",
+            f"        Some(Status::Dead | Status::Left) => {on('seeds-any-start')} || start.is_some_and(of_the_holder),\n",
         )
     ],
-    # Membership keeps the start of the record a death wins over, so the
-    # record names a start that runs.
+    # A death of a later start leaves the record it wins over naming the
+    # earlier start, which a late record of the earlier start then revives.
     "dead-record-keeps-its-start": [
         (
             MEMBERSHIP + "verdict.rs",
             "        if let Some(start) = u.meta.get(START_KEY)\n",
             f"        if let Some(start) = u.meta.get(START_KEY).filter(|_| !{on('dead-record-keeps-its-start')})\n",
+        )
+    ],
+    # Membership lets a record of an earlier start win over one of a later
+    # start by its incarnation: a late death of an old start ends the next.
+    "an-old-start-wins": [
+        (
+            MEMBERSHIP + "verdict.rs",
+            "        if by_start == Some(false) {\n",
+            f"        if by_start == Some(false) && !{on('an-old-start-wins')} {{\n",
+        )
+    ],
+    # A verdict on one lifetime of a member reaches all of its lifetimes.
+    "dead-by-worker": [
+        (
+            VOTER,
+            "        self.dead.get(&member).is_some_and(|d| {\n",
+            f"        self.dead.get(&member).is_some_and(|d| {{\n            {on('dead-by-worker')} ||\n",
+        )
+    ],
+    # A pre-vote of a lifetime taken for dead is answered as any other,
+    # and a waiter whose lifetime dies waits on.
+    "no-dead-refusal": [
+        (
+            VOTER,
+            "                    _ if self.takes_for_dead(from, round.incarnation) => Some(Refusal::Dead),\n",
+            f"                    _ if !{on('no-dead-refusal')} && self.takes_for_dead(from, round.incarnation) => Some(Refusal::Dead),\n",
+        ),
+        (
+            WAIT,
+            "            .find(|&(&w, &(r, _))| self.takes_for_dead(w, r.incarnation))\n",
+            f"            .find(|&(&w, &(r, _))| !{on('no-dead-refusal')} && self.takes_for_dead(w, r.incarnation))\n",
+        ),
+    ],
+    # A grant or confirm of a lifetime taken for dead is answered as from a
+    # live one.
+    "grants-the-dead": [
+        (
+            VOTER,
+            "                if self.takes_for_dead(from, round.incarnation) =>\n",
+            f"                if !{on('grants-the-dead')} && self.takes_for_dead(from, round.incarnation) =>\n",
         )
     ],
     "dials-no-voter": [
@@ -382,7 +423,7 @@ PLANTS = {
     ],
     "votes-for-an-unseen-successor": [
         (
-            HOLD,
+            VOTER,
             "            Some(_) if !seen => Vote {",
             f"            Some(_) if !seen && !{on('votes-for-an-unseen-successor')} => Vote {{",
         )
@@ -518,7 +559,7 @@ PLANTS = {
     ],
     "grants-past-a-naming": [
         (
-            HOLD,
+            VOTER,
             "        if let Some(holder) = self.named_before(from)\n            && self.check(from, version).is_ok()",
             "        if let Some(holder) = self.named_before(from)\n"
             f"            && !{on('grants-past-a-naming')}\n"
@@ -527,7 +568,7 @@ PLANTS = {
     ],
     "confirms-past-a-naming": [
         (
-            HOLD,
+            VOTER,
             "                    // over a link that closed, would hold it again.\n"
             "                    self.grant_unless_named(from, round, token, version)",
             "                    // over a link that closed, would hold it again.\n"
@@ -555,7 +596,7 @@ PLANTS = {
     ],
     "names-past-a-holder-alive-again": [
         (
-            HOLD,
+            VOTER,
             "        if holding.is_none()\n            && let Some(h) = self.holding()\n",
             f"        if holding.is_none() && !{on('names-past-a-holder-alive-again')}\n            && let Some(h) = self.holding()\n",
         )
@@ -576,7 +617,7 @@ PLANTS = {
     ],
     "stores-a-refused-release": [
         (
-            HOLD,
+            VOTER,
             "        if successor.is_none() && token > d.highest && self.named_before(from).is_some() {",
             "        if successor.is_none()\n"
             "            && token > d.highest\n"

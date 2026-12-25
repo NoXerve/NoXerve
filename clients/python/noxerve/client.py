@@ -125,7 +125,10 @@ class Callable:
 @dataclass(frozen=True)
 class Refusal:
     """Why the voters refused to grant a hold (section 7.5): ``recovering``,
-    ``behind``, ``held``, ``stale`` or ``superseded``."""
+    ``behind`` (with ``version``), ``held`` (with ``holder``), ``stale``,
+    ``superseded``, ``no-path``, ``named`` (with ``holder``, the better-ranked
+    worker the voter waits for) or ``dead`` (the voter takes the lifetime
+    that asked for over)."""
 
     kind: str
     holder: int | None = None
@@ -134,6 +137,8 @@ class Refusal:
     def __str__(self) -> str:
         if self.kind == "held":
             return f"held by worker {self.holder}"
+        if self.kind == "named":
+            return f"worker {self.holder} is named"
         if self.kind == "behind":
             return f"behind version {self.version}"
         return self.kind
