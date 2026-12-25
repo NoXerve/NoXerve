@@ -161,6 +161,7 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [ ] Every node converges on the deployment, with no control plane
 - [ ] Revocation lists passed on between hosts, with the packages they share
 - [ ] Limits on publishers: the service ids each publisher of the trust set may sign
+- [ ] Content packages ([content.md](content.md)), signed packages with no component, a kind and a format version; files as blobs in the consuming group, pinned by the deployment; `[accepts.<kind>]` in a service's manifest, read-only folders under `/content` with an atomic switch, and the `content` event export; a trust role per kind
 
 ## M4: no planned downtime ([updates.md](updates.md))
 

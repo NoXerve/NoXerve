@@ -2,7 +2,7 @@
 
 Terms, boundaries, versions and owners are defined in [model.md](model.md).
 
-A NoXerve service ships as one file: `<id>-<version>.nox`, a zstd-compressed tar archive. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). NoXerve itself ships as a signed package too, under the same rules ([NoXerve itself as a package](#noxerve-itself-as-a-package)).
+A NoXerve service ships as one file: `<id>-<version>.nox`, a zstd-compressed tar archive. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). NoXerve itself ships as a signed package too, under the same rules ([NoXerve itself as a package](#noxerve-itself-as-a-package)), and so does content that services read, such as skills, asset packs and firmware, as a package with no component ([content.md](content.md), planned).
 
 ## Layout
 
@@ -116,8 +116,9 @@ A service never names a path on the node. Its host mounts each declared space at
 | `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
 | `/tmp` | (planned) | emptied at every start of the worker | scratch files |
 | `/spaces/<name>` | a named space (planned) | like `/data` | a space of its own size, such as a replicated file space |
+| `/content/<kind>/<id>` | `[accepts.<kind>]` (planned) | the content package's version in the deployment; read-only | skills, asset packs, firmware, installed apart from the service ([content.md](content.md)) |
 
-These five are the only folders a service ever sees, and each exists only if its manifest declares it; the SDK reaches them through accessors generated from the manifest ([sdk.md](sdk.md#storage)). Today `/assets`, `/data` and `/cache` are built.
+These are the only folders a service ever sees, and each exists only if its manifest declares it; the SDK reaches them through accessors generated from the manifest ([sdk.md](sdk.md#storage)). Today `/assets`, `/data` and `/cache` are built.
 
 On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with `worker_home` in today's Rust code), never where a service asks. Each directory is private to the host's account: mode `0700` on Unix, an access list for that account alone on Windows.
 
@@ -144,7 +145,7 @@ Files are local to one node. When placement moves a worker, its `/data` does not
 
 A WebAssembly component carries the WIT of everything it imports and exports. `cargo noxerve pack` reads it and refuses the package unless:
 
-- the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`, or `kernel-worker` in kernel mode), and no other platform interface;
+- the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`, or `kernel-worker` in kernel mode), and no other platform interface, but for the planned `content` export of a service that declares `[accepts]` ([content.md](content.md#the-events-a-service-sees));
 - it imports platform interfaces of those two worlds only, and a kernel interface (`dynamic`, `manage`) only with `[service] mode = "kernel"`;
 - its own exports are exactly `[interfaces].exports`;
 - every interface it imports from another service is in `[interfaces].imports`;
@@ -332,3 +333,4 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 - **Revocation lists between nodes**: hosts pass the newest revocation list they hold on to the hosts they share packages with.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
 - **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. Each node keeps a content-addressed package store.
+- **Content packages**, signed packages with no component, whose files are blobs, installed through the deployment and mounted read-only for the services that accept their kind ([content.md](content.md)).

@@ -203,7 +203,7 @@ Compaction messages (`LogMessage`), from the holder to the replicas and back, or
 
 Code: [`blob`](../crates/noxerve-replication/src/blob.rs).
 
-A `blob` holds large immutable objects: files, images, archives. A blob never changes, so replicas never disagree about its contents; they only differ in which parts of it they hold.
+A `blob` holds large immutable objects: files, images, archives. A blob never changes, so replicas never disagree about its contents; they only differ in which parts of it they hold. The files of content packages are blobs too, kept in a blob object of each consuming service and pinned by the deployment ([content.md](content.md#install-and-removal), planned).
 
 **Addressing.** A blob is cut into chunks of 1 MiB; a writer may choose a smaller size, and the last chunk may be shorter. Its **chunk list** lists the blob's size, the chunk size and the BLAKE3 hash of every chunk. The blob's id is the BLAKE3 hash of the chunk list, derived with the context `noxerve 2026 blob manifest`. A replica checks a chunk list against the id, and every chunk against the chunk list, before it stores them, so it never stores a byte it has not checked. Fixed-size chunks keep this simple: a chunk's offset follows from its index, and the chunk list costs 32 bytes per MiB.
 
