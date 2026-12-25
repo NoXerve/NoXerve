@@ -37,8 +37,9 @@
 //!   in full in `pruned` and `lazy_entry`. A set of three at 0 is searched
 //!   in full in `stray` and `one_returning`.
 //! - **Faults of round messages** (an answer lost, or a message handled
-//!   twice) are searched in full in `rivals` only, one per run (`late`
-//!   has one too, for a plant it is found with): `rivals` starts two
+//!   twice) are searched in full in `rivals` only, one per run, each kind
+//!   in a search of its own (`late` has one too, for a plant it is found
+//!   with): `rivals` starts two
 //!   rounds at most, one on each side of the completion, and holds every
 //!   run of `straddle` with one round. A third round, which a refused
 //!   resolver would start, and two faults in one run are not searched; a
@@ -46,8 +47,8 @@
 //!   which is plain Paxos. So is a round before the completion beside the
 //!   one that a first use held there starts: one runs per scenario.
 //!
-//!   `rivals` fills its cap almost to the end. A change that grows it
-//!   past the cap comes with a reduction that brings it back under, not
+//!   Each search of `rivals` stays under the cap. A change that grows
+//!   one past it comes with a reduction that brings it back under, not
 //!   with a larger cap.
 //! - **Pushes and first uses** are not lost or handled twice: a link that
 //!   opens again sends them again (rule 13), and each is handled the same
@@ -94,7 +95,7 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use noxerve_check::outcome_model::{Action, OutcomeModel, OutcomeMutant, Rules, World};
+use noxerve_check::outcome_model::{Action, Faults, OutcomeModel, OutcomeMutant, Rules, World};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// One exhaustive check at a time: each can take gigabytes.
@@ -164,6 +165,17 @@ fn holds(what: &str, m: OutcomeModel, also: &[&'static str]) {
     {
         assert!(c.discovery(name).is_some(), "{what}: never: {name}");
     }
+}
+
+/// The fault budget where the two kinds of fault are searched apart,
+/// which covers every run only with a budget of one at most.
+fn one_fault() -> u8 {
+    let faults = faults();
+    assert!(
+        faults <= 1,
+        "with {faults} faults, a run may have both kinds"
+    );
+    faults
 }
 
 /// The fault budget of the concurrent rounds: `NOXERVE_MODEL_FAULTS`, 1
@@ -239,15 +251,28 @@ holds_under_the_current_rules! {
 }
 
 /// Two resolvers at once, one before the completion and one after it,
-/// with round messages answered into the void and handled twice:
-/// the current rules keep one first set and the key usable. Run by the
-/// protocol checks, with their fault budget.
+/// with round messages answered into the void: the current rules keep
+/// one first set and the key usable. Run by the protocol checks, with
+/// their fault budget. With a budget of one, a run loses an answer or
+/// handles a message twice, never both, so the two kinds are searched
+/// apart, and together they search every run.
 #[test]
 #[ignore = "run by the protocol checks"]
-fn two_rounds_across_the_completion_hold_under_the_current_rules() {
+fn two_rounds_across_the_completion_hold_with_answers_lost() {
     holds(
-        "rivals",
-        OutcomeModel::rivals(Rules::Current, faults()),
+        "rivals, answers lost",
+        OutcomeModel::rivals(Rules::Current, one_fault(), Faults::Lost),
+        &["two rounds straddle the completion"],
+    );
+}
+
+/// The same, with round messages handled twice.
+#[test]
+#[ignore = "run by the protocol checks"]
+fn two_rounds_across_the_completion_hold_with_messages_twice() {
+    holds(
+        "rivals, messages twice",
+        OutcomeModel::rivals(Rules::Current, one_fault(), Faults::Twice),
         &["two rounds straddle the completion"],
     );
 }
@@ -258,7 +283,7 @@ fn two_rounds_across_the_completion_hold_under_the_current_rules() {
 fn two_rounds_across_the_completion_break_the_second_design() {
     finds(
         "rivals",
-        OutcomeModel::rivals(Rules::Shortcut, faults()),
+        OutcomeModel::rivals(Rules::Shortcut, faults(), Faults::Both),
         ONE_SET,
     );
 }
