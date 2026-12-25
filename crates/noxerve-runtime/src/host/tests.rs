@@ -390,7 +390,7 @@ async fn hosts_the_hello_service() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = hello(dir.path()).await;
     let me = w.id();
-    w.start().await.unwrap().unwrap();
+    w.start(&mut None).await.unwrap().unwrap();
 
     let names = w.functions();
     for f in [
@@ -560,7 +560,7 @@ async fn calls_with_noxdatatype_values() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = hello(dir.path()).await;
     let me = w.id();
-    w.start().await.unwrap().unwrap();
+    w.start(&mut None).await.unwrap().unwrap();
 
     let echo = w
         .call_value("greet.echo", &[Value::Text("hi".into())])
@@ -672,7 +672,7 @@ async fn files(root: &Path, assets: &Path) -> Hosted {
     let mut w = spawn_component(root, FILES_WASM, manifest, None, Some(assets.into()))
         .await
         .unwrap();
-    w.start().await.unwrap().unwrap();
+    w.start(&mut None).await.unwrap().unwrap();
     w
 }
 

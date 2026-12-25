@@ -100,7 +100,7 @@ async fn a_start_that_never_waits_ends_when_the_worker_is_told_to_stop() {
             .await;
         stop.send(()).unwrap();
     };
-    let (started, ()) = tokio::join!(w.start_unless_stopped(&mut stopped), told);
+    let (started, ()) = tokio::join!(w.start(&mut stopped), told);
     let ended = started.unwrap_err();
     let why = ended.ended().expect("the instance ended");
     assert!(

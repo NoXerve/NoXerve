@@ -517,14 +517,10 @@ impl Hosted {
     /// the loop serves the calls in place that it makes. Other jobs wait
     /// for [`serve`](Self::serve). The calls `start` makes have no deadline
     /// to inherit, so each states its own.
-    pub async fn start(&mut self) -> Result<Result<(), CallError>, HostError> {
-        self.start_unless_stopped(&mut None).await
-    }
-
-    /// [`start`](Self::start), until `stopped` fires. Then `stopped` is
-    /// taken, `start`'s waits end, and it ends, at its next wait or with
-    /// its instance ([`TICKS_TO_END`]).
-    pub(crate) async fn start_unless_stopped(
+    ///
+    /// Once `stopped` fires, it is taken, `start`'s waits end, and `start`
+    /// ends, at its next wait or with its instance ([`TICKS_TO_END`]).
+    pub(crate) async fn start(
         &mut self,
         stopped: &mut Option<oneshot::Receiver<()>>,
     ) -> Result<Result<(), CallError>, HostError> {

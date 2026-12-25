@@ -745,7 +745,7 @@ async fn calls_made_from_start_run_in_place_and_on_other_workers() {
     // one on `a`.
     let mut answers: Vec<&String> = notes.iter().filter(|n| n.starts_with("start:")).collect();
     answers.sort();
-    let mut expected = vec![
+    let mut expected = [
         format!("start:text:{a}:start"),
         format!("start:text:{b}:start"),
     ];

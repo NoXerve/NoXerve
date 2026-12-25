@@ -2132,7 +2132,7 @@ async fn run_wasm(
 ) {
     let fault = |e: crate::host::HostError| events.emit(Event::Fault(e.fault()));
     let mut stopped = Some(stopped);
-    let start = match hosted.start_unless_stopped(&mut stopped).await {
+    let start = match hosted.start(&mut stopped).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(WorkerError::Invalid(format!(
             "the component did not start: {e:?}"
