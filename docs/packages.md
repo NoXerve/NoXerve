@@ -1,6 +1,8 @@
 # Packages
 
-A NoXerve service ships as one file: `<id>-<version>.nox`, a zstd-compressed tar archive. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs).
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
+A NoXerve service ships as one file: `<id>-<version>.nox`, a zstd-compressed tar archive. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). NoXerve itself ships as a signed package too, under the same rules ([NoXerve itself as a package](#noxerve-itself-as-a-package)).
 
 ## Layout
 
@@ -13,6 +15,8 @@ assets/...       optional read-only files
 The archive is a tar stream compressed with zstd (level 19). Packing is **reproducible**: entries are sorted, and timestamps, owners and permissions are normalized, so the same inputs always give the same tar stream. The package's **digest** is the BLAKE3 hash of that tar stream, written `blake3:<hex>`: it names the package's contents, whatever compressed them, so every packer gives the same digest for the same inputs. Unpacking refuses any path that would escape the destination.
 
 A publisher signs the digest; the signature is a small file next to the package, `<id>-<version>.nox.sig` (see [Signatures](#signatures-and-revocation)).
+
+**The package store (planned).** A node keeps every package it holds, NoXerve's own included, once, by digest, under `state/store/blake3/<digest>/`: the package, its signature and its unpacked files, read-only and never changed. A worker runs its package straight from the store, so nothing is copied out. For NoXerve itself, two small pointers, `current` and `previous`, name the version the node runs and the one before it, and moving them is an atomic rename; this pair of a store and a pointer is the node's checkout ([NoXerve itself as a package](#noxerve-itself-as-a-package); the whole tree is in [model.md](model.md#the-nodes-file-tree-design)). What the store keeps is decided by roots: the current and previous versions of NoXerve, the packages of the current and previous deployment, and packages installed but not yet applied. Today's package store names packages by digest too, under the host's data directory.
 
 ## manifest.toml
 
@@ -52,7 +56,7 @@ replicas = 3            # optional, blob only: workers that keep each blob; defa
 
 [holds.scheduler]       # a hold: at most one holder per epoch, opened in code by name
 scope = "group"         # default; or "machine": one hold for each node
-assign = "contend"      # default: workers acquire it; or "runtime": the runtime library assigns it
+assign = "contend"      # default: workers acquire it; or "runtime": NoXerve assigns it
 
 [needs]                 # what a node must offer to run a worker
 features = ["gpu"]
@@ -66,7 +70,7 @@ cache = { size-mb = 512 }  # /cache: private, may be emptied at any time
 network = ["api.example.com:443"] # outside destinations (planned: today a component gets no sockets)
 process = false                   # planned: spawn processes on the node (privileged)
 
-[workers]        # how far the service may grow; the runtime library is to decide how many run (planned)
+[workers]        # how far the service may grow; NoXerve is to decide how many run (planned)
 min = 1          # default 1
 max = 8          # default unbounded
 replicas = 3     # replicas per replicated record, default 3
@@ -89,9 +93,9 @@ Unknown keys are rejected, so typos fail loudly.
 | `once` | must not run twice for one call | sent once, to one worker |
 | `once` with an `effect-key` | must not run twice for one value of the key | retried and hedged: the callee runs it once per key |
 
-An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `once` function names an `effect-key`, which must be one of its parameters: the value that names the call's effect, such as an order id. The callee's runtime library takes each key once, so callers may retry such a function ([sdk.md](sdk.md#declaring-laws)).
+An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `once` function names an `effect-key`, which must be one of its parameters: the value that names the call's effect, such as an order id. The callee's NoXerve takes each key once, so callers may retry such a function ([sdk.md](sdk.md#declaring-laws)).
 
-There is no default: a function without a law is refused, as are unknown laws and laws for functions the component does not export. The runtime library that hosts the service reads the laws from the package and retries or hedges a call only when the function's law allows it; nothing the caller sends overrides that. [sdk.md](sdk.md#declaring-laws) explains how a Rust service declares and uses them, and why they live here rather than in a file beside the WIT: the package carries the manifest, not the WIT sources, so the laws travel with the code they describe and are checked against the component in one place.
+There is no default: a function without a law is refused, as are unknown laws and laws for functions the component does not export. NoXerve, on the node that runs the service, reads the laws from the package and retries or hedges a call only when the function's law allows it; nothing the caller sends overrides that. [sdk.md](sdk.md#declaring-laws) explains how a Rust service declares and uses them, and why they live here rather than in a file beside the WIT: the package carries the manifest, not the WIT sources, so the laws travel with the code they describe and are checked against the component in one place.
 
 `[access]` says who may call each function, by the caller credential a call presents: `anyone`, `authenticated`, `group:<name>` or `subject:<name>`, keyed as `[laws]` is, with `*` for every function without an entry. A call that no entry admits runs only if the root cluster's policy allows it, and fails with `denied` otherwise; without `[access]`, every function is open to anyone. An entry for a function the component does not export is refused. See [sdk.md](sdk.md#who-may-call) and [protocol.md](protocol.md#149-credentials-on-calls).
 
@@ -108,8 +112,14 @@ A service never names a path on the node. Its host mounts each declared space at
 | `/assets` | the package's `assets/` | the package version; read-only | templates, models, static UI files |
 | `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
 | `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
+| `/tmp` | (planned) | emptied at every start of the worker | scratch files |
+| `/spaces/<name>` | a named space (planned) | like `/data` | a space of its own size, such as a replicated file space |
 
-On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with the runtime library's `worker_home`), never where a service asks. Each directory is private to the host's account: mode `0700` on Unix, an access list for that account alone on Windows.
+These five are the only folders a service ever sees, and each exists only if its manifest declares it; the SDK reaches them through accessors generated from the manifest ([sdk.md](sdk.md#storage)). Today `/assets`, `/data` and `/cache` are built.
+
+On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with `worker_home` in today's Rust code), never where a service asks. Each directory is private to the host's account: mode `0700` on Unix, an access list for that account alone on Windows.
+
+**The node's tree (planned).** A worker's fixed folders sit in the node's file tree, one tree per node in five classes, which [model.md](model.md#the-nodes-file-tree-design) lays out; a worker's replicated state is NoXerve's there and never visible to the service.
 
 #### What a space's size counts
 
@@ -140,7 +150,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 - every function it exports has a law in `[laws]`, every law names a function it exports, and every `effect-key` names a parameter of its function. Each function without a law is named.
 - every entry of `[access]` other than `*` names a function it exports.
 
-`cargo noxerve inspect` prints the same lists, the mode, and the law of each function, marking the kernel interfaces it imports, so what a package can do is visible before it is installed. The runtime library's `PackageStore::install` makes the same checks.
+`cargo noxerve inspect` prints the same lists, the mode, and the law of each function, marking the kernel interfaces it imports, so what a package can do is visible before it is installed. `PackageStore::install`, in today's Rust code, makes the same checks.
 
 ### Kernel mode
 
@@ -169,7 +179,7 @@ A host knows who published a package, not only what it contains: a publisher sig
 
 **The trust set.** The root cluster's trust set has a package part next to the credential issuers: `publishers`, the keys whose package signatures count, and `revokers`, the keys whose revocation lists count. Either may be a [threshold key](#threshold-keys). A key is trusted only in the roles it is listed in, so an issuer key cannot sign packages and a publisher key cannot sign revocation lists, unless the trust set lists it there too. The trust set is the host's configuration; a package never brings its own.
 
-**Install policy.** A host with a package trust set installs and starts only packages that a trusted publisher signed and that are not revoked, and refuses everything else: it fails closed. A development host chooses to allow unsigned packages explicitly; a signature that a package does carry must still be valid. The runtime library's `PackageStore` takes the policy (`InstallPolicy::Signed` with a `PackageTrust`, or `InstallPolicy::AllowUnsigned`), and checks it on `install` and again whenever it hands out an installed package (`get`, `find`, `list`), so a revocation or a change to the trust set also covers packages installed before it.
+**Install policy.** A host with a package trust set installs and starts only packages that a trusted publisher signed and that are not revoked, and refuses everything else: it fails closed. A development host chooses to allow unsigned packages explicitly; a signature that a package does carry must still be valid. `PackageStore`, in today's Rust code, takes the policy (`InstallPolicy::Signed` with a `PackageTrust`, or `InstallPolicy::AllowUnsigned`), and checks it on `install` and again whenever it hands out an installed package (`get`, `find`, `list`), so a revocation or a change to the trust set also covers packages installed before it.
 
 **Revocation.** A revocation key signs a list of revoked package digests and revoked keys. Lists are ordered by an **epoch**, a counter that grows with every list, never by dates: a host accepts a list only if its epoch is larger than the newest list it holds, stores it before it uses it, and refuses older lists, so it never goes back. Each list is complete and replaces the one before. A host that cannot get a newer list keeps checking against the newest one it has; nothing waits for a list, and no list expires. `PackageStore::accept_revocations` takes a list from wherever the host got it, and returns the installed packages it revokes, for the host to stop.
 
@@ -274,7 +284,39 @@ cargo noxerve place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
 ```
 
-Installing a package is the job of a host: the runtime library's `PackageStore` checks its signature against the host's trust set, checks the package and unpacks it, and a service manager decides where it runs.
+Installing a package is the job of a host and of NoXerve. The host checks the package's signature against its trust set before any of the package's code is loaded, because that check is part of the root of trust (rule H3 in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)). NoXerve reads the manifest and unpacks the package, since untrusted bytes are parsed only inside WebAssembly (rule S1), and a service manager decides where the service runs. Today `PackageStore`, in the Rust code, does all of it.
+
+## NoXerve itself as a package
+
+NoXerve, the WebAssembly library that each service on a node links like a shared library, ships as a signed package under the same rules as a service. The design is planned, as step 10 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library):
+
+- **The format.** A NoXerve package is an ordinary `.nox` with a `[library]` section in place of `[service]`. Its manifest names its version, the API levels it exports, the host interfaces it needs, the range of envelope versions it speaks and the WebAssembly features it uses. It is built reproducibly, so anyone can rebuild it and compare digests.
+- **Signatures and revocation.** A [threshold key](#threshold-keys), k of n, of a new `libraries` role in the trust set, separate from `publishers`, signs its digest, and the same signed revocation list, ordered by epoch, can revoke it by digest or by key.
+- **Checked before it runs.** The host checks the digest, the signature, the revocation list and the role over the raw bytes before anything unpacks the package or loads any of its code (rules H3 and S1), and fails closed: a node never runs a NoXerve that the `libraries` role did not sign.
+- **Compiled once on the node, linked into each service.** The host compiles NoXerve to machine code ahead of time and caches it, so a node pays for compiling only when NoXerve changes. Each service links it when it loads and shares the compiled code through the code cache, while every worker runs in its own WebAssembly VM instance, with NoXerve linked in, in its own sandbox.
+- **Kept in the store, with a current and a previous version.** NoXerve's package sits in the node's package store by digest, like every other package (below), and two small pointers name the current and the previous version. At boot the host loads the current one, and the previous one if that fails to start, so a node starts without reaching anyone.
+- **Updated as a package,** without planned downtime ([updates.md](updates.md#updating-noxerve-itself)).
+
+### API levels
+
+NoXerve is versioned by **API level**, and the level is the version of its WIT package (planned, step 1 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)):
+
+- **A level is a WIT version.** Level L is `noxerve:platform@1.L.0`. Every item of the platform carries `@since(version = 1.L.0)`, the level that introduced it, and an item still being designed carries `@unstable(feature = …)` until a later level takes it in. Today's WIT is `noxerve:platform@0.1.0`; the first release of the WebAssembly library ships `1.1.0`, level 1. A release that changes no API keeps its level.
+- **A service declares two levels** in its manifest, `min` and `target`:
+
+  ```toml
+  [platform]
+  min = 14       # the oldest level it runs at
+  target = 16    # the level whose behaviour it was built and tested for
+  ```
+
+  `target` is written explicitly, and upgrading the SDK never changes it by itself.
+- **The packer checks `min`.** `cargo noxerve pack` reads the component's imports and the manifest's declarations, and refuses a package that calls an item above `min` without a guard, or declares something newer than `min`, naming the item. It also refuses a package that imports anything above `target`. The SDK refuses the same code at compile time ([sdk.md](sdk.md#api-levels-in-code)).
+- **The level follows the group, not the node.** Each service group runs at one effective level between `min` and `target`, held in the group's serving record. A fenced write raises it once every node that hosts the group supports the new level, so every worker gives the same answer to a guard at one epoch, even in the middle of a rolling update of NoXerve. Placement keeps the group's workers on nodes that can serve its level ([placement.md](placement.md#4-profiles-needs-weights-and-clusters)).
+- **Format changes are one-way.** A level that changes a format on disk or in replicated state cannot be undone once a group has used it, so a group's level can be lowered again only down to the last format change.
+- **The wire is versioned apart.** The envelope version of the protocol is not an API level; a hello carries a range of envelope versions, negotiated for each link ([protocol.md](protocol.md#91-the-envelope)).
+
+None of this is built yet: today NoXerve's logic is Rust code compiled into each program that embeds it, no manifest has `[platform]`, and signatures, revocation and threshold keys are built for services' packages only.
 
 ## Why a .nox file (tar + zstd) and not OCI
 

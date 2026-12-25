@@ -1,5 +1,7 @@
 # Repository and documentation style
 
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
 Every NoXerve repository (NoXerve itself, NoxSystem, NoxShell, the base services) uses the same README layout, the same docs layout and the same diagram style, so a reader who knows one knows them all.
 
 ## README
@@ -49,7 +51,7 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
 - Every document starts with `# Title`. A document whose subject is not all built starts with a line `Status: planned.` or `Status: partly built.`, and marks planned parts as "(planned)".
 - **Every concept is a defined mathematical object, or is built from defined ones, with its laws; a term that cannot be defined this way is not used.** The definitions are the [ontology](foundations.md#ontology) in foundations.md.
 - **The ontology is categorical.** Every object and every runtime primitive is stated in the language of category theory, each definition followed by its unfolding in elementary terms, so that every law can be checked by a property test named after it. Where an object is not exactly categorical, the ontology says what it is instead. Plain words appear only in the glossary, [concepts.md](concepts.md), and in user-facing guides.
-- **One term per object, one object per term.** Terms follow [concepts.md](concepts.md), each in its one meaning: a **process** speaks the protocol; a **cluster** is a set of processes within some cost of each other, and the **root cluster** is everything one operator runs; a **node** is the cluster of one machine; a **scope** is the cluster an operation is limited to; a **group** is one service's workers, and a **worker** is one of them, in its own process, which embeds the **runtime library**; a **program worker** answers calls with functions its own program registers, a **hosted worker** is a component a **host** runs; a **peer** is the other end of a link, and **identity** is for users; an **epoch** is a value of a counter that orders authority, and a **version** is only a package's or a service's; **deployment** is only the service manager's file; **kernel mode** is a mode a host gives a hosted service, not a user. NoXerve itself never runs: the programs that embed it do. Say who acts: the protocol, the runtime library, the program or host, or the service.
+- **One term per object, one object per term.** Terms follow [model.md](model.md) and [concepts.md](concepts.md), each in its one meaning: a **process** speaks the protocol; a **cluster** is a set of processes within some cost of each other, and the **root cluster** is everything one operator runs; a **node** is the cluster of one machine; a **scope** is the cluster an operation is limited to; a **group** is one service's workers, and a **worker** is one of them, one running copy of the service in its own WebAssembly VM instance, with NoXerve linked in; **NoXerve** is the WebAssembly library that each service links like a shared library, compiled once per node, never a process, and it never names the **host**, the thin layer of machine code with the WebAssembly virtual machine that a program embeds and that gives NoXerve its capabilities; "instance" is never a noun of its own: a running copy of a service is a worker, and the VM's container for it is its WebAssembly VM instance; a **store** is the virtual machine's container for one worker's WebAssembly VM instance; a **trust domain** is the services whose workers the host lets share one operating-system process, by its policy; the **client component** is the one WebAssembly component that holds the client side of the protocol, for every client language; an **API level** is a version `noxerve:platform@1.L.0` of the platform's WIT package, and the **group level** is the one level a service's group runs at; a **peer** is the other end of a link, and **identity** is for users; an **epoch** is a value of a counter that orders authority, and a **version** is only a package's or a service's; **deployment** is only the service manager's file; **kernel mode** is a mode a host gives a service, not a user. NoXerve itself never runs and is never a process; the programs that embed it run, and their processes are theirs. Never write "NoXerve's process". Say who acts: the protocol, NoXerve, the host, the program, or the service.
 - **Where a name comes from.** Ask in this order:
   1. Does it have an established name? Use that name: quorum, reconciliation, recovery.
   2. Is it a guarantee? State it as a law, in the language of the ontology.
@@ -70,7 +72,7 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
 
 ## Diagrams
 
-- **Structure** (nodes, worker processes, the stack of a worker): SVG files in `imgs/`, in the banded style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame; a worker process is one block, edge to edge, with the worker on top and the runtime library as its base band; the operating system is a bar underneath; links are a dashed band at the bottom.
+- **Structure** (nodes, the layers of a node): SVG files in `imgs/`, in the banded style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame. Inside it, each worker is a card of two fixed-height layers: the service, with its name and worker count (44), over one amber layer reading "NoXerve + WASM VM" (28), since every worker runs its own NoXerve and WebAssembly VM; several workers of one service on a node are a stack of cards. Under the cards is the operating system, a dark band 40 tall with a second line in small grey text naming the files workers share ("shared files: compiled NoXerve, packages, folders", or "shared files" in narrow nodes). Links between nodes are a dashed band beneath the frames. The host is mechanism and is not drawn; nothing of NoXerve is drawn for a whole node, and a diagram never shows NoXerve or a worker as a process.
 - **Behaviour over time** (calls, protocols, updates): Mermaid `sequenceDiagram`.
 - **Composition** (string diagrams of calls in the ontology): Mermaid `flowchart LR`, with values on the edges and calls as boxes.
 - Never ASCII art.
@@ -80,10 +82,11 @@ The palette comes from the logo:
 
 | Use | Colour |
 |---|---|
-| NoXerve runtime library | logo yellow `#f8c02c`, charcoal text |
+| NoXerve, the WebAssembly library | logo yellow `#f8c02c`, charcoal text |
 | kernel mode, links band | logo orange `#fc9c18`, charcoal text |
+| host and WebAssembly virtual machine | slate `#57606a`, white text |
 | operating system | logo charcoal `#303434`, white text |
-| worker | white `#ffffff`, text `#1f2328` |
+| worker of a service | white `#ffffff` or light yellow `#fdefc4` to tell two services apart, text `#1f2328` |
 | frames, lines and labels | grey `#8c959f`, readable on light and dark pages |
 | in-between bands | light yellows `#fdefc4`, `#fbd46a` |
 
@@ -92,7 +95,15 @@ The palette comes from the logo:
 Plain, precise technical English. Name things by what they do. Never say a planned feature works.
 
 - A sentence that can do without a colon does; no buzzwords.
-- NoXerve software is never an "agent"; avoid "native".
-- Write "noxerve", never "nox", for the project. A "core" is only a worker's deterministic core, a part of each worker, never something of NoXerve's own.
+- NoXerve software is never an "agent". Avoid "native": say "machine code" or "outside WebAssembly".
+- "NoXerve" names the WebAssembly library, never the host. Say "the host" for the layer of machine code that runs the WebAssembly virtual machine, and "the program" for what embeds it.
+- Write "noxerve", never "nox", for the project. A "core" is only a worker's deterministic core, which NoXerve keeps for each worker, never a program of its own.
 - No issue or task numbers in documents, code comments or commit messages.
 - Each mechanism is described in full in one document; the others say it in a sentence and link there.
+
+## Review checks
+
+Some rules have no test that can keep them true, so review checks them.
+
+- **The host makes no NoXerve decision** (rule H2 in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)). A host function that chooses a peer, a worker, a node, a moment, a retry or how often to act fails review, as does any parameter of the host's API that carries such a choice. The host takes capabilities and carries out NoXerve's actions; NoXerve decides. A standard transport's own internal choices, such as QUIC's congestion control, are not NoXerve decisions. **Enforced by:** review, against this check (planned with `noxerve-host`; the planted bug is a host function that chooses a peer).
+- **Code outside WebAssembly names its rule** (W1). A module of the host that cites none of H1 to H4 fails review until the planned CI check over `noxerve-host/PLACEMENT.toml` takes this over.

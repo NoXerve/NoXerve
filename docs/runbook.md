@@ -1,8 +1,10 @@
 # Runbook: operating a group
 
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
 Status: partly built. Parts marked (planned) are not built; the gaps that bear on safety are in the [hardening list](security.md#hardening-list).
 
-This document is for operators: whoever runs the programs that embed the runtime library, usually through a service manager such as NoxSystem. NoXerve runs no daemon and nothing on a node of its own, so an operator acts on a group only by starting, stopping and configuring the programs of its workers. For each situation, this runbook says what the protocol and the runtime library do by themselves, what the program can observe, and what is left to the operator. Tools of a service manager may name nodes; service code never does.
+This document is for operators: whoever runs the programs that embed NoXerve's host, usually a service manager such as NoxSystem. NoXerve runs nothing by itself, so an operator acts on a group only by starting, stopping and configuring its workers through those programs. For each situation, this runbook says what the protocol and NoXerve do by themselves, what the program can observe, and what is left to the operator. Tools of a service manager may name nodes; service code never does.
 
 Every count below is in rounds of a worker's own membership loop, one per 100 ticks of its pacer, about one second ([placement.md, section 3](placement.md#gossip-membership)). No rule depends on that pace.
 
@@ -145,6 +147,26 @@ In a group of three workers with short records, only the maps and the values a p
 
 **What grows without bound** ([hardening list](security.md#faults-and-quorums)). A worker's universe, the workers it has seen, only grows, and so do the starts it knows of. Every worker keeps a full copy of every `map`, with a tombstone for every key ever removed, so a map's size is bounded by one worker's memory, and by what a frame holds if a newcomer is to get it ([above](#too-large-for-a-frame)) ([protocol.md, section 13](protocol.md#13-open-questions), item 21). A `SinkFence` keeps every effect id it has taken (planned: bounded). An effect record's slot keeps a floor for every worker whose calls used it, also after that worker has left for good (item 36). Records of dead and left workers are bounded: tombstones are kept for 240 fresh heartbeats, lost workers for 3,600 rounds.
 
+## The node's file tree (planned)
+
+NoXerve is to keep one tree on each node, in five classes, laid out in [model.md](model.md#the-nodes-file-tree-design); none of it is built yet. For operators it comes down to three rules: back up `config` and `state`, and `state` only whole, never in part; delete `cache` and `logs` whenever space is short, since what is lost is compiled or fetched again; and to roll NoXerve back by hand, point `current` at the generation that `previous` names.
+
 ## Updating (planned)
 
 Updates are to replace workers in waves that keep a majority of every quorum answering: quorum holders last, one at a time, and never while only a bare majority answers. See [updates.md](updates.md).
+
+### Updating NoXerve (planned)
+
+NoXerve updates through its own signed package, by steps 10 to 12 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library); none of this is built yet ([updates.md](updates.md#updating-noxerve-itself)).
+
+1. **Stage it.** Give the nodes the new package. Each host checks and compiles it, and publishes in its member record that it is staged. A node that cannot stage it publishes why, and the waves skip it: read the reason, fix it, and stage again.
+2. **Let the waves run.** A canary first, then a majority, then the rest. A node restarts its workers only when no other member of its replica or hold-voter sets is restarting or not serving, so a quorum keeps answering; its workers come back at later incarnations and take their state from the `state` class of the node's tree and from their replicas. The node moves its `current` pointer to the new version and keeps the old one as `previous`. Watch each node's version, level and health in the member records.
+3. **Wait for good.** A node is good when its own checks pass and its peers have counted fresh heartbeats from it at the new version. A trap, a failed start or a peer's verdict marks it bad.
+
+Live swap, which moves the running workers' state into the new release with no restart, comes later; the procedure stays the same.
+
+### Rolling NoXerve back (planned)
+
+- **On one node.** Each failed start uses one of the staged version's tries; at zero the host starts `previous` again by itself.
+- **On the whole group.** Write a new epoch of the deployment with the previous version. Every node in the waves goes back the same way it came, by a rolling restart of workers, because each release reads the state its predecessor wrote.
+- **A bad release.** Revoke its package in the signed revocation list as well, so that no node stages it again.
