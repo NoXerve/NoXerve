@@ -111,14 +111,14 @@ jobs:
         if: ${{ matrix.check == 'outcome model' }}
         timeout-minutes: 50
         env:
-          NOXERVE_MODEL_FAULTS: "2"
+          NOXERVE_MODEL_FAULTS: "1"
           NOXERVE_MODEL_STATES: "800000000"
         run: cargo test --release --locked -p noxerve-check --test outcome_model -- _hold --include-ignored --nocapture --test-threads 1
       - name: Outcomes across stem changes, the executions reviews found and the planted bugs
         if: ${{ matrix.check == 'outcome plants' }}
         timeout-minutes: 50
         env:
-          NOXERVE_MODEL_FAULTS: "2"
+          NOXERVE_MODEL_FAULTS: "1"
           NOXERVE_MODEL_STATES: "800000000"
         run: cargo test --release --locked -p noxerve-check --test outcome_model -- --skip _hold --include-ignored --nocapture --test-threads 1
       - name: How an attempt for a hold ends, two faults

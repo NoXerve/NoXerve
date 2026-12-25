@@ -1871,7 +1871,7 @@ Rules:
 
     A component in kernel mode can then ask the service manager (section 9.10) to re-seed the group. The request names the epoch and the lifetimes to keep. The manager certifies the change with its own signature, decides its completion with every lifetime not kept in `O_e`, and records both as effect records (section 9.11). This never happens on its own.
 
-    An object that has a write quorum of its first set at some epoch `j` in `O_j` waits. It may have been used and lost with them. One audited action, `void (j, O_j)`, declares `void` every such object of that epoch at once, and ends the epoch's region (rule 13).
+    An object waits if fewer than a write quorum of its first set at some epoch `j` are outside `O_j` and rule 8 does not give its outcome there: a round needs a write quorum, and after the decree it hears nobody in `O_j`. For a first set of odd size, that means a write quorum of it is in `O_j`; for one of even size, one lifetime fewer is enough. Such an object may have been used and lost with them. One audited action, `void (j, O_j)`, declares `void` every such object of that epoch at once, and ends the epoch's region (rule 13).
 13. **Upkeep.**
     - When a link to a worker opens again, each worker sends again what that worker has not answered of `changed`, `push`, `prepare`, `accept`, `resolve` and `settle`. Every one of them is answered the same way twice.
     - **Retained regions.** A worker keeps `(T_j, O_j)` of every epoch whose `O_j` can hold a write quorum of the first set of an object the group declares. Without it, nobody could tell which keys are undecided there, since a key that nobody used has no state anywhere.
@@ -1896,7 +1896,7 @@ Rules:
   - Changes need a quorum of `K_e` up with its state, and wait for no completion.
   - A completion needs every lifetime of `T_e` to report, be dropped, or have lost its state. A dead worker is dropped, and one that cannot store says so and is dropped, so no single worker holds the stem.
   - An outcome comes from the decree without a question, or from one round on a read quorum and a write quorum of `S_j` outside `O_j`.
-  - An object stays undecided only where a write quorum of its first set at one epoch is in `O_j`. It waits for them to come back with their state, or for the audited void of that epoch. First sets spread over the hierarchy make that a loss of more than one cluster.
+  - An object stays undecided only where fewer than a write quorum of its first set at one epoch are outside `O_j` (rule 12). For a set of odd size, that is a write quorum in `O_j`. It waits for them to come back with their state, or for the audited void of that epoch. First sets spread over the hierarchy make that a loss of more than one cluster.
 
 Groups that formed apart keep two chains of stems; item 26 of section 13 stays open for them.
 

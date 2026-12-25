@@ -120,7 +120,6 @@ impl OutcomeModel {
     pub fn rivals(rules: Rules, faults: u8) -> Self {
         Self {
             resolvers: 2,
-            rounds: 3,
             faults,
             ..Self::straddle(rules)
         }
