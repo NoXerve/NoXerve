@@ -726,7 +726,7 @@ impl DecreeModel {
     /// shares (see the module's reductions).
     fn canonical(&self, w: &mut World) {
         let lost_answers = self.mutant == DecreeMutant::LostStateAnswers;
-        let (members, clients) = (&w.members, &w.clients);
+        let members = &w.members;
         w.net.retain(|(_, e)| {
             let n = &members[e.to as usize];
             match e.msg {
