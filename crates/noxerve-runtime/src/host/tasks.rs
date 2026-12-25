@@ -39,16 +39,15 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use noxerve_datatype::Value;
-use noxerve_replication::effect::{RequestId, Root};
+use noxerve_replication::effect::Root;
 use tokio::sync::{mpsc, oneshot, watch};
-use wasmtime::component::{Accessor, ResourceAny, TaskGroupHook, TaskGroupId};
+use wasmtime::component::{Accessor, ResourceAny};
 
 use super::calls::{CALLABLES, Exports};
 use super::{CallError, HostError, Hosted, SESSION, Work, WorkerState};
 use crate::budget::{Budget, Permit};
 use crate::driver::{BoxFuture, Deadline, Driver};
 use crate::mesh::Answer;
-use crate::pedigree::Pedigree;
 use crate::serve::Job;
 use crate::wire::{DROP_SESSION, Failure, FailureKind};
 
@@ -63,6 +62,12 @@ pub(crate) const WAITING: usize = TASK_SLOTS;
 
 /// How deep a chain of calls in place may be, in functions.
 pub(crate) const DEPTH: usize = 16;
+
+/// How many epoch ticks a cancelled call's task may still run, in all,
+/// without waiting on the host. The host cannot stop one task, so past
+/// them the instance traps, which ends every task in it, and the worker
+/// stops serving. A task that reaches a wait first ends there.
+pub(crate) const GRACE_TICKS: u32 = 10;
 
 /// The exports whose `start` and `stop` begin and end a worker. Level 2's
 /// `start` is async; level 1's is not.
@@ -113,199 +118,9 @@ pub(crate) fn chain(path: &[String], function: &str) -> Result<Vec<String>, Fail
     Ok(next)
 }
 
-/// Set once the call that a task runs for is cancelled, because its
-/// deadline passed or its caller stopped waiting.
-pub(crate) type Cancel = Arc<watch::Sender<bool>>;
+mod groups;
 
-/// What a call runs for, which the calls it makes inherit.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Context {
-    /// Who made it, as its credential says.
-    pub(crate) caller: Option<Arc<crate::credentials::Caller>>,
-    /// Its request id, root and mark. The calls it makes are its children.
-    pub(crate) pedigree: Option<Pedigree>,
-    /// When its caller stops waiting, by which the calls it makes end.
-    /// `None` outside any call, where a call states its own bound.
-    pub(crate) deadline: Option<Deadline>,
-    /// The functions of the chain of calls in place it ends, on this
-    /// worker, itself last.
-    pub(crate) path: Vec<String>,
-    /// Set when the call is cancelled.
-    pub(crate) cancel: Option<Cancel>,
-}
-
-/// A running call's context, and how many times it sent each of its
-/// calls. A call sent again is its next attempt.
-#[derive(Default)]
-struct Running {
-    context: Context,
-    attempts: BTreeMap<RequestId, u32>,
-}
-
-/// The context of each group of tasks, and which group runs now.
-#[derive(Default)]
-pub(crate) struct Groups {
-    current: Option<TaskGroupId>,
-    of: BTreeMap<TaskGroupId, Running>,
-    /// The context of what runs outside a job, which is `lifecycle.start`
-    /// while it runs, and the hooks of holds.
-    outside: Running,
-}
-
-impl Groups {
-    fn running(&mut self) -> &mut Running {
-        let current = self.current;
-        match current.and_then(|g| self.of.get_mut(&g)) {
-            Some(running) => running,
-            None => &mut self.outside,
-        }
-    }
-
-    /// How many sends the context of what runs outside a job counts.
-    #[cfg(test)]
-    pub(crate) fn outside_attempts(&self) -> usize {
-        self.outside.attempts.len()
-    }
-}
-
-/// Tells [`Groups`] which group of tasks runs, and when one is gone.
-pub(crate) struct Hook(pub(crate) Arc<Mutex<Groups>>);
-
-impl TaskGroupHook for Hook {
-    fn handle_start(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
-        Ok(())
-    }
-
-    fn handle_enter(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
-        self.0.lock().expect("groups lock").current = Some(id);
-        Ok(())
-    }
-
-    fn handle_exit(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
-        self.0.lock().expect("groups lock").current = None;
-        Ok(())
-    }
-
-    fn handle_finish(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
-        self.0.lock().expect("groups lock").of.remove(&id);
-        Ok(())
-    }
-}
-
-impl WorkerState {
-    /// The context of the call the component runs now.
-    pub(super) fn context(&self) -> Context {
-        let mut groups = self.groups.lock().expect("groups lock");
-        groups.running().context.clone()
-    }
-
-    /// The attempt that sending `request` now is, counting the times the
-    /// component sent it while running this call. A call without a
-    /// pedigree sends each call under a new root, which no later send
-    /// repeats, so nothing is kept for it.
-    pub(super) fn attempt(&self, request: RequestId) -> u32 {
-        let mut groups = self.groups.lock().expect("groups lock");
-        let running = groups.running();
-        if running.context.pedigree.is_none() {
-            return 0;
-        }
-        let n = running.attempts.entry(request).or_insert(0);
-        let attempt = *n;
-        *n += 1;
-        attempt
-    }
-
-    /// A future that ends once the call the component runs now is
-    /// cancelled, and never outside a call. An import that waits ends its
-    /// wait by it.
-    pub(crate) fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
-        let cancel = self.context().cancel;
-        async move {
-            match cancel {
-                Some(cancel) => {
-                    let mut cancelled = cancel.subscribe();
-                    drop(cancel);
-                    let _ = cancelled.wait_for(|&c| c).await.is_ok();
-                }
-                None => std::future::pending().await,
-            }
-        }
-    }
-
-    /// Gives the call that `group` started the context it runs for.
-    pub(super) fn enter(&self, group: TaskGroupId, context: Context) {
-        let running = Running {
-            context,
-            attempts: BTreeMap::new(),
-        };
-        let mut groups = self.groups.lock().expect("groups lock");
-        groups.of.insert(group, running);
-    }
-
-    /// Sets the context of what runs outside a job, and forgets the sends
-    /// counted for the one before.
-    pub(super) fn set_outside(&self, context: Context) {
-        let mut groups = self.groups.lock().expect("groups lock");
-        groups.outside = Running {
-            context,
-            attempts: BTreeMap::new(),
-        };
-    }
-}
-
-/// The sessions lent to calls that run now, and those closed meanwhile,
-/// which are dropped once no call borrows them.
-#[derive(Default)]
-pub(crate) struct Lends {
-    /// How many running calls borrow each session, by connection and
-    /// number.
-    borrowed: BTreeMap<(u64, u64), usize>,
-    /// The sessions closed while a call borrowed them.
-    closed: BTreeMap<(u64, u64), ResourceAny>,
-}
-
-impl Lends {
-    /// Whether a call borrows the session now.
-    fn is_lent(&self, key: (u64, u64)) -> bool {
-        self.borrowed.get(&key).is_some_and(|&n| n > 0)
-    }
-}
-
-/// The sessions one call borrows. Dropping it, when the call ends or its
-/// task is dropped, gives them back.
-pub(crate) struct Lent {
-    lends: Arc<Mutex<Lends>>,
-    keys: Vec<(u64, u64)>,
-}
-
-impl Lent {
-    /// Lends the sessions `numbers` of connection `connection` to a call.
-    pub(super) fn new(lends: &Arc<Mutex<Lends>>, connection: u64, numbers: &[u64]) -> Lent {
-        let keys: Vec<_> = numbers.iter().map(|&n| (connection, n)).collect();
-        let mut all = lends.lock().expect("lends lock");
-        for key in &keys {
-            *all.borrowed.entry(*key).or_default() += 1;
-        }
-        Lent {
-            lends: lends.clone(),
-            keys,
-        }
-    }
-}
-
-impl Drop for Lent {
-    fn drop(&mut self) {
-        let mut all = self.lends.lock().expect("lends lock");
-        for key in &self.keys {
-            match all.borrowed.get_mut(key) {
-                Some(n) if *n > 1 => *n -= 1,
-                _ => {
-                    all.borrowed.remove(key);
-                }
-            }
-        }
-    }
-}
+pub(crate) use groups::{Cancel, Context, Groups, Hook, Lends, Lent};
 
 /// What a running piece of work holds.
 #[derive(Clone, Copy, Default)]
@@ -435,6 +250,14 @@ async fn until(driver: &Arc<Driver>, deadline: Option<Deadline>) {
     match deadline {
         Some(deadline) => driver.until(deadline).await,
         None => std::future::pending().await,
+    }
+}
+
+impl HostError {
+    /// Whether this is a trap of the instance, after which nothing runs in
+    /// it.
+    pub(crate) fn trapped(&self) -> bool {
+        matches!(self, HostError::Wasm(e) if e.downcast_ref::<wasmtime::Trap>().is_some())
     }
 }
 
@@ -811,6 +634,11 @@ impl Hosted {
                         Step::Ended(ended) => {
                             slots.end(ended.held);
                             if let Err(e) = ended.outcome {
+                                // A trap ends the instance: nothing more
+                                // runs in it.
+                                if e.trapped() {
+                                    return Err(e);
+                                }
                                 fault(e);
                             }
                             if ended.start {
@@ -834,10 +662,10 @@ impl Hosted {
                 while let Some(job) = waiting.pop_back() {
                     backlog.push_front(job);
                 }
-                started
+                Ok(started)
             })
             .await
-            .map_err(HostError::from)
+            .map_err(HostError::from)?
     }
 
     /// Calls `lifecycle.stop`.
@@ -1121,23 +949,6 @@ mod tests {
             chain(&path(&["p.f"]), "p.g").unwrap(),
             path(&["p.f", "p.g"])
         );
-    }
-
-    #[test]
-    fn a_session_stays_lent_until_every_call_that_borrows_it_ends() {
-        let lends: Arc<Mutex<Lends>> = Arc::default();
-        let lent = |key| lends.lock().unwrap().is_lent(key);
-        let first = Lent::new(&lends, 1, &[5, 6]);
-        let second = Lent::new(&lends, 1, &[5]);
-        assert!(lent((1, 5)) && lent((1, 6)));
-        // Another connection's session of the same number is not lent.
-        assert!(!lent((2, 5)));
-        drop(first);
-        assert!(lent((1, 5)), "the second call still borrows it");
-        assert!(!lent((1, 6)));
-        drop(second);
-        assert!(!lent((1, 5)));
-        assert!(lends.lock().unwrap().borrowed.is_empty());
     }
 
     #[test]

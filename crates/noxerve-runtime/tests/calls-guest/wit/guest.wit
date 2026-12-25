@@ -71,6 +71,9 @@ interface probe {
     /// Law: read-only. `wait(tag)` on the worker for `key`, shortened to
     /// end `shorten` nanoseconds from now at the latest.
     within: async func(key: list<u8>, tag: string, shorten: u64) -> result<list<string>, string>;
+    /// Law: read-only. Notes `spin:tag`, then runs on and never waits on
+    /// the host.
+    spin: async func(tag: string) -> string;
 }
 
 world guest {

@@ -2144,7 +2144,12 @@ async fn run_wasm(
         return;
     }
     if let Err(e) = hosted.serve(&mut stopped, &fault).await {
+        // After a trap nothing runs in the instance, `stop` included.
+        let trapped = e.trapped();
         fault(e);
+        if trapped {
+            return;
+        }
     }
     if let Err(e) = hosted.stop().await {
         fault(e);

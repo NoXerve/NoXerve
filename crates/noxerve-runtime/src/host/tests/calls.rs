@@ -16,7 +16,7 @@ use wasmtime::StoreContextMut;
 use wasmtime::component::Accessor;
 
 use super::*;
-use crate::worker::{Wasm, Worker};
+use crate::worker::{Event, Wasm, Worker};
 
 /// The guest's manifest: its laws, as its WIT states them.
 const MANIFEST: &str = r#"
@@ -51,6 +51,7 @@ imports = []
 "test:calls/probe@0.1.0#commit" = "read-only"
 "test:calls/probe@0.1.0#caller" = "read-only"
 "test:calls/probe@0.1.0#relayed" = "read-only"
+"test:calls/probe@0.1.0#spin" = "read-only"
 "#;
 
 /// What the guest's waits and notes left, for the test to look at.
@@ -726,6 +727,32 @@ async fn a_running_call_is_dropped_when_its_deadline_passes() {
         assert!(got.await.unwrap().is_ok());
     }
     assert!(next.await.unwrap().is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_cancelled_call_that_never_waits_ends_its_instance() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    let mut events = a.events();
+    // `spin` runs on without waiting on the host, so cancelling it cannot
+    // end it at a wait. Its caller hears the deadline pass; some epoch
+    // ticks later the instance traps, which ends the task and gives back
+    // its slot and its share of the budget.
+    let args = vec![Value::Text("s".into())];
+    let got = call_within(a, "probe.spin", args, Duration::from_millis(300)).await;
+    assert_eq!(got.unwrap_err().kind, FailureKind::Timeout);
+    loop {
+        match events.recv().await.unwrap() {
+            Event::Fault(_) => break,
+            _ => continue,
+        }
+    }
+    let notes = park.seen.lock().unwrap().notes.clone();
+    assert_eq!(notes, [(a.id(), "spin:s".to_string())]);
+    assert_eq!(a.mesh().in_flight.budget.used(), 0);
 }
 
 /// Starts a group of one, then a second worker whose `start` waits for

@@ -517,7 +517,7 @@ impl Hosted {
         let mut store = Store::new(&level.engine, state);
         store.limiter(|s| &mut s.limits);
         store.task_group_hook(tasks::Hook(groups));
-        store.epoch_deadline_async_yield_and_update(1);
+        store.epoch_deadline_callback(|store| Ok(store.data().tick()));
 
         let instance = linker.instantiate_async(&mut store, component).await?;
         // A worker with assigned holds hears of them through its `holds`

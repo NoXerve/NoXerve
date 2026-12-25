@@ -229,7 +229,12 @@ impl probe::Guest for Guest {
         let mut added = 0u32;
         // No call answers meanwhile: the loop never gives up the instance.
         let refused = loop {
-            match gather.add(&Route::Any, "probe.whoami", args(vec![vec![text(&x)]]), None) {
+            match gather.add(
+                &Route::Any,
+                "probe.whoami",
+                args(vec![vec![text(&x)]]),
+                None,
+            ) {
                 Ok(_) => added += 1,
                 Err(e) => break e,
             }
@@ -278,6 +283,13 @@ impl probe::Guest for Guest {
         answer(call::call(Route::Key(key), "probe.hold".into(), a, None).await)
     }
 
+    async fn spin(tag: String) -> String {
+        park::note(&format!("spin:{tag}"));
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+
     async fn within(key: Vec<u8>, tag: String, shorten: u64) -> Result<Vec<String>, String> {
         let a = args(vec![vec![text(&tag)]]);
         match call::call(Route::Key(key), "probe.wait".into(), a, Some(shorten)).await {
@@ -303,7 +315,11 @@ impl lifecycle::Guest for Guest {
             Err(e) => park::note(&format!("start-unbounded:{}:{}", kind(&e), failure(&e))),
         }
         let gather = Gather::new();
-        gather.add_all("probe.whoami", args(vec![vec![text("start")]]), Some(START_BOUND))?;
+        gather.add_all(
+            "probe.whoami",
+            args(vec![vec![text("start")]]),
+            Some(START_BOUND),
+        )?;
         while let Some((_, a)) = gather.next().await {
             match a {
                 Ok(v) => {
