@@ -9,10 +9,13 @@
 //! has passed, it runs on the set as it is, and the growth goes on looking.
 //!
 //! No time ends a growth, nor the wait of an operation for it. A growth
-//! ends once its outcome is known, once this worker stops, or once the
-//! view shows that its old set cannot answer, in its increment or in any
-//! phase after it: the operations that wait for it then fail, told which
-//! members of the set are out of the view.
+//! ends once its outcome is known, once this worker stops, or, in the
+//! increment of the key's counter that it may need first, once the view
+//! shows that its old set cannot answer. After that it goes on until it
+//! ended: what it sealed is installed by it, not left for a later one.
+//! An operation waits for it until it ended, or until the view shows that
+//! the set its current phase asks cannot answer: the operation then fails,
+//! told which members of the set are out of the view.
 
 use tokio::sync::watch;
 
@@ -38,6 +41,9 @@ pub(super) struct Growing {
     /// Where replicas said that a growth under way moves the key, since
     /// this one began.
     told: Arc<Mutex<Option<Vec<WorkerId>>>>,
+    /// The set that its current phase asks: the old one, and the new one
+    /// once it installs.
+    asked: watch::Receiver<Vec<WorkerId>>,
 }
 
 impl Replicas {
@@ -45,8 +51,10 @@ impl Replicas {
     /// and waits until the growth ended. Returns false if it is held up
     /// instead, and the operation runs on the set as it is; if replicas
     /// `sent` the operation to the growth, that is no way out. Fails as the
-    /// growth did, if its old set cannot answer. It waits for the growth's
-    /// own events alone: its end, or its being held up.
+    /// growth did, if its old set cannot answer, and also once the view
+    /// shows that the set the growth's current phase asks cannot answer,
+    /// while the growth goes on. It waits for events alone: the growth's
+    /// end, its being held up, and the view's changes.
     pub(super) async fn grow(
         &self,
         mesh: &Arc<Mesh>,
@@ -54,30 +62,34 @@ impl Replicas {
         to: Vec<WorkerId>,
         sent: bool,
     ) -> Result<bool, Failure> {
-        let mut stage = {
+        let old = self.register_set(mesh, &k.0, &k.1);
+        let (mut stage, mut asked) = {
             let mut growths = self.growths.lock().expect("growths lock");
             match growths.get(k) {
                 Some(growing) => {
                     if sent {
                         *growing.told.lock().expect("told lock") = Some(to);
                     }
-                    growing.stage.clone()
+                    (growing.stage.clone(), growing.asked.clone())
                 }
                 None => {
                     let (tx, stage) = watch::channel(Stage::Runs);
+                    let (asks, asked) = watch::channel(old);
                     let growing = Growing {
                         stage: stage.clone(),
                         told: Arc::default(),
+                        asked: asked.clone(),
                     };
                     growths.insert(k.clone(), growing.clone());
                     let (mesh, k) = (mesh.clone(), k.clone());
                     mesh.driver.clone().spawn(async move {
                         let this = &mesh.state;
-                        let failed = this.run_growth(&mesh, &k, to, &tx, &growing.told).await;
+                        let to_ask = (&tx, &asks);
+                        let failed = this.run_growth(&mesh, &k, to, to_ask, &growing.told).await;
                         this.growths.lock().expect("growths lock").remove(&k);
                         tx.send_replace(Stage::Ended(failed));
                     });
-                    stage
+                    (stage, asked)
                 }
             }
         };
@@ -86,9 +98,23 @@ impl Replicas {
             Stage::HeldUp => !sent,
             Stage::Ended(_) => true,
         });
-        match done.await {
-            Ok(stage) => match &*stage {
-                Stage::Ended(Some(failure)) => Err(failure.clone()),
+        let mut done = std::pin::pin!(done);
+        let ended = loop {
+            let set = asked.borrow_and_update().clone();
+            let gone = tokio::select! {
+                biased;
+                ended = done.as_mut() => break ended.map(|s| s.clone()),
+                failure = self.out_of_reach(mesh, &k.0, &set) => return Err(failure),
+                changed = asked.changed() => changed.is_err(),
+            };
+            // The growth's task dropped its end of `asked`: it has ended.
+            if gone {
+                break done.as_mut().await.map(|s| s.clone());
+            }
+        };
+        match ended {
+            Ok(stage) => match stage {
+                Stage::Ended(Some(failure)) => Err(failure),
                 Stage::Ended(None) => Ok(true),
                 _ => Ok(false),
             },
@@ -107,7 +133,7 @@ impl Replicas {
         mesh: &Arc<Mesh>,
         k: &RegisterKey,
         mut to: Vec<WorkerId>,
-        stage: &watch::Sender<Stage>,
+        (stage, asks): (&watch::Sender<Stage>, &watch::Sender<Vec<WorkerId>>),
         told: &Mutex<Option<Vec<WorkerId>>>,
     ) -> Option<Failure> {
         loop {
@@ -125,7 +151,7 @@ impl Replicas {
                 self.growing[1].fetch_max(now, Ordering::Relaxed);
             }
             let end = self
-                .drive_growth(mesh, k, config, epoch, to.clone(), stage, told)
+                .drive_growth(mesh, k, config, epoch, to.clone(), (stage, asks), told)
                 .await;
             #[cfg(test)]
             self.growing[0].fetch_sub(1, Ordering::Relaxed);
@@ -135,17 +161,15 @@ impl Replicas {
                     return None;
                 }
                 Some(Grew::Replaced(next)) => to = next,
-                Some(Grew::Unanswered(failure)) => return Some(failure),
                 None => return None,
             }
         }
     }
 
-    /// Drives one growth. `None` once this worker stops. It ends, as its
-    /// increment does, once the view holds fewer than a majority of the set
-    /// its current phase asks, the old one or, as it installs, the new one:
-    /// that set cannot answer then. Ending so sends no other ballot: a later
-    /// growth or operation that finds the seals installs them.
+    /// Drives one growth. `None` once this worker stops. No view ends it:
+    /// once it sealed, only it installs the new set at once, and a worker
+    /// that catches up may wait for that. It tells `asks` the set its
+    /// current phase asks, for the operations that wait for it.
     #[allow(clippy::too_many_arguments)]
     async fn drive_growth(
         &self,
@@ -154,7 +178,7 @@ impl Replicas {
         config: register::Config,
         epoch: u64,
         to: Vec<WorkerId>,
-        stage: &watch::Sender<Stage>,
+        (stage, asks): (&watch::Sender<Stage>, &watch::Sender<Vec<WorkerId>>),
         told: &Mutex<Option<Vec<WorkerId>>>,
     ) -> Option<Grew> {
         let set = config.replicas().to_vec();
@@ -174,7 +198,14 @@ impl Replicas {
             }
             // The set the current phase must hear: the old one, and the new
             // one once the growth is decided and installs.
-            let asked = op.config().replicas().to_vec();
+            asks.send_if_modified(|asked| {
+                let now = op.config().replicas();
+                let changed = asked.as_slice() != now;
+                if changed {
+                    *asked = now.to_vec();
+                }
+                changed
+            });
             let out = tokio::select! {
                 biased;
                 reply = replies.recv() => {
@@ -196,9 +227,6 @@ impl Replicas {
                         }
                     }
                     out
-                }
-                failure = self.out_of_reach(mesh, &k.0, &asked) => {
-                    break Some(Grew::Unanswered(failure));
                 }
             };
             let now = match op.is_held_up() {
@@ -237,7 +265,4 @@ enum Grew {
     Ended(Outcome<Vec<u8>>),
     /// It changed nothing, and one to this set takes its place.
     Replaced(Vec<WorkerId>),
-    /// The view holds fewer than a majority of its old set, as this
-    /// failure says.
-    Unanswered(Failure),
 }
