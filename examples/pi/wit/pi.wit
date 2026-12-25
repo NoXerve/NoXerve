@@ -1,0 +1,23 @@
+// Written by #[noxerve::service] from the service's impl. Change the
+// code, not this file; `NOXERVE_WIT=write cargo build` writes it again.
+package example:pi@0.1.0;
+
+/// Hello, world: π by Monte Carlo.
+interface pi {
+    use noxerve:platform/types@0.1.0.{error};
+
+    /// Law: read-only.
+    ///
+    /// How many of a chunk's points fall inside the quarter circle.
+    hits: func(chunk: u64) -> u64;
+
+    /// Law: read-only.
+    ///
+    /// Hello, world, with π estimated from `chunks` chunks.
+    hello: func(chunks: u64) -> result<string, error>;
+}
+
+world service {
+    include noxerve:platform/service-worker@0.1.0;
+    export pi;
+}

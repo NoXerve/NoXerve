@@ -32,6 +32,31 @@ pub const USER_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "hold", 
 /// granted it kernel mode.
 pub const KERNEL_IMPORTS: [&str; 2] = ["dynamic", "manage"];
 
+/// The custom section in which a service's code declares the laws of its
+/// functions, as lines of a `[laws]` table. The SDK's
+/// `#[noxerve::service]` writes it; packing reads it into the package's
+/// manifest.
+pub const LAWS_SECTION: &str = "noxerve:laws";
+
+/// The `[laws]` lines the component's code declares, from every
+/// [`LAWS_SECTION`] custom section of its core modules, in order. `None`
+/// when its code declares no law.
+pub fn declared_laws(wasm: &[u8]) -> Result<Option<String>, Error> {
+    let mut laws: Option<String> = None;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(|e| Error::Component(e.to_string()))?;
+        if let wasmparser::Payload::CustomSection(section) = payload
+            && section.name() == LAWS_SECTION
+        {
+            let text = std::str::from_utf8(section.data()).map_err(|_| {
+                Error::Component(format!("the {LAWS_SECTION} custom section is not UTF-8"))
+            })?;
+            laws.get_or_insert_with(String::new).push_str(text);
+        }
+    }
+    Ok(laws)
+}
+
 /// The interface's name inside `noxerve:platform`, without the version:
 /// `noxerve:platform/dynamic@0.1.0` gives `dynamic`. `None` outside the
 /// platform.

@@ -9,8 +9,7 @@ use std::io::{Read, Write};
 use exports::example::files::files::Guest;
 use noxerve::Error;
 
-noxerve::service!(Files);
-
+#[noxerve::service]
 struct Files;
 
 impl noxerve::Service for Files {

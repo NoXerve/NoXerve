@@ -1,0 +1,26 @@
+error[E0277]: a `read-only` function changes nothing: this writes, or calls a function that may write, and needs an `idempotent` or `once` function
+  --> tests/ui/write_in_read_only.rs:10:14
+   |
+10 |         self.remember(&name);
+   |              ^^^^^^^^ needs an `idempotent` or `once` function
+   |
+   = help: the trait `MayMerge` is not implemented for `ReadOnly`
+   = note: a function's law is its grade: declare it `#[idempotent]` if a second copy of it changes nothing more than the first, or `#[once]`
+help: the following other types implement trait `MayMerge`
+  --> src/law.rs
+   |
+   | impl MayMerge for Idempotent {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Idempotent`
+   | impl MayMerge for Keyed {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^ `Keyed`
+   | impl MayMerge for Once {}
+   | ^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Once`
+note: required by a bound in `Greeter::<'call, G>::remember`
+  --> tests/ui/write_in_read_only.rs:15:7
+   |
+ 6 | #[noxerve::service]
+...
+15 |     #[idempotent]
+   |       ^^^^^^^^^^ required by this bound in `Greeter::<'call, G>::remember`
+16 |     fn remember(&self, name: &str) {
+   |

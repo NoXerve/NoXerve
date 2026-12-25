@@ -1,0 +1,12 @@
+# The service of the cases in this directory that read one: the attribute
+# finds this file, the nearest manifest.toml above the case, and reads the
+# WIT in wit/.
+[service]
+id = "org.noxerve.test.ui"
+name = "UI cases"
+version = "0.1.0"
+world = "example:ui/service@0.1.0"
+
+[interfaces]
+exports = ["example:ui/greet@0.1.0"]
+imports = []

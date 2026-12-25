@@ -339,10 +339,22 @@ async fn a_component_cannot_call_its_own_worker() {
             .await
             .unwrap_err();
         assert!(
-            err.starts_with("Error::Invalid(") && err.contains("its own functions directly"),
+            err.starts_with(&format!("Error::Invalid(\"{NO_OTHER_WORKER}")),
             "{to:?}: {err}"
         );
     }
+}
+
+/// The SDK knows the host's refusal of a call with no other worker by
+/// the same words: a change to one is a change to both.
+#[test]
+fn the_sdk_reads_the_refusal_of_a_call_with_no_other_worker_as_the_host_writes_it() {
+    let sdk = include_str!("../../../noxerve-sdk/src/calls.rs");
+    let constant = format!("const NO_OTHER_WORKER: &str = \"{NO_OTHER_WORKER}\";");
+    assert!(
+        sdk.contains(&constant),
+        "the SDK's calls.rs has no `{constant}`"
+    );
 }
 
 #[test]

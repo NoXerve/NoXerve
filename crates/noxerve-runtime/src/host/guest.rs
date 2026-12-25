@@ -10,7 +10,7 @@ use wasmtime::component::Resource;
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
 use super::bindings::noxerve::platform::{group, log, peer, state, types};
-use super::{OWN_CALLABLE, StoreRef, WitError, WitPayload, WorkerState};
+use super::{NO_OTHER_WORKER, OWN_CALLABLE, StoreRef, WitError, WitPayload, WorkerState};
 use crate::callables::{CallableRef, Handle, Route};
 use crate::machines::calls::TRIES;
 use crate::mesh::{Answer, CALL_DEADLINE};
@@ -221,7 +221,7 @@ impl WorkerState {
         let others = self.mesh.view().members().len().saturating_sub(1);
         if others == 0 {
             return Ok(Err(WitError::Invalid(format!(
-                "`{function}` has no other worker to run on; this worker calls its own functions directly"
+                "{NO_OTHER_WORKER} `{function}` has no other worker to run on; this worker calls its own functions directly"
             ))));
         }
         let first = key.as_ref().map_or(again, |&(_, attempt)| attempt);
