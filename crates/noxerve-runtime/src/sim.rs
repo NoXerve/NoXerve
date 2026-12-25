@@ -154,6 +154,9 @@ struct State {
     delay: Duration,
     /// The files that are locked, by machine and path.
     locks: BTreeSet<(u64, PathBuf)>,
+    /// Whether a link opened across a cut is refused at once, as by a
+    /// proxy in front of the worker, rather than left unanswered.
+    refuse_cut: bool,
     /// The homes whose worker was shut down.
     silent: BTreeSet<u64>,
     /// What those did since.
@@ -244,6 +247,7 @@ impl World {
                 disk: Duration::from_millis(5),
                 delay: Duration::from_millis(10),
                 locks: BTreeSet::new(),
+                refuse_cut: false,
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
                 rootless: Vec::new(),
@@ -602,6 +606,9 @@ impl Link for Home {
                         let (home, peer, accepted) = (l.home, l.peer, l.accepted.clone());
                         s.heard(home, "took a link");
                         let machine = s.machines[&home];
+                        if s.refuse_cut && s.is_cut((self.machine, machine)) {
+                            return Err(LinkError::Handshake("the link was cut".into()));
+                        }
                         (!s.is_cut((self.machine, machine))).then(|| {
                             let (out, into) = (s.id(), s.id());
                             let last = s.now;

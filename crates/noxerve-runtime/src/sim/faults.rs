@@ -114,6 +114,19 @@ impl World {
         });
     }
 
+    /// From now on a link opened across a cut is refused at once, as a
+    /// proxy in front of each worker refuses it, rather than left
+    /// unanswered until the driver gives up.
+    pub(crate) fn refuse_across_cuts(&self) {
+        self.lock().refuse_cut = true;
+    }
+
+    /// Breaks every link, as when the network drops them all at once: the
+    /// workers open them again.
+    pub(crate) fn sever(&self) {
+        self.break_pipes(|_| true);
+    }
+
     /// Machines `a` and `b` reach each other again.
     pub(crate) fn heal(&self, a: u64, b: u64) {
         let mut s = self.lock();
