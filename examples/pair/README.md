@@ -1,11 +1,11 @@
 # Two workers that pair
 
-A worker written in Rust: its functions are closures registered with the runtime library. Start one, then a second that joins through it. Both must present the same secret; the admission callback refuses any other. When they meet, each calls the other, borrows a counter callable from it and invokes it twice, writes a shared map, and sets a shared register. Typing `quit` (or closing stdin) makes a worker leave the group.
+Two workers on NoXerve's Rust code as it is built today: their functions are closures registered with `noxerve-runtime` directly. This tests the protocol's mechanisms; it is not a way to write a service, which is a WebAssembly component that links NoXerve, and the example is to become one ([roadmap](../../docs/roadmap.md#the-move-to-the-webassembly-library)). Start one, then a second that joins through it. Both must prove they hold the same secret, which never crosses the link; the admission callback refuses any other. When they meet, each calls the other, borrows a counter callable from it and invokes it twice, writes a shared map, and sets a shared register. Typing `quit` (or closing stdin) makes a worker leave the group.
 
 ```sh
-cargo run -p noxerve-example-pair -- --name ada --secret s3cret --listen quic://127.0.0.1:43100
-cargo run -p noxerve-example-pair -- --name bob --secret s3cret --listen quic://127.0.0.1:43101 --join quic://127.0.0.1:43100
-cargo run -p noxerve-example-pair -- --name eve --secret guess --join quic://127.0.0.1:43100
+cargo run -p noxerve-example-pair -- --name ada --secret 'open sesame, the shared secret' --listen quic://127.0.0.1:43100
+cargo run -p noxerve-example-pair -- --name bob --secret 'open sesame, the shared secret' --listen quic://127.0.0.1:43101 --join quic://127.0.0.1:43100
+cargo run -p noxerve-example-pair -- --name eve --secret 'a wrong guess of the secret' --join quic://127.0.0.1:43100
 ```
 
 ```console

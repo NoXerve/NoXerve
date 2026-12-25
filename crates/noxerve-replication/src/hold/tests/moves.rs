@@ -19,9 +19,7 @@ impl Moves {
     pub(super) fn new(all: &[WorkerId], set: &[WorkerId], cands: &[WorkerId]) -> Self {
         let config = HoldConfig::new(set.iter().copied())
             .unwrap()
-            .with_scheme(scheme())
-            .with_confirm(3, 30)
-            .unwrap();
+            .with_scheme(scheme());
         Self {
             instance: Instance::default(),
             voters: all
@@ -47,7 +45,7 @@ impl Moves {
             let (from, o) = queue.remove(0);
             let (by, next) = match o {
                 Output::Request(v, req) => {
-                    let Some(c) = self.cands.get_mut(&from) else {
+                    let Some(c) = self.cands.get(&from) else {
                         continue;
                     };
                     let (voter, set) = self.voters.get_mut(&v).unwrap();
@@ -63,11 +61,17 @@ impl Moves {
                         scheme(),
                     );
                     let reply = voter.handle_proven(from, &req, proven);
-                    if let HoldReply::Granted { token, holder, .. } = reply {
-                        let first = *self.signed.entry((v, token)).or_insert(holder);
-                        assert_eq!(first, holder, "voter {v} signed {token:?} twice");
-                    }
+                    self.check_signed(v, &reply);
+                    let due = self.due(v);
+                    queue.extend(due);
+                    let c = self.cands.get_mut(&from).unwrap();
                     (from, c.handle(v, sign(v, from, reply)))
+                }
+                Output::Withdraw(v, round) => {
+                    self.voters.get_mut(&v).unwrap().0.withdraw(from, round);
+                    let due = self.due(v);
+                    queue.extend(due);
+                    continue;
                 }
                 Output::Peer(to, msg) => match self.cands.get_mut(&to) {
                     Some(c) => (to, c.handle_peer(from, msg)),
@@ -82,12 +86,46 @@ impl Moves {
         }
     }
 
+    /// A voter signs at most one vote in an epoch.
+    fn check_signed(&mut self, v: WorkerId, reply: &HoldReply) {
+        if let HoldReply::Granted { token, holder, .. } = *reply {
+            let first = *self.signed.entry((v, token)).or_insert(holder);
+            assert_eq!(first, holder, "voter {v} signed {token:?} twice");
+        }
+    }
+
+    /// The answers that voter `v` owes waiting candidates now, as they
+    /// take them, each with the candidate that takes it.
+    fn due(&mut self, v: WorkerId) -> Vec<(WorkerId, Output)> {
+        let mut out = Vec::new();
+        while let Some((to, reply)) = self.voters.get_mut(&v).unwrap().0.due() {
+            self.check_signed(v, &reply);
+            let set = &self.voters[&v].1;
+            if let Some(c) = self.cands.get_mut(&to)
+                && *set == c.config().voters()
+            {
+                let next = c.handle(v, sign(v, to, reply));
+                out.extend(next.into_iter().map(|o| (to, o)));
+            }
+        }
+        out
+    }
+
+    /// Membership's heartbeat at `id`, after which it asks if it wants the
+    /// hold.
+    pub(super) fn tick(&mut self, id: WorkerId) {
+        let c = self.cands.get_mut(&id).unwrap();
+        let mut out = c.heartbeat();
+        out.extend(c.resume());
+        self.run(id, out);
+    }
+
+    /// `n` heartbeats of every candidate.
     pub(super) fn rounds(&mut self, n: usize) {
         for _ in 0..n {
             let ids: Vec<_> = self.cands.keys().copied().collect();
             for id in ids {
-                let out = self.cands.get_mut(&id).unwrap().tick();
-                self.run(id, out);
+                self.tick(id);
             }
         }
     }
@@ -504,8 +542,7 @@ fn a_contender_gets_past_every_open_tenure_that_nobody_holds() {
         });
     }
     for _ in 0..200 {
-        let out = w.cands.get_mut(&4).unwrap().tick();
-        w.run(4, out);
+        w.tick(4);
     }
     assert!(w.cands[&4].holding().is_some(), "{:?}", w.events);
 }

@@ -9,10 +9,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use noxerve_runtime::client::{Client, ClientError, Connect};
-use noxerve_runtime::{RefusedReason, Value};
+use noxerve_runtime::{RefusedReason, SharedSecret, Value};
 
 const PAIR: &str = env!("CARGO_BIN_EXE_pair");
-const SECRET: &str = "s3cret";
+const SECRET: &str = "open sesame, the shared secret";
 
 /// A running `pair`, killed if the test fails first.
 struct Running {
@@ -99,7 +99,7 @@ async fn client(addr: &str) -> Client {
     Client::connect(
         addr,
         &Connect {
-            credential: SECRET.as_bytes().to_vec(),
+            secret: Some(SharedSecret::new(SECRET).unwrap()),
             ..Connect::default()
         },
     )
@@ -121,7 +121,14 @@ async fn two_processes_pair() {
 
     // A wrong secret: the worker refuses, and the process exits with why.
     let eve = Command::new(PAIR)
-        .args(["--name", "eve", "--secret", "guess", "--join", &ada.addr])
+        .args([
+            "--name",
+            "eve",
+            "--secret",
+            "a wrong guess of the secret",
+            "--join",
+            &ada.addr,
+        ])
         .stdin(Stdio::null())
         .output()
         .unwrap();

@@ -7,6 +7,8 @@ be called from several threads at once.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import queue
 import threading
@@ -18,6 +20,7 @@ from .datatype import Index, Raw
 from .errors import (
     CallFailed,
     ConnectionClosed,
+    GivesWay,
     HoldRefused,
     HoldTimeout,
     NotHeld,
@@ -29,11 +32,83 @@ from .keys import PeerKey, worker_id
 from .link import UnixLink
 
 #: The envelope version this library speaks (section 9.1).
-VERSION = 8
+VERSION = 11
+#: The label a link exports the proof of a shared secret under (section 9.7).
+PROOF_LABEL = b"EXPORTER-noxerve hello proof"
+#: The labels of the two sides of a link in a proof: the side that opened
+#: it, as a client does, and the side that accepted it.
+DIAL = b"dial"
+ACCEPT = b"accept"
+#: The fewest bytes a shared secret has.
+MIN_SECRET = 16
 #: How long a call waits for its result by default, in seconds.
 CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.
 _CREDENTIAL_NUMBER = 1
+
+
+def proof(secret: bytes, exporter: bytes, side: bytes, prover: bytes) -> bytes:
+    """The proof that the peer `prover`, on `side` (:data:`DIAL` or
+    :data:`ACCEPT`) of a link that exports `exporter` under
+    :data:`PROOF_LABEL`, holds `secret` (section 9.7)."""
+    return hmac.new(secret, exporter + side + prover, hashlib.sha256).digest()
+
+
+def _shared_secret(secret: bytes | None) -> bytes | None:
+    if secret is None:
+        return None
+    secret = bytes(secret)
+    if len(secret) < MIN_SECRET:
+        raise ValueError(f"a shared secret has at least {MIN_SECRET} bytes, drawn at random")
+    return secret
+
+
+def _varint(data: bytes, pos: int) -> tuple[int, int] | None:
+    value, shift = 0, 0
+    while pos < len(data) and shift < 64:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+    return None
+
+
+def _is_credential(data: bytes) -> bool:
+    """Whether `data` has the form of an admission credential (section 14):
+    a Biscuit token, whose top-level fields are an optional root key id
+    (1), the authority block (2), more blocks (3) and the proof (4). Only
+    the form: the worker checks the rest."""
+    pos, numbers = 0, []
+    while pos < len(data):
+        tag = _varint(data, pos)
+        if tag is None:
+            return False
+        (key, pos), number = tag, tag[0] >> 3
+        if (number, key & 7) == (1, 0):
+            read = _varint(data, pos)
+        elif number in (2, 3, 4) and key & 7 == 2:
+            read = _varint(data, pos)
+            if read is not None:
+                read = (0, read[1] + read[0])
+        else:
+            return False
+        if read is None or read[1] > len(data):
+            return False
+        pos = read[1]
+        numbers.append(number)
+    return numbers.count(1) <= 1 and numbers.count(2) == 1 and numbers.count(4) == 1
+
+
+def _admission_credential(credential: bytes) -> bytes:
+    credential = bytes(credential)
+    if credential and not _is_credential(credential):
+        raise ValueError(
+            "the credential is no admission credential: a shared secret goes in `secret`, "
+            "and never in a hello"
+        )
+    return credential
 
 
 @dataclass(frozen=True)
@@ -51,7 +126,10 @@ class Callable:
 @dataclass(frozen=True)
 class Refusal:
     """Why the voters refused to grant a hold (section 7.5): ``recovering``,
-    ``behind``, ``held``, ``stale`` or ``superseded``."""
+    ``behind`` (with ``version``), ``held`` (with ``holder``), ``stale``,
+    ``superseded``, ``no-path``, ``named`` (with ``holder``, the better-ranked
+    worker the voter waits for) or ``dead`` (the voter takes the lifetime
+    that asked for over)."""
 
     kind: str
     holder: int | None = None
@@ -60,6 +138,8 @@ class Refusal:
     def __str__(self) -> str:
         if self.kind == "held":
             return f"held by worker {self.holder}"
+        if self.kind == "named":
+            return f"worker {self.holder} is named"
         if self.kind == "behind":
             return f"behind version {self.version}"
         return self.kind
@@ -127,8 +207,12 @@ class Client:
         credential: bytes = b"",
         detail: dict | None = None,
         call_credential: bytes | None = None,
+        secret: bytes | None = None,
+        key: PeerKey | None = None,
     ):
         self._link = link
+        self._secret = _shared_secret(secret)
+        credential = _admission_credential(credential)
         self._lock = threading.Lock()
         # Held while a call frame is numbered and sent, so that the worker
         # reads a credential's bytes before any call that names its number.
@@ -147,6 +231,10 @@ class Client:
         hello: dict[str, Any] = {"version": VERSION}
         if credential:
             hello["credential"] = bytes(credential)
+        if self._secret is not None:
+            if key is None:
+                raise ValueError("proving a shared secret needs the client's peer key")
+            hello["proof"] = proof(self._secret, link.export(PROOF_LABEL), DIAL, key.peer_id)
         if detail:
             hello["detail"] = {str(k): str(v) for k, v in detail.items()}
         self._send({"hello": hello})
@@ -164,26 +252,40 @@ class Client:
         credential: bytes = b"",
         detail: dict | None = None,
         call_credential: bytes | None = None,
+        secret: bytes | None = None,
         timeout: float = 10.0,
     ) -> Client:
         """Connects to the worker listening on the Unix socket `path`.
 
         The client proves `key` (or the key in `key_file`, created there if
         missing; without either, a new key). With `peer`, the worker must
-        prove that peer ID. `credential` and `detail` go in the hello, for
-        the worker's admission decision; the worker also learns this
-        process's user, group and process id from the kernel.
+        prove that peer ID. `credential` (an admission credential, section
+        14.8) and `detail` go in the hello, for the worker's admission
+        decision; the worker also learns this process's user, group and
+        process id from the kernel. With `secret`, the secret the worker's
+        group shares, the hello carries a proof that this client holds it,
+        good on this connection only, and the worker must prove it in turn:
+        the secret itself is never sent.
         `call_credential` is the caller credential that calls present, as
         with :meth:`present`.
 
         Raises :class:`~noxerve.errors.Refused` if the worker does not admit
         this client.
         """
+        # Nothing goes out with a credential or secret that cannot be used.
+        _admission_credential(credential)
+        _shared_secret(secret)
         if key is None:
             key = PeerKey.load_or_create(key_file) if key_file is not None else PeerKey.generate()
         link = UnixLink.connect(path, key, peer, timeout)
-        client = cls(link, credential, detail, call_credential)
         try:
+            client = cls(link, credential, detail, call_credential, secret, key)
+        except BaseException:
+            link.close()
+            raise
+        try:
+            if client._secret is not None:
+                client._proven(timeout)
             # The worker answers only once it has admitted the hello.
             client.functions(deadline=timeout)
         except BaseException:
@@ -236,12 +338,32 @@ class Client:
     def _send(self, frame: dict) -> None:
         if self._error is not None:
             raise self._error
-        self._link.send(datatype.dumps(frame))
+        try:
+            self._link.send(datatype.dumps(frame))
+        except ConnectionClosed:
+            # A worker that refuses this client closes the connection only
+            # once this end has the refusal (protocol.md, section 9.7): the
+            # reader reads what is left, and a refusal there is the answer.
+            self._reader.join()
+            if isinstance(self._error, Refused):
+                raise self._error from None
+            raise
 
     def _new_id(self) -> int:
         with self._lock:
             self._next += 1
             return self._next
+
+    def _proven(self, timeout: float) -> None:
+        """Waits for the worker's hello, which comes once it has admitted
+        this client, and checks that the worker proved the shared secret."""
+        if not self._hello_seen.wait(timeout):
+            raise ProtocolError("the worker did not say hello")
+        if self._hello is None:
+            raise self._error or ConnectionClosed("the worker closed the connection")
+        expected = proof(self._secret, self._link.export(PROOF_LABEL), ACCEPT, self._link.peer_id)
+        if not hmac.compare_digest(expected, bytes(self._hello.get("proof", b""))):
+            raise ProtocolError("the worker did not prove that it holds the shared secret")
 
     def _read(self) -> None:
         error: Exception = ConnectionClosed("the worker closed the connection")
@@ -491,8 +613,9 @@ class Client:
         Returns a :class:`Hold`, which releases the hold when it is used as
         a context manager and the block ends. Raises
         :class:`~noxerve.errors.HoldRefused` if the voters refused the one
-        attempt, and :class:`~noxerve.errors.NotHeld` if the hold was not
-        granted.
+        attempt, :class:`~noxerve.errors.GivesWay` if they grant only a
+        worker ranked before this client's, which wants the hold, and
+        :class:`~noxerve.errors.NotHeld` if the hold was not granted.
         """
         if wait == 0:
             _, answer = self._hold_op(name, "try")
@@ -508,6 +631,8 @@ class Client:
                 raise HoldTimeout(f"the hold {name} was not granted within {wait} s") from e
         if isinstance(answer, dict) and "refused" in answer:
             raise HoldRefused(_refusal(answer["refused"]))
+        if answer == "gives-way":
+            raise GivesWay(f"a worker ranked before this one wants the hold {name}")
         if not (isinstance(answer, dict) and "held" in answer):
             raise NotHeld(f"the hold {name} was not granted: {answer!r}")
         held = answer["held"]
@@ -630,8 +755,7 @@ class Hold:
     def held(self, refresh: bool = True) -> bool:
         """Whether this client still has the hold, as the worker says.
 
-        With `refresh`, asks the worker, which counts as a sign of life;
-        without, answers from what the worker last said. Check it before
+        With `refresh`, asks the worker; without, answers from what the worker last said. Check it before
         every action, and send :attr:`token` with the action.
         """
         if not refresh:
@@ -656,14 +780,16 @@ class Hold:
         _, answer = self._client._hold_op(self.name, "release")
         return answer == "done"
 
-    def handover(self, worker: int) -> None:
-        """Stops acting and hands the hold over to worker `worker` of the same
-        service, which takes it at once, for the client waiting there if any.
+    def handover(self) -> None:
+        """Stops acting and hands the hold over to the worker the runtime
+        library places next for it, which takes it at once, for the client
+        waiting there if any; with no other worker known, releases it. The
+        client does not choose the worker.
         Raises :class:`~noxerve.errors.NotHeld` if this client no longer held it."""
         if self._ended:
             raise NotHeld(f"this client no longer holds {self.name}")
         self._ended = True
-        _, answer = self._client._hold_op(self.name, {"handover": {"to": int(worker)}})
+        _, answer = self._client._hold_op(self.name, "handover")
         if answer != "done":
             raise NotHeld(f"this client no longer held {self.name}")
 

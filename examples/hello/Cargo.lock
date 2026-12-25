@@ -161,10 +161,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-layout"
+version = "0.1.0-dev"
+
+[[package]]
 name = "noxerve-sdk"
 version = "0.1.0-dev"
 dependencies = [
  "noxerve-datatype",
+ "noxerve-layout",
  "noxerve-sdk-macros",
  "wit-bindgen",
 ]
@@ -173,6 +178,10 @@ dependencies = [
 name = "noxerve-sdk-macros"
 version = "0.1.0-dev"
 dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
  "toml",
  "wit-parser",
 ]

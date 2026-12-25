@@ -20,9 +20,9 @@ use crate::{Error, Payload};
 ///
 /// ```ignore
 /// let parts = noxerve::scope(Duration::from_millis(300), |s| {
-///     for &worker in &shards {
+///     for shard in &shards {
 ///         if let Ok(args) = Payload::encode(&query) {
-///             s.call(functions::index::SEARCH.call(worker, args));
+///             s.call(functions::index::SEARCH.call_key(shard, args));
 ///         }
 ///     }
 /// });
@@ -128,9 +128,9 @@ mod tests {
             send: &send,
             invariant: PhantomData,
         };
-        let joined = group.call(GET.call(1, text("a")).within(Duration::from_secs(60)));
-        group.call(GET.call(2, text("b")));
-        group.call(CHARGE.call(3, text("c")));
+        let joined = group.call(GET.call_key("a", text("a")).within(Duration::from_secs(60)));
+        group.call(GET.call_key("b", text("b")));
+        group.call(CHARGE.call_key("c", text("c")));
         assert_eq!(
             joined.join().unwrap().decode().unwrap(),
             Value::Text("notes.get".into())

@@ -285,8 +285,8 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
             .map(|r| p(r.at - since))
             .next()
     };
-    let suspected = first(|e, v| matches!(e, Event::Suspected(s) if *s == v));
-    let died = first(|e, v| matches!(e, Event::Died(s) if *s == v));
+    let suspected = first(|e, v| matches!(e, Event::Suspected(s, _) if *s == v));
+    let died = first(|e, v| matches!(e, Event::Died(s, _) if *s == v));
     let healthy_done = healthy_done.map(p);
     let all = done.map(|t| f64::from(t) / 10.0);
     let missing = f64::from(DETECT_LIMIT + 1);

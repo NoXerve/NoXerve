@@ -34,9 +34,19 @@ async fn pair(
 }
 
 async fn frames_both_ways(a: &dyn Link, a_id: PeerId, b: &dyn Link, b_id: PeerId, addr: &LinkAddr) {
-    let (_listener, a_end, b_end) = pair(a, b, addr, Some(a_id)).await;
+    let (listener, a_end, b_end) = pair(a, b, addr, Some(a_id)).await;
     assert_eq!(a_end.peer_id(), b_id);
     assert_eq!(b_end.peer_id(), a_id);
+
+    // Both ends export the same bytes for a label, other bytes for another
+    // label, and another connection between the same two exports others.
+    let exported = a_end.export(b"label").unwrap();
+    assert_eq!(b_end.export(b"label").unwrap(), exported);
+    assert_ne!(a_end.export(b"other").unwrap(), exported);
+    let target = listener.local_addr();
+    let (again, _) =
+        within(async { tokio::join!(b.connect(&target, Some(a_id)), listener.accept()) }).await;
+    assert_ne!(again.unwrap().export(b"label").unwrap(), exported);
 
     within(async {
         b_end.send(Bytes::from_static(b"ping")).await.unwrap();
@@ -121,6 +131,32 @@ async fn oversized_frames(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
     .await;
 }
 
+/// A peer that takes no frame fills the link until a send waits for room.
+/// `abort` ends that send with an error, and the peer's `recv` ends once it
+/// has read what arrived: nothing waits for the peer.
+async fn abort_cuts_a_waiting_send(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
+    let (_listener, a_end, b_end) = pair(a, b, addr, None).await;
+    let b_end: Arc<dyn Connection> = Arc::from(b_end);
+    let sender = b_end.clone();
+    // More than any socket buffer, ring or flow-control window holds.
+    let sending = tokio::spawn(async move {
+        let frame = Bytes::from(vec![5u8; 512 * 1024]);
+        for _ in 0..64 {
+            sender.send(frame.clone()).await?;
+        }
+        Ok::<(), LinkError>(())
+    });
+    // Let the sends fill what they can; the test holds whenever it aborts.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    b_end.abort();
+    let sent = within(sending).await.unwrap();
+    assert!(
+        sent.is_err(),
+        "every send went out to a peer that took none"
+    );
+    within(async { while let Ok(Some(_)) = a_end.recv().await {} }).await;
+}
+
 mod quic {
     use super::*;
     use noxerve_net::QuicLink;
@@ -135,6 +171,34 @@ mod quic {
         let a = QuicLink::new(&ka).unwrap();
         let b = QuicLink::new(&kb).unwrap();
         super::frames_both_ways(&a, ka.peer_id(), &b, kb.peer_id(), &loopback()).await;
+    }
+
+    #[tokio::test]
+    async fn abort_cuts_a_waiting_send() {
+        let a = QuicLink::new(&key()).unwrap();
+        let b = QuicLink::new(&key()).unwrap();
+        super::abort_cuts_a_waiting_send(&a, &b, &loopback()).await;
+    }
+
+    /// A peer whose program reads nothing still acknowledges what fit in
+    /// the credit it gave: `close` returns, and the peer then reads every
+    /// frame and the end.
+    #[tokio::test]
+    async fn close_returns_while_the_peer_reads_nothing() {
+        let a = QuicLink::new(&key()).unwrap();
+        let b = QuicLink::new(&key()).unwrap();
+        let (_listener, a_end, b_end) = pair(&a, &b, &loopback(), None).await;
+        for i in 0..32u8 {
+            within(b_end.send(Bytes::from(vec![i; 1024])))
+                .await
+                .unwrap();
+        }
+        within(b_end.close()).await;
+        for i in 0..32u8 {
+            let frame = within(a_end.recv()).await.unwrap().unwrap();
+            assert_eq!(frame, vec![i; 1024]);
+        }
+        assert!(within(a_end.recv()).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -252,6 +316,13 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn abort_cuts_a_waiting_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (UnixLink::new(key()), UnixLink::new(key()));
+        super::abort_cuts_a_waiting_send(&a, &b, &socket(&dir)).await;
+    }
+
+    #[tokio::test]
     async fn wrong_expected_peer_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let (ka, kb) = (key(), key());
@@ -292,6 +363,19 @@ mod unix {
         drop(listener);
         assert!(!dir.path().join("a.sock").exists());
     }
+
+    /// Only this account can connect: the socket file has mode `0600`,
+    /// whatever the umask let through.
+    #[tokio::test]
+    async fn only_this_account_can_connect() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let listener = UnixLink::new(key()).listen(&socket(&dir)).await.unwrap();
+        let meta = std::fs::symlink_metadata(dir.path().join("a.sock")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        drop(listener);
+    }
 }
 
 #[cfg(unix)]
@@ -315,6 +399,13 @@ mod shm {
         let a = ShmLink::new(ka);
         let b = ShmLink::new(kb);
         super::frames_both_ways(&a, a_id, &b, b_id, &socket(&dir)).await;
+    }
+
+    #[tokio::test]
+    async fn abort_cuts_a_waiting_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (ShmLink::new(key()), ShmLink::new(key()));
+        super::abort_cuts_a_waiting_send(&a, &b, &socket(&dir)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

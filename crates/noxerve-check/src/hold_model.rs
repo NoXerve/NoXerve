@@ -15,11 +15,27 @@
 //!   ([`HoldModel::forge`]).
 //! - **Rounds.** The model advances in rounds. In each round, the messages
 //!   in flight are handled one at a time in a fixed order, then every
-//!   candidate takes one round ([`HoldCandidate::tick`]), in order. No
-//!   member sees the model's round count; a candidate counts only its own.
+//!   candidate takes membership's heartbeat ([`HoldCandidate::heartbeat`])
+//!   and is told to go on ([`HoldCandidate::resume`]), in order. No member
+//!   sees the model's round count, and none counts rounds.
+//! - **Waits.** A voter keeps a pre-vote it refused because another holds,
+//!   and answers it later ([`HoldVoter::due`]) after anything that changed
+//!   it: a request, a withdrawal, a verdict, a closed link. Those answers
+//!   travel as any other.
 //! - **Network.** Each message, when its turn comes, is delivered, or
 //!   postponed to a later round, or lost, or delivered with a copy left in
-//!   flight. Postponing delays and so reorders messages.
+//!   flight. Postponing delays and so reorders messages. A message lost
+//!   closes its link, and both ends hear of it; so does a crash.
+//! - **Peer links.** A message between candidates rides one link per
+//!   pair, as a direct link of the runtime does: in order, once, or lost.
+//!   It is never postponed past a later one of its link, nor copied, and a
+//!   second message like one in flight rides behind it. There is one way
+//!   per pair: no reordering between a direct link and a relay, which the
+//!   waits model covers with its ways. A `back` lost is a claim not made,
+//!   and its sender hears so ([`HoldCandidate::back_lost`]). A crash loses
+//!   every peer message in flight to or from the member that crashed, as
+//!   its peer links close with it; its requests, replies and withdrawals in
+//!   flight stay, and may come late.
 //! - **Pace.** A candidate's round stalls: it skips it, so that candidates
 //!   run at different paces, and messages take any number of a member's
 //!   rounds to arrive.
@@ -27,6 +43,30 @@
 //!   every message it gets from it, as from the link's handshake. Wrong
 //!   verdicts are faults: a voter told that a live holder of record is dead
 //!   (an accusation), and a holder told that it is suspected.
+//! - **Views that disagree.** With [`HoldModel::split`], the first two
+//!   candidates start with a view that ranks them in the order opposite to
+//!   the voters' (they agree with each other, and no ties are explored),
+//!   until
+//!   membership's view change (the `View` action), which comes before
+//!   calm: each takes its true rank, and tells the members named in its
+//!   attempt that now rank after it, as the runtime does
+//!   ([`HoldCandidate::tell_rank`]). The voters' order never changes.
+//! - **Changes of wish.** With [`HoldModel::wishes`], a member that does
+//!   not hold may give the hold up before calm, and want it again, that
+//!   many times in all: giving up, it abandons what it asks for
+//!   ([`HoldCandidate::abandon`]), as the runtime does; wanting again, it
+//!   resumes ([`HoldCandidate::resume`]). Otherwise every member wants the
+//!   hold throughout. Once calm, a candidate holds if one that wants the
+//!   hold is not behind the newest state version written: one behind waits
+//!   for its state to catch up, which the hold does not bring.
+//! - **Allowance.** With [`HoldModel::allowance`], the messages handled
+//!   in each round are counted against the allowance of protocol section
+//!   7.5 (attempts per event): `(1 + e) × c × a` with `e` the events of the
+//!   round, `c` the candidates and `a` the messages of one attempt
+//!   ([`per_attempt`]). Each action but a delivery is an event: a
+//!   candidate's round, a fault, a change of wish or view, a handover, a
+//!   write; calm is one more for each candidate and voter that it brings
+//!   back in reach.
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
@@ -83,11 +123,13 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
-    Holder, Instance, Output, PeerMessage, Proof, RecoveryAnswer, SignedReply, SinkFence,
-    StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, next_token, recovering,
+    Holder, Instance, Output, PeerMessage, Proof, RecoveryAnswer, RoundId, SignedReply, SinkFence,
+    StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, Wish, next_token,
+    recovering,
 };
 use stateright::{Fairness, Model, Property};
 
+use crate::waits_model::per_attempt;
 use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
 
 /// The process that forges a certificate, outside the hold.
@@ -109,6 +151,9 @@ pub enum Msg {
     /// From a voter to a candidate, signed, with the voter's incarnation
     /// and the recoveries it recorded.
     Reply(SignedReply, u64, Vec<(WorkerId, u64)>),
+    /// From a candidate to a voter: its pre-votes of this round and older
+    /// ones wait no more.
+    Withdraw(RoundId),
     /// From a voter that recovers to another.
     Recover,
     /// The answer to it.
@@ -131,9 +176,11 @@ pub struct Envelope {
 }
 
 /// The messages in flight: a set in one fixed order (by a hash that is the
-/// same in every run), each marked if postponed to the next round.
+/// same in every run), each marked if postponed to the next round. A peer
+/// message also has its place on its link, from the oldest: only the
+/// oldest of a link is handled next, as a link delivers in order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Net(Vec<(u64, Envelope, bool)>);
+pub(crate) struct Net(Vec<(u64, Envelope, bool, u8)>);
 
 impl Net {
     fn key(e: &Envelope) -> u64 {
@@ -144,7 +191,7 @@ impl Net {
 
     fn find(&self, e: &Envelope) -> Result<usize, usize> {
         let key = Self::key(e);
-        self.0.binary_search_by(|(k, x, _)| {
+        self.0.binary_search_by(|(k, x, _, _)| {
             k.cmp(&key).then_with(|| {
                 if x == e {
                     std::cmp::Ordering::Equal
@@ -155,16 +202,67 @@ impl Net {
         })
     }
 
+    /// Whether `a` and `b` are peer messages on one link.
+    fn same_link(a: &Envelope, b: &Envelope) -> bool {
+        matches!((&a.msg, &b.msg), (Msg::Peer(_), Msg::Peer(_))) && a.from == b.from && a.to == b.to
+    }
+
+    /// Puts `e` in flight. A message like one already in flight is one
+    /// with it, but on a peer link, which carries each message it is given:
+    /// a second `back` like the first rides behind it, as its own message,
+    /// after the first's place. Copies sit next to each other, by place.
     pub(crate) fn insert(&mut self, e: Envelope) {
-        if let Err(i) = self.find(&e) {
-            self.0.insert(i, (Self::key(&e), e, false));
+        let peer = matches!(e.msg, Msg::Peer(_));
+        let at = match self.find(&e) {
+            Err(i) => i,
+            Ok(_) if !peer => return,
+            Ok(i) => {
+                let mut i = i;
+                while self.0.get(i).is_some_and(|(_, x, _, _)| x == &e) {
+                    i += 1;
+                }
+                i
+            }
+        };
+        let place = (self.0.iter())
+            .filter(|(_, x, _, _)| Self::same_link(x, &e))
+            .count();
+        let place = u8::try_from(place).unwrap_or(u8::MAX);
+        self.0.insert(at, (Self::key(&e), e, false, place));
+    }
+
+    /// Takes `e` out of flight: of copies on a peer link, the oldest.
+    pub(crate) fn remove(&mut self, e: &Envelope) {
+        if let Ok(i) = self.find(e) {
+            let mut i = i;
+            while i > 0 && self.0[i - 1].1 == *e {
+                i -= 1;
+            }
+            let (_, gone, _, place) = self.0.remove(i);
+            for (_, x, _, p) in &mut self.0 {
+                if Self::same_link(x, &gone) && *p > place {
+                    *p -= 1;
+                }
+            }
         }
     }
 
-    pub(crate) fn remove(&mut self, e: &Envelope) {
-        if let Ok(i) = self.find(e) {
-            self.0.remove(i);
-        }
+    /// Takes out every peer message to or from `member`, as its peer links
+    /// close when it crashes: the messages taken. A request, a reply or a
+    /// withdrawal in flight stays, and may come late or be lost by a fault
+    /// of its own: one sent to or by the earlier lifetime that comes after
+    /// the crash is a case that the voters and candidates must take, as
+    /// one a link took before it closed and handed over after.
+    fn cut(&mut self, member: WorkerId) -> Vec<Envelope> {
+        let cut =
+            |e: &Envelope| (e.from == member || e.to == member) && matches!(e.msg, Msg::Peer(_));
+        let gone: Vec<Envelope> = (self.0.iter())
+            .filter(|(_, e, _, _)| cut(e))
+            .map(|(_, e, _, _)| e.clone())
+            .collect();
+        // No link of `member` is left, so no place on one changes.
+        self.0.retain(|(_, e, _, _)| !cut(e));
+        gone
     }
 
     fn postpone(&mut self, e: &Envelope) {
@@ -177,13 +275,13 @@ impl Net {
     fn next(&self) -> Option<&Envelope> {
         self.0
             .iter()
-            .find(|(_, _, later)| !later)
-            .map(|(_, e, _)| e)
+            .find(|(_, _, later, place)| !later && *place == 0)
+            .map(|(_, e, _, _)| e)
     }
 
     /// Every message in flight.
     pub(crate) fn all(&self) -> impl Iterator<Item = &Envelope> {
-        self.0.iter().map(|(_, e, _)| e)
+        self.0.iter().map(|(_, e, _, _)| e)
     }
 
     fn new_round(&mut self) {
@@ -195,7 +293,7 @@ impl Net {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Voter {
-    Up(HoldVoter),
+    Up(Box<HoldVoter>),
     Down(VoterDurable),
     /// Back without its state: it recovers before it votes.
     Recovering(VoterRecovery),
@@ -217,9 +315,6 @@ struct CandidateNode {
     candidate: HoldCandidate,
     /// It has taken (or skipped) its round in this model round.
     ticked: bool,
-    /// Acquired or confirmed the hold while calm, and has not stopped
-    /// since.
-    fresh: bool,
     /// A voter declared it dead, before calm. A verdict names a worker,
     /// not one of its lifetimes, so it outlives a crash; calm corrects it.
     accused: bool,
@@ -284,6 +379,10 @@ pub struct World {
     pub sink_split: bool,
     /// The sink took an effect under a certificate no holder acquired.
     pub sink_forged: bool,
+    /// A candidate sent a voter a pre-vote of a round that it had withdrawn
+    /// there already, or an older one: a voter that forgot that round
+    /// would answer it otherwise.
+    pub late_pre_vote: bool,
     /// Two certificates for one epoch did not prove that the liar lied, or
     /// proved it of another voter; or a conviction at the sink did.
     pub wrongly: bool,
@@ -311,6 +410,19 @@ pub struct World {
     pub recovered_voted: bool,
     /// The voters that recovered.
     recovered: BTreeSet<WorkerId>,
+    /// The first two candidates' view still ranks them opposite to the
+    /// voters'.
+    pub split: bool,
+    /// The candidates whose program does not want the hold, one bit each.
+    pub unwanted: u8,
+    /// Changes of wish left.
+    wishes: u8,
+    /// With the allowance, the messages handled in this round so far, and
+    /// the events of this round.
+    steps: u16,
+    events: u16,
+    /// A round handled more messages than its allowance.
+    pub storm: bool,
 }
 
 /// One step of the model.
@@ -338,6 +450,9 @@ pub enum Action {
     Accuse(WorkerId, WorkerId),
     /// A holder is told that membership suspects it.
     Suspect(WorkerId),
+    /// A candidate that is not idle is told that all voters are out of
+    /// reach.
+    OutOfReach(WorkerId),
     /// A member crashes. A candidate starts again at once.
     Crash(WorkerId),
     /// The forger sends the sink an effect under a made-up certificate.
@@ -350,6 +465,10 @@ pub enum Action {
     HandOver(WorkerId, WorkerId),
     /// The holder writes: its state version rises past the others'.
     Write(WorkerId),
+    /// Membership's view change: the views agree on the ranks again.
+    View,
+    /// A member that does not hold gives the hold up, or wants it again.
+    Wish(WorkerId),
 }
 
 /// The hold model: the configuration, the bounds and the fault budget.
@@ -379,26 +498,26 @@ pub struct HoldModel {
     pub forge: bool,
     /// A crashed voter may come back without its state.
     pub amnesia: bool,
+    /// Voters forget a withdrawn round once no pre-vote that it concerns
+    /// is under way. `false` keeps every one, to check that forgetting
+    /// changes no answer.
+    pub prune: bool,
+    /// The first two candidates start with a view that ranks them in the
+    /// order opposite to the voters', until a view change before calm.
+    pub split: bool,
+    /// Changes of wish before calm.
+    pub wishes: u8,
+    /// Count each round's messages against the allowance per event.
+    pub allowance: bool,
 }
 
 impl HoldModel {
-    /// Three voters and two candidates; a rank waits one round per place
-    /// and a failed attempt two more, requests go out again every round
-    /// and are given up after three, the holder confirms every two rounds
-    /// and stops after six without a confirm; faults during the first
-    /// `calm_by` rounds, at most `faults` of them; a run of `calm_by + 14`
-    /// rounds.
+    /// Three voters and two candidates; faults during the first `calm_by`
+    /// rounds, at most `faults` of them; a run of `calm_by + 14` rounds.
     pub fn new(calm_by: u64, faults: u8) -> Self {
         let config = HoldConfig::new([1, 2, 3])
-            .map(|c| {
-                c.with_scheme(MODEL)
-                    .with_step(1)
-                    .with_retry(2)
-                    .with_resend(1)
-                    .with_renew(3)
-            })
-            .and_then(|c| c.with_confirm(2, 6))
-            .expect("valid hold rounds");
+            .map(|c| c.with_scheme(MODEL))
+            .expect("voters");
         Self {
             config,
             candidates: vec![10, 11],
@@ -411,6 +530,10 @@ impl HoldModel {
             liar: None,
             forge: false,
             amnesia: false,
+            prune: true,
+            split: false,
+            wishes: 0,
+            allowance: false,
         }
     }
 
@@ -443,6 +566,76 @@ impl HoldModel {
         self.config.voters()
     }
 
+    /// A voter's withdrawn round matters only to a pre-vote of it or an
+    /// older one still under way: once none is, it is forgotten, which
+    /// changes no answer and merges states that differ only in it.
+    fn forget_withdrawn(&self, w: &mut World) {
+        let net = &w.net;
+        for (&id, voter) in self.voters().iter().zip(&mut w.voters) {
+            if let Voter::Up(voter) = voter {
+                voter.forget_withdrawn_unless(|from, withdrawn| {
+                    net.0.iter().any(|(_, e, _, _)| {
+                        e.from == from
+                            && e.to == id
+                            && matches!(
+                                e.msg,
+                                Msg::Request(
+                                    HoldRequest::PreVote { round, .. }
+                                    | HoldRequest::Grant { round, .. }
+                                    | HoldRequest::Release { round, waits: true, .. }
+                                ) if round <= withdrawn
+                            )
+                    })
+                });
+            }
+        }
+    }
+
+    /// A `back` that a link lost: its sender hears that no way took it, as
+    /// the runtime tells it.
+    fn back_lost(&self, w: &mut World, e: &Envelope) {
+        if let Msg::Peer(PeerMessage::Back { .. }) = e.msg
+            && let Some(c) = self.candidate_index(e.from)
+        {
+            let out = w.candidates[c].candidate.back_lost(e.to);
+            self.outputs(w, c, out);
+        }
+    }
+
+    /// Whether a candidate wants the hold that the voters can grant: one
+    /// not behind the newest state version written. One behind waits for
+    /// its state to catch up, which is not the hold's to bring.
+    fn wanted(&self, w: &World) -> bool {
+        (w.candidates.iter().enumerate())
+            .any(|(c, n)| w.unwanted & (1 << c) == 0 && n.candidate.version() >= w.version)
+    }
+
+    /// The messages one attempt of a candidate may send (protocol section
+    /// 7.5, attempts per event).
+    pub fn per_attempt(&self) -> u32 {
+        let n = self.voters().len() as u32;
+        per_attempt(n, n, self.candidates.len() as u32)
+    }
+
+    /// Counts `action` against the round's allowance: a delivery is a
+    /// message, anything else an event (see the module's allowance).
+    fn count(&self, w: &mut World, action: &Action) {
+        let c = self.candidates.len() as u32;
+        match action {
+            Action::Deliver(_) => w.steps = w.steps.saturating_add(1),
+            // A copy is a message more, and its fault an event.
+            Action::Duplicate(_) => {
+                w.steps = w.steps.saturating_add(1);
+                w.events = w.events.saturating_add(1);
+            }
+            // A new round starts its count afresh (see `new_round`).
+            Action::Round | Action::Calm => return,
+            _ => w.events = w.events.saturating_add(1),
+        }
+        let allowed = (1 + u32::from(w.events)) * c * self.per_attempt();
+        w.storm |= u32::from(w.steps) > allowed;
+    }
+
     fn voter_index(&self, id: WorkerId) -> Option<usize> {
         self.voters().iter().position(|&v| v == id)
     }
@@ -461,7 +654,6 @@ impl HoldModel {
                 i as u32,
             ),
             ticked: false,
-            fresh: false,
             accused: false,
             acted: None,
             attempting: false,
@@ -528,6 +720,7 @@ impl HoldModel {
             Action::Stall(_)
             | Action::Accuse(..)
             | Action::Suspect(_)
+            | Action::OutOfReach(_)
             | Action::Crash(_)
             | Action::Forge => format!("{a:?}").to_uppercase(),
             a => format!("{a:?}"),
@@ -540,15 +733,28 @@ impl HoldModel {
         let from = self.candidates[i];
         for o in out {
             match o {
-                Output::Request(to, r) => w.net.insert(Envelope {
-                    from,
-                    to,
-                    msg: Msg::Request(r),
-                }),
+                Output::Request(to, r) => {
+                    if let HoldRequest::PreVote { round, .. } = r
+                        && let Some(Voter::Up(voter)) = self.voter_index(to).map(|v| &w.voters[v])
+                        && voter.withdrawn(from).is_some_and(|gone| gone >= round)
+                    {
+                        w.late_pre_vote = true;
+                    }
+                    w.net.insert(Envelope {
+                        from,
+                        to,
+                        msg: Msg::Request(r),
+                    });
+                }
                 Output::Peer(to, m) => w.net.insert(Envelope {
                     from,
                     to,
                     msg: Msg::Peer(m),
+                }),
+                Output::Withdraw(to, round) => w.net.insert(Envelope {
+                    from,
+                    to,
+                    msg: Msg::Withdraw(round),
                 }),
                 Output::Event(HoldEvent::Acquired { token, certificate }) => {
                     // A second certificate for this epoch, for another
@@ -568,7 +774,6 @@ impl HoldModel {
                         w.shared = true;
                     }
                     w.newest = w.newest.max(Some(token));
-                    c.fresh = w.calm;
                     // A grant made while calm, on true verdicts, ends an
                     // accusation; one made before calm may already be
                     // superseded by it.
@@ -576,27 +781,26 @@ impl HoldModel {
                         c.accused = false;
                     }
                 }
-                Output::Event(HoldEvent::Confirmed { .. }) => {
-                    w.candidates[i].fresh |= w.calm;
-                }
                 Output::Event(HoldEvent::Stopped { reason, .. }) => {
                     let newest = w.version;
                     let c = &mut w.candidates[i];
-                    let fresh = std::mem::take(&mut c.fresh);
                     let lost = match reason {
-                        StopReason::Superseded | StopReason::Suspected => !c.accused,
+                        StopReason::Superseded => !c.accused,
                         // A holder behind the newest write may have been
                         // granted by a quorum that missed the write: it
                         // stops once a voter that saw it says so, as it
                         // must.
                         StopReason::Behind => !c.accused && c.candidate.version() >= newest,
-                        StopReason::Unconfirmed => fresh,
+                        // Membership is right while calm: all are in reach.
+                        StopReason::OutOfReach => true,
                         StopReason::Released | StopReason::HandingOver { .. } => false,
                     };
                     w.lost |= w.calm && lost;
                 }
                 Output::Event(
-                    HoldEvent::HandedOver { .. }
+                    HoldEvent::Confirmed { .. }
+                    | HoldEvent::Unconfirmed { .. }
+                    | HoldEvent::HandedOver { .. }
                     | HoldEvent::NotHandedOver { .. }
                     | HoldEvent::Released { .. }
                     | HoldEvent::Refused { .. }
@@ -620,6 +824,12 @@ impl HoldModel {
                     return;
                 };
                 let incarnation = w.candidates[c].incarnation;
+                if matches!(w.voters[v], Voter::Down(_)) {
+                    let round = request.round();
+                    let out = w.candidates[c].candidate.unreachable(to, round);
+                    self.outputs(w, c, out);
+                    return;
+                }
                 let reply = match &mut w.voters[v] {
                     Voter::Down(_) => return,
                     Voter::Recovering(_) => recovering(&request),
@@ -632,7 +842,7 @@ impl HoldModel {
                             let (at, faults) = (self.config.instance(), self.config.faults());
                             let voters = self.config.voters();
                             let proven = request.proves(from, at, voters, &[], faults, MODEL);
-                            answer(self.mutant, voter, from, &request, proven)
+                            answer(self.mutant, voter, from, 0, &request, proven)
                         }
                     }
                 };
@@ -648,6 +858,16 @@ impl HoldModel {
                     to: from,
                     msg: Msg::Reply(signed, w.lives[v], recorded),
                 });
+                self.due(w, v);
+            }
+            Msg::Withdraw(round) => {
+                let Some(v) = self.voter_index(to) else {
+                    return;
+                };
+                if let Voter::Up(voter) = &mut w.voters[v] {
+                    voter.withdraw(from, round);
+                    self.due(w, v);
+                }
             }
             Msg::Recover => {
                 let (Some(v), Some(r)) = (self.voter_index(to), self.voter_index(from)) else {
@@ -682,8 +902,8 @@ impl HoldModel {
                 };
                 let _ = recovery.handle(from, self.voters(), answer, &Instance::default(), MODEL);
                 if let Some(done) = recovery.done() {
-                    w.voters[v] =
-                        Voter::Up(HoldVoter::from_durable(done.durable).with_moving(done.moving));
+                    let voter = HoldVoter::from_durable(done.durable).with_moving(done.moving);
+                    w.voters[v] = Voter::Up(Box::new(voter));
                     w.recorded[v].extend(done.recorded);
                     w.recovered.insert(to);
                 }
@@ -706,7 +926,7 @@ impl HoldModel {
                 };
                 let sent = match &m {
                     PeerMessage::TakeOver { version, .. } => Some(*version),
-                    PeerMessage::Back { .. } => None,
+                    PeerMessage::Back { .. } | PeerMessage::Unreleased { .. } => None,
                 };
                 let before = w.candidates[c].candidate.holding();
                 let m = match (self.mutant, m) {
@@ -784,8 +1004,41 @@ impl HoldModel {
         }
     }
 
+    /// Sends what voter `v` answers waiting pre-votes now.
+    fn due(&self, w: &mut World, v: usize) {
+        let Voter::Up(voter) = &mut w.voters[v] else {
+            return;
+        };
+        let id = self.voters()[v];
+        while let Some((to, reply)) = voter.due() {
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
+            let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
+            w.net.insert(Envelope {
+                from: id,
+                to,
+                msg: Msg::Reply(signed, w.lives[v], recorded),
+            });
+        }
+    }
+
+    /// The link between `candidate` and `voter` closed: both ends hear of
+    /// it.
+    fn link_closed(&self, w: &mut World, candidate: WorkerId, voter: WorkerId) {
+        let (Some(c), Some(v)) = (self.candidate_index(candidate), self.voter_index(voter)) else {
+            return;
+        };
+        if let Voter::Up(up) = &mut w.voters[v] {
+            up.link_closed(candidate, 0);
+            self.due(w, v);
+        }
+        let out = w.candidates[c].candidate.link_closed(voter);
+        self.outputs(w, c, out);
+    }
+
     fn new_round(&self, w: &mut World) {
         w.round += 1;
+        w.steps = 0;
+        w.events = 0;
         w.net.new_round();
         for v in 0..w.voters.len() {
             if let Voter::Recovering(r) = &mut w.voters[v] {
@@ -820,7 +1073,7 @@ impl Model for HoldModel {
             voters: self
                 .voters()
                 .iter()
-                .map(|_| Voter::Up(HoldVoter::new()))
+                .map(|_| Voter::Up(Box::new(HoldVoter::new())))
                 .collect(),
             lives: vec![1; self.voters().len()],
             recorded: vec![BTreeMap::new(); self.voters().len()],
@@ -840,6 +1093,7 @@ impl Model for HoldModel {
             sink_took: BTreeMap::new(),
             sink_split: false,
             sink_forged: false,
+            late_pre_vote: false,
             wrongly: false,
             convicted: false,
             forged: false,
@@ -851,17 +1105,41 @@ impl Model for HoldModel {
             blind: false,
             recovered_voted: false,
             recovered: BTreeSet::new(),
+            split: false,
+            unwanted: 0,
+            wishes: self.wishes,
+            steps: 0,
+            events: 0,
+            storm: false,
         }]
+        .into_iter()
+        .map(|mut w| {
+            if self.split {
+                w.split = true;
+                for (c, node) in w.candidates.iter_mut().enumerate() {
+                    let out = node.candidate.set_rank(1 - c as u32);
+                    assert!(out.is_empty(), "an idle candidate sends nothing");
+                }
+            }
+            w
+        })
+        .collect()
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        if w.storm {
+            return;
+        }
         let faulty = !w.calm && w.faults > 0;
         // Within a round: the next message, then the next candidate's round.
         if let Some(e) = w.net.next() {
             actions.push(Action::Deliver(e.clone()));
-            if faulty {
+            // A peer message rides a link: in order, once, or lost.
+            if faulty && !matches!(e.msg, Msg::Peer(_)) {
                 actions.push(Action::Postpone(e.clone()));
                 actions.push(Action::Duplicate(e.clone()));
+            }
+            if faulty {
                 actions.push(Action::Lose(e.clone()));
             }
             return;
@@ -911,7 +1189,19 @@ impl Model for HoldModel {
         if w.round < self.calm_by {
             actions.push(Action::Round);
         }
-        actions.push(Action::Calm);
+        if w.wishes > 0 {
+            for (c, &id) in w.candidates.iter().zip(&self.candidates) {
+                if c.candidate.holding().is_none() {
+                    actions.push(Action::Wish(id));
+                }
+            }
+        }
+        if w.split {
+            // Membership's view change comes before calm.
+            actions.push(Action::View);
+        } else {
+            actions.push(Action::Calm);
+        }
         if w.faults > 0 {
             for c in 0..w.candidates.len() {
                 for v in 0..w.voters.len() {
@@ -921,6 +1211,9 @@ impl Model for HoldModel {
                 }
                 if w.candidates[c].candidate.holding().is_some() {
                     actions.push(Action::Suspect(self.candidates[c]));
+                }
+                if !w.candidates[c].candidate.is_idle() {
+                    actions.push(Action::OutOfReach(self.candidates[c]));
                 }
             }
         }
@@ -944,17 +1237,24 @@ impl Model for HoldModel {
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
         let mut w = w.clone();
+        if self.allowance {
+            self.count(&mut w, &action);
+        }
         match action {
             Action::Round => self.new_round(&mut w),
             Action::Calm => {
                 self.new_round(&mut w);
                 w.calm = true;
+                // Calm, and each candidate's news of every voter back.
+                let c = self.candidates.len();
+                let back = 1 + c * (self.voters().len() + 1);
+                w.events = u16::try_from(back).unwrap_or(u16::MAX);
                 w.calm_from = w.voters.iter().map(|v| v.durable().highest).max();
                 // Membership is right from now on: every voter is up and
                 // knows every candidate alive, in its current lifetime.
                 for (voter, life) in w.voters.iter_mut().zip(&mut w.lives) {
                     if let Voter::Down(d) = voter {
-                        *voter = Voter::Up(HoldVoter::from_durable(d.clone()));
+                        *voter = Voter::Up(Box::new(HoldVoter::from_durable(d.clone())));
                         *life += 1;
                     }
                     let Voter::Up(voter) = voter else {
@@ -964,6 +1264,18 @@ impl Model for HoldModel {
                         voter.verdict(id, Verdict::Alive);
                         voter.lifetime(id, c.incarnation);
                     }
+                }
+                for v in 0..w.voters.len() {
+                    self.due(&mut w, v);
+                }
+                // Every voter is in reach and back, as the links say.
+                for c in 0..w.candidates.len() {
+                    let none = BTreeSet::new();
+                    let mut out = w.candidates[c].candidate.voters_out_of_reach(none);
+                    for &v in self.voters() {
+                        out.extend(w.candidates[c].candidate.voter_back(v));
+                    }
+                    self.outputs(&mut w, c, out);
                 }
             }
             Action::Deliver(e) => {
@@ -981,11 +1293,29 @@ impl Model for HoldModel {
             Action::Lose(e) => {
                 w.faults -= 1;
                 w.net.remove(&e);
+                let between = match e.msg {
+                    Msg::Request(_) | Msg::Withdraw(_) => Some((e.from, e.to)),
+                    Msg::Reply(..) => Some((e.to, e.from)),
+                    _ => None,
+                };
+                if let Some((candidate, voter)) = between {
+                    self.link_closed(&mut w, candidate, voter);
+                }
+                self.back_lost(&mut w, &e);
             }
             Action::Tick(id) => {
                 let c = self.candidate_index(id)?;
                 w.candidates[c].ticked = true;
-                let out = w.candidates[c].candidate.tick();
+                // Every candidate's program wants the hold, also after it
+                // handed it over, as a program says at each step, unless
+                // it gave the hold up.
+                let wish = match w.unwanted & (1 << c) {
+                    0 => Wish::Hold,
+                    _ => Wish::Nothing,
+                };
+                w.candidates[c].candidate.set_wish(wish);
+                let mut out = w.candidates[c].candidate.heartbeat();
+                out.extend(w.candidates[c].candidate.resume());
                 self.outputs(&mut w, c, out);
             }
             Action::Stall(id) => {
@@ -1039,6 +1369,7 @@ impl Model for HoldModel {
                 };
                 v.verdict(candidate, Verdict::Dead);
                 w.candidates[c].accused = true;
+                self.due(&mut w, self.voter_index(voter)?);
             }
             Action::Suspect(id) => {
                 w.faults -= 1;
@@ -1046,12 +1377,30 @@ impl Model for HoldModel {
                 let out = w.candidates[c].candidate.suspected();
                 self.outputs(&mut w, c, out);
             }
+            Action::OutOfReach(id) => {
+                w.faults -= 1;
+                let c = self.candidate_index(id)?;
+                let voters = self.voters().iter().copied().collect();
+                let out = w.candidates[c].candidate.voters_out_of_reach(voters);
+                self.outputs(&mut w, c, out);
+            }
             Action::Crash(id) => {
                 w.faults -= 1;
                 w.crashed = true;
+                // Its peer links close: what was in flight on them is lost.
+                for e in w.net.cut(id) {
+                    if e.to == id {
+                        self.back_lost(&mut w, &e);
+                    }
+                }
                 if let Some(v) = self.voter_index(id) {
                     let d = w.voters[v].durable();
                     w.voters[v] = Voter::Down(d);
+                    // The candidates' links to it close.
+                    for c in 0..w.candidates.len() {
+                        let out = w.candidates[c].candidate.link_closed(id);
+                        self.outputs(&mut w, c, out);
+                    }
                 } else {
                     let c = self.candidate_index(id)?;
                     let old = &w.candidates[c];
@@ -1066,26 +1415,48 @@ impl Model for HoldModel {
                         ..self.new_candidate(c, incarnation)
                     };
                     w.candidates[c].candidate.set_version(version);
+                    // It starts again with the view it had.
+                    if w.split && c < 2 {
+                        let out = w.candidates[c].candidate.set_rank(1 - c as u32);
+                        assert!(out.is_empty(), "an idle candidate sends nothing");
+                    }
+                    // The voters' links to it close.
+                    for v in 0..w.voters.len() {
+                        if let Voter::Up(voter) = &mut w.voters[v] {
+                            voter.link_closed(id, 0);
+                            self.due(&mut w, v);
+                        }
+                    }
                 }
             }
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
-                w.voters[v] = Voter::Up(HoldVoter::from_durable(d));
+                w.voters[v] = Voter::Up(Box::new(HoldVoter::from_durable(d)));
                 w.lives[v] += 1;
+                // The candidates' links to it open again.
+                for c in 0..w.candidates.len() {
+                    let out = w.candidates[c].candidate.voter_back(id);
+                    self.outputs(&mut w, c, out);
+                }
             }
             Action::RestartLost(id) => {
                 let v = self.voter_index(id)?;
                 w.lives[v] += 1;
                 w.recorded[v].clear();
                 if self.mutant == Mutant::AmnesicVoter {
-                    w.voters[v] = Voter::Up(HoldVoter::new());
+                    w.voters[v] = Voter::Up(Box::new(HoldVoter::new()));
                 } else {
                     let set = self.voters();
                     let faults = self.config.faults();
                     let (recovery, ask) = VoterRecovery::start(id, set.to_vec(), set, faults, 1);
                     w.voters[v] = Voter::Recovering(recovery);
                     self.ask(&mut w, v, ask);
+                }
+                // The candidates' links to it open again.
+                for c in 0..w.candidates.len() {
+                    let out = w.candidates[c].candidate.voter_back(id);
+                    self.outputs(&mut w, c, out);
                 }
             }
             Action::HandOver(id, to) => {
@@ -1098,6 +1469,38 @@ impl Model for HoldModel {
                 let out = w.candidates[c].candidate.hand_over(successor);
                 self.outputs(&mut w, c, out);
             }
+            Action::Wish(id) => {
+                w.wishes -= 1;
+                let c = self.candidate_index(id)?;
+                w.unwanted ^= 1 << c;
+                let node = &mut w.candidates[c].candidate;
+                let out = if w.unwanted & (1 << c) == 0 {
+                    node.set_wish(Wish::Hold);
+                    node.resume()
+                } else {
+                    node.set_wish(Wish::Nothing);
+                    node.abandon()
+                };
+                self.outputs(&mut w, c, out);
+            }
+            Action::View => {
+                w.split = false;
+                for c in 0..2 {
+                    let rank = c as u32;
+                    let mut out = w.candidates[c].candidate.set_rank(rank);
+                    // It tells each member named in its attempt that now
+                    // ranks after it, as the runtime does.
+                    for holder in w.candidates[c].candidate.named_holders() {
+                        if self
+                            .candidate_index(holder)
+                            .is_some_and(|h| h as u32 > rank)
+                        {
+                            out.extend(w.candidates[c].candidate.tell_rank(holder));
+                        }
+                    }
+                    self.outputs(&mut w, c, out);
+                }
+            }
             Action::Write(id) => {
                 w.wrote = true;
                 let c = &mut w.candidates[self.candidate_index(id)?];
@@ -1105,6 +1508,9 @@ impl Model for HoldModel {
                 c.candidate.set_version(version);
                 w.version = w.version.max(version);
             }
+        }
+        if self.prune {
+            self.forget_withdrawn(&mut w);
         }
         Some(w)
     }
@@ -1114,6 +1520,10 @@ impl Model for HoldModel {
             Property::always("the sink never takes an older token", |_, w: &World| {
                 !w.sink_regressed
             }),
+            Property::always(
+                "each round's messages stay within the allowance",
+                |_, w: &World| !w.storm,
+            ),
             Property::always(
                 "two certificates for one epoch convict the liar alone",
                 |_, w: &World| !w.wrongly,
@@ -1127,6 +1537,10 @@ impl Model for HoldModel {
             Property::always(
                 "a successor takes no handover behind its former holder",
                 |_, w: &World| !w.blind,
+            ),
+            Property::always(
+                "no pre-vote goes out of a round withdrawn at its voter",
+                |_, w: &World| !w.late_pre_vote,
             ),
             Property::sometimes("a second tenure", |_, w: &World| w.epochs.len() >= 2),
         ];
@@ -1155,7 +1569,7 @@ impl Model for HoldModel {
                 // hold: a holder may stop, but another follows.
                 Property::leads_to(
                     "once calm, some candidate holds",
-                    |m: &Self, w: &World| w.calm && w.round + ACQUIRE <= m.horizon,
+                    |m: &Self, w: &World| w.calm && w.round + ACQUIRE <= m.horizon && m.wanted(w),
                     |m: &Self, w: &World| !m.holders(w).is_empty(),
                 ),
                 Property::leads_to(

@@ -34,10 +34,10 @@ fn rounds_to_the_verdict(others: &[WorkerId], newcomers: &[WorkerId]) -> u64 {
                 member: alive(id, 0),
             },
         );
-        assert_eq!(out.events, vec![Event::Joined(id)]);
+        assert_eq!(out.events, vec![Event::Joined(id, None)]);
     }
     let began = m.round();
-    while !drive(&mut m, 1, &mut answer).contains(&Event::Died(2)) {
+    while !drive(&mut m, 1, &mut answer).contains(&Event::Died(2, None)) {
         // Every other member makes progress that this one hears of.
         for &id in others.iter().chain(newcomers).filter(|&&id| id != 2) {
             m.receive(id, gossip(1_000 + m.round(), vec![]));
@@ -134,7 +134,10 @@ fn a_list_that_is_being_applied_is_no_view() {
         for id in 3..=9 {
             m.receive(id, gossip(10 + beat, vec![]));
         }
-        assert!(!m.tick().events.contains(&Event::Died(2)), "round {beat}");
+        assert!(
+            !m.tick().events.contains(&Event::Died(2, None)),
+            "round {beat}"
+        );
     }
 }
 
@@ -163,7 +166,7 @@ fn decided_with(live: WorkerId) -> bool {
             }
             _ => vec![],
         })
-        .contains(&Event::Died(2))
+        .contains(&Event::Died(2, None))
     })
 }
 
@@ -188,8 +191,8 @@ fn a_newcomer_holds_the_suspects_of_its_list_in_its_view() {
     );
     assert_eq!(m.len(), 4);
     assert_eq!(m.status(2), Some(Status::Suspect));
-    assert!(out.events.contains(&Event::Joined(2)));
-    assert!(out.events.contains(&Event::Suspected(2)));
+    assert!(out.events.contains(&Event::Joined(2, None)));
+    assert!(out.events.contains(&Event::Suspected(2, None)));
 }
 
 #[test]
@@ -209,7 +212,7 @@ fn a_member_that_goes_lowers_what_a_verdict_needs() {
         for beat in from..from + rounds {
             m.receive(3, gossip(beat, vec![]));
             m.receive(4, gossip(beat, vec![]));
-            died |= m.tick().events.contains(&Event::Died(2));
+            died |= m.tick().events.contains(&Event::Died(2, None));
         }
         died
     };

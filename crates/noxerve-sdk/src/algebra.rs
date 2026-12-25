@@ -144,6 +144,11 @@ impl<T: Ord> Combine for Min<T> {
 pub struct Sum<T>(pub T);
 
 /// The integers [`Sum`] adds.
+#[diagnostic::on_unimplemented(
+    message = "no `Sum` of `{Self}`: `Sum` adds integers, and addition of floats is not associative",
+    label = "not an integer",
+    note = "add floats with `.in_order().all::<FloatSum>()`, in the order of the items, so that every run gives the same bits"
+)]
 pub trait Integer: Copy + Default + private::Integer {}
 
 mod private {
@@ -164,6 +169,24 @@ macro_rules! integers {
 }
 integers!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize);
 
+impl<T: Integer> From<T> for Sum<T> {
+    fn from(value: T) -> Self {
+        Sum(value)
+    }
+}
+
+impl<T> From<T> for Max<T> {
+    fn from(value: T) -> Self {
+        Max(Some(value))
+    }
+}
+
+impl<T> From<T> for Min<T> {
+    fn from(value: T) -> Self {
+        Min(Some(value))
+    }
+}
+
 impl<T: Integer> Combine for Sum<T> {
     fn combine(self, other: Self) -> Self {
         Sum(private::Integer::wrapping(self.0, other.0))
@@ -178,6 +201,12 @@ impl<T: Ord> SetUnion<T> {
     /// The set of one value.
     pub fn of(value: T) -> Self {
         SetUnion(BTreeSet::from([value]))
+    }
+}
+
+impl<T: Ord> From<T> for SetUnion<T> {
+    fn from(value: T) -> Self {
+        SetUnion::of(value)
     }
 }
 
@@ -199,6 +228,12 @@ impl<K: Ord, V> MapUnion<K, V> {
     /// The map of one entry.
     pub fn of(key: K, value: V) -> Self {
         MapUnion(BTreeMap::from([(key, value)]))
+    }
+}
+
+impl<K: Ord, V> From<(K, V)> for MapUnion<K, V> {
+    fn from((key, value): (K, V)) -> Self {
+        MapUnion::of(key, value)
     }
 }
 

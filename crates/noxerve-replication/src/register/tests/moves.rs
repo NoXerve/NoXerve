@@ -50,7 +50,13 @@ impl Group {
         self.ops
     }
 
-    fn answer(&mut self, client: WorkerId, set: &Set, to: WorkerId, r: Request<u32>) -> Reply<u32> {
+    fn answer(
+        &mut self,
+        client: WorkerId,
+        set: &Set,
+        to: WorkerId,
+        r: Request<u32>,
+    ) -> Option<Reply<u32>> {
         let reply = self.ws.get_mut(&to).unwrap().handle(client, set, r);
         self.recover(to, &|_, _| true);
         reply
@@ -70,6 +76,7 @@ impl Group {
                 if reach(to, &q) && r.done().is_none() {
                     let set = r.set().to_vec();
                     let reply = self.ws.get_mut(&to).unwrap().handle(me, &set, q);
+                    let reply = reply.expect("a recovery is answered");
                     next.extend(r.handle(to, reply));
                 }
             }
@@ -94,8 +101,9 @@ impl Group {
         for (to, request) in out {
             if reach(to, &request) || asks_a_joiner(op, to, &request) {
                 let set = op.config().replicas().to_vec();
-                let reply = self.answer(op.client, &set, to, request);
-                next.extend(op.handle(to, reply));
+                if let Some(reply) = self.answer(op.client, &set, to, request) {
+                    next.extend(op.handle(to, reply));
+                }
             }
         }
         next
@@ -515,7 +523,7 @@ fn a_late_answer_to_the_freeze_stops_no_seal() {
         ballot,
         to: T.to_vec(),
     };
-    let reply = g.answer(51, &S, 3, late);
+    let reply = g.answer(51, &S, 3, late).expect("an answer");
     assert!(matches!(reply.answer, Answer::Sealed { .. }), "{reply:?}");
     assert_eq!(next.handle(3, reply), []);
     assert!(!next.is_waiting());
@@ -559,7 +567,9 @@ fn a_growth_that_was_outbid_is_shown_the_decided_one() {
                     Request::Freeze { ballot, .. } => *ballot < g.ws[&to].durable().promised,
                     _ => false,
                 };
-                let mut reply = g.answer(5, &S, to, request);
+                let Some(mut reply) = g.answer(5, &S, to, request) else {
+                    continue;
+                };
                 if let (true, Answer::Sealed { promised, .. }) = (hidden && low, &reply.answer) {
                     reply.answer = Answer::Query {
                         tag: Tag::default(),
@@ -567,6 +577,7 @@ fn a_growth_that_was_outbid_is_shown_the_decided_one() {
                         lineage: Vec::new(),
                         adopted: false,
                         promised: *promised,
+                        finished: Tag::default(),
                     };
                 }
                 next.extend(third.handle(to, reply));
@@ -588,9 +599,11 @@ fn an_operation_leaves_a_set_that_one_replica_took() {
     let mut ws: Workers = BTreeMap::from([(1, pinned(&S)), (3, pinned(&other))]);
     let mut serve = |op: &mut Operation<u32>, out: Outgoing<u32>| {
         for (to, request) in out {
-            if let Some(w) = ws.get_mut(&to) {
-                let set = op.config().replicas().to_vec();
-                op.handle(to, w.handle(1, &set, request));
+            let set = op.config().replicas().to_vec();
+            if let Some(w) = ws.get_mut(&to)
+                && let Some(reply) = w.handle(1, &set, request)
+            {
+                op.handle(to, reply);
             }
         }
     };

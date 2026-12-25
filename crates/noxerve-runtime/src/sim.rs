@@ -13,8 +13,8 @@
 //! - [`World`] holds the tasks, the clock and the links, and runs a
 //!   program's test.
 //! - [`Home`] is one start of a worker's process: its tasks, listeners and
-//!   links end together when it crashes ([`World::crash`]), while the
-//!   files of its machine stay.
+//!   links end together when it crashes ([`World::crash`]), and it drops
+//!   a task it is given after, while the files of its machine stay.
 //!
 //! A link keeps the order of its frames and delivers each after a drawn
 //! delay. While two machines are cut off from each other
@@ -153,6 +153,9 @@ struct State {
     dark: BTreeSet<u16>,
     /// The homes whose machines lost their power.
     dead: BTreeSet<u64>,
+    /// The homes whose process ended, by a crash or a loss of power: as a
+    /// stopped executor does, they drop a task they are given at once.
+    ended: BTreeSet<u64>,
     pipes: BTreeMap<u64, Pipe>,
     /// The pairs of machines cut off from each other, the smaller first.
     cuts: BTreeSet<(u64, u64)>,
@@ -270,6 +273,15 @@ pub(crate) struct World(Arc<Shared>);
 /// The machine, and the home, of a test's own tasks.
 const TEST: u64 = 0;
 
+/// The order of events in a world, finer than its clock, whose instants
+/// many events share: each call gives a later number. A world runs on one
+/// thread, so the numbers of its events follow one another as they do.
+pub(crate) fn order() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    ORDER.fetch_add(1, Ordering::Relaxed)
+}
+
 impl World {
     /// The world of `seed`.
     pub(crate) fn new(seed: u64) -> Self {
@@ -288,6 +300,7 @@ impl World {
                 listeners: BTreeMap::new(),
                 dark: BTreeSet::new(),
                 dead: BTreeSet::new(),
+                ended: BTreeSet::new(),
                 pipes: BTreeMap::new(),
                 cuts: BTreeSet::new(),
                 stalls: BTreeSet::new(),
@@ -376,6 +389,15 @@ impl World {
 
     fn add(&self, home: u64, future: BoxFuture<'static, ()>) -> Task {
         let mut s = self.lock();
+        if s.ended.contains(&home) {
+            // As tokio's executor once it shuts down: the task is dropped
+            // as it is given, on the caller's thread, which may hold locks
+            // that what the task holds takes as it drops. Not under the
+            // world's lock, which that may take too.
+            drop(s);
+            drop(future);
+            return Task::new(|| {});
+        }
         let id = s.id();
         s.tasks.insert(id, Waiting { home, future });
         s.can_go_on(id, home);

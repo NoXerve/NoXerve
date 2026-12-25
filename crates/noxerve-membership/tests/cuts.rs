@@ -46,14 +46,14 @@ fn convictions(
     of: &[WorkerId],
 ) -> Vec<(WorkerId, WorkerId)> {
     let found = |r: &&noxerve_membership::sim::Record| match r.event {
-        Event::Died(id) => by.contains(&r.observer) && of.contains(&id),
+        Event::Died(id, _) => by.contains(&r.observer) && of.contains(&id),
         _ => false,
     };
     sim.records()[from..]
         .iter()
         .filter(found)
         .map(|r| match r.event {
-            Event::Died(id) => (r.observer, id),
+            Event::Died(id, _) => (r.observer, id),
             _ => unreachable!(),
         })
         .collect()

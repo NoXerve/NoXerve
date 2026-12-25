@@ -55,7 +55,7 @@ fn replace_the_others(sim: &mut Sim, n: u64) {
 fn buried(sim: &Sim, by: Option<WorkerId>, subject: WorkerId) -> bool {
     sim.records()
         .iter()
-        .any(|r| r.event == Event::Died(subject) && by.is_none_or(|by| by == r.observer))
+        .any(|r| r.event == Event::Died(subject, None) && by.is_none_or(|by| by == r.observer))
 }
 
 /// The bound of a crash in `n` workers (protocol.md, section 9.2), and one

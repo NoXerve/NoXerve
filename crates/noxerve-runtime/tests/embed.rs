@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use noxerve_runtime::client::{Client, ClientError, Connect};
 use noxerve_runtime::{
-    Decision, Event, FailureKind, Functions, Gone, JoinError, RefusedReason, Reply, Role, Value,
-    Worker, WorkerError,
+    Decision, Event, FailureKind, Functions, Gone, JoinError, RefusedReason, Reply, Role,
+    SharedSecret, Value, Worker, WorkerError,
 };
 use tokio::sync::broadcast;
 
-const SECRET: &[u8] = b"open sesame";
+const SECRET: &[u8] = b"open sesame, the shared secret";
 
 fn functions() -> Functions {
     let count = Arc::new(AtomicI64::new(0));
@@ -55,12 +55,12 @@ fn functions() -> Functions {
 
 async fn worker(name: &str, secret: &[u8], join: Option<&str>) -> Result<Worker, WorkerError> {
     let mut b = Worker::builder("org.example.pair")
-        .credential(secret.to_vec())
+        .admit_shared_secret(SharedSecret::new(secret).unwrap())
         .detail("name", name)
         .map("notes")
         .register("topic")
         .admit(|p| {
-            if p.credential == SECRET {
+            if p.shared_secret == Some(true) {
                 Decision::Allow
             } else {
                 Decision::Deny(format!(
@@ -114,7 +114,9 @@ async fn native_workers_pair_call_lend_share_and_leave() {
     let mut events = a.events();
 
     // A wrong secret is refused, with the reason.
-    let refused = worker("intruder", b"guess", Some(&at)).await.unwrap_err();
+    let refused = worker("intruder", b"a wrong guess of the secret", Some(&at))
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             &refused,
@@ -307,7 +309,7 @@ async fn native_workers_pair_call_lend_share_and_leave() {
     let mut client = Client::connect(
         &at,
         &Connect {
-            credential: SECRET.to_vec(),
+            secret: Some(SharedSecret::new(SECRET).unwrap()),
             ..Connect::default()
         },
     )

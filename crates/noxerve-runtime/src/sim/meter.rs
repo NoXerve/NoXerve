@@ -205,12 +205,24 @@ impl World {
         (count.total(), count.chain(home.id, s.now))
     }
 
-    /// What everybody but `home` sent until now.
-    pub(crate) fn so_far_without(&self, home: &Home) -> Sent {
+    /// What everybody but `home` sent until now: all of it, and the part
+    /// of it of `kind`.
+    pub(crate) fn so_far_without(&self, home: &Home, kind: &str) -> (Sent, Sent) {
         let s = self.lock();
         let (_, count) = s.meter.open.as_ref().expect("a count was started");
-        let others = count.sent.iter().filter(|(id, _)| **id != home.id);
-        others.map(|(_, sent)| all(sent)).fold(Sent::default(), add)
+        let others = || count.sent.iter().filter(|(id, _)| **id != home.id);
+        let sent = others()
+            .map(|(_, sent)| all(sent))
+            .fold(Sent::default(), add);
+        let of = others().filter_map(|(_, sent)| sent.get(kind).copied());
+        (sent, of.fold(Sent::default(), add))
+    }
+
+    /// What each home sent until now, by kind.
+    pub(crate) fn so_far_by_home(&self) -> BTreeMap<u64, BTreeMap<String, Sent>> {
+        let s = self.lock();
+        let (_, count) = s.meter.open.as_ref().expect("a count was started");
+        count.sent.clone()
     }
 
     /// Ends the count, and returns it.
@@ -228,6 +240,8 @@ fn kind_of(frame: &Frame) -> String {
         Frame::Joining(_) => ("link", "joining"),
         Frame::Admitted(_) => ("link", "admitted"),
         Frame::Refused(_) => ("link", "refused"),
+        Frame::WatchStart(_) => ("link", "watch-start"),
+        Frame::StartGone(_) => ("link", "start-gone"),
         Frame::Membership(m) => ("membership", membership(m)),
         Frame::Call(_) => ("call", "request"),
         Frame::Invoke(_) => ("call", "invoke"),
@@ -254,6 +268,8 @@ fn kind_of(frame: &Frame) -> String {
         | Frame::RelayClose(_) => ("relay", "any"),
         Frame::EffectWait(_) => ("effects", "wait"),
         Frame::EffectDone(_) => ("effects", "done"),
+        Frame::Echo(_) | Frame::Echoed(_) => ("link", "echo"),
+        Frame::Drain(_) => ("link", "drain"),
     };
     format!("{of}.{says}")
 }
@@ -296,9 +312,11 @@ fn hold(message: &HoldMessage) -> &'static str {
         },
         HoldMessage::Reply { .. } => "vote",
         HoldMessage::Voters { .. } => "voters",
+        HoldMessage::Withdraw { .. } => "withdraw",
         HoldMessage::Peer { message, .. } => match message {
             HoldPeer::Back { .. } => "back",
             HoldPeer::TakeOver { .. } => "take over",
+            HoldPeer::Unreleased { .. } => "unreleased",
         },
         HoldMessage::Holder { .. } => "holder",
         HoldMessage::Proof(_) => "proof",
@@ -322,6 +340,6 @@ fn blob(message: &BlobMessage) -> &'static str {
         BlobMessage::Pinned { .. } | BlobMessage::Unpinned { .. } => "pinned",
         BlobMessage::Get { .. } => "get",
         BlobMessage::Item { .. } => "item",
-        BlobMessage::Missing(_) => "missing",
+        BlobMessage::Missing { .. } => "missing",
     }
 }

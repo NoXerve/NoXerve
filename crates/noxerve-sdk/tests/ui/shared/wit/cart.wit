@@ -1,0 +1,35 @@
+// An interface written in WIT, for services to share.
+package example:shared@0.1.0;
+
+interface cart {
+    record shop-item {
+        name: string,
+        count: u32,
+        note: option<string>,
+    }
+
+    variant change {
+        added(shop-item),
+        removed(string),
+        cleared,
+    }
+
+    enum size {
+        small,
+        large,
+    }
+
+    flags tags {
+        gift,
+        rush,
+    }
+
+    add: func(item: shop-item) -> u32;
+    apply: func(change: change, size: size, tags: tags) -> list<shop-item>;
+    total: func(counts: tuple<u8, u8, u8, u8, u8>) -> u64;
+}
+
+world service {
+    include noxerve:platform/service-worker@0.1.0;
+    export cart;
+}

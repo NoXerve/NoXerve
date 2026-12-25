@@ -144,8 +144,15 @@ fn the_package_store_refuses_undeclared_kernel_imports() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_starts_in_kernel_mode_only_with_both() {
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    // A host runs one service: the console and the hello service get one
+    // each.
+    let console_host = Arc::new(Host::new(None).unwrap());
+    let hello_host = Arc::new(Host::new(None).unwrap());
     let wasm = |manifest: Manifest, root: &str| {
+        let host = match manifest.service.id.as_str() {
+            CONSOLE => &console_host,
+            _ => &hello_host,
+        };
         Wasm::new(
             host.clone(),
             HELLO_WASM,

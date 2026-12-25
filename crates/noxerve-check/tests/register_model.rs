@@ -64,7 +64,7 @@ fn trace(m: &RegisterModel, path: Path<World, Action>) -> String {
     out
 }
 
-const SAFETY: [&str; 9] = [
+const SAFETY: [&str; 10] = [
     "the history is linearizable",
     "no replica's promise or tag goes down",
     "a replica without its state answers nothing",
@@ -74,6 +74,7 @@ const SAFETY: [&str; 9] = [
     "only a decided growth moves a replica",
     "a replica keeps nothing of a set it left",
     "a recovery of a key with one first set ends once every other replica answered",
+    "no yielder waits on a round that ended",
 ];
 
 fn failures(m: &RegisterModel, c: &impl Checker<RegisterModel>) {

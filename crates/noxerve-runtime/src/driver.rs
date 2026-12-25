@@ -348,6 +348,10 @@ impl Driver {
 
     /// Runs `task` on the executor.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Task {
+        // A task that an operation starts continues the operation's stack
+        // for the depth check.
+        #[cfg(test)]
+        let task = crate::depth::traced(task);
         self.executor.spawn(Box::pin(task))
     }
 
@@ -389,7 +393,11 @@ impl Driver {
     /// pacer if it does not run yet. Before, its ticks only count, so that
     /// the waits of a program that calls from its start end.
     pub(crate) fn drive(self: &Arc<Self>, on_tick: impl FnMut() -> bool + Send + 'static) {
-        *self.on_tick.lock().expect("pacer lock") = Some(Box::new(on_tick));
+        let before = (self.on_tick.lock())
+            .expect("pacer lock")
+            .replace(Box::new(on_tick));
+        // Dropped with the lock released.
+        drop(before);
         self.pace();
     }
 
@@ -442,12 +450,20 @@ impl Driver {
                 tokio::task::yield_now().await;
                 let Some(d) = driver.upgrade() else { break };
                 d.paced.send_modify(|n| *n += 1);
-                let mut on_tick = d.on_tick.lock().expect("pacer lock");
-                if let Some(f) = on_tick.as_mut()
-                    && !f()
-                {
-                    // Nothing left to drive: the ticks only count again.
-                    *on_tick = None;
+                // Called with the lock released: a tick starts tasks, and
+                // what one holds may take locks as it drops.
+                let taken = d.on_tick.lock().expect("pacer lock").take();
+                if let Some(mut f) = taken {
+                    let goes_on = f();
+                    let mut on_tick = d.on_tick.lock().expect("pacer lock");
+                    // Nothing left to drive, the ticks only count again;
+                    // and `drive` may have handed them to another since.
+                    if goes_on && on_tick.is_none() {
+                        *on_tick = Some(f);
+                    } else {
+                        drop(on_tick);
+                        drop(f);
+                    }
                 }
             }
         }));

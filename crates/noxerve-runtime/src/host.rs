@@ -2,8 +2,10 @@
 //! (`noxerve:platform`), and dynamic calls into the worker's own exports.
 //!
 //! Each worker is its own process, so a [`Hosted`] owns its whole wasmtime
-//! store. Several workers never share a process. The platform imports
-//! reach other workers through the worker's [`Mesh`].
+//! store. A [`Host`] runs workers of one service only, and refuses a
+//! second; its guests read coarse clocks and get no threads (see
+//! [`isolation`]). The platform imports reach other workers through the
+//! worker's [`Mesh`].
 //!
 //! The host links one of two worlds into a component. Every component gets
 //! the user world, `service-worker`. The kernel world, `kernel-worker`,
@@ -27,7 +29,7 @@ use noxerve_pkg::{Manifest, StateKind, Storage};
 use noxerve_placement::WorkerId;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, HasSelf, Instance, Linker, ResourceAny, ResourceTable};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder};
 
 use crate::callables::Handle;
@@ -44,9 +46,13 @@ pub use crate::callables::CallableRef;
 mod calls;
 mod guest;
 pub(crate) mod holds;
+mod isolation;
 mod kernel;
 
+#[cfg(test)]
+pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
+pub use isolation::CLOCK_STEP;
 pub use kernel::SessionRef;
 
 /// The bindings of the kernel world, which includes the user world: one
@@ -86,6 +92,13 @@ const EPOCH_TICK: Duration = Duration::from_millis(10);
 /// `callables::call`). The host gives it only when the arguments hold no
 /// callables, since those were moved to the host with the call.
 pub const OWN_CALLABLE: &str = "own-callable:";
+
+/// How the `invalid` error begins that refuses a component's call with no
+/// other worker to run on: its worker is alone in its group. The SDK
+/// recognizes it and runs the function on its own worker if the worker is
+/// still alone when it looks again, and never for a keyed `once` function,
+/// which runs only through its effect record.
+pub const NO_OTHER_WORKER: &str = "no-other-worker:";
 
 /// How a session handle that a client holds is written in values:
 /// `session:<n>`, valid on the connection that opened it.
@@ -132,6 +145,21 @@ pub enum HostError {
     /// the component does not export `noxerve:platform/holds`.
     #[error("{0}")]
     Holds(String),
+    /// The package needs a newer API level than this node serves: its
+    /// `min-level` is above [`noxerve_version::ApiLevel::NEWEST`].
+    #[error("{0}")]
+    Level(String),
+    /// The host runs workers of another service, and runs one service
+    /// only: workers of different services do not share a process.
+    #[error(
+        "this host runs workers of {runs}, and runs one service only: {refused} needs a process of its own"
+    )]
+    OtherService {
+        /// The service the host runs.
+        runs: String,
+        /// The service refused.
+        refused: String,
+    },
 }
 
 impl HostError {
@@ -139,8 +167,11 @@ impl HostError {
     pub fn failure(&self) -> Failure {
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
+            HostError::Level(_) => FailureKind::Unavailable,
             HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
-            HostError::KernelMode(_) | HostError::Holds(_) => FailureKind::Denied,
+            HostError::KernelMode(_) | HostError::Holds(_) | HostError::OtherService { .. } => {
+                FailureKind::Denied
+            }
             _ => FailureKind::Failed,
         };
         Failure::new(kind, self.to_string())
@@ -173,8 +204,10 @@ impl From<CallError> for Failure {
     }
 }
 
-/// The engine and the platform imports. One per process is enough: it
-/// can host any number of components.
+/// The engine and the platform imports, for the workers of one service:
+/// the first whose component the host compiles or runs. It refuses any
+/// other service ([`HostError::OtherService`]), so a process that embeds
+/// it holds one service's code and secrets.
 pub struct Host {
     engine: Engine,
     /// The user world, `service-worker`, for every component.
@@ -183,18 +216,22 @@ pub struct Host {
     /// mode only.
     kernel: Linker<WorkerState>,
     ticking: Arc<AtomicBool>,
+    service: isolation::OneService,
 }
 
 impl Host {
     /// Creates the engine. With `cache_dir`, compiled components are cached
-    /// there, so a process that restarts, or another process on the same
-    /// machine, skips compilation.
+    /// there, so a process that restarts, or another process of the same
+    /// account on the same machine, skips compilation. The directory is
+    /// made private to the account (see [`noxerve_net::create_private_dir`]),
+    /// and one that cannot be is refused: wasmtime trusts the compiled code
+    /// it finds there, and its names show which components run.
     pub fn new(cache_dir: Option<&Path>) -> Result<Self, HostError> {
-        let mut config = Config::new();
-        config.wasm_component_model(true);
-        config.epoch_interruption(true);
+        let mut config = isolation::config();
         if let Some(dir) = cache_dir {
-            std::fs::create_dir_all(dir)?;
+            // wasmtime runs the native code it finds there: the directory
+            // is this account's alone, and another account's is refused.
+            noxerve_net::create_private_dir(dir)?;
             let mut cache = wasmtime::CacheConfig::new();
             cache.with_directory(std::path::absolute(dir)?);
             config.cache(Some(wasmtime::Cache::new(cache)?));
@@ -230,7 +267,19 @@ impl Host {
             user,
             kernel,
             ticking,
+            service: Default::default(),
         })
+    }
+
+    /// The service whose workers this host runs, once it runs one.
+    pub fn service(&self) -> Option<&str> {
+        self.service.get()
+    }
+
+    /// Takes `service` as this host's service, or refuses it if the host
+    /// runs workers of another.
+    pub(crate) fn claim(&self, service: &str) -> Result<(), HostError> {
+        self.service.claim(service)
     }
 
     /// Compiles a component (or loads it from the cache).
@@ -344,6 +393,8 @@ impl Hosted {
         manifest: Manifest,
         config: HostedConfig,
     ) -> Result<Self, HostError> {
+        check_level(&manifest)?;
+        host.claim(&manifest.service.id)?;
         check_mode(&host.engine, component, &manifest, config.kernel.is_some())?;
         let linker = if config.kernel.is_some() {
             &host.kernel
@@ -626,14 +677,21 @@ fn check_mode(
     }
 }
 
+/// Refuses a package whose `min-level` is above the newest API level this
+/// node serves.
+fn check_level(manifest: &Manifest) -> Result<(), HostError> {
+    crate::packages::too_new(manifest).map_or(Ok(()), |why| Err(HostError::Level(why)))
+}
+
 /// `example:hello/greet@0.1.0` → `greet`.
 fn short_name(interface: &str) -> &str {
     let tail = interface.rsplit_once('/').map_or(interface, |(_, t)| t);
     tail.split_once('@').map_or(tail, |(n, _)| n)
 }
 
-/// The worker's WASI context and its storage spaces: no environment, no
-/// arguments, no network sockets, and no files except the spaces its
+/// The worker's WASI context and its storage spaces: clocks in steps of
+/// [`CLOCK_STEP`], no environment, no arguments, no network sockets, and
+/// no files except the spaces its
 /// manifest declares, each held to its size, and the package's assets,
 /// read-only. The host serves `wasi:filesystem` itself (see
 /// [`crate::spaces`]); wasmtime-wasi's has no preopens and is not linked.
@@ -644,6 +702,8 @@ fn sandbox(
 ) -> Result<(WasiCtx, SpacesCtx), HostError> {
     let mut b = WasiCtxBuilder::new();
     b.inherit_stderr();
+    b.wall_clock(isolation::CoarseWall)
+        .monotonic_clock(isolation::CoarseMonotonic::new());
     b.allow_tcp(false)
         .allow_udp(false)
         .allow_ip_name_lookup(false);

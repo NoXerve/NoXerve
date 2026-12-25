@@ -4,8 +4,10 @@
 //! # What is modelled
 //!
 //! - **Time.** There is none. At any moment, any message in flight may
-//!   arrive, or the candidate may take a round ([`HoldCandidate::tick`]). So a
-//!   voter takes any number of the candidate's rounds to answer.
+//!   arrive, or membership's heartbeat may come
+//!   ([`HoldCandidate::heartbeat`]), with the candidate told to go on
+//!   ([`HoldCandidate::resume`]). So a voter takes any number of heartbeats
+//!   to answer.
 //! - **Deaths.** Up to [`VotesModel::deaths`] voters stop for good.
 //! - **Losses.** Up to [`VotesModel::losses`] answers are lost.
 //! - **Cuts.** Up to [`VotesModel::cuts`] times, the candidate is cut off
@@ -14,6 +16,11 @@
 //! - **No way.** A request to a voter that is dead, or while the candidate is
 //!   cut off, arrives nowhere: the links say so, after any number of rounds
 //!   ([`HoldCandidate::unreachable`]).
+//! - **Closed links.** Links lose nothing unless they close: a lost answer,
+//!   a cut and a death close the link, and both ends hear it at once
+//!   ([`HoldCandidate::link_closed`], [`HoldVoter::link_closed`]). Once a
+//!   cut is mended, the candidate hears that the voters are back
+//!   ([`HoldCandidate::voter_back`]).
 //!
 //! What is in flight about a round that ended is dropped, but for requests
 //! that a live voter may still take: the candidate counts none of it.
@@ -119,8 +126,8 @@ pub struct VotesModel {
     pub cuts: u8,
     /// The candidate starts no attempt after this many of its rounds.
     pub rounds: u64,
-    /// A planted bug, or none: [`Mutant::Deadline`], [`Mutant::DeafToLinks`]
-    /// or [`Mutant::ForgottenVote`].
+    /// A planted bug, or none: [`Mutant::Deadline`] or
+    /// [`Mutant::DeafToLinks`].
     pub mutant: Mutant,
 }
 
@@ -140,9 +147,6 @@ impl VotesModel {
         HoldConfig::new([1, 2, 3])
             .expect("three voters")
             .with_scheme(MODEL)
-            .with_step(1)
-            .with_retry(1)
-            .with_resend(1)
     }
 
     fn outputs(w: &mut World, was: bool, out: Vec<Output>) {
@@ -191,13 +195,18 @@ impl VotesModel {
             w.out.insert(voter);
         }
         let was = w.candidate.is_attempting();
-        // The planted bug: a voter counts as unable although it voted.
-        let gone = (1..=3).filter(|v| w.out.contains(v)).count() >= 2;
-        let out = if self.mutant == Mutant::ForgottenVote && was && gone {
-            w.candidate.abandon()
-        } else {
-            w.candidate.unreachable(voter, round)
-        };
+        let out = w.candidate.unreachable(voter, round);
+        Self::outputs(w, was, out);
+    }
+
+    /// The link between the candidate and `voter` closed: both hear it.
+    fn closed(&self, w: &mut World, voter: WorkerId) {
+        if self.mutant == Mutant::DeafToLinks {
+            return;
+        }
+        w.voters[voter as usize - 1].link_closed(ASKS, 0);
+        let was = w.candidate.is_attempting();
+        let out = w.candidate.link_closed(voter);
         Self::outputs(w, was, out);
     }
 }
@@ -267,7 +276,7 @@ impl Model for VotesModel {
                     Msg::Request(request) => {
                         let voter = &mut w.voters[e.to as usize - 1];
                         voter.lifetime(ASKS, 1);
-                        let reply = answer(self.mutant, voter, ASKS, &request, false);
+                        let reply = answer(self.mutant, voter, ASKS, 0, &request, false);
                         let (instance, key) = (Instance::default(), ModelKey(e.to));
                         let signed = SignedReply::sign(reply, ASKS, &instance, 0, &key);
                         w.net.insert(Envelope {
@@ -286,12 +295,17 @@ impl Model for VotesModel {
                         let out = w.candidate.handle(e.from, reply);
                         Self::outputs(&mut w, was, out);
                     }
-                    Msg::Peer(_) | Msg::Effect(_) | Msg::Recover | Msg::Recovery(_) => {}
+                    Msg::Peer(_)
+                    | Msg::Effect(_)
+                    | Msg::Withdraw(_)
+                    | Msg::Recover
+                    | Msg::Recovery(_) => {}
                 }
             }
             Action::Lose(e) => {
                 w.losses -= 1;
                 w.net.remove(&e);
+                self.closed(&mut w, e.from);
             }
             Action::Tick => {
                 let was = w.candidate.is_attempting();
@@ -299,7 +313,9 @@ impl Model for VotesModel {
                 let out = if late {
                     w.candidate.abandon()
                 } else {
-                    w.candidate.tick()
+                    let mut out = w.candidate.heartbeat();
+                    out.extend(w.candidate.resume());
+                    out
                 };
                 if self.mutant == Mutant::Deadline {
                     w.age += 1;
@@ -309,6 +325,7 @@ impl Model for VotesModel {
             Action::Die(v) => {
                 w.dead.insert(v);
                 Self::forget(&mut w);
+                self.closed(&mut w, v);
             }
             Action::Cut => {
                 w.cut = true;
@@ -321,8 +338,21 @@ impl Model for VotesModel {
                     w.net.remove(e);
                 }
                 Self::forget(&mut w);
+                for v in 1..=3 {
+                    self.closed(&mut w, v);
+                }
             }
-            Action::Mend => w.cut = false,
+            Action::Mend => {
+                w.cut = false;
+                if self.mutant != Mutant::DeafToLinks {
+                    let alive: Vec<WorkerId> = (1..=3).filter(|v| !w.dead.contains(v)).collect();
+                    for v in alive {
+                        let was = w.candidate.is_attempting();
+                        let out = w.candidate.voter_back(v);
+                        Self::outputs(&mut w, was, out);
+                    }
+                }
+            }
         }
         Some(w)
     }

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 330" width="480" height="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8c959f">
-<title>hold, replaced after a crash: frames but for the announcement: 42 at 3, 800 at 30, 2,452 at 300, 3,731 at 1,000 workers. Declared growth: constant, broken at 300 and 1,000.</title>
+<title>hold, replaced after a crash: frames but for the announcement: 3 at 3, 15.4 at 30, 14.2 at 300, 17 at 1,000 workers. Declared growth: constant, broken at 1,000.</title>
 <text x="10" y="22" font-size="13" font-weight="600">hold, replaced after a crash: frames but for the announcement</text>
 <path d="M10.0,44.0 L34.0,44.0" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
 <circle cx="22.0" cy="44.0" r="4.5" fill="#f8c02c"/>
@@ -9,34 +9,32 @@
 <path d="M326.0,37.0 l7,7 l-7,7 l-7,-7 z" fill="#fc9c18"/>
 <text x="340.0" y="48.0" text-anchor="start">breaks a rule</text>
 <path d="M92,258.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
-<text x="84.0" y="262.0" text-anchor="end">10</text>
-<path d="M92,195.3 H446" stroke="#8c959f" stroke-opacity="0.3"/>
-<text x="84.0" y="199.3" text-anchor="end">100</text>
-<path d="M92,132.7 H446" stroke="#8c959f" stroke-opacity="0.3"/>
-<text x="84.0" y="136.7" text-anchor="end">1,000</text>
+<text x="84.0" y="262.0" text-anchor="end">1</text>
+<path d="M92,164.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="168.0" text-anchor="end">10</text>
 <path d="M92,70.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
-<text x="84.0" y="74.0" text-anchor="end">10 k</text>
-<path d="M237.3,138.7 L358.6,138.7 L422.0,138.7" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
-<path d="M116.0,218.9 L237.3,138.7" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
-<path d="M237.3,138.7 L358.6,108.3" fill="none" stroke="#fc9c18" stroke-width="2.5"/>
-<path d="M358.6,108.3 L422.0,96.8" fill="none" stroke="#fc9c18" stroke-width="2.5"/>
-<circle cx="116.0" cy="218.9" r="4.5" fill="#f8c02c"/>
-<circle cx="237.3" cy="138.7" r="4.5" fill="#f8c02c"/>
-<path d="M358.6,101.3 l7,7 l-7,7 l-7,-7 z" fill="#fc9c18"/>
-<path d="M422.0,89.8 l7,7 l-7,7 l-7,-7 z" fill="#fc9c18"/>
+<text x="84.0" y="74.0" text-anchor="end">100</text>
+<path d="M237.3,146.4 L358.6,146.4 L422.0,146.4" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
+<path d="M116.0,213.2 L237.3,146.4" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M237.3,146.4 L358.6,149.5" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M358.6,149.5 L422.0,142.3" fill="none" stroke="#fc9c18" stroke-width="2.5"/>
+<circle cx="116.0" cy="213.2" r="4.5" fill="#f8c02c"/>
+<circle cx="237.3" cy="146.4" r="4.5" fill="#f8c02c"/>
+<circle cx="358.6" cy="149.5" r="4.5" fill="#f8c02c"/>
+<path d="M422.0,135.3 l7,7 l-7,7 l-7,-7 z" fill="#fc9c18"/>
 <text x="10.0" y="282.0" text-anchor="start">workers</text>
 <text x="116.0" y="282.0" text-anchor="middle">3</text>
 <text x="237.3" y="282.0" text-anchor="middle">30</text>
 <text x="358.6" y="282.0" text-anchor="middle">300</text>
 <text x="422.0" y="282.0" text-anchor="middle">1,000</text>
 <text x="10.0" y="300.0" text-anchor="start">measured</text>
-<text x="116.0" y="300.0" text-anchor="middle">42</text>
-<text x="237.3" y="300.0" text-anchor="middle">800</text>
-<text x="358.6" y="300.0" text-anchor="middle">2,452</text>
-<text x="422.0" y="300.0" text-anchor="middle">3,731</text>
+<text x="116.0" y="300.0" text-anchor="middle">3</text>
+<text x="237.3" y="300.0" text-anchor="middle">15.4</text>
+<text x="358.6" y="300.0" text-anchor="middle">14.2</text>
+<text x="422.0" y="300.0" text-anchor="middle">17</text>
 <text x="10.0" y="318.0" text-anchor="start">declared</text>
 <text x="116.0" y="318.0" text-anchor="middle">–</text>
-<text x="237.3" y="318.0" text-anchor="middle">800</text>
-<text x="358.6" y="318.0" text-anchor="middle">800</text>
-<text x="422.0" y="318.0" text-anchor="middle">800</text>
+<text x="237.3" y="318.0" text-anchor="middle">15.4</text>
+<text x="358.6" y="318.0" text-anchor="middle">15.4</text>
+<text x="422.0" y="318.0" text-anchor="middle">15.4</text>
 </svg>

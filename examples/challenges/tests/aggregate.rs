@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use noxerve_example_challenges::aggregate::{self, Monoid, Part, Stats};
-use noxerve_example_challenges::cluster::{Cluster, eventually_async};
+use noxerve_example_challenges::cluster::{Cluster, eventually_async, say};
 use noxerve_runtime::{Value, Worker};
 
 const SERVICE: &str = "org.example.challenges.aggregate";
@@ -72,7 +72,12 @@ async fn answers_are_exact_or_say_what_is_missing() {
     // missing, and the answer says so.
     c.net.heal();
     c.crash(2).await;
+    say("worker 0 asks every worker for its part");
     let answer = aggregate::query(c.worker(0)).await.unwrap();
+    say(format_args!(
+        "worker 0 has the answer, {:?} missing",
+        answer.missing
+    ));
     if answer.missing.is_empty() {
         assert_eq!(answer.stats, truth());
     } else {

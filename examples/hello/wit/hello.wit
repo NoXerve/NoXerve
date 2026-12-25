@@ -26,9 +26,9 @@ interface greet {
     /// any. Any worker answers for every name.
     seen: func(name: string) -> option<worker-id>;
 
-    /// Gets the greeter of worker `worker` with a peer call, invokes it from
-    /// here, and returns its greeting.
-    relay: func(worker: worker-id) -> result<string, string>;
+    /// Gets the greeter of the other worker responsible for `key`, with a
+    /// call by key, invokes it from here, and returns its greeting.
+    relay: func(key: string) -> result<string, string>;
 
     /// A tenure of a hold: the token's epoch and sequence, its holder, and
     /// the certificate of its grant, which a sink checks.

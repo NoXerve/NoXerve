@@ -1,69 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1090 316" width="1090" height="316" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-<title>Three nodes (machines) run services X and Y. Each service runs as many workers, each its own process that embeds the NoXerve runtime library; a stack is several workers of one service on one node. Workers talk peer-to-peer through the NoXerve protocol: shared memory on the same node, QUIC with mutual TLS between nodes.</title>
-<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker></defs>
-<rect x="10" y="10" width="420" height="224" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1090 276" width="1090" height="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Three nodes (machines) run services X and Y. Every worker runs in its own WebAssembly VM instance with NoXerve linked in. Nothing of NoXerve runs on its own: workers on a node share only files, NoXerve's compiled code and the node's folders. Nodes talk peer to peer through the NoXerve protocol, over QUIC with mutual TLS.</title>
+<rect x="10" y="10" width="420" height="184" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
 <text x="220.0" y="34" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">Node A</text>
-<rect x="450" y="10" width="190" height="224" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
+<rect x="450" y="10" width="190" height="184" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
 <text x="545.0" y="34" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">Node B</text>
-<rect x="660" y="10" width="420" height="224" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
+<rect x="660" y="10" width="420" height="184" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
 <text x="870.0" y="34" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">Node C</text>
-<rect x="46.75" y="48.75" width="148.5" height="88.5" rx="6" fill="#fdefc4" stroke="#303434" stroke-width="1.5"/>
-<path d="M46.75,100 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
-<rect x="38.75" y="56.75" width="148.5" height="88.5" rx="6" fill="#fdefc4" stroke="#303434" stroke-width="1.5"/>
-<path d="M38.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
-<path d="M30,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#fdefc4"/>
-<text x="105.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
-<text x="105.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">3 workers on this node</text>
-<path d="M30,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="105.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
-<rect x="30.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
-<rect x="268.75" y="56.75" width="148.5" height="88.5" rx="6" fill="#ffffff" stroke="#303434" stroke-width="1.5"/>
-<path d="M268.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
-<path d="M260,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
-<text x="335.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service Y</text>
-<text x="335.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">2 workers on this node</text>
-<path d="M260,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="335.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
-<rect x="260.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
-<rect x="478.75" y="56.75" width="148.5" height="88.5" rx="6" fill="#fdefc4" stroke="#303434" stroke-width="1.5"/>
-<path d="M478.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
-<path d="M470,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#fdefc4"/>
-<text x="545.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
-<text x="545.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">2 workers on this node</text>
-<path d="M470,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="545.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
-<rect x="470.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
-<path d="M680,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#fdefc4"/>
-<text x="755.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
-<text x="755.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">1 worker on this node</text>
-<path d="M680,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="755.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
-<rect x="680.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
-<rect x="926.75" y="48.75" width="148.5" height="88.5" rx="6" fill="#ffffff" stroke="#303434" stroke-width="1.5"/>
-<path d="M926.75,100 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
-<rect x="918.75" y="56.75" width="148.5" height="88.5" rx="6" fill="#ffffff" stroke="#303434" stroke-width="1.5"/>
-<path d="M918.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
-<path d="M910,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
-<text x="985.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service Y</text>
-<text x="985.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">3 workers on this node</text>
-<path d="M910,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="985.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
-<rect x="910.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
-<rect x="30" y="176" width="380" height="40" rx="6" fill="#303434"/>
-<text x="220.0" y="201.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system</text>
-<rect x="470" y="176" width="150" height="40" rx="6" fill="#303434"/>
-<text x="545.0" y="201.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system</text>
-<rect x="680" y="176" width="380" height="40" rx="6" fill="#303434"/>
-<text x="870.0" y="201.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system</text>
-<line x1="200" y1="138" x2="256" y2="138" stroke="#8c959f" stroke-width="1.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-<text x="228.0" y="128" font-size="11" fill="#8c959f" text-anchor="middle">shared</text>
-<text x="228.0" y="156" font-size="11" fill="#8c959f" text-anchor="middle">memory</text>
-<line x1="834" y1="138" x2="906" y2="138" stroke="#8c959f" stroke-width="1.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-<text x="870.0" y="128" font-size="11" fill="#8c959f" text-anchor="middle">shared</text>
-<text x="870.0" y="156" font-size="11" fill="#8c959f" text-anchor="middle">memory</text>
-<line x1="220" y1="234" x2="220" y2="266" stroke="#8c959f" stroke-width="1.5"/>
-<line x1="545" y1="234" x2="545" y2="266" stroke="#8c959f" stroke-width="1.5"/>
-<line x1="870" y1="234" x2="870" y2="266" stroke="#8c959f" stroke-width="1.5"/>
-<rect x="10" y="266" width="1070" height="40" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="6 4"/>
-<text x="545" y="291" font-size="13" fill="#8c959f" text-anchor="middle">Peer-to-peer links between workers: QUIC with mutual TLS</text>
+<rect x="46.75" y="44.75" width="148.5" height="70.5" rx="6" fill="#fdefc4"/>
+<path d="M46.75,88 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="46.75" y="44.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="38.75" y="52.75" width="148.5" height="70.5" rx="6" fill="#fdefc4"/>
+<path d="M38.75,96 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="38.75" y="52.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="30.75" y="60.75" width="148.5" height="70.5" rx="6" fill="#fdefc4"/>
+<path d="M30.75,104 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="30.75" y="60.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<text x="105" y="79" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
+<text x="105" y="95" font-size="11" fill="#1f2328" text-anchor="middle">3 workers on this node</text>
+<text x="105" y="122.5" font-size="12" fill="#303434" text-anchor="middle" font-weight="600">NoXerve + WASM VM</text>
+<rect x="268.75" y="52.75" width="148.5" height="70.5" rx="6" fill="#ffffff"/>
+<path d="M268.75,96 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="268.75" y="52.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="260.75" y="60.75" width="148.5" height="70.5" rx="6" fill="#ffffff"/>
+<path d="M260.75,104 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="260.75" y="60.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<text x="335" y="79" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service Y</text>
+<text x="335" y="95" font-size="11" fill="#1f2328" text-anchor="middle">2 workers on this node</text>
+<text x="335" y="122.5" font-size="12" fill="#303434" text-anchor="middle" font-weight="600">NoXerve + WASM VM</text>
+<rect x="478.75" y="52.75" width="148.5" height="70.5" rx="6" fill="#fdefc4"/>
+<path d="M478.75,96 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="478.75" y="52.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="470.75" y="60.75" width="148.5" height="70.5" rx="6" fill="#fdefc4"/>
+<path d="M470.75,104 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="470.75" y="60.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<text x="545" y="79" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
+<text x="545" y="95" font-size="11" fill="#1f2328" text-anchor="middle">2 workers on this node</text>
+<text x="545" y="122.5" font-size="12" fill="#303434" text-anchor="middle" font-weight="600">NoXerve + WASM VM</text>
+<rect x="680.75" y="60.75" width="148.5" height="70.5" rx="6" fill="#fdefc4"/>
+<path d="M680.75,104 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="680.75" y="60.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<text x="755" y="79" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
+<text x="755" y="95" font-size="11" fill="#1f2328" text-anchor="middle">1 worker on this node</text>
+<text x="755" y="122.5" font-size="12" fill="#303434" text-anchor="middle" font-weight="600">NoXerve + WASM VM</text>
+<rect x="926.75" y="44.75" width="148.5" height="70.5" rx="6" fill="#ffffff"/>
+<path d="M926.75,88 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="926.75" y="44.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="918.75" y="52.75" width="148.5" height="70.5" rx="6" fill="#ffffff"/>
+<path d="M918.75,96 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="918.75" y="52.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="910.75" y="60.75" width="148.5" height="70.5" rx="6" fill="#ffffff"/>
+<path d="M910.75,104 h148.5 v21.75 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
+<rect x="910.75" y="60.75" width="148.5" height="70.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<text x="985" y="79" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service Y</text>
+<text x="985" y="95" font-size="11" fill="#1f2328" text-anchor="middle">3 workers on this node</text>
+<text x="985" y="122.5" font-size="12" fill="#303434" text-anchor="middle" font-weight="600">NoXerve + WASM VM</text>
+<rect x="30" y="142" width="380" height="40" rx="6" fill="#303434"/>
+<text x="220.0" y="159" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system</text>
+<text x="220.0" y="174" font-size="11" fill="#d5d8dc" text-anchor="middle">shared files: compiled NoXerve, packages, folders</text>
+<rect x="470" y="142" width="150" height="40" rx="6" fill="#303434"/>
+<text x="545.0" y="159" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system</text>
+<text x="545.0" y="174" font-size="11" fill="#d5d8dc" text-anchor="middle">shared files</text>
+<rect x="680" y="142" width="380" height="40" rx="6" fill="#303434"/>
+<text x="870.0" y="159" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system</text>
+<text x="870.0" y="174" font-size="11" fill="#d5d8dc" text-anchor="middle">shared files: compiled NoXerve, packages, folders</text>
+<line x1="220" y1="194" x2="220" y2="226" stroke="#8c959f" stroke-width="1.5"/>
+<line x1="545" y1="194" x2="545" y2="226" stroke="#8c959f" stroke-width="1.5"/>
+<line x1="870" y1="194" x2="870" y2="226" stroke="#8c959f" stroke-width="1.5"/>
+<rect x="10" y="226" width="1070" height="40" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="545" y="251" font-size="13" fill="#8c959f" text-anchor="middle">Peer-to-peer links between nodes: QUIC with mutual TLS</text>
 </svg>

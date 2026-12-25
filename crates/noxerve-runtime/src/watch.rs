@@ -535,7 +535,10 @@ async fn run(
             .lock()
             .expect("inboxes lock")
             .remove(&task.id);
-        if let Some(s) = *task.serving.lock().expect("serving lock") {
+        // Closed with the lock released: closing sends, which may start a
+        // task.
+        let serving = *task.serving.lock().expect("serving lock");
+        if let Some(s) = serving {
             close(&m, &task, s);
         }
     }

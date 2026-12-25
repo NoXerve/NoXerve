@@ -176,8 +176,18 @@ fn a_contender_whose_links_fail_for_a_while_keeps_its_place() {
                 let token = hold.acquire().await;
                 *told.lock().unwrap() = Some(token);
             });
+            // The attempt ends without a majority. A release takes a majority
+            // of the voters, so the first-ranked worker, a voter itself, may
+            // have been cut off before the release reached it: then its own
+            // vote still names the worker that released, and refuses.
             let got = lead(first).try_acquire().await;
-            assert_eq!(got, Err(HoldError::NoMajority), "seed {seed}");
+            let released = group.worker(1).unwrap().id();
+            let ended = match got {
+                Err(HoldError::NoMajority) => true,
+                Err(HoldError::Refused(Refusal::Held { holder })) => holder == released,
+                _ => false,
+            };
+            assert!(ended, "seed {seed}: {got:?}");
             let other = lead(others[0]).acquire().await.unwrap();
             assert!(acquired.lock().unwrap().is_none());
 
@@ -496,19 +506,37 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
             let failed = Arc::new(AtomicBool::new(false));
             let mut met = 0;
             for _ in 0..20 {
-                let link = one.mesh().member_link(two).await.unwrap();
+                // The direct link: after the breaks before, the worker may
+                // reach two through a relay for a while, and dials an
+                // address that did not answer again only from its next
+                // membership round.
+                let mut rounds = one.mesh().rounds();
+                rounds.borrow_and_update();
+                rounds.changed().await.unwrap();
+                let link = one.mesh().direct_link(two).await.unwrap();
                 group.world.break_way(1, 2);
-                // The link hears of it as it sends.
-                link.post(&Frame::Hold(announcement())).unwrap();
-                while !link.is_closed() {
-                    if link.post(&Frame::Hold(announcement())).is_err() && !link.is_closed() {
-                        met += 1;
-                        let failed = failed.clone();
-                        let told = move || failed.store(true, Ordering::Relaxed);
-                        (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
-                        break;
+                // The link hears of it as it sends. Each frame is written or
+                // dropped as the link closes; the next is posted once that is
+                // known.
+                loop {
+                    let (sent, written) = tokio::sync::oneshot::channel();
+                    let sent = Box::new(move || {
+                        let _ = sent.send(());
+                    });
+                    match link.post_then(&Frame::Hold(announcement()), Some(sent)) {
+                        Err(_) if !link.is_closed() => {
+                            met += 1;
+                            let failed = failed.clone();
+                            let told = move || failed.store(true, Ordering::Relaxed);
+                            (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
+                            break;
+                        }
+                        Err(_) => break,
+                        Ok(()) => {
+                            let out = written.await.is_ok();
+                            assert!(!out, "seed {seed}: a frame went out on a way that broke");
+                        }
                     }
-                    tokio::task::yield_now().await;
                 }
                 let got = hold.try_acquire().await;
                 assert!(got.is_ok(), "seed {seed}: {got:?}");

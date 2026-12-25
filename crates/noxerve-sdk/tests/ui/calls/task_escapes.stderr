@@ -1,0 +1,21 @@
+error[E0521]: borrowed data escapes outside of method
+  --> tests/ui/calls/task_escapes.rs:29:9
+   |
+15 | #[noxerve::service]
+   | ------------------- lifetime `'call` defined here
+...
+28 |     pub async fn restock(&self, item: String) -> Result<u64> {
+   |                          ----- `self` is only valid in the method body
+29 |         KEPT.with(|k| *k.borrow_mut() = Some(self.price(item)));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |         |
+   |         `self` escapes the method body here
+   |         argument requires that `'call` must outlive `'static`
+   |
+note: `'static` lifetime requirement from `LocalKey::<T>::with` introduced here
+  --> $RUST/std/src/thread/local.rs
+   |
+   = note: lifetime requirement introduced here
+  ::: $RUST/std/src/thread/local.rs
+   |
+   = note: lifetime requirement introduced here

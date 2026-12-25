@@ -111,7 +111,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 HoldEvent::Held(t) => say!("held {}", token(t)),
                 HoldEvent::Lost(t, why) => say!("lost {} {why:?}", token(t)),
-                HoldEvent::Confirmed(_) => {}
+                HoldEvent::Confirmed(_) | HoldEvent::Unconfirmed(_) => {}
                 HoldEvent::Holder(w, t) => say!("holder {w} {}", token(t)),
                 HoldEvent::Evicted(w) => say!("evicted {w}"),
             }

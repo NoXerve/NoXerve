@@ -53,6 +53,144 @@ pub(crate) async fn call_as_component(
     Ok(s.take(payload).unwrap().unwrap().0)
 }
 
+/// A component on the worker of `mesh`, as the host sees it: what it gets
+/// from the platform's imports. `state` is what its manifest declares.
+pub(crate) struct Component(
+    WorkerState,
+    /// The hold it holds, and its token.
+    Option<(
+        wasmtime::component::Resource<holds::HoldingRef>,
+        wasmtime::component::Resource<holds::TokenRef>,
+    )>,
+);
+
+/// Which worker a component's call with a deadline goes to. None names
+/// a worker (rule G1).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Peer<'a> {
+    /// One the host chooses by load: `peer.call-any-within`.
+    Any,
+    /// The one responsible for this key: `peer.call-key-within`.
+    Key(&'a [u8]),
+}
+
+impl Component {
+    pub(crate) fn on(mesh: &Arc<Mesh>, state: &[(&str, StateKind)]) -> Self {
+        let mut s = state_on(mesh);
+        s.declared = state.iter().map(|&(n, k)| (n.to_string(), k)).collect();
+        Self(s, None)
+    }
+
+    fn reply(&mut self, got: Result<WitPayload, WitError>) -> Result<Value, String> {
+        let payload = got.map_err(|e| format!("{e:?}"))?;
+        Ok(self.0.take(payload).unwrap().unwrap().0)
+    }
+
+    /// `peer.call-any` of `function`, ending by the host's own deadline.
+    pub(crate) async fn call_any(
+        &mut self,
+        function: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let got = self.0.call_any(function.into(), args).await.unwrap();
+        self.reply(got)
+    }
+
+    /// `function` with `args` through `peer.call-any-within` or
+    /// `call-key-within`, as `to` says, ending `within` nanoseconds from
+    /// now.
+    pub(crate) async fn call_within(
+        &mut self,
+        to: Peer<'_>,
+        function: &str,
+        args: Vec<Value>,
+        within: u64,
+    ) -> Result<Value, String> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let f = function.to_string();
+        let got = match to {
+            Peer::Any => self.0.call_any_within(f, args, within).await,
+            Peer::Key(key) => {
+                self.0
+                    .call_key_within(key.to_vec(), 0, f, args, within)
+                    .await
+            }
+        };
+        self.reply(got.unwrap())
+    }
+
+    /// `peer.broadcast-within` of `function`, ending `within` nanoseconds
+    /// from now: each other worker's answer.
+    pub(crate) async fn broadcast_within(
+        &mut self,
+        function: &str,
+        args: Vec<Value>,
+        within: u64,
+    ) -> Vec<(WorkerId, Result<Value, String>)> {
+        use bindings::noxerve::platform::peer::Host;
+        let args = self.0.give(&Value::List(args), Vec::new()).unwrap();
+        let got = self.0.broadcast_within(function.into(), args, within).await;
+        let got = got.unwrap().into_iter();
+        got.map(|(w, answer)| (w, self.reply(answer))).collect()
+    }
+
+    fn store(&mut self, name: &str) -> wasmtime::component::Resource<StoreRef> {
+        self.0.table.push(StoreRef { name: name.into() }).unwrap()
+    }
+
+    /// `state.store.get` of `key` in `name`.
+    pub(crate) async fn get(&mut self, name: &str, key: &[u8]) -> Result<Option<Value>, String> {
+        use bindings::noxerve::platform::state::HostStore;
+        let store = self.store(name);
+        let got = self.0.get(store, key.to_vec()).await.unwrap();
+        match got.map_err(|e| format!("{e:?}"))? {
+            Some(payload) => self.reply(Ok(payload)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// `state.store.put` of `value` under `key` in `name`.
+    pub(crate) async fn put(
+        &mut self,
+        name: &str,
+        key: &[u8],
+        value: &Value,
+    ) -> Result<(), String> {
+        use bindings::noxerve::platform::state::HostStore;
+        let store = self.store(name);
+        let value = self.0.give(value, Vec::new()).unwrap();
+        let got = self.0.put(store, key.to_vec(), value).await.unwrap();
+        got.map_err(|e| format!("{e:?}"))
+    }
+
+    /// `hold.holding.try-acquire` of the hold `name`: whether it got it.
+    pub(crate) async fn try_acquire(&mut self, name: &str) -> Result<bool, String> {
+        use bindings::noxerve::platform::hold::HostHolding;
+        use wasmtime::component::Resource;
+        let open = self.0.open(name.into(), None).await.unwrap();
+        let holding = open.map_err(|e| format!("{e:?}"))?;
+        let again = Resource::<holds::HoldingRef>::new_borrow(holding.rep());
+        match self.0.try_acquire(holding).await.unwrap() {
+            Ok(token) => {
+                self.1 = Some((again, token));
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// `hold.holding.release` of the hold it got last.
+    pub(crate) async fn release(&mut self) -> Result<(), String> {
+        use bindings::noxerve::platform::hold::HostHolding;
+        let (holding, token) = self.1.take().ok_or("holds nothing")?;
+        let released = self.0.release(holding, token).await.unwrap();
+        released.map_err(|e| format!("{e:?}"))
+    }
+}
+
 /// Hosts the hello component as the service `manifest` describes,
 /// with the grant `kernel`.
 pub(super) async fn spawn_with(
@@ -91,6 +229,7 @@ async fn spawn_component(
         blobs: Default::default(),
         lending: Default::default(),
         credential: Vec::new(),
+        secret: None,
         detail: Default::default(),
         announced: Default::default(),
         admit: Arc::new(|_| crate::Decision::Allow),
@@ -183,6 +322,39 @@ async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
     assert_eq!(seen.groups, ["ops"]);
     assert_eq!(seen.issuer, issuer.public_key());
     assert_eq!(seen.credential_id.len(), 64);
+}
+
+/// A component alone in its group, whose call has no other worker to run
+/// on, is told to call its function directly: the host refuses it, and
+/// the SDK leaves that to the host.
+#[tokio::test]
+async fn a_component_cannot_call_its_own_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = hello(dir.path()).await;
+    let mut c = Component::on(w.mesh(), &[]);
+    for to in [Peer::Any, Peer::Key(b"ada")] {
+        let hi = vec![Value::Text("hi".into())];
+        let err = c
+            .call_within(to, "greet.echo", hi, 10_000_000_000)
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with(&format!("Error::Invalid(\"{NO_OTHER_WORKER}")),
+            "{to:?}: {err}"
+        );
+    }
+}
+
+/// The SDK knows the host's refusal of a call with no other worker by
+/// the same words: a change to one is a change to both.
+#[test]
+fn the_sdk_reads_the_refusal_of_a_call_with_no_other_worker_as_the_host_writes_it() {
+    let sdk = include_str!("../../../noxerve-sdk/src/calls.rs");
+    let constant = format!("const NO_OTHER_WORKER: &str = \"{NO_OTHER_WORKER}\";");
+    assert!(
+        sdk.contains(&constant),
+        "the SDK's calls.rs has no `{constant}`"
+    );
 }
 
 #[test]
@@ -308,9 +480,12 @@ async fn hosts_the_hello_service() {
             .unwrap(),
         vec![Val::Option(None)]
     );
-    // A peer call to this worker itself is refused: there is nobody
-    // else in its view.
-    let relayed = w.call("greet.relay", &[Val::U64(me)]).await.unwrap();
+    // A call by key has no other worker to run on: there is nobody else
+    // in its view.
+    let relayed = w
+        .call("greet.relay", &[Val::String("ada".into())])
+        .await
+        .unwrap();
     assert!(
         matches!(&relayed[..], [Val::Result(Err(Some(_)))]),
         "{relayed:?}"
@@ -634,4 +809,120 @@ async fn a_component_cannot_pass_the_size_of_its_space() {
         fill(&mut w, "/cache/x", 1).await.map_err(|(kind, _)| kind),
         Err("NotFound".into())
     );
+}
+
+/// Rule G1: no function of the user world takes or returns a worker or a
+/// node, but those listed here, which only show this worker, its view or a
+/// holder, and which no call takes back. Every function the world
+/// `service-worker` imports is checked, resource methods included, through
+/// each type its parameters and result hold, however deep. A function that
+/// names a worker or a node and is not listed fails the test, and so does
+/// one listed that no longer does.
+///
+/// The walk matches types by name: `worker-id` is an alias of `u64`, so a
+/// bare `u64` that carries a worker id would pass unseen.
+#[test]
+fn the_user_world_names_no_worker() {
+    use std::collections::BTreeSet;
+    use wit_parser::{Resolve, Type, TypeDefKind, WorldItem};
+
+    /// The functions that may show a worker, each with why.
+    const READ_ONLY: &[(&str, &str)] = &[
+        ("group.my-id", "this worker's id, for logs and status"),
+        ("group.peers", "the view, for logs and status"),
+        ("peer.broadcast", "which worker gave each reply"),
+        ("peer.broadcast-within", "which worker gave each reply"),
+        (
+            "hold.[method]token.holder",
+            "the holder a certificate names, which a sink checks",
+        ),
+        (
+            "hold.[method]holding.try-acquire",
+            "a refusal names the holder",
+        ),
+    ];
+
+    /// Whether `ty` is, or holds, a worker id or something named a node.
+    fn names_a_worker(resolve: &Resolve, ty: &Type) -> bool {
+        let Type::Id(id) = ty else {
+            return false;
+        };
+        let def = &resolve.types[*id];
+        if def
+            .name
+            .as_deref()
+            .is_some_and(|n| n == "worker-id" || n.contains("node"))
+        {
+            return true;
+        }
+        let inner: Vec<&Type> = match &def.kind {
+            TypeDefKind::Record(r) => r.fields.iter().map(|f| &f.ty).collect(),
+            TypeDefKind::Tuple(t) => t.types.iter().collect(),
+            TypeDefKind::Variant(v) => v.cases.iter().filter_map(|c| c.ty.as_ref()).collect(),
+            TypeDefKind::Result(r) => r.ok.iter().chain(r.err.iter()).collect(),
+            TypeDefKind::Map(k, v) => vec![k, v],
+            TypeDefKind::Option(t)
+            | TypeDefKind::List(t)
+            | TypeDefKind::FixedLengthList(t, _)
+            | TypeDefKind::Type(t) => vec![t],
+            TypeDefKind::Future(t) | TypeDefKind::Stream(t) => t.iter().collect(),
+            _ => Vec::new(),
+        };
+        inner.into_iter().any(|t| names_a_worker(resolve, t))
+    }
+
+    let mut resolve = Resolve::default();
+    let (pkg, _) = resolve
+        .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
+        .unwrap();
+    let world = resolve
+        .select_world(&[pkg], Some("service-worker"))
+        .unwrap();
+    let mut functions = Vec::new();
+    for item in resolve.worlds[world].imports.values() {
+        match item {
+            WorldItem::Interface { id, .. } => {
+                let interface = &resolve.interfaces[*id];
+                let name = interface.name.clone().unwrap_or_default();
+                functions.extend(
+                    interface
+                        .functions
+                        .values()
+                        .map(|f| (format!("{name}.{}", f.name), f)),
+                );
+            }
+            WorldItem::Function(f) => functions.push((f.name.clone(), f)),
+            WorldItem::Type { .. } => {}
+        }
+    }
+    assert!(functions.len() > 10, "{} functions", functions.len());
+    let naming: BTreeSet<String> = functions
+        .iter()
+        .filter(|(_, f)| {
+            let params = f.params.iter();
+            let named = params.clone().any(|p| p.name.contains("node"));
+            let types = params.map(|p| &p.ty).chain(f.result.iter());
+            named || types.into_iter().any(|t| names_a_worker(&resolve, t))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let allowed: BTreeSet<String> = READ_ONLY.iter().map(|(f, _)| f.to_string()).collect();
+    assert_eq!(
+        naming, allowed,
+        "the functions that name a worker or a node"
+    );
+}
+
+/// A package whose `min-level` is above the node's API level is refused
+/// when it loads.
+#[tokio::test]
+async fn a_package_above_the_nodes_level_is_refused() {
+    use noxerve_version::ApiLevel;
+    let dir = tempfile::tempdir().unwrap();
+    let newer = ApiLevel::new(ApiLevel::NEWEST.get() + 1).unwrap();
+    let mut manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
+    manifest.service.min_level = newer;
+    manifest.service.target_level = newer;
+    let r = spawn_with(dir.path(), manifest, None).await;
+    assert!(matches!(r, Err(HostError::Level(_))), "{:?}", r.err());
 }

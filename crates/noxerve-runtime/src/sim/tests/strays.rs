@@ -570,10 +570,13 @@ async fn a_growth_heard_of_late(g: Strays) -> Wrong {
 
 /// Worker 3 comes back without its state while it is cut off from worker
 /// 2, which knows its last start, so only worker 1 admits it, which lost
-/// its own state and knows none of 3's starts. So 3 goes on as a start of
+/// its own state. If 1 knows none of 3's starts, 3 goes on as a start of
 /// the same count as the last, which that one passes (protocol.md, section
 /// 2.5). Once 3 reaches 2, 2 refuses it, 3 ends, and its program starts it
-/// again: past the start that 2 knows, and the group becomes whole.
+/// again: past the start that 2 knows. But 1 joined through 2 after 3 was
+/// declared dead, and the list 2 gave it may hold the tombstone of 3's last
+/// start, which names that start: then 1 admits 3 past it at once. Either
+/// way 3 ends on a later start than its last, and the group becomes whole.
 async fn admitted_by_one_that_knows_none_of_its_starts(g: Strays) {
     for m in 1..=3 {
         g.start(m).await;
@@ -590,11 +593,21 @@ async fn admitted_by_one_that_knows_none_of_its_starts(g: Strays) {
     g.begin(3, "empty").await;
     let admitted = g.one(3).mesh().incarnation;
     let count = |incarnation: u64| incarnation >> 32;
-    assert_eq!(count(admitted), count(last), "seed {}", g.seed);
+    assert!(count(admitted) >= count(last), "seed {}", g.seed);
+    let passed = count(admitted) == count(last);
+    eprintln!(
+        "seed {}: worker 3 admitted {}",
+        g.seed,
+        match passed {
+            true => "at the start that was passed",
+            false => "past its last start, by the tombstone",
+        }
+    );
     assert_eq!(g.again.load(Ordering::Relaxed), 0, "seed {}", g.seed);
     g.world.heal(2, 3);
     g.becomes_whole().await;
-    assert_eq!(g.again.load(Ordering::Relaxed), 1, "seed {}", g.seed);
+    let again = g.again.load(Ordering::Relaxed);
+    assert_eq!(again, usize::from(passed), "seed {}", g.seed);
     let now = g.one(3).mesh().incarnation;
     assert!(count(now) > count(last), "seed {}", g.seed);
 }

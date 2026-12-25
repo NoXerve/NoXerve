@@ -89,7 +89,7 @@ fn a_group_of_five_that_splits_is_decided_by_the_three() {
         assert!(
             !sim.records()
                 .iter()
-                .any(|r| pair.contains(&r.observer) && matches!(r.event, Event::Died(_))),
+                .any(|r| pair.contains(&r.observer) && matches!(r.event, Event::Died(_, _))),
             "seed {seed}: the pair declares nobody dead"
         );
         sim.heal();

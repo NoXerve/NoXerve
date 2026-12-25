@@ -3,9 +3,12 @@
 //!
 //! A client connects to any worker of a service over a link
 //! ([`Client::connect`]). It speaks the envelope of [`crate::wire`]: it
-//! sends a hello that names no service, with the credential and detail the
-//! worker's admission decision may ask for, then calls and invocations,
-//! and waits for each reply in turn. A worker answers any call; with a key,
+//! sends a hello that names no service, with the credential, the proof of
+//! a shared secret and the detail the worker's admission decision may ask
+//! for, then calls and invocations, and waits for each reply in turn. The
+//! worker answers with its own hello only once it has admitted the
+//! client's; a client that holds a shared secret waits for it, and goes on
+//! only if the worker proves the secret in turn. A worker answers any call; with a key,
 //! the call runs on the worker responsible for that key, which may be
 //! another one, and with [`Options::any`] on the worker the connected one
 //! chooses by load.
@@ -46,6 +49,7 @@ use noxerve_datatype::Value;
 use noxerve_net::{Connection, LinkAddr, LinkError, PeerId, PeerKey};
 
 use crate::callables::CallableRef;
+use crate::secret::{Redacted, SharedSecret, Side};
 use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, LocalHold, Reply, Target};
 pub use crate::wire::{
     FUNCTIONS, Failure, FailureKind, HoldCertificate, HoldHolder, HoldKey, HoldRefusal, HoldSeal,
@@ -54,17 +58,35 @@ pub use crate::wire::{
 };
 use crate::worker::Detail;
 
-/// How a client connects.
-#[derive(Clone, Debug, Default)]
+/// How a client connects. `Debug` shows the credential by its length
+/// only.
+#[derive(Clone, Default)]
 pub struct Connect {
-    /// Only connect to the worker with this peer ID.
+    /// Only connect to the worker with this peer ID. Without it, whoever
+    /// answers at the address receives the client's hello.
     pub peer: Option<PeerId>,
     /// The client's peer key. Without one, each connection gets a new key.
     pub key: Option<Arc<PeerKey>>,
-    /// What the client presents for admission.
+    /// The admission credential the client presents (docs/protocol.md,
+    /// section 14.8), bound to its peer ID.
     pub credential: Vec<u8>,
+    /// The secret the worker's group shares with its clients: the client
+    /// proves it holds it, and the worker must prove it in turn.
+    pub secret: Option<SharedSecret>,
     /// Facts about the client, for the worker's admission decision.
     pub detail: Detail,
+}
+
+impl std::fmt::Debug for Connect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connect")
+            .field("peer", &self.peer)
+            .field("key", &self.key)
+            .field("credential", &Redacted(&self.credential))
+            .field("secret", &self.secret)
+            .field("detail", &self.detail)
+            .finish()
+    }
 }
 
 /// A callable that a worker lent to this client.
@@ -140,6 +162,9 @@ pub enum ClientError {
     /// The address cannot be used.
     #[error("{0}")]
     Address(String),
+    /// The options cannot be used.
+    #[error("{0}")]
+    Invalid(String),
     /// The worker refused this client.
     #[error("refused ({reason}): {message}")]
     Refused {
@@ -183,46 +208,90 @@ impl Client {
             Some(key) => key.clone(),
             None => Arc::new(PeerKey::generate().map_err(|e| ClientError::Address(e.to_string()))?),
         };
-        let conn = crate::serve::connect(key, &parsed, options.peer)
+        let conn = crate::serve::connect(key.clone(), &parsed, options.peer)
             .await
             .map_err(|e| match e {
                 crate::serve::ServeError::Link(e) => ClientError::Link(e),
                 other => ClientError::Address(other.to_string()),
             })?;
-        Self::with(conn, options.credential.clone(), options.detail.clone()).await
+        let options = Connect {
+            key: Some(key),
+            ..options.clone()
+        };
+        Self::with(conn, &options).await
     }
 
     /// A client on an open connection, presenting nothing. Sends the hello.
     pub async fn new(conn: Box<dyn Connection>) -> Result<Self, ClientError> {
-        Self::with(conn, Vec::new(), Detail::new()).await
+        Self::with(conn, &Connect::default()).await
     }
 
-    /// A client on an open connection, presenting `credential` and
-    /// `detail`. Sends the hello.
-    pub async fn with(
-        conn: Box<dyn Connection>,
-        credential: Vec<u8>,
-        detail: Detail,
-    ) -> Result<Self, ClientError> {
+    /// A client on an open connection, presenting the credential, the
+    /// proof of the shared secret and the detail of `options`, as the peer
+    /// of its `key`, which a secret needs. Sends the hello; with a secret,
+    /// waits for the worker's and checks its proof.
+    pub async fn with(conn: Box<dyn Connection>, options: &Connect) -> Result<Self, ClientError> {
+        if !options.credential.is_empty()
+            && noxerve_credential::Credential::from_bytes(&options.credential).is_err()
+        {
+            return Err(ClientError::Invalid(
+                "the credential is no admission credential: a shared secret goes to \
+                 Connect::secret, and never in a hello"
+                    .into(),
+            ));
+        }
+        let me = options.key.as_ref().map(|k| k.peer_id());
+        let proof = match (&options.secret, me) {
+            (Some(secret), Some(me)) => secret.prove(&*conn, Side::Opened, &me)?,
+            (Some(_), None) => {
+                return Err(ClientError::Invalid(
+                    "proving a shared secret needs the client's peer key".into(),
+                ));
+            }
+            (None, _) => Vec::new(),
+        };
         let hello = Frame::Hello(Hello {
-            version: wire::VERSION,
-            service: None,
-            digest: None,
-            listen: None,
-            incarnation: None,
-            credential,
-            detail,
+            credential: options.credential.clone(),
+            proof,
+            detail: options.detail.clone(),
+            ..Hello::client()
         });
         conn.send(wire::encode(&hello).map_err(ClientError::Failed)?)
             .await?;
-        Ok(Client {
+        let mut client = Client {
             conn,
             next_id: 1,
             hello: None,
             events: VecDeque::new(),
             credential: None,
             credential_sent: false,
-        })
+        };
+        if let Some(secret) = &options.secret {
+            client.proven(secret).await?;
+        }
+        Ok(client)
+    }
+
+    /// Waits for the worker's hello, which comes once it has admitted this
+    /// client, and checks that the worker proved it holds `secret`.
+    async fn proven(&mut self, secret: &SharedSecret) -> Result<(), ClientError> {
+        let bytes = self.conn.recv().await?.ok_or(ClientError::Closed)?;
+        match wire::decode(&bytes).map_err(|f| ClientError::Protocol(f.message))? {
+            Frame::Hello(hello) if secret.verify(&*self.conn, Side::Accepted, &hello.proof) => {
+                self.hello = Some(hello);
+                Ok(())
+            }
+            Frame::Hello(_) => Err(ClientError::Protocol(
+                "the worker did not prove that it holds the shared secret".into(),
+            )),
+            Frame::Refused(refused) => Err(ClientError::Refused {
+                reason: refused.reason,
+                message: refused.message,
+            }),
+            _ => Err(ClientError::Protocol(
+                "the worker sent a frame before its hello".into(),
+            )),
+        }
     }
 
     /// The connection, for its peer ID.
@@ -322,14 +391,31 @@ impl Client {
         frame: &Frame,
         deadline: Duration,
     ) -> Result<Returned, ClientError> {
-        self.conn
-            .send(wire::encode(frame).map_err(ClientError::Failed)?)
-            .await?;
+        self.send(frame).await?;
         // The worker may take the whole deadline; allow for the trip.
         let wait = deadline + Duration::from_secs(2);
         match tokio::time::timeout(wait, self.answer(id)).await {
             Ok(answer) => answer,
             Err(_) => Err(ClientError::Timeout(wait)),
+        }
+    }
+
+    /// Sends `frame`. A worker that refuses this client closes the
+    /// connection only once this end has the refusal, so a send that finds
+    /// it closed reads what is left: a refusal there is the answer
+    /// (docs/protocol.md, section 9.7).
+    async fn send(&mut self, frame: &Frame) -> Result<(), ClientError> {
+        let bytes = wire::encode(frame).map_err(ClientError::Failed)?;
+        match self.conn.send(bytes).await {
+            Ok(()) => Ok(()),
+            Err(e @ LinkError::FrameTooLarge { .. }) => Err(e.into()),
+            Err(e) => loop {
+                match self.next_frame().await {
+                    Err(refused @ ClientError::Refused { .. }) => return Err(refused),
+                    Err(_) => return Err(e.into()),
+                    Ok(_) => {}
+                }
+            },
         }
     }
 
@@ -341,7 +427,7 @@ impl Client {
             let frame = wire::decode(&bytes).map_err(|f| ClientError::Protocol(f.message))?;
             match frame {
                 Frame::Hello(hello) => {
-                    if hello.version != wire::VERSION {
+                    if !wire::speaks(hello.version) {
                         return Err(ClientError::Protocol(format!(
                             "the worker speaks envelope version {}, not {}",
                             hello.version,
@@ -424,9 +510,7 @@ impl Client {
             name: name.to_string(),
             op,
         });
-        self.conn
-            .send(wire::encode(&frame).map_err(ClientError::Failed)?)
-            .await?;
+        self.send(&frame).await?;
         let answer = async {
             loop {
                 if let Frame::LocalHoldReply(reply) = self.next_frame().await?
@@ -502,10 +586,13 @@ impl Client {
         crate::nodes::members_of(returned.value).map_err(ClientError::Protocol)
     }
 
-    /// Closes the connection. The worker gives up the callables and
-    /// sessions it lent on it.
+    /// Closes the connection at once. The worker gives up the callables,
+    /// sessions and holds it lent on it, and stops the hold news it sends
+    /// on it. Every request the client waited for was read, since it was
+    /// answered; one it gave up waiting for may or may not have been,
+    /// as when it gave up.
     pub async fn close(self) {
-        self.conn.close().await;
+        self.conn.abort();
     }
 }
 
@@ -519,3 +606,6 @@ fn returned(callables: &[Lent]) -> Vec<Desc> {
 fn millis(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests;

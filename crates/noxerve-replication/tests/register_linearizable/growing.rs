@@ -720,7 +720,13 @@ impl GrowSim {
         }
         s.universe.extend(set.iter().copied());
         let reply = if s.catching_up.is_some() {
-            RegisterReplica::<u64>::recovering(s.incarnation).handle(from, &set, request)
+            // A notice gets no answer.
+            let Some(reply) =
+                RegisterReplica::<u64>::recovering(s.incarnation).handle(from, &set, request)
+            else {
+                return;
+            };
+            reply
         } else {
             // A replica not pinned yet accepts only the set placement gives
             // over its own universe; the runtime library checks this before
@@ -747,7 +753,9 @@ impl GrowSim {
             let s = &mut self.servers[to as usize - 1];
             let before = s.replica.durable().clone();
             let shown = format!("{request:?}");
-            let reply = s.replica.handle(from, &set, request);
+            let Some(reply) = s.replica.handle(from, &set, request) else {
+                return;
+            };
             if self.store.0 > 0 && s.replica.durable() != &before {
                 s.busy = self.now + self.store.0 + self.rng.below(self.store.1 + 1);
             }

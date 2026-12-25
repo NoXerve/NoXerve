@@ -187,13 +187,9 @@ const ACQUIRE: LocalHoldOp = LocalHoldOp::Acquire;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lent_hold_follows_its_client() {
     let dir = tempfile::tempdir().unwrap();
-    // A lessee that asks nothing for 10 of the worker's rounds loses the
-    // hold.
     let options = HoldOptions::new()
         .scope(Scope::Machine)
-        .pace(Duration::from_millis(20))
-        .confirm_every(5)
-        .stop_after(10);
+        .pace(Duration::from_millis(20));
     // Only a machine hold is lent.
     let group = Worker::builder(SERVICE)
         .admit_any()
@@ -302,10 +298,22 @@ async fn a_lent_hold_follows_its_client() {
         other => panic!("{other:?}"),
     }
 
-    // B stops asking: once 10 of the worker's rounds pass without a
-    // question from B, the worker releases the hold, and C gets it.
+    // B asks nothing for 50 of the worker's rounds, and keeps the hold
+    // while C waits, until it releases it.
     let mut c = connect(&addr).await;
-    let t3 = held(c.hold(HOLD, ACQUIRE).await.unwrap());
+    let waiting = tokio::spawn(async move {
+        let answer = c.hold(HOLD, ACQUIRE).await;
+        (c, answer)
+    });
+    tokio::time::sleep(Duration::from_millis(50 * 20)).await;
+    assert!(!waiting.is_finished(), "C got the hold while B held it");
+    assert_eq!(held(b.hold(HOLD, LocalHoldOp::Held).await.unwrap()), t2);
+    assert_eq!(
+        b.hold(HOLD, LocalHoldOp::Release).await.unwrap(),
+        LocalHoldAnswer::Done
+    );
+    let (mut c, answer) = waiting.await.unwrap();
+    let t3 = held(answer.unwrap());
     assert!(key(t3) > key(t2), "{t3:?} after {t2:?}");
     let lost = b.hold_event().await.unwrap();
     assert_eq!(lost.event, LocalHoldNews::Lost(t2));

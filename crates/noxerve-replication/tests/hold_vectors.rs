@@ -328,6 +328,38 @@ fn statements() -> Json {
                 highest: token(5),
             },
         ),
+        (
+            "refused, no path from the successor of a handover",
+            HoldReply::Refused {
+                round,
+                refusal: Refusal::NoPath,
+                highest: token(5),
+            },
+        ),
+        (
+            "refused, a better-ranked member named",
+            HoldReply::Refused {
+                round,
+                refusal: Refusal::Named { holder: 20 },
+                highest: token(5),
+            },
+        ),
+        (
+            "pre-vote, the candidate's lifetime taken for dead",
+            HoldReply::PreVote {
+                round,
+                refusal: Some(Refusal::Dead),
+                highest: token(3),
+            },
+        ),
+        (
+            "refused, the candidate's lifetime taken for dead",
+            HoldReply::Refused {
+                round,
+                refusal: Refusal::Dead,
+                highest: token(5),
+            },
+        ),
     ]
     .into_iter()
     .map(|(name, reply)| {

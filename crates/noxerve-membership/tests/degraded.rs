@@ -163,7 +163,7 @@ fn a_member_cut_off_is_degraded_after_its_first_unanswered_probes() {
                     || !sim
                         .records()
                         .iter()
-                        .any(|r| r.observer == 0 && matches!(r.event, Event::Suspected(_))),
+                        .any(|r| r.observer == 0 && matches!(r.event, Event::Suspected(_, _))),
                 "{n} members, seed {seed}"
             );
             sim.isolate(0, false);
@@ -202,7 +202,7 @@ fn convicted_and_degraded(seed: u64, n: u64, health: u32) -> (f64, f64) {
             look(s);
             s.records()[from..]
                 .iter()
-                .any(|r| r.observer != 0 && r.event == Event::Died(0))
+                .any(|r| r.observer != 0 && r.event == Event::Died(0, None))
         })
         .unwrap_or_else(|| panic!("{n} members, seed {seed}: never declared dead"));
     sim.run_until_true(sim.round() * 30, step, |s| {
@@ -294,7 +294,7 @@ fn survivors_cut_apart(
             if convicted[k].is_none()
                 && sim.records()[from..]
                     .iter()
-                    .any(|r| r.observer == other && r.event == Event::Died(id))
+                    .any(|r| r.observer == other && r.event == Event::Died(id, None))
             {
                 convicted[k] = Some(at);
             }

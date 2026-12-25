@@ -137,7 +137,9 @@ fn a_suspicion_is_refuted() {
         // reconnect it, well before a verdict.
         sim.isolate(x, true);
         sim.run_until_true(rounds(10.0), secs(0.1), |s| {
-            s.records().iter().any(|r| r.event == Event::Suspected(x))
+            s.records()
+                .iter()
+                .any(|r| r.event == Event::Suspected(x, None))
         })
         .expect("x is probed within 10 rounds");
         sim.isolate(x, false);
@@ -145,7 +147,7 @@ fn a_suspicion_is_refuted() {
         let suspected = sim
             .records()
             .iter()
-            .filter(|r| r.event == Event::Suspected(x))
+            .filter(|r| r.event == Event::Suspected(x, None))
             .count();
         let refuted = sim
             .records()
@@ -154,7 +156,7 @@ fn a_suspicion_is_refuted() {
         let recovered = sim
             .records()
             .iter()
-            .filter(|r| r.event == Event::Recovered(x))
+            .filter(|r| r.event == Event::Recovered(x, None))
             .count();
         eprintln!("seed {seed}: {suspected} suspected {x}, {recovered} saw it recover");
         assert!(suspected > 0, "seed {seed}: nobody suspected {x}");
@@ -185,7 +187,11 @@ fn a_graceful_leave_is_seen_by_all_without_a_death() {
         for id in (0..N).filter(|&id| id != x) {
             assert_eq!(sim.member(id).status(x), Some(Status::Left));
         }
-        assert!(!sim.records().iter().any(|r| r.event == Event::Died(x)));
+        assert!(
+            !sim.records()
+                .iter()
+                .any(|r| r.event == Event::Died(x, None))
+        );
         assert!(sim.converged());
     }
 }
@@ -511,7 +517,7 @@ fn slow_members_on_three_lossy_clusters() {
 fn suspicions_of_others(sim: &Sim, except: WorkerId) -> usize {
     sim.records()
         .iter()
-        .filter(|r| matches!(r.event, Event::Suspected(x) if x != except))
+        .filter(|r| matches!(r.event, Event::Suspected(x, _) if x != except))
         .count()
 }
 
@@ -530,14 +536,14 @@ fn a_paused_member_accuses_nobody() {
         sim.run_for(rounds(40.0));
         let accused: Vec<_> = sim.records()[before..]
             .iter()
-            .filter(|r| matches!(r.event, Event::Suspected(x) if x != p))
+            .filter(|r| matches!(r.event, Event::Suspected(x, _) if x != p))
             .collect();
         eprintln!(
             "seed {seed}: {p} paused for 20 rounds; {} suspicions of others, {} of {p}",
             accused.len(),
             sim.records()[before..]
                 .iter()
-                .filter(|r| r.event == Event::Suspected(p))
+                .filter(|r| r.event == Event::Suspected(p, None))
                 .count()
         );
         assert!(accused.is_empty(), "seed {seed}: {accused:?}");
@@ -561,7 +567,9 @@ fn an_isolated_member_accuses_nobody_and_marks_itself_degraded() {
         let own: Vec<_> = sim
             .records()
             .iter()
-            .filter(|r| r.observer == x && matches!(r.event, Event::Suspected(_) | Event::Died(_)))
+            .filter(|r| {
+                r.observer == x && matches!(r.event, Event::Suspected(_, _) | Event::Died(_, _))
+            })
             .collect();
         let m = sim.member(x);
         eprintln!(

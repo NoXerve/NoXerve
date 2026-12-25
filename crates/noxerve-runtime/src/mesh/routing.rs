@@ -21,7 +21,8 @@ pub(super) struct Routed(Mutex<BTreeMap<u64, mpsc::UnboundedSender<calls::Output
 impl Routed {
     /// Tells the call that `output` is about.
     pub(super) fn tell(&self, output: calls::Output) {
-        let calls::Output::Send { id, .. } = output else {
+        // A call ends here too: its last attempt had no worker left.
+        let (calls::Output::Send { id, .. } | calls::Output::Return(id)) = output else {
             return;
         };
         if let Some(call) = self.0.lock().expect("routed lock").get(&id) {
@@ -231,6 +232,10 @@ impl Mesh {
                     next = self.step_calls(ended).pop();
                 }
                 Some(moved) = call.moves.recv() => next = Some(moved),
+                // The last attempt waits for news of a worker that lives.
+                () = self.driver.until(deadline), if attempts.is_empty() => {
+                    return answer.expect("an attempt ended");
+                }
             }
         }
     }
@@ -256,6 +261,14 @@ impl Mesh {
                 "the call was not routed",
             )),
         }
+    }
+
+    /// The rounds from when the last attempt became due until it went out,
+    /// of each call routed here that made one.
+    #[cfg(test)]
+    pub(crate) fn last_tries(&self) -> Vec<u64> {
+        let core = self.core.lock().expect("core lock");
+        core.calls.last_tries.clone()
     }
 
     /// Feeds `input` to the `calls` state machine, and gives its outputs.
@@ -333,12 +346,17 @@ impl Mesh {
         let started = self.driver.moment();
         let answer = call.await;
         under_way.target = None;
-        self.step_calls(calls::Input::Ended {
+        let ended = calls::Input::Ended {
             worker: target,
             clock: self.now(),
             took: self.driver.since(started),
             ok: !matches!(&answer, Err(f) if f.is_retryable()),
-        });
+        };
+        // An answer is news of a worker that lives, which a last attempt
+        // may wait for.
+        for moved in self.step_calls(ended) {
+            self.routed.tell(moved);
+        }
         answer
     }
 }

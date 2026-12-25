@@ -31,7 +31,7 @@ fn tag(sequence: u64, writer: WorkerId) -> Tag {
 
 /// The answer of `r` to `request`, sent for the set of [`config`].
 fn ask(r: &mut RegisterReplica<u32>, request: Request<u32>) -> Answer<u32> {
-    r.handle(99, &[1, 2, 3], request).answer
+    r.handle(99, &[1, 2, 3], request).expect("an answer").answer
 }
 
 fn store(r: &mut RegisterReplica<u32>, tag: Tag, value: u32) {
@@ -53,8 +53,9 @@ fn run(op: &mut Operation<u32>, mut out: Outgoing<u32>, rs: &mut Replicas) {
     while !out.is_empty() {
         let mut next = Vec::new();
         for (to, req) in out {
-            if let Some((_, r, true)) = rs.iter_mut().find(|(id, _, _)| *id == to) {
-                let reply = r.handle(99, &[1, 2, 3], req);
+            if let Some((_, r, true)) = rs.iter_mut().find(|(id, _, _)| *id == to)
+                && let Some(reply) = r.handle(99, &[1, 2, 3], req)
+            {
                 next.extend(op.handle(to, reply));
             }
         }
@@ -72,8 +73,9 @@ fn send(
 ) -> Outgoing<u32> {
     let mut next = Vec::new();
     for (r, req) in out.iter().filter(|(r, _)| to.contains(r)) {
-        let reply = rs[*r as usize - 1].1.handle(99, &[1, 2, 3], req.clone());
-        next.extend(op.handle(*r, reply));
+        if let Some(reply) = rs[*r as usize - 1].1.handle(99, &[1, 2, 3], req.clone()) {
+            next.extend(op.handle(*r, reply));
+        }
     }
     next
 }
@@ -327,7 +329,7 @@ fn a_reply_to_an_earlier_incarnation_is_ignored() {
     // before the reply arrives.
     let (mut w, out) = RegisterClient::new(10, 0xa, config.clone(), 1).write(5);
     let stores = send(&mut w, &mut rs, &out, &[1, 2, 3]);
-    let late = rs[0].1.handle(99, &[1, 2, 3], stores[0].1.clone());
+    let late = rs[0].1.handle(99, &[1, 2, 3], stores[0].1.clone()).unwrap();
     assert_eq!(late.answer, Answer::Stored);
     // Its first operation after the restart reaches its store phase and
     // takes the late reply as nothing; it needs a majority of its own.
@@ -618,7 +620,9 @@ impl Schedule {
                 .position(|(_, _, r)| matches!(r, Request::Prepare { .. }))
                 .unwrap_or(0);
             let (i, to, request) = self.pending.remove(at).unwrap();
-            let reply = rs[to as usize - 1].1.handle(99, &[1, 2, 3], request);
+            let Some(reply) = rs[to as usize - 1].1.handle(99, &[1, 2, 3], request) else {
+                continue;
+            };
             let out = self.ops[i].handle(to, reply);
             self.pending
                 .extend(out.into_iter().map(|(to, r)| (i, to, r)));
@@ -704,6 +708,56 @@ fn a_waiting_operation_goes_on_when_the_other_round_stalls() {
     assert!(matches!(a.outcome(), Some(Outcome::Swapped { .. })));
 }
 
+/// A compare-and-set that holds promises for its ballot and finds a chosen
+/// value it did not expect mismatches at once, stores nothing, and tells
+/// the replicas its round is over: an operation that yielded to the ballot
+/// sees that on its first poll, and asks again no later.
+#[test]
+fn a_compare_and_set_that_mismatches_a_chosen_value_tells_the_replicas_its_round_is_over() {
+    let mut rs = replicas(&[true, true, true]);
+    let (mut w, out) = RegisterClient::new(5, 1, config(), 1).write(1);
+    run(&mut w, out, &mut rs);
+    let ranking = vec![20, 10];
+    let (mut a, out_a) = RegisterClient::new(20, 1, config(), 1)
+        .with_ranking(ranking.clone())
+        .compare_and_set(Some(9), 3);
+    let (mut b, out_b) = RegisterClient::new(10, 1, config(), 1)
+        .with_ranking(ranking)
+        .compare_and_set(Some(1), 2);
+    // A, ranked first, is promised everywhere and ends; B's prepare then
+    // meets A's ballot, and B waits for A's round.
+    let store_a = send(&mut a, &mut rs, &out_a, &[1, 2, 3]);
+    let mut out_b = send(&mut b, &mut rs, &out_b, &[1, 2, 3]);
+    assert!(b.is_waiting());
+    // It answers with the value found, under the tag it was found with.
+    let Some(&Outcome::Written { tag: written }) = w.outcome() else {
+        panic!("{:?}", w.outcome());
+    };
+    let found = Outcome::Mismatch {
+        tag: written,
+        value: Some(1),
+    };
+    assert_eq!(a.outcome(), Some(&found));
+    // It stores nothing, and tells the replicas its round is over.
+    assert_eq!(store_a.len(), 3);
+    assert!(
+        store_a
+            .iter()
+            .all(|(_, r)| matches!(r, Request::Finished { .. }))
+    );
+    drive(&mut a, &mut rs, store_a, &[1, 2, 3]);
+    let mut asks = 0;
+    while b.outcome().is_none() {
+        if out_b.is_empty() {
+            out_b = b.tick();
+            asks += 1;
+        }
+        out_b = send(&mut b, &mut rs, &out_b, &[1, 2, 3]);
+    }
+    assert_eq!(asks, 0, "b asked again for a round that had ended");
+    assert!(matches!(b.outcome(), Some(Outcome::Swapped { .. })));
+}
+
 // ---------------------------------------------------------------------------
 // The pinned replica set.
 // ---------------------------------------------------------------------------
@@ -718,7 +772,7 @@ fn a_replica_pinned_to_a_set_refuses_another() {
         epoch: 1,
     };
     assert!(matches!(
-        r.handle(10, &[1, 2, 3], query.clone()).answer,
+        r.handle(10, &[1, 2, 3], query.clone()).unwrap().answer,
         Answer::Query { .. }
     ));
     assert_eq!(r.set(), &[1, 2, 3]);
@@ -734,7 +788,7 @@ fn a_replica_pinned_to_a_set_refuses_another() {
             lineage: Vec::new(),
         },
     );
-    assert_eq!(reply.answer, Answer::Pinned { set: vec![1, 2, 3] });
+    assert_eq!(reply.unwrap().answer, Answer::Pinned { set: vec![1, 2, 3] });
     assert_eq!(r.durable(), &before);
 }
 
@@ -752,8 +806,9 @@ fn a_minority_view_cannot_swap() {
             while !out.is_empty() {
                 let mut next = Vec::new();
                 for (r, req) in out.into_iter().filter(|(r, _)| to.contains(r)) {
-                    let reply = rs[r as usize - 1].1.handle(99, &set, req);
-                    next.extend(op.handle(r, reply));
+                    if let Some(reply) = rs[r as usize - 1].1.handle(99, &set, req) {
+                        next.extend(op.handle(r, reply));
+                    }
                 }
                 out = next;
             }
@@ -816,8 +871,9 @@ fn deliver_if(
             if !reaches(r, &req) && !asks_a_joiner(op, r, &req) {
                 continue;
             }
-            if let Some(replica) = ws.get_mut(&r) {
-                let reply = replica.handle(99, &set, req);
+            if let Some(replica) = ws.get_mut(&r)
+                && let Some(reply) = replica.handle(99, &set, req)
+            {
                 next.extend(op.handle(r, reply));
             }
         }

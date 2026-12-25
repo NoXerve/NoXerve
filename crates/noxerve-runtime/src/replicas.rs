@@ -567,6 +567,17 @@ impl Replicas {
         self.record_own_loss();
     }
 
+    /// This start learned after it opened its data directory that the
+    /// group knew this worker from before: it lost its state, and the mark
+    /// of the loss tells a later start so.
+    pub(crate) fn lost_since(&self) -> std::io::Result<()> {
+        self.lost_state();
+        if let Some(root) = self.dir.get() {
+            root.join(LOST).write(&[])?;
+        }
+        Ok(())
+    }
+
     /// Takes this worker into those that lost their state. The mark of the
     /// loss is on disk already, and each start under it does this again.
     fn record_own_loss(&self) {
@@ -1791,6 +1802,7 @@ impl Replicas {
         }
         let reads = matches!(request, Request::Recover { .. });
         let reply = next.register.handle(from, set, request);
+        let reply = reply.expect("a notice is not served here");
         if reads {
             let of: BTreeSet<WorkerId> = next.register.workers().collect();
             next.register.limit_recoveries(|w| of.contains(&w));

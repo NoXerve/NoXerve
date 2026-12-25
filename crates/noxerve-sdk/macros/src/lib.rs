@@ -1,5 +1,5 @@
-//! The `service!` and `#[laws]` macros of the NoXerve SDK. Use them through
-//! the SDK, as `noxerve::service!` and `#[noxerve::laws(...)]`; this crate
+//! The `#[service]` and `#[laws]` macros of the NoXerve SDK. Use them
+//! through the SDK, as `#[noxerve::service]` and `#[noxerve::laws(...)]`; this crate
 //! exists only because procedural macros must live in a crate of their own.
 
 use std::collections::BTreeMap;
@@ -18,14 +18,26 @@ const PLATFORM_IMPORTS: [&str; 8] = [
 /// The version of `noxerve:platform` this SDK is built for.
 const PLATFORM_VERSION: &str = "0.1.0";
 
-/// Generates a service's bindings and exports the service.
+mod interface;
+mod service;
+mod values;
+mod wit;
+
+/// Declares a service: on its struct, and on the `impl` of its functions.
 ///
 /// ```ignore
-/// noxerve::service!(Hello);                           // world from manifest.toml
-/// noxerve::service!(Hello, "example:hello/service");  // or named here
+/// #[noxerve::service]
+/// struct Pi;
+///
+/// #[noxerve::service]
+/// impl Pi {
+///     /// How many of a chunk's points fall inside the quarter circle.
+///     #[read_only]
+///     pub fn hits(&self, chunk: u64) -> u64 { /* .. */ }
+/// }
 /// ```
 ///
-/// The macro:
+/// **On the struct**, the attribute:
 ///
 /// 1. generates bindings for the service's world, which must include
 ///    `noxerve:platform/service-worker`, from the platform WIT shipped with
@@ -41,33 +53,92 @@ const PLATFORM_VERSION: &str = "0.1.0";
 ///    `noxerve::Holds` implementation;
 /// 4. exports the type as the component's implementation.
 ///
-/// Without a world, the macro reads `world` from the `[service]` table of
-/// the crate's `manifest.toml`, so the name is written once.
+/// It reads `world` from the `[service]` table of the crate's
+/// `manifest.toml`, unless `#[noxerve::service(world = "..")]` names it. The
+/// struct has no fields: state, holds and imports are declared in the
+/// manifest.
 ///
-/// The macro also enforces the function laws. Every function the world
-/// exports must have exactly one law in the manifest's `[laws]` table
-/// (`read-only`, `idempotent` or `once`), keyed by `interface#function`;
-/// otherwise the service does not compile, and the error names each
-/// function without a law. For every plain function of an exported
-/// interface it generates a handle typed by the law,
-/// `functions::<interface>::<FUNCTION>`, for calls to other workers.
-#[proc_macro]
-pub fn service(input: TokenStream) -> TokenStream {
-    match expand(input) {
-        Ok(out) => out,
-        Err(msg) => format!("::core::compile_error!({msg:?});").parse().unwrap(),
-    }
+/// **On the `impl`**, the attribute implements an exported interface with
+/// the `impl`'s `pub` functions, each of which states its law:
+/// `#[read_only]`, `#[idempotent]`, `#[once]` or `#[once(key =
+/// <parameter>)]`. A `pub` function without a law does not compile. The
+/// laws go into the component, in a custom section that `cargo noxerve
+/// pack` reads into the package's manifest; the manifest then has no
+/// `[laws]` table. A function may be `async`. Functions marked `#[start]`
+/// and `#[stop]` are the `lifecycle` hooks.
+///
+/// The interface is the service's own, written from the `impl`: its
+/// functions, parameters, results and doc comments, in the package of the
+/// service's world, under the name `[interfaces].exports` lists in that
+/// package (`#[noxerve::service(interface = "..")]` picks one of several).
+/// The attribute checks that `wit/<interface>.wit` is the WIT it writes,
+/// and `NOXERVE_WIT=write cargo build` writes it. An interface that several
+/// services share is written in WIT instead, and
+/// `#[noxerve::service(wit = "example:shop/cart@1.0.0")]` checks the `impl`
+/// against it.
+///
+/// A service whose manifest keeps a `[laws]` table implements the
+/// interface's `Guest` trait by hand instead. The attribute on its struct
+/// then checks that every exported function has exactly one law there, and
+/// generates a handle typed by the law for every plain function of an
+/// exported interface, `functions::<interface>::<FUNCTION>`, for calls to
+/// other workers.
+#[proc_macro_attribute]
+pub fn service(args: TokenStream, item: TokenStream) -> TokenStream {
+    service::expand(args.into(), item.into()).into()
 }
 
-fn expand(input: TokenStream) -> Result<TokenStream, String> {
-    let (ty, world) = parse(input)?;
+/// A service's manifest and world, as the attribute reads them.
+struct ServiceWorld {
+    /// The service's directory, which holds `manifest.toml` and `wit/`.
+    dir: PathBuf,
+    /// The path of `manifest.toml`.
+    manifest_path: PathBuf,
+    /// Its contents.
+    manifest: toml::Table,
+    /// The platform WIT shipped with the SDK.
+    platform_wit: PathBuf,
+    /// The world's name.
+    world: String,
+    /// What the world imports and exports.
+    items: WorldItems,
+}
+
+/// The service's directory: the nearest directory, from the file the
+/// attribute is in up to its crate's directory, that holds a
+/// `manifest.toml`; the crate's directory if none does.
+fn service_dir() -> Result<PathBuf, String> {
     let crate_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").map_err(|_| "CARGO_MANIFEST_DIR is not set")?,
     );
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let stop = canonical(&crate_dir);
+    if let Some(source) = proc_macro::Span::call_site().local_file() {
+        let source = canonical(&source);
+        let mut dir = source.parent();
+        while let Some(d) = dir {
+            if d.join("manifest.toml").is_file() {
+                return Ok(d.to_path_buf());
+            }
+            if d == stop {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    Ok(crate_dir)
+}
+
+/// The service's directory, its manifest's path and contents, and the
+/// world the manifest names, or `world`.
+fn manifest_and_world(
+    world: Option<String>,
+) -> Result<(PathBuf, PathBuf, toml::Table, String), String> {
+    let crate_dir = service_dir()?;
     let manifest_path = crate_dir.join("manifest.toml");
     let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
         format!(
-            "cannot read {}: {e}; a service declares its world and the laws of its functions there",
+            "cannot read {}: {e}; a service declares its world there",
             manifest_path.display()
         )
     })?;
@@ -79,23 +150,57 @@ fn expand(input: TokenStream) -> Result<TokenStream, String> {
         None => manifest_world(&manifest).ok_or_else(|| {
             format!(
                 "{} has no `world` in its [service] table; name the world instead: \
-                 `service!({ty}, \"package:name/world\")`",
+                 `#[noxerve::service(world = \"package:name/world\")]`",
                 manifest_path.display()
             )
         })?,
     };
+    Ok((crate_dir, manifest_path, manifest, world))
+}
 
+/// The platform WIT shipped with the SDK.
+fn platform_wit() -> PathBuf {
     let platform_wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wit");
-    let platform_wit = platform_wit.canonicalize().unwrap_or(platform_wit);
-    let WorldItems {
-        exported,
-        imported,
-        platform_exports,
-    } = world_items(&platform_wit, &crate_dir.join("wit"), &world)?;
-    // Problems with the laws do not stop the bindings, so that the law
-    // error is the only one.
-    let (laws, problems) = check_laws(&exported, manifest.get("laws"));
+    platform_wit.canonicalize().unwrap_or(platform_wit)
+}
 
+/// Reads the crate's manifest and the world it names, or `world`.
+fn service_world(world: Option<String>) -> Result<ServiceWorld, String> {
+    let (crate_dir, manifest_path, manifest, world) = manifest_and_world(world)?;
+    let platform_wit = platform_wit();
+    let items = world_items(&platform_wit, &crate_dir.join("wit"), &world).map_err(|e| {
+        format!(
+            "{e}\n(a service whose interface is written from its impl writes its WIT with \
+             `NOXERVE_WIT=write cargo build`)"
+        )
+    })?;
+    Ok(ServiceWorld {
+        dir: crate_dir,
+        manifest_path,
+        manifest,
+        platform_wit,
+        world,
+        items,
+    })
+}
+
+/// The code the attribute adds to a service's struct `ty`: its bindings,
+/// its platform exports and, for a manifest with a `[laws]` table, the law
+/// check and the function handles.
+fn bindings(ty: &str, sw: &ServiceWorld) -> String {
+    let ServiceWorld {
+        dir,
+        manifest_path,
+        manifest,
+        platform_wit,
+        world,
+        items:
+            WorldItems {
+                exported,
+                imported,
+                platform_exports,
+            },
+    } = sw;
     let with: String = PLATFORM_IMPORTS
         .iter()
         .filter(|i| imported.iter().any(|m| m == *i))
@@ -111,11 +216,11 @@ fn expand(input: TokenStream) -> Result<TokenStream, String> {
         r#"
 ::noxerve::__private::wit_bindgen::generate!({{
     world: {world:?},
-    path: [{platform_wit:?}, "wit"],
+    path: [{platform_wit:?}, {own_wit:?}],
     with: {{ {with} }},
     generate_all,
     runtime_path: "{rt}::rt",
-    bitflags_path: "{rt}::bitflags",
+    bitflags_path: "{rt}::rt::bitflags",
 }});
 
 impl {platform}::lifecycle::Guest for {ty} {{
@@ -142,6 +247,7 @@ impl {platform}::callables::Guest for {ty} {{
 export!({ty});
 "#,
         platform_wit = platform_wit.display().to_string(),
+        own_wit = dir.join("wit").display().to_string(),
     );
     if platform_exports.iter().any(|e| e == "holds") {
         out.push_str(&format!(
@@ -165,18 +271,27 @@ impl {platform}::holds::Guest for {ty} {{
 "#
         ));
     }
-    out.push_str(&functions_module(&exported, &laws));
-    if !problems.is_empty() {
-        let msg = laws_error(&manifest_path, &problems);
-        out.push_str(&format!("::core::compile_error!({msg:?});\n"));
+    // A manifest with a `[laws]` table goes with a `Guest` written by hand:
+    // check the laws here, and give it handles typed by them. Problems with
+    // the laws do not stop the bindings, so that the law error is the only
+    // one.
+    if let Some(table) = manifest.get("laws") {
+        let (laws, problems) = check_laws(exported, Some(table));
+        out.push_str(&functions_module(exported, &laws));
+        if !problems.is_empty() {
+            let msg = laws_error(manifest_path, &problems);
+            out.push_str(&format!("::core::compile_error!({msg:?});\n"));
+        }
+    } else {
+        // Typed calls carry the WIT's records, variants, enums and flags.
+        out.push_str(&values::conversions(platform_wit, &dir.join("wit"), world));
     }
     // Rebuild when the manifest changes (wit-bindgen tracks the WIT files).
     out.push_str(&format!(
         "const _: &[u8] = ::core::include_bytes!({:?});\n",
         manifest_path.display().to_string()
     ));
-    out.parse()
-        .map_err(|e| format!("noxerve::service!: bad expansion: {e}"))
+    out
 }
 
 /// A function the service's world exports, outside the platform.
@@ -438,36 +553,6 @@ fn module_name(name: &str) -> String {
     } else {
         snake
     }
-}
-
-/// Splits `Type` or `Type, "world"`.
-fn parse(input: TokenStream) -> Result<(String, Option<String>), String> {
-    const USAGE: &str = "expected `service!(Type)` or `service!(Type, \"package:name/world\")`";
-    let tokens: Vec<TokenTree> = input.into_iter().collect();
-    let comma = |t: &TokenTree| matches!(t, TokenTree::Punct(p) if p.as_char() == ',');
-    let (ty, rest) = match tokens.iter().position(comma) {
-        Some(i) => (&tokens[..i], &tokens[i + 1..]),
-        None => (&tokens[..], &[][..]),
-    };
-    if ty.is_empty() {
-        return Err(USAGE.into());
-    }
-    let world = match rest {
-        [] => None,
-        [TokenTree::Literal(lit)] => Some(unquote(&lit.to_string()).ok_or(USAGE)?),
-        [TokenTree::Literal(lit), c] if comma(c) => Some(unquote(&lit.to_string()).ok_or(USAGE)?),
-        _ => return Err(USAGE.into()),
-    };
-    Ok((
-        TokenStream::from_iter(ty.iter().cloned()).to_string(),
-        world,
-    ))
-}
-
-/// The text of a plain `"..."` literal.
-fn unquote(lit: &str) -> Option<String> {
-    let inner = lit.strip_prefix('"')?.strip_suffix('"')?;
-    (!inner.contains('\\')).then(|| inner.to_string())
 }
 
 /// `world` from the `[service]` table of a manifest.

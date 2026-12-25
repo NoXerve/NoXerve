@@ -19,6 +19,12 @@ pub type Meta = BTreeMap<String, String>;
 /// round trips per cluster, in rounds; see [`Config::cluster_aware`](crate::Config).
 pub const CLUSTER_KEY: &str = "site";
 
+/// The [`Meta`] key under which a member may name its start, which changes
+/// only when it starts again. A raise with the same address and the same
+/// entry, or none on either side, is of the same start; other metadata may
+/// change with any raise.
+pub const START_KEY: &str = "start";
+
 /// What one member believes about another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Status {

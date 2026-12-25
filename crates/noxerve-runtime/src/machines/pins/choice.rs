@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 
-use super::{NamedSet, PinnedSet, Pins};
+use super::{Input, NamedSet, Output, PinnedSet, Pins};
 
 impl Pins {
     /// Whom a start that has not caught up asks: those its admission
@@ -217,5 +218,47 @@ impl<S> First<S> {
             First::Used(set) => Some(set),
             First::Placed(_) => None,
         }
+    }
+}
+
+impl Pins {
+    /// Asks `workers` too, those not asked yet, while this worker catches
+    /// up.
+    pub(super) fn ask_also(&mut self, workers: &[WorkerId], out: &mut Vec<Output>) {
+        let me = self.me;
+        let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned) else {
+            return;
+        };
+        let Some(pending) = c.pending.as_mut() else {
+            return;
+        };
+        let asked = &mut self.asked;
+        let new: Vec<WorkerId> = (workers.iter().copied())
+            .filter(|&to| to != me && asked.insert(to))
+            .collect();
+        if self.declares {
+            pending.extend(&new);
+            self.ask_each(new.iter(), out);
+        }
+    }
+
+    /// A start in limbo that is admitted again, while it catches up, may
+    /// learn only then that the group knew it, and lost its state: what it
+    /// learns takes that in, and it asks the `members` listed now. Returns
+    /// whether its catch-up was under way.
+    pub(super) fn admitted_again(
+        &mut self,
+        members: &[WorkerId],
+        lost: bool,
+        out: &mut Vec<Output>,
+    ) -> bool {
+        let asking = self.catch_up.as_ref().filter(|c| c.pending.is_some());
+        if !asking.is_some_and(|c| !c.learned) {
+            return false;
+        }
+        self.lost |= lost;
+        self.step(Input::Seen(members.to_vec()), out);
+        self.ask_also(members, out);
+        true
     }
 }

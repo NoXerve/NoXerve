@@ -66,9 +66,15 @@ pub(crate) struct Restored {
 pub(crate) enum Input {
     /// The members of the view, as they are now.
     View(Vec<WorkerId>),
-    /// Members a request could not be sent to, or that membership
-    /// suspects: their requests go elsewhere at once.
+    /// Members a request or a pin could not be sent to: those requests go
+    /// elsewhere, and a write does not wait for them. Members that leave
+    /// the view are lost the same way, and are no source any more.
     Unreachable(Vec<WorkerId>),
+    /// Members whose answers may not come: a link to them closed, or
+    /// membership began to suspect them. The items asked of them are asked
+    /// again, of the best source now, and the pins and unpins they have
+    /// not confirmed are sent to them again.
+    Closed(Vec<WorkerId>),
     /// A round of the object.
     Tick,
     /// Go on with the scans, as [`Output::Continue`] asked.
@@ -114,6 +120,9 @@ pub(crate) enum Input {
     Unpin(BlobId, Vec<u8>),
     /// A read of the blob begins; its manifest, if it is stored here.
     Read(BlobId, Option<Manifest>),
+    /// A read waits for this item: if it was reported unavailable, ask its
+    /// sources once more.
+    Wait(Hash),
     /// A read of the blob ended.
     ReadOver(BlobId),
     /// A message came, other than a `get` or an item. A `pin` carries the
@@ -125,6 +134,8 @@ pub(crate) enum Input {
         from: WorkerId,
         /// The item.
         hash: Hash,
+        /// The number of the request it answers.
+        request: u64,
         /// Where the piece starts.
         offset: u64,
         /// The size of the whole item.
@@ -132,9 +143,12 @@ pub(crate) enum Input {
         /// The piece.
         data: Vec<u8>,
     },
-    /// An item that arrived whole was checked, and stored unless it is
-    /// corrupt.
-    Checked(WorkerId, Hash, Checked),
+    /// An item that arrived whole, answering the request with this
+    /// number, was checked, and stored unless it is corrupt.
+    Checked(WorkerId, Hash, u64, Checked),
+    /// An item that arrived whole, answering the request with this
+    /// number, could not be stored.
+    Unkept(WorkerId, Hash, u64),
     /// An item stored here is gone or damaged.
     Lost(Hash),
     /// The blob's pins could not be written or removed: they are given
@@ -158,13 +172,19 @@ pub(crate) enum Output {
     WriteOver(u64, bool),
     /// Send a message to a worker.
     Send(WorkerId, BlobMessage),
-    /// An item arrived whole, in these pieces: check it, store it unless
-    /// it is corrupt, then give [`Input::Checked`].
-    Arrived(WorkerId, Hash, Vec<Vec<u8>>),
+    /// An item arrived whole, answering the request with this number, in
+    /// these pieces: check it, store it unless it is corrupt, then give
+    /// [`Input::Checked`].
+    Arrived(WorkerId, Hash, u64, Vec<Vec<u8>>),
     /// This worker sent an item that does not match its hash.
     Corrupt(WorkerId),
-    /// A manifest or a chunk was stored: reads look again.
+    /// A manifest or a chunk was stored, or a write placed: reads and
+    /// writes look again.
     Changed,
+    /// No source can give this item for now: every source failed it after
+    /// failure number `after` of [`BlobStore::failures`]. The reads that
+    /// began to wait for it no later than that failure end.
+    Unavailable(Hash, u64),
     /// A blob is not scanned to its end: give [`Input::Continue`], other
     /// inputs first, for as long as [`Blobs::is_busy`](super::Blobs::is_busy).
     Continue,

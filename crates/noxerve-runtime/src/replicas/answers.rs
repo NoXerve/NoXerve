@@ -32,6 +32,15 @@ impl Replicas {
         request: Request<Vec<u8>>,
     ) -> Option<Reply<Vec<u8>>> {
         self.learn(mesh, set);
+        // A notice is kept in memory, by a replica that holds the key, and
+        // not answered.
+        if matches!(request, Request::Finished { .. }) {
+            let turn = self.turn(k);
+            let _turn = turn.lock().await;
+            let mut registers = self.registers.lock().expect("registers lock");
+            let replica = registers.get_mut(k)?;
+            return replica.register.handle(from, set, request);
+        }
         let (kind, id) = (Kept::of(&request), request.id());
         let asks = kind != Kept::Other;
         // Kept before the state is read, so that a recovery that ends in

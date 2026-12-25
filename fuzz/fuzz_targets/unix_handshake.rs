@@ -1,9 +1,11 @@
 //! The handshake of the Unix-socket link (protocol section 4.3), on either
 //! side, against a peer driven by the input: raw bytes, or an honest peer
 //! with one byte of what it sends changed. Nothing may panic, raw bytes
-//! never complete a handshake, a changed byte always fails it, and an
-//! unchanged one completes it exactly when both sides admit and the
-//! expected peer matches.
+//! never complete a handshake, a changed byte of messages 1 to 3 always
+//! fails it, and otherwise it completes exactly when both sides admit and
+//! the expected peer matches. The status byte of message 4 is not signed:
+//! only the accepting side, which holds the socket, could change it, so a
+//! changed status is that side's answer.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -104,7 +106,7 @@ fuzz_target!(|data: &[u8]| {
     let (mine, theirs) = tokio::io::duplex(1 << 16);
     let hook = move |_: &PeerId| admit;
 
-    let (result, peer_id, changed) = runtime().block_on(async move {
+    let (result, peer_id, changed, status) = runtime().block_on(async move {
         if raw {
             let mut theirs = theirs;
             let _ = theirs.write_all(rest).await;
@@ -115,20 +117,20 @@ fuzz_target!(|data: &[u8]| {
             } else {
                 unix_accepting(&mut mine, &me, &hook).await
             };
-            return (result, None, true);
+            return (result, None, true, 0);
         }
         if rest.len() < 35 {
-            return (Err(LinkError::Closed), None, true);
+            return (Err(LinkError::Closed), None, true, 0);
         }
         let at = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
         let mask = rest[2];
         let seed: [u8; 32] = rest[3..35].try_into().unwrap();
         let peer = key(&seed);
         let peer_id = peer.peer_id();
-        // The bytes an honest peer sends: 132 of the handshake, and the
-        // accepting side's status.
-        let length = if connecting { 133 } else { 132 };
-        let changed = mask != 0 && at < length;
+        // The 132 signed bytes an honest peer sends. The accepting side's
+        // status follows them, unsigned: a changed one is its answer.
+        let changed = mask != 0 && at < 132;
+        let status = u8::from(!peer_admits) ^ if at == 132 { mask } else { 0 };
         let out = Out {
             stream: theirs,
             sent: 0,
@@ -153,14 +155,14 @@ fuzz_target!(|data: &[u8]| {
             };
             tokio::join!(side, connecting_peer(out, peer)).0
         };
-        (result, Some(peer_id), changed)
+        (result, Some(peer_id), changed, status)
     });
 
     match (peer_id, changed) {
         // Raw bytes, or a changed byte: never a peer.
         (None, _) | (Some(_), true) => assert!(result.is_err(), "completed: {result:?}"),
         (Some(peer_id), false) => {
-            let ok = admit && (!connecting || ((!expect || !expect_other) && peer_admits));
+            let ok = admit && (!connecting || ((!expect || !expect_other) && status == 0));
             match result {
                 Ok(peer) => {
                     assert!(ok, "completed when it should not");

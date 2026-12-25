@@ -6,28 +6,21 @@ use super::*;
 fn a_vote_counts_however_late_it_comes() {
     let mut voters: BTreeMap<WorkerId, HoldVoter> = [1, 2, 3].map(|v| (v, HoldVoter::new())).into();
     let mut c = HoldCandidate::new(10, 1, config(), 0);
-    // The answers to each round come a thousand rounds after it began,
-    // however often it was asked again meanwhile.
+    // The answers to each round come a thousand heartbeats after it began,
+    // and nothing is asked again meanwhile.
+    let mut asked = requests(c.resume());
     for _ in 0..2 {
-        let asked = requests(c.tick());
-        let asked = if asked.is_empty() {
-            requests(
-                std::iter::repeat_with(|| c.tick())
-                    .find(|o| !o.is_empty())
-                    .unwrap(),
-            )
-        } else {
-            asked
-        };
-        let round = asked[&1].round();
         for _ in 0..1_000 {
-            assert!(requests(c.tick()).values().all(|r| r.round() == round));
+            assert!(c.heartbeat().is_empty());
+            assert!(c.resume().is_empty());
         }
         assert!(c.is_attempting());
+        let mut next = BTreeMap::new();
         for (v, req) in asked {
             let reply = voters.get_mut(&v).unwrap().handle(10, &req);
-            c.handle(v, sign(v, 10, reply));
+            next.extend(requests(c.handle(v, sign(v, 10, reply))));
         }
+        asked = next;
     }
     assert_eq!(c.holding(), Some(token(1)));
 }
@@ -37,34 +30,33 @@ fn a_vote_counts_however_late_it_comes() {
 #[test]
 fn an_attempt_ends_once_too_few_voters_are_left() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);
-    requests(c.tick());
-    c.voters_gone(&[3, 9].into());
+    requests(c.resume());
+    c.voters_out_of_reach([3, 9].into());
     assert!(c.is_attempting(), "two of three can still vote");
-    c.voters_gone(&[2].into());
+    c.voters_out_of_reach([2, 3, 9].into());
     assert!(!c.is_attempting());
 }
 
 #[test]
 fn an_attempt_ends_once_too_few_voters_can_be_reached() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);
-    let first = requests(c.tick())[&1].round();
+    let first = requests(c.resume())[&1].round();
     c.unreachable(3, first);
     c.unreachable(3, first);
     c.unreachable(9, first);
     assert!(c.is_attempting(), "two of three can still vote");
     c.unreachable(2, first);
     assert!(!c.is_attempting());
-    // What an earlier round did not reach says nothing about the next one.
-    let next = loop {
-        if let Some(req) = requests(c.tick()).get(&1) {
-            break req.round();
-        }
-    };
+    // It asks again once a voter it found no way to is back. What an
+    // earlier round did not reach says nothing about the next one.
+    assert!(c.resume().is_empty());
+    assert!(c.heartbeat().is_empty());
+    let next = requests(c.voter_back(2))[&1].round();
     c.unreachable(1, first);
     c.unreachable(2, first);
     assert!(c.is_attempting());
     // A voter that lied has no vote: with one more out of reach, the
-    // attempt ends at the next round.
+    // attempt ends.
     c.unreachable(3, next);
     assert!(c.is_attempting());
     let reply = HoldVoter::new().handle(
@@ -72,10 +64,10 @@ fn an_attempt_ends_once_too_few_voters_can_be_reached() {
         &HoldRequest::PreVote {
             round: next,
             version: 0,
+            probe: false,
         },
     );
     c.evict(sign(2, 10, reply).key);
-    c.tick();
     assert!(!c.is_attempting());
 }
 
@@ -92,7 +84,7 @@ impl Liar {
     fn asks() -> (Self, HoldCandidate, BTreeMap<WorkerId, HoldRequest>) {
         let voters = [1, 2, 3].map(|v| (v, HoldVoter::new())).into();
         let mut c = HoldCandidate::new(10, 1, config(), 0);
-        let asked = requests(c.tick());
+        let asked = requests(c.resume());
         (Self(voters), c, asked)
     }
 
@@ -221,4 +213,31 @@ fn a_handover_held_back_falls_with_the_voter_that_lied() {
         voters.answer(&mut c, &asked, 2);
         assert_eq!(c.holding().is_some(), !lied);
     }
+}
+
+/// 10 hands the hold to 30 under state version 5, and the take-over never
+/// comes. 30 is behind that version: each voter keeps the next epoch for
+/// it and answers its pre-vote with `held`, naming 30 itself. Together they
+/// are a quorum, so 30 asks for that very epoch, is refused as behind, and
+/// releases it: 20, which is not behind, then gets the hold.
+#[test]
+fn a_successor_behind_asks_for_the_epoch_kept_for_it_and_lets_it_go() {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    for c in [10, 20] {
+        w.cands.get_mut(&c).unwrap().set_version(5);
+    }
+    w.rounds(3);
+    let (holder, _) = w.holders()[0];
+    assert_eq!(holder, 10);
+    w.lose_take_overs = true;
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    w.lose_take_overs = false;
+    let mut c = HoldCandidate::new(30, 1, config(), 2);
+    c.set_wish(Wish::Hold);
+    let out = c.resume();
+    w.cands.insert(30, c);
+    w.run(30, out);
+    w.rounds(3);
+    assert_eq!(w.holders().first().map(|&(h, _)| h), Some(20));
 }

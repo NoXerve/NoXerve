@@ -412,4 +412,16 @@ impl Connection for RelayedConnection {
         }
         self.carrier.close();
     }
+
+    /// The carrier never waits for the peer but for its flow control, which
+    /// ending the stream releases.
+    fn abort(&self) {
+        self.carrier.close();
+    }
+
+    fn export(&self, label: &[u8]) -> Result<[u8; 32], LinkError> {
+        let tls = self.tls.lock().expect("tls lock");
+        tls.export_keying_material([0; 32], label, Some(b""))
+            .map_err(|e| LinkError::Handshake(format!("no keying material to export: {e}")))
+    }
 }

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 44a4b4cad5e70804936fd8785cba62873152ed2716b07b25d6dab5aac2d5c18e # shrinks to steps = [Tick(1), Lose(0), Deliver(0), Deliver(0), Deliver(0), Tick(2), Deliver(20), Deliver(3), Deliver(40), Tick(0), Deliver(60), Deliver(4), Deliver(55), Deliver(23), Tick(0), Tick(0), Tick(0), Tick(0), Tick(0), Tick(0), Release(0), Deliver(43), Deliver(2), Deliver(38), Deliver(12)]

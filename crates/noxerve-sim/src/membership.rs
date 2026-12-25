@@ -277,7 +277,7 @@ fn hetero_run(args: &Args, config: &Config) -> Hetero {
     let cluster_detected = cluster_failure.and_then(|_| {
         let mut first = std::collections::BTreeMap::new();
         for r in sim.records().iter().filter(|r| r.at >= since) {
-            if let noxerve_membership::Event::Died(v) = r.event {
+            if let noxerve_membership::Event::Died(v, _) = r.event {
                 first.entry(v).or_insert(r.at - since);
             }
         }
@@ -425,7 +425,7 @@ fn verdicts_inside(sim: &Sim, sides: &[&[u64]], since: Duration) -> u64 {
     sim.records()
         .iter()
         .filter(|r| r.at >= since)
-        .filter(|r| matches!(r.event, noxerve_membership::Event::Died(v) if side_of(v) == side_of(r.observer)))
+        .filter(|r| matches!(r.event, noxerve_membership::Event::Died(v, _) if side_of(v) == side_of(r.observer)))
         .count() as u64
 }
 

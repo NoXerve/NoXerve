@@ -1,6 +1,7 @@
 """The protocol's test vectors: spec/vectors/net.json (peer keys, frames, the
-Unix handshake), spec/vectors/datatype.json (NoxDataType payloads) and the
-`invoke` frames of spec/vectors/state.json."""
+Unix handshake and what it exports), spec/vectors/datatype.json (NoxDataType
+payloads), and the `invoke` frames and the proof of a shared secret of
+spec/vectors/state.json."""
 
 import json
 import struct
@@ -9,17 +10,14 @@ from pathlib import Path
 import pytest
 
 from noxerve import datatype, link
-from noxerve.client import Callable, Client
+from noxerve.client import ACCEPT, DIAL, PROOF_LABEL, Callable, Client, proof
 from noxerve.datatype import DanglingCallable, DecodeError, Index
 from noxerve.keys import PeerKey, parse_peer_id, peer_id, peer_id_text, worker_id
 
 VECTORS = Path(__file__).resolve().parents[3] / "spec" / "vectors"
 NET = json.loads((VECTORS / "net.json").read_text())
-INVOKE = {
-    c["name"]: bytes.fromhex(c["cbor"])
-    for c in json.loads((VECTORS / "state.json").read_text())["frames"]
-    if c["name"].startswith("invoke ")
-}
+STATE = json.loads((VECTORS / "state.json").read_text())
+INVOKE = {c["name"]: bytes.fromhex(c["cbor"]) for c in STATE["frames"] if c["name"].startswith("invoke ")}
 DATATYPE = json.loads((VECTORS / "datatype.json").read_text())
 
 
@@ -87,6 +85,27 @@ def test_unix_handshake_byte_for_byte():
     assert link.connecting_signature(conn, c, a, acc.public_key) == h(m["3_connecting_signature"])
     assert h(m["4_status"])[0] == link.ADMITTED == h(u["status_admitted"])[0]
     assert link.NOT_ADMITTED == h(u["status_not_admitted"])[0]
+
+
+def test_what_a_unix_link_exports():
+    u = NET["unix"]
+    conn = PeerKey.from_seed(h(u["connecting"]["seed"]))
+    acc = PeerKey.from_seed(h(u["accepting"]["seed"]))
+    c, a = h(u["connecting"]["challenge"]), h(u["accepting"]["challenge"])
+    assert link.LABEL_EXPORTER == h(u["label_exporter"])
+    exported = u["exported"]
+    got = link.export(c, a, conn.public_key, acc.public_key, h(exported["label"]))
+    assert got == h(exported["value"])
+
+
+def test_the_proof_of_a_shared_secret():
+    p = STATE["proof"]
+    assert PROOF_LABEL == h(p["label"])
+    assert (DIAL, ACCEPT) == (h(p["side"]), h(p["side_accepted"]))
+    assert proof(h(p["secret"]), h(p["exporter"]), DIAL, h(p["prover"])) == h(p["proof"])
+    # The vectors' client hello carries it.
+    (frame,) = [c for c in STATE["frames"] if "proof of a shared secret" in c["name"]]
+    assert datatype.loads(h(frame["cbor"]))["hello"]["proof"] == h(p["proof"])
 
 
 def test_unix_handshake_refuses_a_bad_message_2():

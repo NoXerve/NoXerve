@@ -193,8 +193,9 @@ fn a_decided_growth_is_installed_without_another_ballot() {
                 freezes.push(*ballot);
             }
             let set = g.config().replicas().to_vec();
-            let reply = ws.get_mut(&to).unwrap().handle(client, &set, request);
-            out.extend(g.handle(to, reply));
+            if let Some(reply) = ws.get_mut(&to).unwrap().handle(client, &set, request) {
+                out.extend(g.handle(to, reply));
+            }
         }
         assert!(freezes.is_empty(), "client {client}: {freezes:?}");
         assert!(matches!(g.outcome(), Some(Outcome::Grown { set }) if set == &[1, 2, 3]));
@@ -217,7 +218,7 @@ fn a_seal_sent_again_is_stored() {
         ballot: higher,
         to: vec![1, 2, 3],
     };
-    match r.handle(9, &[1, 2], freeze).answer {
+    match r.handle(9, &[1, 2], freeze).expect("an answer").answer {
         Answer::Sealed {
             ballot, promised, ..
         } => assert_eq!((ballot, promised), (seal.ballot, higher)),
@@ -232,7 +233,10 @@ fn a_seal_sent_again_is_stored() {
         value: seal.value,
         lineage: seal.lineage,
     };
-    assert_eq!(r.handle(1, &[1, 2], again).answer, Answer::Stored);
+    assert_eq!(
+        r.handle(1, &[1, 2], again).expect("an answer").answer,
+        Answer::Stored
+    );
 }
 
 /// A growth that waits looks at the old set, which promises it nothing, and
@@ -364,7 +368,7 @@ fn no_growth_goes_from_a_set_to_itself() {
             lineage: Vec::new(),
         };
         for request in [freeze, seal] {
-            let reply = replica.handle(1, &three, request);
+            let reply = replica.handle(1, &three, request).expect("an answer");
             assert_eq!(
                 reply.answer,
                 Answer::Pinned {
@@ -391,7 +395,8 @@ fn no_growth_goes_from_a_set_to_itself() {
         },
         1,
     )
-    .handle(1, &[1, 2], g.resend()[0].1.clone());
+    .handle(1, &[1, 2], g.resend()[0].1.clone())
+    .expect("an answer");
     assert!(g.handle(1, reply).is_empty());
     let out = g.retarget(Config::majority(three).unwrap(), 1);
     assert!(out.is_empty(), "{out:?}");

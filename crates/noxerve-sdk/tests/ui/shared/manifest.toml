@@ -1,0 +1,13 @@
+# The service of the cases in this directory, which implement an interface
+# written in WIT, with records, variants, enums and flags: the attribute
+# finds this file, the nearest manifest.toml above the case, and reads the
+# WIT in wit/.
+[service]
+id = "org.noxerve.test.shared"
+name = "Shared WIT cases"
+version = "0.1.0"
+world = "example:shared/service@0.1.0"
+
+[interfaces]
+exports = ["example:shared/cart@0.1.0"]
+imports = []

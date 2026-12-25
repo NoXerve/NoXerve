@@ -25,6 +25,10 @@
 //! choices over a peak-EWMA cost for a call without one. Each caller
 //! decides from the load it observes itself.
 //!
+//! The [`relays`] module orders the members that may pass a stream on to
+//! a member a worker cannot link to, by the same scores and the links that
+//! members list.
+//!
 //! The [`draw`] module makes every random choice a function of a group's
 //! seed and the position of the computation that draws it: a call's
 //! request id, or a worker's own round. A retried or replayed call draws
@@ -43,6 +47,7 @@ pub mod draw;
 pub mod fanout;
 pub mod hierarchy;
 mod rank;
+pub mod relays;
 pub mod select;
 
 use std::sync::Arc;
@@ -56,7 +61,7 @@ pub type WorkerId = u64;
 ///
 /// Two groups with different salts place the same keys differently. It is
 /// not a security boundary.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct GroupSalt([u8; 32]);
 
 impl GroupSalt {

@@ -56,6 +56,7 @@ impl Model for RegisterModel {
             unlinearizable: false,
             regressed: false,
             answered_while_recovering: false,
+            abandoned: false,
             recovered: false,
             outbid: false,
             votes: Vec::new(),
@@ -337,6 +338,9 @@ impl Model for RegisterModel {
                 "a replica without its state answers nothing",
                 |_, w: &World| !w.answered_while_recovering,
             ),
+            Property::always("no yielder waits on a round that ended", |_, w: &World| {
+                !w.abandoned
+            }),
             Property::always("a set moves once, with one value", |_, w: &World| !w.torn),
             Property::always("only a decided growth moves a replica", |_, w: &World| {
                 !w.early

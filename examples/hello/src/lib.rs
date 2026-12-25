@@ -9,14 +9,16 @@
 //!   the caller can keep, pass to other workers or store in replicated state,
 //!   and invoke later. Every invocation is routed back here.
 //! * `seen` reads `visitors`, whichever worker wrote it.
-//! * `relay` gets another worker's greeter with a call to that worker, and
-//!   invokes it from this worker.
+//! * `relay` gets the greeter of the other worker responsible for a key,
+//!   with a call by key, and invokes it from this worker. The runtime
+//!   library picks that worker; no call names one.
 //! * `leader` says whether this worker holds `leader`, a hold the runtime
 //!   library assigns and announces through the `holds` export; `take-turn`
 //!   and `end-turn` contend for `turn`, a hold declared in the manifest.
 //!
 //! Every function declares its law in `[laws]` of `manifest.toml`. The
-//! `service!` macro refuses to compile the service if one is missing, and
+//! `#[noxerve::service]` attribute on `Hello` refuses to compile the
+//! service if one is missing, and
 //! generates `functions::greet::*`, a handle per function typed by its
 //! law: `relay` may retry `GREETER`, which is `idempotent`, but could not
 //! retry a `once` function.
@@ -28,8 +30,7 @@ use exports::example::hello::greet::{Guest, GuestSession, Tenure, WhoamiInfo};
 use noxerve::hold::{Holding, Token};
 use noxerve::{Callable, Error, Payload, State, Value, WorkerId, info, my_id};
 
-noxerve::service!(Hello);
-
+#[noxerve::service]
 struct Hello;
 
 impl noxerve::Service for Hello {
@@ -123,16 +124,16 @@ impl Guest for Hello {
         }
     }
 
-    fn relay(worker: WorkerId) -> Result<String, String> {
+    fn relay(key: String) -> Result<String, String> {
         // A call's arguments are a list, one value per parameter.
         let none = Payload::encode(&Value::List(Vec::new()))?;
         let reply = functions::greet::GREETER
-            .call(worker, none)
+            .call_key(&key, none)
             .within(Duration::from_secs(5))
             .retry(1)
             .send()?;
         let Some(greeter) = reply.callables.first() else {
-            return Err(format!("worker {worker} returned no callable"));
+            return Err(format!("the worker for {key} returned no callable"));
         };
         let greeting = noxerve::callables::call(greeter, Payload::encode(&Value::Null)?)?;
         match greeting.decode()? {

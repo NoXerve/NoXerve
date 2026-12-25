@@ -21,7 +21,7 @@
 //!
 //! It is given once, as [`Output::Complete`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::Machine;
 use noxerve_membership::{Event as MemberEvent, Input as MemberInput, Membership, Message, Meta};
@@ -64,6 +64,9 @@ pub(crate) enum Input {
     SetMeta(Meta),
     /// Leave the group.
     Leave,
+    /// Once left, keep detecting the failures of these members: those whose
+    /// links still hold frames for them.
+    Watch(BTreeSet<WorkerId>),
     /// A join request to this address could not go out.
     Unreachable(String),
 }
@@ -154,6 +157,12 @@ impl ViewMachine {
         &self.membership
     }
 
+    /// Takes `listed` for the members the join answer named, as a worker
+    /// in limbo that joined again does; `None` if it starts the group.
+    pub(crate) fn relist(&mut self, listed: Option<Vec<WorkerId>>) {
+        self.listed = listed;
+    }
+
     /// The other members of the view that do not serve as usual, by id.
     pub(crate) fn unwell(&self) -> Vec<(WorkerId, Health)> {
         (self.membership.members())
@@ -182,7 +191,7 @@ impl ViewMachine {
             let mut changed = false;
             for event in o.events {
                 let emitted = match event {
-                    MemberEvent::Joined(id) => self.peer_info(id).map(|info| {
+                    MemberEvent::Joined(id, _) => self.peer_info(id).map(|info| {
                         self.reported.insert(id, info.clone());
                         Event::Joined(info)
                     }),
@@ -194,11 +203,11 @@ impl ViewMachine {
                             self.reported.insert(id, info.clone()).as_ref() != Some(info)
                         })
                         .map(Event::Updated),
-                    MemberEvent::Died(id) => Some(Event::Left {
+                    MemberEvent::Died(id, _) => Some(Event::Left {
                         worker: id,
                         how: Gone::Failed,
                     }),
-                    MemberEvent::Left(id) => Some(Event::Left {
+                    MemberEvent::Left(id, _) => Some(Event::Left {
                         worker: id,
                         how: Gone::Left,
                     }),
@@ -206,10 +215,10 @@ impl ViewMachine {
                 };
                 changed |= matches!(
                     event,
-                    MemberEvent::Joined(_) | MemberEvent::Died(_) | MemberEvent::Left(_)
+                    MemberEvent::Joined(..) | MemberEvent::Died(..) | MemberEvent::Left(..)
                 );
                 let gone = match event {
-                    MemberEvent::Died(id) | MemberEvent::Left(id) => Some(id),
+                    MemberEvent::Died(id, _) | MemberEvent::Left(id, _) => Some(id),
                     _ => None,
                 };
                 out.push(Output::Member(event));
@@ -305,6 +314,7 @@ impl Machine for ViewMachine {
             }
             Input::SetMeta(meta) => self.membership.step(MemberInput::SetMeta(meta), &mut o),
             Input::Leave => self.membership.step(MemberInput::Leave, &mut o),
+            Input::Watch(members) => self.membership.step(MemberInput::Watch(members), &mut o),
             Input::Unreachable(addr) => {
                 self.membership.step(MemberInput::Unreachable(addr), &mut o);
             }

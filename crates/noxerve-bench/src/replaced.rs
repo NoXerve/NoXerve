@@ -38,6 +38,14 @@ pub(crate) fn replaced(counts: &Counts) -> String {
         ("frames to announce the new holder", "announced/frames"),
         ("bytes to announce the new holder", "announced/bytes"),
         ("syncs of all workers", "syncs"),
+        (
+            "rounds from the loss until the lost holder stops",
+            "rounds/stopped",
+        ),
+        (
+            "rounds in which both believed that they held",
+            "rounds/both",
+        ),
     ];
     for (name, metric) in rows {
         let _ = write!(s, "| {name} |");

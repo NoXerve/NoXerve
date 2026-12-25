@@ -189,7 +189,9 @@ impl Model for MoveModel {
                 let c = self.candidate_index(id)?;
                 w.candidates[c].ticked = true;
                 if w.candidates[c].awaits.is_none() {
-                    let out = w.candidates[c].candidate.tick();
+                    let cand = &mut w.candidates[c].candidate;
+                    let mut out = cand.heartbeat();
+                    out.extend(cand.resume());
                     self.outputs(&mut w, c, out);
                 }
             }

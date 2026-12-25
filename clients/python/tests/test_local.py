@@ -28,11 +28,8 @@ if sys.platform == "win32":
 
 SERVICE = "org.noxerve.example.local"
 HOLD = "leader"
-# The workers' rounds: every 20 ms. Through w0, a client that asks nothing
-# for 10 rounds loses the hold; through w1 and w2, a client keeps it for as
-# long as its connection is open.
+# The workers' rounds: every 20 ms.
 PACE_MS = 20
-STOP_AFTER = 10
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 
@@ -147,14 +144,7 @@ def token(line: str) -> tuple[int, int]:
 
 @pytest.fixture(scope="module")
 def group():
-    """Three workers of the example in one group, each with its own socket.
-
-    Only w0 counts a client's silence. A pause of the whole machine keeps a
-    client from asking for as long as it lasts, and on CI runners the
-    workers have woken up to 300 ms late, more than 10 of their rounds: a
-    client that kept asking would lose a hold it has through a worker that
-    counts. The tests in which a client keeps the hold while it asks go
-    through w1 and w2."""
+    """Three workers of the example in one group, each with its own socket."""
     exe = binary()
     # Socket paths must fit `sun_path` (104 bytes on macOS).
     root = tempfile.mkdtemp(prefix="nx", dir="/tmp")
@@ -165,8 +155,7 @@ def group():
         for i, name in enumerate(["w0", "w1", "w2"]):
             sock = os.path.join(root, f"{name}.sock")
             args = [exe, "--data", os.path.join(root, name), "--socket", sock]
-            stop_after = STOP_AFTER if name == "w0" else 0
-            args += ["--pace-ms", str(PACE_MS), "--stop-after", str(stop_after)]
+            args += ["--pace-ms", str(PACE_MS)]
             if i > 0:
                 args += ["--join", workers["w0"]["listen"]]
             procs.append(Process(name, args, lines))
@@ -273,12 +262,10 @@ def test_two_processes_contend_through_one_worker(group):
     contend(group, [w["w2"]["socket"], w["w2"]["socket"]])
 
 
-def test_a_client_that_stops_asking_loses_the_hold(group):
-    """A client that asks nothing for the worker's rounds loses the hold:
-    the worker releases it, and says so to the client's next question."""
+def test_a_client_that_asks_nothing_keeps_the_hold(group):
+    """A client that stays connected keeps the hold however many of the
+    worker's rounds pass without a question, until it releases it."""
     w0 = group["workers"]["w0"]
-    lines = group["lines"]
-    lines.drain()
     with Client.connect_unix(w0["socket"]) as c:
         hold = c.hold(HOLD)
         tok = hold.token
@@ -286,8 +273,11 @@ def test_a_client_that_stops_asking_loses_the_hold(group):
         # A majority of the voters confirms the token.
         assert hold.confirm()
         assert hold.held()
-        # No more questions: the worker counts its rounds, and releases.
-        lines.expect(lambda p, l: p == "w0" and l == f"lost {tok} Released")
+        # No questions for 50 rounds.
+        time.sleep(50 * PACE_MS / 1000)
+        assert hold.held()
+        assert hold.token == tok
+        assert hold.release()
         assert not hold.held()
         assert not hold.confirm()
         # It is granted again, under a newer epoch.
@@ -355,6 +345,21 @@ def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
             assert outcome == ["gave up"]
             assert hold.held()
         # Released: b is granted it, under a newer epoch.
+        with b.hold(HOLD) as taken:
+            assert taken.token > hold.token
+
+
+def test_a_client_hands_the_hold_on(group):
+    """A client that hands the hold on names no worker: the runtime library
+    hands it to the next worker of its succession order. The client has it
+    no more, and whoever has it next has a newer epoch."""
+    w1 = group["workers"]["w1"]["socket"]
+    w2 = group["workers"]["w2"]["socket"]
+    with Client.connect_unix(w1) as a, Client.connect_unix(w2) as b:
+        hold = a.hold(HOLD)
+        hold.handover()
+        assert not hold.held(refresh=False)
+        assert not hold.held()
         with b.hold(HOLD) as taken:
             assert taken.token > hold.token
 

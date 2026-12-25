@@ -54,6 +54,67 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
             ),
         ),
         (
+            "register-request finished: a notice that a round is over, not answered",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10, 20, 30],
+                    request: RegisterRequest::Finished {
+                        id: ID,
+                        ballot: RegisterTag {
+                            epoch: 4,
+                            sequence: 3,
+                            writer: 20,
+                            incarnation: 1,
+                            op: 2,
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply query naming a round said to be over",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Query {
+                            tag: RegisterTag {
+                                epoch: 4,
+                                sequence: 1,
+                                writer: 20,
+                                incarnation: 1,
+                                op: 1,
+                            },
+                            value: Some(vec![1]),
+                            lineage: Vec::new(),
+                            adopted: false,
+                            promised: RegisterTag {
+                                epoch: 4,
+                                sequence: 3,
+                                writer: 20,
+                                incarnation: 1,
+                                op: 2,
+                            },
+                            finished: RegisterTag {
+                                epoch: 4,
+                                sequence: 3,
+                                writer: 20,
+                                incarnation: 1,
+                                op: 2,
+                            },
+                        },
+                    },
+                },
+            ),
+        ),
+        (
             "register-reply fenced",
             state(
                 "counter",
@@ -161,6 +222,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                             lineage: vec![tag(4, 2, 10)],
                             adopted: false,
                             promised: tag(4, 3, 20),
+                            finished: RegisterTag::default(),
                         },
                     },
                 },

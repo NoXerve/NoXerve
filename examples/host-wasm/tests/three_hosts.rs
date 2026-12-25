@@ -7,117 +7,24 @@
 //! then one process is killed, the others drop it within the bound, keep
 //! serving, and the assigned hold moves on.
 
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::{Running, STARTUP, until};
 use noxerve_runtime::client::{Client, Connect, Options, Returned};
 use noxerve_runtime::replication::hold::Instance;
 use noxerve_runtime::{
     CALL_DEADLINE, Fence, PeerKey, Token, Value, VoterSet, certificate_from_cbor,
 };
 
-const HOST_WASM: &str = env!("CARGO_BIN_EXE_host-wasm");
 const SERVICE: &str = "org.noxerve.example.hello";
-
-/// How long a process may take to compile the component and start.
-const STARTUP: Duration = Duration::from_secs(60);
 
 /// How long the others may take to drop a killed worker from their views:
 /// `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` membership rounds of one
 /// second, with `n = 3` (docs/placement.md).
 const FAILURE_BOUND: Duration = Duration::from_secs(12);
-
-/// A running `host-wasm`, killed if the test fails first.
-struct Running {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: mpsc::Receiver<String>,
-    seen: Vec<String>,
-    worker: u64,
-    addr: String,
-}
-
-impl Running {
-    fn start(package: &Path, data: &Path, join: Option<&str>) -> Self {
-        let mut command = Command::new(HOST_WASM);
-        command.arg(package).arg("--data").arg(data);
-        if let Some(addr) = join {
-            command.args(["--join", addr]);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("host-wasm starts");
-        let stdout = child.stdout.take().unwrap();
-        let stdin = child.stdin.take();
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut running = Running {
-            child,
-            stdin,
-            lines,
-            seen: Vec::new(),
-            worker: 0,
-            addr: String::new(),
-        };
-        let worker = running.expect("worker: ", STARTUP);
-        running.worker = worker["worker: ".len()..].parse().unwrap();
-        let listen = running.expect("listen: ", STARTUP);
-        running.addr = listen["listen: ".len()..].to_string();
-        running
-    }
-
-    fn expect(&mut self, prefix: &str, wait: Duration) -> String {
-        if let Some(line) = self.seen.iter().find(|l| l.starts_with(prefix)) {
-            return line.clone();
-        }
-        let deadline = Instant::now() + wait;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    self.seen.push(line.clone());
-                    if line.starts_with(prefix) {
-                        return line;
-                    }
-                }
-                Err(_) => panic!("no line {prefix:?}; saw {:#?}", self.seen),
-            }
-        }
-    }
-
-    /// Kills the process at once, as a crash would.
-    fn kill(mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-    }
-
-    /// Closes standard input, which makes the process leave the group.
-    fn leave(mut self) {
-        drop(self.stdin.take());
-        self.expect("left the group", Duration::from_secs(10));
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "host-wasm exited with {status}");
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 /// Packs the hello component that the runtime's tests use.
 fn package(dir: &Path) -> PathBuf {
@@ -212,19 +119,6 @@ async fn take_turn(addr: &str) -> Result<(Token, u64, Vec<u8>), String> {
 fn public_key(data: &Path, worker: u64) -> [u8; 32] {
     let dir = data.join("workers").join(SERVICE).join(worker.to_string());
     PeerKey::load(dir.join("peer.key")).unwrap().public_key()
-}
-
-async fn until<F: Future<Output = bool>>(
-    what: &str,
-    limit: Duration,
-    mut done: impl FnMut() -> F,
-) -> Duration {
-    let start = Instant::now();
-    while !done().await {
-        assert!(start.elapsed() < limit, "not within {limit:?}: {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    start.elapsed()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -366,9 +260,10 @@ async fn three_hosts_form_hello_group() {
         .unwrap();
     assert_eq!(got.value, greeting);
     c.close().await;
-    // Worker 2 gets it with a call to worker 1 and invokes it itself.
+    // Worker 2 gets it with a call by the key, which reaches worker 1, and
+    // invokes it itself.
     assert_eq!(
-        call(&w2.addr, "greet.relay", vec![Value::Int(w1.worker as i64)]).await,
+        call(&w2.addr, "greet.relay", vec![Value::Text(key.clone())]).await,
         Value::Map([("ok".to_string(), greeting)].into())
     );
 

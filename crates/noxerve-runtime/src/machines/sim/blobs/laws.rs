@@ -170,7 +170,9 @@ fn the_bus_meets_every_fault_of_blobs() {
     }
     for what in [
         "a link broke",
-        "a get could not go out",
+        "a get or a pin could not go out",
+        "a missing named sources",
+        "an item could not be stored",
         "a crash between two outputs",
         "a corrupt item came",
         "a collection waited for a write",

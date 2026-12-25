@@ -149,6 +149,19 @@ fn small_order_hello(header: &[u8], label_a: &[u8], c_challenge: &[u8], c_pub: &
         .expect("the plain check accepts about one challenge in four")
 }
 
+/// The label of what a Unix link exports, and the label the vectors
+/// export under: the one of a hello's proof.
+const LABEL_EXPORTER: &[u8] = b"noxerve unix link v1: exporter";
+const EXPORTED: &[u8] = b"EXPORTER-noxerve hello proof";
+
+/// What a Unix link exports under `label` (protocol.md, section 4.3.6).
+fn unix_export(c: &[u8], a: &[u8], c_pub: &[u8], a_pub: &[u8], label: &[u8]) -> Vec<u8> {
+    let parts = [LABEL_EXPORTER, c, a, c_pub, a_pub, label].concat();
+    ring::digest::digest(&ring::digest::SHA256, &parts)
+        .as_ref()
+        .to_vec()
+}
+
 /// The Unix handshake messages, rebuilt from the keys and challenges.
 #[test]
 fn unix_handshake_messages_match() {
@@ -180,6 +193,22 @@ fn unix_handshake_messages_match() {
         m["3_connecting_signature"].as_str().unwrap()
     );
     assert_eq!(unhex(m["4_status"].as_str().unwrap()), [0]);
+    assert_eq!(
+        unhex(unix["label_exporter"].as_str().unwrap()),
+        LABEL_EXPORTER
+    );
+    let exported = &unix["exported"];
+    let label = unhex(exported["label"].as_str().unwrap());
+    assert_eq!(
+        hex(&unix_export(
+            &c_challenge,
+            &a_challenge,
+            &c_pub,
+            &a_pub,
+            &label
+        )),
+        exported["value"].as_str().unwrap()
+    );
 
     // The forged message 2 under a key of small order: the plain check of
     // RFC 8032 accepts its signature, the strict rules of section 2.1 do not.
@@ -288,6 +317,10 @@ mod unix {
 
             let conn = listener.accept().await.unwrap();
             assert_eq!(conn.peer_id(), c_key.peer_id());
+            assert_eq!(
+                conn.export(EXPORTED).unwrap().to_vec(),
+                unix_export(&c_challenge, a_challenge, &c_pub, &a_pub, EXPORTED)
+            );
             exchange_frames(&mut raw, &*conn, &vectors).await;
         })
         .await;
@@ -331,11 +364,13 @@ mod unix {
                 assert!(verify(&c_pub, &t_c, &signature));
                 // 4. Admitted.
                 raw.write_all(&[0]).await.unwrap();
-                raw
+                let exported = unix_export(&c_challenge, &a_challenge, &c_pub, &a_pub, EXPORTED);
+                (raw, exported)
             };
-            let (conn, mut raw) = tokio::join!(connecting, accepting);
+            let (conn, (mut raw, exported)) = tokio::join!(connecting, accepting);
             let conn = conn.unwrap();
             assert_eq!(conn.peer_id(), a_key.peer_id());
+            assert_eq!(conn.export(EXPORTED).unwrap().to_vec(), exported);
             exchange_frames(&mut raw, &*conn, &vectors).await;
         })
         .await;
@@ -700,6 +735,11 @@ mod relay {
             plain.drain(..4);
             let accepted = accepting.await.unwrap().unwrap();
             assert_eq!(accepted.peer_id(), c_key.peer_id());
+            // Both ends export the same: the TLS exporter of RFC 8446.
+            let exported = tls
+                .export_keying_material([0; 32], b"label", Some(b""))
+                .unwrap();
+            assert_eq!(accepted.export(b"label").unwrap(), exported);
             for (payload, encoding) in frames(&vectors) {
                 tls.writer().write_all(&encoding).unwrap();
                 pump(&mut tls, &mut plain, &|_, _| true).await;
@@ -837,6 +877,12 @@ fn generate_vectors() {
             "header": hex(header),
             "label_accepting": hex(label_a),
             "label_connecting": hex(label_c),
+            "label_exporter": hex(LABEL_EXPORTER),
+            "exported": {
+                "about": "What a link with this handshake exports under `label`: SHA-256(label_exporter || c || a || C_pub || A_pub || label) (section 4.3.6).",
+                "label": hex(EXPORTED),
+                "value": hex(&unix_export(&c_challenge, &a_challenge, &c_pub, &a_pub, EXPORTED)),
+            },
             "status_admitted": "00",
             "status_not_admitted": "01",
             "connecting": { "seed": seeds[1], "public_key": hex(&c_pub), "challenge": hex(&c_challenge) },

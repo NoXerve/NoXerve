@@ -47,7 +47,7 @@ fn time(u: &mut Unstructured<'_>) -> Result<SetTime> {
         0 => SetTime::Keep,
         1 => SetTime::Now,
         // A time past what the system can hold is the guest's error, which
-        // the WASI layer refuses before it gets here.
+        // the WASI implementation refuses before it gets here.
         _ => match std::time::UNIX_EPOCH.checked_add(since) {
             Some(at) => SetTime::At(at),
             None => SetTime::Keep,

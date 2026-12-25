@@ -54,7 +54,12 @@
 //!   then other failure news, then the rest, least-sent first within each
 //!   class, so the gossip per message stays bounded however large the
 //!   cluster, a burst of joins cannot delay a suspicion, and a burst of
-//!   failures cannot delay a refutation.
+//!   failures cannot delay a refutation. A raise of incarnation is a
+//!   refutation where the member is held suspected, whatever its metadata
+//!   or start; a raise of the same start ([`START_KEY`]) is one where it is
+//!   held dead, or a suspicion or death of it was heard within one
+//!   suspicion period; it is plain news elsewhere. A stale suspicion or death of the same start
+//!   sends the newer record first again, once for each incarnation.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
 //!   `repair_rounds` rounds exchanges full lists with a peer; this is how a
@@ -142,14 +147,16 @@ mod exchange;
 pub mod list;
 pub mod machine;
 mod probe;
+mod reach;
 mod record;
 mod rng;
 mod rumors;
 pub mod sim;
 mod verdict;
+mod watch;
 mod wire;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_placement::draw::{NodeDraws, Purpose};
 use noxerve_placement::{Profile, View, WorkerId};
@@ -161,7 +168,9 @@ use rumors::Rumors;
 pub use config::Config;
 pub use machine::Input;
 pub use rng::Rng;
-pub use wire::{CLUSTER_KEY, DecodeError, Message, Meta, Status, Update, decode, encode};
+pub use wire::{
+    CLUSTER_KEY, DecodeError, Message, Meta, START_KEY, Status, Update, decode, encode,
+};
 
 /// The metadata a worker announces for its node: the cluster of the node
 /// profile, under [`CLUSTER_KEY`]. Callers may add keys of their own.
@@ -187,38 +196,70 @@ pub struct Outgoing {
     pub message: Message,
 }
 
+/// The start of a member's process that a record names, by its
+/// [`START_KEY`] metadata: the incarnation of that start. `None` if the
+/// record names none, or one that is not a number.
+pub type Start = Option<u64>;
+
+/// The start that `meta` names.
+pub fn start_of(meta: &Meta) -> Start {
+    meta.get(START_KEY)?.parse().ok()
+}
+
 /// Something that changed, for the caller to act on.
+///
+/// An event about a member's liveness names the start of the member's
+/// process it is about ([`Start`]), as the record it was taken on names it:
+/// a member that restarts runs a new start, and news of the old one, as a
+/// death that comes late, is no news of the new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A member entered the view: it is new, or it came back with a higher
     /// incarnation after being declared dead or gone.
-    Joined(WorkerId),
+    Joined(WorkerId, Start),
     /// A member is suspected. It stays in the view for now.
-    Suspected(WorkerId),
+    Suspected(WorkerId, Start),
     /// A suspected member refuted the suspicion.
-    Recovered(WorkerId),
+    Recovered(WorkerId, Start),
     /// A member announced a new address or new metadata.
     Updated(WorkerId),
     /// A member was declared dead and left the view.
-    Died(WorkerId),
+    Died(WorkerId, Start),
     /// A member left on purpose and left the view.
-    Left(WorkerId),
+    Left(WorkerId, Start),
     /// This member was suspected, declared dead or reported gone, and
     /// refuted it with a new incarnation.
     Refuted {
         /// The new incarnation.
         incarnation: u64,
     },
+    /// Which members are [out of reach](Membership::is_out_of_reach) may
+    /// have changed, with no other event that says so: this member no
+    /// longer hears enough others to decide anything, or does again.
+    Reach,
 }
 
-/// What a call produced: messages to send and events to handle.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a call produced: messages to send and events to handle. Two are
+/// equal when they send and report the same.
+#[derive(Clone, Debug, Default)]
 pub struct Output {
     /// Messages to send, in order.
     pub messages: Vec<Outgoing>,
     /// Events, in the order they happened.
     pub events: Vec<Event>,
+    /// The suspicions the call began, with the incarnation suspected: also
+    /// one of a member already suspected at a lower incarnation, which
+    /// raises no event. For the simulator's measurements.
+    pub(crate) suspicions: Vec<(WorkerId, u64)>,
 }
+
+impl PartialEq for Output {
+    fn eq(&self, other: &Self) -> bool {
+        self.messages == other.messages && self.events == other.events
+    }
+}
+
+impl Eq for Output {}
 
 /// A read-only look at one known member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +307,17 @@ pub struct Membership {
     recent: BTreeMap<WorkerId, u64>,
     /// The member that sent the last fresh heartbeat.
     last_heard: Option<WorkerId>,
+    /// The members heard last, oldest first, each with the round it was
+    /// last heard in: as many as any verdict needs witnesses.
+    latest: VecDeque<(u64, WorkerId)>,
+    /// The round in which a member last came into the view.
+    grown: u64,
+    /// What [`Event::Reach`] last told: `None` while this member decides,
+    /// and otherwise the members it still hears.
+    cut_off: Option<Vec<WorkerId>>,
+    /// The round in which this member, degraded, came to hear too few,
+    /// while it does.
+    cut_at: Option<u64>,
     /// How many of this member's own probes in a row ended without an
     /// answer from anybody: no ack, no nack, and no fresh heartbeat.
     unanswered: u32,
@@ -301,16 +353,30 @@ pub struct Membership {
     confirm: VecDeque<WorkerId>,
     /// Direct probes missed in a row, by target, when no helper exists.
     alone: BTreeMap<WorkerId, u32>,
+    /// Once this member left: the members it still has messages for, whose
+    /// failures it keeps detecting ([`watch`](Self::watch)).
+    watching: BTreeSet<WorkerId>,
+    /// The watched member probed last in turn.
+    watched_last: Option<WorkerId>,
     forwards: BTreeMap<u64, Forward>,
     rumors: Rumors,
-    /// Dead and left members: the progress when they were buried.
-    graves: VecDeque<(u64, WorkerId, u64)>,
+    /// Dead and left members, with the progress when they were buried and
+    /// the incarnation and start buried, as one incarnation may come again
+    /// in a later start.
+    graves: VecDeque<(u64, WorkerId, u64, Start)>,
     /// Members declared dead after they were in the view, to try again.
     lost: BTreeMap<WorkerId, Lost>,
     join: Option<Joining>,
     next_sync: u64,
     next_repair: u64,
     mismatch_since: Option<u64>,
+    /// Members this member heard suspected or declared dead, and the last
+    /// round of one suspicion period since it last did, taken when it did:
+    /// until then, a raise of theirs is passed on as a refutation.
+    accused: BTreeMap<WorkerId, u64>,
+    /// Members whose alive record this member sent ahead of failure news
+    /// again on a stale accusation, and at which incarnation.
+    renewed: BTreeMap<WorkerId, u64>,
     quiet: bool,
     digest: u64,
     out: Output,
@@ -369,6 +435,10 @@ impl Membership {
             last_fresh: 0,
             recent: BTreeMap::new(),
             last_heard: None,
+            latest: VecDeque::new(),
+            grown: 0,
+            cut_off: None,
+            cut_at: None,
             unanswered: 0,
             missed: 0,
             hears_nobody: false,
@@ -385,6 +455,8 @@ impl Membership {
             urgent: VecDeque::new(),
             confirm: VecDeque::new(),
             alone: BTreeMap::new(),
+            watching: BTreeSet::new(),
+            watched_last: None,
             forwards: BTreeMap::new(),
             rumors: Rumors::default(),
             graves: VecDeque::new(),
@@ -393,6 +465,8 @@ impl Membership {
             next_sync: 0,
             next_repair: 0,
             mismatch_since: None,
+            accused: BTreeMap::new(),
+            renewed: BTreeMap::new(),
             quiet: false,
             digest: mix(id),
             out: Output::default(),
@@ -576,13 +650,16 @@ impl Membership {
         self.members.iter().map(|(&id, r)| member(id, r))
     }
 
-    /// The members that surely lived a moment ago: a fresh heartbeat came
-    /// from each in this round or the one before, and it is in the view and
-    /// not suspected. They are few, however large the view is.
-    pub fn heard_lately(&self) -> impl Iterator<Item = WorkerId> {
+    /// The members that surely lived a moment ago, each with the round its
+    /// last fresh heartbeat came in: this round or the one before, and it
+    /// is in the view and not suspected. They are few, however large the
+    /// view is.
+    pub fn heard_lately(&self) -> impl Iterator<Item = (WorkerId, u64)> {
         let well =
             |id: &WorkerId| (self.members.get(id)).is_some_and(|r| r.status == Status::Alive);
-        self.recent.keys().copied().filter(well)
+        (self.recent.iter())
+            .filter(move |(id, _)| well(id))
+            .map(|(&id, &round)| (id, round))
     }
 
     /// The members of the view that are suspected now, ordered by ID.
@@ -630,7 +707,7 @@ impl Membership {
     /// gossip is not catching up (typically after many workers joined at
     /// once): exchange full lists with the peer.
     fn compare_digest(&mut self, from: WorkerId, digest: u64) {
-        if self.left || digest == self.digest {
+        if self.left || !self.joined || digest == self.digest {
             self.mismatch_since = None;
             return;
         }

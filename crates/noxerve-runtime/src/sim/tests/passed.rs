@@ -24,7 +24,15 @@ enum Back {
 
 /// Waits until the worker says that a later start passed it.
 async fn superseded(events: &mut tokio::sync::broadcast::Receiver<Event>) {
-    while !matches!(events.recv().await, Ok(Event::Superseded { .. })) {}
+    loop {
+        match events.recv().await {
+            Ok(Event::Superseded { .. }) => return,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                panic!("the worker ended without saying that a later start passed it")
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The files of the directories that were set aside.
@@ -354,5 +362,51 @@ fn a_start_that_is_passed_ends_at_once_and_says_that_it_handed_nothing_over() {
             let group = Group::new(seed, &world);
             world.run(group.goes_on_until_passed(busy));
         }
+    }
+}
+
+/// Worker 2 is restarted with its data before it heard of worker 3's last
+/// start, so it knows only the start before. Worker 3 then starts again
+/// with an empty directory, and asks 1 and 2 at once: each refuses it,
+/// naming the start it knows, and the start that joins passes both. No
+/// worker of the group refuses it as passed afterwards.
+#[test]
+fn a_start_raised_past_a_refusal_passes_every_start_refused_with() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let world = &group.world;
+            for machine in 1..=2 {
+                group.start(machine).await;
+            }
+            group.start_third(3).await;
+            group.see(&[1, 2, 3], 3).await;
+            // Worker 2 hears nothing of the next start of worker 3.
+            world.cut(1, 2);
+            world.cut(2, 3);
+            group.crash(3);
+            group.start_third(3).await;
+            let known = last_start(world, 3);
+            group.crash(2);
+            world.heal(1, 2);
+            world.heal(2, 3);
+            group.start(2).await;
+            group.crash(3);
+            world.set_files(3, BTreeMap::new());
+            let third = group.start_third(3).await;
+            group.befell(&format!("worker 3 joined as {}", third.mesh().incarnation));
+            world.sleep(millis(5_000)).await;
+            assert!(
+                !third.mesh().is_passed(),
+                "seed {seed}: worker 3 was passed"
+            );
+            let now = last_start(world, 3);
+            assert!(
+                crate::incarnation::passes(now, known),
+                "seed {seed}: {now} after {known}"
+            );
+        });
     }
 }

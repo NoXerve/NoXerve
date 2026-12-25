@@ -140,9 +140,9 @@ impl Space {
 
 impl Storage {
     /// The fixed path of the private persistent space.
-    pub const DATA: &'static str = "/data";
+    pub const DATA: &'static str = noxerve_layout::guest::DATA;
     /// The fixed path of the evictable space.
-    pub const CACHE: &'static str = "/cache";
+    pub const CACHE: &'static str = noxerve_layout::guest::CACHE;
     /// The fixed path of the package's read-only assets.
-    pub const ASSETS: &'static str = "/assets";
+    pub const ASSETS: &'static str = noxerve_layout::guest::ASSETS;
 }

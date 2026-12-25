@@ -38,7 +38,7 @@ async fn a_worker_that_left_takes_no_write() {
     let (notes, sum) = (old.map("notes").unwrap(), old.register("sum").unwrap());
     let (files, lead) = (old.blob("files").unwrap(), old.hold("lead").unwrap());
     let one = Value::Int(1);
-    let kept = files.put(b"before").await.unwrap();
+    let kept = files.put(b"before").await.unwrap().id();
     notes.put(b"before", &one, vec![]).await.unwrap();
     b.shutdown().await;
 

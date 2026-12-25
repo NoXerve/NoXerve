@@ -21,7 +21,7 @@ help: the trait `Commutative` is not implemented for `Concat`
              noxerve::algebra::Sum<T>
    = note: required for `Concat` to implement `CommutativeMonoid`
    = note: required for `Concat` to implement `Reduce<Unordered>`
-note: required by a bound in `Gather::<T, O>::reduce`
+note: required by a bound in `noxerve::Gather::<T, O>::reduce`
   --> src/gather.rs
    |
    | impl<T, O> Gather<T, O> {

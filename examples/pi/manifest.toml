@@ -1,0 +1,14 @@
+[service]
+id = "org.noxerve.example.pi"
+name = "Pi"
+version = "0.1.0"
+description = "Hello, world: estimates π by Monte Carlo."
+world = "example:pi/service@0.1.0"
+
+[interfaces]
+exports = ["example:pi/pi@0.1.0"]
+imports = []
+
+# The laws of `hits` and `hello` are declared in the code, above each
+# function. `cargo noxerve pack` reads them from the component into the
+# package's manifest, so this file has no [laws] table.

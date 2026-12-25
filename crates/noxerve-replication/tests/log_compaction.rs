@@ -88,16 +88,41 @@ impl World {
             let (by, next) = match o {
                 Output::Request(v, req) if !self.down.contains(&v) => {
                     let reply = self.voters.get_mut(&v).unwrap().handle(from, &req);
+                    queue.extend(self.due(v));
                     let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &Key(v));
                     (from, self.cands.get_mut(&from).unwrap().handle(v, signed))
+                }
+                Output::Withdraw(v, round) if !self.down.contains(&v) => {
+                    self.voters.get_mut(&v).unwrap().withdraw(from, round);
+                    queue.extend(self.due(v));
+                    continue;
                 }
                 Output::Peer(to, msg) if !self.down.contains(&to) => {
                     (to, self.cands.get_mut(&to).unwrap().handle_peer(from, msg))
                 }
-                Output::Request(..) | Output::Peer(..) | Output::Event(_) => continue,
+                Output::Request(..)
+                | Output::Peer(..)
+                | Output::Withdraw(..)
+                | Output::Event(_) => {
+                    continue;
+                }
             };
             queue.extend(next.into_iter().map(|o| (by, o)));
         }
+    }
+
+    /// What voter `v` answers waiting candidates now, as they take it.
+    fn due(&mut self, v: WorkerId) -> Vec<(WorkerId, Output)> {
+        let mut out = Vec::new();
+        while let Some((to, reply)) = self.voters.get_mut(&v).unwrap().due() {
+            if self.down.contains(&to) {
+                continue;
+            }
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &Key(v));
+            let next = self.cands.get_mut(&to).unwrap().handle(v, signed);
+            out.extend(next.into_iter().map(|o| (to, o)));
+        }
+        out
     }
 
     /// `n` rounds of every worker that is up.
@@ -105,7 +130,9 @@ impl World {
         for _ in 0..n {
             for id in 1..=3 {
                 if !self.down.contains(&id) {
-                    let out = self.cands.get_mut(&id).unwrap().tick();
+                    let c = self.cands.get_mut(&id).unwrap();
+                    let mut out = c.heartbeat();
+                    out.extend(c.resume());
                     self.run(id, out);
                 }
             }
@@ -122,9 +149,12 @@ impl World {
 
     /// Every voter that is up learns membership's verdict on `member`.
     fn verdict(&mut self, member: WorkerId, verdict: Verdict) {
-        for (id, v) in &mut self.voters {
-            if !self.down.contains(id) {
-                v.verdict(member, verdict);
+        for id in 1..=3 {
+            if !self.down.contains(&id) {
+                self.voters.get_mut(&id).unwrap().verdict(member, verdict);
+                for (by, o) in self.due(id) {
+                    self.run(by, vec![o]);
+                }
             }
         }
     }

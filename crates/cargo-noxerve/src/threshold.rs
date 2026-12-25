@@ -19,7 +19,7 @@ use noxerve_credential::threshold::{
 use noxerve_credential::{Claims, SigningKey, UnsignedCredential};
 use noxerve_pkg::signing::{Revocations, Signable, Signature, from_hex, hex};
 
-use crate::{Error, read_key, write_secret};
+use crate::{Error, read_key, used, write_secret};
 
 #[derive(Subcommand)]
 pub(crate) enum ThresholdCommand {
@@ -145,7 +145,10 @@ pub(crate) enum ThresholdCommand {
         /// This holder's share.
         #[arg(long, value_name = "SHARE_FILE")]
         share: PathBuf,
-        /// The nonces `commit` kept. The file is removed before signing.
+        /// The nonces `commit` kept. The file is removed before signing,
+        /// and their commitment is added to the share's log of used
+        /// nonces, `<SHARE_FILE>.used`, which refuses them if they come
+        /// back.
         #[arg(long, value_name = "NONCES_FILE")]
         nonces: PathBuf,
         /// The coordinator's request.
@@ -447,13 +450,16 @@ pub(crate) fn run(command: ThresholdCommand) -> Result<(), Error> {
             request,
             out,
         } => {
-            let share = read_with(&share, KeyShare::from_bytes)?;
+            let share_file = share;
+            let share = read_with(&share_file, KeyShare::from_bytes)?;
             let request = read_with(&request, SigningRequest::from_bytes)?;
             let what = describe(request.message())?;
             let secret = read_with(&nonces, Nonces::from_bytes)?;
-            // Nonces are used once: the file goes before anything is signed.
-            std::fs::remove_file(&nonces)
-                .map_err(|e| format!("removing the nonces {}: {e}", nonces.display()))?;
+            // Nonces are used once: before anything is signed, the log of
+            // the share records them, refusing them if they came back, and
+            // their file goes, both durably.
+            used::use_once(&share_file, &secret.commitment()?.to_bytes())?;
+            used::remove_nonces(&nonces)?;
             let signed = threshold::sign_share(&share, secret, &request)?;
             write(&out, &signed.to_bytes())?;
             println!("{}", out.display());

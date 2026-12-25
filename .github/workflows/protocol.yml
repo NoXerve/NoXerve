@@ -26,11 +26,47 @@ on:
         description: How many times
         default: "300"
       only:
-        description: "Only these checks, by their names in the job names, separated by commas, such as: growth sweep, first set"
+        description: "Only these checks, by their names in the job names, separated by commas or as a JSON list, such as: growth sweep, first set"
+        default: ""
+      waits_limit:
+        description: How long each check of the waits model may take
+        default: 30m
+      waits_checks:
+        description: The checks of the waits model to run, if not all
+        default: ""
+      waits_most:
+        description: Print each run of the waits model longer than this many messages
+        default: ""
+      waits_counts:
+        description: "0: the waits model keeps no counts by kind in its states"
+        default: ""
+      waits_plants:
+        description: Run the waits checks once with each of these plants, to see which rule makes their searches large
+        default: ""
+      waits_search:
+        description: Minutes for each full search of the waits checks too large to end on every run, as the nightly run takes; empty for random walks alone
+        default: ""
+      waits_walks:
+        description: States that the random walks of each such check visit
+        default: "20000000"
+      waits_trace:
+        description: "1: print the messages in flight along each counterexample of the waits model"
+        default: ""
+      waits_cut:
+        description: Let the random walks of the waits model go on past the bound, up to this many messages, to measure how far runs go
+        default: ""
+      waits_budgets:
+        description: "Budgets of faults for every graph of every_reach_pattern, such as: misses=1,delays=1"
+        default: ""
+      waits_commits:
+        description: Run the waits checks on the crates of each of these commits instead, to see which change made their searches large
+        default: ""
+      waits_old:
+        description: With waits_commits, add seeded walks cut at 2,000 messages to each commit's model first (.github/waits-old.py); run them as waits_checks=old_walks
         default: ""
 
 concurrency:
-  group: protocol-${{ github.ref }}
+  group: protocol-${{ github.ref }}-${{ inputs.only }}
   cancel-in-progress: true
 
 permissions:
@@ -58,7 +94,7 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
         run: |
-          all='["model", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "stem model", "decree model 1", "decree model 2", "decree model 3", "decree model 4", "decree model 5", "decree model deep", "decree rivals", "decree plants", "outcome breaks", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
+          all='["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "waits graphs 4", "waits graphs 5", "waits graphs 6", "waits graphs 7", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "stem model", "decree model 1", "decree model 2", "decree model 3", "decree model 4", "decree model 5", "decree model deep", "decree rivals", "decree plants", "outcome breaks", "joins", "calls", "planted bugs", "planted models 0", "planted models 1", "planted models 2", "planted models 3", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
           jobs='["growth sweep", "lost set at once", "lost set while down"]'
           if [ -z "$ONLY" ]; then
             echo "checks=$all" >> "$GITHUB_OUTPUT"
@@ -67,7 +103,8 @@ jobs:
             echo "down=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          names=$(jq -cn --arg only "$ONLY" '$only | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))')
+          # A JSON list, or names separated by commas.
+          names=$(jq -cn --arg only "$ONLY" '($only | fromjson? // ($only | split(","))) | map(gsub("^ +| +$"; "")) | map(select(. != ""))')
           unknown=$(jq -cn --argjson n "$names" --argjson a "$all" --argjson j "$jobs" '$n - $a - $j')
           [ "$unknown" = "[]" ] || { echo "::error::no check named $unknown"; exit 1; }
           echo "checks=$(jq -cn --argjson n "$names" --argjson a "$all" '$a - ($a - $n)')" >> "$GITHUB_OUTPUT"
@@ -81,9 +118,13 @@ jobs:
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
     # The deep decree check is a bounded search of worlds too large to
-    # finish: it fails on a counterexample, and gates nothing.
+    # finish: it fails on a counterexample, and gates nothing. The waits
+    # model's nightly searches take up to 15 minutes each. The planted
+    # bugs' jobs get 1.5 times what they took, rounded up to 5 minutes: 21
+    # for the unit tests, checks and bus seeds (run 51647329139), at most
+    # 25 for a fourth of the models.
     continue-on-error: ${{ matrix.check == 'decree model deep' }}
-    timeout-minutes: ${{ matrix.check == 'decree model deep' && 200 || 60 }}
+    timeout-minutes: ${{ matrix.check == 'decree model deep' && 200 || matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 35 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -99,7 +140,26 @@ jobs:
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "4"
-        run: cargo test --release --locked -p noxerve-check --test hold_model -- --nocapture
+          # Each night the largest check is searched depth first for 15
+          # minutes; every run samples it by random walks.
+          HOLD_SEARCH_LIMIT: ${{ github.event_name == 'schedule' && '15' || '' }}
+        # One check at a time, each under a memory and a time limit, as
+        # the waits model's below.
+        run: |
+          cargo test --release --locked -p noxerve-check --test hold_model --no-run
+          # The largest check, with liveness, takes most of the runner's
+          # 16 GB of memory.
+          ulimit -v 15000000
+          failed=0
+          for check in $(cargo test --release --locked -p noxerve-check --test hold_model -- --list --format terse 2>/dev/null | sed -n 's/: test$//p'); do
+            echo "::group::$check"
+            start=$(date +%s)
+            timeout 20m cargo test --release --locked -p noxerve-check --test hold_model -- \
+              --exact "$check" --nocapture --test-threads=1 || { echo "$check failed: $?"; failed=1; }
+            echo "$check: $(( $(date +%s) - start )) s"
+            echo "::endgroup::"
+          done
+          exit $failed
       - name: Moves of a hold, one fault
         if: ${{ matrix.check == 'move model' }}
         env:
@@ -158,10 +218,106 @@ jobs:
           NOXERVE_MODEL_STATES: "800000000"
         run: cargo test --release --locked -p noxerve-check --test outcome_model -- _design --include-ignored --nocapture --test-threads 1
       - name: How an attempt for a hold ends, two faults
-        if: ${{ matrix.check == 'model' }}
+        if: ${{ !cancelled() && matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "2"
-        run: cargo test --release --locked -p noxerve-check --test votes_model -- --nocapture
+        run: cargo test --no-fail-fast --release --locked -p noxerve-check --test votes_model -- --nocapture
+      - name: Candidates that wait, every reach pattern of three candidates and three voters
+        if: ${{ matrix.check == 'waits model' || startsWith(matrix.check, 'waits graphs') }}
+        env:
+          NOXERVE_WAITS: all
+          # The graphs of every_reach_pattern, in four jobs at once: "waits
+          # graphs i" checks every fourth graph from the ith. Each graph is
+          # searched for 10 s, and walked if its search does not end.
+          MATRIX_CHECK: ${{ matrix.check }}
+          # Each night, the checks too large to end on every run are
+          # searched in full for 15 minutes each, and say "incomplete" with
+          # their count of states when they stop there; every run samples
+          # them by random walks.
+          WAITS_SEARCH_LIMIT: ${{ github.event_name == 'schedule' && '15' || inputs.waits_search }}
+          WAITS_WALK_STATES: ${{ inputs.waits_walks || '20000000' }}
+          WAITS_LIMIT: ${{ github.event_name == 'schedule' && '40m' || inputs.waits_limit }}
+          WAITS_CHECKS: ${{ inputs.waits_checks }}
+          WAITS_MOST: ${{ inputs.waits_most }}
+          WAITS_COUNTS: ${{ inputs.waits_counts }}
+          WAITS_PLANTS: ${{ inputs.waits_plants }}
+          WAITS_COMMITS: ${{ inputs.waits_commits }}
+          WAITS_OLD: ${{ inputs.waits_old }}
+          WAITS_TRACE: ${{ inputs.waits_trace }}
+          WAITS_CUT: ${{ inputs.waits_cut }}
+          WAITS_PATTERN_BUDGETS: ${{ inputs.waits_budgets }}
+        # One check at a time: each takes the runner's cores and much of its
+        # memory. Each runs under a memory limit and a time limit, so that
+        # one that grows too large ends alone and its log stays: a runner
+        # out of memory loses the log of the whole job.
+        run: |
+          failed=0
+          shard=
+          # Shards 4 to 7 check the graphs of 0 to 3 again, with two voters
+          # more dead from the start: the quorum is every voter that lives.
+          if [[ $MATRIX_CHECK == "waits graphs "* ]]; then
+            n=${MATRIX_CHECK##* }
+            shard="$(( n % 4 ))/4"
+            (( n < 4 )) || export WAITS_DEAD_VOTERS=1
+          fi
+          # Each plant is on only under its name in NOXERVE_PLANTED.
+          planted=$(tr ' ' '\n' <<< "${WAITS_PLANTS:-}" | grep -vx 'none' | tr '\n' ' ' || true)
+          [[ -z ${planted// } ]] || python3 crates/noxerve-check/plants.py --plant $planted
+          cargo test --release --locked -p noxerve-check --test waits_model --no-run
+          cp .github/waits-old.py "$RUNNER_TEMP/waits-old.py"
+          for commit in ${WAITS_COMMITS:-}; do
+            git fetch -q --depth=1 origin "$commit"
+            git checkout FETCH_HEAD -- crates Cargo.lock Cargo.toml
+            [[ -z ${WAITS_OLD:-} ]] || python3 "$RUNNER_TEMP/waits-old.py"
+            echo "crates of: $commit"
+            cargo test -q --release --locked -p noxerve-check --test waits_model --no-run 2>&1 | tail -3
+            for check in $WAITS_CHECKS; do
+              echo "::group::$check ($commit)"
+              start=$(date +%s)
+              (ulimit -v 15000000
+               timeout "${WAITS_LIMIT:-15m}" cargo test -q --release --locked -p noxerve-check --test waits_model -- \
+                 --exact "$check" --nocapture --test-threads=1) || echo "$check failed: $?"
+              echo "$check ($commit): $(( $(date +%s) - start )) s"
+              echo "::endgroup::"
+            done
+          done
+          [[ -z ${WAITS_COMMITS:-} ]] || exit 0
+          for plant in ${WAITS_PLANTS:-none}; do
+            if [[ $plant == none ]]; then unset NOXERVE_PLANTED; else export NOXERVE_PLANTED=$plant; fi
+            for check in a_lone_candidate_holds_once_the_holder_is_dead \
+                a_better_waiter_is_named_where_the_quorum_is_every_live_voter forgetting_withdrawn_rounds_changes_no_answer \
+                candidates_that_cannot_win_make_way a_probe_waits_for_nothing \
+                a_late_pre_vote_takes_no_newer_ones_place a_late_no_way_report_keeps_the_voter_in_reach \
+                a_late_grant_leaves_no_stall a_missed_release_is_released_again a_missed_release_with_no_path \
+                a_holder_alive_again_after_a_false_accusation \
+                a_missed_release_through_a_relay a_late_grant_through_relays \
+                waiting_candidates_make_way_within_the_bound \
+                every_reach_pattern; do
+              [[ -z ${WAITS_CHECKS:-} || " $WAITS_CHECKS " == *" $check "* ]] || continue
+              # A shard job checks its graphs alone; the other job all else,
+              # unless asked for this check by name.
+              if [[ -n $shard ]]; then
+                [[ $check == every_reach_pattern ]] || continue
+              elif [[ -z ${WAITS_CHECKS:-} ]]; then
+                [[ $check != every_reach_pattern ]] || continue
+              fi
+              limit=${WAITS_LIMIT:-15m}
+              # A shard took at most 336 s when green (ee8fa46): about 1.5×.
+              [[ -z $shard ]] || limit=9m
+              echo "::group::$check ($plant)"
+              ran=$(( ${ran:-0} + 1 ))
+              start=$(date +%s)
+              (ulimit -v 15000000
+               [[ -z $shard ]] || export WAITS_PATTERN_SHARD=$shard WAITS_SEARCH_LIMIT=
+               timeout "$limit" cargo test --release --locked -p noxerve-check --test waits_model -- \
+                 --exact "$check" --nocapture --test-threads=1) || { echo "$check failed: $?"; failed=1; }
+              echo "$check: $(( $(date +%s) - start )) s"
+              echo "::endgroup::"
+            done
+          done
+          # A job that its choice of checks left with none passes nothing.
+          [[ ${ran:-0} -gt 0 ]] || { echo "::error::no check of the waits model ran"; exit 1; }
+          exit $failed
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:
@@ -173,7 +329,7 @@ jobs:
           cargo test --release --locked -p noxerve-check --test epoch_model --no-run
           while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
           trap "kill $!" EXIT
-          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
+          /usr/bin/time -v cargo test --no-fail-fast --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
       - name: Register model, two faults, 60 million states of random walks each
         if: ${{ startsWith(matrix.check, 'register') }}
         env:
@@ -186,7 +342,7 @@ jobs:
             "register growth walks") tests=random_runs_of_growth ;;
             "register loss walks") tests=one_after_another ;;
           esac
-          cargo test --release --locked -p noxerve-check --test register_model -- \
+          cargo test --no-fail-fast --release --locked -p noxerve-check --test register_model -- \
             --nocapture --test-threads 1 $tests
       - name: First sets, every order of three workers, and walks of four with cut links or a worker down
         if: ${{ matrix.check == 'first set' }}
@@ -245,7 +401,7 @@ jobs:
         if: ${{ matrix.check == 'reconcile model' }}
         env:
           NOXERVE_BURSTS: full
-        run: cargo test --release --locked -p noxerve-replication --test reconcile_bursts --test reconcile_costs -- --nocapture --test-threads 1
+        run: cargo test --no-fail-fast --release --locked -p noxerve-replication --test reconcile_bursts --test reconcile_costs -- --nocapture --test-threads 1
       - name: Member lists of up to 1,000 members, until all agree
         if: ${{ matrix.check == 'reconcile model' }}
         env:
@@ -266,45 +422,85 @@ jobs:
           cargo test --release --locked -p noxerve-check --test reconcile_model --no-run
           while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
           trap "kill $!" EXIT
-          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test reconcile_model -- --nocapture --test-threads 1
+          /usr/bin/time -v cargo test --no-fail-fast --release --locked -p noxerve-check --test reconcile_model -- --nocapture --test-threads 1
       - name: Joins, every order of events with a cut link or a crash, and a million random orders
         if: ${{ matrix.check == 'joins' }}
         env:
           NOXERVE_JOIN_SWEEP: full
-        run: cargo test --release --locked -p noxerve-runtime --lib machines::join -- --nocapture --test-threads 1
+        run: cargo test --no-fail-fast --release --locked -p noxerve-runtime --lib machines::join -- --nocapture --test-threads 1
       - name: Calls bus, 20,000 seeds
         if: ${{ matrix.check == 'calls' }}
         run: |
           start=$(( $(date -u +%s) / 86400 * 1000000 ))
           echo "seeds $start..$(( start + 20000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 20000 ))" \
-            cargo test --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
+            cargo test --no-fail-fast --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
       - name: How soon a member that waits suspects a crashed one, up to 3,000 members
         if: ${{ matrix.check == 'suspicions' }}
         env:
           NOXERVE_MEMBERS: "3000"
-        run: cargo test --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
+        run: cargo test --no-fail-fast --release --locked -p noxerve-membership --test crashes who_waits -- --nocapture
+      - name: Crashes and false deaths among 3,000 members, one in eight starved
+        if: ${{ matrix.check == 'suspicions' }}
+        run: cargo run --release --locked -p noxerve-sim -- --members 3000 --seed 201 --only joins-starved --summary "$GITHUB_STEP_SUMMARY"
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
+        # The seeds run under a memory limit and a time limit, so that one
+        # that grows too large ends alone and the log of the job stays.
         run: |
-          python3 crates/noxerve-check/plants.py
+          python3 crates/noxerve-check/plants.py --plant all
           cargo test --release --locked -p noxerve-replication --lib --no-run
           cargo test --release --locked -p noxerve-runtime --lib --no-run
           cargo test --release --locked -p noxerve-check --test bus --no-run
           python3 crates/noxerve-check/plants.py --tests > tests.txt
           blind=
-          # A law of the runtime's simulation runs on one seed.
+          # A law of the runtime's simulation of growths runs on one seed.
           while read -r bug package test; do
             echo "== $bug: $package $test"
-            NOXERVE_PLANTED=$bug NOXERVE_SIM_FIRST=20808010 NOXERVE_SIM_SEEDS=1 \
-              cargo test --release --locked -p "$package" --lib \
+            seeds=()
+            [[ $test != sim::growths::* ]] || seeds=(NOXERVE_SIM_FIRST=20808010 NOXERVE_SIM_SEEDS=1)
+            env NOXERVE_PLANTED=$bug "${seeds[@]}" cargo test --release --locked -p "$package" --lib \
               "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
           done < tests.txt
+          python3 crates/noxerve-check/plants.py --checks > checks.txt
+          while read -r bug check; do
+            echo "== $bug: $check"
+            NOXERVE_PLANTED=$bug bash -c "$check" < /dev/null || blind="$blind $bug"
+          done < checks.txt
+          ulimit -v 12000000
           for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
             echo "== $bug"
-            NOXERVE_PLANTED=$bug cargo test --release --locked -p noxerve-check --test bus \
+            start=$(date +%s)
+            NOXERVE_PLANTED=$bug timeout 10m cargo test --release --locked -p noxerve-check --test bus \
               a_planted_bug_is_found -- --ignored --exact || blind="$blind seeds($bug)"
+            echo "$bug: $(( $(date +%s) - start )) s"
           done
+          [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
+      - name: Every bug planted again is found by its model, a quarter of them in each job
+        if: ${{ startsWith(matrix.check, 'planted models') }}
+        # "planted models i" checks every fourth bug of the list from the
+        # ith. Each model runs under a memory limit and a time limit, so
+        # that one that grows too large ends alone and the log of the job
+        # stays.
+        env:
+          MATRIX_CHECK: ${{ matrix.check }}
+        run: |
+          python3 crates/noxerve-check/plants.py --plant all
+          n=${MATRIX_CHECK##* }
+          python3 crates/noxerve-check/plants.py --models | awk -v n="$n" '(NR - 1) % 4 == n' > models.txt
+          cat models.txt
+          for model in $(cut -d' ' -f2 models.txt | sort -u); do
+            cargo test --release --locked -p noxerve-check --test "$model" --no-run
+          done
+          ulimit -v 12000000
+          blind=
+          while read -r bug model; do
+            echo "== $bug: $model"
+            start=$(date +%s)
+            NOXERVE_PLANTED=$bug timeout 10m cargo test --release --locked -p noxerve-check --test "$model" \
+              a_planted_bug_is_found -- --ignored --exact --nocapture < /dev/null || blind="$blind $model($bug)"
+            echo "$bug: $(( $(date +%s) - start )) s"
+          done < models.txt
           [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
       - name: Simulation bus, 50,000 seeds
         if: ${{ startsWith(matrix.check, 'seeds') }}
@@ -314,7 +510,7 @@ jobs:
           start=$(( $(date -u +%s) / 86400 * 1000000 + shard * 50000 ))
           echo "seeds $start..$(( start + 50000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 50000 ))" NOXERVE_SIM_FAILED="$PWD/failed-seeds.txt" \
-            cargo test --release --locked -p noxerve-check --test bus seeds_pass -- --nocapture
+            cargo test --no-fail-fast --release --locked -p noxerve-check --test bus seeds_pass -- --nocapture
       - uses: actions/upload-artifact@v4
         if: ${{ failure() && startsWith(matrix.check, 'seeds') }}
         with:

@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use noxerve_example_challenges::cluster::Cluster;
+use noxerve_example_challenges::cluster::{Cluster, say};
 use noxerve_example_challenges::ids::{self, BlockIds, Id, LocalIds};
 
 const SERVICE: &str = "org.example.challenges.ids";
@@ -42,6 +42,7 @@ async fn ids_stay_unique_across_restarts() {
 
     // Dense ids from blocks, taken by three workers at once, with a crash
     // in between: blocks are never handed out twice.
+    say("three workers take blocks at once");
     let gens: Vec<_> = (0..3)
         .map(|i| std::sync::Arc::new(BlockIds::new(c.worker(i), 16).unwrap()))
         .collect();
@@ -63,9 +64,14 @@ async fn ids_stay_unique_across_restarts() {
             assert!(dense.insert(id), "{id} handed out twice");
         }
     }
+    say(format_args!(
+        "the workers took {} ids from blocks",
+        dense.len()
+    ));
     c.crash(1).await;
     c.restart(1, false).await;
     c.until_views(&[0, 1, 2]).await;
+    say("worker 1 takes blocks after its restart");
     let after = BlockIds::new(c.worker(1), 16).unwrap();
     for _ in 0..40 {
         let id = after.next().await.unwrap();

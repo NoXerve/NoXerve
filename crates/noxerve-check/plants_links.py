@@ -1,0 +1,196 @@
+"""The bugs that plants.py plants in links and relays: refusals read from
+a closed link, the order and marks of relays, and the gates that end on
+events. Each entry names the file, the text there, and the text that
+plants the bug."""
+
+from plants_paths import PLACEMENT, RUNTIME, on
+
+# Links: a peer whose send finds the link closed reads what is left, and a
+# refusal there is its answer (docs/protocol.md, section 9.7).
+PLANTS = {
+    "client-unread-refusal": [
+        (
+            RUNTIME + "client.rs",
+            "Err(refused @ ClientError::Refused { .. }) => return Err(refused),",
+            "Err(refused @ ClientError::Refused { .. }) "
+            f"if !{on('client-unread-refusal')} => return Err(refused),",
+        )
+    ],
+    "ask-unread-refusal": [
+        (
+            RUNTIME + "joining.rs",
+            "&& !matches!(first, Ok(Answer::Refused(_)))",
+            f"&& ({on('ask-unread-refusal')} || !matches!(first, Ok(Answer::Refused(_))))",
+        )
+    ],
+}
+
+# Relays: a worker tries the paths through links it holds before any it
+# would dial, and one that accepted none of its links lists them all; a
+# mark only demotes a relay, and a list leaves no member out
+# (docs/placement.md, "Relays").
+PLANTS |= {
+    "no-mark": [
+        (
+            PLACEMENT + "relays.rs",
+            ".partition(|&w| !links.no_path(w, to));",
+            f".partition(|&w| {on('no-mark')} || !links.no_path(w, to));",
+        )
+    ],
+    "marks-leave-out": [
+        (
+            PLACEMENT + "relays.rs",
+            "(fresh.into_iter().chain(marked))",
+            f"(fresh.into_iter().chain(marked.into_iter().filter(|_| !{on('marks-leave-out')})))",
+        )
+    ],
+    "via-alone-cuts": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([lists, to_dial, rest]);",
+            f"if {on('via-alone-cuts')} {{ classes.extend([lists, to_dial]); }} else {{ classes.extend([lists, to_dial, rest]); }}",
+        )
+    ],
+    "list-bounds-the-last-relay": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([lists, rest, to_dial]);",
+            f"if {on('list-bounds-the-last-relay')} && links.via(to).len() > VIA_COUNT {{ classes.push(to_dial); }} "
+            "else { classes.extend([lists, rest, to_dial]); }",
+        )
+    ],
+    "lists-a-subset": [
+        (
+            PLACEMENT + "relays.rs",
+            "let most = if accepted {",
+            f"let most = if accepted || {on('lists-a-subset')} {{",
+        )
+    ],
+    "dial-before-held": [
+        (
+            PLACEMENT + "relays.rs",
+            "classes.extend([two, three, to_dial]);",
+            f"classes.extend(if {on('dial-before-held')} "
+            "{ [two, to_dial, three] } else { [two, three, to_dial] });",
+        )
+    ],
+}
+
+# Giving up on events: a member that could not be dialled, and an address
+# that did not answer, are worth a dial again from the next membership
+# round, the member also on news of it; a leaver asks a worker whose link
+# failed again from its next round; a relayed open gives up a worker that
+# membership doubts, and a relay hears its opener give up; an open that
+# ended asks no candidate any more, and callers to one member share one
+# open (docs/protocol.md, sections 9.2, 9.5 and 9.8).
+PLANTS |= {
+    "unlinked-past-the-round": [
+        (
+            RUNTIME + "machines/links.rs",
+            "                self.direct.clear();\n",
+            f"                if !{on('unlinked-past-the-round')} {{ self.direct.clear(); }}\n",
+        )
+    ],
+    "takes-a-stale-dial": [
+        (
+            RUNTIME + "machines/links.rs",
+            "                if self.dialling.get(&id) == Some(&number) {",
+            f"                if self.dialling.get(&id) == Some(&number) || {on('takes-a-stale-dial')} {{",
+        )
+    ],
+    "unlinked-past-news": [
+        (
+            RUNTIME + "machines/links.rs",
+            "            Input::News(id) => {\n                self.direct.remove(&id);",
+            "            Input::News(id) => {\n"
+            f"                if !{on('unlinked-past-news')} {{ self.direct.remove(&id); }}",
+        )
+    ],
+    "address-past-the-round": [
+        (
+            RUNTIME + "machines/links.rs",
+            "                self.failed.clear();\n",
+            f"                if !{on('address-past-the-round')} {{ self.failed.clear(); }}\n",
+        )
+    ],
+    "leaver-rests-on": [
+        (
+            RUNTIME + "machines/leave.rs",
+            "self.next.extend(std::mem::take(&mut self.resting));",
+            f"if !{on('leaver-rests-on')} {{ self.next.extend(std::mem::take(&mut self.resting)); }}",
+        )
+    ],
+    "doubt-unheard": [
+        (
+            RUNTIME + "mesh/relay/ends.rs",
+            "    pub(super) fn doubts(&self, worker: WorkerId) -> bool {\n",
+            "    pub(super) fn doubts(&self, worker: WorkerId) -> bool {\n"
+            f"        if {on('doubt-unheard')} {{ return false; }}\n",
+        )
+    ],
+    "opener-unheard": [
+        (
+            RUNTIME + "mesh/relay/ends.rs",
+            "    pub(crate) fn up(&self) {\n",
+            "    pub(crate) fn up(&self) {\n"
+            f"        if {on('opener-unheard')} {{ return; }}\n",
+        )
+    ],
+    "asks-after-the-end": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // Once the attempt has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
+            "            // Once the attempt has ended, no candidate is asked any more.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // Once the open has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
+            "            // Once the open has ended, no candidate is asked any more.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "            // Nor is a relay asked that is given up already.\n            if self.ended(&through) {",
+            "            // Nor is a relay asked that is given up already.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+        ),
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "            // Nor is a candidate asked that is given up already.\n            if self.ended(&through) {",
+            "            // Nor is a candidate asked that is given up already.\n"
+            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+        ),
+    ],
+    "a-turn-each": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "        let Shared {\n",
+            f"        if {on('a-turn-each')} {{\n"
+            "            let n = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;\n"
+            "            return (n, self.relay_attempt(to, peer, direct, n).await);\n"
+            "        }\n"
+            "        let Shared {\n",
+        )
+    ],
+    "open-outlives-panic": [
+        (
+            RUNTIME + "mesh/relay/attempt.rs",
+            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
+            f"        if {on('open-outlives-panic')} {{ return; }}\n"
+            "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
+        )
+    ],
+}

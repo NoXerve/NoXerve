@@ -1,0 +1,8 @@
+# Hot paths deeper than the limit of the depth check, each with its depth
+# (docs/foundations.md, "Depth and span"). The test hot_paths_are_shallow in
+# crates/noxerve-runtime/src/sim/tests/depth.rs fails if a path here is
+# deeper or less deep than listed, within the limit, or gone, so this list
+# only gets shorter.
+register-read 5
+register-write 5
+map-write 5

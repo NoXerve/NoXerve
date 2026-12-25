@@ -20,9 +20,8 @@
 //! `--data`, the account that runs this worker), and answers
 //! `jobs.whoami` with what the kernel says about the caller. The client
 //! can have the hold `leader` through the worker; the worker releases it
-//! when the client releases it, closes its connection, dies, or stops
-//! asking for `--stop-after` of the worker's rounds. Each worker prints
-//! what it sees:
+//! when the client releases it, closes its connection or dies. Each worker
+//! prints what it sees:
 //!
 //! ```text
 //! admit uid <uid> pid <pid>
@@ -96,10 +95,6 @@ struct Args {
     /// The time between two of the worker's hold rounds, in milliseconds.
     #[arg(long, default_value_t = 100)]
     pace_ms: u64,
-    /// The worker's rounds after which a local client that asks nothing
-    /// loses the hold it holds.
-    #[arg(long, default_value_t = 20)]
-    stop_after: u32,
     /// Admit local clients that run as this user; by default, the owner of
     /// `--data`.
     #[arg(long)]
@@ -150,7 +145,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let options = HoldOptions::new()
         .scope(Scope::Machine)
         .pace(Duration::from_millis(args.pace_ms))
-        .stop_after(args.stop_after)
         .voters(args.voters);
     let functions = Functions::new().add("jobs.whoami", |req| async move {
         let mut who = std::collections::BTreeMap::from([(
@@ -240,7 +234,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 HoldEvent::Held(t) => say!("held {}.{}", t.epoch, t.sequence),
                 HoldEvent::Lost(t, why) => say!("lost {}.{} {why:?}", t.epoch, t.sequence),
-                HoldEvent::Confirmed(_) => {}
+                HoldEvent::Confirmed(_) | HoldEvent::Unconfirmed(_) => {}
                 HoldEvent::Holder(w, t) => say!("holder {w} {}.{}", t.epoch, t.sequence),
                 HoldEvent::Evicted(w) => say!("evicted {w}"),
             }

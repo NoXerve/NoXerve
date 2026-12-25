@@ -48,8 +48,10 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 use stress::Stress;
 
-/// Every scenario group, in the order they run.
-const GROUPS: [&str; 13] = [
+/// Every scenario group, in the order they run. `joins-starved` runs only
+/// when named: it repeats the starved runs of `joins` with nobody joining,
+/// once, at the size asked for.
+const GROUPS: [&str; 14] = [
     "placement",
     "routing",
     "balance",
@@ -59,6 +61,7 @@ const GROUPS: [&str; 13] = [
     "partition",
     "crashes",
     "joins",
+    "joins-starved",
     "heterogeneous",
     "stress-starved",
     "stress-lossy",
@@ -123,12 +126,15 @@ impl Args {
     /// The groups to run.
     fn groups(&self) -> BTreeSet<&'static str> {
         let mut groups: BTreeSet<&'static str> = if self.only.is_empty() {
-            GROUPS.into_iter().collect()
+            GROUPS
+                .into_iter()
+                .filter(|&g| g != "joins-starved")
+                .collect()
         } else {
             let mut set = BTreeSet::new();
             for name in &self.only {
                 match name.as_str() {
-                    "all" => set.extend(GROUPS),
+                    "all" => set.extend(GROUPS.iter().filter(|&&g| g != "joins-starved")),
                     "stress" => set.extend(GROUPS.iter().filter(|g| g.starts_with("stress-"))),
                     other => match GROUPS.iter().find(|&&g| g == other) {
                         Some(g) => {
@@ -210,6 +216,7 @@ fn run(args: &Args) -> Report {
             "partition" => membership::partition(args, r),
             "crashes" => crashes::run(args, r),
             "joins" => joins::run(args, r),
+            "joins-starved" => joins::starved(args, r),
             "heterogeneous" => membership::heterogeneous(args, r),
             "stress-starved" => stress::run(args, r, Stress::Starved),
             "stress-lossy" => stress::run(args, r, Stress::Lossy),

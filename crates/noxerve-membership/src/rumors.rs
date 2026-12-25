@@ -53,6 +53,11 @@ impl Rumors {
         }
     }
 
+    /// The class of the rumor about `id`, if one is queued.
+    pub(super) fn class_of(&self, id: WorkerId) -> Option<Class> {
+        self.by_id.get(&id).map(|r| r.key.0)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.by_id.len()
     }
