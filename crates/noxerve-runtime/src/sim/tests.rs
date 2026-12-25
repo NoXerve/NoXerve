@@ -23,6 +23,7 @@ mod first_sets;
 mod gone;
 mod grown;
 mod holds;
+mod isolated;
 mod joins;
 mod keeps;
 mod lifetimes;
