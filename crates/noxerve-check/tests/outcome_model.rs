@@ -329,6 +329,8 @@ breaks! {
     a_lost_state_answering_breaks_the_second_design: amnesia_wide under Shortcut breaks ONE_SET,
     a_small_lost_state_answering_breaks_the_second_design: amnesia under Shortcut breaks ONE_SET,
     a_dropped_record_breaks_the_third_design: growth under Third breaks ONE_SET,
+    an_unreached_receiver_breaks_the_fourth_design: unreached under Current breaks AGREE,
+    a_silent_out_set_breaks_the_fourth_design: one_returning_mortal under Current breaks USABLE,
 }
 
 /// Lifetimes that come back after the completion counted them out break
