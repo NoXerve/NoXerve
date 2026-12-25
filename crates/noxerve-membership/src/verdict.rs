@@ -6,7 +6,7 @@ use noxerve_placement::WorkerId;
 use super::probe::{CHECKS, tries};
 use super::record::{FRESH_ROUNDS, First, Lost, Record, Suspicion};
 use super::rumors::Class;
-use super::{Event, Membership, Outgoing, mix};
+use super::{Event, Membership, Outgoing, mix, start_of};
 use crate::wire::{Message, START_KEY, Status, Update};
 
 impl Membership {
@@ -135,7 +135,8 @@ impl Membership {
             self.suspects.insert(id, s);
             self.unsettled = true;
             if status == Status::Alive {
-                self.out.events.push(Event::Suspected(id));
+                let start = start_of(&self.members[&id].meta);
+                self.out.events.push(Event::Suspected(id, start));
             }
             if accuser != Some(self.id) && self.joined {
                 self.maybe_observe(id);
@@ -329,7 +330,8 @@ impl Membership {
         self.set_status(id, incarnation, Status::Dead);
         let update = self.update_of(id, &self.members[&id]);
         self.rumors.push(update, Class::Failure);
-        self.out.events.push(Event::Died(id));
+        let start = start_of(&self.members[&id].meta);
+        self.out.events.push(Event::Died(id, start));
     }
 
     /// Merges gossip. The end of a member this one never knew is passed on
@@ -457,7 +459,7 @@ impl Membership {
                     self.in_view += 1;
                     self.view_changed(u.id);
                     self.add_to_order(u.id);
-                    self.out.events.push(Event::Joined(u.id));
+                    self.out.events.push(Event::Joined(u.id, start_of(&u.meta)));
                     // A suspect is in every view until its verdict, so also
                     // in that of a member that first hears of it now: with a
                     // smaller view than the others it would decide too soon.
@@ -533,10 +535,12 @@ impl Membership {
                 r.meta.clone_from(&u.meta);
                 self.set_status(u.id, u.incarnation, Status::Alive);
                 if !was_in {
-                    self.out.events.push(Event::Joined(u.id));
+                    self.out.events.push(Event::Joined(u.id, start_of(&u.meta)));
                 } else {
                     if old_status == Status::Suspect {
-                        self.out.events.push(Event::Recovered(u.id));
+                        self.out
+                            .events
+                            .push(Event::Recovered(u.id, start_of(&u.meta)));
                     }
                     if changed {
                         self.out.events.push(Event::Updated(u.id));
@@ -547,13 +551,15 @@ impl Membership {
             Status::Dead => {
                 self.set_status(u.id, u.incarnation, Status::Dead);
                 if was_in {
-                    self.out.events.push(Event::Died(u.id));
+                    // The start the news declares dead: the one its record
+                    // names, which may be older than the one held.
+                    self.out.events.push(Event::Died(u.id, start_of(&u.meta)));
                 }
             }
             Status::Left => {
                 self.set_status(u.id, u.incarnation, Status::Left);
                 if was_in {
-                    self.out.events.push(Event::Left(u.id));
+                    self.out.events.push(Event::Left(u.id, start_of(&u.meta)));
                 }
             }
         }

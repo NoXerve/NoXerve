@@ -37,9 +37,9 @@ pub enum VoterInput {
     /// A state the voter asked to store is on stable storage:
     /// [`HoldVoter::stored`].
     Stored(VoterDurable),
-    /// Membership's verdict on a member's current lifetime:
-    /// [`HoldVoter::verdict`].
-    Verdict(WorkerId, Verdict),
+    /// Membership's verdict on lifetime `incarnation` of a member:
+    /// [`HoldVoter::verdict_on`].
+    Verdict(WorkerId, Incarnation, Verdict),
     /// A member's link names the incarnation it runs:
     /// [`HoldVoter::lifetime`].
     Lifetime(WorkerId, Incarnation),
@@ -89,7 +89,9 @@ impl Machine for HoldVoter {
                 });
             }
             VoterInput::Stored(durable) => self.stored(durable),
-            VoterInput::Verdict(member, verdict) => self.verdict(member, verdict),
+            VoterInput::Verdict(member, incarnation, verdict) => {
+                self.verdict_on(member, incarnation, verdict)
+            }
             VoterInput::Lifetime(member, incarnation) => self.lifetime(member, incarnation),
             VoterInput::Withdraw { from, round } => self.withdraw(from, round),
             VoterInput::LinkClosed(from, link) => self.link_closed(from, link),

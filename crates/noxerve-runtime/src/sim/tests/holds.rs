@@ -91,6 +91,49 @@ fn a_restarted_voter_knows_that_its_workers_last_start_is_over() {
     }
 }
 
+/// A worker that held starts again and holds again, and only then do the
+/// other workers hear that its old start died, as they may when the news
+/// is slow. The voters take that start alone for dead: the one that holds
+/// is the new one, which said hello, and no other worker gets the hold.
+#[test]
+fn a_late_death_of_an_old_start_leaves_the_next_start_its_hold() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            let old = group.worker(1).unwrap().mesh().incarnation;
+            lead(1).acquire().await.unwrap();
+            group.crash(1);
+            group.start(1).await;
+            group.whole().await;
+            let held = lead(1).acquire().await.unwrap();
+            // Every voter has the new start's grant.
+            group.world.sleep(millis(500)).await;
+            let id = group.worker(1).unwrap().id();
+            assert_ne!(group.worker(1).unwrap().mesh().incarnation, old);
+            for machine in 2..=3 {
+                let mesh = group.worker(machine).unwrap().mesh().clone();
+                mesh.hear_member(noxerve_membership::Event::Died(id, Some(old)));
+            }
+            let refused = lead(2).try_acquire().await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(HoldError::Refused(Refusal::Held { holder } | Refusal::Named { holder }))
+                        if holder == id
+                ),
+                "seed {seed}: {refused:?}"
+            );
+            assert_eq!(lead(1).held(), Some(held), "seed {seed}");
+        });
+    }
+}
+
 /// An attempt waits for its votes, however long the voters take to store
 /// them, and one attempt is enough: in groups of 3, 5 and 30 workers, and
 /// with as many voters down as a majority can spare.

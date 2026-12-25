@@ -8,7 +8,7 @@ impl Mesh {
     /// Takes in which start of a member its metadata names.
     pub(super) fn hear_of(self: &Arc<Self>, event: &noxerve_membership::Event) {
         use noxerve_membership::Event as E;
-        let (E::Joined(id) | E::Updated(id) | E::Recovered(id)) = *event else {
+        let (E::Joined(id, _) | E::Updated(id) | E::Recovered(id, _)) = *event else {
             return;
         };
         let start = self

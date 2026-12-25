@@ -1757,17 +1757,28 @@ impl HoldRt {
     /// restarted learns this way of deaths that happened before it.
     fn seed(&self, mesh: &Arc<Mesh>) {
         let d = self.desk.durable();
-        let Some(w) = d.holder.map(|h| h.worker).filter(|&w| w != self.me) else {
+        let Some(h) = d.holder.filter(|h| h.worker != self.me) else {
             return;
         };
-        let status = mesh.with_membership(|ms| ms.status(w)).flatten();
+        let w = h.worker;
+        let (status, start) = mesh
+            .with_membership(|ms| {
+                let start = ms
+                    .member(w)
+                    .and_then(|m| noxerve_membership::start_of(m.meta));
+                (ms.status(w), start)
+            })
+            .unwrap_or_default();
+        // A record of an older start than the holder's says nothing of the
+        // holder's: membership knows no record of it, as if it knew none.
+        let older = start.is_some_and(|s| s < h.incarnation);
         let gone = match status {
-            Some(Status::Dead | Status::Left) => true,
-            None => self.settled(mesh),
+            Some(Status::Dead | Status::Left) if !older => true,
+            Some(Status::Dead | Status::Left) | None => self.settled(mesh),
             Some(Status::Alive | Status::Suspect) => false,
         };
         if gone {
-            self.desk.verdict(w, Verdict::Dead);
+            self.desk.verdict(w, Some(h.incarnation), Verdict::Dead);
         }
     }
 

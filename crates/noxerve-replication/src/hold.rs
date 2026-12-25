@@ -648,12 +648,16 @@ impl HoldVoter {
         })
     }
 
-    /// Takes in membership's verdict on `member`'s current lifetime: the
-    /// one the voter knows it runs, by its link's handshake
-    /// ([`lifetime`](Self::lifetime)), or else the newest it has heard of
-    /// from it, as holder or as a pre-vote that waits here. A verdict on a
-    /// lifetime never reaches the next one: see
-    /// [`verdict_on`](Self::verdict_on).
+    /// Takes in a verdict on `member` from a membership that names no
+    /// lifetime: one on the lifetime the voter knows the member runs, by
+    /// its link's handshake ([`lifetime`](Self::lifetime)), or else the
+    /// newest it has heard of from it, as holder or as a pre-vote that waits
+    /// here. That is a guess, right only where a member never starts again,
+    /// as in models of one start per member: news of an old start's death
+    /// that comes after the new start's handshake would end the new one.
+    /// A caller whose membership knows which start a verdict is on, as the
+    /// runtime's does, uses [`verdict_on`](Self::verdict_on), and takes no
+    /// verdict that names no start.
     pub fn verdict(&mut self, member: WorkerId, verdict: Verdict) {
         let Some(incarnation) = self.known_lifetime(member) else {
             let holding = self.holding();

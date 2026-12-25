@@ -1194,6 +1194,13 @@ impl Mesh {
 
     // ----- membership ------------------------------------------------------
 
+    /// Carries out membership event `event` as if the `view` state machine
+    /// gave it: news that comes late, in a test.
+    #[cfg(test)]
+    pub(crate) fn hear_member(self: &Arc<Self>, event: noxerve_membership::Event) {
+        self.apply_view(vec![view::Output::Member(event)]);
+    }
+
     /// Carries out what the `view` state machine gave, in order.
     fn apply_view(self: &Arc<Self>, out: Vec<view::Output>) {
         for o in out {
@@ -1210,16 +1217,16 @@ impl Mesh {
                     self.hear_of(&event);
                     use noxerve_membership::Event as E;
                     match event {
-                        E::Joined(id) | E::Updated(id) | E::Recovered(id) => {
+                        E::Joined(id, _) | E::Updated(id) | E::Recovered(id, _) => {
                             self.relay_member_news(id);
                         }
-                        E::Died(id) | E::Left(id) => {
+                        E::Died(id, _) | E::Left(id, _) => {
                             #[cfg(test)]
                             self.relays.probes.doubted(id);
                             self.relays.doubts.doubted(id);
                             self.check_watches(Some(id));
                         }
-                        E::Suspected(id) => {
+                        E::Suspected(id, _) => {
                             #[cfg(test)]
                             self.relays.probes.doubted(id);
                             self.relays.doubts.doubted(id);

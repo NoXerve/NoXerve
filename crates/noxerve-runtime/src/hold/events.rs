@@ -11,14 +11,14 @@ impl HoldRt {
     /// at once whether it still has the hold.
     pub(crate) fn member_event(&self, mesh: &Arc<Mesh>, event: &MemberEvent) {
         match *event {
-            MemberEvent::Joined(id) | MemberEvent::Recovered(id) => {
-                self.desk.verdict(id, Verdict::Alive);
+            MemberEvent::Joined(id, start) | MemberEvent::Recovered(id, start) => {
+                self.desk.verdict(id, start, Verdict::Alive);
                 self.tell_reach(mesh, &mut self.lock());
                 self.back(mesh, id);
             }
-            MemberEvent::Suspected(id) => self.desk.verdict(id, Verdict::Suspect),
-            MemberEvent::Died(id) | MemberEvent::Left(id) => {
-                self.desk.verdict(id, Verdict::Dead);
+            MemberEvent::Suspected(id, start) => self.desk.verdict(id, start, Verdict::Suspect),
+            MemberEvent::Died(id, start) | MemberEvent::Left(id, start) => {
+                self.desk.verdict(id, start, Verdict::Dead);
                 self.answer_waiting(mesh);
                 let mut st = self.lock();
                 st.unranked.remove(&id);

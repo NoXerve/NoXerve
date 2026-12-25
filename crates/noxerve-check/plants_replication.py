@@ -319,6 +319,20 @@ PLANTS = {
             f"        if !{on('keeps-what-it-told-across-a-reopen')} {{\n            self.ranks.remove(&member);\n        }}",
         )
     ],
+    # The runtime gives the hold voter membership's verdicts without the
+    # start they are on, so the voter takes each on the start it knows,
+    # which may be a later one.
+    "drops-the-start": [
+        (
+            RUNTIME + "hold/desk.rs",
+            "            self.lock().voter.verdict_on(member, incarnation, verdict);\n",
+            f"            if {on('drops-the-start')} {{\n"
+            "                self.lock().voter.verdict(member, verdict);\n"
+            "                return;\n"
+            "            }\n"
+            "            self.lock().voter.verdict_on(member, incarnation, verdict);\n",
+        )
+    ],
     "dials-no-voter": [
         (
             RUNTIME + "machines/links.rs",

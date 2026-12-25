@@ -196,22 +196,37 @@ pub struct Outgoing {
     pub message: Message,
 }
 
+/// The start of a member's process that a record names, by its
+/// [`START_KEY`] metadata: the incarnation of that start. `None` if the
+/// record names none, or one that is not a number.
+pub type Start = Option<u64>;
+
+/// The start that `meta` names.
+pub fn start_of(meta: &Meta) -> Start {
+    meta.get(START_KEY)?.parse().ok()
+}
+
 /// Something that changed, for the caller to act on.
+///
+/// An event about a member's liveness names the start of the member's
+/// process it is about ([`Start`]), as the record it was taken on names it:
+/// a member that restarts runs a new start, and news of the old one, as a
+/// death that comes late, is no news of the new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A member entered the view: it is new, or it came back with a higher
     /// incarnation after being declared dead or gone.
-    Joined(WorkerId),
+    Joined(WorkerId, Start),
     /// A member is suspected. It stays in the view for now.
-    Suspected(WorkerId),
+    Suspected(WorkerId, Start),
     /// A suspected member refuted the suspicion.
-    Recovered(WorkerId),
+    Recovered(WorkerId, Start),
     /// A member announced a new address or new metadata.
     Updated(WorkerId),
     /// A member was declared dead and left the view.
-    Died(WorkerId),
+    Died(WorkerId, Start),
     /// A member left on purpose and left the view.
-    Left(WorkerId),
+    Left(WorkerId, Start),
     /// This member was suspected, declared dead or reported gone, and
     /// refuted it with a new incarnation.
     Refuted {

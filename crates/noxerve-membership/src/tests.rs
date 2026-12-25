@@ -116,7 +116,7 @@ fn join_through_any_member_returns_the_list() {
     assert_eq!(out.messages.len(), 1);
     assert_eq!(out.messages[0].addr.as_deref(), Some("test://1"));
     let out = a.receive(2, out.messages[0].message.clone());
-    assert_eq!(out.events, vec![Event::Joined(2)]);
+    assert_eq!(out.events, vec![Event::Joined(2, None)]);
     let reply = out.messages[0].clone();
     assert_eq!(reply.to, Some(2));
     let out = b.receive(1, reply.message);
@@ -215,7 +215,7 @@ fn a_member_that_restarts_with_its_id_is_admitted_again() {
         let out = b.receive(1, out.messages[0].message.clone());
         assert!(b.is_joined());
         assert_eq!(b.incarnation(), 8, "after {earlier:?}");
-        assert!(out.events.contains(&Event::Joined(1)));
+        assert!(out.events.contains(&Event::Joined(1, None)));
         // Its next message carries the refutation.
         let rumors = b.gossip(Some(1));
         let out = a.receive(2, gossip(1, rumors));
@@ -223,7 +223,7 @@ fn a_member_that_restarts_with_its_id_is_admitted_again() {
         assert_eq!(a.member(2).unwrap().addr, "test://2");
         assert_eq!(a.member(2).unwrap().incarnation, 8);
         if !earlier.in_view() {
-            assert!(out.events.contains(&Event::Joined(2)));
+            assert!(out.events.contains(&Event::Joined(2, None)));
         }
     }
 }
@@ -239,24 +239,58 @@ fn precedence_follows_incarnation_then_status() {
     assert_eq!(m.status(2), Some(Status::Alive));
     // Same incarnation: suspect beats alive, alive does not undo it.
     let out = m.receive(3, gossip(0, vec![with(alive(2, 5), Status::Suspect)]));
-    assert_eq!(out.events, vec![Event::Suspected(2)]);
+    assert_eq!(out.events, vec![Event::Suspected(2, None)]);
     m.receive(3, gossip(0, vec![alive(2, 5)]));
     assert_eq!(m.status(2), Some(Status::Suspect));
     assert_eq!(m.epoch(), epoch, "a suspicion does not change the view");
     // A higher incarnation refutes.
     let out = m.receive(3, gossip(0, vec![alive(2, 6)]));
-    assert_eq!(out.events, vec![Event::Recovered(2)]);
+    assert_eq!(out.events, vec![Event::Recovered(2, None)]);
     // Dead is final for that incarnation, and leaves the view.
     let out = m.receive(3, gossip(0, vec![with(alive(2, 6), Status::Dead)]));
-    assert_eq!(out.events, vec![Event::Died(2)]);
+    assert_eq!(out.events, vec![Event::Died(2, None)]);
     assert_eq!(m.epoch(), epoch + 1);
     assert!(!m.view().contains(2));
     m.receive(3, gossip(0, vec![alive(2, 6)]));
     assert_eq!(m.status(2), Some(Status::Dead));
     // Unless the member comes back with a higher incarnation.
     let out = m.receive(3, gossip(0, vec![alive(2, 7)]));
-    assert_eq!(out.events, vec![Event::Joined(2)]);
+    assert_eq!(out.events, vec![Event::Joined(2, None)]);
     assert_eq!(m.epoch(), epoch + 2);
+}
+
+/// An event on a member names the start that the record it was taken on
+/// names: news of an old start's death that wins over the record of the
+/// next start, as one at a higher incarnation does, is of the old start,
+/// and one that names no start, as a tombstone, names none.
+#[test]
+fn an_event_names_the_start_of_its_record() {
+    let start = |u: Update, start: &str| {
+        let mut u = u;
+        u.meta.insert(START_KEY.into(), start.into());
+        u
+    };
+    let mut m = new(1);
+    m.join([]);
+    let out = m.receive(2, gossip(0, vec![start(alive(2, 1), "20")]));
+    assert_eq!(out.events, vec![Event::Joined(2, Some(20))]);
+    let late = with(start(alive(2, 4), "10"), Status::Dead);
+    let out = m.receive(3, gossip(0, vec![late]));
+    assert_eq!(out.events, vec![Event::Died(2, Some(10))]);
+    let out = m.receive(2, gossip(0, vec![start(alive(2, 5), "20")]));
+    assert_eq!(out.events, vec![Event::Joined(2, Some(20))]);
+    let out = m.receive(
+        3,
+        gossip(0, vec![with(start(alive(2, 5), "20"), Status::Suspect)]),
+    );
+    assert_eq!(out.events, vec![Event::Suspected(2, Some(20))]);
+    let tombstone = Update {
+        addr: String::new(),
+        meta: Meta::new(),
+        ..with(alive(2, 6), Status::Dead)
+    };
+    let out = m.receive(3, gossip(0, vec![tombstone]));
+    assert_eq!(out.events, vec![Event::Died(2, None)]);
 }
 
 #[test]
@@ -325,7 +359,10 @@ fn nacks_make_a_missed_probe_conclusive() {
         _ => vec![],
     });
     let target = first.expect("a probe went out");
-    assert!(events.contains(&Event::Suspected(target)), "{events:?}");
+    assert!(
+        events.contains(&Event::Suspected(target, None)),
+        "{events:?}"
+    );
     assert_eq!(m.local_health(), 0);
 }
 
@@ -345,7 +382,7 @@ fn a_probe_without_controls_accuses_nobody_and_raises_local_health() {
     });
     let (target, seq) = first.expect("a probe went out");
     assert!(
-        !events.iter().any(|e| matches!(e, Event::Suspected(_))),
+        !events.iter().any(|e| matches!(e, Event::Suspected(_, _))),
         "{events:?}"
     );
     assert!(m.local_health() >= 3, "health {}", m.local_health());
@@ -361,7 +398,7 @@ fn a_probe_without_controls_accuses_nobody_and_raises_local_health() {
         _ => vec![],
     });
     assert!(nacked);
-    assert!(!events.iter().any(|e| matches!(e, Event::Suspected(_))));
+    assert!(!events.iter().any(|e| matches!(e, Event::Suspected(_, _))));
     // A late answer to the first probe brings no suspicion.
     let health = m.local_health();
     let out = m.receive(target, ack(100, seq));
@@ -460,7 +497,7 @@ fn a_fresh_heartbeat_from_the_target_answers_its_probe() {
     });
     // Its next probe (a pass later) may miss; the first one did not.
     assert!(
-        events.iter().all(|e| *e != Event::Suspected(target)) || m.round() > 3,
+        events.iter().all(|e| *e != Event::Suspected(target, None)) || m.round() > 3,
         "{events:?}"
     );
 }
@@ -485,8 +522,8 @@ fn a_silent_member_is_suspected_then_dead() {
     });
     assert!(pinged);
     assert!(asked >= 1, "indirect probes went out");
-    assert!(events.contains(&Event::Suspected(2)));
-    assert!(events.contains(&Event::Died(2)));
+    assert!(events.contains(&Event::Suspected(2, None)));
+    assert!(events.contains(&Event::Died(2, None)));
     assert_eq!(m.view().members(), &[1, 3, 4, 5]);
     assert_eq!(
         m.local_health(),
@@ -512,24 +549,24 @@ fn a_confirmed_suspicion_waits_for_the_others_progress() {
     assert_eq!(m.status(2), Some(Status::Suspect));
     // However many rounds pass, without others' progress no verdict.
     let events = drive(&mut m, 50, |_, _| vec![]);
-    assert!(!events.contains(&Event::Died(2)));
+    assert!(!events.contains(&Event::Died(2, None)));
     // Many rounds with fresh heartbeats from one member are not
     // enough: they must come from `witnesses` members.
     for beat in 1..=need * 3 {
         m.receive(6, gossip(beat, vec![]));
-        assert!(!m.tick().events.contains(&Event::Died(2)));
+        assert!(!m.tick().events.contains(&Event::Died(2, None)));
     }
     // Hearing from the suspect starts the count again.
     m.receive(2, gossip(1, vec![]));
-    assert!(!m.tick().events.contains(&Event::Died(2)));
+    assert!(!m.tick().events.contains(&Event::Died(2, None)));
     // Many fresh heartbeats from three members in one round count once.
     for beat in 1..=need * 3 {
         m.receive(6 + beat % 3, gossip(1_000 + beat, vec![]));
     }
-    assert!(!m.tick().events.contains(&Event::Died(2)));
+    assert!(!m.tick().events.contains(&Event::Died(2, None)));
     for beat in 2..need {
         m.receive(6 + beat % 3, gossip(2_000 + beat, vec![]));
-        assert!(!m.tick().events.contains(&Event::Died(2)));
+        assert!(!m.tick().events.contains(&Event::Died(2, None)));
     }
     // The witnesses count while they are fresh: all three in the last
     // round.
@@ -537,7 +574,11 @@ fn a_confirmed_suspicion_waits_for_the_others_progress() {
         m.receive(witness, gossip(3_000, vec![]));
     }
     let out = m.tick();
-    assert!(out.events.contains(&Event::Died(2)), "{:?}", out.events);
+    assert!(
+        out.events.contains(&Event::Died(2, None)),
+        "{:?}",
+        out.events
+    );
 }
 
 #[test]
@@ -571,7 +612,7 @@ fn an_unconfirmed_suspicion_waits_longer_and_checks_first() {
         for id in 6..=8 {
             m.receive(id, gossip(10_000 + round, vec![]));
         }
-        if drive(&mut m, 1, &mut answer).contains(&Event::Died(2)) {
+        if drive(&mut m, 1, &mut answer).contains(&Event::Died(2, None)) {
             died = Some(round);
             break;
         }
@@ -782,8 +823,8 @@ fn a_group_of_two_counts_its_own_rounds() {
     });
     let c = m.config();
     assert!(pings >= c.alone_misses);
-    assert!(events.contains(&Event::Suspected(2)));
-    assert!(events.contains(&Event::Died(2)), "{events:?}");
+    assert!(events.contains(&Event::Suspected(2, None)));
+    assert!(events.contains(&Event::Died(2, None)), "{events:?}");
 }
 
 #[test]
@@ -800,7 +841,7 @@ fn leaving_announces_itself() {
     other.join([]);
     other.receive(1, gossip(0, vec![alive(1, 0)]));
     let out = other.receive(1, out.messages[0].message.clone());
-    assert_eq!(out.events, vec![Event::Left(1)]);
+    assert_eq!(out.events, vec![Event::Left(1, None)]);
 }
 
 #[test]
