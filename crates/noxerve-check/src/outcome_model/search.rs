@@ -18,24 +18,26 @@ impl OutcomeModel {
     /// Adds the reports to `actions`, where they matter (see the module's
     /// reductions): a member reports alone where the next step may read
     /// its report (its handling of a round at the epoch it reports for or
-    /// a later one, its upkeep, or the completion, once the reports that
-    /// may come are all it waits for), or where nothing else is left to
-    /// do; and it reports just before each of its faults, as a step of its
-    /// own with it.
+    /// a later one, or its upkeep), or where nothing else is left to do;
+    /// it reports just before each of its faults, in one step with it;
+    /// and where the reports that may come are all the completion waits
+    /// for, they come in one step with it.
     fn reports(&self, w: &World, actions: &mut Vec<Action>) {
         let busy = actions.iter().any(|a| !a.is_fault());
         let all = self.stems.iter().fold(0, |a, &s| a | s);
-        let mut holding = 0;
         if w.complete < w.certified {
             let c = w.complete + 1;
-            holding = members(self.stems[(c - 1) as usize])
+            let holding = members(self.stems[(c - 1) as usize])
                 .filter(|&m| {
                     let n = &w.members[m as usize];
                     n.done < c && !(self.outcomes() && n.gone())
                 })
                 .fold(0, |a, m| a | bit(m));
-            if !members(holding).all(|m| self.may_report(w, m)) {
-                holding = 0;
+            if holding != 0 && members(holding).all(|m| self.may_report(w, m)) {
+                let chain = members(holding).fold(Action::Complete, |then, m| {
+                    Action::Reported(m, Box::new(then))
+                });
+                actions.push(chain);
             }
         }
         for m in members(all).filter(|&m| self.may_report(w, m)) {
@@ -43,7 +45,7 @@ impl OutcomeModel {
             let asked = w.net.iter().any(|(_, e)| {
                 e.to == m && matches!(e.msg, Msg::Resolve(j, _) | Msg::Settle(j, ..) if j >= before)
             });
-            if asked || !busy || holding & bit(m) != 0 || self.prunable(w, m) {
+            if asked || !busy || self.prunable(w, m) {
                 actions.push(Action::Report(m));
             }
             let own: Vec<Action> = actions
