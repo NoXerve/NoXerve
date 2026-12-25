@@ -156,22 +156,7 @@ impl hold::HostHolding for WorkerState {
         let r = hold.try_acquire().await;
         match granted(&hold, r) {
             Ok(t) => Ok(Ok(self.give_token(t)?)),
-            Err(HoldError::Refused(r)) => Ok(Err(match r {
-                Refusal::Held { holder } => hold::Refusal::Held(holder),
-                Refusal::Behind { version } => hold::Refusal::Behind(version),
-                Refusal::Recovering => hold::Refusal::Recovering,
-                Refusal::Stale => hold::Refusal::Stale,
-                Refusal::Superseded => hold::Refusal::Superseded,
-                // Only a handover is refused so, never an attempt.
-                Refusal::NoPath => hold::Refusal::NoMajority,
-                // A member that makes way asks again by itself: as far as
-                // the program goes, no majority granted it this time.
-                Refusal::Named { .. } => hold::Refusal::NoMajority,
-                // A voter that takes this lifetime for over by a verdict
-                // that may be wrong: no majority granted it this time, and
-                // it asks again at the heartbeat.
-                Refusal::Dead => hold::Refusal::NoMajority,
-            })),
+            Err(HoldError::Refused(r)) => Ok(Err(wit_refusal(r))),
             // It had the hold, and a newer epoch may have come since.
             Err(HoldError::Ended(..)) => Ok(Err(hold::Refusal::Superseded)),
             // Too few answered, or the worker is stopping: nobody granted
@@ -323,5 +308,41 @@ impl super::calls::Exports<'_> {
         })?;
         func.call_concurrent(acc, (name, None, token)).await?;
         Ok(())
+    }
+}
+
+/// The refusal a component's `try-acquire` hears for the voters' `r`.
+fn wit_refusal(r: Refusal) -> hold::Refusal {
+    match r {
+        Refusal::Held { holder } => hold::Refusal::Held(holder),
+        Refusal::Behind { version } => hold::Refusal::Behind(version),
+        Refusal::Recovering => hold::Refusal::Recovering,
+        Refusal::Stale => hold::Refusal::Stale,
+        Refusal::Superseded => hold::Refusal::Superseded,
+        // Only a handover is refused so, never an attempt.
+        Refusal::NoPath => hold::Refusal::NoMajority,
+        // The voters name a worker ranked before this one, which wants the
+        // hold: this one gives way. The worker named stays unnamed, as a
+        // service chooses no worker.
+        Refusal::Named { .. } => hold::Refusal::GivesWay,
+        // A voter that takes this lifetime for over by a verdict that may
+        // be wrong: no majority granted it this time, and it asks again at
+        // the heartbeat.
+        Refusal::Dead => hold::Refusal::NoMajority,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A try that the voters refuse for a better-ranked worker they name
+    /// hears that it gives way, not that no majority answered.
+    #[test]
+    fn a_try_refused_for_a_worker_named_gives_way() {
+        let r = wit_refusal(Refusal::Named { holder: 7 });
+        assert!(matches!(r, hold::Refusal::GivesWay), "{r:?}");
+        let r = wit_refusal(Refusal::Held { holder: 7 });
+        assert!(matches!(r, hold::Refusal::Held(7)), "{r:?}");
     }
 }

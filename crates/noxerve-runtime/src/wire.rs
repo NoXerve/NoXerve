@@ -1401,6 +1401,9 @@ pub enum LocalHoldAnswer {
     },
     /// The client does not have the hold.
     NotHeld,
+    /// The voters name a worker ranked before this one, which wants the
+    /// hold: this worker's one attempt for a `try` is over.
+    GivesWay,
     /// The voters refused the attempt; the most telling reason.
     Refused(HoldRefusal),
     /// Done.

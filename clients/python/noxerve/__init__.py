@@ -19,6 +19,7 @@ from .client import (
 from .errors import (
     CallFailed,
     ConnectionClosed,
+    GivesWay,
     HandshakeError,
     HoldError,
     HoldRefused,
@@ -55,6 +56,7 @@ __all__ = [
     "Duplicate",
     "Equivocation",
     "Fence",
+    "GivesWay",
     "HandshakeError",
     "Hold",
     "HoldError",

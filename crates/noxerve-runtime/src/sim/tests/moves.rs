@@ -174,6 +174,20 @@ impl Ranked {
     }
 }
 
+/// The worker that ranks first claims the hold from the one that holds it,
+/// which hands it over: the first takes the epoch handed to it, and asks
+/// for none of its own meanwhile, which would cost the voters a grant. A
+/// voter that names it before the take-over comes is no word to race it.
+#[test]
+fn a_worker_handed_the_hold_on_its_claim_takes_the_next_epoch() {
+    Ranked::each(async |r| {
+        let held = r.lead(1).acquire().await.unwrap();
+        r.contend(0).await;
+        let got = r.lead(0).held();
+        assert_eq!(got, Some(next_token(held)), "seed {}", r.seed);
+    });
+}
+
 /// A worker had the hold and handed it on. The word of an earlier holder
 /// that it may ask for the hold arrives only then: it is out of date, and
 /// the worker does not ask for the hold it just gave away.

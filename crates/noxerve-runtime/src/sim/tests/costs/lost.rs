@@ -438,6 +438,33 @@ fn the_next_in_order_replaces_a_lost_holder() {
     }
 }
 
+/// In a larger group, whichever way the holder is lost, the next in order
+/// replaces it the first time: the voters name the best-ranked of those
+/// that wait, and the others wait on.
+#[test]
+fn in_a_larger_group_the_next_in_order_replaces_a_lost_holder() {
+    for seed in 1..=2 {
+        let world = World::new(seed);
+        world.lean();
+        let group = Counted {
+            world: world.clone(),
+            up: Arc::default(),
+            costs: Arc::default(),
+        };
+        let costs = world.run(async move {
+            for machine in 1..=12 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            group.losses(&|_| {}).await
+        });
+        for (name, cost) in costs {
+            let out_of_order = cost["share"]["out of order"].as_f64();
+            assert_eq!(out_of_order, Some(0.0), "seed {seed}, {name}: {cost}");
+        }
+    }
+}
+
 /// Until the voters know that a holder crashed, a worker other than the
 /// next and the voters makes way and asks again at most once: a candidate
 /// whose rank changes as the loss reaches its view tells a member it named
