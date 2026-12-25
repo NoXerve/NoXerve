@@ -45,6 +45,14 @@
 //!   calm: each takes its true rank, and tells the members named in its
 //!   attempt that now rank after it, as the runtime does
 //!   ([`HoldCandidate::tell_rank`]). The voters' order never changes.
+//! - **Changes of wish.** With [`HoldModel::wishes`], a member that does
+//!   not hold may give the hold up before calm, and want it again, that
+//!   many times in all: giving up, it abandons what it asks for
+//!   ([`HoldCandidate::abandon`]), as the runtime does; wanting again, it
+//!   resumes ([`HoldCandidate::resume`]). Otherwise every member wants the
+//!   hold throughout. Once calm, a candidate holds if one that wants the
+//!   hold is not behind the newest state version written: one behind waits
+//!   for its state to catch up, which the hold does not bring.
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
@@ -341,6 +349,10 @@ pub struct World {
     pub blind: bool,
     /// The first two candidates' views still disagree on their ranks.
     pub split: bool,
+    /// The candidates whose program does not want the hold, one bit each.
+    pub unwanted: u8,
+    /// Changes of wish left.
+    wishes: u8,
 }
 
 /// One step of the model.
@@ -383,6 +395,8 @@ pub enum Action {
     Write(WorkerId),
     /// Membership's view change: the views agree on the ranks again.
     View,
+    /// A member that does not hold gives the hold up, or wants it again.
+    Wish(WorkerId),
 }
 
 /// The hold model: the configuration, the bounds and the fault budget.
@@ -417,6 +431,8 @@ pub struct HoldModel {
     /// The first two candidates start with views that disagree on their
     /// ranks, until a view change before calm.
     pub split: bool,
+    /// Changes of wish before calm.
+    pub wishes: u8,
 }
 
 impl HoldModel {
@@ -439,6 +455,7 @@ impl HoldModel {
             forge: false,
             prune: true,
             split: false,
+            wishes: 0,
         }
     }
 
@@ -498,6 +515,14 @@ impl HoldModel {
             let out = w.candidates[c].candidate.back_lost(e.to);
             self.outputs(w, c, out);
         }
+    }
+
+    /// Whether a candidate wants the hold that the voters can grant: one
+    /// not behind the newest state version written. One behind waits for
+    /// its state to catch up, which is not the hold's to bring.
+    fn wanted(&self, w: &World) -> bool {
+        (w.candidates.iter().enumerate())
+            .any(|(c, n)| w.unwanted & (1 << c) == 0 && n.candidate.version() >= w.version)
     }
 
     fn voter_index(&self, id: WorkerId) -> Option<usize> {
@@ -885,6 +910,8 @@ impl Model for HoldModel {
             version: 0,
             blind: false,
             split: false,
+            unwanted: 0,
+            wishes: self.wishes,
         }]
         .into_iter()
         .map(|mut w| {
@@ -959,6 +986,13 @@ impl Model for HoldModel {
         }
         if w.round < self.calm_by {
             actions.push(Action::Round);
+        }
+        if w.wishes > 0 {
+            for (c, &id) in w.candidates.iter().zip(&self.candidates) {
+                if c.candidate.holding().is_none() {
+                    actions.push(Action::Wish(id));
+                }
+            }
         }
         if w.split {
             // Membership's view change comes before calm.
@@ -1058,8 +1092,13 @@ impl Model for HoldModel {
                 let c = self.candidate_index(id)?;
                 w.candidates[c].ticked = true;
                 // Every candidate's program wants the hold, also after it
-                // handed it over, as a program says at each step.
-                w.candidates[c].candidate.set_wish(Wish::Hold);
+                // handed it over, as a program says at each step, unless
+                // it gave the hold up.
+                let wish = match w.unwanted & (1 << c) {
+                    0 => Wish::Hold,
+                    _ => Wish::Nothing,
+                };
+                w.candidates[c].candidate.set_wish(wish);
                 let mut out = w.candidates[c].candidate.heartbeat();
                 out.extend(w.candidates[c].candidate.resume());
                 self.outputs(&mut w, c, out);
@@ -1194,6 +1233,20 @@ impl Model for HoldModel {
                 let out = w.candidates[c].candidate.hand_over(successor);
                 self.outputs(&mut w, c, out);
             }
+            Action::Wish(id) => {
+                w.wishes -= 1;
+                let c = self.candidate_index(id)?;
+                w.unwanted ^= 1 << c;
+                let node = &mut w.candidates[c].candidate;
+                let out = if w.unwanted & (1 << c) == 0 {
+                    node.set_wish(Wish::Hold);
+                    node.resume()
+                } else {
+                    node.set_wish(Wish::Nothing);
+                    node.abandon()
+                };
+                self.outputs(&mut w, c, out);
+            }
             Action::View => {
                 w.split = false;
                 for c in 0..2 {
@@ -1270,7 +1323,9 @@ impl Model for HoldModel {
                 // hold: a holder may stop, but another follows.
                 Property::leads_to(
                     "once calm, some candidate holds",
-                    |m: &Self, w: &World| w.calm && w.round + ACQUIRE <= m.horizon,
+                    |m: &Self, w: &World| {
+                        w.calm && w.round + ACQUIRE <= m.horizon && m.wanted(w)
+                    },
                     |m: &Self, w: &World| !m.holders(w).is_empty(),
                 ),
                 Property::leads_to(

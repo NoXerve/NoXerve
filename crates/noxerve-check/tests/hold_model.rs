@@ -374,18 +374,56 @@ fn handovers_are_safe_and_live() {
 /// The two candidates start with views that disagree on their ranks: each
 /// ranks the other before itself, until one view change before calm. With
 /// handovers, the hold stays safe and live across it: once calm, a
-/// candidate holds.
+/// candidate holds. With one fault: two need more memory than a runner
+/// has.
 #[test]
 fn handovers_are_safe_and_live_across_views_that_disagree() {
     let m = HoldModel {
         handovers: true,
         split: true,
-        ..HoldModel::new(CALM_BY, faults().min(2))
+        ..HoldModel::new(CALM_BY, faults().min(1))
     };
     let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_bfs().join();
     eprintln!(
         "hold model with handovers and views that disagree, {} faults: {} states ({} unique), {:.1?}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .copied()
+        .chain([
+            "each epoch has one holder",
+            "epochs grow from tenure to tenure",
+            "once calm, some candidate holds",
+        ])
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
+/// A member that does not hold may give the hold up before calm, or want
+/// it again: with handovers, the hold stays safe and live, and once calm a
+/// candidate holds if one that wants it is not behind the state. One
+/// change of wish, with one fault: two need more memory than a runner has.
+#[test]
+fn handovers_are_safe_and_live_as_wishes_change() {
+    let m = HoldModel {
+        handovers: true,
+        wishes: 1,
+        ..HoldModel::new(CALM_BY, faults().min(1))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model with handovers and changes of wish, {} faults: {} states ({} unique), {:.1?}",
         m.faults,
         c.state_count(),
         c.unique_state_count(),
