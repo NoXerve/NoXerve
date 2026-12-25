@@ -157,7 +157,8 @@ proptest! {
         };
         prop_assert!(tombstone >= x);
         prop_assert!(tombstone.is_forgotten());
-        prop_assert_eq!(tombstone.update(a.id).meta.get(START_KEY), a.meta.get(START_KEY));
+        let told = tombstone.update(a.id);
+        prop_assert_eq!(told.meta.get(START_KEY), a.meta.get(START_KEY));
         let y = Entry::new(&b);
         if y.incarnation() < x.incarnation() {
             prop_assert_eq!(joined(&tombstone, &y), tombstone.clone());
