@@ -90,11 +90,17 @@ impl DecreeModel {
         if bits & bit(w.complete) != 0 {
             return false;
         }
+        self.mutant == DecreeMutant::NullWithoutComeback || self.came_back(w, c as u8)
+    }
+
+    /// Whether a lifetime of the region of the change to `c`, that the
+    /// latest decree lacks, came back since that decree and is up: the
+    /// ground of a null change (rule 11).
+    fn came_back(&self, w: &World, c: u8) -> bool {
         let back = members(w.back & !w.reported[w.complete as usize])
             .filter(|&m| w.members[m as usize].up())
             .fold(0, |a, m| a | bit(m));
-        self.mutant == DecreeMutant::NullWithoutComeback
-            || back & self.region_lifetimes(w, c as u8) != 0
+        back & self.region_lifetimes(w, c) != 0
     }
 
     /// Whether worker `m` may come back: it was declared dead, has not
@@ -140,7 +146,7 @@ const VFIND: &str = "every first ballot's value is VFindSafe on the decree's rea
 const SETTLED: &str = "every worker computes settled as the definition gives it";
 const ONE_SET: &str = "a key has at most one first set";
 const COMPLETES: &str = "every certified change completes";
-const NULLS: &str = "null changes are at most the comebacks";
+const NULLS: &str = "every null change follows a comeback since the decree before";
 const USABLE: &str = "every client ends";
 
 /// The names of the properties that always hold, for the tests.
@@ -176,8 +182,6 @@ impl Model for DecreeModel {
             learned: Vec::new(),
             used: false,
             back: 0,
-            comebacks: 0,
-            nulls: 0,
             flaps: self.flaps,
             broken: 0,
         };
@@ -257,8 +261,8 @@ impl Model for DecreeModel {
         match action {
             Action::Certify => {
                 let c = w.certified as usize + 1;
-                if self.stems[c] == self.stems[c - 1] {
-                    w.nulls += 1;
+                if self.stems[c] == self.stems[c - 1] && !self.came_back(&w, c as u8) {
+                    w.broken |= GROUNDLESS;
                 }
                 w.certified = c as u8;
                 self.start_clients(&mut w);
@@ -338,7 +342,6 @@ impl Model for DecreeModel {
             Action::Return(m) => {
                 w.members[m as usize].later = true;
                 w.back |= bit(m);
-                w.comebacks += 1;
                 self.settle_all(&mut w);
             }
             Action::Resolve(m) => {
@@ -386,7 +389,7 @@ impl Model for DecreeModel {
             Property::always(COMPLETES, |m: &DecreeModel, w: &World| {
                 w.complete == w.certified || !idle(m, w)
             }),
-            Property::always(NULLS, |_, w: &World| w.nulls <= w.comebacks),
+            Property::always(NULLS, |_, w: &World| w.broken & GROUNDLESS == 0),
             Property::always(USABLE, |m: &DecreeModel, w: &World| {
                 !m.live
                     || w.deaf

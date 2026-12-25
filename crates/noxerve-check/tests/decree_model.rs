@@ -39,7 +39,9 @@
 //!   change completes is checked in every run.
 //! - **Changes** beyond each scenario's chain of at most three epochs, the
 //!   audited action and re-seeding. A worker that flaps comes back at most
-//!   twice, in `flapping`.
+//!   twice, in `flapping`, and at most one null change fits in three
+//!   epochs: that each has its ground is checked, and the bound of one
+//!   null change per comeback that follows is argued, not searched.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -208,16 +210,21 @@ holds! {
     a_shrinking_set_holds: shrinking,
     a_lazy_entry_holds: lazy_entry,
     a_stray_holds: stray,
+    a_stray_beside_a_second_use_holds: stray_both,
     a_growth_holds: growth,
+    a_growth_beside_a_second_use_holds: growth_both,
     a_growth_with_a_lost_state_holds: growth_lost,
     a_wide_growth_holds: growth_wide,
     a_round_beside_a_completion_holds: straddle,
+    a_round_beside_a_completion_and_a_second_use_holds: straddle_both,
     a_wide_round_beside_a_completion_holds: straddle_wide,
     a_late_vote_holds: late,
     pruned_stems_hold: pruned,
     a_lost_state_holds: amnesia,
+    a_lost_state_beside_a_second_use_holds: amnesia_both,
     a_wide_lost_state_holds: amnesia_wide,
     lifetimes_that_return_hold: returning,
+    lifetimes_that_return_beside_a_second_use_hold: returning_both,
     one_lifetime_that_returns_holds: one_returning,
     one_lifetime_that_returns_beside_a_death_holds: one_returning_mortal,
     an_unreached_receiver_holds: unreached,

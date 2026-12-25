@@ -102,14 +102,26 @@ impl DecreeModel {
     /// round that reads it (rule 8). A second round at one epoch is a
     /// refused resolver bidding again, plain Paxos, searched in
     /// [`Self::rivals`].
-    /// One client is enough for the first uses: it asks at 0, and asks
-    /// again at each newer epoch as soon as a member answers with it, so
-    /// its second request is the first use at 1 that a second client
-    /// would make, with the same value, `S_1`.
+    /// One client asks at 0, and again at each newer epoch as soon as a
+    /// member answers with it, while its requests at 0 still in flight
+    /// are handled as any other: so a first use at 1 runs beside votes at
+    /// 0. What one client cannot reach is a first use at 1 after every
+    /// member of `S_0` voted at 0, since one of them answered with the
+    /// newer epoch instead: [`Self::stray_both`] reaches that.
     pub fn stray() -> Self {
         Self {
             clients: vec![0],
             rounds: 1,
+            ..Self::stray_deep()
+        }
+    }
+
+    /// [`Self::stray`] with both first uses and no round: a first use at 1
+    /// beside one at 0 that every member of `S_0` may vote for. Rounds are
+    /// [`Self::stray`]'s.
+    pub fn stray_both() -> Self {
+        Self {
+            rounds: 0,
             ..Self::stray_deep()
         }
     }
@@ -130,14 +142,26 @@ impl DecreeModel {
     /// 7), and finds the plants SkipPush and NoPromise: each needs only a
     /// vote at 0 that the change must carry to a newcomer, and a first use
     /// at 1 or a round to vote against it.
-    /// One client is enough for the first uses: it asks at 0, and asks
-    /// again at each newer epoch as soon as a member answers with it, so
-    /// its second request is the first use at 1 that a second client
-    /// would make, with the same value, `S_1`.
+    /// One client asks at 0, and again at each newer epoch as soon as a
+    /// member answers with it, while its requests at 0 still in flight
+    /// are handled as any other: so a first use at 1 runs beside votes at
+    /// 0. What one client cannot reach is a first use at 1 after every
+    /// member of `S_0` voted at 0, since one of them answered with the
+    /// newer epoch instead: [`Self::growth_both`] reaches that.
     pub fn growth() -> Self {
         Self {
             clients: vec![0],
             rounds: 1,
+            ..Self::growth_deep()
+        }
+    }
+
+    /// [`Self::growth`] with both first uses and no round: a first use at 1
+    /// beside one at 0 that every member of `S_0` may vote for. Rounds are
+    /// [`Self::growth`]'s.
+    pub fn growth_both() -> Self {
+        Self {
+            rounds: 0,
             ..Self::growth_deep()
         }
     }
@@ -215,14 +239,26 @@ impl DecreeModel {
     ///
     /// It exercises a round at 1 that reads back to 0 for the vote of 1
     /// (rule 8) while the change completes (rule 7).
-    /// One client is enough for the first uses: it asks at 0, and asks
-    /// again at each newer epoch as soon as a member answers with it, so
-    /// its second request is the first use at 1 that a second client
-    /// would make, with the same value, `S_1`.
+    /// One client asks at 0, and again at each newer epoch as soon as a
+    /// member answers with it, while its requests at 0 still in flight
+    /// are handled as any other: so a first use at 1 runs beside votes at
+    /// 0. What one client cannot reach is a first use at 1 after every
+    /// member of `S_0` voted at 0, since one of them answered with the
+    /// newer epoch instead: [`Self::straddle_both`] reaches that.
     pub fn straddle() -> Self {
         Self {
             clients: vec![0],
             rounds: 1,
+            ..Self::straddle_deep()
+        }
+    }
+
+    /// [`Self::straddle`] with both first uses and no round: a first use at 1
+    /// beside one at 0 that every member of `S_0` may vote for. Rounds are
+    /// [`Self::straddle`]'s.
+    pub fn straddle_both() -> Self {
+        Self {
+            rounds: 0,
             ..Self::straddle_deep()
         }
     }
@@ -385,14 +421,26 @@ impl DecreeModel {
     /// It exercises a later start that answers nothing (rules 7 and 8),
     /// and finds the plant LostStateAnswers, which needs a round to ask the
     /// lifetime that lost its state.
-    /// One client is enough for the first uses: it asks at 0, and asks
-    /// again at each newer epoch as soon as a member answers with it, so
-    /// its second request is the first use at 1 that a second client
-    /// would make, with the same value, `S_1`.
+    /// One client asks at 0, and again at each newer epoch as soon as a
+    /// member answers with it, while its requests at 0 still in flight
+    /// are handled as any other: so a first use at 1 runs beside votes at
+    /// 0. What one client cannot reach is a first use at 1 after every
+    /// member of `S_0` voted at 0, since one of them answered with the
+    /// newer epoch instead: [`Self::amnesia_both`] reaches that.
     pub fn amnesia() -> Self {
         Self {
             clients: vec![0],
             rounds: 1,
+            ..Self::amnesia_deep()
+        }
+    }
+
+    /// [`Self::amnesia`] with both first uses and no round: a first use at 1
+    /// beside one at 0 that every member of `S_0` may vote for. Rounds are
+    /// [`Self::amnesia`]'s.
+    pub fn amnesia_both() -> Self {
+        Self {
+            rounds: 0,
             ..Self::amnesia_deep()
         }
     }
@@ -447,14 +495,26 @@ impl DecreeModel {
     /// It exercises a read set at 0 that is no read quorum, and a round
     /// that reads back to 0 through the lifetimes that came back (rule 8),
     /// and finds the plant StopsAtUnsettled.
-    /// One client is enough for the first uses: it asks at 0, and asks
-    /// again at each newer epoch as soon as a member answers with it, so
-    /// its second request is the first use at 1 that a second client
-    /// would make, with the same value, `S_1`.
+    /// One client asks at 0, and again at each newer epoch as soon as a
+    /// member answers with it, while its requests at 0 still in flight
+    /// are handled as any other: so a first use at 1 runs beside votes at
+    /// 0. What one client cannot reach is a first use at 1 after every
+    /// member of `S_0` voted at 0, since one of them answered with the
+    /// newer epoch instead: [`Self::returning_both`] reaches that.
     pub fn returning() -> Self {
         Self {
             clients: vec![0],
             rounds: 1,
+            ..Self::returning_deep()
+        }
+    }
+
+    /// [`Self::returning`] with both first uses and no round: a first use at 1
+    /// beside one at 0 that every member of `S_0` may vote for. Rounds are
+    /// [`Self::returning`]'s.
+    pub fn returning_both() -> Self {
+        Self {
+            rounds: 0,
             ..Self::returning_deep()
         }
     }
@@ -747,11 +807,13 @@ impl DecreeModel {
     /// they run, and each may come back and be declared dead again, twice
     /// in all, so the first ballot of 1 may stay unsettled.
     ///
-    /// It exercises the null change of rule 11 and its bound, and finds
-    /// the plant NullWithoutComeback. What bounds null changes is that each
-    /// needs a comeback, since the decree before, of a lifetime of the
-    /// region that decree lacks; two comebacks of one worker show that a
-    /// second comes to no second null change unless a decree came between.
+    /// It exercises the ground of a null change (rule 11): a comeback,
+    /// since the decree before, of a lifetime of the region that decree
+    /// lacks, where a worker comes back, is declared dead again and comes
+    /// back again. It finds the plant NullWithoutComeback. At most one
+    /// null change fits in three epochs, so the bound of one null change
+    /// per comeback, which follows from that ground, is argued in "Why
+    /// this holds" and not searched further.
     /// Null changes read decrees and comebacks, not first uses: the first
     /// use at 1 is there for the key to be used, and a stray at 0, which
     /// only adds a vote to the region, is [`Self::reach_back`]'s.
@@ -768,12 +830,10 @@ impl DecreeModel {
     /// dead again, twice in all, so the first ballot of 1 may stay
     /// unsettled. The change to 2 is certified only for a comeback.
     ///
-    /// It stands for every worker that flaps: what bounds null changes is
-    /// that each needs a comeback since the decree before, of a lifetime
-    /// of the region that decree lacks, and two comebacks of one worker
-    /// are enough to show that a second comes to no second null change
-    /// unless a decree came between. Chains longer than three epochs, with
-    /// more null changes in a row, are not searched.
+    /// What bounds null changes is that each needs a comeback since the
+    /// decree before, of a lifetime of the region that decree lacks. At
+    /// most one null change fits in three epochs: chains with more null
+    /// changes in a row are not searched.
     ///
     /// The larger world: the deep check searches it only as far as the
     /// cap, which proves nothing past it.
