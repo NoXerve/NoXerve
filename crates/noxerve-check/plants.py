@@ -24,6 +24,7 @@ again.
 import pathlib
 import sys
 
+import plants_ends
 import plants_register
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -426,28 +427,6 @@ PLANTS |= {
             "                self.failed.clear();\n",
             f"                if !{on('address-past-the-round')} {{ self.failed.clear(); }}\n",
         )
-    ],
-    "native-dropped-under-lock": [
-        (
-            RUNTIME + "worker/stop.rs",
-            "        let functions = std::mem::take(",
-            f"        if {on('native-dropped-under-lock')} "
-            "{ self.inner.native.lock().expect(\"native lock\").clear(); }\n"
-            "        let functions = std::mem::take(",
-        )
-    ],
-    "release-ends-when-run": [
-        (
-            RUNTIME + "lend.rs",
-            "            drop(released);\n",
-            f"            if {on('release-ends-when-run')} {{ released.0.end(); }}\n"
-            "            drop(released);\n",
-        ),
-        (
-            RUNTIME + "lend.rs",
-            "        self.0.end();\n",
-            f"        if !{on('release-ends-when-run')} {{ self.0.end(); }}\n",
-        ),
     ],
     "leaver-rests-on": [
         (
@@ -863,14 +842,6 @@ CHECKS = {
     "machines::links::tests::a_failed_address_is_dialed_again_from_the_next_round -- --exact",
     "leaver-rests-on": "! cargo test --release --locked -p noxerve-runtime --lib "
     "machines::leave::tests::a_worker_is_tried_three_times_before_the_leave_ends_without_it -- --exact",
-    # These two build first: a plant that does not build fails as itself,
-    # not as found.
-    "native-dropped-under-lock": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
-    "&& ! cargo test --release --locked -p noxerve-runtime --lib "
-    "worker::tests::a_shutdown_drops_native_functions_with_their_lock_released -- --exact",
-    "release-ends-when-run": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
-    "&& ! cargo test --release --locked -p noxerve-runtime --lib "
-    "lend::tests::a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn -- --exact",
     "doubt-unheard": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected",
@@ -960,6 +931,9 @@ TESTS = {
 PLANTS |= plants_register.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
+PLANTS |= plants_ends.PLANTS
+CHECKS |= plants_ends.CHECKS
+TESTS |= plants_ends.TESTS
 
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
 SEEDED = [
