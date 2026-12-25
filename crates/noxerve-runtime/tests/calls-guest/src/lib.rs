@@ -15,6 +15,7 @@ use exports::noxerve::platform1_2_0::lifecycle;
 use exports::test::calls::probe::{self, Item};
 use noxerve::platform0_1_0::group;
 use noxerve::platform0_1_0::types::{Error, Payload};
+use noxerve::platform1_2_0::call::Failure;
 use noxerve::platform1_2_0::call::{self, Gather, Route};
 use noxerve::platform1_2_0::values::{Element, Value};
 use test::calls::park;
@@ -86,28 +87,27 @@ fn describe(v: &Value) -> Vec<String> {
         .collect()
 }
 
-fn failure(f: &Error) -> String {
+fn failure(f: &Failure) -> String {
     format!("{f:?}")
 }
 
 /// The case of an error.
-fn kind(e: &Error) -> &'static str {
+fn kind(e: &Failure) -> &'static str {
     match e {
-        Error::NotFound(_) => "not-found",
-        Error::Unavailable(_) => "unavailable",
-        Error::Denied(_) => "denied",
-        Error::Invalid(_) => "invalid",
-        Error::Timeout => "timeout",
-        Error::Remote(_) => "remote",
-        Error::Cancelled => "cancelled",
-        Error::Refused(_) => "refused",
-        Error::Cycle(_) => "cycle",
-        Error::Fenced(_) => "fenced",
+        Failure::NotFound(_) => "not-found",
+        Failure::Unavailable(_) => "unavailable",
+        Failure::Denied(_) => "denied",
+        Failure::Invalid(_) => "invalid",
+        Failure::Remote(_) => "remote",
+        Failure::Cancelled => "cancelled",
+        Failure::Refused(_) => "refused",
+        Failure::Cycle(_) => "cycle",
+        Failure::Fenced(_) => "fenced",
     }
 }
 
 /// A call's answer, as text.
-fn answer(a: Result<Value, Error>) -> Result<Vec<String>, String> {
+fn answer(a: Result<Value, Failure>) -> Result<Vec<String>, String> {
     a.map(|v| describe(&v)).map_err(|f| failure(&f))
 }
 
@@ -304,7 +304,7 @@ impl lifecycle::Guest for Guest {
     /// `whoami("start")` on every worker, this one in place, and notes
     /// each answer. A call without a bound of its own is refused here, and
     /// so noted. Or, when the test asks, runs on and never waits.
-    async fn start() -> Result<(), Error> {
+    async fn start() -> Result<(), Failure> {
         if park::spinning() {
             park::note("start-spin");
             loop {

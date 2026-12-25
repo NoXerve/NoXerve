@@ -73,19 +73,6 @@ interface types {
         timeout,
         /// The remote side returned an application error.
         remote(string),
-        /// The call was cancelled: the deadline of the call it runs for
-        /// passed, or its caller dropped it. Calls through level 2's
-        /// `call` end this way, never with `timeout`.
-        cancelled,
-        /// The callee's worker refused to start the call: it is at its
-        /// limit, for example. The call never started. The text says why.
-        refused(string),
-        /// The call would come back to a function still waiting on its
-        /// chain: the chain's functions, the first one called first.
-        cycle(list<string>),
-        /// A write carried a stale fencing token: the newer one. Reserved
-        /// for fenced state.
-        fenced(u64),
     }
 
     /// An untyped function handle: a NoxDataType callable. Typed handles are

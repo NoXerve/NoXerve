@@ -443,60 +443,44 @@ impl FromValue for crate::Callable {
     }
 }
 
+/// The cases of the platform's `error` variant, by WIT name.
+fn error_case(e: &Error) -> (&'static str, Option<&str>) {
+    match e {
+        Error::NotFound(m) => ("not-found", Some(m)),
+        Error::Unavailable(m) => ("unavailable", Some(m)),
+        Error::Denied(m) => ("denied", Some(m)),
+        Error::Invalid(m) => ("invalid", Some(m)),
+        Error::Timeout => ("timeout", None),
+        Error::Remote(m) => ("remote", Some(m)),
+    }
+}
+
 impl ToValue for Error {
-    /// A case without data as its WIT name; a case with data as a map of
-    /// its WIT name to the data.
     fn to_value(&self) -> Result<Value, Error> {
-        let case = |name: &str, v: Value| Value::Map(BTreeMap::from([(name.into(), v)]));
-        let text = |m: &str| Value::Text(m.into());
-        Ok(match self {
-            Error::NotFound(m) => case("not-found", text(m)),
-            Error::Unavailable(m) => case("unavailable", text(m)),
-            Error::Denied(m) => case("denied", text(m)),
-            Error::Invalid(m) => case("invalid", text(m)),
-            Error::Timeout => text("timeout"),
-            Error::Remote(m) => case("remote", text(m)),
-            Error::Cancelled => text("cancelled"),
-            Error::Refused(m) => case("refused", text(m)),
-            Error::Cycle(path) => {
-                case("cycle", Value::List(path.iter().map(|f| text(f)).collect()))
-            }
-            Error::Fenced(token) => case(
-                "fenced",
-                Value::Int(i64::try_from(*token).unwrap_or(i64::MAX)),
-            ),
+        Ok(match error_case(self) {
+            (case, None) => Value::Text(case.into()),
+            (case, Some(m)) => Value::Map(BTreeMap::from([(case.into(), Value::Text(m.into()))])),
         })
     }
 }
 
 impl FromValue for Error {
     fn from_value(value: Value) -> Result<Self, Error> {
-        let (case, data) = match value {
-            Value::Text(case) => (case, None),
+        let (case, message) = match value {
+            Value::Text(case) => (case, String::new()),
             Value::Map(mut m) if m.len() == 1 => match m.pop_first() {
-                Some((case, v)) => (case, Some(v)),
+                Some((case, v)) => (case, String::from_value(v)?),
                 None => unreachable!("a map of one entry"),
             },
             other => return Err(mismatch("an error", &other)),
         };
-        let message = |data: Option<Value>| data.map_or(Ok(String::new()), String::from_value);
         Ok(match case.as_str() {
-            "not-found" => Error::NotFound(message(data)?),
-            "unavailable" => Error::Unavailable(message(data)?),
-            "denied" => Error::Denied(message(data)?),
-            "invalid" => Error::Invalid(message(data)?),
+            "not-found" => Error::NotFound(message),
+            "unavailable" => Error::Unavailable(message),
+            "denied" => Error::Denied(message),
+            "invalid" => Error::Invalid(message),
             "timeout" => Error::Timeout,
-            "remote" => Error::Remote(message(data)?),
-            "cancelled" => Error::Cancelled,
-            "refused" => Error::Refused(message(data)?),
-            "cycle" => Error::Cycle(match data {
-                Some(v) => Vec::<String>::from_value(v)?,
-                None => Vec::new(),
-            }),
-            "fenced" => Error::Fenced(match data {
-                Some(v) => u64::from_value(v)?,
-                None => 0,
-            }),
+            "remote" => Error::Remote(message),
             other => return Err(Error::Invalid(format!("no error case `{other}`"))),
         })
     }

@@ -93,6 +93,9 @@ use bindings::platform::{
 
 pub use bindings::platform::types::Error as CallError;
 
+/// Why a call through level 2's `call` failed.
+pub(crate) use bindings::platform::call::Failure as CallFailure;
+
 /// How often the engine's epoch advances. A running worker yields to the
 /// process's other tasks at every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
@@ -221,11 +224,6 @@ impl HostError {
 
 impl From<Failure> for CallError {
     fn from(f: Failure) -> Self {
-        match f.local {
-            Some(crate::wire::Local::Refused(why)) => return CallError::Refused(why),
-            Some(crate::wire::Local::Cycle(path)) => return CallError::Cycle(path),
-            None => {}
-        }
         match f.kind {
             FailureKind::NotFound => CallError::NotFound(f.message),
             FailureKind::Unavailable => CallError::Unavailable(f.message),
@@ -246,10 +244,43 @@ impl From<CallError> for Failure {
             CallError::Invalid(m) => Failure::new(FailureKind::Invalid, m),
             CallError::Timeout => Failure::new(FailureKind::Timeout, "the deadline passed"),
             CallError::Remote(m) => Failure::new(FailureKind::Failed, m),
-            CallError::Cancelled => Failure::new(FailureKind::Timeout, "cancelled"),
-            CallError::Refused(m) => Failure::refused(m),
-            CallError::Cycle(path) => Failure::cycle(path),
-            CallError::Fenced(token) => Failure::new(
+        }
+    }
+}
+
+/// What a level-2 call gives for `f`. A call ends by its deadline, so a
+/// timeout is `cancelled`; a refusal or a cycle on this worker keeps its
+/// own case, which its local part names.
+impl From<Failure> for CallFailure {
+    fn from(f: Failure) -> Self {
+        match f.local {
+            Some(crate::wire::Local::Refused(why)) => return CallFailure::Refused(why),
+            Some(crate::wire::Local::Cycle(path)) => return CallFailure::Cycle(path),
+            None => {}
+        }
+        match f.kind {
+            FailureKind::NotFound => CallFailure::NotFound(f.message),
+            FailureKind::Unavailable => CallFailure::Unavailable(f.message),
+            FailureKind::Denied => CallFailure::Denied(f.message),
+            FailureKind::Invalid => CallFailure::Invalid(f.message),
+            FailureKind::Timeout => CallFailure::Cancelled,
+            FailureKind::Failed => CallFailure::Remote(f.message),
+        }
+    }
+}
+
+impl From<CallFailure> for Failure {
+    fn from(e: CallFailure) -> Self {
+        match e {
+            CallFailure::NotFound(m) => Failure::new(FailureKind::NotFound, m),
+            CallFailure::Unavailable(m) => Failure::new(FailureKind::Unavailable, m),
+            CallFailure::Denied(m) => Failure::new(FailureKind::Denied, m),
+            CallFailure::Invalid(m) => Failure::new(FailureKind::Invalid, m),
+            CallFailure::Remote(m) => Failure::new(FailureKind::Failed, m),
+            CallFailure::Cancelled => Failure::new(FailureKind::Timeout, "cancelled"),
+            CallFailure::Refused(m) => Failure::refused(m),
+            CallFailure::Cycle(path) => Failure::cycle(path),
+            CallFailure::Fenced(token) => Failure::new(
                 FailureKind::Invalid,
                 format!("fenced: a newer token, {token}, is held"),
             ),

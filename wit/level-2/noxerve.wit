@@ -70,9 +70,43 @@ interface values {
 @since(version = 1.2.0)
 interface call {
     @since(version = 1.2.0)
-    use noxerve:platform/types@0.1.0.{error, duration};
+    use noxerve:platform/types@0.1.0.{duration};
     @since(version = 1.2.0)
     use values.{value};
+
+    /// Why a call failed. Level 1's `types.error` stays as it is for the
+    /// interfaces of level 1. No case is a timeout: a call ends by its
+    /// deadline, and then it is `cancelled`.
+    @since(version = 1.2.0)
+    variant failure {
+        /// The function, service or state does not exist.
+        not-found(string),
+        /// No worker could answer, after the repetitions the callee's law
+        /// allows. For a `once` function the text says whether it may
+        /// have run. A refusal by another worker comes as this, with a
+        /// text that begins `refused:`, until the wire has a kind for it.
+        unavailable(string),
+        /// The manifest does not grant this.
+        denied(string),
+        /// The arguments do not match the callee's declared types, or the
+        /// call has no deadline.
+        invalid(string),
+        /// The callee's own error, as text.
+        remote(string),
+        /// The call was cancelled: its deadline passed, or the call this
+        /// task runs for was cancelled.
+        cancelled,
+        /// This worker refused to start the call: it is at its limit, for
+        /// example. The call never started. The text says why.
+        refused(string),
+        /// The call would come back to a function still waiting on its
+        /// chain in this worker: the chain's functions, the first one
+        /// called first.
+        cycle(list<string>),
+        /// A write carried a stale fencing token: the newer one. Reserved
+        /// for fenced state.
+        fenced(u64),
+    }
 
     /// Where a call goes. NoXerve chooses the worker.
     @since(version = 1.2.0)
@@ -86,7 +120,7 @@ interface call {
     /// Calls `function`, and gives its result. With `shorten`, the call
     /// ends that long from now if the inherited deadline is later.
     @since(version = 1.2.0)
-    call: async func(route: route, function: string, args: value, shorten: option<duration>) -> result<value, error>;
+    call: async func(route: route, function: string, args: value, shorten: option<duration>) -> result<value, failure>;
 
     /// Calls whose answers come back in the order they end. A call goes
     /// out when it is added. Dropping the gather stops the calls in it
@@ -100,17 +134,17 @@ interface call {
         /// as many calls as it may refuses the call at once, with
         /// `refused`, and the call takes no tag.
         @since(version = 1.2.0)
-        add: func(route: route, function: string, args: value, shorten: option<duration>) -> result<u32, error>;
+        add: func(route: route, function: string, args: value, shorten: option<duration>) -> result<u32, failure>;
         /// Adds a call of `function` on every worker of the group, each
         /// once, and gives the tag that all its answers carry. If the
         /// worker may not run or wait on that many more calls, none goes
         /// out, and the calls are refused at once with `refused`.
         @since(version = 1.2.0)
-        add-all: func(function: string, args: value, shorten: option<duration>) -> result<u32, error>;
+        add-all: func(function: string, args: value, shorten: option<duration>) -> result<u32, failure>;
         /// The next answer, or `none` once every call added has answered,
         /// or once the call this task runs for is cancelled.
         @since(version = 1.2.0)
-        next: async func() -> option<tuple<u32, result<value, error>>>;
+        next: async func() -> option<tuple<u32, result<value, failure>>>;
     }
 }
 
@@ -120,14 +154,14 @@ interface call {
 @since(version = 1.2.0)
 interface lifecycle {
     @since(version = 1.2.0)
-    use noxerve:platform/types@0.1.0.{error};
+    use call.{failure};
 
     /// Called once when this worker starts, as the first call of its own
     /// call tree, once the worker's group can reach it. The calls it makes
     /// have no deadline to inherit, so each gives `shorten`. Calls to this
     /// worker wait until `start` ends, except those that `start` makes.
     @since(version = 1.2.0)
-    start: async func() -> result<_, error>;
+    start: async func() -> result<_, failure>;
 
     /// Called before this worker is stopped. It does not wait.
     @since(version = 1.2.0)

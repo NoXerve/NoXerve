@@ -45,7 +45,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use wasmtime::component::{Accessor, ResourceAny};
 
 use super::calls::{CALLABLES, Exports};
-use super::{CallError, HostError, Hosted, SESSION, Work, WorkerState};
+use super::{CallError, CallFailure, HostError, Hosted, SESSION, Work, WorkerState};
 use crate::budget::{Budget, Permit};
 use crate::driver::{BoxFuture, Deadline, Driver};
 use crate::mesh::Answer;
@@ -145,7 +145,7 @@ struct Ended {
     /// Whether it was `lifecycle.start`.
     start: bool,
     /// What `lifecycle.start` gave, if it gave anything.
-    started: Option<Result<(), CallError>>,
+    started: Option<Result<(), Failure>>,
 }
 
 /// The slots taken, the call trees that run here, and whether news of a
@@ -523,7 +523,7 @@ impl Hosted {
     pub(crate) async fn start(
         &mut self,
         stopped: &mut Option<oneshot::Receiver<()>>,
-    ) -> Result<Result<(), CallError>, HostError> {
+    ) -> Result<Result<(), Failure>, HostError> {
         let (pedigree, root) = self.mesh.begin(None, START, &[]);
         let context = Context {
             pedigree: Some(pedigree),
@@ -550,7 +550,7 @@ impl Hosted {
         stopped: &mut Option<oneshot::Receiver<()>>,
         start: Option<Context>,
         fault: &(dyn Fn(HostError) + Send + Sync),
-    ) -> Result<Option<Result<(), CallError>>, HostError> {
+    ) -> Result<Option<Result<(), Failure>>, HostError> {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
@@ -735,13 +735,21 @@ impl Exports<'_> {
     }
 
     /// Calls `lifecycle.start`.
-    async fn start(self, acc: &Accessor<WorkerState>) -> Result<Result<(), CallError>, HostError> {
-        let start = acc.with(|mut a| {
-            let lifecycle = self.lifecycle(&mut a);
-            self.typed::<(), (Result<(), CallError>,)>(&mut a, lifecycle, "start")
-        })?;
+    /// Calls `lifecycle.start`, of level 2 or of level 1, whose errors
+    /// differ.
+    async fn start(self, acc: &Accessor<WorkerState>) -> Result<Result<(), Failure>, HostError> {
+        let lifecycle = acc.with(|mut a| self.lifecycle(&mut a));
+        if lifecycle == LIFECYCLES[0] {
+            let start = acc.with(|mut a| {
+                self.typed::<(), (Result<(), CallFailure>,)>(&mut a, lifecycle, "start")
+            })?;
+            let (started,) = start.call_concurrent(acc, ()).await?;
+            return Ok(started.map_err(Failure::from));
+        }
+        let start = acc
+            .with(|mut a| self.typed::<(), (Result<(), CallError>,)>(&mut a, lifecycle, "start"))?;
         let (started,) = start.call_concurrent(acc, ()).await?;
-        Ok(started)
+        Ok(started.map_err(Failure::from))
     }
 
     /// Does one piece of work, a job from the mesh or news of a hold.

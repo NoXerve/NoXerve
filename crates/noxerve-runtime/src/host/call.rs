@@ -25,7 +25,7 @@ use super::bindings::platform::call::{self, Route};
 use super::bindings::platform::values::Value as WitValue;
 use super::guest::MAX_WITHIN;
 use super::tasks::{refused, with_path};
-use super::{CallError, WorkerState, elements};
+use super::{CallFailure, WorkerState, elements};
 use crate::budget::Permit;
 use crate::callables::Handle;
 use crate::driver::{Deadline, Task};
@@ -65,15 +65,6 @@ impl Drop for GatherRef {
         for task in &self.tasks {
             task.abort();
         }
-    }
-}
-
-/// A failure as level 2 gives it. A call there that ends by its deadline
-/// or is dropped is `cancelled`, never `timeout`.
-fn level_two(f: Failure) -> CallError {
-    match CallError::from(f) {
-        CallError::Timeout => CallError::Cancelled,
-        e => e,
     }
 }
 
@@ -134,10 +125,10 @@ impl WorkerState {
     /// call the component runs, or `shorten` from now if that is sooner,
     /// and never later. Outside any call there is nothing to inherit, and
     /// the call must give `shorten`.
-    fn call_deadline(&self, shorten: Option<u64>) -> Result<Deadline, CallError> {
+    fn call_deadline(&self, shorten: Option<u64>) -> Result<Deadline, CallFailure> {
         let stated = match shorten.map(Duration::from_nanos) {
             Some(d) if d > MAX_WITHIN => {
-                return Err(CallError::Invalid(format!(
+                return Err(CallFailure::Invalid(format!(
                     "a deadline {d:?} away is past the host's limit of a day, {MAX_WITHIN:?}"
                 )));
             }
@@ -148,7 +139,7 @@ impl WorkerState {
             (Some(inherited), Some(stated)) => Ok(inherited.min(stated)),
             (Some(inherited), None) => Ok(inherited),
             (None, Some(stated)) => Ok(stated),
-            (None, None) => Err(CallError::Invalid(
+            (None, None) => Err(CallFailure::Invalid(
                 "a call made outside any call has no deadline to inherit, so it states its own \
                  with `shorten`"
                     .into(),
@@ -158,11 +149,11 @@ impl WorkerState {
 
     /// A share of the budget for one call the component makes, or its
     /// refusal, counted.
-    fn permit(&self) -> Result<Permit, CallError> {
+    fn permit(&self) -> Result<Permit, CallFailure> {
         let budget = &self.mesh.in_flight.budget;
         budget.take().ok_or_else(|| {
             budget.count_refusal();
-            level_two(refused())
+            CallFailure::from(refused())
         })
     }
 
@@ -171,11 +162,11 @@ impl WorkerState {
     fn take_value(
         &mut self,
         v: WitValue,
-    ) -> wasmtime::Result<Result<(Value, Vec<Handle>), CallError>> {
+    ) -> wasmtime::Result<Result<(Value, Vec<Handle>), CallFailure>> {
         let handles = self.take_callables(v.callables)?;
         Ok(match elements::unflatten(v.elements, handles.len()) {
             Ok(value) => Ok((value, handles)),
-            Err(e) => Err(CallError::Invalid(e)),
+            Err(e) => Err(CallFailure::Invalid(e)),
         })
     }
 
@@ -188,10 +179,10 @@ impl WorkerState {
     }
 
     /// An answer, for the guest.
-    fn give_answer(&mut self, answer: Answer) -> wasmtime::Result<Result<WitValue, CallError>> {
+    fn give_answer(&mut self, answer: Answer) -> wasmtime::Result<Result<WitValue, CallFailure>> {
         Ok(match answer {
             Ok((value, handles)) => Ok(self.give_value(&value, handles)?),
-            Err(f) => Err(level_two(f)),
+            Err(f) => Err(CallFailure::from(f)),
         })
     }
 
@@ -202,13 +193,13 @@ impl WorkerState {
         function: String,
         args: WitValue,
         shorten: Option<u64>,
-    ) -> wasmtime::Result<Result<Prepared, CallError>> {
+    ) -> wasmtime::Result<Result<Prepared, CallFailure>> {
         let (value, handles) = match self.take_value(args)? {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
         let Value::List(args) = value else {
-            return Ok(Err(CallError::Invalid(
+            return Ok(Err(CallFailure::Invalid(
                 "the arguments of a call are a list, one value per parameter".into(),
             )));
         };
@@ -247,7 +238,7 @@ impl<T: Send> call::HostWithStore<T> for HasSelf<WorkerState> {
         function: String,
         args: WitValue,
         shorten: Option<u64>,
-    ) -> wasmtime::Result<Result<WitValue, CallError>> {
+    ) -> wasmtime::Result<Result<WitValue, CallFailure>> {
         let prepared = accessor.with(|mut s| -> wasmtime::Result<_> {
             let state = s.get();
             let permit = match state.permit() {
@@ -266,7 +257,7 @@ impl<T: Send> call::HostWithStore<T> for HasSelf<WorkerState> {
         // Once the call this task runs for is cancelled, so is this one.
         let answer = tokio::select! {
             answer = call.routed(route, permit) => answer,
-            () = cancelled => return Ok(Err(CallError::Cancelled)),
+            () = cancelled => return Ok(Err(CallFailure::Cancelled)),
         };
         accessor.with(|mut s| s.get().give_answer(answer))
     }
@@ -288,7 +279,7 @@ impl call::HostGather for WorkerState {
         function: String,
         args: WitValue,
         shorten: Option<u64>,
-    ) -> wasmtime::Result<Result<u32, CallError>> {
+    ) -> wasmtime::Result<Result<u32, CallFailure>> {
         let permit = match self.permit() {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
@@ -316,7 +307,7 @@ impl call::HostGather for WorkerState {
         function: String,
         args: WitValue,
         shorten: Option<u64>,
-    ) -> wasmtime::Result<Result<u32, CallError>> {
+    ) -> wasmtime::Result<Result<u32, CallFailure>> {
         // Every worker of the group, this one too, which runs its call in
         // place. Each takes a share of the budget, or none goes out.
         let me = self.me;
@@ -394,7 +385,7 @@ impl<T: Send> call::HostGatherWithStore<T> for HasSelf<WorkerState> {
     async fn next(
         accessor: &Accessor<T, Self>,
         gather: Resource<GatherRef>,
-    ) -> wasmtime::Result<Option<(u32, Result<WitValue, CallError>)>> {
+    ) -> wasmtime::Result<Option<(u32, Result<WitValue, CallFailure>)>> {
         let (shared, cancelled) = accessor.with(|mut s| {
             let state = s.get();
             let shared = state.table.get(&gather).map(|g| g.shared.clone());
@@ -434,7 +425,10 @@ mod tests {
     #[test]
     fn a_call_that_ends_by_its_deadline_is_cancelled_at_level_two() {
         let late = Failure::new(FailureKind::Timeout, "the deadline passed");
-        assert!(matches!(level_two(late), CallError::Cancelled));
-        assert!(matches!(level_two(refused()), CallError::Refused(_)));
+        assert!(matches!(CallFailure::from(late), CallFailure::Cancelled));
+        assert!(matches!(
+            CallFailure::from(refused()),
+            CallFailure::Refused(_)
+        ));
     }
 }
