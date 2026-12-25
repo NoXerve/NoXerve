@@ -305,9 +305,10 @@ impl DecreeModel {
 
     pub(super) fn prune(w: &mut World, m: u8) {
         let n = &mut w.members[m as usize];
-        for j in 0..EPOCHS {
-            if n.settled >> (j + 1) != 0 {
-                n.votes[j] = None;
+        let settled = n.settled;
+        for (j, vote) in n.votes.iter_mut().enumerate() {
+            if settled >> (j + 1) != 0 {
+                *vote = None;
             }
         }
     }
