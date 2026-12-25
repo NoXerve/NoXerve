@@ -12,7 +12,7 @@ error[E0277]: declared state has no read-modify-write `update`
    |
    = help: the trait `noxerve::__private::ReadModifyWrite` is not implemented for closure `{closure@$DIR/tests/ui/state_update.rs:7:36: 7:57}`
    = note: rule S2: `put` a whole value, or keep parts under separate keys; compare-and-set on a `register` is planned
-note: required by a bound in `noxerve::State::update`
+note: required by a bound in `State::update`
   --> src/state.rs
    |
    | impl State {
