@@ -350,7 +350,7 @@ planted_bugs_are_found! {
     old_members_exempt_is_found: ExemptOldMembers in shrinking breaks ONE_SET,
     void_despite_a_push_is_found: VoidDespitePush in growth_wide breaks ONE_SET,
     a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth_wide breaks ONE_SET,
-    a_report_that_promises_nothing_is_found: DonePromisesNothing in late breaks ONE_SET,
+    a_report_that_promises_nothing_is_found: DonePromisesNothing in late breaks AGREE,
     a_lost_state_that_answers_is_found: LostStateAnswers in amnesia breaks ONE_SET,
     forgotten_regions_are_found: ForgetRegions in pruned breaks ONE_SET,
     marks_only_where_accepted_are_found: MarkOnlyAtEpoch in relay breaks ONE_SET,

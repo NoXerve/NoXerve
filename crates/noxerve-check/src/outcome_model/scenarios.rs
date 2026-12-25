@@ -147,7 +147,8 @@ impl OutcomeModel {
     /// `used`; 1 accepts it and dies before its push arrives, 2 and 3
     /// report with nothing, and 2 accepts the settle after it reported,
     /// unheard. The report's promise stops that acceptance; without it
-    /// 3 and 4 take `void` from the completion and a first use at 1. One
+    /// `used` is chosen at 0, while 3 and 4 take `void` from the
+    /// completion and then a first use at 1. One
     /// round runs, and one of its answers may be lost.
     pub fn late(rules: Rules) -> Self {
         Self {
