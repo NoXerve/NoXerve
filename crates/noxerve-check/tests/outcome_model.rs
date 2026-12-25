@@ -30,18 +30,17 @@
 //!   report's promise, which stops one after the report, a plant found in
 //!   `late`: without a fault the resolver tells the outcome as it hears
 //!   the acceptance that chose it, so the acceptance must go unheard. The
-//!   class `shrinking`
-//!   stands for, members that count as resolved because they are old, has
-//!   no rule left to break under the current rules (no member is exempt),
+//!   class `shrinking` stands for, members that count as resolved because
+//!   they are old, has no rule left to break under the current rules (no
+//!   member is exempt),
 //!   and a set that loses a write quorum as the stem shrinks is searched
 //!   in full in `pruned` and `lazy_entry`. A set of three at 0 is searched
 //!   in full in `stray` and `one_returning`.
 //! - **Faults of round messages** (an answer lost, or a message handled
 //!   twice) are searched in full in `rivals` only, one per run, each kind
 //!   in a search of its own (`late` has one too, for a plant it is found
-//!   with): `rivals` starts two
-//!   rounds at most, one on each side of the completion, and holds every
-//!   run of `straddle` with one round. A third round, which a refused
+//!   with): `rivals` starts two rounds at most, one on each side of the
+//!   completion, and holds every run of `straddle` with one round. A third round, which a refused
 //!   resolver would start, and two faults in one run are not searched; a
 //!   resolver that is refused retries above the promise it was shown,
 //!   which is plain Paxos. So is a round before the completion beside the
@@ -81,9 +80,9 @@
 //!   a later change: it would be a newcomer, as `growth` and `relay`
 //!   search. Lifetimes that come back with their state do so in
 //!   `returning` and `one_returning`, before or after the completion that
-//!   counted them out (`one_returning` with one client and one round); a region that ends because they came back, or by
-//!   an audited `void`, is not searched: the region is kept for good,
-//!   and the key waits.
+//!   counted them out (`one_returning` with one client and one round); a
+//!   region that ends because they came back, or by an audited `void`, is
+//!   not searched: the region is kept for good, and the key waits.
 //! - **Liveness** is checked only in runs where every first set keeps a
 //!   write quorum up with its state, counting a lifetime declared dead
 //!   and not back as down; with fewer, the key waits as a register that
@@ -204,11 +203,21 @@ fn finds_by(what: &str, m: OutcomeModel, name: &'static str, breadth: bool) {
         .threads(threads())
         .target_state_count(cap())
         .finish_when(HasDiscoveries::AnyOf([name].into()));
-    let c = if breadth {
-        checker.spawn_bfs().join()
+    if breadth {
+        found(what, &m, name, start, checker.spawn_bfs().join());
     } else {
-        checker.spawn_dfs().join()
-    };
+        found(what, &m, name, start, checker.spawn_dfs().join());
+    }
+}
+
+/// Prints the counterexample to `name` that `c` found, or fails.
+fn found(
+    what: &str,
+    m: &OutcomeModel,
+    name: &'static str,
+    start: Instant,
+    c: impl Checker<OutcomeModel>,
+) {
     let path = c.discovery(name).unwrap_or_else(|| {
         panic!(
             "{what}: no counterexample to {name} in {} states",
@@ -219,7 +228,7 @@ fn finds_by(what: &str, m: OutcomeModel, name: &'static str, breadth: bool) {
         "outcome model, {what}: breaks \"{name}\" after {} states, {:.1?}:\n{}",
         c.state_count(),
         start.elapsed(),
-        trace(&m, path)
+        trace(m, path)
     );
 }
 
