@@ -100,12 +100,20 @@ impl DecreeModel {
     }
 
     /// Two resolvers at once on [`Self::straddle`], with round messages
-    /// answered into the void or handled twice, up to `faults`.
+    /// lost or delivered twice, and one first use, at 0.
+    ///
+    /// The one first use is enough for rival rounds: it may reach 1 alone
+    /// before the change, and once a member of 1 answers it with its newer
+    /// epoch it goes on at 1, where both members that hold it may start a
+    /// round, each reading back to 0 for the vote of 1 before or after 1
+    /// dies. A second first use, at 1, would bring only the same value
+    /// again, by a second way in.
     pub fn rivals(faults: u8, kinds: Faults) -> Self {
         Self {
             resolvers: 2,
             faults,
             kinds,
+            clients: vec![0],
             ..Self::straddle()
         }
     }
