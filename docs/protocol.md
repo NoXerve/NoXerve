@@ -1720,16 +1720,18 @@ State. Every worker keeps, stored before it uses it, the **stem**: an epoch `e`,
 
 The **keepers** `K_e` are `place(salt, ids of T_e, "stem", t)`, spread over the hierarchy as a replica set is, with `t` the largest odd number at most `min(5, |T_e|)`. Keepers agree on two decrees per epoch, each in a **slot** of its own: `K_e` decide the change to `e + 1`, and `K_e+1` decide its completion. For each slot a keeper keeps, stored, the largest ballot it promised and the value it accepted with its ballot. A **certificate** of a slot is the `accepted` answers of a write quorum of its keepers. Each answer is signed with the keeper's peer key over the group's seed digest, the slot, and the digests of `T_e` and of the value.
 
-Every replica and voter keeps, with its pin, the **outcome** of its object at each epoch it knows it for: `used` there, with the first set; or `void`, when no first use took effect there. For an epoch `j` whose first set `S_j` holds its worker, and whose outcome it does not know, it keeps a **record**: the largest ballot it promised for that outcome, and the outcome it accepted with its ballot.
+**The decree of an object.** The first set of each object is the value of one single-decree Paxos, the object's **decree**, run as Vertical Paxos (Lamport, Malkhi and Zhou, "Vertical Paxos and Primary-Backup Replication", 2009). Vertical Paxos gives every ballot a configuration of its own, chosen by a master. The keepers are that master, and the configuration of every ballot of epoch `e` is `S_e`, the object's first set at `e` (rule 1), with its read and write quorums. The argument below cites four notions of the paper by name:
 
-**Ballots of an outcome** are ordered as follows, lowest first:
-- **0**: the first uses. Every first use at `j` proposes `used` with `S_j`, so they all share this ballot.
-- **The freeze**: a promise above 0 and below every round's ballot. A member makes it when it learns of `T_j+1` (rule 6).
-- **Rounds before the completion of the change to `j + 1`**: `(0, n, rank)`.
-- **The completion's ballot `C_j`**: promised by every report (rule 6).
-- **Rounds after the completion**: `(2, n, rank)`. Such a round carries the completion's decree.
+- **Safe at `b`.** A value is safe at ballot `b` if no other value is choosable in any ballot below `b`.
+- **The fundamental invariant.** An acceptor votes in a ballot `b` only for a value safe at `b`, and two acceptors never vote for different values in the same ballot. Two values are then never chosen.
+- **Complete.** A ballot is complete if a value was chosen in it, or every value is safe at it.
+- **VFindSafe.** A value safe at `b` is found by reading the ballots below `b`, from the highest down. For each one it takes either a vote in it, or a read quorum of its configuration that promised above it and voted nothing in it. It stops at the first vote, whose value is safe at `b`, or at a complete ballot, where every value is safe at `b`.
 
-`rank` is the resolver's rank (rule 9).
+The **acceptors** are lifetimes. Every replica and voter keeps, for each object it holds anything of, the state of its lifetime as an acceptor: its **promise**, the largest ballot it promised, and its **votes**: for each epoch, the largest ballot of that epoch it voted in, with that value. Vertical Paxos keeps every vote of every ballot. Within one epoch every ballot has one configuration, so, as in Paxos, the largest of them stands for the rest. Once it knows the value chosen, it keeps the **decision** instead (rule 9). A later lifetime whose worker kept its state is the same acceptor. One whose worker lost its state is a new acceptor, and a newcomer by rule 3.
+
+**Ballots** are ordered by epoch, then as listed, lowest first:
+- **`(e, 0)`**, the **first ballot** of `e`. The first uses at `e` vote in it, and so does the transfer of the change to `e` (rule 7).
+- **`(e, 1, n, rank)`**, the **rounds** of `e` (rule 8). `rank` is the resolver's rank, and `n` counts its bids.
 
 The frame `stem` carries these messages, each a map with one entry:
 
@@ -1738,11 +1740,11 @@ The frame `stem` carries these messages, each a map with one entry:
 | `{"query": {...}}` | `epoch`: the sender's; `complete`: whether it knows the change to `epoch` complete | `changes`: each certified change after `epoch`, in order, with its certificate, and its completion's if decided; and the completion of the change to `epoch`, if decided and `complete` is false |
 | `{"prepare": {...}}` | `slot`; `ballot`; `base`: the certificate of the stem the slot follows | `promise`, with the value accepted and its ballot, if any; `rejected` with the keeper's promise; or `changes`, if the slot is decided |
 | `{"accept": {...}}` | `slot`; `ballot`; `value`; `base` | `accepted`, signed; `rejected` with the keeper's promise; or `changes` |
-| `{"changed": {...}}` | `epoch`; `change`; `certificate` | `done` with `epoch` and the lifetimes its pushes counted as taken without an answer, once the receiver did what rule 6 says |
-| `{"push": {...}}` | `epoch`; for each object, what rule 6 names | `taken` with `epoch` |
+| `{"changed": {...}}` | `epoch`; `change`; `certificate` | `done` with `epoch` and the lifetimes its pushes counted as taken without an answer, once the receiver did what rule 7 says |
+| `{"push": {...}}` | `epoch`; for each object, the sender's reply (rule 7) | `taken` with `epoch` |
 | `{"complete": {...}}` | `epoch`; the decree; its certificate | none |
-| `{"resolve": {...}}` | the object; `epoch`: that of the outcome asked; `ballot`; for a round after the decree, the decree and `valued`: whether the resolver knows the decree's value (rule 8) | `resolved`, with the outcome if the receiver knows it, else its record; or `rejected` with its promise |
-| `{"settle": {...}}` | the object; `epoch`; `ballot`; the outcome; the decree and `valued`, as above | `settled`; or `rejected` with the receiver's promise, or with the outcome it knows |
+| `{"resolve": {...}}` | the object; `ballot`; `epoch`: that of the configuration read; the decree that completed the change to `epoch` | `resolved`, with the decision if the receiver knows it, else its vote in a ballot of `epoch`; or `rejected` with its promise |
+| `{"settle": {...}}` | the object; `ballot`; the value; the decree, as above | `settled`; or `rejected` with the receiver's promise, or with the decision it knows |
 | `{"used": {...}}` | the object; `epoch` | none |
 
 Rules:
@@ -1752,7 +1754,7 @@ Rules:
    - A hold's first voters at `e` are placed the same way, with the hold's domain and the largest odd number at most `min(5, |T_e|)`.
    - Both are spread over the hierarchy as the keepers are, so that one cluster of it holds a write quorum of a first set only where `T_e` leaves no other choice.
    - These replace the placement over the universe in the register replica set and voter set rules above. Nothing is placed again because a universe grew.
-   - Register rule 5 pins a first set only where the outcome is not `void`.
+   - Register rule 5 pins a first set once it is the object's decision, or once the replica votes for it.
    - A hold's voter set smaller than its count moves to itself plus the lifetimes of `T_e` that placement ranks first outside it. So a move still goes to a set that holds the one it leaves, whatever `T_e` dropped.
 2. **Epochs.** Every request that names a first set names the epoch it was placed at.
    - A replica or voter with no pin whose stem is older asks the sender with `query` and takes the changes before it answers.
@@ -1762,22 +1764,22 @@ Rules:
    - a lifetime of `T_e` is over, dead, leaving, or degraded (`health` `draining` or `degraded`, section 9.2). A worker that cannot store MUST announce `degraded`.
    - the members of the view that `T_e` does not hold, and whose metadata says `whole`, are at least `ceil(|T_e| / 2)`, or at least one while `|T_e| < 10`.
 
-   A proposal does not wait for the change before it to complete. Changes follow one another, and only the outcomes derived from them wait (rules 6 and 8).
+   A proposal does not wait for the change before it to complete. Changes follow one another, and only the votes that follow from them wait (rules 7 and 8).
 
    What the change does:
-   - It adds those newcomers.
-   - It puts each later lifetime of a worker of `T_e` that is in the view in place of the earlier one, which is no drop.
+   - It adds those newcomers. A later lifetime whose worker lost its state is a newcomer.
+   - It puts each later lifetime of a worker of `T_e` that kept its state, and is in the view, in place of the earlier one, which is no drop.
    - It drops leaving and degraded lifetimes, fewer than half of `T_e` at a time.
    - It drops dead lifetimes in any number. A keeper accepts a change that drops a lifetime as dead only if its own membership has declared that lifetime dead.
 
-   What remains: keepers on a side of a partition that declared the other side dead can drop it. The outcome rounds keep that safe (rule 9). The other side cannot change the stem until it rejoins, or a re-seed moves it (rule 12).
+   What remains: keepers on a side of a partition that declared the other side dead can drop it. The decrees keep that safe (rule 8). The other side cannot change the stem until it rejoins, or a re-seed moves it (rule 12).
 
    A keeper learns all of this from membership: the verdicts on lifetimes, and two metadata entries (section 9.2). `stem` is the worker's epoch, and whether it knows the change to that epoch complete. `whole` is set once the worker's first view is complete.
 
    Who proposes: the first-ranked keeper in the view. Another keeper proposes only while every keeper ranked above it is out of its view.
 
    A proposer that gets `rejected` bids again, above the promise shown, if that promise came from a keeper ranked below it or out of its view. Otherwise it waits until it learns the decision, or until that keeper leaves its view. No time ends a wait.
-4. **Agreeing.** A proposer runs one round of single-decree Paxos for a slot on its keepers:
+4. **Agreeing.** The keepers are Vertical Paxos's master, which the paper says is "implemented by a network of processors running a reliable state-machine implementation". A proposer runs one round of single-decree Paxos for a slot on its keepers:
    - `prepare` to all;
    - once a write quorum promised, `accept` to all: of the value accepted with the largest ballot among the promises, or its own value if there is none.
 
@@ -1789,87 +1791,50 @@ Rules:
 
    A group of one or two lifetimes has one keeper. If that keeper loses its state, the group needs a re-seed (rule 12). A group whose workers keep no data directory has nothing to lose. Its worker that starts empty as the only keeper founds the group again.
 5. **Telling.** The proposer sends `changed`, and later `complete`, to the lifetimes of `T_e` and `T_e+1` over the group's fan-out tree. A worker that sees a later `stem` in a member's metadata or in a request asks that member, not a keeper, with `query`. So does a worker that does not know the change to its own epoch complete, once it sees a member's `stem` at that epoch say it is. The answer then brings that completion too, so a worker that missed its `complete` learns it on its next event of either kind.
-6. **Carrying.** A worker of `T_e` learns of `T_e+1` from `changed`, `changes` or a request. In the step in which it handles that message, it stores the new stem, and with it the freeze for every outcome at `e`. Every first use it accepted before is stored by then, and it accepts none at `e` from then on.
+6. **Votes.** A lifetime votes at most once in a ballot, and only in a ballot whose configuration holds it. It votes in no ballot below its promise, and it stores its vote, and every promise, before it answers. No two values are voted in one ballot. At `(e, 0)` the value is fixed for every voter by rule 7. A round has one resolver, since `(n, rank)` names it. This is the fundamental invariant's second half. Rules 7 and 8 keep its first half, that every vote is for a value safe at its ballot.
+7. **The first ballot.** The change to `e + 1` runs phase 1 of `(e + 1, 0)` for every object at once, as Paxos runs phase 1 for many instances at once. Like phase 1 in Vertical Paxos I, it reads every configuration down to a complete ballot: those of `e` and of every earlier epoch of the retained region (rule 11), in one batch per lifetime.
+   - **The freeze.** A worker of `T_e` learns of `T_e+1` from `changed`, `changes` or a request. In the step in which it handles that message, it stores the new stem, and from then on it votes for no first use at `(e, 0)`.
+   - **Phase 1.** Once it also knows the change to `e` complete (at once for `e` = 0), it first casts its own vote at `(e, 0)` if this rule gives it one. Then it stores a promise of `(e + 1, 0)` for every object.
+     - For each object it holds anything of, it pushes its **reply** to each member of `S_e+1` but itself, batched per receiver. The reply holds the decision, if it knows it. Otherwise it holds, for each epoch `j` of the retained region up to `e` whose `S_j` holds it, its vote at `j`, if it has one.
+     - Of an object it holds nothing of, it never voted, and its reply says so without a push.
+     - A lifetime of an earlier stem of the region that is not in `T_e`, and runs with its state, does the same once it learns of the change. The proposer sends it `changed` too, if it is in the proposer's view.
+   - A worker that is pushed to stores what it gets before it answers `taken`. A push to a lifetime that is over goes to the later start of its worker, if one that kept its state is known, and that start takes it for the lifetime. It counts as taken without an answer only once a certified change dropped the lifetime, or a later start of its worker lost its state. The pusher's `done` names each lifetime it counted so.
+   - The worker answers `done` once each push was taken. After its promise it votes in no ballot below `(e + 1, 0)`, so its reply is final for every ballot below `(e + 1, 0)`. A later lifetime of a worker that kept its state answers `changed` for the earlier lifetime, from that state. One that lost its state does not answer. A worker that leaves on purpose announces it, answers `done` for each change open with it, and leaves once the change that drops it is complete.
+   - **Completing.** The proposer keeps the `done` answers. The change is ready to complete once every lifetime of `T_e` answered `done`, itself or through a later lifetime, or was dropped by a certified change, or lost its state. While a later start of its worker that has not lost its state is in the proposer's view, the proposer waits for that start's answer, an event, before it counts the lifetime out. It waits likewise for a lifetime of the region that is not in `T_e`, runs with its state and is in its view, but only while a first set of the region that holds it has fewer than a read quorum of `done` answers, and only until that lifetime answers or membership declares it dead, both events. So a lifetime that is slow but alive holds no completion once every epoch of the region has a read quorum of answers: it only leaves the region unsettled for one more change, at which its answer counts. It then puts in the completion slot the decree that the change is complete, with two sets of lifetimes.
+     - `R_e+1` holds the lifetimes that answered `done`, of `T_e` and of the region. Those of `T_e` that did not answer are its **out set** `O_e`.
+     - `U_e` holds the lifetimes of `T_e+1` that the `done` answers name, those **not reached** by a push.
 
-   Once it knows the change to `e` complete (at once for `e` = 0), every push of that change has reached it, and it pushes, batched per receiver. For each object it holds anything of whose first set `S_e` holds it, with `S_e+1` that object's first set at `e + 1`, it pushes these:
-   - to each member of `S_e+1` but itself, its record at `e`, if it has one;
-   - to each member of `S_e+1` that `S_e` does not hold, for each earlier epoch, `used` if it knows the outcome is `used` (the receiver pins `S_j` on it), or an **undecided** marker if it does not know the outcome, also when it holds nothing at that epoch.
-
-   An object it holds nothing of needs no push. If the object was used at an earlier epoch, every lifetime that carries it holds it, unless a residual epoch covers that one (rule 11; see "Why this holds", invariant I5).
-
-   A worker that is pushed to stores what it gets before it answers `taken`. A push to a lifetime that is over goes to the later start of its worker, if one that kept its state is known, and that start takes it for the lifetime. It counts as taken without an answer only once a certified change dropped the lifetime, or a later start of its worker lost its state. The pusher's `done` names each lifetime it counted so, and the decree names them all (rule 7).
-
-   The worker answers `done` once each push was taken and it knows the change to `e` complete, except at `e` = 0. Before it answers, it stores a promise of `C_e` for every outcome at `e` of its objects. It waits for no resolution. If it accepts a `settle` after its pushes and before its `done`, it pushes that record the same way before it answers `done`. After its `done` it refuses every `settle` below `C_e`.
-
-   A later lifetime of a worker of `T_e` that kept its state answers `changed` for the earlier lifetime, from that state. One that lost its state does not answer, and neither answers for a lifetime that a decree names as not reached (rule 8). A worker that leaves on purpose announces it, answers `done` for each change open with it, and leaves once the change that drops it is complete.
-7. **Completing.** The proposer keeps the `done` answers. The change is ready to complete once every lifetime of `T_e` meets one of these:
-   - it answered `done`, itself or through a later lifetime;
-   - a certified change dropped it;
-   - its worker lost its state.
-
-   While a later start of its worker that has not lost its state is in the proposer's view, the proposer waits for that start's answer, an event, before it counts the lifetime out. It does not wait where an earlier decree names the lifetime as not reached, since no answer comes for it.
-
-   The proposer then puts in the completion slot the decree that the change is complete, with two sets of lifetimes. `O_e` holds the lifetimes of `T_e` that did not answer, the **out set**. `U_e` holds the lifetimes of `T_e+1` that the `done` answers name, those **not reached** by a push. Once the decree is decided, the proposer sends `complete` with the decree and its certificate to every lifetime of `T_e+1`. A `done` from a lifetime in `O_e` that comes after the decree counts for nothing.
-
-   If the proposer is over first, the first-ranked keeper of `K_e+1` in the view takes over. It sends `changed` again to every lifetime of `T_e` whose `done` it does not have, and they answer again.
-
-   A worker that cannot store announces it and is dropped, and a dead one is dropped. So the decree waits for no worker that has stopped working, and for no object.
-8. **Outcomes.** A replica or voter accepts a first use at `e + 1` only once it has stored `void` as the outcome at every epoch up to `e`. This holds whether or not its worker was in the object's first set at `e`. A member that knows an outcome accepts no other in a round.
-
-   Let `P_e` be the lifetimes of `S_e` outside `O_e`, those whose reports the decree counts. Each promised `C_e` and pushed every record it holds at `e` before it reported (rule 6). An epoch is **residual** for the object when `P_e` is fewer than a write quorum of `S_e`. Otherwise `P_e` is a read quorum, its reports are phase 1 of ballot `C_e`, and the **decree's value** at `e` is the outcome of the record with the largest ballot that a lifetime of `P_e` holds, or `void` if none holds one.
-
-   A member of `S_e+1` **took every push** of the change once it knows the change complete, unless `U_e` names it or it dropped what was pushed to it there (rule 13). It then holds every record of `P_e`, its own counted, and knows the decree's value. From that it knows the outcome at `e` in these cases:
-   - `used` pushed for an epoch: that outcome.
-   - Records at `e` with one ballot and outcome, from a write quorum of `S_e`, its own record counted: that outcome. First uses count as `used` under ballot 0.
-   - The epoch is not residual, no lifetime of `P_e` holds a record, and it knows `void` at every earlier epoch: `void`. A record that a lifetime of `O_e` pushes counts for nothing here.
-   - Otherwise none. It resolves the outcome (rule 9) before it accepts a first use.
-
-   It knows `void` at every earlier epoch exactly when two things hold. It holds no `used` and no undecided marker of the object for an earlier epoch. And no epoch whose stem it keeps by rule 11 is residual for the object. A worker computes that from the stems it keeps, also for a key that no worker holds anything of.
-
-   A lifetime that `U_e` names, and a later start that answers for it, may lack what the pushes carried. They derive nothing at `e` or before by this rule, and resolve what they need. Neither answers `done` for a later change, so the decree of each later change counts that lifetime in its out set, until a change drops it.
-
-   A client whose first use at `e` completed, on a write quorum of answers, sends `used` to the first set, with its next request or alone. That outcome is decided, since a write quorum accepted it under ballot 0, so the members store it.
-9. **Resolving.** A worker that needs the outcome at `j` of an object, and does not know it by rule 8, runs a round of single-decree Paxos on `S_j`:
-   - `resolve` to `S_j`, until a read quorum promised;
-   - `settle` of an outcome to `S_j`, until a write quorum answered `settled`.
-
-   Before the decree that completes the change to `j + 1`, its ballot is below `C_j`. After it, the ballot is above `C_j`, and the round carries the decree and says whether its resolver knows the decree's value. Every member of `S_j+1` that took every push does, so it resolves before others.
-
-   A member answers neither `resolve` nor `settle` in two cases:
-   - its lifetime lost its state at or after `j`, since it may have forgotten what it promised there (rule 4 keeps a keeper out for the same reason);
-   - the round is after the decree, the epoch is not residual, its resolver does not know the decree's value, and the member is in `O_j` or a later lifetime of one.
-
-   Every other lifetime answers, a later one with its state from what it stored. A later lifetime of a lifetime in `O_j` keeps its outcome records, and its replicas' pins and values, which are the register's (above).
-
-   Before it answers either, a member stores the stem of `j + 1` as rule 6 says, with the freeze. If the ballot is above its promise, it promises, and answers `resolve` with the outcome if it knows it, otherwise with its record.
-
-   The outcome to settle:
-   - the one known, if a promise named it;
-   - else, in a round whose resolver knows the decree's value, the one accepted with the largest ballot above `C_j`, or the decree's value if no promise shows one;
-   - else the one accepted with the largest ballot;
-   - else `void`.
-
-   A member accepts a `settle` if the ballot is not below its promise and the outcome is not another than one it knows. It then raises its promise to the ballot.
-
-   A member that accepts `used` pins the object to `S_j`, though it accepts no first use at `j`. One that accepts `void` drops a pin to `S_j` as a first set, which no operation completed on. Its replica's value under any other pin stays.
-
-   A resolver that prepared drives its round to a decision. Refused, it bids again above the promise shown, unless a resolver ranked above it holds that promise. It then waits until it learns the outcome, or that resolver leaves its view.
-
-   The resolver stores the outcome and pushes it to `S_j`, where strays drop their pins on `void`, to the object's first set at its own epoch, and to the workers that asked it.
-
-   Resolvers are ranked by placement of the object over the resolver's stem set, which ranks every worker, members of `S_j` or not, then by lifetime.
+     Once the decree is decided, the proposer sends `complete` with the decree and its certificate to every lifetime of `T_e+1`. If the proposer is over first, the first-ranked keeper of `K_e+1` in the view takes over and sends `changed` again to every lifetime of `T_e` whose `done` it does not have. A worker that cannot store announces it and is dropped, and a dead one is dropped. So the decree waits for no worker that has stopped working, and for no object.
+   - **The read sets.** For each epoch `j` it reads, the lifetimes of `S_j` in `R_e+1`, `P_j`, are those whose replies count. The decree fixes them for every receiver. A reply from any other lifetime counts for nothing, whenever it comes.
+   - **The value of `(e + 1, 0)`.** A member `r` of `S_e+1` computes it once it knows the change complete, if `U_e` does not name it. It then holds the reply of every lifetime of `R_e+1`, its own counted. It runs VFindSafe on them, from `e` down to `j_0`, the latest epoch at or below `e` whose first ballot is settled for the object:
+     - a decision in any reply: that value;
+     - else, at each epoch `j` from the top, if `P_j` is no read quorum of `S_j`: none;
+     - else, if `P_j` voted at `j`: the value of the vote in the highest ballot;
+     - else, at `j_0`: **free**, since every value is safe at `(e + 1, 0)`;
+     - else on to `j - 1`.
+   - **The transfer vote.** If the value is a first set, `r` votes for it at `(e + 1, 0)` in the step in which it learns the decree, so before it answers anything in a higher ballot. If the value is free, `r` votes at `(e + 1, 0)` for the first use that asks it first, whose value is `S_e+1`. If it is none, `r` votes nothing there, and a round finds the decision (rule 8). A member that `U_e` names, or a later start that answers for it, computes nothing, and resolves what it needs.
+   - **Settled.** `(0, 0)` is settled. `(e + 1, 0)` is **settled** for an object once two things hold: `P_j` is a read quorum of `S_j` for every epoch `j` from `j_0` to `e`, and the members of `S_e+1` that `U_e` does not name hold a write quorum of it. A worker computes this from the stems and decrees it keeps (rule 11) and from placement. It does so for every object, also one that no worker holds anything of. A decree, once decided, never changes, so neither does what it settles.
+8. **Rounds.** A worker that needs the decision of an object at its epoch `k`, and does not have it by rule 7 or 9, runs a round under `b = (k, 1, n, rank)` once it knows the change to `k` complete. Each `resolve` for the first set at an epoch `j` carries the decree that completed the change to `j`. A member that it reaches stores that decree first. If rule 7 gives it a transfer vote at `(j, 0)`, it casts that vote before it answers. So a member that the decree counts as reached never promises above `(j, 0)` before its transfer vote, which settling counts on.
+   - **Phase 1** is VFindSafe from `b` down, as in Vertical Paxos I. The resolver sends `resolve` for `S_k`, then for `S_k-1`, and down. Each lifetime answers with a promise of `b` and its decision, or else its vote in a ballot of that epoch. At each epoch it waits for a read quorum. Every lifetime answers, an out set's included; a later one answers from its stored state.
+   - It stops at the first epoch from the top where an answer shows a decision or a vote, and takes the decision, or else the vote in the highest ballot. Where no answer at an epoch `j` shows either and `(j, 0)` is settled, it stops below `j` with every value safe. It stops at epoch 0 likewise.
+   - **Phase 2.** It sends `settle` of the value found to `S_k` until a write quorum answered `settled`. If every value was safe, the value is `S_k`. That value is then the decision.
+   - A member answers `settle` if the ballot is not below its promise and the value is not another than a decision it knows. It then votes, and raises its promise to the ballot. A member answers neither `resolve` nor `settle` for a lifetime of its worker that lost its state.
+   - **What it reads.** A round reads down from its own epoch to the highest epoch where an answer shows a decision or a vote, or to the highest epoch whose first ballot is settled. It never reads below the object's latest settled first ballot. Each epoch it reads needs a read quorum of its first set up with its state.
+   - **Batched.** Where a worker needs the decisions of many objects at once, it sends one `resolve` per lifetime of each epoch's stem set, covering every such object whose first set at that epoch holds the lifetime. Of an object it holds nothing of, the lifetime answers that it voted nothing there, without naming it.
+   - A resolver that prepared drives its round to a decision. Refused, it bids again above the promise shown, unless a resolver ranked above it holds that promise. It then waits until it learns the decision, or that resolver leaves its view. Resolvers are ranked by placement of the object over the resolver's stem set, which ranks every worker, members of `S_k` or not, then by lifetime.
+9. **Decisions.** A lifetime that learns the decision stores it, and from then on answers every phase 1 with it, pushes included. It may then drop its vote and promise for the object.
+   - A client whose first use at `e` completed, on a write quorum of votes at `(e, 0)`, sends `used` to `S_e`, with its next request or alone. The members store `S_e` as the decision.
+   - A resolver stores its decision and pushes it to `S_k`, to the object's first set at its own epoch, and to the workers that asked it.
+   - A vote at `(e, 0)` of a first use that reached fewer than a write quorum before the freeze is a vote like any other. A phase 1 that finds it adopts it, and the members of `S_e` pin it. Its holders drop it once they store another decision.
 10. **Joining.** A worker that joins takes the stem with its `admitted` answer (section 9.7), with the stems rule 11 keeps. It trusts them as it trusts the member list that the answer comes with, and checks each later change against the keepers of the stem it holds.
 
     `T_e` is marked on the member list as a bit per member, set if `T_e` holds the lifetime listed. After the list come the lifetimes of `T_e` that the list does not hold.
 
-    A newcomer catches up on nothing. It holds no first set until a change takes it in, and the pushes of that change carry what it needs.
-
-    A worker that lost its state takes the stem from a read quorum of the keepers named in its `admitted` answer's stem, and asks forward with `query` to the latest epoch. It holds no outcome and no record, and is taken in by a change as a newcomer is.
-11. **Residual epochs.** A worker keeps `(T_j, O_j)` of every epoch that `O_j` leaves residual for an object the group declares, its **retained region**. Without it, nobody could tell which keys are undecided there, since a key that nobody used has no state anywhere.
-
-    An object waits where an epoch is residual for it and rule 8 does not give its outcome there. Rounds after the decree then hear the lifetimes of `O_j`, which answer once they come back with their state (rule 9). If they never come back, the object may have been used, and what `P_j` holds of it is then fewer than a write quorum, which can complete no write either. One audited action, `void (j, O_j)`, gives up every such object of that epoch at once. It declares them `void`, whatever `P_j` holds of them, and ends the epoch's region. A lifetime of `O_j` that comes back after it takes `void` from it.
-
-    The region also ends once each lifetime of `O_j` is answered for by a later lifetime with its state that no decree names as not reached. That later lifetime pushes its records at `j`, as at a `done`, to each object's first set at the current epoch.
+    A newcomer is a new lifetime, whatever its worker id. It catches up on nothing. It votes in no ballot until a change takes it in, and the replies of that change carry what it needs.
+11. **Retained regions.** A worker keeps `(T_j, R_j, U_j-1)` of every epoch `j` whose first ballot is not settled for some object the group declares, down to the latest epoch whose first ballot is settled for every object, its **retained region**. Without it, nobody could tell which objects are settled there, since an object that nobody used has no state anywhere.
+    - **The region catches up.** Every change reads the whole region (rule 7), so a lifetime that comes back with its state counts at the next change. Where no other change is due, a keeper proposes a **null change**, with nothing to add or drop, only when no change is open in its view, the retained region is not empty, and a lifetime of the region has come back with its state since the latest decree, is in its view, and is not in that decree's `R`. Every comeback known by then counts at that one change. This is activation in Vertical Paxos II, which activates a later ballot once its phase 1 found a complete one. Each change's first ballot is a new ballot above every one before, so no earlier decree is ever changed.
+    - The region ends once its oldest unsettled first ballot is settled for every object.
+    - **The audited action.** If the lifetimes never come back, one audited action, `free (j, R_j, U_j-1)`, gives up the epoch. It declares `(j, 0)` settled for every object, whatever was voted below it, and the region shrinks. This is not safe in general: it is the operator's choice, recorded as an effect record (section 9.11).
 12. **Re-seeding.** No rule here moves the stem in two cases:
     - a quorum of `K_e` lost its state, or is over with no later lifetime;
     - the stem has to move on a side without a quorum of keepers.
@@ -1877,51 +1842,63 @@ Rules:
     A component in kernel mode can then ask the service manager (section 9.10) to re-seed the group. The request names the epoch and the lifetimes to keep. The manager certifies the change with its own signature, decides its completion with every lifetime not kept in `O_e`, and records both as effect records (section 9.11). This never happens on its own.
 13. **Upkeep.**
     - When a link to a worker opens again, each worker sends again what that worker has not answered of `changed`, `push`, `prepare`, `accept`, `resolve` and `settle`. Every one of them is answered the same way twice.
-    - A worker drops the records and outcomes pushed to it once it is not in the object's first set at its own epoch, the change that removed it is complete, and it pushed them on.
-    - It keeps its own record at an epoch, and its promise, until it stores the outcome there, wherever it is. A round on `S_j` asks it, not those it pushed to. It drops it then.
-    - Of the stems that rule 11 does not keep, it keeps only the latest certificate and completion.
+    - A lifetime keeps its promise and its vote at an epoch until it stores the decision, or until a first ballot above that epoch is settled for the object. Until then a round may read it, wherever its worker went.
+    - Of the stems that rule 11 does not keep, a worker keeps only the latest certificate and completion.
+    - Per object, a worker keeps its acceptor state, or the decision, and nothing else. The latest settled epoch of an object follows from the retained region and placement. A worker that caches it keeps one epoch per object.
 
-**Why this holds.** The argument covers one stem per epoch, one outcome per object and epoch, at most one first set per object, and liveness. It rests on six invariants, each kept by the rules named.
+**Why this holds.** Safety is that of Vertical Paxos, whose argument needs the fundamental invariant at every vote. Rule 6 keeps its second half. Three kinds of vote keep its first half:
+- A first use votes at `(e, 0)` for `S_e` only where rule 7 gave free. At `(0, 0)` every value is safe.
+- A transfer vote is VFindSafe on the replies of the decreed read sets (argument A1).
+- A round's vote is VFindSafe stopped at a vote, a decision, a settled first ballot or epoch 0 (argument A2).
 
-- **I1. One stem per epoch** (rules 3 and 4). A change and its completion are each one Paxos decree on the keepers. A keeper votes only in slots whose base stem lists its current lifetime, so one that lost its state never votes again where it may have voted before.
-- **I2. The reports are phase 1 of `C_j`** (rule 6). Each lifetime of `P_j` stored its promise of `C_j` before its `done`. Every acceptance below `C_j` that it made reached each member of `S_j+1` before that `done`, pushed with its first pushes or again after a late `settle`. After its `done` it accepts nothing below `C_j`.
-- **I3. A push reaches its receiver, or the decree names the receiver** (rules 6 and 7). A push counts as taken without an answer only once its lifetime was dropped or lost its state, and then `U_j` names it. So a member of `S_j+1` that took every push holds every record of `P_j`, and knows the decree's value.
-- **I4. Each acceptor keeps what it promised and accepted** (rules 4, 9 and 13). A worker keeps its own record and promise until it stores the outcome, wherever it went, so a round on `S_j` hears it. A lifetime that lost its state, and may have forgotten them, answers no round at those epochs.
-- **I5. A lifetime that carries an object holds it** (rules 6 and 8). Call a lifetime of `S_k` **reached** at `k` if no decree up to that of the change to `k` names it as not reached. Take an object used at `j`, and `k > j` such that no epoch from `j` to `k - 1` is residual for it. Every lifetime of `S_k` reached at `k` holds the object once it knows the change to `k` complete: a record, a marker or its outcome. At `k = j + 1`, the write quorum that accepted `used` meets `P_j`, whose records reached it by I3. Past that, a lifetime that was in `S_k-1` was reached there, and held the object already. A newcomer took a marker from each lifetime of `P_k-1`, which is not empty. Each of those was reached at `k - 1`, since a lifetime that a decree names reports nothing after it (rule 8), and so held the object.
-- **I6. The decree's value is the only value chosen below `C_j`** (rules 7 and 8). Where the epoch is not residual, `P_j` is a read quorum. A value chosen below `C_j` was accepted by a write quorum, which meets `P_j`. By I2, the records of `P_j` show every acceptance its lifetimes made below `C_j`, so, as in phase 1 of Paxos, the record with the largest ballot holds the chosen value.
+Three arguments are this protocol's own:
 
-The other rules keep no invariant of their own. Rules 1 and 2 place first sets over a stem, rules 5 and 10 bring each worker the stems, and rules 11 and 12 say what waits where the invariants do not reach: an epoch residual for an object, and a stem that no quorum of keepers can move.
+- **A1. The transfer.** VFindSafe's result depends on the read quorums it reads. Where nothing was chosen below, two read quorums may show different votes, or one a vote and another none. So rule 7 fixes the read sets in the decree.
+  - (a) The decree is one value, so every receiver uses the same `P_j` at each epoch `j`. A reply from outside `R_e+1` counts for nothing, also when it comes late.
+  - (b) Each reply in `R_e+1` is final below `(e + 1, 0)`. Its lifetime cast its own transfer vote and then promised `(e + 1, 0)`, both before it pushed, and after that promise it votes in no ballot below it.
+  - (c) A receiver computes the value only once it holds every reply of `R_e+1`. A completion means that every push of a pusher in `R_e+1` was taken, and `U_e` names exactly the receivers that a push may have missed. Those compute nothing.
+  - (d) So every receiver that computes the value read the same replies, and ran the same VFindSafe. They all vote one value at `(e + 1, 0)`.
+  - (e) That value is safe there. At each epoch `j` it passes, `P_j` is a read quorum of `S_j` that promised `(e + 1, 0)`. Each acceptor reports the largest ballot of epoch `j` it voted in, and every ballot of epoch `j` has the configuration `S_j`. So, as in Paxos within one configuration, the vote in the highest ballot among them is safe above it, and no vote among them means no value is choosable at epoch `j`. Where it stops at `j_0` with no vote there, every value is safe at `(j_0, 0)` (A2), and nothing is choosable in epoch `j_0` either.
+  - Where some `P_j` is no read quorum, no receiver computes anything, and rounds find the decision by reading back (rule 8). Decrees never change: a lifetime that comes back counts at a later change, whose first ballot is a new ballot (rule 11).
+- **A2. Settled first ballots.** Where `(j, 0)` is settled and a read quorum of `S_j` shows no vote at epoch `j`, every value is safe at `(j, 0)`, and a round or a transfer may stop there.
+  - Settling `(j, 0)` needs a read quorum `P_i` at every epoch from the latest settled first ballot below up to `j - 1`. So VFindSafe at `(j, 0)` gives no "none": it gives a first set `v`, or free.
+  - Say it gave `v`. Every member of `S_j` that `U_j-1` does not name computed `v` in the step in which it learned the decree, and voted for it there. Nothing it answered in a ballot above `(j, 0)` came before: a round's `resolve` carries the decree first (rule 8), and a later change's phase 1 needs the decree known (rule 7). Those members hold a write quorum of `S_j`, which meets every read quorum.
+  - So a read quorum that shows no vote at `j` means the value was free, and every value is safe at `(j, 0)`.
+  - This is completeness in Vertical Paxos, made a function of public facts, the decrees and placement, in place of a master's word per object.
+- **A3. Objects that nobody holds.** A lifetime that holds nothing of an object never voted for it. So its reply "no vote" is true, and it is the same for every receiver, since the decree fixes who replied. Settled is a function of placement and of the decrees. So every worker computes the same answer, also for an object that no worker holds anything of, and the reports and rounds can be batched over every object at once.
 
 From these:
 
-- **One outcome per object and epoch.** The outcome at `j` is one single-decree Paxos on `S_j`. Say a value `x` is chosen at ballot `b`, or known by rule 8. Every round above `b` then settles `x`.
-  - A round that its resolver ran without the decree's value, or at a residual epoch, is plain Paxos on the lifetimes that answer it. Leaving the lifetimes of `O_j` out leaves a read quorum of `P_j` where the epoch is not residual, and by I4 any read quorum meets every write quorum that accepted.
-  - A round that knows the decree's value settles the largest acceptance above `C_j` it is shown. Where it is shown none, any value chosen above `C_j` would have shown in its read quorum, so none was, and by I6 a value chosen below `C_j` is the decree's value, which it settles. Acceptances of `O_j` below `C_j` never count, as they are below the ballot whose phase 1 the reports were.
-  - The rule-8 outcome `used` is a write quorum's acceptance under one ballot, so it is chosen.
-  - The rule-8 outcome `void` holds only where the decree's value is `void` and no lifetime of `P_j` accepted anything below `C_j`. By I6 nothing was chosen below `C_j`. Every round above `C_j` settles `void`, by induction on its ballot. A round that knows the decree's value is shown nothing above `C_j` at first, and settles that value. A round without it hears only `P_j`, whose lifetimes accepted nothing below `C_j`.
-- **At most one first set per object.** A first use at `j′` needs a write quorum of `S_j′` holding `void` at every epoch before. No member is exempt: not one that was in `S_j`, not after a set shrank, not however it entered. A member holds `void` at an earlier epoch from a round, from rule 8 at that epoch, or from holding no marker there. The first two give one outcome per epoch, as above. The third is sound by I5: if the object was used at an earlier epoch, and no residual epoch since covers it, the member holds the object or a marker of it; and a member does not infer `void` where a residual epoch it keeps covers the object. So by induction no two epochs are `used`.
-- **Strays.** A first use stored by fewer than a write quorum before the freeze is decided like any other. A round adopts it, and the set's members pin it though frozen, or outvotes it, and its holders drop it. A key is never stuck between a holder that waits for its set and members that refuse it.
+- **At most one first set per object.** Two first sets would be two values chosen in the object's decree.
+- **Strays.** A first use that reached fewer than a write quorum before the freeze is a vote at `(e, 0)`. A VFindSafe that finds it adopts it, and one that does not find it chose nothing there. A key is never stuck between a holder that waits for its set and members that refuse it.
 - **Liveness.**
-  - Changes need a quorum of `K_e` up with its state, and wait for no completion.
-  - A completion needs every lifetime of `T_e` to report, be dropped, or have lost its state. A dead worker is dropped, and one that cannot store says so and is dropped. A push to either counts as taken once it is dropped, so no single worker holds the stem.
-  - An outcome comes from the decree without a question, or from one round. A round whose resolver knows the decree's value needs a read quorum and a write quorum of `S_j` up with their state, the lifetimes of `O_j` included. Every member of `S_j+1` that took every push can run one. Another resolver's round needs those quorums from `P_j`.
-  - An object stays undecided where an epoch is residual for it (rule 11), until the lifetimes of `O_j` come back with their state or the audited `void` of that epoch. First sets spread over the hierarchy make that a loss of more than one cluster. A lifetime named as not reached counts out of every later decree until it is dropped, which can make an epoch residual. Otherwise it stays undecided only where `S_j` has fewer than a write quorum up with their state, as a register that lost a majority does, or where, besides, no member of `S_j+1` that took every push is up.
+  - Changes need a quorum of `K_e` up with its state, and wait for no completion. A completion needs every lifetime of `T_e` to report, be dropped, or have lost its state. A dead worker is dropped, and one that cannot store says so and is dropped. A push to either counts as taken once it is dropped, so no single worker holds the stem.
+  - A decision comes from the transfer without a question, or from one round. A round needs a read quorum of each first set it reads and a write quorum of its own, up with their state.
+  - **Settling catches up.** Take an object whose latest settled first ballot is `(j_0, 0)`, and a change to `c + 1` after it. Its decree settles `(c + 1, 0)` for the object once a read quorum of each of `S_j0` to `S_c` reported to it and a write quorum of `S_c+1` was reached. Every lifetime of the region that is up with its state reports, and the proposer waits for those in its view, and one that comes back triggers a change (rule 11). So once a write quorum of each of those first sets is up with its state, and of `S_c+1`, the next change settles the object, an event, and no timer is involved.
+  - **Null changes are bounded.** A null change needs a comeback since the latest decree, of a lifetime of the region that the decree lacks, and every comeback known when it is proposed counts at it. Comebacks while a change is open count at that change. So there is at most one null change per comeback, and a comeback is a verdict of membership that the worker is alive again after one that it was dead. A worker that flaps causes no more changes than it causes verdicts, and none once the region it belongs to is settled.
+  - **What reaching back costs.** A change reads one batch per lifetime of the region, for every object at once, and a lifetime that holds nothing of an object sends nothing for it. A round reads one epoch per first set back to the object's latest settled first ballot. Both reach back only over epochs whose changes lost a read quorum of some first set or missed a write quorum of receivers, since the latest epoch settled for every object. That is bounded by the faults since then, not by the number of changes, and a change that finds the lifetimes back ends it.
+  - **What is kept.** Per object, a lifetime keeps its promise and one vote per epoch of the region, or the decision. Per group, a worker keeps the region's stems and decrees. Its latest settled epoch per object follows from them and placement, so it is computed, not stored; a worker that caches it keeps one epoch per object.
+  - An object waits where a first set it must read has fewer than a read quorum up with its state, as a register that lost a majority does, until those lifetimes come back or the audited action.
 
-**What the model checks, and what it leaves out.** The model checker (`outcome_model` in `noxerve-check`) explores every order of every message in small scenarios of at most three epochs, under these rules and under each earlier design, whose known executions it finds. It checks that an object has at most one first set, that every outcome a member learns or a write quorum accepts at an epoch is one, and that the key stays usable while every first set keeps a write quorum up with its state. Each bug planted in these rules is found. A dead lifetime is taken as dropped when it dies: it takes and answers nothing, so its drop changes only when pushes to it count as taken and when the completion may count it out, and the search may still put both later. These combinations are not searched:
+**What the model checks, and what it leaves out.** The model checker (`decree_model` in `noxerve-check`) explores every order of every message in small scenarios of at most three epochs, under these rules. It checks:
+- the fundamental invariant at every vote, with "safe" computed from every vote of every lower ballot and exact quorums;
+- one value per ballot;
+- every transfer vote equal to VFindSafe on the decreed read sets;
+- the settled predicate as computed equal to its definition, in every state, and every settled first ballot complete;
+- at most one first set per object;
+- that every certified change completes once nothing else is left to do, whatever is up;
+- that no null change is certified without a comeback since the decree before, also where a worker flaps;
+- that the key stays usable while every first set keeps a write quorum up with its state.
 
-- Two faults of round messages in one run. One lost answer or one message handled twice is searched, each kind in a search of its own, which together cover every run with one fault.
-- Liveness after a lost answer. The link that opens again sends the round message again (rule 13), which the model does not send.
-- A third resolution round where it would resolve the same epoch again, as a refused resolver would, and a round before the completion beside the one that a first use held there starts. One scenario runs three rounds, one before the completion and one for each of two epochs after it.
-- Faults of round messages beside a loss of state, and beside a death except where two rounds straddle the completion while a member of the first set at the epoch they resolve may die.
-- Two newcomers that fail in one run. A newcomer that dies and one that loses its state are searched apart.
-- Pushes and first uses lost or handled twice: a link that opens again sends them again, and each is handled the same way twice.
-- Three members at a first set together with two newcomers, but for planted bugs. Those scenarios are too large to search in full, and only the known executions and plants are found in them.
-- A first set of four together with a newcomer. The set of four is searched with the change to 1 dropping two of its members and taking in nobody, so its first set at 1 is two of the four; with a newcomer it outgrows the cap.
-- A worker that lost its state and is taken in again by a later change, and a retained region that ends, because the lifetimes of its out set came back or by the audited `void`.
-- Who resolves and who is told. Only members of the latest first set resolve, and a resolver's outcome reaches the members it tells in one step.
-- A lifetime declared dead that no change of its scenario drops: its pushes wait, as the rules say, but no later change is modelled to drop it.
-- Hold voter sets: the model has one register key.
-- Liveness where a first set has fewer than a write quorum up with its state. The key waits there, as a register that lost a majority does.
+Each bug planted in these rules is found. The executions that reviews found against the earlier designs run in `outcome_model`, which still finds each of them under the design it broke, and run here as scenarios that hold. These combinations are not searched:
+
+- Two faults of round messages in one run. One lost answer or one message handled twice is searched, each kind in a search of its own.
+- Liveness after a lost answer. The link that opens again sends the message again (rule 13), which the model does not send.
+- Pushes and first uses lost or handled twice. A link that opens again sends them again, and each is handled the same way twice.
+- A third round at one epoch, as a refused resolver would start. A refused resolver bids again above the promise shown, which is plain Paxos.
+- More objects than one. Batching over objects is argument A3, not searched.
+- Changes beyond the scenario's chain of at most three epochs, the audited action, and re-seeding.
+- Hold voter sets. The model has one register key.
 
 Groups that formed apart keep two chains of stems; item 26 of section 13 stays open for them.
 
