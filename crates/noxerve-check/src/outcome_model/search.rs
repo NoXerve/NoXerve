@@ -1,0 +1,229 @@
+//! The outcome model as Stateright searches it: first states, actions and
+//! properties.
+
+use super::*;
+
+impl Model for OutcomeModel {
+    type State = World;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<World> {
+        let mut members: [Member; 8] = Default::default();
+        let all = self.stems.iter().fold(0, |a, &s| a | s);
+        for (m, n) in members.iter_mut().enumerate() {
+            n.alive = all & (1 << m) != 0;
+        }
+        vec![World {
+            members,
+            clients: vec![Client::Waiting; self.clients.len()],
+            net: Vec::new(),
+            certified: 0,
+            complete: 0,
+            outs: [0; EPOCHS],
+            open: Vec::new(),
+            rounds: 0,
+            early: false,
+            faults: self.faults,
+            deaf: false,
+            firsts: Vec::new(),
+            chosen: 0,
+        }]
+    }
+
+    fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        let over = |m: u8| !w.members[m as usize].alive || w.members[m as usize].lost.is_some();
+        let next = w.certified as usize + 1;
+        if next < self.stems.len() {
+            let dropped = self.stems[next - 1] & !self.stems[next];
+            // The second design proposed a change only once the one before
+            // was complete; the current one runs them one after another.
+            let waits = self.rules == Rules::Shortcut && w.certified > 0;
+            if members(dropped).all(over) && (!waits || w.complete == w.certified) {
+                actions.push(Action::Certify);
+            }
+        }
+        if w.complete < w.certified {
+            let c = w.complete + 1;
+            let ready = members(self.stems[(c - 1) as usize])
+                .all(|m| w.members[m as usize].done >= c || (self.outcomes() && over(m)));
+            if ready {
+                actions.push(Action::Complete);
+            }
+        }
+        let all = self.stems.iter().fold(0, |a, &s| a | s);
+        for m in members(all) {
+            let n = &w.members[m as usize];
+            if !n.alive {
+                continue;
+            }
+            let e = n.epoch as usize;
+            let later = self.stems[e..=w.certified as usize]
+                .iter()
+                .fold(0, |a, &s| a | s);
+            if n.epoch < w.certified && later & bit(m) != 0 {
+                actions.push(Action::Learn(m));
+            }
+            if self.mortal & bit(m) != 0 {
+                actions.push(Action::Die(m));
+            }
+            if self.amnesiac & bit(m) != 0 && n.lost.is_none() {
+                actions.push(Action::Forget(m));
+            }
+            if self.conclusion(w, m).is_some() {
+                actions.push(Action::Conclude(m));
+            }
+            if self.to_resolve(w, m).is_some() {
+                actions.push(Action::Resolve(m));
+            }
+        }
+        for (i, &e) in self.clients.iter().enumerate() {
+            if w.clients[i] == Client::Waiting && e <= w.certified {
+                actions.push(Action::Start(i as u8));
+            }
+        }
+        for (_, e) in &w.net {
+            actions.push(Action::Deliver(*e));
+            if e.from < 10 && !w.members[e.from as usize].alive {
+                actions.push(Action::Drop(*e));
+            }
+            if w.faults > 0 && matches!(e.msg, Msg::Resolve(..) | Msg::Settle(..)) {
+                actions.extend([Action::Mute(*e), Action::Twice(*e)]);
+            }
+        }
+    }
+
+    fn next_state(&self, w: &World, action: Action) -> Option<World> {
+        let mut w = w.clone();
+        match action {
+            Action::Certify => w.certified += 1,
+            Action::Complete => {
+                let c = w.complete + 1;
+                let out = members(self.stems[(c - 1) as usize])
+                    .filter(|&m| {
+                        let n = &w.members[m as usize];
+                        (!n.alive || n.lost.is_some()) && n.done < c
+                    })
+                    .fold(0, |a, m| a | bit(m));
+                w.complete = c;
+                w.outs[c as usize] = out;
+                self.settle_all(&mut w);
+            }
+            Action::Learn(m) => {
+                let to = w.members[m as usize].epoch + 1;
+                self.learn(&mut w, m, to);
+                self.settle_held(&mut w, m);
+            }
+            Action::Die(m) | Action::Forget(m) => {
+                let lost = matches!(action, Action::Forget(_));
+                let node = &mut w.members[m as usize];
+                if lost {
+                    let epoch = node.epoch;
+                    *node = Member {
+                        alive: true,
+                        lost: Some(epoch),
+                        epoch,
+                        done: node.done,
+                        ..Member::default()
+                    };
+                } else {
+                    node.alive = false;
+                    node.held.clear();
+                    w.net.retain(|(_, e)| e.to != m);
+                }
+                w.open.retain(|r| r.by != m);
+                if self.outcomes() {
+                    for n in w.members.iter_mut() {
+                        for p in n.pushing.iter_mut() {
+                            *p &= !bit(m);
+                        }
+                    }
+                }
+                self.settle_all(&mut w);
+            }
+            Action::Start(i) => {
+                let e = self.clients[i as usize];
+                w.clients[i as usize] = Client::Running(0);
+                for m in members(self.place(e as usize)) {
+                    Self::send(&mut w, 10 + i, m, Msg::First(i, e));
+                }
+            }
+            Action::Conclude(m) => {
+                for (j, o) in self.conclusion(&w, m)? {
+                    w.members[m as usize].known[j] = Some(o);
+                }
+                self.settle_held(&mut w, m);
+            }
+            Action::Resolve(m) => {
+                let j = self.to_resolve(&w, m)?;
+                w.rounds += 1;
+                w.early |= w.complete <= j;
+                let after = self.current() && w.complete > j;
+                let ballot = if after {
+                    COMPLETION + w.rounds
+                } else {
+                    w.rounds
+                };
+                w.open.push(Round {
+                    by: m,
+                    ballot,
+                    promised: 0,
+                    known: None,
+                    best: None,
+                    value: None,
+                    settled: 0,
+                });
+                for to in members(self.place(j as usize)) {
+                    Self::send(&mut w, m, to, Msg::Resolve(j, ballot));
+                }
+            }
+            Action::Deliver(e) => {
+                w.net.retain(|(_, x)| *x != e);
+                self.deliver(&mut w, e, true);
+            }
+            Action::Drop(e) => w.net.retain(|(_, x)| *x != e),
+            Action::Mute(e) => {
+                w.faults -= 1;
+                w.deaf = true;
+                w.net.retain(|(_, x)| *x != e);
+                self.deliver(&mut w, e, false);
+            }
+            Action::Twice(e) => {
+                w.faults -= 1;
+                self.deliver(&mut w, e, true);
+            }
+        }
+        Some(w)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always(
+                "a key has at most one first set",
+                |m: &OutcomeModel, w: &World| {
+                    let mut sets = w.firsts.iter().map(|&e| m.place(e as usize)).chain(
+                        (0..EPOCHS)
+                            .filter(|&j| w.chosen & bit(j as u8) != 0)
+                            .map(|j| m.place(j)),
+                    );
+                    match sets.next() {
+                        Some(first) => sets.all(|s| s == first),
+                        None => true,
+                    }
+                },
+            ),
+            Property::always("the key stays usable", |m: &OutcomeModel, w: &World| {
+                if !m.live || w.deaf {
+                    return true;
+                }
+                let mut next = Vec::new();
+                m.actions(w, &mut next);
+                !next.is_empty() || m.usable(w)
+            }),
+            Property::sometimes("a first use completes", |_, w: &World| !w.firsts.is_empty()),
+            Property::sometimes("two rounds straddle the completion", |_, w: &World| {
+                w.open.iter().any(|r| r.ballot < COMPLETION)
+                    && w.open.iter().any(|r| r.ballot > COMPLETION)
+            }),
+        ]
+    }
+}
