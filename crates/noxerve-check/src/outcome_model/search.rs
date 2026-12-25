@@ -18,13 +18,27 @@ impl OutcomeModel {
     /// Adds the reports to `actions`, where they matter (see the module's
     /// reductions): a member reports alone where the next step may read
     /// its report (its handling of a round at the epoch it reports for or
-    /// a later one, or its upkeep), or where nothing else is left to do;
-    /// it reports just before each of its faults, in one step with it;
-    /// and where the reports that may come are all the completion waits
-    /// for, they come in one step with it.
+    /// a later one, or its upkeep), or where nothing else is left to do.
+    /// Elsewhere it reports just before each of its faults, in one step
+    /// with it, and where the reports that may come are all the
+    /// completion waits for, they come in one step with it. A report
+    /// offered alone already leads to all of these.
     fn reports(&self, w: &World, actions: &mut Vec<Action>) {
         let busy = actions.iter().any(|a| !a.is_fault());
         let all = self.stems.iter().fold(0, |a, &s| a | s);
+        let may = members(all)
+            .filter(|&m| self.may_report(w, m))
+            .fold(0, |a, m| a | bit(m));
+        let alone = members(may)
+            .filter(|&m| {
+                let before = w.members[m as usize].done;
+                let asked = w.net.iter().any(|(_, e)| {
+                    e.to == m
+                        && matches!(e.msg, Msg::Resolve(j, _) | Msg::Settle(j, ..) if j >= before)
+                });
+                asked || !busy || self.prunable(w, m)
+            })
+            .fold(0, |a, m| a | bit(m));
         if w.complete < w.certified {
             let c = w.complete + 1;
             let holding = members(self.stems[(c - 1) as usize])
@@ -33,32 +47,26 @@ impl OutcomeModel {
                     n.done < c && !(self.outcomes() && n.gone())
                 })
                 .fold(0, |a, m| a | bit(m));
-            if holding != 0 && members(holding).all(|m| self.may_report(w, m)) {
+            if holding & !may == 0 && holding & !alone != 0 {
                 let chain = members(holding).fold(Action::Complete, |then, m| {
                     Action::Reported(m, Box::new(then))
                 });
                 actions.push(chain);
             }
         }
-        for m in members(all).filter(|&m| self.may_report(w, m)) {
-            let before = w.members[m as usize].done;
-            let asked = w.net.iter().any(|(_, e)| {
-                e.to == m && matches!(e.msg, Msg::Resolve(j, _) | Msg::Settle(j, ..) if j >= before)
-            });
-            if asked || !busy || self.prunable(w, m) {
-                actions.push(Action::Report(m));
-            }
-            let own: Vec<Action> = actions
-                .iter()
-                .filter(|a| {
-                    matches!(a, Action::Die(x) | Action::Forget(x) | Action::Declare(x) | Action::Return(x) if *x == m)
-                })
-                .cloned()
-                .collect();
-            for a in own {
-                actions.insert(0, Action::Reported(m, Box::new(a)));
-            }
-        }
+        let fused: Vec<Action> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Die(x) | Action::Forget(x) | Action::Declare(x) | Action::Return(x)
+                    if may & !alone & bit(*x) != 0 =>
+                {
+                    Some(Action::Reported(*x, Box::new(a.clone())))
+                }
+                _ => None,
+            })
+            .collect();
+        actions.splice(0..0, fused);
+        actions.extend(members(alone).map(Action::Report));
     }
 
     /// The rounds of resolver `m` end with its lifetime, and leave the
