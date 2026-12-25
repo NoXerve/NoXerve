@@ -70,4 +70,43 @@ impl HoldRt {
             }
         }
     }
+
+    /// Takes in that `from` announced it holds under `token`, by
+    /// `certificate`. Only a certified announcement counts: a member that
+    /// invents an epoch stops no holder. Without a candidate to check it,
+    /// the newest one waits for it, in `unheard`.
+    pub(super) fn take_holder(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        token: Token,
+        certificate: Certificate,
+    ) {
+        let Some(candidate) = st.candidate.as_ref() else {
+            if st.unheard.as_ref().is_none_or(|u| token >= u.1) {
+                st.unheard = Some((from, token, certificate));
+            }
+            return;
+        };
+        if !candidate.certified(&certificate) {
+            return;
+        }
+        let newest = st.holder.is_none_or(|(_, t)| token >= t);
+        if newest && st.holder != Some((from, token)) {
+            st.holder = Some((from, token));
+            let _ = self.events.send(HoldEvent::Holder(from, token));
+        }
+        self.take_certificate(mesh, st, certificate);
+        // Only a worker that ranks before the holder tells it again that it
+        // is back: the holder hands the hold to that one. Those after it
+        // would tell it nothing it can act on, and there may be a whole
+        // group of them.
+        if self.ranks_before(mesh, from)
+            && let Some(c) = st.candidate_mut()
+        {
+            let out = c.holder_heard(from);
+            self.run(mesh, st, out);
+        }
+    }
 }
