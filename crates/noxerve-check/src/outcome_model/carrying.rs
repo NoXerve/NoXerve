@@ -133,6 +133,7 @@ impl OutcomeModel {
         let n = &w.members[m as usize];
         let e = n.epoch as usize;
         if !self.since_third()
+            || !self.prunes
             || n.gone()
             || self.place(e) & bit(m) != 0
             || (w.complete as usize) < e
