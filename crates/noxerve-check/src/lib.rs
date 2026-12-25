@@ -33,11 +33,13 @@
 //!   the content from several sources, while links close, sources crash and
 //!   the joining worker's program writes.
 //!
-//! - [`stem_model`] and [`outcome_model`]: Stateright models of the stem
-//!   set. The first covers a change agreed by its keepers; the second, the
-//!   outcome of an object at each epoch across changes, under the current
-//!   rules and the two designs before them that reviews found unsound. The
-//!   stem set is not built yet, so these models state its rules themselves.
+//! - [`stem_model`], [`decree_model`] and [`outcome_model`]: Stateright
+//!   models of the stem set. The first covers a change agreed by its
+//!   keepers; the second, the decree of an object across changes, as
+//!   Vertical Paxos under the current rules; the third, the earlier designs
+//!   that reviews found unsound, each with the execution that broke it.
+//!   The stem set is not built yet, so these models state its rules
+//!   themselves.
 //!
 //! [`linearizable`] checks the register and epoch counter histories the bus
 //! and the models record.
@@ -51,6 +53,7 @@
 
 pub mod bus;
 pub mod calls;
+pub mod decree_model;
 pub mod epoch_model;
 pub mod hold_model;
 pub mod linearizable;
