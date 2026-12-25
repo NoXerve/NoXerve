@@ -241,6 +241,9 @@ impl DecreeModel {
     /// {4, 5, 2} at 1, {1, 3} at 2. 3, 4 and 5 may be declared dead and
     /// come back, and 2 may die. The change to 2 reads back over epochs 0
     /// and 1, and settles the key.
+    ///
+    /// Too large to search in full: its execution runs as a replay, and
+    /// [`Self::reach_back`] stands in for it in the search.
     pub fn out_and_unreached() -> Self {
         Self {
             mortal: bit(2),

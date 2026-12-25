@@ -57,7 +57,9 @@
 //! - **Decisions.** The resolver stores its decision and tells the first
 //!   set; a client whose first use completed tells it its `used` notice.
 //! - **Upkeep.** A lifetime drops its vote at an epoch once a first ballot
-//!   above that epoch is settled ([`Action::Prune`]).
+//!   above that epoch is settled, in the step in which it computes that.
+//!   A member that answered a first use with a vote holds it still, and
+//!   answers it again once it learns the decision (rule 9).
 //! - **Clients.** Each client uses the key first at its epoch, once that
 //!   epoch is certified. A member whose epoch is later answers with it,
 //!   and the client asks again there. A client ends once a write quorum
@@ -94,7 +96,8 @@
 //!   flaps ([`DecreeModel::flaps`]);
 //! - always, if [`DecreeModel::live`] and every first set has a write
 //!   quorum up with its state: once nothing but a fault is left to do,
-//!   every client has ended;
+//!   every client that started has ended, unless the search's budget of
+//!   rounds is what keeps a member that needs one from starting it;
 //! - sometimes: a first use completes; two rounds are open at once.
 //!
 //! # Reductions
@@ -126,6 +129,13 @@
 //!   way, since a round only settles a value safe at its ballot. An
 //!   answer lost is [`Action::Mute`]. The same holds for a client's
 //!   answers, which only the client reads.
+//! - **Votes below a settled first ballot are dropped at once.** Rule 13
+//!   lets a lifetime drop them at any time after. A reader that keeps to
+//!   the rules never reads one: a transfer reads no epoch below the
+//!   latest settled first ballot, and a round stops at a settled first
+//!   ballot. So keeping a vote longer changes no step of the rules, and
+//!   dropping it at once is the case in which a reader that breaks them
+//!   misses it.
 //! - **One form per state.** Held first uses, open rounds, votes cast and
 //!   replies are kept sorted: their order means nothing. A worker that
 //!   died keeps only what is read of it: its reports, and the lifetimes
@@ -475,8 +485,6 @@ pub enum Action {
     Hear(u8),
     /// A worker reports the change it pushed for done.
     Report(u8),
-    /// A worker drops the votes that rule 13 lets it drop.
-    Prune(u8),
     /// A worker dies for good.
     Die(u8),
     /// A worker starts again without its state.
@@ -692,8 +700,18 @@ impl DecreeModel {
     fn canonical(w: &mut World) {
         for n in w.members.iter_mut() {
             if n.alive {
+                n.held
+                    .retain(|&i| matches!(w.clients[i as usize], Client::Running(..)));
                 n.held.sort_unstable();
                 n.held.dedup();
+                if !n.lost {
+                    let settled = n.settled;
+                    for (j, vote) in n.votes.iter_mut().enumerate() {
+                        if settled >> (j + 1) != 0 {
+                            *vote = None;
+                        }
+                    }
+                }
             } else {
                 *n = Member {
                     alive: false,

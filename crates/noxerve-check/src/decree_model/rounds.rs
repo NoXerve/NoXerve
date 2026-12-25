@@ -8,6 +8,15 @@ impl DecreeModel {
     /// its epoch, knows the change to that epoch complete, and is in the
     /// first set there.
     pub(super) fn may_resolve(&self, w: &World, m: u8) -> bool {
+        self.wants_round(w, m)
+            && !w.open.iter().any(|r| r.by == m)
+            && w.open.len() < self.resolvers
+            && w.rounds < self.rounds
+    }
+
+    /// Whether member `m` needs a round by rule 8: it has no decision,
+    /// holds a first use, and knows the change to its epoch complete.
+    fn wants_round(&self, w: &World, m: u8) -> bool {
         let n = &w.members[m as usize];
         let k = n.epoch;
         n.acts()
@@ -15,9 +24,18 @@ impl DecreeModel {
             && (!n.held.is_empty() || self.eager)
             && n.heard >= k
             && self.place(k as usize) & bit(m) != 0
-            && !w.open.iter().any(|r| r.by == m)
-            && w.open.len() < self.resolvers
-            && w.rounds < self.rounds
+    }
+
+    /// Whether the search's budget of rounds is spent while a member that
+    /// holds a first use, with no round open, needs one: liveness past
+    /// that point is not searched.
+    pub(super) fn out_of_rounds(&self, w: &World) -> bool {
+        w.rounds >= self.rounds
+            && members(self.all()).any(|m| {
+                self.wants_round(w, m)
+                    && !w.members[m as usize].held.is_empty()
+                    && !w.open.iter().any(|r| r.by == m)
+            })
     }
 
     /// Member `m` starts a round at its epoch, reading its own first set

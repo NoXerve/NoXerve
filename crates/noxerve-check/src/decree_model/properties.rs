@@ -191,7 +191,7 @@ impl DecreeModel {
             .map(|m| {
                 let n = &w.members[m as usize];
                 format!(
-                    "w{m}{}{}{}{}@{} heard {} carried {} done {} promise {:?} votes {:?} decision {:?} settled {:#b} transfer {:?}",
+                    "w{m}{}{}{}{}@{} heard {} carried {} done {} promise {:?} votes {:?} decision {:?} settled {:#b} transfer {:?} held {:?}",
                     if n.alive { "" } else { " dead" },
                     if n.lost { " lost" } else { "" },
                     if n.declared { " declared" } else { "" },
@@ -205,16 +205,21 @@ impl DecreeModel {
                     n.decision,
                     n.settled,
                     n.transfer,
+                    n.held,
                 )
             })
             .collect();
         format!(
-            "{} | certified {} complete {} reported {:?} unreached {:?} | cast {:?} learned {:?} broken {}",
+            "{} | certified {} complete {} reported {:?} unreached {:?} | clients {:?} | rounds {} open {:?} | in flight {} | cast {:?} learned {:?} broken {}",
             workers.join("; "),
             w.certified,
             w.complete,
             w.reported,
             w.unreached,
+            w.clients,
+            w.rounds,
+            w.open,
+            w.net.len(),
             w.cast,
             w.learned,
             w.broken,
