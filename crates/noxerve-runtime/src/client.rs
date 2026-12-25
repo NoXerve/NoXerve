@@ -427,7 +427,7 @@ impl Client {
             let frame = wire::decode(&bytes).map_err(|f| ClientError::Protocol(f.message))?;
             match frame {
                 Frame::Hello(hello) => {
-                    if hello.version != wire::VERSION {
+                    if !wire::speaks(hello.version) {
                         return Err(ClientError::Protocol(format!(
                             "the worker speaks envelope version {}, not {}",
                             hello.version,

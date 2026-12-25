@@ -161,10 +161,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-layout"
+version = "0.1.0-dev"
+
+[[package]]
 name = "noxerve-sdk"
 version = "0.1.0-dev"
 dependencies = [
  "noxerve-datatype",
+ "noxerve-layout",
  "noxerve-sdk-macros",
  "wit-bindgen",
 ]

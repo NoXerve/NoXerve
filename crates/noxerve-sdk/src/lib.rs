@@ -97,6 +97,11 @@ pub use platform::types::{Callable, Error, Payload, WorkerId};
 pub use scope::{Scope, Task, scope};
 pub use state::State;
 
+/// The files a service sees: the fixed folders of [`layout::guest`].
+pub mod layout {
+    pub use noxerve_layout::{Error, guest};
+}
+
 /// Bindings for the platform imports. The exports (`lifecycle`,
 /// `callables`) are generated in each service by [`service`], which
 /// implements them with this crate.

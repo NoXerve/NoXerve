@@ -912,3 +912,17 @@ fn the_user_world_names_no_worker() {
         "the functions that name a worker or a node"
     );
 }
+
+/// A package whose `min-level` is above the node's API level is refused
+/// when it loads.
+#[tokio::test]
+async fn a_package_above_the_nodes_level_is_refused() {
+    use noxerve_version::ApiLevel;
+    let dir = tempfile::tempdir().unwrap();
+    let newer = ApiLevel::new(ApiLevel::NEWEST.get() + 1).unwrap();
+    let mut manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
+    manifest.service.min_level = newer;
+    manifest.service.target_level = newer;
+    let r = spawn_with(dir.path(), manifest, None).await;
+    assert!(matches!(r, Err(HostError::Level(_))), "{:?}", r.err());
+}
