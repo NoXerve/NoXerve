@@ -439,10 +439,6 @@ fn peer(mesh: &Mesh, w: WorkerId) -> Peer {
     .unwrap_or(Peer::Alive(None))
 }
 
-/// Runs a watch: opens it on a replica, sends the digest again every
-/// [`RESYNC`], moves to another replica when the serving one is gone
-/// ([`Follow`]), and passes batches on to the [`Watch`], until the
-/// [`Watch`] is dropped or the worker stops.
 /// A watch's inbox among the worker's, until its task ends however it
 /// ends.
 struct Enrolled {
@@ -461,6 +457,10 @@ impl Drop for Enrolled {
     }
 }
 
+/// Runs a watch: opens it on a replica, sends the digest again every
+/// [`RESYNC`], moves to another replica when the serving one is gone
+/// ([`Follow`]), and passes batches on to the [`Watch`], until the
+/// [`Watch`] is dropped or the worker stops.
 async fn run(
     mesh: Weak<Mesh>,
     task: Task,
