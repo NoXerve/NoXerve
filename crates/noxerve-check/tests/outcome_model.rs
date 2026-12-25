@@ -24,9 +24,10 @@
 //!   and two newcomers at 1, where the earlier designs break the same
 //!   way. What that gives up: runs that need three members at 0 and two
 //!   newcomers at once. A late acceptance by a member of the set at 0
-//!   that is not in the set at 1 is one; the report's promise, which
-//!   stops it, is a plant found in `straddle`, and the push again of such
-//!   an acceptance one found in `straddle_wide`. The class `shrinking`
+//!   that is not in the set at 1 is one: with a set of two at 0, the
+//!   completion gives `void` only where both reported, so the report's
+//!   promise, which stops such an acceptance, and its push again are
+//!   plants found in `straddle_wide`. The class `shrinking`
 //!   stands for, members that count as resolved because they are old, has
 //!   no rule left to break under the current rules (no member is exempt),
 //!   and a set that loses a write quorum as the stem shrinks is searched
@@ -64,7 +65,7 @@
 //!   again what it learns later: the receiver then holds an undecided
 //!   marker and resolves, which every run covers. With two epochs, as in
 //!   most scenarios, there are no markers; `pruned`, `lazy_entry` and
-//!   `relay` have three.
+//!   `relay` have three, `relay` with first sets of one.
 //! - **What rule 13 drops.** A worker that left the first set drops what
 //!   was pushed to it, and then derives nothing from it. It keeps an
 //!   outcome it was pushed: no scenario brings a worker back into a first
@@ -75,7 +76,7 @@
 //!   a later change: it would be a newcomer, as `growth` and `relay`
 //!   search. Lifetimes that come back with their state do so in
 //!   `returning` and `one_returning`, before or after the completion that
-//!   counted them out; a region that ends because they came back, or by
+//!   counted them out (`one_returning` with one client and one round); a region that ends because they came back, or by
 //!   an audited `void`, is not searched: the region is kept for good,
 //!   and the key waits.
 //! - **Liveness** is checked only in runs where every first set keeps a
@@ -279,7 +280,21 @@ breaks! {
     a_lost_state_answering_breaks_the_second_design: amnesia_wide under Shortcut breaks ONE_SET,
     a_small_lost_state_answering_breaks_the_second_design: amnesia under Shortcut breaks ONE_SET,
     a_dropped_record_breaks_the_third_design: growth under Third breaks ONE_SET,
-    a_lifetime_back_breaks_the_third_design: returning under Third breaks ONE_SET,
+}
+
+/// Lifetimes that come back after the completion counted them out break
+/// the third design, which they answer with their records ignored. The
+/// third design drops records too, and that breaks `returning` first, in
+/// another way: so its drops are left out here, and what is found is
+/// the lifetimes that come back.
+#[test]
+#[ignore = "run by the protocol checks"]
+fn a_lifetime_back_breaks_the_third_design() {
+    let m = OutcomeModel {
+        prunes: false,
+        ..OutcomeModel::returning(Rules::Third)
+    };
+    finds("returning", m, ONE_SET);
 }
 
 /// Each bug planted in the current rules is found, by a test of its own,
@@ -304,7 +319,7 @@ planted_bugs_are_found! {
     old_members_exempt_is_found: ExemptOldMembers in shrinking breaks ONE_SET,
     void_despite_a_push_is_found: VoidDespitePush in growth_wide breaks ONE_SET,
     a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth_wide breaks ONE_SET,
-    a_report_that_promises_nothing_is_found: DonePromisesNothing in straddle breaks ONE_SET,
+    a_report_that_promises_nothing_is_found: DonePromisesNothing in straddle_wide breaks ONE_SET,
     a_lost_state_that_answers_is_found: LostStateAnswers in amnesia breaks ONE_SET,
     forgotten_regions_are_found: ForgetRegions in pruned breaks ONE_SET,
     marks_only_where_accepted_are_found: MarkOnlyAtEpoch in relay breaks ONE_SET,

@@ -16,6 +16,7 @@ impl OutcomeModel {
             rounds: 2,
             eager: false,
             faults: 0,
+            prunes: true,
             clients: vec![0, 1],
             live: true,
             rules,
@@ -199,29 +200,28 @@ impl OutcomeModel {
     /// while it still ran, and which may hold a first use it never
     /// pushed. The others are a write quorum, so a round after the
     /// completion leaves it out, and members resolve even what the
-    /// completion gives them, so that such a round runs.
+    /// completion gives them, so that such a round runs. One client uses
+    /// the key first, at 0, and one round runs: the property that
+    /// outcomes agree is what a second first use at 1 would break.
     pub fn one_returning(rules: Rules) -> Self {
         Self {
             returning: bit(1),
             eager: true,
+            clients: vec![0],
+            rounds: 1,
             ..Self::scenario(vec![0b1110, 0b1_1100], vec![3, 4, 2, 1], 3, rules)
         }
     }
 
-    /// A key relayed over three first sets of two: {1, 2} at 0, {3, 4} at
-    /// 1 and {5, 6} at 2, the stem growing at each change. A first use at
-    /// 0 completes on 1 and 2, whose pushes reach 3 and 4; 3 and 4 must
-    /// mark the epoch for 5 and 6, though they accepted nothing there,
-    /// and must push only once those pushes reached them.
+    /// A key relayed over three first sets of one: {1} at 0, {2} at 1 and
+    /// {3} at 2, the stem growing at each change. A first use at 0
+    /// completes on 1, whose push reaches 2; 2 must mark the epoch for 3,
+    /// though it accepted nothing there, and must push only once that
+    /// push reached it.
     pub fn relay(rules: Rules) -> Self {
         Self {
             clients: vec![0, 2],
-            ..Self::scenario(
-                vec![0b110, 0b1_1110, 0b111_1110],
-                vec![5, 6, 3, 4, 1, 2],
-                2,
-                rules,
-            )
+            ..Self::scenario(vec![0b10, 0b110, 0b1110], vec![3, 2, 1], 1, rules)
         }
     }
 }

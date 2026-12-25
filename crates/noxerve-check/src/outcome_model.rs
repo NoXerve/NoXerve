@@ -475,6 +475,9 @@ pub struct OutcomeModel {
     /// The budget of round messages answered into the void or handled
     /// twice.
     pub faults: u8,
+    /// Whether workers drop what rule 13 lets them drop. Off only to
+    /// tell one execution of the third design from another.
+    pub prunes: bool,
     /// The epoch of each client's first use.
     pub clients: Vec<u8>,
     /// Whether the key must stay usable once nothing is left to do.
