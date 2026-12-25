@@ -1881,7 +1881,7 @@ From these:
   - An object waits where a first set it must read has fewer than a read quorum up with its state, as a register that lost a majority does, until those lifetimes come back or the audited action.
 
 **What the model checks, and what it leaves out.** The model checker (`decree_model` in `noxerve-check`) explores every order of every message in small scenarios of at most three epochs, under these rules. It checks:
-- the fundamental invariant at every vote, with "safe" computed from every vote of every lower ballot and exact quorums;
+- the fundamental invariant at every vote, with "safe" computed from every vote of every lower ballot and exact quorums, a vote for a value already chosen counting as safe, since it brings no second value;
 - one value per ballot;
 - every transfer vote equal to VFindSafe on the decreed read sets;
 - the settled predicate as computed equal to its definition, in every state, and every settled first ballot complete;

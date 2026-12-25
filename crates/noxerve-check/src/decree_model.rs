@@ -79,7 +79,7 @@
 //! - always: every vote is for a value safe at its ballot, as Vertical
 //!   Paxos defines it: no other value is choosable at any ballot below,
 //!   with exact quorums, every vote cast so far, and each acceptor's
-//!   promise at the time of the vote;
+//!   promise at the time of the vote, or a value already chosen;
 //! - always: no two values are voted in one ballot;
 //! - always: every value a member computes for a first ballot is
 //!   VFindSafe on the replies that the decree's read sets pushed, as they

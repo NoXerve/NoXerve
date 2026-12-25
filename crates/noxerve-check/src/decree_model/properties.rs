@@ -13,7 +13,18 @@ impl DecreeModel {
     /// in stand for each other within an epoch, and the largest of them
     /// lets the most acceptors vote: the top of each earlier epoch, and
     /// just below `b` in its own.
+    ///
+    /// A vote for a value already chosen counts as safe. A decision found
+    /// in a reply is such a value (rules 7 and 8), and an acceptor that has
+    /// promised nothing above may still leave it choosable-looking in the
+    /// definition. It adds no value: once `v` is chosen, the definition
+    /// makes every other value unsafe at every higher ballot, so a vote for
+    /// a second value is still found.
     pub(super) fn safe(&self, w: &World, b: Ballot, v: Set) -> bool {
+        self.chosen(w).contains(&v) || self.safe_by_definition(w, b, v)
+    }
+
+    fn safe_by_definition(&self, w: &World, b: Ballot, v: Set) -> bool {
         (0..=b.epoch).all(|j| {
             let s = self.place(j as usize);
             let mut used: Vec<Ballot> = w
