@@ -31,6 +31,14 @@ impl Model for OutcomeModel {
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        // Faults first: the search takes the last action first, so runs
+        // without faults are searched before those with them. The order
+        // changes how soon a counterexample is found, not what is.
+        for (_, e) in &w.net {
+            if w.faults > 0 && matches!(e.msg, Msg::Resolve(..) | Msg::Settle(..)) {
+                actions.extend([Action::Mute(*e), Action::Twice(*e)]);
+            }
+        }
         let over = |m: u8| !w.members[m as usize].alive || w.members[m as usize].lost.is_some();
         let next = w.certified as usize + 1;
         if next < self.stems.len() {
@@ -86,9 +94,6 @@ impl Model for OutcomeModel {
             actions.push(Action::Deliver(*e));
             if e.from < 10 && !w.members[e.from as usize].alive {
                 dead |= bit(e.from);
-            }
-            if w.faults > 0 && matches!(e.msg, Msg::Resolve(..) | Msg::Settle(..)) {
-                actions.extend([Action::Mute(*e), Action::Twice(*e)]);
             }
         }
         actions.extend(members(dead).map(Action::Drop));
