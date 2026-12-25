@@ -8,11 +8,23 @@ impl OutcomeModel {
     /// come back yet, and a certified change dropped it.
     fn may_return(&self, w: &World, m: u8) -> bool {
         let n = &w.members[m as usize];
-        n.alive
-            && n.declared
-            && !n.later
-            && (1..=w.certified as usize)
-                .any(|c| self.stems[c - 1] & bit(m) != 0 && self.stems[c] & bit(m) == 0)
+        n.alive && n.declared && !n.later && self.dropped(w, m)
+    }
+
+    /// The pushes waiting for `m` count as taken. Under the current rules
+    /// each pusher's report names it.
+    fn give_up_pushes(&self, w: &mut World, m: u8) {
+        let names = self.current();
+        for n in w.members.iter_mut() {
+            for (p, skipped) in n.pushing.iter_mut().zip(n.skipped.iter_mut()) {
+                if *p & bit(m) != 0 {
+                    *p &= !bit(m);
+                    if names {
+                        *skipped |= bit(m);
+                    }
+                }
+            }
+        }
     }
 
     /// Adds the reports to `actions`, where they matter (see the module's
@@ -34,7 +46,7 @@ impl OutcomeModel {
                 let before = w.members[m as usize].done;
                 let asked = w.net.iter().any(|(_, e)| {
                     e.to == m
-                        && matches!(e.msg, Msg::Resolve(j, _) | Msg::Settle(j, ..) if j >= before)
+                        && matches!(e.msg, Msg::Resolve(j, ..) | Msg::Settle(j, ..) if j >= before)
                 });
                 asked || !busy || self.prunable(w, m)
             })
@@ -42,10 +54,7 @@ impl OutcomeModel {
         if w.complete < w.certified {
             let c = w.complete + 1;
             let holding = members(self.stems[(c - 1) as usize])
-                .filter(|&m| {
-                    let n = &w.members[m as usize];
-                    n.done < c && !(self.outcomes() && n.gone())
-                })
+                .filter(|&m| w.members[m as usize].done < c && !self.counts_out(w, m, c))
                 .fold(0, |a, m| a | bit(m));
             if holding & !may == 0 && holding & !alone != 0 {
                 let chain = members(holding).fold(Action::Complete, |then, m| {
@@ -95,6 +104,7 @@ impl Model for OutcomeModel {
             certified: 0,
             complete: 0,
             outs: [0; EPOCHS],
+            unreached: [0; EPOCHS],
             open: Vec::new(),
             rounds: 0,
             early: false,
@@ -159,10 +169,8 @@ impl Model for OutcomeModel {
         if w.complete < w.certified {
             let c = w.complete + 1;
             // A later lifetime with its state is waited for (rule 7).
-            let ready = members(self.stems[(c - 1) as usize]).all(|m| {
-                let n = &w.members[m as usize];
-                n.done >= c || (self.outcomes() && n.gone())
-            });
+            let ready = members(self.stems[(c - 1) as usize])
+                .all(|m| w.members[m as usize].done >= c || self.counts_out(w, m, c));
             if ready {
                 actions.push(Action::Complete);
             }
@@ -208,14 +216,24 @@ impl Model for OutcomeModel {
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
         let mut w = w.clone();
         match action {
-            Action::Certify => w.certified += 1,
+            Action::Certify => {
+                w.certified += 1;
+                // Under the current rules, a push to a lifetime declared
+                // dead counts as taken once a certified change dropped it.
+                if self.current() {
+                    let c = w.certified as usize;
+                    for m in members(self.stems[c - 1] & !self.stems[c]) {
+                        if self.unanswered(&w, m) {
+                            self.give_up_pushes(&mut w, m);
+                        }
+                    }
+                    self.settle_all(&mut w);
+                }
+            }
             Action::Complete => {
                 let c = w.complete + 1;
                 let out = members(self.stems[(c - 1) as usize])
-                    .filter(|&m| {
-                        let n = &w.members[m as usize];
-                        n.gone() && n.done < c
-                    })
+                    .filter(|&m| w.members[m as usize].done < c && self.counts_out(&w, m, c))
                     .fold(0, |a, m| a | bit(m));
                 w.complete = c;
                 w.outs[c as usize] = out;
@@ -246,22 +264,18 @@ impl Model for OutcomeModel {
                 }
                 Self::end_rounds(&mut w, m);
                 if self.outcomes() {
-                    for n in w.members.iter_mut() {
-                        for p in n.pushing.iter_mut() {
-                            *p &= !bit(m);
-                        }
-                    }
+                    self.give_up_pushes(&mut w, m);
                 }
                 self.settle_all(&mut w);
             }
             Action::Declare(m) => {
-                // Its lifetime is over for the stem, so pushes to it count
-                // as taken. It still runs, and may still hear and answer.
+                // Its lifetime is over for the stem. It still runs, and may
+                // still hear and answer. Before the current rules, pushes to
+                // it count as taken at once; under them, once a certified
+                // change dropped it.
                 w.members[m as usize].declared = true;
-                for n in w.members.iter_mut() {
-                    for p in n.pushing.iter_mut() {
-                        *p &= !bit(m);
-                    }
+                if !self.current() || self.unanswered(&w, m) {
+                    self.give_up_pushes(&mut w, m);
                 }
                 self.settle_all(&mut w);
             }
@@ -312,9 +326,11 @@ impl Model for OutcomeModel {
                 } else {
                     w.ballots
                 };
+                let decreed = self.decree_value(&w, m, j as usize);
                 w.open.push(Round {
                     by: m,
                     ballot,
+                    decreed,
                     promised: 0,
                     known: None,
                     best: None,
@@ -322,7 +338,7 @@ impl Model for OutcomeModel {
                     settled: 0,
                 });
                 for to in members(self.place(j as usize)) {
-                    Self::send(&mut w, m, to, Msg::Resolve(j, ballot));
+                    Self::send(&mut w, m, to, Msg::Resolve(j, ballot, decreed.is_some()));
                 }
             }
             Action::Deliver(e) => {

@@ -4,8 +4,8 @@
 //! rules 6 to 13).
 //!
 //! The stem set is designed and not built yet, so this model states the
-//! protocol's rules itself. It runs four sets of rules, the design as it
-//! stands and the three before it that reviews found unsound:
+//! protocol's rules itself. It runs five sets of rules, the design as it
+//! stands and the four before it that reviews found unsound:
 //!
 //! - [`Rules::Exempting`], the first design: a member that was in the
 //!   object's first set at the epoch before counts as resolved, and a
@@ -19,6 +19,11 @@
 //!   completion counted it out ignores its records, and the completion
 //!   leaves an epoch undecided only once a write quorum of its first set
 //!   is in the out set;
+//! - [`Rules::Fourth`], the fourth: a push to a lifetime that is over
+//!   counts as taken, and its receiver derives outcomes as if it took it;
+//!   and a lifetime the completion counted out answers no round after it
+//!   where enough of the first set are outside the out set, so a round
+//!   stalls once one of those dies;
 //! - [`Rules::Current`], the design as it stands.
 //!
 //! Each scenario is an execution that a review found, or the ground of a
@@ -43,16 +48,21 @@
 //!   reports done once every push was taken and the change before is
 //!   complete, at a time of the search's choice ([`Action::Report`]), and
 //!   the report promises the completion's ballot for the
-//!   outcome at the epoch before. A change is complete once every
-//!   lifetime of the set before reported, or is over. Those over without
-//!   having reported are the change's out set.
+//!   outcome at the epoch before. Under the current rules a push to a
+//!   lifetime declared dead counts as taken only once a certified change
+//!   dropped it, and the report names it as not reached. A change is
+//!   complete once every lifetime of the set before reported, or is over
+//!   (dead, without its state, or declared dead and dropped). Those over
+//!   without having reported are the change's out set.
 //! - **Outcomes.** Each member keeps, per epoch, its promise and what it
 //!   accepted; a first use is `used` under ballot 0. Once a change is
 //!   complete, a member knows the outcome at the epoch before from what
-//!   was pushed (rule 8). Otherwise it resolves the outcome: a round of
-//!   Paxos on the first set there, with at most
-//!   [`OutcomeModel::resolvers`] rounds open at once, and the resolver
-//!   tells the sets of both epochs.
+//!   was pushed (rule 8), unless a push did not reach it. Otherwise it
+//!   resolves the outcome: a round of Paxos on the first set there, with
+//!   at most [`OutcomeModel::resolvers`] rounds open at once, and the
+//!   resolver tells the sets of both epochs. A round after the completion
+//!   whose resolver took every push knows the completion's value, and
+//!   asks the out set too.
 //! - **Upkeep.** A worker that left the object's first set, once the
 //!   change that removed it is complete and it pushed what it holds on,
 //!   drops what was pushed to it, and under the third design its own
@@ -99,6 +109,13 @@
 //!   sender, receiver and change carries the record and the markers. A
 //!   receiver that took one item of a batch and not another is not a
 //!   state the protocol has.
+//! - **A dead lifetime is dropped as it dies.** Rule 7 counts a lifetime
+//!   out once a certified change dropped it, and a dead one is always
+//!   dropped by a later change, which the fixed chain of stems may not
+//!   hold. A dead lifetime takes nothing and answers nothing, so its drop
+//!   changes only when pushes to it count as taken and when the completion
+//!   may count it out. Both stay the search's choice after that, so every
+//!   run with a later drop is a run here too.
 //! - **A dead worker's messages are lost all at once** ([`Action::Drop`]).
 //!   Any of them may be delivered first, one by one, so every subset of
 //!   them is lost in some run. Losing them one at a time only adds orders
@@ -177,6 +194,8 @@ pub enum Rules {
     Shortcut,
     /// The third design.
     Third,
+    /// The fourth design.
+    Fourth,
     /// The design as it stands.
     Current,
 }
@@ -221,15 +240,30 @@ pub enum OutcomeMutant {
     /// A lifetime the completion counted out answers no round after it,
     /// also where too few of the first set are outside the out set.
     NoResidualAnswers,
-    /// The completion leaves an epoch undecided only once a write quorum
-    /// of its first set is in the out set: one lifetime more than the
-    /// current rules for a set of even size.
-    OldBoundary,
     /// A worker that left the first set drops its own record and promise.
     DropOwnRecord,
     /// A later lifetime of one the completion counted out ignores its own
     /// records.
     ReturnIgnoresRecords,
+    /// A receiver that a push counted as taken did not reach derives
+    /// outcomes by rule 8 as if it took it.
+    UnnamedReceivers,
+    /// A lifetime that a push did not reach reports the next change.
+    UnreachedReports,
+    /// A round that knows the completion's value settles what its
+    /// promises accepted below the completion's ballot instead.
+    DecreeValueIgnored,
+    /// The completion leaves an epoch undecided only once the whole first
+    /// set there is in the out set, so rule 8 may give `void` where the
+    /// reports are no read quorum. It takes the place of a plant of the
+    /// boundary before, which left an epoch undecided only once a write
+    /// quorum was in the out set, one lifetime more for a set of even
+    /// size. Under these rules that boundary breaks nothing: where it
+    /// differs, the reports are still a read quorum, so `void` is safe, and
+    /// a round that knows the completion's value hears the out set, so the
+    /// key stays usable. Its search of `returning` ends without a
+    /// counterexample.
+    LooseBoundary,
 }
 
 /// An object's outcome at an epoch.
@@ -266,10 +300,11 @@ pub enum Msg {
     /// What a worker pushes, carrying the change to an epoch: one batch
     /// per receiver (rule 6).
     Push(u8, Batch),
-    /// Phase 1 of a resolution of the outcome at an epoch, with a ballot.
-    Resolve(u8, u8),
-    /// Phase 2, with the outcome.
-    Settle(u8, u8, Outcome),
+    /// Phase 1 of a resolution of the outcome at an epoch, with a ballot,
+    /// and whether the round knows the completion's value there.
+    Resolve(u8, u8, bool),
+    /// Phase 2, with the outcome, and as above.
+    Settle(u8, u8, Outcome, bool),
 }
 
 /// A message with its sender and receiver.
@@ -313,6 +348,9 @@ struct Member {
     done: u8,
     /// Per change, the workers whose `taken` its pushes wait for.
     pushing: [Set; EPOCHS],
+    /// Per change, the workers its pushes counted as taken without an
+    /// answer, which its report names.
+    skipped: [Set; EPOCHS],
     /// Per epoch: the largest ballot promised, and what it accepted.
     promised: [u8; EPOCHS],
     accepted: [Option<(u8, Outcome)>; EPOCHS],
@@ -361,6 +399,9 @@ enum Client {
 struct Round {
     by: u8,
     ballot: u8,
+    /// The completion's value, if the resolver took every push of the
+    /// change after the epoch it resolves.
+    decreed: Option<Outcome>,
     promised: Set,
     known: Option<Outcome>,
     best: Option<(u8, Outcome)>,
@@ -382,6 +423,9 @@ pub struct World {
     complete: u8,
     /// Per change, the lifetimes its completion counted out.
     outs: [Set; EPOCHS],
+    /// Per change, the lifetimes its reports name as not reached by a push
+    /// that counted as taken: its completion names them.
+    unreached: [Set; EPOCHS],
     /// The rounds open.
     open: Vec<Round>,
     /// The rounds started, less those whose resolver died with them open,
@@ -548,6 +592,13 @@ impl OutcomeModel {
         self.rules == Rules::Current
     }
 
+    /// The fourth design or the current one: pushes wait for the change
+    /// before, the out set is decided by the lifetimes outside it, and
+    /// workers keep their own records.
+    fn since_fourth(&self) -> bool {
+        matches!(self.rules, Rules::Fourth | Rules::Current)
+    }
+
     /// The third design or the current one: reports promise, lost states
     /// are silent, rounds after the completion carry it.
     fn since_third(&self) -> bool {
@@ -572,20 +623,20 @@ impl OutcomeModel {
     /// Whether a worker pushes for a change only once it knows the change
     /// before complete.
     fn defers(&self) -> bool {
-        self.current() && self.mutant != OutcomeMutant::PushAtOnce
+        self.since_fourth() && self.mutant != OutcomeMutant::PushAtOnce
     }
 
     /// Whether a worker that left the first set drops its own record.
     fn drops_own(&self) -> bool {
         self.rules == Rules::Third
-            || (self.current() && self.mutant == OutcomeMutant::DropOwnRecord)
+            || (self.since_fourth() && self.mutant == OutcomeMutant::DropOwnRecord)
     }
 
     /// Whether a lifetime that comes back after a completion counted it
     /// out ignores its own records.
     fn return_ignores(&self) -> bool {
         self.rules == Rules::Third
-            || (self.current() && self.mutant == OutcomeMutant::ReturnIgnoresRecords)
+            || (self.since_fourth() && self.mutant == OutcomeMutant::ReturnIgnoresRecords)
     }
 
     /// Whether member `node` marks epoch `j` undecided when it does not
@@ -594,7 +645,9 @@ impl OutcomeModel {
     fn marks(&self, node: &Member, j: usize) -> bool {
         match self.rules {
             Rules::Third => true,
-            Rules::Current if self.mutant != OutcomeMutant::MarkOnlyAtEpoch => node.holds(),
+            Rules::Fourth | Rules::Current if self.mutant != OutcomeMutant::MarkOnlyAtEpoch => {
+                node.holds()
+            }
             _ => node.accepted[j].is_some(),
         }
     }
@@ -606,7 +659,9 @@ impl OutcomeModel {
     fn residual(&self, w: &World, j: usize) -> bool {
         let s = self.place(j);
         let out = w.outs[j + 1];
-        if self.current() && self.mutant != OutcomeMutant::OldBoundary {
+        if self.current() && self.mutant == OutcomeMutant::LooseBoundary {
+            s & !out == 0
+        } else if self.since_fourth() {
             (s & !out).count_ones() < write_quorum(s)
         } else {
             (s & out).count_ones() >= write_quorum(s)
@@ -783,6 +838,14 @@ impl OutcomeModel {
         if (w.complete as usize) < e + 1 || node.pruned & bit(e as u8) != 0 {
             return None;
         }
+        // Under the current rules, nor does one that a push of the change
+        // to `c` did not reach, at `c - 1` or before.
+        if self.current() && self.mutant != OutcomeMutant::UnnamedReceivers {
+            let first = (0..=e).find(|&j| node.known[j].is_none()).unwrap_or(e);
+            if (first + 1..=e + 1).any(|c| w.unreached[c] & bit(m) != 0) {
+                return None;
+            }
+        }
         let s = self.place(e);
         let few_out = !self.residual(w, e);
         let mut found = Vec::new();
@@ -819,7 +882,12 @@ impl OutcomeModel {
         let outcome = match chosen {
             Some(&(_, _, o)) => o,
             None => {
-                let empty = records.is_empty()
+                // Under the current rules the completion's value is `void`
+                // where no lifetime outside the out set pushed a record: a
+                // record that one of the out set pushed late counts for
+                // nothing (see `decree_value`).
+                let out = if self.current() { w.outs[e + 1] } else { 0 };
+                let empty = records.iter().all(|(from, _, _)| out & bit(*from) != 0)
                     || (self.mutant == OutcomeMutant::VoidDespitePush && own.is_none());
                 if !(empty && few_out) {
                     return None;
@@ -876,117 +944,25 @@ impl OutcomeModel {
                         }
                     }
                 }
-                w.members[from as usize].pushing[c as usize] &= !bit(to);
+                // Taken once no batch of the change from the sender is
+                // left in flight to it: a push again after a late settle
+                // is a batch of its own.
+                let more = w.net.iter().any(|(_, x)| {
+                    x.from == from && x.to == to && matches!(x.msg, Msg::Push(d, _) if d == c)
+                });
+                if !more {
+                    w.members[from as usize].pushing[c as usize] &= !bit(to);
+                }
                 self.settle_held(w, to);
             }
-            Msg::Resolve(j, b) => self.resolve(w, to, j, b, heard),
-            Msg::Settle(j, b, value) => self.settle(w, to, j, b, value, heard),
+            Msg::Resolve(j, b, d) => self.resolve(w, to, j, b, d, heard),
+            Msg::Settle(j, b, value, d) => self.settle(w, to, j, b, value, d, heard),
         }
-    }
-
-    /// First design: whether member `m` serves the key on its first set at
-    /// epoch `e`.
-    fn serves(&self, w: &World, m: u8, e: usize) -> bool {
-        let node = &w.members[m as usize];
-        if let Some(j) = node.pin {
-            return j as usize == e;
-        }
-        node.epoch as usize == e
-            && (e == 0 || self.place(e - 1) & bit(m) != 0 || w.complete as usize >= e)
-    }
-
-    /// Whether the key can be used. Under the first design: a write quorum
-    /// of one of its first sets serves it. Under the outcome rules: a write
-    /// quorum of the latest first set knows the key is `used` on a set of
-    /// which a write quorum is up with its state, or knows it is `void` at
-    /// every epoch before and takes a first use.
-    fn usable(&self, w: &World) -> bool {
-        let up = |m: &u8| !w.members[*m as usize].gone();
-        if !self.outcomes() {
-            return (0..=w.certified as usize).any(|e| {
-                let s = self.place(e);
-                let serving = members(s)
-                    .filter(|m| up(m) && self.serves(w, *m, e))
-                    .count();
-                (serving as u32) >= write_quorum(s)
-            });
-        }
-        let c = w.certified as usize;
-        let s = self.place(c);
-        let quorum = |n: usize, set: Set| (n as u32) >= write_quorum(set);
-        let used = (0..=c).any(|j| {
-            let knowing = members(s)
-                .filter(|m| {
-                    let n = &w.members[*m as usize];
-                    up(m)
-                        && (n.known[j] == Some(Outcome::Used)
-                            || (n.accepted[j].is_some_and(|(_, o)| o == Outcome::Used)
-                                && n.known[j] != Some(Outcome::Void)))
-                })
-                .count();
-            let set = self.place(j);
-            quorum(knowing, s) && quorum(members(set).filter(up).count(), set)
-        });
-        let void = members(s)
-            .filter(|m| {
-                let n = &w.members[*m as usize];
-                up(m) && n.epoch as usize == c && Self::void_before(n, c)
-            })
-            .count();
-        used || quorum(void, s)
-    }
-
-    /// Whether a first set of the key at some epoch has fewer than a write
-    /// quorum up with its state, counting a lifetime declared dead that
-    /// has not come back as down. A key used there is then lost with them,
-    /// as a register is that lost a majority, and one undecided there
-    /// waits: a round needs a write quorum of that set (rule 9).
-    fn lost_a_quorum(&self, w: &World) -> bool {
-        (0..=w.certified as usize).any(|j| {
-            let s = self.place(j);
-            let up = members(s)
-                .filter(|m| !w.members[*m as usize].gone())
-                .count();
-            (up as u32) < write_quorum(s)
-        })
-    }
-
-    /// A one-line description of a state, for counterexamples.
-    pub fn describe(&self, w: &World) -> String {
-        let all = self.stems.iter().fold(0, |a, &s| a | s);
-        let workers: Vec<String> = members(all)
-            .map(|m| {
-                let n = &w.members[m as usize];
-                format!(
-                    "w{m}{}{}{}{}@{} carried {} done {} promised {:?} acc {:?} known {:?} pin {:?}",
-                    if n.alive { "" } else { " dead" },
-                    if n.lost.is_some() { " lost" } else { "" },
-                    if n.declared { " declared" } else { "" },
-                    if n.later { " back" } else { "" },
-                    n.epoch,
-                    n.carried,
-                    n.done,
-                    n.promised,
-                    n.accepted,
-                    n.known,
-                    n.pin
-                )
-            })
-            .collect();
-        format!(
-            "{} | certified {} complete {} outs {:?} | firsts {:?} chosen {:#b} told {:?}",
-            workers.join("; "),
-            w.certified,
-            w.complete,
-            w.outs,
-            w.firsts,
-            w.chosen,
-            w.told
-        )
     }
 }
 
 mod carrying;
+mod properties;
 mod rounds;
 mod scenarios;
 mod search;

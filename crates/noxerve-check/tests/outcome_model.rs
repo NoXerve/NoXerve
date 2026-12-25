@@ -35,14 +35,17 @@
 //!   member is exempt),
 //!   and a set that loses a write quorum as the stem shrinks is searched
 //!   in full in `pruned` and `lazy_entry`. A set of three at 0 is searched
-//!   in full in `stray` and `one_returning`.
+//!   in full in `stray`, `one_returning` and `unreached_out`, and a set of
+//!   four in `four`.
 //! - **Faults of round messages** (an answer lost, or a message handled
 //!   twice) are searched in full in `rivals` only, one per run, each kind
 //!   in a search of its own (`late` has one too, for a plant it is found
 //!   with): `rivals` starts two rounds at most, one on each side of the
-//!   completion, and holds every run of `straddle` with one round. A third round, which a refused
-//!   resolver would start, and two faults in one run are not searched; a
-//!   resolver that is refused retries above the promise it was shown,
+//!   completion, and holds every run of `straddle` with one round. A
+//!   third round on the same epoch, which a refused resolver would start,
+//!   and two faults in one run are not searched (`unreached` runs three
+//!   rounds, one before the completion and one for each epoch after it);
+//!   a resolver that is refused retries above the promise it was shown,
 //!   which is plain Paxos. So is a round before the completion beside the
 //!   one that a first use held there starts: one runs per scenario.
 //!
@@ -79,17 +82,24 @@
 //! - **Lifetimes.** A worker that lost its state is not taken in again by
 //!   a later change: it would be a newcomer, as `growth` and `relay`
 //!   search. Lifetimes that come back with their state do so in
-//!   `returning` and `one_returning`, before or after the completion that
-//!   counted them out (`one_returning` with one client and one round); a
-//!   region that ends because they came back, or by an audited `void`, is
-//!   not searched: the region is kept for good, and the key waits.
+//!   `returning`, `one_returning` and `four`, before or after the
+//!   completion that counted them out, in `one_returning_mortal` beside a
+//!   member that dies, and in `unreached` and `unreached_out` from a first
+//!   set after the first, where a push may not reach them. A lifetime
+//!   declared dead waits for a change of its scenario to drop it, which
+//!   each of these has. A region that ends because they came back, or by
+//!   an audited `void`, is not searched: the region is kept for good, and
+//!   the key waits.
 //! - **Liveness** is checked only in runs where every first set keeps a
 //!   write quorum up with its state, counting a lifetime declared dead
 //!   and not back as down; with fewer, the key waits as a register that
 //!   lost a majority does. A death that leaves every write quorum is
-//!   checked in `growth`, a loss of state that does in `growth_lost`, and
-//!   a lifetime that stays away in `one_returning`; the two newcomers'
-//!   faults in one run are not searched.
+//!   checked in `growth`, a loss of state that does in `growth_lost`, a
+//!   lifetime that stays away in `one_returning`, and one that comes back
+//!   while another dies in `one_returning_mortal`; the two newcomers'
+//!   faults in one run are not searched. Nor is liveness after a lost
+//!   answer: the link that opens again sends the message again (rule 13),
+//!   which the model does not send.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -265,6 +275,10 @@ holds_under_the_current_rules! {
     a_lost_state_holds: amnesia,
     lifetimes_that_return_hold: returning,
     one_lifetime_that_returns_holds: one_returning,
+    one_lifetime_that_returns_beside_a_death_holds: one_returning_mortal,
+    an_unreached_receiver_holds: unreached,
+    an_unreached_resolver_beside_an_out_set_holds: unreached_out,
+    a_first_set_of_four_holds: four,
     a_relayed_key_holds: relay,
 }
 
@@ -329,8 +343,8 @@ breaks! {
     a_lost_state_answering_breaks_the_second_design: amnesia_wide under Shortcut breaks ONE_SET,
     a_small_lost_state_answering_breaks_the_second_design: amnesia under Shortcut breaks ONE_SET,
     a_dropped_record_breaks_the_third_design: growth under Third breaks ONE_SET,
-    an_unreached_receiver_breaks_the_fourth_design: unreached under Current breaks AGREE,
-    a_silent_out_set_breaks_the_fourth_design: one_returning_mortal under Current breaks USABLE,
+    an_unreached_receiver_breaks_the_fourth_design: unreached under Fourth breaks AGREE,
+    a_silent_out_set_breaks_the_fourth_design: one_returning_mortal under Fourth breaks USABLE,
 }
 
 /// Lifetimes that come back after the completion counted them out break
@@ -388,9 +402,12 @@ planted_bugs_are_found! {
     marks_only_where_accepted_are_found: MarkOnlyAtEpoch in relay breaks ONE_SET,
     pushes_before_the_completion_are_found: PushAtOnce in relay breaks ONE_SET,
     a_late_settle_not_pushed_again_is_found: SkipRepush in straddle_wide breaks ONE_SET,
-    an_out_set_that_answers_is_found: OutSetAnswers in one_returning breaks AGREE,
+    an_out_set_that_answers_is_found: OutSetAnswers in unreached_out breaks AGREE,
     an_out_set_silent_where_it_must_answer_is_found: NoResidualAnswers in returning breaks USABLE,
-    the_old_boundary_is_found: OldBoundary in returning breaks USABLE,
     a_dropped_own_record_is_found: DropOwnRecord in growth breaks ONE_SET,
     a_return_that_ignores_its_records_is_found: ReturnIgnoresRecords in returning breaks ONE_SET,
+    an_unnamed_receiver_is_found: UnnamedReceivers in unreached breaks AGREE,
+    an_unreached_lifetime_that_reports_is_found: UnreachedReports in unreached breaks AGREE,
+    a_decree_value_ignored_is_found: DecreeValueIgnored in one_returning breaks AGREE,
+    a_loose_boundary_is_found: LooseBoundary in lazy_entry breaks AGREE,
 }

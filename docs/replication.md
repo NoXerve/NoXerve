@@ -525,15 +525,15 @@ A worker that left every view before another joined is not waited for, so it kee
   - what it accepted at `e`, to the rest of the object's set at `e+1`;
   - to the members of the set at `e+1` that are new to it, an earlier `used`, or an **undecided** marker for an earlier epoch whose outcome it does not know.
 
-  Once every push was taken and the change before is complete, it reports that it is done, promising the completion's ballot. After that it refuses any round below it.
+  Once every push was taken and the change before is complete, it reports that it is done, promising the completion's ballot. After that it refuses any round below it. A push to a lifetime that is over counts as taken without an answer only once a change dropped it or its worker lost its state, and the report names that lifetime.
 
-  The change is **complete** once every lifetime of `T_e` reported, was dropped, or lost its state, and the keepers agree on the ones that did not report, `O_e`. A worker started again with its state is waited for while it is in view.
+  The change is **complete** once every lifetime of `T_e` reported, was dropped, or lost its state, and the keepers agree on the ones that did not report, `O_e`, and on the lifetimes that the reports name, `U_e`. A worker started again with its state is waited for while it is in view.
 
-  After the completion a member knows the outcome at `e` without a question in two cases:
+  Where the members of the set at `e` outside `O_e` are at least a write quorum, their reports are phase 1 of the completion's ballot, and the acceptance with the largest ballot among them gives the **decree's value**, or `void` if there is none. After the completion a member of the set at `e+1` that `U_e` does not name knows that value, and knows the outcome at `e` without a question in two cases:
   - a write quorum of the set at `e` pushed the same thing;
-  - nothing was pushed, at least a write quorum of that set are outside `O_e`, and it holds no marker.
+  - nothing was pushed by those outside `O_e`, they are at least a write quorum, and it holds no marker.
 
-  Any other object takes one round of Paxos on its set at `e`: strays, undecided objects, and first uses before the completion. A round after the completion leaves out the lifetimes in `O_e`, unless fewer than a write quorum of the set are outside it: those that come back with their state then answer from what they stored. A lifetime that lost its state takes part in no round of an epoch before its loss. A member keeps its own acceptance and promise until it knows the outcome, also after it left the set: the rounds ask it. A client that completed a first use tells its set, so a used key's outcome travels decided.
+  Any other object takes one round of Paxos on its set at `e`: strays, undecided objects, and first uses before the completion. A round after the completion whose resolver knows the decree's value asks the whole set, `O_e` included, and settles that value unless it is shown an acceptance above the completion's ballot. Any other round after the completion leaves out the lifetimes in `O_e`, unless fewer than a write quorum of the set are outside it: those that come back with their state then answer from what they stored. A lifetime that `U_e` names takes no outcome from the pushes, and reports no later change. A lifetime that lost its state takes part in no round of an epoch before its loss. A member keeps its own acceptance and promise until it knows the outcome, also after it left the set: the rounds ask it. A client that completed a first use tells its set, so a used key's outcome travels decided.
 - **What is kept.** An epoch whose `O_e` could leave fewer than a write quorum of some first set outside it is kept, its `T_e` and `O_e`, by every worker. Its region ends in one of two ways:
   - each of those lifetimes comes back with its state and pushes what it held;
   - an audited action, run by a component in kernel mode through the service manager, declares that epoch's undecided keys `void` at once.
