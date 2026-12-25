@@ -189,6 +189,7 @@ holds! {
     a_flapping_worker_holds: flapping,
     a_change_that_reads_back_holds: reach_back,
     a_push_from_an_out_set_holds: out_push,
+    an_eager_round_beside_a_growth_holds: eager_growth,
 }
 
 /// Two resolvers at once with round messages answered into the void.
@@ -238,7 +239,7 @@ plants! {
     a_reply_from_outside_the_read_sets_is_found: OtherReadSet in out_push breaks VFIND,
     a_report_of_the_epoch_before_alone_is_found: RegionNotRead in reach_back breaks SAFE,
     a_round_that_stops_where_nothing_is_settled_is_found: StopsAtUnsettled in returning breaks SAFE,
-    an_answer_before_the_decree_is_found: AnswersBeforeDecree in one_returning breaks SAFE,
+    an_answer_before_the_decree_is_found: AnswersBeforeDecree in eager_growth breaks SAFE,
     a_lost_state_that_answers_is_found: LostStateAnswers in amnesia breaks SAFE,
     a_decision_left_unsaid_is_found: DecisionUnsaid in notice breaks SAFE,
     settling_without_reached_receivers_is_found: SettledIgnoresUnreached in reach_back breaks SAFE,

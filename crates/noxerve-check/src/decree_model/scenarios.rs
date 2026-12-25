@@ -299,6 +299,28 @@ impl DecreeModel {
         }
     }
 
+    /// [`Self::growth`] with one first use, at 0, and members that run a
+    /// round where the transfer already gives them the value: {1, 2} at 0,
+    /// {3, 4, 1} at 1.
+    ///
+    /// It stands in for [`Self::one_returning`] for the plant of an answer
+    /// before the decree. That plant needs a round at an epoch whose first
+    /// ballot is settled, a read quorum of whose answers come before their
+    /// members take the decree and vote, beside a value already chosen
+    /// that the round then misses. Here the first use at 0 chooses {1, 2},
+    /// the first ballot of 1 is settled, and an eager round at 1 reads two
+    /// of {3, 4, 1}, the read quorum. `one_returning` adds a lifetime that
+    /// returns, which the plant does not read, and which grows the search
+    /// past the cap.
+    pub fn eager_growth() -> Self {
+        Self {
+            eager: true,
+            clients: vec![0],
+            rounds: 1,
+            ..Self::scenario(vec![0b110, 0b1_1110], vec![3, 4, 1, 2], 3)
+        }
+    }
+
     /// A worker that flaps beside a null change: {1, 2} at 0, {3, 4} at
     /// 1 and 2, with the stem the same at 1 and 2. Membership may declare
     /// 1 and 2 dead while they run, and each may come back and be declared
