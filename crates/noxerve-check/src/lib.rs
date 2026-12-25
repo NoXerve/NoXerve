@@ -33,6 +33,10 @@
 //!   the content from several sources, while links close, sources crash and
 //!   the joining worker's program writes.
 //!
+//! - [`stem_model`]: a Stateright model of the stem set: a change agreed by
+//!   its keepers, and first uses of a key across it. The stem set is not
+//!   built yet, so this model states its rules itself.
+//!
 //! [`linearizable`] checks the register and epoch counter histories the bus
 //! and the models record.
 //!
@@ -51,6 +55,7 @@ pub mod linearizable;
 pub mod move_model;
 pub mod reconcile_model;
 pub mod register_model;
+pub mod stem_model;
 pub mod votes_model;
 
 use noxerve_placement::WorkerId;

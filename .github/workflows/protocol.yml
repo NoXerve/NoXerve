@@ -58,7 +58,7 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
         run: |
-          all='["model", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
+          all='["model", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "stem model", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
           jobs='["growth sweep", "lost set at once", "lost set while down"]'
           if [ -z "$ONLY" ]; then
             echo "checks=$all" >> "$GITHUB_OUTPUT"
@@ -102,6 +102,11 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "1"
         run: cargo test --release --locked -p noxerve-check --test move_model -- --nocapture --test-threads 1
+      - name: Stem set model, one fault
+        if: ${{ matrix.check == 'stem model' }}
+        env:
+          NOXERVE_MODEL_FAULTS: "1"
+        run: cargo test --release --locked -p noxerve-check --test stem_model -- --nocapture --test-threads 1
       - name: How an attempt for a hold ends, two faults
         if: ${{ matrix.check == 'model' }}
         env:
