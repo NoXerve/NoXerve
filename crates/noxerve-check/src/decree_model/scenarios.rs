@@ -741,21 +741,23 @@ impl DecreeModel {
         }
     }
 
-    /// A worker that flaps beside a null change, with one worker that
-    /// returns: {1, 2} at 0, {3, 4} at 1 and 2, with the stem the same at
-    /// 1 and 2. Membership may declare 1 dead while it runs, and it may
-    /// come back and be declared dead again, twice in all.
+    /// A worker that flaps beside a null change, with one first use, at
+    /// 1, and one round: {1, 2} at 0, {3, 4} at 1 and 2, with the stem
+    /// the same at 1 and 2. Membership may declare 1 and 2 dead while
+    /// they run, and each may come back and be declared dead again, twice
+    /// in all, so the first ballot of 1 may stay unsettled.
     ///
     /// It exercises the null change of rule 11 and its bound, and finds
     /// the plant NullWithoutComeback. What bounds null changes is that each
     /// needs a comeback, since the decree before, of a lifetime of the
-    /// region that decree lacks; one worker that comes back twice shows
-    /// that its second comeback brings no second null change unless a
-    /// decree came between. A second worker that returns only adds
-    /// comebacks of the same kind.
+    /// region that decree lacks; two comebacks of one worker show that a
+    /// second comes to no second null change unless a decree came between.
+    /// Null changes read decrees and comebacks, not first uses: the first
+    /// use at 1 is there for the key to be used, and a stray at 0, which
+    /// only adds a vote to the region, is [`Self::reach_back`]'s.
     pub fn flapping() -> Self {
         Self {
-            returning: bit(1),
+            clients: vec![1],
             ..Self::flapping_deep()
         }
     }
