@@ -252,6 +252,32 @@ impl DecreeModel {
         }
     }
 
+    /// A change that reads back over an epoch left unsettled: first sets
+    /// of one, {1} at 0, {4} at 1 and {3} at 2. Membership may declare 4
+    /// dead while it runs, before 1's push reaches it, and the change to 2
+    /// drops it, so the decree of the change to 1 names it as not reached
+    /// and the first ballot of 1 is not settled. The change to 2 reads
+    /// back to 0, where 1 voted for a first use, and 1 may die.
+    pub fn reach_back() -> Self {
+        Self {
+            mortal: bit(1),
+            returning: bit(4),
+            clients: vec![0, 2],
+            ..Self::scenario(vec![0b10, 0b1_0010, 0b1010], vec![4, 3, 1], 1)
+        }
+    }
+
+    /// A push from an out set: {1, 2, 3} at 0, {2, 3, 4} at 1, and 1,
+    /// which a stray may reach, may be declared dead and pushes before the
+    /// completion counts it out.
+    pub fn out_push() -> Self {
+        Self {
+            returning: bit(1),
+            rounds: 1,
+            ..Self::scenario(vec![0b1110, 0b1_1100], vec![4, 2, 3, 1], 3)
+        }
+    }
+
     /// A worker that flaps beside a null change: {1, 2} at 0, {3, 4} at
     /// 1 and 2, with the stem the same at 1 and 2. Membership may declare
     /// 1 and 2 dead while they run, and each may come back and be declared

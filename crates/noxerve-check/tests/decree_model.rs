@@ -185,6 +185,8 @@ holds! {
     an_out_set_beside_unreached_receivers_holds: out_and_unreached,
     a_relayed_key_holds: relay,
     a_flapping_worker_holds: flapping,
+    a_change_that_reads_back_holds: reach_back,
+    a_push_from_an_out_set_holds: out_push,
 }
 
 /// Two resolvers at once with round messages answered into the void.
@@ -231,15 +233,15 @@ plants! {
     a_report_without_its_push_is_found: SkipPush in growth breaks VFIND,
     a_report_without_its_promise_is_found: NoPromise in growth breaks SAFE,
     an_unreached_receiver_that_computes_is_found: UnreachedComputes in unreached breaks VFIND,
-    a_reply_from_outside_the_read_sets_is_found: OtherReadSet in one_returning breaks VFIND,
-    a_report_of_the_epoch_before_alone_is_found: RegionNotRead in out_and_unreached breaks SAFE,
+    a_reply_from_outside_the_read_sets_is_found: OtherReadSet in out_push breaks VFIND,
+    a_report_of_the_epoch_before_alone_is_found: RegionNotRead in reach_back breaks SAFE,
     a_round_that_stops_where_nothing_is_settled_is_found: StopsAtUnsettled in returning breaks SAFE,
     an_answer_before_the_decree_is_found: AnswersBeforeDecree in one_returning breaks SAFE,
     a_lost_state_that_answers_is_found: LostStateAnswers in amnesia breaks SAFE,
     a_decision_left_unsaid_is_found: DecisionUnsaid in notice breaks SAFE,
-    settling_without_reached_receivers_is_found: SettledIgnoresUnreached in out_and_unreached breaks SAFE,
-    settling_without_the_region_is_found: SettledIgnoresRegion in out_and_unreached breaks SAFE,
-    settling_computed_without_the_region_is_found: CachedSettlingSkipsRegion in out_and_unreached breaks SETTLED,
+    settling_without_reached_receivers_is_found: SettledIgnoresUnreached in reach_back breaks SAFE,
+    settling_without_the_region_is_found: SettledIgnoresRegion in reach_back breaks SAFE,
+    settling_computed_without_the_region_is_found: CachedSettlingSkipsRegion in reach_back breaks SETTLED,
     a_null_change_without_a_comeback_is_found: NullWithoutComeback in flapping breaks NULLS,
     a_completion_that_waits_for_the_dead_is_found: WaitsForTheDead in lazy_entry breaks COMPLETES,
 }
