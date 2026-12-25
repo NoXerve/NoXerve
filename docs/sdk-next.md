@@ -420,7 +420,7 @@ let total: Sum<u64> = self.count(&query).on_all().all().await?;
 - the link to its worker closes;
 - the deadline of the call it runs for passes. The host carries that deadline.
 
-**Every call ends by its parent's remaining deadline, or by one the caller states, never later.** A caller may state a shorter bound for one call, `.within(d)`, which the `call` import takes as `shorten`. It can only end the call sooner. A call made outside any call, from `start`, has no deadline to inherit, so it must state its own. The SDK requires `.within(d)` there at compile time (`start_call_without_within`), and the host refuses such a call without one with `invalid`, naming the rule (`a_call_outside_any_call_without_a_bound_is_refused`). When a call's deadline passes, or its caller goes away, the host drops the call's task where it runs, which frees its slot (`a_running_call_is_dropped_when_its_deadline_passes`). Level 1's `peer` interface is released and keeps its own rule: a call without `within` ends by the host's deadline.
+**Every call ends by its parent's remaining deadline, or by one the caller states, never later.** A caller may state a shorter bound for one call, `.within(d)`, which the `call` import takes as `shorten`. It can only end the call sooner. A call made outside any call, from `start`, has no deadline to inherit, so it must state its own. The SDK requires `.within(d)` there at compile time (`start_call_without_within`), and the host refuses such a call without one with `invalid`, naming the rule (`a_call_outside_any_call_without_a_bound_is_refused`). When a call's deadline passes, or its caller goes away, the host cancels it where it runs, and its waits on the host end, which frees its slot (`a_running_call_is_dropped_when_its_deadline_passes`). Level 1's `peer` interface is released and keeps its own rule: a call without `within` ends by the host's deadline.
 
 **Calls that come back.** A hosted component runs one call at a time, until the asynchronous platform interface lets it run several. Two rules cover calls that come back to a worker:
 
@@ -1250,7 +1250,7 @@ When the queue is full or the budget is spent, a new call is refused at once wit
 
 **Known limits.**
 
-- NoXerve cannot stop a guest task that is running. Dropping a task's future cancels the waits it has made, but the code between two waits runs on to the next wait. Epoch interruption would trap the whole instance, so it is not used to stop one call.
+- NoXerve cannot stop a guest task that is running. When a call's deadline passes or its caller goes away, the host answers its caller at once and cancels the call. The task's waits on the host, `call.call` and `gather.next`, then end with `cancelled`, but the code between two waits runs on to the next wait, and the call keeps its slot until its task ends. Epoch interruption would trap the whole instance, so it is not used to stop one call.
 - There is no cancel frame on the wire yet. Dropping a call to another worker stops only the waiting for it; the callee runs the call to its end.
 
 ### What stays

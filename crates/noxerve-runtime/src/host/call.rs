@@ -254,11 +254,19 @@ impl<T: Send> call::HostWithStore<T> for HasSelf<WorkerState> {
                 Ok(p) => p,
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(state.prepare(function, args, shorten)?.map(|p| (p, permit)))
+            let cancelled = state.cancelled();
+            Ok(state
+                .prepare(function, args, shorten)?
+                .map(|p| (p, permit, cancelled)))
         })?;
-        let answer = match prepared {
-            Ok((call, permit)) => call.routed(route, permit).await,
+        let (call, permit, cancelled) = match prepared {
+            Ok(prepared) => prepared,
             Err(e) => return Ok(Err(e)),
+        };
+        // Once the call this task runs for is cancelled, so is this one.
+        let answer = tokio::select! {
+            answer = call.routed(route, permit) => answer,
+            () = cancelled => return Ok(Err(CallError::Cancelled)),
         };
         accessor.with(|mut s| s.get().give_answer(answer))
     }
@@ -387,7 +395,12 @@ impl<T: Send> call::HostGatherWithStore<T> for HasSelf<WorkerState> {
         accessor: &Accessor<T, Self>,
         gather: Resource<GatherRef>,
     ) -> wasmtime::Result<Option<(u32, Result<WitValue, CallError>)>> {
-        let shared = accessor.with(|mut s| s.get().table.get(&gather).map(|g| g.shared.clone()))?;
+        let (shared, cancelled) = accessor.with(|mut s| {
+            let state = s.get();
+            let shared = state.table.get(&gather).map(|g| g.shared.clone());
+            shared.map(|shared| (shared, state.cancelled()))
+        })?;
+        tokio::pin!(cancelled);
         let (tag, answer) = loop {
             let arrived = shared.arrived.notified();
             tokio::pin!(arrived);
@@ -401,7 +414,12 @@ impl<T: Send> call::HostGatherWithStore<T> for HasSelf<WorkerState> {
                     return Ok(None);
                 }
             }
-            arrived.await;
+            // Once the call this task runs for is cancelled, the gather
+            // gives no more answers.
+            tokio::select! {
+                () = arrived => {}
+                () = &mut cancelled => return Ok(None),
+            }
         };
         let answer = accessor.with(|mut s| s.get().give_answer(answer))?;
         Ok(Some((tag, answer)))

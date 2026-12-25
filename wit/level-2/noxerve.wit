@@ -63,6 +63,10 @@ interface values {
 ///   instance.
 /// - Dropping a call stops waiting for it. A call that ends by its
 ///   deadline or is dropped gives `cancelled`, never `timeout`.
+/// - When the deadline of the call this task runs for passes, or its
+///   caller stops waiting, that call is cancelled: its caller has its
+///   answer, and the waits of this task on `call` and `gather.next` end
+///   at once, so the task can end at its next wait.
 @since(version = 1.2.0)
 interface call {
     @since(version = 1.2.0)
@@ -103,7 +107,8 @@ interface call {
         /// out, and the calls are refused at once with `refused`.
         @since(version = 1.2.0)
         add-all: func(function: string, args: value, shorten: option<duration>) -> result<u32, error>;
-        /// The next answer, or `none` once every call added has answered.
+        /// The next answer, or `none` once every call added has answered,
+        /// or once the call this task runs for is cancelled.
         @since(version = 1.2.0)
         next: async func() -> option<tuple<u32, result<value, error>>>;
     }

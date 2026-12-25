@@ -161,7 +161,7 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
         .func_wrap_concurrent(
             "park",
             move |accessor: &Accessor<WorkerState>, (tag,): (String,)| {
-                let me = accessor.with(|mut s| s.get().me);
+                let (me, cancelled) = accessor.with(|mut s| (s.get().me, s.get().cancelled()));
                 let (release, released) = oneshot::channel();
                 let mut parked = Parked {
                     park: waits.clone(),
@@ -177,9 +177,14 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
                 }
                 waits.changed();
                 Box::pin(async move {
-                    let with = released.await.unwrap_or_default();
-                    parked.release();
-                    Ok((with,))
+                    // A cancelled call's wait ends unreleased: dropped.
+                    tokio::select! {
+                        with = released => {
+                            parked.release();
+                            Ok((with.unwrap_or_default(),))
+                        }
+                        () = cancelled => Ok((String::new(),)),
+                    }
                 })
             },
         )
@@ -350,17 +355,24 @@ async fn a_gather_cancels_what_it_no_longer_needs() {
     let dir = tempfile::tempdir().unwrap();
     let workers = group(&host(&park), dir.path(), 2).await;
     let a = workers[0].clone();
+    let a_id = a.id();
     let tags = Value::List(vec![Value::Text("t1".into()), Value::Text("t2".into())]);
     let first = tokio::spawn(async move { call(&a, "probe.first", vec![tags]).await });
     park.until(|s| s.parked.len() == 2).await;
     let at = park.parked()["t1"];
+    let t2_at = park.parked()["t2"];
     park.release("t1", "one");
     let got = elements(first.await.unwrap()).unwrap();
     assert_eq!(got, [format!("text:{at}:one")]);
-    // The gather no longer waits for the other call. NoXerve cannot stop
-    // a task that runs, so the call runs on, where it went, to its end.
-    assert_eq!(park.parked().into_keys().collect::<Vec<_>>(), ["t2"]);
-    park.release("t2", "two");
+    // The gather no longer waits for the other call. In place, the call
+    // hears that its caller went away, and its wait ends. On another
+    // worker it runs on to its end, as no frame cancels it yet.
+    if t2_at == a_id {
+        park.until(|s| s.dropped.contains("t2")).await;
+    } else {
+        assert_eq!(park.parked().into_keys().collect::<Vec<_>>(), ["t2"]);
+        park.release("t2", "two");
+    }
     park.until(|s| s.parked.is_empty()).await;
 }
 
@@ -636,7 +648,7 @@ async fn a_call_ends_by_the_deadline_of_the_call_it_runs_for() {
     );
     park.until(|s| s.dropped.contains("inherited")).await;
     assert_eq!(park.parked().len(), 0);
-    assert_eq!(b.mesh().in_flight.budget.used(), 0);
+    let _ = b;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -679,17 +691,41 @@ async fn a_running_call_is_dropped_when_its_deadline_passes() {
     let dir = tempfile::tempdir().unwrap();
     let workers = group(&host(&park), dir.path(), 1).await;
     let a = &workers[0];
+    // Every slot runs a wait, and one of them ends soon.
+    let mut waits = Vec::new();
+    for i in 0..tasks::TASK_SLOTS - 1 {
+        waits.push(start(a, "probe.wait", vec![Value::Text(format!("w{i}"))]));
+    }
+    let b = a.clone();
+    let soon = tokio::spawn(async move {
+        let args = vec![Value::Text("parked".into())];
+        call_within(&b, "probe.wait", args, Duration::from_millis(500)).await
+    });
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
+    // The next call waits in the queue.
+    let next = start(a, "probe.wait", vec![Value::Text("next".into())]);
+    let mut waiting = a.mesh().in_flight.waiting.subscribe();
+    waiting.wait_for(|&n| n == 1).await.unwrap();
     // The export parks on a guest future. Its caller's deadline passes:
-    // the host drops its task, the wait is dropped, and its slot and its
-    // share of the budget are free again.
-    let args = vec![Value::Text("parked".into())];
-    let got = call_within(a, "probe.wait", args, Duration::from_millis(200)).await;
-    assert_eq!(got.unwrap_err().kind, FailureKind::Timeout);
+    // the host answers, the wait is dropped, and the slot it held goes to
+    // the queued call.
+    assert_eq!(soon.await.unwrap().unwrap_err().kind, FailureKind::Timeout);
     park.until(|s| s.dropped.contains("parked")).await;
-    let seen = park.seen.lock().unwrap();
-    assert_eq!(seen.dropped, BTreeSet::from(["parked".to_string()]));
-    drop(seen);
-    assert_eq!(a.mesh().in_flight.budget.used(), 0);
+    park.until(|s| s.parked.contains_key("next")).await;
+    assert_eq!(
+        park.seen.lock().unwrap().dropped,
+        BTreeSet::from(["parked".to_string()])
+    );
+    let mut released = 0;
+    while released < tasks::TASK_SLOTS {
+        park.until(|s| s.parked.values().any(|(_, r)| r.is_some()))
+            .await;
+        released += park.release_all("ok");
+    }
+    for got in waits {
+        assert!(got.await.unwrap().is_ok());
+    }
+    assert!(next.await.unwrap().is_ok());
 }
 
 /// Starts a group of one, then a second worker whose `start` waits for

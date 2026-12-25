@@ -27,9 +27,11 @@
 //!
 //! A call in place that would come back to a function still waiting on
 //! its chain in this worker is refused with a cycle, and so is a chain of
-//! calls in place deeper than [`DEPTH`]. A running call ends when its
-//! deadline passes or its caller stops waiting. The host then drops its
-//! task, and the slot and share it held are free again.
+//! calls in place deeper than [`DEPTH`]. When a running call's deadline
+//! passes or its caller stops waiting, the host answers for it at once and
+//! cancels it ([`Cancel`]). The host cannot stop a guest task, so the
+//! task's own waits on the host end, with `cancelled`, and the task ends
+//! at its next wait. Then the slot and share it held are free again.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
@@ -38,7 +40,7 @@ use std::task::Poll;
 
 use noxerve_datatype::Value;
 use noxerve_replication::effect::{RequestId, Root};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use wasmtime::component::{Accessor, ResourceAny, TaskGroupHook, TaskGroupId};
 
 use super::calls::{CALLABLES, Exports};
@@ -111,6 +113,10 @@ pub(crate) fn chain(path: &[String], function: &str) -> Result<Vec<String>, Fail
     Ok(next)
 }
 
+/// Set once the call that a task runs for is cancelled, because its
+/// deadline passed or its caller stopped waiting.
+pub(crate) type Cancel = Arc<watch::Sender<bool>>;
+
 /// What a call runs for, which the calls it makes inherit.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Context {
@@ -124,6 +130,8 @@ pub(crate) struct Context {
     /// The functions of the chain of calls in place it ends, on this
     /// worker, itself last.
     pub(crate) path: Vec<String>,
+    /// Set when the call is cancelled.
+    pub(crate) cancel: Option<Cancel>,
 }
 
 /// A running call's context, and how many times it sent each of its
@@ -205,6 +213,23 @@ impl WorkerState {
         let attempt = *n;
         *n += 1;
         attempt
+    }
+
+    /// A future that ends once the call the component runs now is
+    /// cancelled, and never outside a call. An import that waits ends its
+    /// wait by it.
+    pub(crate) fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let cancel = self.context().cancel;
+        async move {
+            match cancel {
+                Some(cancel) => {
+                    let mut cancelled = cancel.subscribe();
+                    drop(cancel);
+                    let _ = cancelled.wait_for(|&c| c).await.is_ok();
+                }
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// Gives the call that `group` started the context it runs for.
@@ -485,10 +510,10 @@ enum Ran {
 }
 
 /// A piece of work as a task of the serving loop. A call or invocation
-/// runs until it ends, its caller stops waiting or its deadline passes,
-/// whichever comes first; in the last two cases its task is dropped,
-/// which stops the component's call. Its share of the budget is given
-/// back when it ends.
+/// is answered when it ends, or when its deadline passes first. If its
+/// deadline passes or its caller stops waiting before it ends, it is
+/// cancelled, and the task waits for the component's task to end. Its
+/// slot and its share of the budget are given back then.
 fn task<'a>(
     exports: Exports<'a>,
     acc: &'a Accessor<WorkerState>,
@@ -510,19 +535,18 @@ fn task<'a>(
                     } => Some((std::mem::replace(reply, inner), *deadline)),
                     Job::Count(..) | Job::Closed(_) => None,
                 };
+                let cancel: Cancel = Arc::new(watch::channel(false).0);
+                let run = exports.work_in(acc, Work::Job(job), Some(cancel.clone()));
+                tokio::pin!(run);
                 match waiting {
-                    None => exports.work(acc, Work::Job(job)).await,
+                    None => run.await,
                     Some((mut reply, deadline)) => {
                         let mut answered = answered;
-                        let ran = {
-                            let run = exports.work(acc, Work::Job(job));
-                            tokio::pin!(run);
-                            tokio::select! {
-                                biased;
-                                outcome = &mut run => Ran::Done(outcome),
-                                () = reply.closed() => Ran::Gone,
-                                () = driver.until(deadline) => Ran::Late,
-                            }
+                        let ran = tokio::select! {
+                            biased;
+                            outcome = &mut run => Ran::Done(outcome),
+                            () = reply.closed() => Ran::Gone,
+                            () = driver.until(deadline) => Ran::Late,
                         };
                         match ran {
                             Ran::Done(outcome) => {
@@ -531,13 +555,18 @@ fn task<'a>(
                                 }
                                 outcome
                             }
-                            Ran::Gone => Ok(()),
-                            Ran::Late => {
-                                let _ = reply.send(Err(Failure::new(
-                                    FailureKind::Timeout,
-                                    "the deadline passed while the call ran",
-                                )));
-                                Ok(())
+                            Ran::Gone | Ran::Late => {
+                                if matches!(ran, Ran::Late) {
+                                    let _ = reply.send(Err(Failure::new(
+                                        FailureKind::Timeout,
+                                        "the deadline passed while the call ran",
+                                    )));
+                                }
+                                drop(reply);
+                                // The component's task runs on to its next
+                                // wait on the host, which now ends.
+                                cancel.send_replace(true);
+                                run.await
                             }
                         }
                     }
@@ -669,10 +698,9 @@ impl Hosted {
     pub async fn start(&mut self) -> Result<Result<(), CallError>, HostError> {
         let (pedigree, root) = self.mesh.begin(None, START, &[]);
         let context = Context {
-            caller: None,
             pedigree: Some(pedigree),
-            deadline: None,
             path: vec![START.to_string()],
+            ..Context::default()
         };
         let faults = Mutex::new(Vec::new());
         let collect = |e: HostError| faults.lock().expect("faults lock").push(e);
@@ -876,6 +904,17 @@ impl Exports<'_> {
         acc: &Accessor<WorkerState>,
         work: Work,
     ) -> Result<(), HostError> {
+        self.work_in(acc, work, None).await
+    }
+
+    /// Does one piece of work, as [`work`](Self::work) does, as a call
+    /// that `cancel` cancels.
+    async fn work_in(
+        self,
+        acc: &Accessor<WorkerState>,
+        work: Work,
+        cancel: Option<Cancel>,
+    ) -> Result<(), HostError> {
         let job = match work {
             Work::Hold(news) => return self.tell(acc, news).await,
             Work::Job(job) => job,
@@ -910,6 +949,7 @@ impl Exports<'_> {
                     pedigree,
                     deadline: Some(deadline),
                     path,
+                    cancel,
                 };
                 let called = self
                     .call(acc, &function, args, handles, sessions, context)
@@ -933,6 +973,7 @@ impl Exports<'_> {
                     pedigree: Some(pedigree),
                     deadline: Some(deadline),
                     path: Vec::new(),
+                    cancel,
                 };
                 let answer = match self.invoke(acc, local_id, &args, handles, context).await {
                     Ok(Ok(r)) => Ok((r.value, r.callables)),

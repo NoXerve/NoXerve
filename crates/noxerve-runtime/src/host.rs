@@ -38,7 +38,7 @@ use crate::mesh::Mesh;
 use crate::serve::Job;
 use crate::spaces::wasi::SpacesCtx;
 use crate::spaces::{Mode, Spaces, local::Local};
-use crate::wire::{Failure, FailureKind, Local};
+use crate::wire::{Failure, FailureKind};
 
 pub use crate::callables::CallableRef;
 
@@ -83,11 +83,6 @@ mod bindings {
     pub mod platform {
         pub use super::noxerve::platform0_1_0::*;
         pub use super::noxerve::platform1_2_0::*;
-    }
-
-    /// The exports, which are level 1's at every level.
-    pub mod exported {
-        pub use super::exports::noxerve::platform0_1_0::*;
     }
 }
 
@@ -200,8 +195,8 @@ impl HostError {
 impl From<Failure> for CallError {
     fn from(f: Failure) -> Self {
         match f.local {
-            Some(Local::Refused(why)) => return CallError::Refused(why),
-            Some(Local::Cycle(path)) => return CallError::Cycle(path),
+            Some(crate::wire::Local::Refused(why)) => return CallError::Refused(why),
+            Some(crate::wire::Local::Cycle(path)) => return CallError::Cycle(path),
             None => {}
         }
         match f.kind {
