@@ -58,7 +58,7 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
         run: |
-          all='["model", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "stem model", "decree model 1", "decree model 2", "decree model 3", "decree model 4", "decree model 5", "decree rivals", "decree plants", "outcome breaks", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
+          all='["model", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set downs", "lost set", "growth", "reconcile model", "stem model", "decree model 1", "decree model 2", "decree model 3", "decree model 4", "decree model 5", "decree model deep", "decree rivals", "decree plants", "outcome breaks", "joins", "calls", "planted bugs", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
           jobs='["growth sweep", "lost set at once", "lost set while down"]'
           if [ -z "$ONLY" ]; then
             echo "checks=$all" >> "$GITHUB_OUTPUT"
@@ -80,7 +80,10 @@ jobs:
     if: ${{ !inputs.repeat && needs.pick.outputs.checks != '[]' }}
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The deep decree check is a bounded search of worlds too large to
+    # finish: it fails on a counterexample, and gates nothing.
+    continue-on-error: ${{ matrix.check == 'decree model deep' }}
+    timeout-minutes: ${{ matrix.check == 'decree model deep' && 200 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -118,11 +121,18 @@ jobs:
             "decree model 1") tests="a_shrinking_set_holds a_lazy_entry_holds a_stray_holds a_growth_holds a_change_that_reads_back_holds" ;;
             "decree model 2") tests="a_growth_with_a_lost_state_holds a_wide_growth_holds a_round_beside_a_completion_holds a_wide_round_beside_a_completion_holds a_relayed_key_holds" ;;
             "decree model 3") tests="a_late_vote_holds pruned_stems_hold a_lost_state_holds a_wide_lost_state_holds an_unreached_receiver_holds" ;;
-            "decree model 4") tests="lifetimes_that_return_hold one_lifetime_that_returns_holds one_lifetime_that_returns_beside_a_death_holds an_unreached_resolver_beside_an_out_set_holds a_first_set_of_four_holds" ;;
+            "decree model 4") tests="lifetimes_that_return_hold one_lifetime_that_returns_holds one_lifetime_that_returns_beside_a_death_holds a_first_set_of_four_holds" ;;
             "decree model 5") tests="a_flapping_worker_holds a_push_from_an_out_set_holds an_eager_round_beside_a_growth_holds a_used_notice_holds" ;;
           esac
           cargo test --release --locked -p noxerve-check --test decree_model -- \
             --exact $tests --include-ignored --nocapture --test-threads 1
+      - name: An object's decree across stem changes, the larger worlds, a bounded search of 800 million states each
+        if: ${{ matrix.check == 'decree model deep' }}
+        timeout-minutes: 190
+        env:
+          NOXERVE_MODEL_FAULTS: "1"
+          NOXERVE_MODEL_STATES: "800000000"
+        run: cargo test --release --locked -p noxerve-check --test decree_model -- _bounded --include-ignored --nocapture --test-threads 1
       - name: An object's decree across stem changes, two concurrent rounds with one fault
         if: ${{ matrix.check == 'decree rivals' }}
         timeout-minutes: 50

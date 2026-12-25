@@ -1890,10 +1890,11 @@ From these:
 - that no null change is certified without a comeback since the decree before, also where a worker flaps;
 - that the key stays usable while every first set keeps a write quorum up with its state: every client that started ends, told the decision by the members it asked if their votes did not agree.
 
-Each bug planted in these rules is found. The executions that reviews found against the earlier designs run in `outcome_model`, which still finds each of them under the design it broke. Here they run as replays, step by step, that end with one first set and the key usable. These combinations are not searched:
+The scenarios that gate are small worlds that the search finishes: one client, or no round, where that is enough, and each says in its doc what it covers and why a larger world adds nothing to that. The larger worlds, as the reviews wrote them, run in a deep check that searches each as far as 800 million states, at depths of about 40 to 70 steps. It fails on any counterexample, but it proves nothing past that bound, and it gates nothing. Each bug planted in these rules is found, in a world that finishes. The executions that reviews found against the earlier designs run in `outcome_model`, which still finds each of them under the design it broke. Here they run as replays, step by step, that end with one first set and the key usable. These combinations are not searched:
 
 - Two faults of round messages in one run. One lost answer or one message handled twice is searched, each kind in a search of its own.
 - Liveness after a lost answer. The link that opens again sends the message again (rule 13), which the model does not send.
+- An unreached receiver beside an out set, in one finished search. No smaller form finishes. Its parts are searched apart, and the deep check and a replay run them together.
 - Pushes and first uses lost or handled twice. A link that opens again sends them again, and each is handled the same way twice.
 - A third round at one epoch, as a refused resolver would start, and liveness once a scenario's rounds are spent. A refused resolver bids again above the promise shown, which is plain Paxos.
 - More objects than one. Batching over objects is argument A3, not searched.

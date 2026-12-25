@@ -11,6 +11,14 @@
 //! not finish by then, naming the states it searched. They take minutes
 //! and gigabytes, so only the protocol checks run them.
 //!
+//! The worlds that gate are small: each scenario's doc says what it
+//! covers and why a larger world adds nothing to that. The larger worlds,
+//! `*_deep`, as the reviews wrote them, run in a deep check that searches
+//! each only as far as the cap, 800 million states in the protocol
+//! checks, at depths of about 40 to 70 steps. That search fails on any
+//! counterexample, but it proves nothing about the states past the cap,
+//! so it gates nothing.
+//!
 //! # What is not searched
 //!
 //! - **The freeze has no plant.** A worker promises the next first ballot
@@ -111,6 +119,38 @@ fn holds(what: &str, m: DecreeModel, also: &[&'static str]) {
     }
 }
 
+/// Searches `m` as far as the cap, and fails only on a counterexample:
+/// a bounded search of a world too large to finish, which proves nothing
+/// about the states past the cap. Run by the deep protocol check.
+fn bounded(what: &str, m: DecreeModel) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .target_state_count(cap())
+        .spawn_dfs()
+        .join();
+    let reach = if c.state_count() < cap() {
+        "finished"
+    } else {
+        "bounded"
+    };
+    eprintln!(
+        "decree model deep, {what}: {reach} at {} states ({} unique), depth {}, {:.1?}",
+        c.state_count(),
+        c.unique_state_count(),
+        c.max_depth(),
+        start.elapsed()
+    );
+    for name in ALWAYS {
+        if let Some(path) = c.discovery(name) {
+            panic!("{what}: {name}: counterexample\n{}", trace(&m, path));
+        }
+    }
+}
+
 /// The fault budget of the concurrent rounds: `NOXERVE_MODEL_FAULTS`, 1
 /// if unset, and at most 1, so that a run has one kind of fault.
 fn one_fault() -> u8 {
@@ -181,7 +221,6 @@ holds! {
     one_lifetime_that_returns_holds: one_returning,
     one_lifetime_that_returns_beside_a_death_holds: one_returning_mortal,
     an_unreached_receiver_holds: unreached,
-    an_unreached_resolver_beside_an_out_set_holds: unreached_out,
     a_first_set_of_four_holds: four,
     a_used_notice_holds: notice,
     a_relayed_key_holds: relay,
@@ -189,6 +228,63 @@ holds! {
     a_change_that_reads_back_holds: reach_back,
     a_push_from_an_out_set_holds: out_push,
     an_eager_round_beside_a_growth_holds: eager_growth,
+}
+
+/// The larger worlds, each searched as far as the cap and failing only on
+/// a counterexample. Run by the deep protocol check, which gates nothing:
+/// a bounded search proves nothing about the states past the cap.
+macro_rules! deep {
+    ($($test:ident: $scenario:ident),* $(,)?) => {$(
+        #[test]
+        #[ignore = "run by the deep protocol check"]
+        fn $test() {
+            bounded(stringify!($scenario), DecreeModel::$scenario());
+        }
+    )*};
+}
+
+deep! {
+    a_shrinking_set_is_bounded: shrinking_deep,
+    a_lazy_entry_is_bounded: lazy_entry_deep,
+    a_stray_is_bounded: stray_deep,
+    a_growth_is_bounded: growth_deep,
+    a_growth_with_a_lost_state_is_bounded: growth_lost_deep,
+    a_wide_growth_is_bounded: growth_wide_deep,
+    a_round_beside_a_completion_is_bounded: straddle_deep,
+    a_wide_round_beside_a_completion_is_bounded: straddle_wide_deep,
+    a_late_vote_is_bounded: late_deep,
+    pruned_stems_are_bounded: pruned_deep,
+    a_lost_state_is_bounded: amnesia_deep,
+    a_wide_lost_state_is_bounded: amnesia_wide_deep,
+    lifetimes_that_return_are_bounded: returning_deep,
+    one_lifetime_that_returns_is_bounded: one_returning_deep,
+    one_lifetime_that_returns_beside_a_death_is_bounded: one_returning_mortal_deep,
+    an_unreached_resolver_beside_an_out_set_is_bounded: unreached_out_deep,
+    a_first_set_of_four_is_bounded: four_deep,
+    a_used_notice_is_bounded: notice_deep,
+    an_out_set_beside_unreached_receivers_is_bounded: out_and_unreached,
+    a_flapping_worker_is_bounded: flapping_deep,
+    a_push_from_an_out_set_is_bounded: out_push_deep,
+}
+
+/// The rivals' larger world, with answers lost.
+#[test]
+#[ignore = "run by the deep protocol check"]
+fn two_rounds_with_answers_lost_are_bounded() {
+    bounded(
+        "rivals_deep, answers lost",
+        DecreeModel::rivals_deep(one_fault(), Faults::Lost),
+    );
+}
+
+/// The rivals' larger world, with messages handled twice.
+#[test]
+#[ignore = "run by the deep protocol check"]
+fn two_rounds_with_messages_twice_are_bounded() {
+    bounded(
+        "rivals_deep, messages twice",
+        DecreeModel::rivals_deep(one_fault(), Faults::Twice),
+    );
 }
 
 /// Two resolvers at once with round messages answered into the void.
