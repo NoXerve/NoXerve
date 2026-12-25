@@ -1916,6 +1916,7 @@ From these:
 - Two newcomers that fail in one run. A newcomer that dies and one that loses its state are searched apart.
 - Pushes and first uses lost or handled twice: a link that opens again sends them again, and each is handled the same way twice.
 - Three members at a first set together with two newcomers, but for planted bugs. Those scenarios are too large to search in full, and only the known executions and plants are found in them.
+- A first set of four together with a newcomer. The set of four is searched with the change to 1 dropping two of its members and taking in nobody, so its first set at 1 is two of the four; with a newcomer it outgrows the cap.
 - A worker that lost its state and is taken in again by a later change, and a retained region that ends, because the lifetimes of its out set came back or by the audited `void`.
 - Who resolves and who is told. Only members of the latest first set resolve, and a resolver's outcome reaches the members it tells in one step.
 - A lifetime declared dead that no change of its scenario drops: its pushes wait, as the rules say, but no later change is modelled to drop it.
