@@ -19,7 +19,13 @@ disallowed-methods = [
     { path = "std::thread::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::block" },
     { path = "tokio::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::run for its result" },
     { path = "tokio::runtime::Handle::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::run for its result" },
+    { path = "tokio::runtime::Runtime::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::run for its result" },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "run it on the driver's executor: Driver::block" },
+    { path = "tokio::task::spawn_local", reason = "run it on the driver's executor: Driver::spawn" },
     { path = "tokio::task::spawn_blocking", reason = "run it on the driver's executor: Driver::block" },
+    { path = "tokio::runtime::Runtime::spawn_blocking", reason = "run it on the driver's executor: Driver::block" },
+    { path = "tokio::task::JoinSet::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::run for its result" },
+    { path = "tokio::task::LocalSet::spawn_local", reason = "run it on the driver's executor: Driver::spawn" },
 ]
 disallowed-types = [
     { path = "std::time::Instant", reason = "count ticks or messages; the driver owns the clock" },

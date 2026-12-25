@@ -291,17 +291,23 @@ impl Watch {
         let view = Arc::new(Mutex::new(view));
         let serving = Arc::new(Mutex::new(None));
         let (out, batches) = mpsc::unbounded_channel();
-        mesh.driver.spawn(run(
-            Arc::downgrade(mesh),
-            Task {
-                id,
-                name: name.to_string(),
-                view: view.clone(),
-                serving: serving.clone(),
-            },
-            inbox,
-            out,
-        ));
+        let enrolled = Enrolled {
+            mesh: Arc::downgrade(mesh),
+            id,
+        };
+        let task = Task {
+            id,
+            name: name.to_string(),
+            view: view.clone(),
+            serving: serving.clone(),
+        };
+        let weak = Arc::downgrade(mesh);
+        mesh.driver.spawn(async move {
+            // Its inbox goes however the task ends, also if it is dropped
+            // before it runs, as by an executor that stops.
+            let _enrolled = enrolled;
+            run(weak, task, inbox, out).await;
+        });
         Watch {
             batches,
             view,
@@ -431,6 +437,24 @@ fn peer(mesh: &Mesh, w: WorkerId) -> Peer {
         _ => Peer::Alive(m.heartbeat_of(w)),
     })
     .unwrap_or(Peer::Alive(None))
+}
+
+/// A watch's inbox among the worker's, until its task ends however it
+/// ends.
+struct Enrolled {
+    mesh: Weak<Mesh>,
+    id: u64,
+}
+
+impl Drop for Enrolled {
+    fn drop(&mut self) {
+        if let Some(m) = self.mesh.upgrade() {
+            let gone = (m.state.watches.inboxes.lock())
+                .expect("inboxes lock")
+                .remove(&self.id);
+            drop(gone);
+        }
+    }
 }
 
 /// Runs a watch: opens it on a replica, sends the digest again every

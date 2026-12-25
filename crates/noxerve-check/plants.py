@@ -57,6 +57,7 @@ from plants_paths import (
     on,
     on_runtime,
 )
+import plants_ends
 import plants_register
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
@@ -802,6 +803,9 @@ IN_RUNTIME = {
 PLANTS |= plants_register.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
+PLANTS |= plants_ends.PLANTS
+CHECKS |= plants_ends.CHECKS
+TESTS |= plants_ends.TESTS
 
 SEEDED = [
     "ignores-claims",
