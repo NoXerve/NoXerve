@@ -1,14 +1,36 @@
 # Concepts
 
+Terms, boundaries, versions and owners are defined in [model.md](model.md).
+
 This is the glossary. Every concept NoXerve uses is a defined mathematical object, or is built from defined ones, with its laws; a term that cannot be defined this way is not used. Each object has exactly one term, and each term below has one meaning, which the other documents use only in that meaning. Each entry says it in one plain sentence and links to its formal definition in the [ontology](foundations.md#ontology), or to the document that owns it. The entries follow the ontology's order.
 
 ## What NoXerve is
 
 **Protocol.** What workers and clients say to each other, specified in [protocol.md](protocol.md), with the platform interfaces in [WIT](../wit/noxerve.wit) and test vectors in `spec/vectors/`; anything that follows it can take part, in any language.
 
-**Runtime library.** The Rust library that implements the protocol, the `noxerve-runtime` crate, which a program embeds to become a worker of a service or a client of one; NoXerve ships no daemon, no command and no process of its own ([architecture.md](architecture.md#the-runtime-library)).
+**NoXerve.** The protocol and the WebAssembly library that implements it, never the host. Each service links the library like a shared library, and it is never a process: every worker runs its own copy, and nothing of NoXerve runs per node or on its own. It holds the protocol's logic (membership, holds, replication, placement, routing) and what services once carried themselves (calls, retries, deadlines, encoding, state caching); a node compiles it once and keeps the compiled code as a file, and it updates through signed packages. Today its logic is the Rust code of `noxerve-runtime` and the crates it builds on ([model.md](model.md#one-meaning-per-word), [roadmap.md](roadmap.md#the-move-to-the-webassembly-library)).
 
-**Program.** The code an operating-system process runs; every program that runs belongs to a service built on NoXerve and embeds the runtime library: a service manager's daemon, a shell, or any program that is itself a worker.
+**Host.** The thin part of machine code inside a process: wasmtime, plus the network (QUIC and TLS), files, the clock and secret keys, which it gives NoXerve as capabilities; it holds no policy and is exactly what implements the `noxerve:host` world (crate `noxerve-host`, planned) ([model.md](model.md#one-meaning-per-word)).
+
+**Virtual machine.** wasmtime, inside the host: it compiles NoXerve and every service to machine code, caches the result as a file, and runs each worker in a WebAssembly VM instance of its own ([architecture.md](architecture.md#noxerve-and-the-host)).
+
+**Store.** The virtual machine's container for one worker's WebAssembly VM instance, with its own memory and limits; workers share nothing but files, the compiled code in the code cache among them ([decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library), rule S2).
+
+**Host interface.** The WIT imports that NoXerve takes from the host, through which every capability reaches it, batched so that one crossing carries many events or actions ([platform.md](platform.md#what-crosses-the-host-interface)).
+
+**Trust domain.** The services whose workers a program runs in one operating-system process. Grouping is NoxSystem's policy, never a package's: by default one process per service, many of its workers on many threads, and NoxSystem may choose otherwise; NoXerve works the same under each grouping ([security.md](security.md#process-groupings-the-programs-policy)).
+
+**Program.** A process that embeds NoXerve, the WebAssembly VM and the host; NoxSystem's node program is one, and any app can be another ([model.md](model.md#one-meaning-per-word)).
+
+**WebAssembly-or-host rule.** Everything is WebAssembly unless it cannot be (H1), it calls the operating system (H2), it is the root of trust (H3), or a CI benchmark shows a measured need for a hardware primitive (H4); everything inside WebAssembly is deterministic (D1), untrusted input is parsed only inside it (S1), components share nothing (S2), NoXerve's state lives in one place (M1), what changes often lives in WebAssembly (U1), and crossings between NoXerve and the host are batched (C1) (rule W1 and the rest in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)).
+
+**API level.** A version of the platform's WIT package: level L is `noxerve:platform@1.L.0`, and each item carries the level it came in; a service declares `[platform] min`, the oldest level it runs at, and `target`, the level it was built and tested for (planned; today's WIT is `noxerve:platform@0.1.0`) ([roadmap.md](roadmap.md#versions-and-levels)).
+
+**Group level** (planned). The one API level a service's group runs at, between its `min` and `target`, held in the group's serving record and raised by a fenced write once every node that hosts the group serves it, so that every worker gives the same answer at one epoch ([roadmap.md](roadmap.md#versions-and-levels)).
+
+**Live swap** (planned). Replacing the NoXerve linked into a running worker with a new release, its state carried across ([updates.md](updates.md)).
+
+**Rolling restart of workers** (planned). How a NoXerve release reaches a group: its workers restart one after another on the new release, from their durable state and their peers, with nothing carried across, by the same cutover as a service update ([updates.md](updates.md)).
 
 ## What the properties mean
 
@@ -25,13 +47,13 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Zero center.** No worker, process or address is special: there is no master, coordinator, registry, leader or name service. Any worker can start a group and any worker can admit others. A worker joins through the addresses it is given, so it is given several. **Enforced by:** the protocol, which has no role for a single process and lets a newcomer join through any worker ([protocol.md, section 9.7](protocol.md#97-admission-and-joining)), and the quorum laws of [R4](foundations.md#r4-quorum-system).
 
-**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: Lamport counters, epochs and incarnations. A process's clock only paces its own loop and is never compared with another process's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, a hold's authority is its epoch, held until a newer epoch supersedes it, and a worker's starts are told apart by its incarnation, not by a clock. Membership counts rounds of each worker's own loop and fresh heartbeats of the others, and the fan-out relay, the blob store and watches count ticks, answers and heartbeats. Blob collection still waits a grace period counted in ticks; moving it to counters is under way ([roadmap](roadmap.md)). **Enforced by:** the [time lint](decisions.md#the-time-lint) and the determinism law of state machines. **Not yet enforced:** in the rest of the runtime library, where timers still bound some waits (see the [hardening list](security.md#hardening-list)).
+**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: Lamport counters, epochs and incarnations. A process's clock only paces its own loop and is never compared with another process's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, a hold's authority is its epoch, held until a newer epoch supersedes it, and a worker's starts are told apart by its incarnation, not by a clock. Membership counts rounds of each worker's own loop and fresh heartbeats of the others, and the fan-out relay, the blob store and watches count ticks, answers and heartbeats. Blob collection still waits a grace period counted in ticks; moving it to counters is under way ([roadmap](roadmap.md)). **Enforced by:** the [time lint](decisions.md#the-time-lint) and the determinism law of state machines. **Not yet enforced:** in the rest of today's Rust code (`noxerve-runtime`), where timers still bound some waits (see the [hardening list](security.md#hardening-list)).
 
 **No planned downtime.** Installing, updating, restarting and scaling a service never stop it from serving. Unplanned failures are survived up to the limits in [updates.md](updates.md#the-goal): coordination-free state needs one live worker, quorum state a majority. **Not yet enforced:** majority cutover, and its test on the simulator, are planned (see the [hardening list](security.md#hardening-list)).
 
 ## Processes and cost
 
-**Process.** One operating-system process that speaks the protocol, either a worker or a client ([definition](foundations.md#1-processes-and-cost)).
+**Process.** One participant that speaks the protocol, either a worker or a client, with its own state and steps; a process in the sense of the ontology, not an operating-system process, since the workers on a node are sandboxed components in one host ([definition](foundations.md#1-processes-and-cost)).
 
 **Cost.** What sending a message from one process to another costs, the same in both directions, and zero exactly between processes on the same machine; correctness reads it only from an agreed snapshot, so it can decide speed but never safety ([definition](foundations.md#1-processes-and-cost)).
 
@@ -43,41 +65,35 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Root cluster.** The cluster of every process one operator runs ([definition](foundations.md#2-the-hierarchy-clusters-and-nodes)).
 
-**Node.** The cluster of the processes on one machine, the cluster of height 0, such as a computer, a virtual machine or a container; a node is never a NoXerve process, and no node is special ([definition](foundations.md#2-the-hierarchy-clusters-and-nodes)).
+**Node.** One machine, with one operating system and one shared file tree; in the ontology, the cluster of the processes on that machine, of height 0. Nothing of NoXerve runs per node, and no node is special ([model.md](model.md#one-meaning-per-word), [definition](foundations.md#2-the-hierarchy-clusters-and-nodes)).
 
 **Profile.** What a node offers, stated by the host on it (planned): its relative capacity (**weight**), the cluster it belongs to, its **features** such as a GPU, and its **amounts** such as RAM ([placement.md](placement.md#4-profiles-needs-weights-and-clusters)).
 
 ## Scopes
 
-**Scope.** The cluster around a caller that an operation is limited to, chosen by how far it may reach; every caller inside the same scope sees the same one (computed by select in the placement crate; today every operation of the runtime library acts on the whole group) ([definition](foundations.md#3-scopes)).
+**Scope.** The cluster around a caller that an operation is limited to, chosen by how far it may reach; every caller inside the same scope sees the same one (computed by select in the placement crate; today every operation of NoXerve's Rust code acts on the whole group) ([definition](foundations.md#3-scopes)).
 
 **Home.** The cluster of a given radius that a key ranks first, the same for every caller, where state or a hold anchored to the key gathers its replicas or voters ([definition](foundations.md#3-scopes)).
 
 ## Groups, workers and clients
 
-**Group.** The workers of one service, with the same package digest or build, that have admitted and joined each other; a group has no leader and no fixed worker, and any worker can admit a newcomer ([definition](foundations.md#4-groups-workers-and-clients)).
+**Group.** All the workers of one service, with the same package digest or build, that have admitted and joined each other; membership, holds and replication live here, and a group has no leader and no fixed worker ([model.md](model.md#one-meaning-per-word), [definition](foundations.md#4-groups-workers-and-clients)).
 
-**Worker.** One process that runs one service's code as part of its group, with its own peer key, links and view ([definition](foundations.md#4-groups-workers-and-clients)).
+**Worker.** One running copy of a service, in its own WebAssembly VM instance with NoXerve linked in, sharing nothing with any other worker but files; it takes part in its service's group with its own peer ID and view, and several workers of one service may run on one node ([model.md](model.md#one-meaning-per-word), [definition](foundations.md#4-groups-workers-and-clients)).
 
 **Chimera.** All the workers on a set of nodes, each marked with the service it runs, so the groups of many services live side by side on the same nodes and share nothing else ([definition](foundations.md#4-groups-workers-and-clients)).
 
-**Program worker.** A worker whose program embeds the runtime library and answers calls with functions it registers with the library ([architecture.md](architecture.md#nodes-workers-and-hosts)).
+**Client.** NoXerve and the WebAssembly VM, calling workers and serving nothing: no membership and no state of its own. Every client language loads the same client component through a WebAssembly runtime of its own (planned); today's clients are the Rust client in `noxerve-runtime` and the Python client library ([model.md](model.md#one-meaning-per-word), [roadmap.md](roadmap.md#the-move-to-the-webassembly-library)).
 
-**Hosted worker.** A worker that is a service's WebAssembly component, run by a host ([architecture.md](architecture.md#nodes-workers-and-hosts)).
-
-**Host.** A program that embeds the runtime library and runs a service's WebAssembly component in a sandbox with only what the component's manifest declares; a host that offers its node (planned) also states the node's profile and starts processes when the runtime library asks, as NoxSystem's `noxsysd` does ([architecture.md](architecture.md#nodes-workers-and-hosts)).
-
-**Client.** A process that calls the workers of a service without being one of them, presenting a credential and holding the callables and sessions it gets back ([definition](foundations.md#4-groups-workers-and-clients)).
-
-**Local client.** A client on the same node as the worker it talks to, over the worker's Unix socket, whose user, group and process id the worker learns from the operating system, never from what it sends ([protocol.md](protocol.md#97-admission-and-joining)).
+**Local client.** A program outside WebAssembly on the same node that reaches NoXerve through the host's Unix socket, whose user, group and process id the host learns from the operating system, never from what it sends ([protocol.md](protocol.md#97-admission-and-joining)).
 
 **Peer.** The process at the other end of a link ([definition](foundations.md#4-groups-workers-and-clients)).
 
-**Peer key and peer ID.** The key pair every process has, and the ID derived from its public key, which links prove; a peer key identifies a process, never a person ([protocol.md](protocol.md#2-identities)).
+**Peer key and peer ID.** The key pair every worker and client has, and the ID derived from its public key, which links prove; a peer key names a worker or a client, never a person ([protocol.md](protocol.md#2-identities)).
 
 **Worker id.** The 64-bit number derived from a worker's peer ID, by which views and placement name it (`WorkerId` in code) ([protocol.md](protocol.md#24-worker-id)).
 
-**Service.** Code that a group runs, identified by a reverse-DNS id such as `org.noxerve.file`, shipped as a `.nox` package or built into a program that embeds the runtime library.
+**Service.** A signed `.nox` package: its code, a thin WebAssembly component, plus its declarations, identified by a reverse-DNS id such as `org.noxerve.file`. It holds only its own logic and reaches NoXerve through the SDK, at the API level it declares; a `.nox` never contains NoXerve ([model.md](model.md#one-meaning-per-word)).
 
 **Service manager.** A service built on NoXerve, not part of it, that installs, places, starts, stops and updates other services on the nodes of a root cluster; NoxSystem is one, with the daemon `noxsysd` and the command `noxsys` ([architecture.md](architecture.md#starting-services-the-service-managers-job)).
 
@@ -91,7 +107,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Lamport counter.** A worker's counter for its writes, one more at each write and never below the largest it has merged, so a write made after seeing another always wins over it ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 
-**Incarnation.** The number that names one start of a worker's process, a count of its starts and a random draw, so nothing sent before a restart is taken for something sent after it ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
+**Incarnation.** The number that names one start of a worker, a count of its starts and a random draw, so nothing sent before a restart is taken for something sent after it ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 
 **Epoch.** A value of a counter that orders authority, so that whoever holds a larger epoch supersedes whoever holds a smaller one ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 
@@ -123,7 +139,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Founding.** What a worker does when nobody can admit it, because every worker it waits for is joining itself: it fails, waits, or starts a group ([foundations.md, section 13](foundations.md#13-links-admission-and-permissions)).
 
-**Event.** What a worker's program learns about its group: a worker joined, updated its addresses or detail, or left; the view changed ([architecture.md](architecture.md#the-runtime-library)).
+**Event.** What a worker learns about its group: a worker joined, updated its addresses or detail, or left; the view changed ([architecture.md](architecture.md#what-noxerve-does-for-a-worker)).
 
 ## Keys and rankings
 
@@ -145,13 +161,13 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Load-aware routing.** How a caller picks the worker for one call from what it observes itself: the first in a key's ranking unless that one is overloaded (**bounded loads**), or the cheaper of two drawn for the call when any worker will do (**two choices**) ([R5](foundations.md#r5-placement)).
 
-**Scaling** (planned). The runtime library keeps a service between `[workers] min` and `max`, starting and stopping workers by a computed choice over the view and load ([architecture.md](architecture.md#scaling-and-spawning-planned)).
+**Scaling** (planned). NoXerve keeps a service between `[workers] min` and `max`, starting and stopping workers by a computed choice over the view and load ([architecture.md](architecture.md#scaling-and-spawning-planned)).
 
 **Spawn** (planned). A service asks for more of its own workers by count, never by place, through the platform interface `workers` ([architecture.md](architecture.md#scaling-and-spawning-planned)).
 
 ## Replica sets and quorum systems
 
-**Replica set.** The workers that keep the copies of one key's state: the first ones of its ranking, among the view for a `map`, and for a `register` among every worker this worker has seen, which only grows, pinned when the key is first used. In the runtime library a `map` key's replica set takes its writes first and answers its reads, and every worker also keeps a full copy of each `map` ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
+**Replica set.** The workers that keep the copies of one key's state: the first ones of its ranking, among the view for a `map`, and for a `register` among every worker this worker has seen, which only grows, pinned when the key is first used. In NoXerve a `map` key's replica set takes its writes first and answers its reads, and every worker also keeps a full copy of each `map` ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
 
 **Stem set.** The one agreed set of workers that a group takes the first replicas of every key and the first voters of every hold from; it starts as the worker that founded the group (planned) ([definition](foundations.md#8-replica-sets-and-quorum-systems)).
 
@@ -165,7 +181,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Merge.** Combining two copies of a state into the least state that contains both, which gives the same result in any order, grouping or repetition ([R1](foundations.md#r1-merge)).
 
-**Reconciliation of copies.** Two copies of a state compare digests of ranges of their names and take what differs in pieces, so the cost follows what differs, not the size of the state; built as a runtime primitive, and not yet used by the runtime library, whose maps compare 64 buckets ([R14](foundations.md#r14-reconciliation)).
+**Reconciliation of copies.** Two copies of a state compare digests of ranges of their names and take what differs in pieces, so the cost follows what differs, not the size of the state; built as a runtime primitive, and not yet used by NoXerve, whose maps compare 64 buckets ([R14](foundations.md#r14-reconciliation)).
 
 **Blob.** An immutable byte string kept in a declared `blob` object, cut into chunks, listed by its **chunk list**, and named by the hash of that list ([replication.md](replication.md#blob-coordination-free)).
 
@@ -201,7 +217,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Effect key.** The value that names one effect, such as an order id, so that the receiver takes it once and the call may be retried ([R8](foundations.md#r8-effect-keys)).
 
-**Effect record.** What the callee's runtime library keeps for one effect key: the arguments that claimed it, the call trees that used it, and the claim of the run or its outcome. Records are collected by counted calls, never by time ([R8](foundations.md#r8-effect-keys)).
+**Effect record.** What NoXerve on the callee's node keeps for one effect key: the arguments that claimed it, the call trees that used it, and the claim of the run or its outcome. Records are collected by counted calls, never by time ([R8](foundations.md#r8-effect-keys)).
 
 **Root and mark.** A root is a call that begins a call tree on a worker, numbered among that start's roots; the mark is the number of its oldest root still open. Every call carries its root and its root's mark, and a root below its mark is closed: no copy of its calls will be sent again ([R8](foundations.md#r8-effect-keys)).
 
@@ -223,9 +239,9 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Reduction.** Combining many parts into one result with a combiner whose laws allow the order the parts come in ([R2](foundations.md#r2-reduction-planned)).
 
-**Law.** What running a function twice does, `read-only`, `idempotent` or `once`, or an equation a combiner or a state satisfies; each law lets the runtime library change how an operation runs without changing its result ([definition](foundations.md#11-calls)).
+**Law.** What running a function twice does, `read-only`, `idempotent` or `once`, or an equation a combiner or a state satisfies; each law lets NoXerve change how an operation runs without changing its result ([definition](foundations.md#11-calls)).
 
-**Link.** A connection between two processes, over a Unix socket, QUIC with mutual TLS, or later shared memory, with nothing between the two ([definition](foundations.md#13-links-admission-and-permissions)).
+**Link.** A connection between two processes, QUIC with mutual TLS between nodes or a Unix socket to a program on the same node, with nothing between the two; how the workers of one node share the links to another node is open ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library)) ([definition](foundations.md#13-links-admission-and-permissions)).
 
 **Relay.** A worker that passes the bytes of an encrypted session between two workers of its group that share no link, seeing neither its content nor its keys ([definition](foundations.md#13-links-admission-and-permissions)).
 
@@ -249,9 +265,9 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Permissions
 
-**Capability.** Something a hosted service may do, declared in its manifest and granted by its host; everything undeclared is denied ([definition](foundations.md#13-links-admission-and-permissions)).
+**Capability.** A handle the host grants to one component for one resource, such as a directory, a socket or a key; nothing is reachable without one. A service's capabilities are declared in its manifest and granted by its host, and everything undeclared is denied; the host gives NoXerve the network, files, clock and entropy the same way ([definition](foundations.md#13-links-admission-and-permissions), [platform.md](platform.md#what-crosses-the-host-interface)).
 
-**Kernel mode.** A mode a host grants to the WebAssembly services it trusts, such as a service manager or a shell, by linking the kernel interfaces into their components; every other hosted service runs in **user mode** ([definition](foundations.md#13-links-admission-and-permissions)).
+**Kernel mode.** A mode a host grants to the WebAssembly services it trusts, such as a service manager or a shell, by linking the kernel interfaces into their components; every other service runs in **user mode** ([definition](foundations.md#13-links-admission-and-permissions)).
 
 **User** (planned). A person or account, managed by an identity service; the **root** user may install packages, change the deployment and have kernel mode granted to services.
 
@@ -299,11 +315,11 @@ What all the workers do together and none does alone. These four names describe 
 
 ## Building blocks
 
-**Runtime primitive.** An object of the ontology that the protocol and the runtime library are built from, stated with its laws, each checked by a property test; services never use one directly ([foundations.md](foundations.md#runtime-primitives)).
+**Runtime primitive.** An object of the ontology that the protocol and NoXerve are built from, stated with its laws, each checked by a property test; services never use one directly ([foundations.md](foundations.md#runtime-primitives)).
 
 **Service primitive.** A building block that the SDK and the platform interfaces give services, built only from runtime primitives, which asks the service for the laws it relies on and refuses code that would break a service rule ([primitives.md](primitives.md)).
 
-**Deterministic core.** The state machines of one worker, which the driver steps and which reach each other only through their outputs; it is a part of each worker, not a process or program of NoXerve ([architecture.md](architecture.md#the-deterministic-core)).
+**Deterministic core.** The state machines of one worker, which the driver steps and which reach each other only through their outputs; NoXerve keeps one for each worker, deterministic as everything inside WebAssembly is (rule D1), and it is never a process or program of its own ([architecture.md](architecture.md#the-deterministic-core)).
 
 **Base services** (planned). Ordinary services that other services build on, such as a database, logging, identity and monitoring, each in its own repository.
 

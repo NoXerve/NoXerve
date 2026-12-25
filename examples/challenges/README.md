@@ -1,8 +1,8 @@
 # Distributed-systems challenges
 
-Classic problems of distributed systems, each solved with the NoXerve runtime library alone, and each tested under the faults that make it hard: workers that crash, restart with or without their data, are cut off by a partition, or lose their links.
+Classic problems of distributed systems, each solved with NoXerve's mechanisms alone, and each tested under the faults that make it hard: workers that crash, restart with or without their data, are cut off by a partition, or lose their links.
 
-Every challenge is one module in [`src/`](src), which states the problem, the property the solution keeps, and the solution; its tests are in [`tests/`](tests). The workers of a test run in one process, as workers of a program that embeds the runtime library and registers Rust functions with it, and talk over Unix sockets.
+Every challenge is one module in [`src/`](src), which states the problem, the property the solution keeps, and the solution; its tests are in [`tests/`](tests). The workers of a test run in one process, on NoXerve's Rust code as it is built today: a test program registers Rust functions with `noxerve-runtime` directly, and the workers talk over Unix sockets. This is how the mechanisms are tested today, not a way to write a service; services are WebAssembly components that link NoXerve, and these challenges are to move to components under a test host ([roadmap](../../docs/roadmap.md#the-move-to-the-webassembly-library)).
 
 ## The challenges
 
