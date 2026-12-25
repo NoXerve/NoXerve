@@ -13,6 +13,7 @@ from plants_paths import (
     NAMED,
     VOTES,
     REACH,
+    MEMBERSHIP,
     RUNTIME,
     on,
 )
@@ -331,6 +332,16 @@ PLANTS = {
             "                return;\n"
             "            }\n"
             "            self.lock().voter.verdict_on(member, incarnation, verdict);\n",
+        )
+    ],
+    # A member list's tombstone forgets the start it ends, so a voter that
+    # hears of a holder's death by it alone ends no lifetime.
+    "tombstone-forgets-the-start": [
+        (
+            MEMBERSHIP + "list.rs",
+            "        let start = self.about.1.get_key_value(START_KEY);\n",
+            "        let start = self.about.1.get_key_value(START_KEY)\n"
+            f"            .filter(|_| !{on('tombstone-forgets-the-start')});\n",
         )
     ],
     "dials-no-voter": [

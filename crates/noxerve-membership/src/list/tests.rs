@@ -6,7 +6,7 @@ use noxerve_replication::reconcile::{Content, Encoded, Item, Range};
 use proptest::prelude::*;
 
 use super::{Entry, Record, State};
-use crate::wire::{Status, Update};
+use crate::wire::{Meta, START_KEY, Status, Update};
 
 fn update() -> impl Strategy<Value = Update> {
     let status = prop::sample::select(vec![
@@ -15,7 +15,7 @@ fn update() -> impl Strategy<Value = Update> {
         Status::Dead,
         Status::Left,
     ]);
-    let meta = prop::collection::btree_map("[ab]{0,2}", "[ab]{0,2}", 0..3);
+    let meta = prop::collection::btree_map("start|[ab]{0,2}", "[0-9]?|[ab]{0,2}", 0..3);
     (0u64..4, 0u64..3, status, "[ab]{0,2}", meta).prop_map(
         |(id, incarnation, status, addr, meta)| Update {
             id,
@@ -157,6 +157,7 @@ proptest! {
         };
         prop_assert!(tombstone >= x);
         prop_assert!(tombstone.is_forgotten());
+        prop_assert_eq!(tombstone.update(a.id).meta.get(START_KEY), a.meta.get(START_KEY));
         let y = Entry::new(&b);
         if y.incarnation() < x.incarnation() {
             prop_assert_eq!(joined(&tombstone, &y), tombstone.clone());
@@ -165,6 +166,30 @@ proptest! {
             prop_assert_eq!(joined(&tombstone, &y), y);
         }
     }
+}
+
+/// A tombstone keeps the start of the record it was, and nothing else of
+/// its strings: the death it tells of is on that start.
+#[test]
+fn a_tombstone_keeps_the_start_it_ends() {
+    let meta = Meta::from([
+        (START_KEY.to_string(), "20".to_string()),
+        ("service".to_string(), "s".to_string()),
+    ]);
+    let dead = Update {
+        id: 2,
+        incarnation: 3,
+        status: Status::Dead,
+        addr: "test://2".into(),
+        meta,
+        accuser: None,
+    };
+    let tombstone = Entry::new(&dead).forgotten().expect("a tombstone");
+    assert!(tombstone.is_forgotten());
+    let told = tombstone.update(2);
+    assert_eq!((told.addr.as_str(), told.incarnation), ("", 3));
+    assert_eq!(crate::start_of(&told.meta), Some(20));
+    assert_eq!(told.meta.len(), 1);
 }
 
 /// A record has one encoding, the deterministic one of RFC 8949: the keys

@@ -737,6 +737,7 @@ TESTS = {
     "keeps-what-it-told-across-a-reopen": "hold::told::tests::a_back_lost_on_a_link_that_closed_is_told_again",
     "dials-no-voter": "sim::tests::voters::a_worker_cut_off_and_back_is_handed_the_hold",
     "drops-the-start": "sim::tests::holds::a_late_death_of_an_old_start_leaves_the_next_start_its_hold",
+    "tombstone-forgets-the-start": "sim::tests::holds::a_death_heard_by_its_tombstone_alone_lets_the_hold_move_on",
     "releases-a-handed-epoch-past-stays": "hold::tests::told::a_handover_that_a_member_cannot_take_is_released_where_it_made_way",
     "answers-no-claim-when-idle": "hold::tests::let_go::a_member_that_wants_nothing_answers_a_claim",
     "keeps-for-a-claimant": "hold::tests::let_go::an_epoch_kept_for_a_member_that_claims_the_hold_itself_is_released",
@@ -757,6 +758,7 @@ IN_RUNTIME = {
     "keeps-what-it-told-across-a-reopen",
     "dials-no-voter",
     "drops-the-start",
+    "tombstone-forgets-the-start",
 }
 
 PLANTS |= plants_register.PLANTS

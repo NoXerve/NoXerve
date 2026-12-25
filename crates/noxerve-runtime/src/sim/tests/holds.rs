@@ -134,6 +134,72 @@ fn a_late_death_of_an_old_start_leaves_the_next_start_its_hold() {
     }
 }
 
+/// A worker that holds crashes, and the others hear of its death first by
+/// its tombstone, the record a member list keeps of a dead worker, before
+/// their own membership declares it, which then has no death left to
+/// declare. The tombstone keeps the start it ends, so the voters take that
+/// start for dead, and another worker gets the hold.
+#[test]
+fn a_death_heard_by_its_tombstone_alone_lets_the_hold_move_on() {
+    use crate::machines::view;
+    use noxerve_membership::{Message, Status, Update, list::Entry};
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            let before = lead(1).acquire().await.unwrap();
+            // Every voter has the grant.
+            group.world.sleep(millis(500)).await;
+            let id = group.worker(1).unwrap().id();
+            let others = [group.worker(2).unwrap(), group.worker(3).unwrap()];
+            group.crash(1);
+            for (i, w) in others.iter().enumerate() {
+                let mesh = w.mesh().clone();
+                let tombstone = mesh
+                    .with_membership(|m| {
+                        let r = m.member(id).expect("worker 1 is known");
+                        let dead = Update {
+                            id,
+                            incarnation: r.incarnation,
+                            status: Status::Dead,
+                            addr: r.addr.to_string(),
+                            meta: r.meta.clone(),
+                            accuser: None,
+                        };
+                        Entry::new(&dead)
+                            .forgotten()
+                            .expect("a tombstone")
+                            .update(id)
+                    })
+                    .expect("a membership");
+                assert!(tombstone.addr.is_empty(), "seed {seed}");
+                mesh.step_view(view::Input::Receive {
+                    from: others[1 - i].id(),
+                    link: 0,
+                    message: Message::Gossip {
+                        heartbeat: 0,
+                        gossip: vec![tombstone],
+                    },
+                });
+            }
+            let mut told = Vec::new();
+            let after = loop {
+                match lead(2).try_acquire().await {
+                    Ok(token) => break token,
+                    Err(e) => told.push(e),
+                }
+                assert!(told.len() < 100, "seed {seed}: {told:?}");
+            };
+            assert!(after > before, "seed {seed}");
+        });
+    }
+}
+
 /// An attempt waits for its votes, however long the voters take to store
 /// them, and one attempt is enough: in groups of 3, 5 and 30 workers, and
 /// with as many voters down as a majority can spare.

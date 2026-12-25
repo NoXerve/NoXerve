@@ -262,7 +262,8 @@ fn precedence_follows_incarnation_then_status() {
 /// An event on a member names the start that the record it was taken on
 /// names: news of an old start's death that wins over the record of the
 /// next start, as one at a higher incarnation does, is of the old start,
-/// and one that names no start, as a tombstone, names none.
+/// and a record that names no start, as a tombstone of a list that
+/// forgot it would be, names none.
 #[test]
 fn an_event_names_the_start_of_its_record() {
     let start = |u: Update, start: &str| {

@@ -21,7 +21,8 @@
 //!   travel with a range that differs.
 //! - **A verdict is forgotten, its order kept.** A copy forgets a member that
 //!   is dead or left by keeping a **tombstone**: the entry without its
-//!   address and metadata, a few bytes. It wins over the entry it was, so
+//!   address and metadata but for its start, a few bytes, so that the
+//!   verdict still names the start it is on. It wins over the entry it was, so
 //!   forgetting spreads by itself, and over every entry of the member with
 //!   an older incarnation: no list, however old, brings the member back
 //!   alive. Only a new incarnation does, which the member takes as it
@@ -46,7 +47,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 pub use machine::{Input, List, Output};
 
-use crate::wire::{Meta, Status, Update};
+use crate::wire::{Meta, START_KEY, Status, Update};
 
 /// The form of an entry in a frame: an update without an accuser. Its keys
 /// are declared, and its metadata written, in the order of the
@@ -133,17 +134,27 @@ impl Entry {
     }
 
     /// The tombstone that it leaves once a copy forgets it, if it is dead or
-    /// left: the same entry without its address and metadata.
+    /// left: the same entry without its address and metadata, but for the
+    /// start its metadata names ([`START_KEY`]). The verdict is on that
+    /// start, and a voter that hears of it by the tombstone alone takes it
+    /// on that start: one without would end no lifetime.
     pub fn forgotten(&self) -> Option<Self> {
+        let start = self.about.1.get_key_value(START_KEY);
+        let meta: Meta = start
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .into_iter()
+            .collect();
         (self.state != State::Alive).then(|| Self {
-            about: Arc::new((String::new(), Meta::new())),
+            about: Arc::new((String::new(), meta)),
             ..self.clone()
         })
     }
 
-    /// Whether it is a tombstone: dead or left, without strings.
+    /// Whether it is a tombstone: dead or left, without strings but for its
+    /// start.
     pub fn is_forgotten(&self) -> bool {
-        self.state != State::Alive && self.about.0.is_empty() && self.about.1.is_empty()
+        let (addr, meta) = &*self.about;
+        self.state != State::Alive && addr.is_empty() && meta.keys().all(|k| k == START_KEY)
     }
 
     /// 61 bits of the hash of its strings.

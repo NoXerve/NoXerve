@@ -198,12 +198,11 @@ impl Desk {
     /// older than the start the voter learned from a hello since, as when
     /// news of a death comes late. The verdict is on that lifetime alone.
     ///
-    /// A record that names no start says nothing the voter can take: every
-    /// worker names its start in its membership metadata (protocol.md,
-    /// section 9.2), and a guess at the start, as the one the voter knows,
-    /// could take a later start for dead and let another worker hold beside
-    /// it. The voter only learns later of such a worker's death, from a
-    /// hello of its next start.
+    /// A record that names no start says nothing the voter can take, and no
+    /// worker sends one: every worker names its start in its membership
+    /// metadata (protocol.md, section 9.2), and a tombstone keeps it. A
+    /// guess at the start, as the one the voter knows, could take a later
+    /// start for dead and let another worker hold beside it.
     pub(crate) fn verdict(&self, member: WorkerId, start: Option<u64>, verdict: Verdict) {
         if let Some(incarnation) = start {
             self.lock().voter.verdict_on(member, incarnation, verdict);
