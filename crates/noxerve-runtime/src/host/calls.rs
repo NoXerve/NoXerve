@@ -2,13 +2,30 @@
 //! rules, and the callables that go in and come out.
 
 use noxerve_datatype::Value;
-use noxerve_pkg::Law;
+use noxerve_pkg::{Law, Manifest};
+use wasmtime::AsContextMut;
 use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{Func, Resource, ResourceAny, ResourceType, Type, Val};
+use wasmtime::component::{
+    Accessor, ComponentNamedList, Func, Instance, Lift, Lower, Resource, ResourceAny, ResourceType,
+    Type, TypedFunc, Val,
+};
 
-use super::{CallError, HostError, Hosted, Reply, SESSION, short_name};
+use super::tasks::Context;
+use super::{CallError, HostError, Hosted, Reply, SESSION, WitPayload, WorkerState, short_name};
 use crate::callables::Handle;
 use crate::effects::EffectKey;
+
+/// The platform interface through which the host calls the worker's
+/// callables.
+pub(super) const CALLABLES: &str = "noxerve:platform/callables@0.1.0";
+
+/// What finds the worker's exports: its instance, and the interfaces its
+/// manifest declares. The tasks of the worker's store share it.
+#[derive(Clone, Copy)]
+pub(super) struct Exports<'a> {
+    pub(super) instance: Instance,
+    pub(super) manifest: &'a Manifest,
+}
 
 impl Hosted {
     /// Invokes one of this worker's callables, as if a holder of the
@@ -26,25 +43,24 @@ impl Hosted {
     }
 
     /// [`Hosted::invoke`], with the callables `args` refers to.
+    #[cfg(test)]
     pub async fn invoke_with(
         &mut self,
         local_id: u64,
         args: &Value,
         handles: Vec<Handle>,
     ) -> Result<Result<Reply, CallError>, HostError> {
-        let args = self.store.data_mut().give(args, handles)?;
-        let reply = self
-            .bindings
-            .noxerve_platform_callables()
-            .call_invoke(&mut self.store, local_id, &args)
-            .await?;
-        match reply {
-            Ok(p) => match self.store.data_mut().take(p)? {
-                Ok((value, callables)) => Ok(Ok(Reply { value, callables })),
-                Err(e) => Ok(Err(e)),
-            },
-            Err(e) => Ok(Err(e)),
-        }
+        let exports = Exports {
+            instance: self.instance,
+            manifest: &self.manifest,
+        };
+        self.store
+            .run_concurrent(async move |acc| {
+                exports
+                    .invoke(acc, local_id, args, handles, Context::default())
+                    .await
+            })
+            .await?
     }
 
     /// The functions this worker exports from its own interfaces, as
@@ -178,27 +194,169 @@ impl Hosted {
     /// the worker drops them and the call fails with [`HostError::Types`].
     #[cfg(test)]
     pub async fn call_value(&mut self, function: &str, args: &[Value]) -> Result<Reply, HostError> {
-        self.call_with(function, args.to_vec(), Vec::new(), None)
-            .await
+        let exports = Exports {
+            instance: self.instance,
+            manifest: &self.manifest,
+        };
+        let args = args.to_vec();
+        self.store
+            .run_concurrent(async move |acc| {
+                exports
+                    .call(acc, function, args, Vec::new(), None, Context::default())
+                    .await
+            })
+            .await?
     }
 
-    /// [`Hosted::call_value`], with the callables the arguments refer to
-    /// (for parameters of type `callable`). With `sessions`, the number of
-    /// a client's connection, sessions in the result are kept for that
-    /// connection and written `session:<n>`, and arguments may name them.
-    pub async fn call_with(
-        &mut self,
+    /// Reads a callable handle that a call returned. The runtime library holds it
+    /// from now on; dropping it gives it back (see [`Hosted::release`]).
+    #[cfg(test)]
+    pub fn callable(&mut self, value: Val) -> Result<Handle, HostError> {
+        take_callable(&mut self.store, value)
+    }
+
+    /// Gives back a handle that [`Hosted::callable`] took. Once the runtime library
+    /// holds no reference to one of this worker's callables, the worker's
+    /// `callables.drop` frees it.
+    ///
+    /// The runtime library counts the handles it holds: those it took from the
+    /// worker, those in export tables of its connections, and those it gave
+    /// the worker back. Handles the worker made itself and kept are not
+    /// counted.
+    #[cfg(test)]
+    pub async fn release(&mut self, callable: Handle) -> Result<(), HostError> {
+        drop(callable);
+        self.settle().await
+    }
+
+    /// Drops a resource handle (a session, for instance) that a call
+    /// returned, which tells the worker that its holder is gone.
+    #[cfg(test)]
+    pub async fn drop_handle(&mut self, value: Val) -> Result<(), HostError> {
+        if let Val::Resource(any) = value {
+            any.resource_drop_async(&mut self.store).await?;
+        }
+        Ok(())
+    }
+
+    fn func(&mut self, function: &str) -> Result<Func, HostError> {
+        let exports = Exports {
+            instance: self.instance,
+            manifest: &self.manifest,
+        };
+        exports.func(&mut self.store, function)
+    }
+
+    fn resolve<'a>(&self, function: &'a str) -> Option<(String, &'a str)> {
+        let exports = Exports {
+            instance: self.instance,
+            manifest: &self.manifest,
+        };
+        exports.resolve(function)
+    }
+}
+
+/// A call into the component, with its arguments converted.
+struct Staged {
+    func: Func,
+    params: Vec<Val>,
+    /// The callables offered with the arguments that the guest does not
+    /// take: they come back after the call.
+    unused: Vec<ResourceAny>,
+    /// One slot per result.
+    results: Vec<Val>,
+}
+
+/// The results of a call, converted.
+struct Lifted {
+    value: Value,
+    /// Why a result could not be converted, if one could not.
+    failed: Option<String>,
+    /// Handles in the results that nobody can hold: dropped.
+    others: Vec<ResourceAny>,
+    /// The callables in the results, in order.
+    taken: Vec<ResourceAny>,
+}
+
+impl Exports<'_> {
+    /// Calls an exported function by name with NoxDataType values, as
+    /// [`Hosted::call_value`] does, with the callables the arguments refer
+    /// to (for parameters of type `callable`), for `context`. With
+    /// `sessions`, the number of a client's connection, sessions in the
+    /// result are kept for that connection and written `session:<n>`, and
+    /// arguments may name them.
+    pub(super) async fn call(
+        self,
+        acc: &Accessor<WorkerState>,
         function: &str,
         args: Vec<Value>,
         handles: Vec<Handle>,
         sessions: Option<u64>,
+        context: Context,
     ) -> Result<Reply, HostError> {
-        let func = self.func(function)?;
         let mismatch = |reason: String| HostError::Types {
             function: function.to_string(),
             reason,
         };
-        let ty = func.ty(&self.store);
+        let Staged {
+            func,
+            params,
+            unused,
+            mut results,
+        } = acc.with(|mut a| self.stage(&mut a, function, &args, handles, sessions))?;
+        let inputs: &[Val] = &params;
+        let outputs: &mut [Val] = &mut results;
+        let started = acc.with(move |mut a| -> Result<_, HostError> {
+            let call = func.start_call_concurrent(&mut a, inputs, outputs)?;
+            a.get().enter(call.group(), context);
+            Ok(call)
+        });
+        let call = match started {
+            Ok(call) => call,
+            Err(e) => {
+                acc.with(|mut a| forget_offered(&mut a, unused));
+                return Err(e);
+            }
+        };
+        let called = func.finish_call_concurrent(acc, call).await;
+        acc.with(|mut a| forget_offered(&mut a, unused));
+        called?;
+
+        let Lifted {
+            value,
+            failed,
+            others,
+            taken,
+        } = acc.with(|mut a| lift(&mut a, results, sessions));
+        for any in others {
+            any.resource_drop_concurrent(acc).await?;
+        }
+        let mut callables = Vec::new();
+        for any in taken {
+            callables.push(acc.with(|mut a| take_callable(&mut a, Val::Resource(any)))?);
+        }
+        if let Some(reason) = failed {
+            return Err(mismatch(reason));
+        }
+        Ok(Reply { value, callables })
+    }
+
+    /// Finds `function`, and converts its arguments to its WIT types.
+    fn stage(
+        self,
+        mut store: impl AsContextMut<Data = WorkerState>,
+        function: &str,
+        args: &[Value],
+        handles: Vec<Handle>,
+        sessions: Option<u64>,
+    ) -> Result<Staged, HostError> {
+        let mut store = store.as_context_mut();
+        let func = self.func(&mut store, function)?;
+        let mismatch = |reason: String| HostError::Types {
+            function: function.to_string(),
+            reason,
+        };
+        let ty = func.ty(&store);
         if ty.params().len() != args.len() {
             let names: Vec<_> = ty.params().map(|(name, _)| name).collect();
             return Err(mismatch(format!(
@@ -213,19 +371,18 @@ impl Hosted {
         let callable_type = ResourceType::host::<Handle>();
         let mut offered: Vec<Option<ResourceAny>> = Vec::new();
         for handle in handles {
-            let r = self
-                .store
+            let r = store
                 .data_mut()
                 .table
                 .push(handle)
                 .map_err(|e| HostError::Wasm(e.into()))?;
-            offered.push(Some(ResourceAny::try_from_resource(r, &mut self.store)?));
+            offered.push(Some(ResourceAny::try_from_resource(r, &mut store)?));
         }
         let mut moved_sessions: Vec<u64> = Vec::new();
-        let table = sessions.and_then(|c| self.sessions.get(&c));
+        let table = sessions.and_then(|c| store.data().sessions.get(&c));
         let converted = ty
             .params()
-            .zip(&args)
+            .zip(args)
             .map(|((name, t), v)| {
                 let mut resource = |v: &Value, t: &Type| -> Result<Val, String> {
                     let (rt, owned) = match t {
@@ -274,149 +431,104 @@ impl Hosted {
         let params = match converted {
             Ok(p) => p,
             Err(e) => {
-                for any in unused {
-                    self.forget_offered(any)?;
-                }
+                forget_offered(&mut store, unused);
                 return Err(e);
             }
         };
         if let Some(c) = sessions {
             for n in moved_sessions {
-                if let Some(t) = self.sessions.get_mut(&c) {
+                if let Some(t) = store.data_mut().sessions.get_mut(&c) {
                     t.remove(&n);
                 }
             }
         }
-        let mut results = vec![Val::Bool(false); ty.results().len()];
-        let called = func
-            .call_async(&mut self.store, &params, &mut results)
-            .await;
-        for any in unused {
-            self.forget_offered(any)?;
-        }
-        called?;
-
-        let mut callables = Vec::new();
-        let mut others: Vec<ResourceAny> = Vec::new();
-        let mut kept: Vec<ResourceAny> = Vec::new();
-        let mut taken: Vec<ResourceAny> = Vec::new();
-        let mut value = Value::Null;
-        let mut failed = None;
-        let next_session = &mut self.next_session;
-        for result in results {
-            let converted = crate::values::from_val(result, &mut |any| {
-                if any.ty() == callable_type {
-                    taken.push(any);
-                    Ok(Value::Callable(noxerve_datatype::CallableIndex(
-                        (taken.len() - 1) as u32,
-                    )))
-                } else if sessions.is_some() {
-                    *next_session += 1;
-                    kept.push(any);
-                    Ok(Value::Text(format!("{SESSION}{next_session}")))
-                } else {
-                    others.push(any);
-                    Err(
-                        "returns a session, which only a client connected to this worker \
-                         can hold"
-                            .into(),
-                    )
-                }
-            });
-            match converted {
-                Ok(v) => value = v,
-                Err(e) => failed = Some(e),
-            }
-        }
-        for any in others {
-            any.resource_drop_async(&mut self.store).await?;
-        }
-        if let Some(c) = sessions {
-            let first = self.next_session + 1 - kept.len() as u64;
-            let table = self.sessions.entry(c).or_default();
-            for (i, any) in kept.into_iter().enumerate() {
-                table.insert(first + i as u64, any);
-            }
-        }
-        for any in taken {
-            callables.push(self.callable(Val::Resource(any))?);
-        }
-        if let Some(reason) = failed {
-            return Err(mismatch(reason));
-        }
-        Ok(Reply { value, callables })
+        let results = vec![Val::Bool(false); ty.results().len()];
+        Ok(Staged {
+            func,
+            params,
+            unused,
+            results,
+        })
     }
 
-    /// Takes back a callable handle offered to the guest that it did not
-    /// keep.
-    fn forget_offered(&mut self, any: ResourceAny) -> Result<(), HostError> {
-        if let Ok(r) = any.try_into_resource::<Handle>(&mut self.store) {
-            let _ = self.store.data_mut().table.delete(r);
-        }
-        Ok(())
-    }
-
-    /// Reads a callable handle that a call returned. The runtime library holds it
-    /// from now on; dropping it gives it back (see [`Hosted::release`]).
-    pub fn callable(&mut self, value: Val) -> Result<Handle, HostError> {
-        let Val::Resource(any) = value else {
-            return Err(HostError::Wasm(wasmtime::format_err!(
-                "not a resource: {value:?}"
-            )));
+    /// Invokes the worker's callable `local_id` with `args`, for
+    /// `context`.
+    pub(super) async fn invoke(
+        self,
+        acc: &Accessor<WorkerState>,
+        local_id: u64,
+        args: &Value,
+        handles: Vec<Handle>,
+        context: Context,
+    ) -> Result<Result<Reply, CallError>, HostError> {
+        type Invoke = (u64, WitPayload);
+        type Invoked = (Result<WitPayload, CallError>,);
+        let (func, call) = acc.with(|mut a| -> Result<_, HostError> {
+            let func = self.typed::<Invoke, Invoked>(&mut a, CALLABLES, "invoke")?;
+            let args = a.get().give(args, handles)?;
+            let call = func.start_call_concurrent(&mut a, (local_id, args))?;
+            a.get().enter(call.group(), context);
+            Ok((func, call))
+        })?;
+        let (reply,) = func.finish_call_concurrent(acc, call).await?;
+        let p = match reply {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
         };
-        let handle: Resource<Handle> = any.try_into_resource(&mut self.store)?;
-        let handle = self
-            .store
-            .data_mut()
-            .table
-            .delete(handle)
-            .map_err(|e| HostError::Wasm(e.into()))?;
-        Ok(handle.counted(self.mesh.counts()))
+        Ok(match acc.with(|mut a| a.get().take(p))? {
+            Ok((value, callables)) => Ok(Reply { value, callables }),
+            Err(e) => Err(e),
+        })
     }
 
-    /// Gives back a handle that [`Hosted::callable`] took. Once the runtime library
-    /// holds no reference to one of this worker's callables, the worker's
-    /// `callables.drop` frees it.
-    ///
-    /// The runtime library counts the handles it holds: those it took from the
-    /// worker, those in export tables of its connections, and those it gave
-    /// the worker back. Handles the worker made itself and kept are not
-    /// counted.
-    #[cfg(test)]
-    pub async fn release(&mut self, callable: Handle) -> Result<(), HostError> {
-        drop(callable);
-        self.settle().await
+    /// The function `function` of the interface `interface`, as `P` and
+    /// `R` type it.
+    pub(super) fn typed<P, R>(
+        self,
+        mut store: impl AsContextMut,
+        interface: &str,
+        function: &str,
+    ) -> Result<TypedFunc<P, R>, HostError>
+    where
+        P: ComponentNamedList + Lower,
+        R: ComponentNamedList + Lift,
+    {
+        let missing = || HostError::NoSuchFunction(format!("{interface}#{function}"));
+        let iface = self
+            .instance
+            .get_export_index(&mut store, None, interface)
+            .ok_or_else(missing)?;
+        let index = self
+            .instance
+            .get_export_index(&mut store, Some(&iface), function)
+            .ok_or_else(missing)?;
+        Ok(self.instance.get_typed_func::<P, R>(&mut store, index)?)
     }
 
-    /// Drops a resource handle (a session, for instance) that a call
-    /// returned, which tells the worker that its holder is gone.
-    #[cfg(test)]
-    pub async fn drop_handle(&mut self, value: Val) -> Result<(), HostError> {
-        if let Val::Resource(any) = value {
-            any.resource_drop_async(&mut self.store).await?;
-        }
-        Ok(())
-    }
-
-    fn func(&mut self, function: &str) -> Result<Func, HostError> {
+    /// The exported function `function` names: see [`Hosted::call`].
+    pub(super) fn func(
+        self,
+        mut store: impl AsContextMut,
+        function: &str,
+    ) -> Result<Func, HostError> {
         let (interface, name) = self
             .resolve(function)
             .ok_or_else(|| HostError::NoSuchFunction(function.into()))?;
         let missing = || HostError::NoSuchFunction(function.to_string());
         let iface = self
             .instance
-            .get_export_index(&mut self.store, None, &interface)
+            .get_export_index(&mut store, None, &interface)
             .ok_or_else(missing)?;
         let index = self
             .instance
-            .get_export_index(&mut self.store, Some(&iface), name)
+            .get_export_index(&mut store, Some(&iface), name)
             .ok_or_else(missing)?;
         self.instance
-            .get_func(&mut self.store, index)
+            .get_func(&mut store, index)
             .ok_or_else(missing)
     }
 
-    fn resolve<'a>(&self, function: &'a str) -> Option<(String, &'a str)> {
+    fn resolve(self, function: &str) -> Option<(String, &str)> {
         let exports = &self.manifest.interfaces.exports;
         if let Some(full) = exports.iter().find(|e| {
             function.len() > e.len()
@@ -429,6 +541,94 @@ impl Hosted {
         let full = exports.iter().find(|e| short_name(e) == short)?;
         Some((full.clone(), name))
     }
+}
+
+/// Converts the results of a call. Sessions in them are kept for the
+/// client connection `sessions`, if the call came from one.
+fn lift(
+    mut store: impl AsContextMut<Data = WorkerState>,
+    results: Vec<Val>,
+    sessions: Option<u64>,
+) -> Lifted {
+    let mut store = store.as_context_mut();
+    let state = store.data_mut();
+    let callable_type = ResourceType::host::<Handle>();
+    let mut others: Vec<ResourceAny> = Vec::new();
+    let mut kept: Vec<ResourceAny> = Vec::new();
+    let mut taken: Vec<ResourceAny> = Vec::new();
+    let mut value = Value::Null;
+    let mut failed = None;
+    let next_session = &mut state.next_session;
+    for result in results {
+        let converted = crate::values::from_val(result, &mut |any| {
+            if any.ty() == callable_type {
+                taken.push(any);
+                Ok(Value::Callable(noxerve_datatype::CallableIndex(
+                    (taken.len() - 1) as u32,
+                )))
+            } else if sessions.is_some() {
+                *next_session += 1;
+                kept.push(any);
+                Ok(Value::Text(format!("{SESSION}{next_session}")))
+            } else {
+                others.push(any);
+                Err(
+                    "returns a session, which only a client connected to this worker \
+                     can hold"
+                        .into(),
+                )
+            }
+        });
+        match converted {
+            Ok(v) => value = v,
+            Err(e) => failed = Some(e),
+        }
+    }
+    if let Some(c) = sessions {
+        let first = state.next_session + 1 - kept.len() as u64;
+        let table = state.sessions.entry(c).or_default();
+        for (i, any) in kept.into_iter().enumerate() {
+            table.insert(first + i as u64, any);
+        }
+    }
+    Lifted {
+        value,
+        failed,
+        others,
+        taken,
+    }
+}
+
+/// Takes back the callable handles offered to the guest that it did not
+/// keep.
+fn forget_offered(mut store: impl AsContextMut<Data = WorkerState>, unused: Vec<ResourceAny>) {
+    let mut store = store.as_context_mut();
+    for any in unused {
+        if let Ok(r) = any.try_into_resource::<Handle>(&mut store) {
+            let _ = store.data_mut().table.delete(r);
+        }
+    }
+}
+
+/// Reads a callable handle that a call returned: the runtime library holds
+/// it from now on.
+fn take_callable(
+    mut store: impl AsContextMut<Data = WorkerState>,
+    value: Val,
+) -> Result<Handle, HostError> {
+    let Val::Resource(any) = value else {
+        return Err(HostError::Wasm(wasmtime::format_err!(
+            "not a resource: {value:?}"
+        )));
+    };
+    let mut store = store.as_context_mut();
+    let handle: Resource<Handle> = any.try_into_resource(&mut store)?;
+    let state = store.data_mut();
+    let handle = state
+        .table
+        .delete(handle)
+        .map_err(|e| HostError::Wasm(e.into()))?;
+    Ok(handle.counted(state.mesh.counts()))
 }
 
 /// Whether a value of type `t` holds a handle other than a `callable`.

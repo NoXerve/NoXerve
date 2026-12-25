@@ -2106,24 +2106,15 @@ async fn run_native(
     }
 }
 
-/// Runs a hosted component's jobs, one at a time, until the worker stops;
-/// then calls `lifecycle.stop`.
+/// Runs a hosted component's jobs, many at once in its one instance, until
+/// the worker stops; then calls `lifecycle.stop`.
 async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Receiver<()>) {
-    loop {
-        let job = tokio::select! {
-            biased;
-            _ = &mut stopped => break,
-            work = hosted.next_work() => match work {
-                Some(work) => work,
-                None => break,
-            },
-        };
-        if let Err(e) = hosted.work(job).await {
-            events.emit(Event::Fault(e.to_string()));
-        }
+    let fault = |e: crate::host::HostError| events.emit(Event::Fault(e.to_string()));
+    if let Err(e) = hosted.serve(&mut stopped, &fault).await {
+        fault(e);
     }
     if let Err(e) = hosted.stop().await {
-        events.emit(Event::Fault(e.to_string()));
+        fault(e);
     }
 }
 

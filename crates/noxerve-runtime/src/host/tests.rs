@@ -29,10 +29,10 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         mesh: mesh.clone(),
         declared: BTreeMap::new(),
         kernel: None,
-        caller: None,
-        pedigree: None,
-        attempts: BTreeMap::new(),
-        deadline: None,
+        groups: Default::default(),
+        counts: BTreeMap::new(),
+        sessions: BTreeMap::new(),
+        next_session: 0,
     }
 }
 
@@ -319,7 +319,10 @@ async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
         },
     )
     .unwrap();
-    state.caller = caller;
+    state.set_outside(tasks::Context {
+        caller,
+        ..Default::default()
+    });
     let seen = peer::Host::caller(state).await.unwrap().unwrap();
     assert_eq!(seen.subject, "ada");
     assert_eq!(seen.groups, ["ops"]);
@@ -874,9 +877,11 @@ fn the_user_world_names_no_worker() {
         inner.into_iter().any(|t| names_a_worker(resolve, t))
     }
 
-    let mut resolve = Resolve::default();
     // The interfaces behind features are the user world's too.
-    resolve.all_features = true;
+    let mut resolve = Resolve {
+        all_features: true,
+        ..Resolve::default()
+    };
     let (pkg, _) = resolve
         .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
         .unwrap();

@@ -3,15 +3,16 @@
 //! call it makes gives up the instance while it waits.
 
 wit_bindgen::generate!({
-    path: ["wit", "../../../../wit"],
+    path: ["../../../../wit", "wit"],
     world: "test:calls/guest",
     features: ["calls"],
+    generate_all,
 });
 
 use exports::noxerve::platform::{callables, lifecycle};
 use exports::test::calls::probe::{self, Item};
-use noxerve::platform::call::{self, Gather, Route};
-use noxerve::platform::types::{Error, Failure, Payload};
+use noxerve::platform::call::{self, Failure, Gather, Route};
+use noxerve::platform::types::{Error, Payload};
 use noxerve::platform::values::{Element, Value};
 use test::calls::park;
 

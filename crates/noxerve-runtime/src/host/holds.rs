@@ -5,13 +5,13 @@
 //! only a grant makes one. A `holding` handle names a declared hold. The
 //! runtime library tells a component through its `holds` export when it
 //! holds an assigned hold and when it lost it: one task per assigned hold
-//! forwards the hold's events to the worker, which runs them one at a
-//! time, between calls.
+//! forwards the hold's events to the worker, which runs each as a task
+//! of its store, as it runs calls.
 
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, Resource};
 
 use super::bindings::noxerve::platform::hold;
 use super::{HostError, WitError, WorkerState};
@@ -295,32 +295,24 @@ pub(super) fn forward(
     });
 }
 
-impl super::Hosted {
+impl super::calls::Exports<'_> {
     /// Tells the component, through its `holds` export, that it holds or
     /// lost an assigned hold.
-    pub(super) async fn tell(&mut self, news: HoldNews) -> Result<(), HostError> {
+    pub(super) async fn tell(
+        self,
+        acc: &Accessor<WorkerState>,
+        news: HoldNews,
+    ) -> Result<(), HostError> {
         let (function, name, token) = match news {
             HoldNews::Held(name, token) => ("held", name, token),
             HoldNews::Lost(name, token) => ("lost", name, token),
         };
-        let missing = || HostError::NoSuchFunction(format!("{HOLDS_EXPORT}#{function}"));
-        let iface = self
-            .instance
-            .get_export_index(&mut self.store, None, HOLDS_EXPORT)
-            .ok_or_else(missing)?;
-        let index = self
-            .instance
-            .get_export_index(&mut self.store, Some(&iface), function)
-            .ok_or_else(missing)?;
-        let func = self
-            .instance
-            .get_typed_func::<(String, Option<Vec<u8>>, Resource<TokenRef>), ()>(
-                &mut self.store,
-                index,
-            )?;
-        let token = self.store.data_mut().give_token(token)?;
-        func.call_async(&mut self.store, (name, None, token))
-            .await?;
+        type Told = (String, Option<Vec<u8>>, Resource<TokenRef>);
+        let (func, token) = acc.with(|mut a| -> Result<_, HostError> {
+            let func = self.typed::<Told, ()>(&mut a, HOLDS_EXPORT, function)?;
+            Ok((func, a.get().give_token(token)?))
+        })?;
+        func.call_concurrent(acc, (name, None, token)).await?;
         Ok(())
     }
 }

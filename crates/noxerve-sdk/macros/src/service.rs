@@ -60,6 +60,47 @@ fn args(args: TokenStream, allowed: &[&str]) -> syn::Result<BTreeMap<String, Str
     Ok(found)
 }
 
+/// The standard library's types with interior mutability, by name.
+const INTERIOR: [&str; 9] = [
+    "Cell",
+    "RefCell",
+    "UnsafeCell",
+    "OnceCell",
+    "LazyCell",
+    "Mutex",
+    "RwLock",
+    "OnceLock",
+    "LazyLock",
+];
+
+/// The first type with interior mutability that `ty` names, itself or in
+/// its generic arguments, as it is written: a cell, a lock or an atomic.
+/// The macro sees only names, so an alias or a wrapper type goes unseen.
+fn interior(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(p) => p.path.segments.iter().find_map(|segment| {
+            let name = segment.ident.to_string();
+            if INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic") {
+                return Some(name);
+            }
+            let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+                return None;
+            };
+            args.args.iter().find_map(|arg| match arg {
+                syn::GenericArgument::Type(t) => interior(t),
+                _ => None,
+            })
+        }),
+        syn::Type::Reference(r) => interior(&r.elem),
+        syn::Type::Array(a) => interior(&a.elem),
+        syn::Type::Slice(s) => interior(&s.elem),
+        syn::Type::Paren(p) => interior(&p.elem),
+        syn::Type::Group(g) => interior(&g.elem),
+        syn::Type::Tuple(t) => t.elems.iter().find_map(interior),
+        _ => None,
+    }
+}
+
 /// On the struct: the view a service's functions run with, the bindings
 /// and the platform exports.
 fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
@@ -72,6 +113,18 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             Some(ident) => (ident.span(), ident.to_string()),
             None => (field.span(), "0".to_string()),
         };
+        if let Some(cell) = interior(&field.ty) {
+            let e = syn::Error::new_spanned(
+                &field.ty,
+                format!(
+                    "`{name}`: `{cell}` is interior mutability, which would let one call \
+                     change what another call sees; a worker runs several calls at once, \
+                     each as if the others ran on other workers, so keep what calls share \
+                     in declared state"
+                ),
+            );
+            return with_error(item.into_token_stream(), e);
+        }
         let e = syn::Error::new(
             span,
             format!(

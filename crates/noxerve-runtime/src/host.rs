@@ -33,13 +33,11 @@ use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder};
 
 use crate::callables::Handle;
-use crate::mesh::{Answer, Mesh};
-use crate::pedigree::Pedigree;
+use crate::mesh::Mesh;
 use crate::serve::Job;
 use crate::spaces::wasi::SpacesCtx;
 use crate::spaces::{Mode, Spaces, local::Local};
-use crate::wire::{DROP_SESSION, Failure, FailureKind};
-use noxerve_replication::effect::RequestId;
+use crate::wire::{Failure, FailureKind};
 
 pub use crate::callables::CallableRef;
 
@@ -50,6 +48,7 @@ mod guest;
 mod holds;
 mod isolation;
 mod kernel;
+mod tasks;
 
 #[cfg(test)]
 pub(crate) use guest::MAX_WITHIN;
@@ -78,7 +77,7 @@ mod bindings {
 }
 
 use bindings::noxerve::platform::types::{Error as WitError, Payload as WitPayload};
-use bindings::noxerve::platform::{call as calling, group, hold, log, peer, state, types};
+use bindings::noxerve::platform::{call as calling, group, hold, log, peer, state, types, values};
 
 pub use bindings::noxerve::platform::types::Error as CallError;
 
@@ -238,15 +237,16 @@ impl Host {
 
         let mut user = Linker::new(&engine);
         crate::spaces::wasi::add_to_linker(&mut user, WorkerState::spaces)?;
-        // The `calls` feature: the `values` and `call` interfaces.
-        let mut with_calls = types::LinkOptions::default();
-        with_calls.calls(true);
-        types::add_to_linker::<_, HasSelf<_>>(&mut user, &with_calls, |s| s)?;
+        types::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         group::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         peer::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         state::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         hold::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         log::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        // The `calls` feature: the `values` and `call` interfaces.
+        let mut with_values = values::LinkOptions::default();
+        with_values.calls(true);
+        values::add_to_linker::<_, HasSelf<_>>(&mut user, &with_values, |s| s)?;
         let mut calls = calling::LinkOptions::default();
         calls.calls(true);
         calling::add_to_linker::<_, HasSelf<_>>(&mut user, &calls, |s| s)?;
@@ -345,17 +345,15 @@ pub(crate) struct WorkerState {
     declared: BTreeMap<String, StateKind>,
     /// What the kernel interfaces keep, in kernel mode only.
     kernel: Option<kernel::KernelState>,
-    /// Who made the call the worker is running, as its credential says.
-    caller: Option<Arc<crate::credentials::Caller>>,
-    /// The request id, root and mark of the call the worker is running:
-    /// the calls the component makes are its children.
-    pedigree: Option<Pedigree>,
-    /// How many times the component sent each of its calls while running
-    /// this one: a call sent again is its next attempt.
-    attempts: BTreeMap<RequestId, u32>,
-    /// When the caller of the call the worker is running stops waiting:
-    /// the calls the component makes through `call` end by it.
-    deadline: Option<crate::driver::Deadline>,
+    /// What each call the worker runs runs for: its caller, pedigree and
+    /// deadline, which the calls the component makes inherit.
+    groups: Arc<std::sync::Mutex<tasks::Groups>>,
+    /// How many references the runtime library holds to each of this
+    /// worker's callables, by local id.
+    counts: BTreeMap<u64, i64>,
+    /// Sessions that clients hold, by connection, then by number.
+    sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
+    next_session: u64,
 }
 
 /// A call's result as a NoxDataType value.
@@ -379,12 +377,6 @@ pub(crate) struct Hosted {
     mesh: Arc<Mesh>,
     inbox: mpsc::UnboundedReceiver<Job>,
     backlog: VecDeque<Job>,
-    /// How many references the runtime library holds to each of this worker's
-    /// callables, by local id.
-    counts: BTreeMap<u64, i64>,
-    /// Sessions that clients hold, by connection, then by number.
-    sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
-    next_session: u64,
     /// What the runtime library tells the worker about its assigned holds.
     hold_news: mpsc::UnboundedReceiver<holds::HoldNews>,
 }
@@ -419,6 +411,7 @@ impl Hosted {
         let limits = StoreLimitsBuilder::new()
             .memory_size(manifest.limits.memory_mb as usize * 1024 * 1024)
             .build();
+        let groups: Arc<std::sync::Mutex<tasks::Groups>> = Arc::default();
         let state = WorkerState {
             wasi,
             spaces,
@@ -433,13 +426,14 @@ impl Hosted {
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
             kernel: config.kernel.map(kernel::KernelState::new),
-            caller: None,
-            pedigree: None,
-            attempts: BTreeMap::new(),
-            deadline: None,
+            groups: groups.clone(),
+            counts: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            next_session: 0,
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
+        store.task_group_hook(tasks::Hook(groups));
         store.epoch_deadline_async_yield_and_update(1);
 
         let instance = linker.instantiate_async(&mut store, component).await?;
@@ -479,9 +473,6 @@ impl Hosted {
             mesh: config.mesh,
             inbox: config.inbox,
             backlog: VecDeque::new(),
-            counts: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            next_session: 0,
             hold_news,
         })
     }
@@ -516,148 +507,17 @@ impl Hosted {
             .await?)
     }
 
-    /// The next piece of work: a job from the mesh, or news of an assigned
-    /// hold. `None` once the mesh gives no more jobs.
-    pub async fn next_work(&mut self) -> Option<Work> {
-        if let Some(job) = self.backlog.pop_front() {
-            return Some(Work::Job(job));
-        }
-        // News is rare, jobs may be many: the news goes first.
-        tokio::select! {
-            biased;
-            Some(news) = self.hold_news.recv() => Some(Work::Hold(news)),
-            job = self.inbox.recv() => job.map(Work::Job),
-        }
-    }
-
-    /// Runs one piece of work.
-    pub async fn work(&mut self, work: Work) -> Result<(), HostError> {
-        match work {
-            Work::Job(job) => self.run(job).await,
-            Work::Hold(news) => self.tell(news).await,
-        }
-    }
-
-    /// Runs one job from the mesh. Errors of a call go back to its caller;
-    /// only a failure of the worker itself is returned.
-    pub async fn run(&mut self, job: Job) -> Result<(), HostError> {
-        match job {
-            Job::Call {
-                function,
-                args,
-                sessions,
-                reply,
-                ..
-            } if function == DROP_SESSION => {
-                let answer = self.drop_session(&args, sessions).await;
-                let _ = reply.send(answer);
-            }
-            Job::Call {
-                function,
-                args,
-                handles,
-                sessions,
-                caller,
-                pedigree,
-                deadline,
-                reply,
-                ..
-            } => {
-                let state = self.store.data_mut();
-                state.caller = caller;
-                state.pedigree = pedigree;
-                state.deadline = Some(deadline);
-                let answer = match self.call_with(&function, args, handles, sessions).await {
-                    Ok(r) => Ok((r.value, r.callables)),
-                    Err(e) => Err(e.failure()),
-                };
-                let state = self.store.data_mut();
-                state.caller = None;
-                state.pedigree = None;
-                state.deadline = None;
-                state.attempts.clear();
-                let _ = reply.send(answer);
-            }
-            Job::Invoke {
-                local_id,
-                args,
-                handles,
-                pedigree,
-                deadline,
-                reply,
-            } => {
-                let state = self.store.data_mut();
-                state.pedigree = Some(pedigree);
-                state.deadline = Some(deadline);
-                let answer = match self.invoke_with(local_id, &args, handles).await {
-                    Ok(Ok(r)) => Ok((r.value, r.callables)),
-                    Ok(Err(e)) => Err(e.into()),
-                    Err(e) => Err(e.failure()),
-                };
-                let state = self.store.data_mut();
-                state.pedigree = None;
-                state.deadline = None;
-                state.attempts.clear();
-                let _ = reply.send(answer);
-            }
-            Job::Count(local_id, delta) => self.count(local_id, delta).await?,
-            Job::Closed(link) => {
-                for (_, session) in self.sessions.remove(&link).unwrap_or_default() {
-                    session.resource_drop_async(&mut self.store).await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Closes the session that `args` names, `session:<n>`, on the client
-    /// connection `sessions`: its holder dropped it.
-    async fn drop_session(&mut self, args: &[Value], sessions: Option<u64>) -> Answer {
-        let not_found =
-            || Failure::new(FailureKind::NotFound, "no such session on this connection");
-        let [Value::Text(text)] = args else {
-            return Err(Failure::new(
-                FailureKind::Invalid,
-                format!("{DROP_SESSION} takes one session, `{SESSION}<n>`"),
-            ));
-        };
-        let n: u64 = text
-            .strip_prefix(SESSION)
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(not_found)?;
-        let session = sessions
-            .and_then(|c| self.sessions.get_mut(&c))
-            .and_then(|t| t.remove(&n))
-            .ok_or_else(not_found)?;
-        session
-            .resource_drop_async(&mut self.store)
-            .await
-            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?;
-        Ok((Value::Null, Vec::new()))
-    }
-
     /// Applies the references the runtime library took or gave back, without
     /// waiting, and keeps other jobs for later.
     #[cfg(test)]
     pub async fn settle(&mut self) -> Result<(), HostError> {
         while let Ok(job) = self.inbox.try_recv() {
             match job {
-                Job::Count(local_id, delta) => self.count(local_id, delta).await?,
+                Job::Count(local_id, delta) => {
+                    self.one(Work::Job(Job::Count(local_id, delta))).await?
+                }
                 other => self.backlog.push_back(other),
             }
-        }
-        Ok(())
-    }
-
-    async fn count(&mut self, local_id: u64, delta: i32) -> Result<(), HostError> {
-        let count = self.counts.entry(local_id).or_default();
-        *count += i64::from(delta);
-        if *count <= 0 {
-            self.counts.remove(&local_id);
-            self.bindings
-                .noxerve_platform_callables()
-                .call_drop(&mut self.store, local_id)
-                .await?;
         }
         Ok(())
     }

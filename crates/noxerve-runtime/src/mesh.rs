@@ -207,6 +207,8 @@ pub(crate) struct Mesh {
     announced: Mutex<BTreeMap<String, String>>,
     /// The calls and invocations this worker is running.
     pub(crate) in_flight: crate::nodes::InFlight,
+    /// The calls this worker refused at its limit since it started.
+    refusals: AtomicU64,
     addrs: Mutex<Vec<String>>,
     admit: Admit,
     credentials: Option<Credentials>,
@@ -310,6 +312,7 @@ impl Mesh {
             detail: Mutex::new(config.detail),
             announced: Mutex::new(config.announced),
             in_flight: Default::default(),
+            refusals: AtomicU64::new(0),
             addrs: Mutex::new(Vec::new()),
             admit: config.admit,
             credentials: config.credentials,
@@ -358,6 +361,17 @@ impl Mesh {
     /// This worker's id.
     pub fn me(&self) -> WorkerId {
         self.me
+    }
+
+    /// Counts a call this worker refused at its limit.
+    pub(crate) fn count_refusal(&self) {
+        self.refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many calls this worker refused at its limit since it started.
+    #[cfg(test)]
+    pub(crate) fn refusals(&self) -> u64 {
+        self.refusals.load(Ordering::Relaxed)
     }
 
     /// The service id.

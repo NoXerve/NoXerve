@@ -84,6 +84,19 @@ impl Park {
         let _ = sender.take().expect("released once").send(with.to_string());
     }
 
+    /// Releases every wait not released yet, which gives `with`, and
+    /// says how many it released.
+    pub(crate) fn release_all(&self, with: &str) -> usize {
+        let mut seen = self.seen.lock().unwrap();
+        let waiting = seen.parked.values_mut().filter_map(|(_, s)| s.take());
+        let mut released = 0;
+        for s in waiting {
+            let _ = s.send(with.to_string());
+            released += 1;
+        }
+        released
+    }
+
     /// The workers that wait now, by tag.
     pub(crate) fn parked(&self) -> BTreeMap<String, WorkerId> {
         let seen = self.seen.lock().unwrap();
@@ -103,6 +116,13 @@ struct Parked {
     park: Arc<Park>,
     tag: String,
     released: bool,
+}
+
+impl Parked {
+    /// The test released the wait.
+    fn release(&mut self) {
+        self.released = true;
+    }
 }
 
 impl Drop for Parked {
@@ -146,7 +166,7 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
                 waits.changed();
                 Box::pin(async move {
                     let with = released.await.unwrap_or_default();
-                    parked.released = true;
+                    parked.release();
                     Ok((with,))
                 })
             },
@@ -293,7 +313,8 @@ async fn a_gather_of_every_worker_hears_each_worker_once() {
     let dir = tempfile::tempdir().unwrap();
     let workers = group(&host(&park), dir.path(), 3).await;
     let got = elements(call(&workers[0], "probe.every", vec![Value::Text("hi".into())]).await);
-    let mut expected: Vec<String> = workers[1..]
+    // This worker too: it runs its own call in place.
+    let mut expected: Vec<String> = workers
         .iter()
         .map(|w| format!("text:{}:hi", w.id()))
         .collect();
@@ -303,7 +324,7 @@ async fn a_gather_of_every_worker_hears_each_worker_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_gather_answers_with_the_first_and_leaves_the_rest() {
+async fn a_gather_cancels_what_it_no_longer_needs() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
     let workers = group(&host(&park), dir.path(), 2).await;
@@ -311,12 +332,12 @@ async fn a_gather_answers_with_the_first_and_leaves_the_rest() {
     let tags = Value::List(vec![Value::Text("t1".into()), Value::Text("t2".into())]);
     let first = tokio::spawn(async move { call(&a, "probe.first", vec![tags]).await });
     park.until(|s| s.parked.len() == 2).await;
+    let at = park.parked()["t1"];
     park.release("t1", "one");
     let got = elements(first.await.unwrap()).unwrap();
-    let b = workers[1].id();
-    assert_eq!(got, [format!("text:{b}:one")]);
-    // The other wait is not waited for any more; it still runs on the
-    // worker it went to, until it ends.
+    assert_eq!(got, [format!("text:{at}:one")]);
+    // The gather no longer waits for the other call. NoXerve cannot stop
+    // a task that runs, so the call runs on, where it went, to its end.
     assert_eq!(park.parked().into_keys().collect::<Vec<_>>(), ["t2"]);
     park.release("t2", "two");
     park.until(|s| s.parked.is_empty()).await;
@@ -324,7 +345,7 @@ async fn a_gather_answers_with_the_first_and_leaves_the_rest() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_failure_ends_a_gather_while_its_other_calls_wait() {
+async fn an_error_cancels_the_siblings() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
     let workers = group(&host(&park), dir.path(), 2).await;
@@ -333,4 +354,182 @@ async fn a_failure_ends_a_gather_while_its_other_calls_wait() {
     // The wait is never released: the failure ends the gather all the same.
     let failed = elements(call(&a, "probe.failfast", vec![tags]).await).unwrap_err();
     assert!(failed.contains("failed on purpose"), "{failed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_call_to_its_own_worker_runs_in_place() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    // Alone in its group, the worker runs the call itself, as a task of
+    // the same instance, while the call that made it waits.
+    let got = elements(call(a, "probe.relay", vec![Value::Null, item()]).await).unwrap();
+    assert_eq!(got.first().map(String::as_str), Some("map:6"));
+    let got = elements(call(a, "probe.every", vec![Value::Text("hi".into())]).await);
+    assert_eq!(got, Ok(vec![format!("text:{}:hi", a.id())]));
+    // A read-only call in place may wait, and the worker serves other
+    // calls meanwhile.
+    let key = key_of(&workers, a.id());
+    let b = a.clone();
+    let asked = tokio::spawn(async move {
+        call(
+            &b,
+            "probe.ask",
+            vec![Value::Bytes(key), Value::Text("here".into())],
+        )
+        .await
+    });
+    park.until(|s| s.parked.contains_key("here")).await;
+    let other = call(a, "probe.whoami", vec![Value::Text("meanwhile".into())]).await;
+    assert_eq!(other, Ok(Value::Text(format!("{}:meanwhile", a.id()))));
+    park.release("here", "done");
+    let got = elements(asked.await.unwrap()).unwrap();
+    assert_eq!(got, [format!("text:{}:done", a.id())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_keyed_call_to_its_own_worker_runs_through_its_record() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    // `restock`, an idempotent function, calls `charge` twice for one
+    // order, as a retried caller would. Both run in place, through the
+    // effect record: the body runs once, and both get its answer.
+    let got = elements(call(a, "probe.restock", vec![Value::Text("o1".into())]).await);
+    assert_eq!(got, Ok(texts(&["text:charged o1", "text:charged o1"])));
+    let notes = park.seen.lock().unwrap().notes.clone();
+    assert_eq!(notes, [(a.id(), "charge:o1".to_string())]);
+}
+
+/// Starts `function` on `w` with `args`, for the test to wait on later.
+fn start(
+    w: &Worker,
+    function: &'static str,
+    args: Vec<Value>,
+) -> tokio::task::JoinHandle<Result<Value, Failure>> {
+    let w = w.clone();
+    tokio::spawn(async move { call(&w, function, args).await })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_worker_at_its_limit_hears_the_answers_it_waits_for_and_finishes() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    let to_b = key_of(&workers, b.id());
+    // Every slot of `a` runs a call that waits on `b`.
+    let mut asked = Vec::new();
+    for i in 0..tasks::TASK_SLOTS {
+        let args = vec![Value::Bytes(to_b.clone()), Value::Text(format!("t{i}"))];
+        asked.push(start(a, "probe.ask", args));
+    }
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
+    // Most wait on `b`; bounded loads may keep some on `a`, in place.
+    let at = park.parked();
+    // One more waits in the queue, unstarted.
+    let args = vec![Value::Bytes(to_b.clone()), Value::Text("late".into())];
+    let late = start(a, "probe.ask", args);
+    assert!(!park.parked().contains_key("late"), "the queued call waits");
+    // The answers arrive while `a` is full, and its calls end.
+    for i in 0..tasks::TASK_SLOTS {
+        park.release(&format!("t{i}"), "ok");
+    }
+    for (i, got) in asked.into_iter().enumerate() {
+        let got = elements(got.await.unwrap()).unwrap();
+        assert_eq!(
+            got,
+            [format!("text:{}:ok", at[&format!("t{i}")])],
+            "call {i}"
+        );
+    }
+    // A slot frees, and the queued call runs.
+    park.until(|s| s.parked.contains_key("late")).await;
+    park.release("late", "ok");
+    assert!(elements(late.await.unwrap()).is_ok());
+    assert_eq!(a.mesh().refusals(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_chain_that_comes_back_to_a_full_worker_runs_there() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    let (to_a, to_b) = (key_of(&workers, a.id()), key_of(&workers, b.id()));
+    // All slots of `a` but one wait.
+    let mut waits = Vec::new();
+    for i in 0..tasks::TASK_SLOTS - 1 {
+        waits.push(start(a, "probe.wait", vec![Value::Text(format!("w{i}"))]));
+    }
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS - 1)
+        .await;
+    // A.bounce takes the last slot, and calls B.ask, which calls A.wait:
+    // the chain comes back to `a` while it is full, and runs there, since
+    // its call tree runs there already.
+    let args = vec![
+        Value::Bytes(to_b),
+        Value::Bytes(to_a),
+        Value::Text("back".into()),
+    ];
+    let bounced = start(a, "probe.bounce", args);
+    park.until(|s| s.parked.contains_key("back")).await;
+    assert_eq!(park.parked()["back"], a.id());
+    park.release("back", "home");
+    let got = elements(bounced.await.unwrap()).unwrap();
+    assert!(
+        got.iter().any(|e| e.contains(&format!("{}:home", a.id()))),
+        "{got:?}"
+    );
+    for i in 0..tasks::TASK_SLOTS - 1 {
+        park.release(&format!("w{i}"), "ok");
+    }
+    for got in waits {
+        assert!(got.await.unwrap().is_ok());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_full_queue_refuses_a_call_at_once_and_counts_it() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    // One call more than the slots and the queue hold.
+    let admitted = tasks::TASK_SLOTS + tasks::WAITING;
+    let (done, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    for i in 0..=admitted {
+        let (a, done) = (a.clone(), done.clone());
+        tokio::spawn(async move {
+            let got = call(&a, "probe.wait", vec![Value::Text(format!("w{i}"))]).await;
+            let _ = done.send((i, got));
+        });
+    }
+    // The others wait for the test, so the first to end is the one that
+    // arrived last: refused at once, and counted.
+    let (_, refused) = ended.recv().await.unwrap();
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.kind, FailureKind::Unavailable);
+    assert!(refused.message.starts_with(tasks::REFUSED), "{refused}");
+    assert_eq!(a.mesh().refusals(), 1);
+    assert_eq!(park.parked().len(), tasks::TASK_SLOTS);
+    // Every admitted call runs, in turn, as slots free.
+    let mut released = 0;
+    while released < admitted {
+        park.until(|s| s.parked.values().any(|(_, r)| r.is_some()))
+            .await;
+        released += park.release_all("ok");
+    }
+    for _ in 0..admitted {
+        let (i, got) = ended.recv().await.unwrap();
+        assert!(got.is_ok(), "call {i}: {got:?}");
+    }
+    assert_eq!(a.mesh().refusals(), 1);
 }

@@ -15,9 +15,9 @@ use noxerve_datatype::Value;
 use tokio::sync::Notify;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
-use super::bindings::noxerve::platform::call::{self, Route};
-use super::bindings::noxerve::platform::types::Failure as WitFailure;
+use super::bindings::noxerve::platform::call::{self, Failure as WitFailure, Route};
 use super::bindings::noxerve::platform::values::Value as WitValue;
+use super::tasks::REFUSED;
 use super::{WorkerState, elements};
 use crate::callables::Handle;
 use crate::driver::{Deadline, Task};
@@ -64,7 +64,10 @@ impl From<Failure> for WitFailure {
     fn from(f: Failure) -> Self {
         match f.kind {
             FailureKind::NotFound => WitFailure::NotFound(f.message),
-            FailureKind::Unavailable => WitFailure::Unavailable(f.message),
+            FailureKind::Unavailable => match f.message.strip_prefix(REFUSED) {
+                Some(why) => WitFailure::Refused(why.trim_start().to_string()),
+                None => WitFailure::Unavailable(f.message),
+            },
             FailureKind::Denied => WitFailure::Denied(f.message),
             FailureKind::Invalid => WitFailure::Invalid(f.message),
             FailureKind::Timeout => WitFailure::Cancelled,
@@ -102,17 +105,20 @@ impl Prepared {
             root,
             again,
         } = self;
-        let others = mesh.view().members().len().saturating_sub(1);
+        // This worker is one of the group's: the call may run here, in
+        // place, as a task of the same instance. A keyed `once` function
+        // runs here as anywhere, through its effect record.
+        let members = mesh.view().members().len();
         let order = match route {
             Route::Any => None,
             Route::Key(key) => {
-                let at = again as usize % others.max(1);
-                let order = mesh.key_order(&key, false, at + TRIES);
+                let at = again as usize % members.max(1);
+                let order = mesh.key_order(&key, true, at + TRIES);
                 Some(order[at.min(order.len())..].to_vec())
             }
         };
         let answer = mesh
-            .routed(order, false, again, function, args, handles, deadline, from)
+            .routed(order, true, again, function, args, handles, deadline, from)
             .await;
         drop(root);
         answer
@@ -123,7 +129,8 @@ impl WorkerState {
     /// The deadline of the calls the component makes now: that of the call
     /// it runs, or the host's own outside one.
     pub(super) fn call_deadline(&self) -> Deadline {
-        self.deadline
+        self.context()
+            .deadline
             .unwrap_or_else(|| self.mesh.driver.deadline(CALL_DEADLINE))
     }
 
@@ -174,6 +181,7 @@ impl WorkerState {
             )));
         };
         let deadline = self.call_deadline();
+        let caller = self.context().caller;
         let (pedigree, root, again) = self.begin(&function, &args);
         Ok(Ok(Prepared {
             mesh: self.mesh.clone(),
@@ -182,7 +190,7 @@ impl WorkerState {
             handles,
             deadline,
             from: Origin {
-                caller: self.caller.clone(),
+                caller,
                 pedigree: Some(pedigree),
                 ..Default::default()
             },
@@ -251,15 +259,10 @@ impl call::HostGather for WorkerState {
         function: String,
         args: WitValue,
     ) -> wasmtime::Result<u32> {
+        // Every worker of the group, this one too: it runs its call in
+        // place.
         let me = self.me;
-        let workers: Vec<_> = self
-            .mesh
-            .view()
-            .members()
-            .iter()
-            .copied()
-            .filter(|&w| w != me)
-            .collect();
+        let workers: Vec<_> = self.mesh.view().members().to_vec();
         let prepared = self.prepare(function, args)?;
         let g = self.table.get_mut(&gather)?;
         let tag = g.next;
@@ -284,18 +287,25 @@ impl call::HostGather for WorkerState {
                     .from
                     .pedigree
                     .expect("a prepared call has its pedigree");
-                let answer = call
-                    .mesh
-                    .peer_call(
-                        worker,
-                        &call.function,
-                        call.args.clone(),
-                        handles,
-                        call.from.caller.as_deref(),
-                        pedigree,
-                        call.deadline,
-                    )
-                    .await;
+                let answer = if worker == me {
+                    let (function, args) = (call.function.clone(), call.args.clone());
+                    let from = call.from.clone();
+                    call.mesh
+                        .call_local(function, args, handles, from, call.deadline)
+                        .await
+                } else {
+                    call.mesh
+                        .peer_call(
+                            worker,
+                            &call.function,
+                            call.args.clone(),
+                            handles,
+                            call.from.caller.as_deref(),
+                            pedigree,
+                            call.deadline,
+                        )
+                        .await
+                };
                 arrive(&shared, tag, answer);
             }));
         }

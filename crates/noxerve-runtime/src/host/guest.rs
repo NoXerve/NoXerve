@@ -134,7 +134,7 @@ impl types::HostCallable for WorkerState {
         }
         let answer = self
             .mesh
-            .invoke(&target, value, handles, self.pedigree)
+            .invoke(&target, value, handles, self.context().pedigree)
             .await;
         self.answer(answer)
     }
@@ -195,10 +195,8 @@ impl WorkerState {
         function: &str,
         args: &[Value],
     ) -> (Pedigree, Option<crate::pedigree::RootGuard>, u32) {
-        let (pedigree, root) = self.mesh.begin(self.pedigree, function, args);
-        let n = self.attempts.entry(pedigree.request).or_insert(0);
-        let attempt = *n;
-        *n += 1;
+        let (pedigree, root) = self.mesh.begin(self.context().pedigree, function, args);
+        let attempt = self.attempt(pedigree.request);
         (pedigree, root, attempt)
     }
 
@@ -237,7 +235,7 @@ impl WorkerState {
             order[at.min(order.len())..].to_vec()
         });
         let from = crate::mesh::Origin {
-            caller: self.caller.clone(),
+            caller: self.context().caller,
             pedigree: Some(pedigree),
             ..Default::default()
         };
@@ -273,7 +271,7 @@ impl WorkerState {
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
         let (pedigree, _root, _) = self.begin(&function, &args);
-        let caller = self.caller.clone();
+        let caller = self.context().caller;
         let answers = self
             .mesh
             .broadcast(&function, args, handles, caller, pedigree, wait)
@@ -345,7 +343,7 @@ impl peer::Host for WorkerState {
     }
 
     async fn caller(&mut self) -> wasmtime::Result<Option<peer::CallerInfo>> {
-        Ok(self.caller.as_deref().map(|c| peer::CallerInfo {
+        Ok(self.context().caller.as_deref().map(|c| peer::CallerInfo {
             subject: c.subject.clone(),
             groups: c.groups.clone(),
             credential_id: c.id.0.clone(),

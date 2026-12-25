@@ -367,7 +367,7 @@ impl WorkerState {
     /// credential may) is refused: presented as it is, any worker that
     /// received it could act as the caller.
     fn on_behalf(&mut self, service: Option<&str>) -> Result<Option<Presenting>, WitError> {
-        let Some(caller) = self.caller.clone() else {
+        let Some(caller) = self.context().caller else {
             return Ok(None);
         };
         let me = self.mesh.peer_id();

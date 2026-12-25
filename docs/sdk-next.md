@@ -259,8 +259,8 @@ struct Shop {
     #[hold(assign)] reporter: Hold,
     /// The billing service.
     #[import] billing: Service<pay::Billing>,
-    /// Prices this worker has looked up: lost when the worker stops, never shared.
-    #[memory] prices: RefCell<HashMap<String, u64>>,
+    /// The currency this worker prices in, read at start: lost when the worker stops, never shared.
+    #[memory] currency: String,
 }
 ```
 
@@ -274,7 +274,7 @@ struct Shop {
 | `#[hold]`, `#[hold(assign)]`, `#[hold(voters = n)]` | a hold that workers contend for, or that the runtime library assigns | `Hold<G, hold::H>` |
 | `#[object]` | a keyed object | `Objects<G, K, O>` |
 | `#[import]` | a service this one calls, and its version range | `Service<G, I>` with a stub per function |
-| `#[memory]` | data in this worker's memory only. It is lost on restart, never replicated, and is a cache at most (rule S1). | the field itself |
+| `#[memory]` | data in this worker's memory only, set at start and read by its calls. It is lost on restart, never replicated, and is a cache at most (rule S1). It holds no cell, lock or atomic, because a worker runs several calls at once ([Many calls at once in one worker](#many-calls-at-once-in-one-worker)). | the field itself |
 | `#[scope(machine)]` on state | a copy per node instead of per group | the same, with a narrower scope |
 
 The macro rewrites the struct into `Shop<'call, G>`. Each field gets the handle type for the grade `G` of the function being run. Inside a method, `self` is the call's view of the service: it borrows the running call and is typed by the method's law. The author writes `struct Shop` and `impl Shop` and never names the generics.
@@ -289,6 +289,7 @@ A helper, which is a function without `pub`, is compiled for every grade it is c
 | a field without an attribute | compile | ``declare what `stock` is: `#[merge]`, `#[linearizable]`, `#[memory]` or another`` |
 | a name declared both by an attribute and in `manifest.toml` | pack | names both places |
 | `#[memory]` holding a `Token` or another call's view | compile | `Token` and the view do not outlive their call |
+| a field whose type is a cell, a lock or an atomic (`Cell`, `RefCell`, `Mutex`, `RwLock`, `OnceCell`, `OnceLock`, `Atomic*` and the like) | compile | ``` `count`: `Cell` is interior mutability, which would let one call change what another call sees ``` (`interior_field`) |
 
 **Serves:** principle 1 (a service declares what it is, and code reaches only what is declared), decision checklist question 4 (each declaration has one place), principle 16 (generated code inlines into the call, and the SDK stays one module).
 
@@ -424,7 +425,7 @@ A call made outside any call, from `start` or from a hold's hook, has no deadlin
 **Calls that come back.** A hosted component runs one call at a time, until the asynchronous platform interface lets it run several. Two rules cover calls that come back to a worker:
 
 - **Run in place.** A call to a `read-only`, `idempotent` or unkeyed `once` function that routes to its caller's own worker runs there, as a nested call. Rule S1 makes this correct, because such a function holds nothing bound to the instance. An unkeyed `once` callee is called only from a `once` caller, which is never repeated, so it still runs once. π relies on it.
-- **Never in place for a keyed `once` function.** Its effect record is what takes each key once, whichever worker a copy reaches, and a body run in place writes none: a retried `idempotent` caller alone in its group would run it twice for one key. So its call has no body to run here, `on_all` does not compile for it (`on_all_keyed`), and a worker alone in its group fails the call with `unavailable` until NoXerve itself runs it through the record.
+- **Never in place for a keyed `once` function.** Its effect record is what takes each key once, whichever worker a copy reaches, and a body run in place writes none: a retried `idempotent` caller alone in its group would run it twice for one key. So its call has no body to run here, and `on_all` does not compile for it (`on_all_keyed`). Through the `call` import, NoXerve itself runs such a call on the caller's worker when routing sends it there: as a task of the same instance, through its effect record, written and checked exactly as for a remote callee ([Many calls at once in one worker](#many-calls-at-once-in-one-worker)).
 - **Refused at once.** Any other call whose path comes back to a worker that is waiting in the same call tree is refused with `Error::Cycle`. The error names the path as `service.function` at each hop, and there is no setting for re-entry. Each call carries its path from its root, as it already carries its root ([R8](foundations.md#r8-effect-keys)), so the refusal needs no message of its own.
 
 **Refused.**
@@ -962,7 +963,7 @@ After: the functions are typed methods, and the exchange asks every worker inste
 struct Pair {
     #[merge] notes: Keyed<String, String>,
     #[linearizable] topic: Register<String>,
-    #[memory] count: Cell<i64>,
+    #[linearizable] count: Register<i64>,
 }
 
 #[noxerve::service]
@@ -975,8 +976,12 @@ impl Pair {
     #[idempotent]
     pub fn counter(&self) -> Callable<(), i64> {
         self.callable(|this, ()| async move {
-            this.count.set(this.count.get() + 1);
-            Ok(this.count.get())
+            this.count
+                .modify(|n| {
+                    let next = n.unwrap_or(&0) + 1;
+                    Ok((Some(next), next))
+                })
+                .await
         })
     }
 
@@ -1201,7 +1206,7 @@ The platform package becomes `noxerve:platform@0.2.0`. A host links 0.1 and 0.2 
 | Change | Why | Status |
 |---|---|---|
 | The host carries the deadline of the call a component runs into every call, callable invocation, kernel call and state operation the component makes, and ends each by it. | rule S3 without durations in service code; G4 for hosted components | in flight in the runtime library (hosted-function deadlines) |
-| The host runs a component's calls and waits concurrently, through the asynchronous platform interface. | spreads that run at once; cancellation by drop; hooks that wait while a hold is held | in flight (asynchronous platform interface) |
+| The host runs a component's calls and waits concurrently, through the asynchronous platform interface. | spreads that run at once; cancellation by drop; hooks that wait while a hold is held | in progress: `call` and `gather` behind the WIT feature `calls`, and one serving loop per worker ([below](#many-calls-at-once-in-one-worker)) |
 | The host exposes the `log` kind to components. | `Log` handles | in flight (log-kind exposure) |
 | The host knows each running call's law and refuses imports it does not allow: a write in a `read-only` call; an unkeyed `once` call from an `idempotent` call; and, in an `idempotent` call, a whole-value write to a merge key the call read first. | the floor under the grades for every language | new |
 | Each call carries its path. A call to a `read-only`, `idempotent` or unkeyed `once` function that lands on its caller's worker runs in place; a keyed `once` call that lands there runs through its effect record, written and checked as for any other worker; any other call that comes back to a waiting worker is refused with `cycle`. | calls that come back | new; lands in the calls state machine of the worker's deterministic core |
@@ -1209,6 +1214,39 @@ The platform package becomes `noxerve:platform@0.2.0`. A host links 0.1 and 0.2 
 | `compare-and-set`, fenced writes and typed values in `state.table` | linearizable and fenced state for components | compare-and-set exists for program workers; fenced writes to keyed state are new in the runtime library |
 | Calls through imports in user mode, with the link-time check of laws | `#[import]` fields | planned in the runtime library (calls to other services) |
 | Retries and second copies follow the callee's law and counted overtakes, never a caller's count or a time. | rule 3 | retries by law exist; second copies by counted overtakes come with zero time for calls |
+
+### Many calls at once in one worker
+
+**Rule.** A worker may run several calls of its exports at once. Each call sees the service as if every other call ran on another worker of the same group. Nothing a call does in place is visible to another call except through NoXerve, under the callee's law.
+
+The SDK makes the rule hold by construction:
+
+1. A service struct has only declared fields: handles to NoXerve state, and data set at start. No field lets one call change something for another. The macro refuses a field whose type is a cell, a lock or an atomic (`interior_field`). It sees only the names of types, so an alias or a wrapper goes unseen.
+2. Every export gets `&self`, never `&mut self`. The generated code holds no lock over a call, so one call that waits does not stop another.
+3. Each state operation is one NoXerve operation under the law. It already has to be correct when another worker runs the same function at the same time, so two calls in one instance add no new interleaving.
+4. In place, a call's path check runs as it does across workers. A call that would come back to a function still waiting on its chain is refused with `cycle`, so a call in place never recurses into a call that waits on it.
+5. Rust statics, `thread_local!` and interior mutability reached through them are outside the model. They act as a cache that each worker, and each call, may see in a different state.
+
+**How the host runs it.** Each worker serves its jobs in one loop on its store. Each call and each callable invocation is a task of the component model. A task that waits on an import that gives up the store, such as `call.call` or `gather.next`, leaves the instance to the other tasks. The component model does not tell an import which call it runs for. So the task-group hook tells the host which group of tasks runs, and the host keeps each group's caller, pedigree, deadline and attempts. The calls a task makes inherit these. Exports and imports that hold the store keep running one at a time: synchronous exports, and the 0.1 `peer` interface, which waits while it holds the store.
+
+**In place.** Routing counts the caller's own worker among the group's workers. A call that it sends there runs in place, as a task of the same instance:
+
+- a call to a `read-only`, `idempotent` or unkeyed `once` function runs as it would on any worker;
+- a call to a keyed `once` function runs through its effect record, which is written and checked exactly as for a remote callee, so the key still runs once (`a_keyed_call_to_its_own_worker_runs_through_its_record`).
+
+A gather of every worker (`add-all`) includes this worker, which runs its own call in place.
+
+**The limit.** A worker runs at most 64 calls at once, the task slots. Its links never stop reading. A call over the limit waits, admitted and unstarted, in a queue of at most 64 calls. It counts as load where it was sent from, and it ends by its own deadline. Two kinds of call take no slot:
+
+- a call whose call tree already runs a task on this worker, so that a chain that comes back to its worker (A.f → B.g → A.h) never waits on itself;
+- a call the worker makes to itself in place, which belongs to the tree of the call that made it.
+
+One instance runs one task at a time, so the slots bound how many calls wait inside it and what they keep in its memory, not how many run in parallel. 64 is a first choice, to be measured. When the queue is full, a new call is refused at once with `refused("worker at its limit")`. On the wire, the refusal is an `unavailable` failure whose message begins `refused:`. That needs no new frame or failure kind, and a dedicated kind can come with the next wire change. Each refusal is counted, and none is dropped silently. The call never started, so routing treats the refusal as load: the caller's NoXerve sends the call to another worker if the callee's law allows it, that is for a `read-only`, `idempotent` or keyed `once` function. Credit frames, which would let a caller see a worker's free slots before it sends, are left to a later wire step.
+
+**Known limits.**
+
+- NoXerve cannot stop a guest task that is running. Dropping a task's future cancels the waits it has made, but the code between two waits runs on to the next wait. Epoch interruption would trap the whole instance, so it is not used to stop one call.
+- There is no cancel frame on the wire yet. Dropping a call to another worker stops only the waiting for it; the callee runs the call to its end.
 
 ### What stays
 
