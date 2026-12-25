@@ -183,7 +183,7 @@ proptest! {
 }
 
 /// Of two entries of a member that name different starts, the one of the
-/// later start wins, whatever their incarnations, as in the view: a death
+/// later start wins, whatever their incarnations, as in the view. A death
 /// of an earlier start at a higher incarnation, or its tombstone, ends no
 /// later start, and a later start's tombstone ends every earlier one. So a
 /// member that restarts is alive in every list as soon as its record of the
@@ -215,7 +215,7 @@ fn an_entry_of_a_later_start_wins_whatever_its_incarnation() {
 }
 
 /// A larger rank is a larger entry, also of incarnations the rank does not
-/// tell apart: of an incarnation of 2³² - 1 or more, entries of one start
+/// tell apart. Of an incarnation of 2³² - 1 or more, entries of one start
 /// have one rank, and are sent whole.
 #[test]
 fn a_larger_rank_is_a_larger_entry_at_any_incarnation() {

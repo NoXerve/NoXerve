@@ -579,6 +579,8 @@ CHECKS = {
     "tests::an_earlier_grave_does_not_forget_a_later_starts_tombstone",
     "suspects-the-earlier-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
     "tests::a_suspicion_of_a_later_start_names_that_start",
+    "list-verdict-by-incarnation": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "tests::merge::a_full_list_suspects_a_later_start_whatever_its_incarnation",
     "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
     "tests::a_member_not_in_the_group_yet_gives_no_list",
     "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "

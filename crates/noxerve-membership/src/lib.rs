@@ -360,9 +360,9 @@ pub struct Membership {
     watched_last: Option<WorkerId>,
     forwards: BTreeMap<u64, Forward>,
     rumors: Rumors,
-    /// Dead and left members: the progress when they were buried, and the
-    /// incarnation and start buried, as one incarnation may come again in
-    /// a later start.
+    /// Dead and left members, with the progress when they were buried and
+    /// the incarnation and start buried, as one incarnation may come again
+    /// in a later start.
     graves: VecDeque<(u64, WorkerId, u64, Start)>,
     /// Members declared dead after they were in the view, to try again.
     lost: BTreeMap<WorkerId, Lost>,

@@ -4,7 +4,7 @@
 //!
 //! # The object
 //!
-//! Names are worker ids. An [`Entry`] is an element of a chain: the entry
+//! Names are worker ids. An [`Entry`] is an element of a chain. The entry
 //! of the start that comes after wins, by the [`START_KEY`] its metadata
 //! names, whatever the incarnations, as in the view (protocol.md, section
 //! 9.2), and an entry that names none counts as start 0; of one start, the
@@ -17,7 +17,7 @@
 //! incarnation, as its entries are signed by it (planned); the last rules
 //! make the order total for any input. Its rank ([`Item::rank`]) is the
 //! start, the incarnation up to 2³² - 1, the state, whether it is a
-//! tombstone, and the first 29 bits of the fingerprint: two entries that
+//! tombstone, and the first 29 bits of the fingerprint. Two entries that
 //! differ and share a rank, by their strings or both at an incarnation of
 //! 2³² - 1 or more, are sent whole, as their digests still differ.
 //!
@@ -28,7 +28,7 @@
 //!   address and metadata but for its start, a few bytes, so that the
 //!   verdict still names the start it is on. It wins over the entry it was, so
 //!   forgetting spreads by itself, and over every entry of the member of an
-//!   earlier start, or of its start with an older incarnation: no list,
+//!   earlier start, or of its start with an older incarnation, so no list,
 //!   however old, brings the member back alive. Only a later start does, or
 //!   a new incarnation, which the member takes as it refutes. Tombstones go
 //!   when the worker id is removed for good by agreement (planned).
@@ -129,7 +129,7 @@ impl Entry {
     }
 
     /// The start its metadata names ([`START_KEY`]), and 0 if it names
-    /// none: the list orders entries by it first.
+    /// none. The list orders entries by it first.
     pub fn start(&self) -> u64 {
         start_of(&self.about.1).unwrap_or(0)
     }
@@ -249,8 +249,9 @@ impl Item<WorkerId> for Entry {
 
     const RANKED: bool = true;
 
-    /// The start, then the low 64 bits: the incarnation in 32, the state in
-    /// 2, whether it is a tombstone, and the fingerprint's first 29 bits. Of
+    /// The start, then the low 64 bits, which hold the incarnation in 32,
+    /// the state in 2, whether it is a tombstone, and the fingerprint's
+    /// first 29 bits. Of
     /// an incarnation of 2³² - 1 or more, the low bits are those of
     /// 2³² - 1 and nothing else, so that a larger rank is always a larger
     /// entry.

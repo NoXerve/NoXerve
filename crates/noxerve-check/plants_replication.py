@@ -373,7 +373,7 @@ PLANTS = {
         )
     ],
     # The member list orders entries by incarnation first, as the view did
-    # before: a death of an old start at a higher incarnation ends the next.
+    # before, so a death of an old start at a higher incarnation ends the next.
     "list-incarnation-first": [
         (
             MEMBERSHIP + "list.rs",
@@ -385,7 +385,7 @@ PLANTS = {
         )
     ],
     # A grave forgets the member's record at its incarnation, whatever start
-    # it is of: the grave of an earlier start forgets a later one too soon.
+    # it is of, so the grave of an earlier start forgets a later one too soon.
     "grave-of-any-start": [
         (
             MEMBERSHIP + "verdict.rs",
@@ -394,12 +394,22 @@ PLANTS = {
         )
     ],
     # A suspicion of a later start is taken on the record of the earlier
-    # one: by its incarnation, and naming the earlier start.
+    # one, by its incarnation, and names the earlier start.
     "suspects-the-earlier-start": [
         (
             MEMBERSHIP + "verdict.rs",
             "            if by_start == Some(true) && old_status.in_view() {\n",
             f"            if by_start == Some(true) && old_status.in_view() && !{on('suspects-the-earlier-start')} {{\n",
+        )
+    ],
+    # A full list's verdict is taken at once, without a suspicion, when it is
+    # of a later start at a lower incarnation than the record held alive.
+    "list-verdict-by-incarnation": [
+        (
+            MEMBERSHIP + "verdict.rs",
+            "                .is_some_and(|r| r.status == Status::Alive && reaches(r, &u));\n",
+            "                .is_some_and(|r| r.status == Status::Alive && if "
+            f"{on('list-verdict-by-incarnation')} {{ u.incarnation >= r.incarnation }} else {{ reaches(r, &u) }});\n",
         )
     ],
     # A verdict on one lifetime of a member reaches all of its lifetimes.

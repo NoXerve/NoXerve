@@ -321,8 +321,8 @@ fn a_record_of_a_later_start_wins_whatever_its_incarnation() {
     assert_eq!(out.events, vec![Event::Joined(2, Some(30))]);
 }
 
-/// A suspicion of a later start than the record held is one of that start:
-/// the record takes its address and metadata, and the suspicion and its
+/// A suspicion of a later start than the record held is one of that start.
+/// The record takes its address and metadata, and the suspicion and its
 /// event name the later start, at whatever incarnation, also over a
 /// suspicion of the earlier start.
 #[test]
@@ -921,7 +921,7 @@ fn tombstones_expire_after_the_others_progress() {
 
 /// One incarnation may be buried in two starts. The grave of the earlier
 /// start, once its time is up, does not forget the tombstone of the later
-/// one, which is forgotten only at its own time: until then no gossip of
+/// one, which is forgotten only at its own time, and until then no gossip of
 /// the later start's life brings it back.
 #[test]
 fn an_earlier_grave_does_not_forget_a_later_starts_tombstone() {

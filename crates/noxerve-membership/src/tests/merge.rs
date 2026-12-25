@@ -189,6 +189,31 @@ fn a_full_list_suspects_a_member_held_alive_that_it_declares_dead() {
     assert_eq!(out.events, vec![Event::Died(4, None)]);
 }
 
+/// A full list's verdict on a later start than the one held alive is a
+/// suspicion only, whatever its incarnation, as one on the start held at
+/// its incarnation or a higher one is. One on an earlier start changes
+/// nothing.
+#[test]
+fn a_full_list_suspects_a_later_start_whatever_its_incarnation() {
+    let mut m = with_members([3, 4]);
+    m.receive(2, gossip(0, vec![of_start(alive(2, 5), "20")]));
+    let sync = |heartbeat, members| Message::Sync {
+        heartbeat,
+        members,
+        reply: false,
+    };
+    let earlier = with(of_start(alive(2, 9), "10"), Status::Dead);
+    assert_eq!(m.receive(3, sync(1, vec![earlier])).events, vec![]);
+    assert_eq!(m.status(2), Some(Status::Alive));
+    let later = with(of_start(alive(2, 0), "30"), Status::Dead);
+    let out = m.receive(3, sync(2, vec![later]));
+    assert_eq!(
+        out.events,
+        vec![Event::Updated(2), Event::Suspected(2, Some(30))]
+    );
+    assert_eq!(m.status(2), Some(Status::Suspect));
+}
+
 /// A tombstone, a dead or left record with an empty address and no
 /// metadata, is a verdict to the view like any other: about a member the
 /// view knows, it keeps the address and metadata that it knew; about one

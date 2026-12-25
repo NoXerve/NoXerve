@@ -351,9 +351,10 @@ impl Membership {
 
     /// Merges a full member list from `from`. A list may come from the
     /// other side of a healed partition, whose dead verdicts were given
-    /// without this member's side: a member that this one holds alive, at
-    /// the incarnation the list declares dead or a higher one, is only
-    /// suspected on the list's word, accused by `from`. If it is alive it
+    /// without this member's side. A member that this one holds alive is
+    /// only suspected on the list's word, accused by `from`, when the list
+    /// declares dead the start held at its incarnation or a higher one, or
+    /// a later start at any incarnation. If it is alive it
     /// refutes, which both sides accept; if not, the suspicion ends in a
     /// verdict as any other. Gossip, unlike a list, carries verdicts as
     /// they are given, and they apply at once.
@@ -362,7 +363,7 @@ impl Membership {
             let alive = self
                 .members
                 .get(&u.id)
-                .is_some_and(|r| r.status == Status::Alive && u.incarnation >= r.incarnation);
+                .is_some_and(|r| r.status == Status::Alive && reaches(r, &u));
             if u.status == Status::Dead && alive {
                 self.apply(Update {
                     status: Status::Suspect,
@@ -492,6 +493,14 @@ impl Membership {
         // suspicion, death or departure of an earlier start never ends a
         // later one, which stays in the view, is probed, and is declared
         // dead itself if it dies.
+        //
+        // This order is the one of `reaches`. It is one order only among
+        // records that all name a start or all name none. A worker of the
+        // runtime names its start in every record it makes, and the records
+        // others make of it copy that metadata, so no correct worker sends
+        // the mix. Over a mix it is not transitive (start 20 at incarnation
+        // 1 loses to none at 5, which loses to start 10 at 9, which loses to
+        // start 20), and the view then takes the records as they come.
         let by_start = match (start_of(&r.meta), start_of(&u.meta)) {
             (Some(held), Some(heard)) if held != heard => Some(starts_after(heard, held)),
             _ => None,
@@ -508,10 +517,15 @@ impl Membership {
             *at = (*at).max(end);
         }
         if u.status == Status::Suspect {
-            // A suspicion of a later start is one of the start it names: the
+            // A suspicion of a later start is one of the start it names. The
             // record held, of an earlier start and in the view, takes that
             // start's address and metadata and its incarnation, alive, and
-            // the suspicion is then on it, and names it.
+            // the suspicion is then on it, and names it. A suspicion of the
+            // earlier start that it replaces ends with no `Recovered`, unlike
+            // one that an alive record of a later start ends. That event
+            // says the start it names is alive, and here neither start is
+            // known to be. The earlier one did not refute, and the later one is
+            // suspected, which the `Suspected` event that follows tells.
             if by_start == Some(true) && old_status.in_view() {
                 let r = self.members.get_mut(&u.id).expect("known member");
                 r.addr.clone_from(&u.addr);
@@ -691,6 +705,16 @@ impl Membership {
                 self.rumors.remove(id);
             }
         }
+    }
+}
+
+/// Whether `u` is news to `r` by start first: of a later start than the one
+/// `r` names, whatever its incarnation, or, where both name the same start
+/// or one names none, at `r`'s incarnation or a higher one.
+fn reaches(r: &Record, u: &Update) -> bool {
+    match (start_of(&r.meta), start_of(&u.meta)) {
+        (Some(held), Some(heard)) if held != heard => starts_after(heard, held),
+        _ => u.incarnation >= r.incarnation,
     }
 }
 
