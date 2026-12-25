@@ -91,14 +91,65 @@ fn a_restarted_voter_knows_that_its_workers_last_start_is_over() {
     }
 }
 
-/// A worker that held starts again and holds again, and only then do the
-/// other workers hear that its old start died, as they may when the news
-/// is slow, by gossip that wins over the new start's record. The voters take that start alone for dead: the one that holds
-/// is the new one, which said hello, and no other worker gets the hold.
-#[test]
-fn a_late_death_of_an_old_start_leaves_the_next_start_its_hold() {
+/// Has the worker on machine `machine` hear, by gossip from the one on
+/// machine `from`, that start `old` of worker `id` died, at an incarnation
+/// above the record it holds of `id`: news of an old start's death that
+/// comes late, from a member that held that start at a higher incarnation.
+fn hear_a_late_death(group: &Group, machine: u64, from: u64, id: WorkerId, old: u64) {
     use crate::machines::view;
     use noxerve_membership::{Message, START_KEY, Status, Update};
+    let mesh = group.worker(machine).unwrap().mesh().clone();
+    let late = mesh
+        .with_membership(|m| {
+            let r = m.member(id).expect("the worker is known");
+            let mut meta = r.meta.clone();
+            meta.insert(START_KEY.into(), old.to_string());
+            Update {
+                id,
+                incarnation: r.incarnation + 5,
+                status: Status::Dead,
+                addr: r.addr.to_string(),
+                meta,
+                accuser: None,
+            }
+        })
+        .expect("a membership");
+    mesh.step_view(view::Input::Receive {
+        from: group.worker(from).unwrap().id(),
+        link: 0,
+        message: Message::Gossip {
+            heartbeat: 0,
+            gossip: vec![late],
+        },
+    });
+}
+
+/// Whether worker `machine` is refused the hold that `holder` has.
+async fn refused_for(group: &Group, machine: u64, holder: WorkerId) -> Result<(), String> {
+    let refused = group
+        .worker(machine)
+        .unwrap()
+        .hold("lead")
+        .unwrap()
+        .try_acquire()
+        .await;
+    match refused {
+        Err(HoldError::Refused(Refusal::Held { holder: h } | Refusal::Named { holder: h }))
+            if h == holder =>
+        {
+            Ok(())
+        }
+        other => Err(format!("{other:?}")),
+    }
+}
+
+/// A worker that held starts again and holds again, and only then do the
+/// other workers hear that its old start died, as they may when the news
+/// is slow, by gossip that wins over the new start's record. The voters
+/// take that start alone for dead: the one that holds is the new one, and
+/// no other worker gets the hold.
+#[test]
+fn a_late_death_of_an_old_start_leaves_the_next_start_its_hold() {
     for seed in seeds().0 {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
@@ -118,44 +169,55 @@ fn a_late_death_of_an_old_start_leaves_the_next_start_its_hold() {
             group.world.sleep(millis(500)).await;
             let id = group.worker(1).unwrap().id();
             assert_ne!(group.worker(1).unwrap().mesh().incarnation, old);
-            // News of the old start's death, at an incarnation above the
-            // new start's record, as a member that held the old one at a
-            // higher incarnation sends it.
-            for (machine, from) in [(2, 3), (3, 2)] {
-                let mesh = group.worker(machine).unwrap().mesh().clone();
-                let late = mesh
-                    .with_membership(|m| {
-                        let r = m.member(id).expect("worker 1 is known");
-                        let mut meta = r.meta.clone();
-                        meta.insert(START_KEY.into(), old.to_string());
-                        Update {
-                            id,
-                            incarnation: r.incarnation + 5,
-                            status: Status::Dead,
-                            addr: r.addr.to_string(),
-                            meta,
-                            accuser: None,
-                        }
-                    })
-                    .expect("a membership");
-                mesh.step_view(view::Input::Receive {
-                    from: group.worker(from).unwrap().id(),
-                    link: 0,
-                    message: Message::Gossip {
-                        heartbeat: 0,
-                        gossip: vec![late],
-                    },
-                });
+            hear_a_late_death(&group, 2, 3, id, old);
+            hear_a_late_death(&group, 3, 2, id, old);
+            let refused = refused_for(&group, 2, id).await;
+            assert_eq!(refused, Ok(()), "seed {seed}");
+            assert_eq!(lead(1).held(), Some(held), "seed {seed}");
+        });
+    }
+}
+
+/// As above, and a voter restarts, cut off from the holder so that the
+/// holder's start says no hello to it: it learns of the holder only from
+/// its stored grant and membership's record, which the late death of the
+/// old start won. That record names the old start, and says nothing of
+/// the holder's, so the voter still keeps the hold for it.
+#[test]
+fn a_restarted_voter_takes_no_late_death_of_an_old_start_for_the_holders() {
+    use noxerve_membership::Status;
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
             }
-            let refused = lead(2).try_acquire().await;
-            assert!(
-                matches!(
-                    refused,
-                    Err(HoldError::Refused(Refusal::Held { holder } | Refusal::Named { holder }))
-                        if holder == id
-                ),
-                "seed {seed}: {refused:?}"
-            );
+            group.whole().await;
+            let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
+            let old = group.worker(1).unwrap().mesh().incarnation;
+            lead(1).acquire().await.unwrap();
+            group.crash(1);
+            group.start(1).await;
+            group.whole().await;
+            let held = lead(1).acquire().await.unwrap();
+            group.world.sleep(millis(500)).await;
+            let id = group.worker(1).unwrap().id();
+            group.world.cut(1, 3);
+            group.world.sleep(millis(500)).await;
+            group.crash(3);
+            group.start(3).await;
+            let knows = || {
+                let w = group.worker(3).unwrap();
+                w.mesh().with_membership(|m| m.status(id)).flatten() == Some(Status::Alive)
+            };
+            group
+                .until("the restarted voter knows the holder", knows)
+                .await;
+            hear_a_late_death(&group, 3, 2, id, old);
+            hear_a_late_death(&group, 2, 3, id, old);
+            let refused = refused_for(&group, 2, id).await;
+            assert_eq!(refused, Ok(()), "seed {seed}");
             assert_eq!(lead(1).held(), Some(held), "seed {seed}");
         });
     }

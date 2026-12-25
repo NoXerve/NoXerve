@@ -549,6 +549,7 @@ impl Membership {
             }
             Status::Suspect => unreachable!("handled above"),
             Status::Dead => {
+                self.take_start(&u);
                 self.set_status(u.id, u.incarnation, Status::Dead);
                 if was_in {
                     // The start the news declares dead: the one its record
@@ -557,6 +558,7 @@ impl Membership {
                 }
             }
             Status::Left => {
+                self.take_start(&u);
                 self.set_status(u.id, u.incarnation, Status::Left);
                 if was_in {
                     self.out.events.push(Event::Left(u.id, start_of(&u.meta)));
@@ -621,6 +623,20 @@ impl Membership {
                     });
                 }
             }
+        }
+    }
+
+    /// Takes the start that a death or departure `u` names, if it names one,
+    /// into the record it wins over, which keeps its other strings: the
+    /// record is of the start that ended, which may be older than the one
+    /// held, as when news of an old start's death comes late. Whoever reads
+    /// the record, as a hold voter that restarted, so reads which start is
+    /// over.
+    fn take_start(&mut self, u: &Update) {
+        if let Some(start) = u.meta.get(START_KEY)
+            && let Some(r) = self.members.get_mut(&u.id)
+        {
+            r.meta.insert(START_KEY.into(), start.clone());
         }
     }
 

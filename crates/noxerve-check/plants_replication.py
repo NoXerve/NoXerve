@@ -344,6 +344,24 @@ PLANTS = {
             f"            .filter(|_| !{on('tombstone-forgets-the-start')});\n",
         )
     ],
+    # The voter's seed takes a dead record of the holder's worker for a
+    # verdict on the holder, whatever start the record names.
+    "seeds-any-start": [
+        (
+            RUNTIME + "hold.rs",
+            "            Some(Status::Dead | Status::Left) => start.is_some_and(of_the_holder),\n",
+            f"            Some(Status::Dead | Status::Left) => {on('seeds-any-start')} || start.is_some_and(of_the_holder),\n",
+        )
+    ],
+    # Membership keeps the start of the record a death wins over, so the
+    # record names a start that runs.
+    "dead-record-keeps-its-start": [
+        (
+            MEMBERSHIP + "verdict.rs",
+            "        if let Some(start) = u.meta.get(START_KEY)\n",
+            f"        if let Some(start) = u.meta.get(START_KEY).filter(|_| !{on('dead-record-keeps-its-start')})\n",
+        )
+    ],
     "dials-no-voter": [
         (
             RUNTIME + "machines/links.rs",

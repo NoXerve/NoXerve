@@ -1752,26 +1752,32 @@ impl HoldRt {
     }
 
     /// Tells the voter what membership knows of the holder its state
-    /// names: whether its lifetime is over. A worker that membership does
-    /// not know, once the view has settled, counts as gone. A voter that
-    /// restarted learns this way of deaths that happened before it.
+    /// names: whether its lifetime is over. A voter that restarted learns
+    /// this way of deaths that happened before it.
     ///
-    /// Only of a lifetime that has not said hello to this worker since it
-    /// started: of one that has, every verdict since came as an event, each
-    /// on the start that its record names, and membership's status of the
-    /// worker now may be that of another start, as when news of an older
-    /// start's death comes after the holder's hello.
+    /// Membership's record of the holder's worker counts as a verdict on
+    /// the holder only if it names the holder's own start, or one that
+    /// succeeds it: a dead or left record of an older start, as news of an
+    /// old start's death that comes after the holder's start began, says
+    /// nothing of the holder. A worker that membership does not know, once
+    /// the view has settled, counts as gone.
     fn seed(&self, mesh: &Arc<Mesh>) {
         let d = self.desk.durable();
         let Some(h) = d.holder.filter(|h| h.worker != self.me) else {
             return;
         };
-        if self.lock().lifetimes.get(&h.worker) == Some(&h.incarnation) {
-            return;
-        }
-        let status = mesh.with_membership(|ms| ms.status(h.worker)).flatten();
+        let (status, start) = mesh
+            .with_membership(|ms| {
+                let start = ms
+                    .member(h.worker)
+                    .and_then(|m| noxerve_membership::start_of(m.meta));
+                (ms.status(h.worker), start)
+            })
+            .unwrap_or_default();
+        let of_the_holder =
+            |s: Incarnation| s == h.incarnation || crate::incarnation::succeeds(s, h.incarnation);
         let gone = match status {
-            Some(Status::Dead | Status::Left) => true,
+            Some(Status::Dead | Status::Left) => start.is_some_and(of_the_holder),
             None => self.settled(mesh),
             Some(Status::Alive | Status::Suspect) => false,
         };
