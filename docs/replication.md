@@ -506,44 +506,50 @@ A worker that left every view before another joined is not waited for, so it kee
 **The stem set (designed, not built yet).** The catch-up above asks every worker, so a join costs `n` questions and answers, and a group of `n` forms with about `n²` of them. The stem set replaces it ([foundations.md, section 8](foundations.md#8-replica-sets-and-quorum-systems)): a first set is computed from an agreed set of workers, not learned from all of them.
 
 - **What it is.** A chain of sets of lifetimes `T_0, T_1, …`, one per epoch of one epoch counter, with `T_0` the founder's lifetime. Its **keepers** are the first `t` lifetimes of `T_e` by placement under the domain `stem`, spread over the hierarchy as a replica set is, with `t` the largest odd number at most `min(5, |T_e|)`. Each epoch has two decrees, each one round of Paxos with a signed certificate: `T_e+1`, agreed by the keepers of `T_e`, and the completion of that change, agreed by the keepers of `T_e+1`.
-- **First sets.** A key first used at epoch `e` is placed on `place(T_e, k, min(n, |T_e|))`, and a hold's first voters on `place(T_e, hold, v)`, with `v` the largest odd number at most `min(5, |T_e|)`. Every worker that knows `T_e` computes the same set without asking anyone.
-- **Joins.** A newcomer takes the stem epoch, `T_e` and its certificate with its admission. `T_e` comes as a mark on each member of the list it takes anyway, and the newcomer trusts it as it trusts that list. It asks nobody for pins: it holds no first set until a change takes it in, and that change's pushes bring what it needs. A worker learns a later epoch from any member's metadata, or from a request that names it, and asks that member for the changes since its own.
-- **When the set changes.** A keeper proposes a change once the previous one is complete, on either of these events in its view:
-  - a lifetime of `T_e` is over (declared dead, started again, or left) or announced that it leaves: at once, so no first set stays placed on a worker that is known to be gone;
+- **First sets.** A key first used at epoch `e` is placed on `place(T_e, k, min(n, |T_e|))`, and a hold's first voters on `place(T_e, hold, v)`, with `v` the largest odd number at most `min(5, |T_e|)`. Both are spread over the hierarchy, so a write quorum of a first set sits in one cluster only where the set leaves no other choice. Every worker that knows `T_e` computes the same set without asking anyone.
+- **Joins.** A newcomer takes the stem with its admission, and trusts it as it trusts the member list it comes with: `T_e` as a mark on each member of that list, and the few earlier stems that are kept (below). It asks nobody for pins: it holds no first set until a change takes it in, and that change's pushes bring what it needs. A worker learns a later epoch from any member's metadata, or from a request that names it, and asks that member for the changes since its own.
+- **When the set changes.** A keeper proposes a change on either of these events in its view:
+  - a lifetime of `T_e` died, started again, leaves, or announces that it is degraded (a worker that cannot store must): at once;
   - members of the view that are whole and that `T_e` does not hold number at least half of `T_e`, or at least one while `T_e` holds fewer than 10 lifetimes.
 
-  The change drops those lifetimes and takes in the newcomers. A later lifetime of a worker of `T_e` replaces the earlier one, with the same rank, so nothing moves. No change may drop half of `T_e` or more: that takes an audited re-seed, so keepers on the smaller side of a partition cannot drop the larger.
+  Changes do not wait for each other's completion; only what is derived from a completion does. A later lifetime replaces the earlier one, with the same rank, so nothing moves. Leaving and degraded lifetimes go in batches of fewer than half of `T_e`. Dead ones go in any number, but each keeper of the accepting quorum must have them declared dead by its own membership.
 
   The first-ranked keeper in the proposer's view proposes; one ranked below it does so once all those above it have left its view. A proposer that is refused waits for the one ranked above it to decide or leave the view. No timer is involved.
-- **Outcomes.** A stem change moves no used set: a key keeps the set it was first used on, and changes only by its own growth, which only grows. What a change alters is the first set that a key not used yet would get. So for each object, each epoch has an **outcome**: `used`, on the first set placed there, or `void`. That outcome is one Paxos value on that first set:
+- **Outcomes.** A stem change moves no used set: a key keeps the set it was first used on, and changes only by its own growth, which only grows. What a change alters is the first set that a key not used yet would get. So for each object, each epoch has an **outcome**, `used` on the first set placed there, or `void`. That outcome is one Paxos value on that first set:
   - the first uses are its ballot 0;
-  - the stem change is everyone's promise of ballot 1.
+  - learning of the next stem is everyone's promise just above it;
+  - each member's report on the change promises the completion's ballot.
 
-  A replica takes a first use at `e+1` only once it knows the outcome is `void` at every epoch before. No member is exempt, including one that was in the set at `e` too.
+  A replica takes a first use at `e+1` only once it knows the outcome is `void` at every epoch before. No member is exempt.
 - **Carrying.** Each member of `T_e` that learns of `T_e+1` first stops accepting first uses at `e`, in the same step. It then pushes:
-  - what it accepted at `e`, to the other members of the object's set at `e+1`;
-  - an earlier `used`, to the members of the set at `e+1` that are new to it.
+  - what it accepted at `e`, to the rest of the object's set at `e+1`;
+  - to the members of the set at `e+1` that are new to it, an earlier `used`, or an **undecided** marker for an earlier epoch whose outcome it does not know.
 
-  Once every push was taken, and the change before is complete, it reports that it is done.
+  Once every push was taken and the change before is complete, it reports that it is done, promising the completion's ballot. After that it refuses any round below it.
 
-  The change is **complete** once every lifetime of `T_e` has reported, or is over without having reported, and the keepers agree on which ones did not report, `O_e`. That never waits for a worker that is gone.
+  The change is **complete** once every lifetime of `T_e` reported, was dropped, or lost its state, and the keepers agree on the ones that did not report, `O_e`. A worker started again with its state is waited for while it is in view.
 
-  After it, a member knows the outcome at `e` without a question in two cases:
+  After the completion a member knows the outcome at `e` without a question in two cases:
   - a write quorum of the set at `e` pushed the same thing;
-  - nothing was pushed, and fewer than a write quorum of that set are in `O_e`.
+  - nothing was pushed, fewer than a write quorum of that set are in `O_e`, and it holds no marker.
 
-  Any other object takes one round of Paxos on its set at `e`. These are stray first uses that fewer than a quorum stored, objects whose earlier epoch is still undecided, and first uses that come before the completion. That round adopts what a member accepted, or else settles `void`, which drops the stray.
-- **Workers that lose their state** take the stem from the keepers and ask forward to the latest epoch. Their earlier lifetime counts out, and a change takes the new lifetime in as a newcomer.
+  Any other object takes one round of Paxos on its set at `e`: strays, undecided objects, and first uses before the completion. A round after the completion leaves out the lifetimes in `O_e`, and a lifetime that lost its state takes part in no round of an epoch before its loss. A client that completed a first use tells its set, so a used key's outcome travels decided.
+- **What is kept.** An epoch whose `O_e` could hold a write quorum of some first set is kept, its `T_e` and `O_e`, by every worker. Its region ends in one of two ways:
+  - each of those lifetimes comes back with its state and pushes what it held;
+  - an audited action, run by a component in kernel mode through the service manager, declares that epoch's undecided keys `void` at once.
+
+  Until then a key that a write quorum of `O_e` may have used waits. That is a loss of a majority of its set, as for any register. With sets spread over the hierarchy, it takes more than one cluster.
+- **Workers that lose their state** take the stem from the keepers and ask forward to the latest epoch. Their earlier lifetime counts out, and a change takes the new lifetime in as a newcomer. A group with one keeper whose state is lost needs an audited re-seed, unless its workers keep no state at all.
 - **Groups that formed apart** have two chains from two founders, and each may have placed a first set of one key. The stem set does not merge them; that case stays open ([protocol.md, section 13](protocol.md#13-open-questions), item 26).
 
-**What it costs.** These counts are frames of the stem set alone, with no key used yet, so no pins are pushed. They were counted before the completion decree was added. That decree adds `4(t′ − 1)` frames per change, at most 16: 8 more at 3 workers, and at most 176, 272 and 320 more at 30, 300 and 1,000:
+**What it costs.** These counts are frames of the stem set alone, with no key used yet, so no pins are pushed. Joins come one at a time, each change is certified before the next newcomer arrives, and each change carries its completion decree:
 
 | Workers | Stem changes to form, one join at a time | Frames, one at a time | Frames per worker | Frames, all joining at once |
 |---|---|---|---|---|
-| 3 | 2 | 7 | 2.3 | 4 |
-| 30 | 11 | 349 | 11.6 | 58 |
-| 300 | 17 | 2,394 | 8.0 | 598 |
-| 1,000 | 20 | 7,566 | 7.6 | 1,998 |
+| 3 | 2 | 15 | 5.0 | 12 |
+| 30 | 12 | 605 | 20.2 | 74 |
+| 300 | 18 | 3,533 | 11.8 | 614 |
+| 1,000 | 21 | 10,795 | 10.8 | 2,014 |
 
 For a change with `N` newcomers into a stem set of `m`:
 
@@ -556,13 +562,13 @@ For a change with `N` newcomers into a stem set of `m`:
 | Say it is complete | `m + N − 1` |
 | Total | about `3m + 2N + 8t` |
 
-Batches at least half again as large keep the sum over a group's formation at about `8n` in the worst case, joins one at a time, and `2n` when the workers join at once.
+The proposer's sends go over the fan-out tree, so no worker sends more than its share. Batches at least half again as large keep the sum over a group's formation at about `11n` in the worst case, joins one at a time, and `2n` when the workers join at once.
 
 A worker that leaves or dies costs a change of its own, about `3m + 8t` frames. Several in one view make one change. Membership already spends `O(m)` frames to spread a death.
 
-A join costs no frame of its own. The stem rides with the member list as one bit per listed member, set if `T_e` holds that member's listed lifetime, followed by the lifetimes of `T_e` that the list does not hold. That is 125 bytes at 1,000 workers, so the bytes of a group's formation stay as they are.
+A join costs no frame of its own. The stem rides with the member list as one bit per listed member, set if `T_e` holds that member's listed lifetime, followed by the lifetimes of `T_e` that the list does not hold. That is 125 bytes at 1,000 workers, plus a few hundred bytes per kept epoch, which are rare.
 
-A change takes about two rounds once its keepers are up, one to agree and one to complete. Changes run one after another, so during formation the group is quiet a few rounds after its membership.
+A change takes about two rounds once its keepers are up, one to agree and one to complete, and changes follow one another without waiting.
 
 **With keys in use**, a change also pushes, batched into one frame per pair of workers:
 - each first use stored during epoch `e`, from each member that stored it to the rest of the key's set at `e+1`: at most `n(n − 1)` entries per key used during the epoch;
@@ -572,7 +578,7 @@ When a used group of `m` grows by half, a key's set at `e+1` holds about `n/3` n
 
 Steady joins come in batches of `m/2`, so each newcomer costs `O(1)` frames of the change plus its share of the pins, about `nK/m` entries.
 
-A first use that cannot know its outcome from the completion costs one resolution round on a read quorum and then a write quorum of the key's set at `e`: eight frames for three replicas. A first use after a completion costs nothing more.
+A client's `used` notice rides on its next request, or costs `n` frames alone. A first use that cannot know its outcome from the completion costs one round on a read quorum and then a write quorum of the key's set at `e`: eight frames for three replicas. A first use after a completion costs nothing more.
 
 The costs harness is to check:
 - `a group forms: frames` as `n`;

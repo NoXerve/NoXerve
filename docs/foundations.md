@@ -140,17 +140,24 @@ A **key** is a byte string; a **domain** separates unrelated uses of keys (a ser
 
 **Laws.** Intersection and attainability. Tests: `any_two_quorums_intersect`, `quorums_are_attainable`, `quorum_new_accepts_exactly_the_valid_configurations`, `majority_is_the_smallest_valid_quorum`. How many faulty replicas a quorum system tolerates, and of which kind, is in [section 15](#15-faults).
 
-**Definition (designed, not built yet).** A **lifetime** is one start of a worker: its worker id and its incarnation (section 5). It is **over**, for good, once membership declared it dead, a later start of its worker is known, or it left.
+**Definition (designed, not built yet).** A **lifetime** is one start of a worker: its worker id and its incarnation (section 5). It is **over**, for good, once a certified change of the stem dropped it, or a later start of its worker is known.
 
 The **stem set** of a group is a family (T_e) of finite sets of lifetimes, at most one per worker, indexed by the epochs of one epoch counter (section 5). T_0 = {f}, where f is the lifetime that founded the group.
 
-Its **keepers** at e are K_e = place(T_e, stem, t_e), with t_e the largest odd number at most min(5, |T_e|). Placement ranks a lifetime by its worker id and spreads the keepers over the hierarchy, as it spreads a replica set.
+Its **keepers** at e are K_e = place(T_e, stem, t_e), with t_e the largest odd number at most min(5, |T_e|). Placement ranks a lifetime by its worker id and spreads the keepers over the hierarchy.
 
-T_e′, for the epoch e′ that follows e, is agreed by a write quorum of K_e. The completion of that change, with the set O_e of lifetimes of T_e that are counted out, is agreed by a write quorum of K_e′.
+T_e′, for the epoch e′ that follows e, is agreed by a write quorum of K_e. The completion of that change, with the set O_e of lifetimes of T_e counted out, is agreed by a write quorum of K_e′.
 
-The **first set** of an object k at e is S_e(k) = place(T_e, k, n_e): n_e is min(n, |T_e|) for a key with n replicas, and for a hold, the largest odd number at most min(5, |T_e|).
+The **first set** of an object k at e is S_e(k) = place(T_e, k, n_e), spread over the hierarchy the same way. n_e is min(n, |T_e|) for a key with n replicas, and for a hold, the largest odd number at most min(5, |T_e|).
 
-The **outcome** of k at e is `used` or `void`: the value of one single-decree Paxos on S_e(k). Its ballot 0 is the first uses at e, which all propose `used`. A set once used is the object's own: a stem change never moves it, and it changes only by the object's own growth, which only grows.
+The **outcome** of k at e is `used` or `void`: the value of one single-decree Paxos on S_e(k). Its ballots are ordered, lowest first:
+- 0: the first uses at e, which all propose `used`;
+- the freeze, promised by a member as it learns of e′;
+- the rounds before the completion of e′;
+- C_e: promised by each member's report;
+- the rounds after the completion.
+
+A set once used is the object's own: a stem change never moves it, and it changes only by the object's own growth, which only grows.
 
 **Unfolding.** The stem set is the one set that every first replica set and every first voter set of the group is taken from.
 - It is agreed, where a gossip view is not (section 6), so two workers never take an object's first set from two different sets of workers.
@@ -158,38 +165,41 @@ The **outcome** of k at e is `used` or `void`: the value of one single-decree Pa
 - The keepers are a bounded prefix of it. Agreeing a change costs O(t) whatever |T|, and needs a quorum of the keepers alive, never one of T.
 
 - **Growth.** T takes in newcomers in batches, each change at least half again as large as T, so a group of n forms through O(log n) changes. While T is smaller than 2 · 5, it takes in each newcomer at once, so a small group never waits.
-- **Shrinking.** A lifetime that is over, or announced that it leaves, is dropped by a change at once, so no new first set stays placed on it for long. A later lifetime of a worker of T replaces the earlier one at a change, with the same worker id and so the same ranks: nothing it holds moves. No change drops half of T or more. Keepers on the smaller side of a partition cannot drop the larger; that takes an audited re-seed.
+- **Shrinking.** A lifetime that is dead, leaving or degraded is dropped by a change at once. A worker that cannot store must say it is degraded, so it never holds the stem up. A later lifetime of a worker of T replaces the earlier one with the same ranks: nothing it holds moves, and it is no drop. Leaving and degraded lifetimes go fewer than half of T at a time; dead ones in any number, as long as each keeper that accepts the change has them declared dead by its own membership. Changes follow one another without waiting for completions.
 - **Carrying.** A change from T_e to T_e′ moves no used set. It changes S_e′(k) only for objects that a newcomer wins a place in, or that lose a dropped lifetime.
 
-  Each member of T_e that learns of e′ first stops accepting first uses at e, in the same step: that is its promise of ballot 1 in every outcome at e. Then it pushes:
+  Each member of T_e that learns of e′ first stops accepting first uses at e, in the same step. Then it pushes:
   - its acceptances at e, to the rest of S_e′(k);
-  - an earlier `used`, to the members of S_e′(k) that are new to it.
+  - to the members of S_e′(k) that are new to it, an earlier `used`, or an undecided marker for each earlier epoch whose outcome it does not know.
 
-  It reports that it is done once the change before it is complete.
+  It reports once the change before it is complete, and the report promises C_e.
 
-  The change is complete once every lifetime of T_e reported, or is over without having reported, and K_e′ agreed on O_e: the lifetimes that did not report. No lifetime is waited for once it is over.
+  The change is complete once every lifetime of T_e has reported, been dropped, or lost its state, and K_e′ agreed on O_e, the ones that did not report.
 - **Outcomes.** A member of S_e′(k) takes a first use at e′ only once it knows the outcome of k is `void` at every epoch before. That holds whether or not it was in S_e(k), whether the set shrank, and however it entered.
 
-  After the completion it knows the outcome at e:
-  - from a write quorum of S_e(k) that pushed one acceptance;
-  - or, if nothing was pushed and fewer than a write quorum of S_e(k) are in O_e, as `void`.
+  After the completion it knows the outcome at e in two cases:
+  - a write quorum of S_e(k) pushed one acceptance;
+  - nothing was pushed, fewer than a write quorum of S_e(k) are in O_e, and it holds no marker and no kept epoch leaves k undecided. Then it is `void`.
 
-  Failing both, it runs one round of the outcome's Paxos on S_e(k). That round adopts what a member accepted, a stray first use included, or else settles `void`.
+  Failing both, it runs one round of the outcome's Paxos on S_e(k). A round after the completion leaves out O_e, and a lifetime that lost its state takes part in no round of an epoch before its loss.
+- **Kept epochs.** An epoch whose O_e can hold a write quorum of some first set is kept, with its T_e and O_e, by every worker. Without it, no worker could tell which keys are undecided there: a key nobody used has no state anywhere. The epoch is kept until its lifetimes come back with their state and push what they held, or an audited action declares its undecided keys `void`.
 - **Sets only grow.** The stem set may lose members; an object's set does not. A first set is taken once, at first use, and grows by the agreed step of its object (section 10 for holds); a stem change never touches it. So the arguments that rest on a set growing into a superset (the floor of a hold's move, a register growth's seal) hold as they are.
 
 **Laws.**
 
-- **One stem set per epoch.** T_e′ is the value of one round of single-decree Paxos among K_e. Every two write quorums of K_e meet, so two certificates for e′ name one set. The same holds for the completion among K_e′. A keeper that lost its state votes in no slot it may have voted in before. Planned tests: `a_stem_epoch_has_one_set`, `two_proposers_agree_one_stem_change`; in the model checker, plants for a change by fewer than a quorum of keepers and for a keeper that lost its state and votes.
+- **One stem set per epoch.** T_e′ is the value of one round of single-decree Paxos among K_e. Every two write quorums of K_e meet, so two certificates for e′ name one set. The same holds for the completion among K_e′. A keeper votes only in slots whose base stem lists its current lifetime, so a keeper that lost its state votes nowhere it may have voted before. Planned tests: `a_stem_epoch_has_one_set`, `two_proposers_agree_one_stem_change`. In the model checker (`stem_model`): plants for a change by fewer than a quorum of keepers, and for a keeper that lost its state and votes.
 - **Keepers are a function of the set.** Every worker that knows T_e computes the same K_e. Planned test: `keepers_are_placed_over_the_stem_set`.
-- **One outcome per object and epoch.** Sketch: ballot 0 and the resolution rounds are one Paxos. A worker can learn an outcome after a completion without a round in two ways:
+- **One outcome per object and epoch.** Sketch: ballot 0, the rounds and the completion are one Paxos. The reports are phase 1 of C_e for every object at once, and for an object with fewer than a write quorum of S_e(k) in O_e, the others' reports are a read quorum. A worker can learn an outcome after a completion without a round in two ways:
   - **`used`** is a write quorum's acceptance under one ballot, so it is chosen.
-  - **`void`** needs that no member outside O_e pushed an acceptance of k at e. A chosen `used` has a write quorum of S_e(k) behind it, and that quorum holds a member outside O_e, since fewer than a write quorum are in O_e. That member pushed its acceptance before it reported, or before it answered a later round. A round after the completion finds no acceptance to adopt, since a later lifetime of a member in O_e answers nothing at e for such an object, so it settles `void` as well.
+  - **`void`** is the free choice at C_e. Take a write quorum of S_e(k) that accepted `used` below C_e. It holds a member outside O_e. That member accepted before its report, so it pushed its acceptance before reporting; after its report it would have refused. A round above C_e hears nobody in O_e and finds no acceptance among the rest, so it settles `void` as well.
 
-  Planned tests: `an_outcome_is_one_value`, `a_stray_first_use_is_adopted_or_dropped`; in the model checker, plants for a first use after the freeze, a carry that skips an acceptance, a member that takes `void` while one is pushed, and a resolution that ignores an acceptance.
-- **An object has at most one first set.** A first use at e′ needs a write quorum of S_e′(k) holding `void` at every epoch before, and outcomes are one value each. So by induction no two epochs are `used`. No member is exempt. Planned tests: `a_first_use_after_a_stem_change_finds_the_set_before`, `a_change_during_a_first_use_ends_with_one_set`, `a_set_that_shrinks_keeps_its_first_use`; in the model checker, the executions in which a set shrinks, a member is taken as resolved because it is old, and a stray meets a freeze. Each breaks a rule that exempted a member and holds under these rules.
-- **Completion is live.** Every lifetime of T_e either reports or is declared dead, and a report waits only for pushes, which a lifetime that is over counts as taken, and for the completion before. So every change completes, and outcomes are known without a question while nothing is out. An object stays undecided only if a write quorum of its first set at one epoch went out together before carrying it. Such an object may have been used and lost with them, like a register that lost a majority. It waits for one of them to return with its state, or for an audited declaration.
+  A lifetime that lost its state takes no part in a round of an epoch before its loss, so no quorum counts a member that forgot what it accepted. Planned tests: `an_outcome_is_one_value`, `a_stray_first_use_is_adopted_or_dropped`. In the model checker (`outcome_model`): plants for a first use after the freeze, a carry that skips its acceptances, a member that takes `void` while one is pushed, a round that ignores an acceptance, a report that promises nothing, and a member that lost its state and answers.
+- **An object has at most one first set.** A first use at e′ needs a write quorum of S_e′(k) holding `void` at every epoch before, and outcomes are one value each. No member is exempt, and a member infers `void` at earlier epochs only where no kept epoch leaves the object undecided and no member it inherits from pushed a marker. So by induction no two epochs are `used`. Planned tests: `a_first_use_after_a_stem_change_finds_the_set_before`, `a_change_during_a_first_use_ends_with_one_set`, `a_set_that_shrinks_keeps_its_first_use`. In the model checker, each execution that a review found runs as a scenario. A set that shrinks, a member counted as resolved because it is old, and a stray met by a freeze each break the first design. A round that straddles the completion, pruned stems, and a lifetime that lost its state and answers each break the second. Every one holds under these rules, and a plant that exempts old members, and one that prunes kept epochs, are found.
+- **Completion is live.** Every lifetime of T_e reports, is dropped, or lost its state. A dead worker is dropped, and a worker that cannot store says so and is dropped. A report waits only for pushes, which a lifetime that is over counts as taken, and for the completion before. So every change completes, and outcomes are known without a question while nothing is out.
+
+  An object stays undecided only if a write quorum of its first set at one epoch is in O_e. Such an object may have been used and lost with them, like a register that lost a majority. It waits for them to come back with their state, or for an audited declaration of the whole epoch.
 - **A stem change moves no used set.** Planned test: `a_stem_change_leaves_used_sets_in_place`.
-- **Costs.** A join takes the stem with its admission: no frame of its own. A change costs about 3|T_e| + 2|N| + 8t frames for N newcomers, plus, with objects in use, one entry per acceptance during the epoch and member of the set, and one per used object and member it newly places. A group of n forms with O(n) frames of stem changes in all, at most 8n plus the completions' 16 per change, and at most one change after it is whole.
+- **Costs.** A join takes the stem with its admission: no frame of its own. A change costs about 3|T_e| + 2|N| + 8t frames for N newcomers. With objects in use it adds one entry per acceptance during the epoch and member of the set, and one per used object and member it newly places. A group of n forms with O(n) frames of stem changes in all, at most about 11n.
 
 Groups that formed apart have two stem sets, from two founders, and can each have placed a first set of one key: that case stays open ([protocol.md, section 13](protocol.md#13-open-questions), item 26). Until the stem set is built, a first set comes from the workers each worker has seen, with the limits of that item.
 
