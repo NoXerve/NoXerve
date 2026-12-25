@@ -114,7 +114,7 @@ fn finds(what: &str, m: OutcomeModel, name: &'static str) {
         )
     });
     eprintln!(
-        "outcome model, {what}: found after {} states, {:.1?}:\n{}",
+        "outcome model, {what}: breaks \"{name}\" after {} states, {:.1?}:\n{}",
         c.state_count(),
         start.elapsed(),
         trace(&m, path)
