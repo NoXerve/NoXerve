@@ -221,16 +221,6 @@ impl Mesh {
                 ended = ends(&mut attempts), if !attempts.is_empty() => {
                     let failure = ended.answer.as_ref().err().cloned();
                     answer = Some(ended.answer);
-                    // Past the deadline no attempt more could answer in
-                    // time, though the machine's coarser ticks may not
-                    // show it yet: a callee that ran out of time must not
-                    // be tried again elsewhere.
-                    if failure.is_some() && self.driver.passed(deadline) {
-                        for attempt in attempts {
-                            self.driver.spawn(async move { drop(attempt.await) });
-                        }
-                        return answer.expect("an attempt ended");
-                    }
                     let ended = calls::Input::Attempted {
                         id: call.id,
                         target: ended.target,

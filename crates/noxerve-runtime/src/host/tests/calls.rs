@@ -68,6 +68,8 @@ pub(crate) struct Seen {
     notes: Vec<(WorkerId, String)>,
     /// The mesh of each worker that waited, for the test to watch.
     meshes: BTreeMap<WorkerId, Arc<crate::mesh::Mesh>>,
+    /// The tags a second worker waited on too.
+    again: BTreeSet<String>,
 }
 
 /// The `park` import's side in the test.
@@ -181,9 +183,16 @@ pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
                 {
                     let mut seen = waits.seen.lock().unwrap();
                     seen.meshes.insert(me, mesh);
+                    // A read-only call may run again on another worker, as
+                    // its law allows: that wait goes under its own tag.
+                    if seen.parked.contains_key(&tag) {
+                        seen.again.insert(tag.clone());
+                        parked.tag = format!("{tag}@{me}");
+                    }
+                    let tag = parked.tag.clone();
                     assert!(
                         seen.parked.insert(tag, (me, Some(release))).is_none(),
-                        "each tag waits once"
+                        "each worker waits on a tag once"
                     );
                 }
                 waits.changed();
@@ -826,7 +835,9 @@ async fn a_gather_of_itself_ends_refused_and_stays_bounded() {
     let park = Arc::new(Park::default());
     let workers = group(&host(&park), dir.path().join("two").as_path(), 2).await;
     // The path does not cross workers yet, so the chain ends by a
-    // worker's budget or by the deadline, whichever comes first.
+    // worker's budget or by the deadline, whichever comes first. Once the
+    // call path crosses workers, the chain is refused as a cycle at its
+    // second hop, and a refused ending is the only one this accepts.
     match call(&workers[0], "probe.bomb", Vec::new()).await {
         Ok(answer) => {
             let got = elements(Ok(answer)).unwrap();
