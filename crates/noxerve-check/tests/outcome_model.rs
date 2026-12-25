@@ -190,16 +190,25 @@ fn faults() -> u8 {
 /// Finds a counterexample in `m` to the property `name`, depth first so
 /// that memory stays small.
 fn finds(what: &str, m: OutcomeModel, name: &'static str) {
+    finds_within(what, m, name, None);
+}
+
+/// [`finds`], searching runs of at most `steps` steps if given: a
+/// depth-first search can spend its cap deep in the space before it
+/// tries a short run.
+fn finds_within(what: &str, m: OutcomeModel, name: &'static str, steps: Option<usize>) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
-    let c = m
+    let mut checker = m
         .clone()
         .checker()
         .threads(threads())
         .target_state_count(cap())
-        .finish_when(HasDiscoveries::AnyOf([name].into()))
-        .spawn_dfs()
-        .join();
+        .finish_when(HasDiscoveries::AnyOf([name].into()));
+    if let Some(steps) = steps {
+        checker = checker.target_max_depth(steps + 1);
+    }
+    let c = checker.spawn_dfs().join();
     let path = c.discovery(name).unwrap_or_else(|| {
         panic!(
             "{what}: no counterexample to {name} in {} states",
@@ -344,13 +353,26 @@ macro_rules! planted_bugs_are_found {
     )*};
 }
 
+/// The report's promise, in the runs of `late` of 21 steps at most: the
+/// run that breaks it, as `late` tells it, takes some 14, and the
+/// scenario's runs go on far longer.
+#[test]
+#[ignore = "run by the protocol checks"]
+fn a_report_that_promises_nothing_is_found() {
+    finds_within(
+        "DonePromisesNothing",
+        OutcomeModel::late(Rules::Current).with(OutcomeMutant::DonePromisesNothing),
+        AGREE,
+        Some(21),
+    );
+}
+
 planted_bugs_are_found! {
     a_first_use_after_the_freeze_is_found: FirstUseAfterFreeze in straddle breaks ONE_SET,
     a_carry_that_skips_its_pushes_is_found: SkipPush in growth_wide breaks ONE_SET,
     old_members_exempt_is_found: ExemptOldMembers in shrinking breaks ONE_SET,
     void_despite_a_push_is_found: VoidDespitePush in growth_wide breaks ONE_SET,
     a_round_that_ignores_acceptances_is_found: ResolveIgnoresAccepts in growth_wide breaks ONE_SET,
-    a_report_that_promises_nothing_is_found: DonePromisesNothing in late breaks AGREE,
     a_lost_state_that_answers_is_found: LostStateAnswers in amnesia breaks ONE_SET,
     forgotten_regions_are_found: ForgetRegions in pruned breaks ONE_SET,
     marks_only_where_accepted_are_found: MarkOnlyAtEpoch in relay breaks ONE_SET,
