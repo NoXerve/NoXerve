@@ -93,10 +93,12 @@ fn a_restarted_voter_knows_that_its_workers_last_start_is_over() {
 
 /// A worker that held starts again and holds again, and only then do the
 /// other workers hear that its old start died, as they may when the news
-/// is slow. The voters take that start alone for dead: the one that holds
+/// is slow, by gossip that wins over the new start's record. The voters take that start alone for dead: the one that holds
 /// is the new one, which said hello, and no other worker gets the hold.
 #[test]
 fn a_late_death_of_an_old_start_leaves_the_next_start_its_hold() {
+    use crate::machines::view;
+    use noxerve_membership::{Message, START_KEY, Status, Update};
     for seed in seeds().0 {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
@@ -116,9 +118,34 @@ fn a_late_death_of_an_old_start_leaves_the_next_start_its_hold() {
             group.world.sleep(millis(500)).await;
             let id = group.worker(1).unwrap().id();
             assert_ne!(group.worker(1).unwrap().mesh().incarnation, old);
-            for machine in 2..=3 {
+            // News of the old start's death, at an incarnation above the
+            // new start's record, as a member that held the old one at a
+            // higher incarnation sends it.
+            for (machine, from) in [(2, 3), (3, 2)] {
                 let mesh = group.worker(machine).unwrap().mesh().clone();
-                mesh.hear_member(noxerve_membership::Event::Died(id, Some(old)));
+                let late = mesh
+                    .with_membership(|m| {
+                        let r = m.member(id).expect("worker 1 is known");
+                        let mut meta = r.meta.clone();
+                        meta.insert(START_KEY.into(), old.to_string());
+                        Update {
+                            id,
+                            incarnation: r.incarnation + 5,
+                            status: Status::Dead,
+                            addr: r.addr.to_string(),
+                            meta,
+                            accuser: None,
+                        }
+                    })
+                    .expect("a membership");
+                mesh.step_view(view::Input::Receive {
+                    from: group.worker(from).unwrap().id(),
+                    link: 0,
+                    message: Message::Gossip {
+                        heartbeat: 0,
+                        gossip: vec![late],
+                    },
+                });
             }
             let refused = lead(2).try_acquire().await;
             assert!(

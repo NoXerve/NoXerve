@@ -1194,13 +1194,6 @@ impl Mesh {
 
     // ----- membership ------------------------------------------------------
 
-    /// Carries out membership event `event` as if the `view` state machine
-    /// gave it: news that comes late, in a test.
-    #[cfg(test)]
-    pub(crate) fn hear_member(self: &Arc<Self>, event: noxerve_membership::Event) {
-        self.apply_view(vec![view::Output::Member(event)]);
-    }
-
     /// Carries out what the `view` state machine gave, in order.
     fn apply_view(self: &Arc<Self>, out: Vec<view::Output>) {
         for o in out {

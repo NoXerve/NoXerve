@@ -1755,30 +1755,29 @@ impl HoldRt {
     /// names: whether its lifetime is over. A worker that membership does
     /// not know, once the view has settled, counts as gone. A voter that
     /// restarted learns this way of deaths that happened before it.
+    ///
+    /// Only of a lifetime that has not said hello to this worker since it
+    /// started: of one that has, every verdict since came as an event, each
+    /// on the start that its record names, and membership's status of the
+    /// worker now may be that of another start, as when news of an older
+    /// start's death comes after the holder's hello.
     fn seed(&self, mesh: &Arc<Mesh>) {
         let d = self.desk.durable();
         let Some(h) = d.holder.filter(|h| h.worker != self.me) else {
             return;
         };
-        let w = h.worker;
-        let (status, start) = mesh
-            .with_membership(|ms| {
-                let start = ms
-                    .member(w)
-                    .and_then(|m| noxerve_membership::start_of(m.meta));
-                (ms.status(w), start)
-            })
-            .unwrap_or_default();
-        // A record of an older start than the holder's says nothing of the
-        // holder's: membership knows no record of it, as if it knew none.
-        let older = start.is_some_and(|s| s < h.incarnation);
+        if self.lock().lifetimes.get(&h.worker) == Some(&h.incarnation) {
+            return;
+        }
+        let status = mesh.with_membership(|ms| ms.status(h.worker)).flatten();
         let gone = match status {
-            Some(Status::Dead | Status::Left) if !older => true,
-            Some(Status::Dead | Status::Left) | None => self.settled(mesh),
+            Some(Status::Dead | Status::Left) => true,
+            None => self.settled(mesh),
             Some(Status::Alive | Status::Suspect) => false,
         };
         if gone {
-            self.desk.verdict(w, Some(h.incarnation), Verdict::Dead);
+            self.desk
+                .verdict(h.worker, Some(h.incarnation), Verdict::Dead);
         }
     }
 
