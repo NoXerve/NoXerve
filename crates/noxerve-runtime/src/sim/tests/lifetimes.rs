@@ -119,7 +119,9 @@ fn a_death_of_an_old_start_told_after_the_new_starts_hello_ends_the_old_one_alon
 /// Membership's record of the new start wins over it: the new start stays
 /// in the view and is probed. So when the new start crashes in turn,
 /// membership declares it dead, and the hold moves on, long before a record
-/// of the worker is forgotten.
+/// of the worker is forgotten. The bound of 60 seconds is on the world's
+/// own clock, which is simulated and the same in every run of a seed: a
+/// bound on progress, as the bus's, not a timeout on the machine's time.
 #[test]
 fn a_late_death_of_an_old_start_leaves_the_next_start_to_die_on_its_own() {
     for seed in seeds().0 {
@@ -154,7 +156,10 @@ fn a_late_death_of_an_old_start_leaves_the_next_start_to_die_on_its_own() {
 /// their own membership declares it, which then has no death left to
 /// declare. The tombstone keeps the start it ends, so the voters take that
 /// start for dead on the tombstone alone and answer the pre-vote that
-/// waits: the waiting worker gets the hold, and no worker asks again.
+/// waits: the waiting worker gets the hold, and no worker asks again. The
+/// bound of 60 seconds is on the world's own clock, which is simulated and
+/// the same in every run of a seed: a bound on progress, as the bus's, not
+/// a timeout on the machine's time.
 #[test]
 fn a_death_heard_by_its_tombstone_alone_answers_the_pre_votes_that_wait() {
     use noxerve_membership::list::Entry;
