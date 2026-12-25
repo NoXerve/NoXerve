@@ -19,6 +19,7 @@ mod deadlines;
 mod failover;
 mod gone;
 mod holds;
+mod isolated;
 mod keeps;
 mod lifetimes;
 mod links;
