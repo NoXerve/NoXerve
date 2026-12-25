@@ -53,6 +53,17 @@ fn is(weak: &Weak<Link>, link: &Arc<Link>) -> bool {
 }
 
 impl Pool {
+    /// Forgets every link, once a start that has ended shut them all. The
+    /// echo ids go on counting, so no answer to an earlier echo matches a
+    /// later one.
+    pub(super) fn clear(&mut self) {
+        let echoes = self.echoes;
+        *self = Self {
+            echoes,
+            ..Self::default()
+        };
+    }
+
     /// `link` serves its worker now, unless it has closed or drains; returns the link
     /// it replaced. That one, if open and of the same start, may serve
     /// again. A link that could serve again before, the one replaced

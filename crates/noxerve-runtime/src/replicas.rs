@@ -570,7 +570,7 @@ impl Replicas {
     /// This start learned after it opened its data directory that the
     /// group knew this worker from before: it lost its state, and the mark
     /// of the loss tells a later start so.
-    pub(crate) fn lost_since(&self) -> std::io::Result<()> {
+    pub(crate) fn mark_lost(&self) -> std::io::Result<()> {
         self.lost_state();
         if let Some(root) = self.dir.get() {
             root.join(LOST).write(&[])?;

@@ -403,6 +403,7 @@ async fn a_voter_a_move_installed_names_the_moves_and_votes() {
                     ..
                 },
                 pinned: None,
+                ..
             }
         ),
         "{d:?}"
@@ -493,6 +494,7 @@ async fn a_voter_that_lost_its_state_votes_on_nothing() {
                         ..
                     },
                     pinned: None,
+                    ..
                 }
             ),
             "{d:?}"

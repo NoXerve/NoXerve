@@ -373,8 +373,10 @@ fn read_of(
     let mut requests = VecDeque::from(out);
     while let Some((to, request)) = requests.pop_front() {
         if let Some(replica) = replicas.get_mut(&to) {
-            let reply = replica.handle(client.0, set, request);
-            requests.extend(read.handle(to, reply));
+            // A notice gets no answer.
+            if let Some(reply) = replica.handle(client.0, set, request) {
+                requests.extend(read.handle(to, reply));
+            }
         }
     }
     match read.outcome()? {

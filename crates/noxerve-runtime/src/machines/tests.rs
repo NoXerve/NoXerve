@@ -55,7 +55,7 @@ fn reading() -> Core {
     };
     let files = Blobs::new(settings, Restored::default()).0;
     let calls = calls::Calls::new(DrawKey::derive(b"core"), Default::default());
-    let mut core = Core::new(calls, BTreeMap::from([(NAME.to_string(), files)]));
+    let mut core = Core::new(calls, BTreeMap::from([(NAME.to_string(), files)]), None);
     core.view = Some(ViewMachine::new(membership, None));
     core.step(Input::View(view::Input::Join(Vec::new())), &mut Vec::new());
     let members = (2..=3).map(|id| update(id, 0, Status::Alive)).collect();
