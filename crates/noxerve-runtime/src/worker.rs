@@ -2075,12 +2075,12 @@ async fn run_native(
                 *count += i64::from(delta);
                 if *count <= 0 {
                     counts.remove(&local_id);
-                    worker
-                        .inner
-                        .native
-                        .lock()
+                    // Dropped with the lock released: what the function
+                    // keeps may take locks as it goes.
+                    let gone = (worker.inner.native.lock())
                         .expect("native lock")
                         .remove(&local_id);
+                    drop(gone);
                 }
                 continue;
             }
