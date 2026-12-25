@@ -90,7 +90,7 @@ impl Gate<'_> {
 /// Why this worker cannot talk to the sender of `hello`, if it speaks
 /// another version of the envelope.
 pub(crate) fn other_version(hello: &Hello) -> Option<String> {
-    (hello.version != wire::VERSION).then(|| {
+    (!wire::speaks(hello.version)).then(|| {
         format!(
             "this worker speaks envelope version {}, not {}",
             wire::VERSION,

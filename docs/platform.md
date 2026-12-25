@@ -24,7 +24,7 @@ The design assumes no operating system (the code does, today; see [below](#where
 
 ### The host interface
 
-The **host interface** is the set of WIT imports NoXerve takes from the host, and the one export through which the host drives it. It is today's four driver interfaces written as WIT. None of it is built yet, and the names below are a sketch.
+The **host interface** is the set of WIT imports NoXerve takes from the host, and the one export through which the host drives it. It is today's four driver interfaces written as WIT. The names below are a sketch. A first draft, [`wit/host/host.wit`](../wit/host/host.wit) (`noxerve:host@0.1.0`, unstable), imports `clock`, `random`, `files`, `keys`, `link` and `log`, one function for each method of today's traits that crosses, and a test fails when the two drift apart. It has no `loop` export and no `services` interface yet, and it does not batch crossings, so the table below is where it is headed.
 
 | Interface | Functions | Today |
 |---|---|---|

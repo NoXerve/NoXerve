@@ -24,9 +24,9 @@ This is the glossary. Every concept NoXerve uses is a defined mathematical objec
 
 **WebAssembly-or-host rule.** Everything is WebAssembly unless it cannot be (H1), it calls the operating system (H2), it is the root of trust (H3), or a CI benchmark shows a measured need for a hardware primitive (H4); everything inside WebAssembly is deterministic (D1), untrusted input is parsed only inside it (S1), components share nothing (S2), NoXerve's state lives in one place (M1), what changes often lives in WebAssembly (U1), and crossings between NoXerve and the host are batched (C1) (rule W1 and the rest in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)).
 
-**API level.** A version of the platform's WIT package: level L is `noxerve:platform@1.L.0`, and each item carries the level it came in; a service declares `[platform] min`, the oldest level it runs at, and `target`, the level it was built and tested for (planned; today's WIT is `noxerve:platform@0.1.0`) ([roadmap.md](roadmap.md#versions-and-levels)).
+**API level.** A version of the platform's WIT package: level L is `noxerve:platform@1.L.0`, and each item carries the level it came in; a service declares `[service] min-level`, the oldest level it runs at, and `target-level`, the level it was built and tested for (today's WIT is `noxerve:platform@0.1.0`, level 1) ([roadmap.md](roadmap.md#versions-and-levels)).
 
-**Group level** (planned). The one API level a service's group runs at, between its `min` and `target`, held in the group's serving record and raised by a fenced write once every node that hosts the group serves it, so that every worker gives the same answer at one epoch ([roadmap.md](roadmap.md#versions-and-levels)).
+**Group level** (planned). The one API level a service's group runs at, between its `min-level` and `target-level`, held in the group's serving record and raised by a fenced write once every node that hosts the group serves it, so that every worker gives the same answer at one epoch ([roadmap.md](roadmap.md#versions-and-levels)).
 
 **Live swap** (planned). Replacing the NoXerve linked into a running worker with a new release, its state carried across ([updates.md](updates.md)).
 

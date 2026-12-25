@@ -1,0 +1,16 @@
+[package]
+name = "noxerve-version"
+description = "The four version numbers of NoXerve, each its own type: the protocol version, the API level, NoXerve's release and a service's version"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+semver = "1"
+serde = { version = "1.0.230", features = ["derive"] }

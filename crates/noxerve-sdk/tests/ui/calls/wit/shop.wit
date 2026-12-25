@@ -1,0 +1,21 @@
+// Written by #[noxerve::service] from the service's impl. Change the
+// code, not this file; `NOXERVE_WIT=write cargo build` writes it again.
+package example:calls@0.1.0;
+
+interface shop {
+    use noxerve:platform/types@0.1.0.{error};
+
+    /// Law: read-only.
+    price: func(item: string) -> u64;
+
+    /// Law: once.
+    charge: func(order: string) -> u64;
+
+    /// Law: idempotent.
+    restock: func(item: string) -> result<u64, error>;
+}
+
+world service {
+    include noxerve:platform/service-worker@0.1.0;
+    export shop;
+}

@@ -378,6 +378,27 @@ exports = ["example:tiny/echo@0.1.0"]
             "unknown key in a law",
             format!("{base}{api}\"example:x/api@1.0.0#put\" = {{ law = \"once\", retries = 3 }}\n"),
         ),
+        (
+            "API levels",
+            format!("{base}min-level = 2\ntarget-level = 3\n"),
+        ),
+        (
+            "target-level defaults to min-level",
+            format!("{base}min-level = 2\n"),
+        ),
+        (
+            "target-level below min-level",
+            format!("{base}min-level = 3\ntarget-level = 2\n"),
+        ),
+        ("API level 0", format!("{base}min-level = 0\n")),
+        (
+            "service id with capitals",
+            base.replace("org.example.x", "Org.Example.X"),
+        ),
+        (
+            "service id that is a Windows device",
+            base.replace("org.example.x", "nul.x"),
+        ),
     ];
     let manifests: Vec<Json> = manifest_inputs
         .iter()
