@@ -172,7 +172,7 @@ Each of these is left out on purpose; [docs/decisions.md](docs/decisions.md#what
 
 ```text
 wit/noxerve.wit           the contract between a hosted service and its host (WIT)
-wit/host/                 noxerve:host, unstable: what NoXerve will import from its host once it runs inside each worker (WIT)
+wit/host/                 noxerve:host, unstable: what NoXerve, linked into each worker, imports from its host (WIT)
 spec/vectors/             test vectors for the protocol
 crates/
   noxerve-runtime         NoXerve's logic in Rust today: workers, clients, admission, routing, state; it splits into the WebAssembly library, the host (`noxerve-host`, planned) and the client component (planned)

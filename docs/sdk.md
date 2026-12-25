@@ -113,7 +113,7 @@ The SDK fixes where everything in a service's project lives, the same for every 
 
 | Path | What | Made by |
 |---|---|---|
-| `manifest.toml` | the service, the laws of its functions, its `[platform] min` and `target` levels, its state and its needs | the author; the packer adds its report of the levels the component needs and links |
+| `manifest.toml` | the service, the laws of its functions, its API levels (`min-level` and `target-level`), its state and its needs | the author; the packer adds its report of the levels the component needs and links |
 | `wit/` | the service's own WIT | the author, or the SDK from the code |
 | `wit/deps/noxerve/` | NoXerve's WIT at the service's API level, pinned by digest | a `cargo noxerve` command that fetches it for a level (planned) |
 | `target/noxerve/bindings/<lang>/` | the generated stubs, views and level types | the SDK's generator; never committed |
@@ -123,10 +123,10 @@ The SDK fixes where everything in a service's project lives, the same for every 
 
 ### API levels in code
 
-An **API level** is a version of NoXerve's WIT package: level L is `noxerve:platform@1.L.0`, and every item carries the level that introduced it ([packages.md](packages.md#api-levels)). A service declares `[platform] min`, the oldest level it runs at, and `target`, the level it was built and tested for. The SDK holds the service to `min` at compile time (planned, step 13 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)):
+An **API level** is a version of NoXerve's WIT package: level L is `noxerve:platform@1.L.0`, and every item carries the level that introduced it ([packages.md](packages.md#api-levels)). A service declares `[service] min-level`, the oldest level it runs at, and `target-level`, the level it was built and tested for. The SDK holds the service to `min-level` at compile time (planned, step 13 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)):
 
 - **A call above `min` does not compile** unless it sits under a typed guard, which proves that the group's level has the item, and the error names the item and its level.
-- **A guard reads the group's level**, not the node's: each service group runs at one level between `min` and `target`, raised by a fenced write once every node that hosts it can serve it, so a guard gives the same answer on every worker at one epoch, and a call reads the level once, when it starts.
+- **A guard reads the group's level**, not the node's: each service group runs at one level between `min-level` and `target-level`, raised by a fenced write once every node that hosts it can serve it, so a guard gives the same answer on every worker at one epoch, and a call reads the level once, when it starts.
 - **The packer checks the same rule** against the component's imports, so the level a service needs is read from the binary, not taken on trust.
 
 Today's SDK builds against `noxerve:platform@0.1.0` and has no level types.
@@ -523,7 +523,7 @@ Exclusive effects need a hold's token ([Holds](#holds)), whose epoch a fenced si
 The SDK has two parts, and both are made when the service is built:
 
 - **Typed stubs**, generated from WIT: NoXerve's WIT (today the platform WIT in `wit/` at the repository root, later the WIT of the service's API level in `wit/deps/noxerve/`), and the service's own WIT in its `wit/` directory. `service!` generates the bindings and a typed handle for each exported function ([What `service!` does](#what-service-does)). A stub hands its call to NoXerve and decides nothing itself.
-- **Law types**: the traits of `noxerve::algebra`, the function handles typed by each function's law, and the call builders that can be sent only once they have a deadline. Level types are to join them (planned), so that code that calls an item above the service's `min` without a guard does not compile ([API levels in code](#api-levels-in-code)). They cost nothing when the service runs; they make code that breaks a law fail to compile.
+- **Law types**: the traits of `noxerve::algebra`, the function handles typed by each function's law, and the call builders that can be sent only once they have a deadline. Level types are to join them (planned), so that code that calls an item above the service's `min-level` without a guard does not compile ([API levels in code](#api-levels-in-code)). They cost nothing when the service runs; they make code that breaks a law fail to compile.
 
 An SDK for another language has the same two parts, generated from the same WIT, so services in every language reach the same NoXerve and behave alike. Only the Rust SDK exists today, and it still carries some of the logic itself (see the start of this page).
 

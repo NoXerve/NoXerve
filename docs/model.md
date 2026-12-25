@@ -23,14 +23,14 @@ This page owns the words the other documents use for NoXerve's parts, the two bo
 | a service and NoXerve | `noxerve:platform@1.L`, the API level the service declares | the packer, against the component's imports, and the host when it links a worker |
 | NoXerve and the host | the `noxerve:host` world | the host is exactly what implements this world, and nothing else |
 
-**Today.** The service boundary is the WIT in [`wit/noxerve.wit`](../wit/noxerve.wit), at version `0.1.0`; the first release of the WebAssembly library ships `1.1.0`, level 1 ([packages.md](packages.md#api-levels)). The host boundary is a Rust trait in today's code, the driver's interfaces ([platform.md](platform.md#todays-rust-traits)), and the `noxerve:host` world is being written on a code branch.
+**Today.** The service boundary is the WIT in [`wit/noxerve.wit`](../wit/noxerve.wit), at version `0.1.0`; the first release of the WebAssembly library ships `1.1.0`, level 1 ([packages.md](packages.md#api-levels)). The host boundary is a Rust trait in today's code, the driver's interfaces ([platform.md](platform.md#todays-rust-traits)), and the `noxerve:host` world is drafted in [`wit/host/host.wit`](../wit/host/host.wit), unstable at `0.1.0`, with a test that fails when it and the driver's interfaces drift apart.
 
 ## Four version numbers, each with one owner
 
 | Number | Names | Checked or rolled out | Where |
 |---|---|---|---|
 | **Protocol version** | the bytes on the wire | a range in the hello, negotiated for each link | [protocol.md](protocol.md) |
-| **API level** | `noxerve:platform@1.L`, what a service may import | at pack, and when a worker loads; a group runs at one level between its services' `min` and `target` | [packages.md](packages.md#api-levels) |
+| **API level** | `noxerve:platform@1.L`, what a service may import | at pack, and when a worker loads; a group runs at one level between its services' `min-level` and `target-level` | [packages.md](packages.md#api-levels) |
 | **NoXerve release** | a signed package of NoXerve | rolled out by NoxSystem | [updates.md](updates.md#updating-noxerve-itself) |
 | **Service version** | a service's `.nox` | rolled out by the same cutover as a NoXerve release | [updates.md](updates.md) |
 
@@ -60,11 +60,13 @@ One tree per node, in five classes, which the host maps to the operating system'
 | `run` | locks, process ids and control sockets | yes, when no worker runs |
 
 - **The store.** Every package, NoXerve's own included, sits once in `state/store/blake3/<digest>/`, immutable. NoXerve's releases are numbered generations, and `state/platform/current` and `state/platform/previous` name the one to load and the one to fall back to; a node boots from `current` without asking anyone, and from `previous` if that fails.
-- **Each worker's folders.** Everything of one worker sits under `services/<service-id>/<worker-id>/` in each class. Its replicated state is NoXerve's and never seen by the service.
+- **Each worker's folders.** Everything of one worker sits under `services/<service-id>/<worker-id>/` in each class, except its control socket. Its replicated state is NoXerve's and never seen by the service.
+- **Control sockets.** A worker's control socket is `run/control/<24 hex>`, named by 24 hexadecimal digits of a BLAKE3 hash of its service id and worker id, so that its path fits the 103 bytes a Unix socket allows whatever the ids' lengths. A path that would still be longer is refused.
+- **Names in paths.** Every name that becomes part of a path (a service id, a worker id, a digest, a space's name) is one path segment of lowercase letters, digits, `.`, `-` and `_`. It does not end in `.` or a space, and it is no Windows device name such as `nul` or `com1.txt`, so it means one file on every system, including those where case does not count. A space may not be named `data`, in any case, since that folder backs `/data`.
 - **What a worker sees.** Fixed folders only, each when its manifest declares it, through accessors the SDK generates: `/data`, `/cache`, `/tmp`, `/assets` and `/spaces/<name>` ([packages.md](packages.md#storage-fixed-places-not-arbitrary-paths)).
-- **On each operating system.** The host maps the five classes to the system's places for configuration, state, caches, logs and runtime files: on Linux the directories that systemd gives a service (such as `/etc/noxerve`, `/var/lib/noxerve` and `/var/cache/noxerve`) or the XDG directories for a user; on macOS `Application Support`, `Caches` and `Logs` under `org.noxerve`; on Windows folders under `ProgramData`, or under the user's local application data.
+- **On each operating system.** The host maps the five classes to the system's places for configuration, state, caches, logs and runtime files: on Linux the directories that systemd gives a service (such as `/etc/noxerve`, `/var/lib/noxerve` and `/var/cache/noxerve`) or the XDG directories for a user; on macOS `Application Support`, `Caches` and `Logs` under `org.noxerve`; on Windows folders under `ProgramData`, or under the user's local application data. A root taken from the environment must be an absolute path.
 
-**Today.** Packages are already stored by digest, but each program keeps its files under the data folder it is given, with no classes, generations or `current` and `previous` pointers; a service sees its declared storage spaces ([architecture.md](architecture.md#storage-spaces)).
+**Today.** [`crates/noxerve-layout`](../crates/noxerve-layout/src/lib.rs) computes every path of this tree, and the SDK re-exports its guest view. Packages are already stored by digest, but each program keeps its files under the data folder it is given, with no classes, generations or `current` and `previous` pointers; a service sees its declared storage spaces ([architecture.md](architecture.md#storage-spaces)).
 
 ## Design consequences (planned)
 

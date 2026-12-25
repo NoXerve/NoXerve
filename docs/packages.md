@@ -121,7 +121,7 @@ These five are the only folders a service ever sees, and each exists only if its
 
 On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with `worker_home` in today's Rust code), never where a service asks. Each directory is private to the host's account: mode `0700` on Unix, an access list for that account alone on Windows.
 
-**The node's tree (planned).** A worker's fixed folders sit in the node's file tree, one tree per node in five classes, which [model.md](model.md#the-nodes-file-tree-design) lays out; a worker's replicated state is NoXerve's there and never visible to the service.
+**The node's tree (planned).** A worker's fixed folders sit in the node's file tree, one tree per node in five classes, which [model.md](model.md#the-nodes-file-tree-design) lays out; a worker's replicated state is NoXerve's there and never visible to the service. Every name that becomes part of a path there, such as a service id, a worker id or a space's name, is one path segment of lowercase letters, digits, `.`, `-` and `_` that means one file on every system, and a space may not be named `data`. [`crates/noxerve-layout`](../crates/noxerve-layout/src/lib.rs) computes the tree's paths.
 
 #### What a space's size counts
 
@@ -305,21 +305,21 @@ NoXerve, the WebAssembly library that each service on a node links like a shared
 NoXerve is versioned by **API level**, and the level is the version of its WIT package (planned, step 1 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)):
 
 - **A level is a WIT version.** Level L is `noxerve:platform@1.L.0`. Every item of the platform carries `@since(version = 1.L.0)`, the level that introduced it, and an item still being designed carries `@unstable(feature = …)` until a later level takes it in. Today's WIT is `noxerve:platform@0.1.0`; the first release of the WebAssembly library ships `1.1.0`, level 1. A release that changes no API keeps its level.
-- **A service declares two levels** in its manifest, `min` and `target`:
+- **A service declares two levels** in its manifest, `min-level` and `target-level`:
 
   ```toml
-  [platform]
-  min = 14       # the oldest level it runs at
-  target = 16    # the level whose behaviour it was built and tested for
+  [service]
+  min-level = 14       # the oldest level it runs at
+  target-level = 16    # the level whose behaviour it was built and tested for
   ```
 
-  `target` is written explicitly, and upgrading the SDK never changes it by itself.
-- **The packer checks `min`.** `cargo noxerve pack` reads the component's imports and the manifest's declarations, and refuses a package that calls an item above `min` without a guard, or declares something newer than `min`, naming the item. It also refuses a package that imports anything above `target`. The SDK refuses the same code at compile time ([sdk.md](sdk.md#api-levels-in-code)).
-- **The level follows the group, not the node.** Each service group runs at one effective level between `min` and `target`, held in the group's serving record. A fenced write raises it once every node that hosts the group supports the new level, so every worker gives the same answer to a guard at one epoch, even in the middle of a rolling update of NoXerve. Placement keeps the group's workers on nodes that can serve its level ([placement.md](placement.md#4-profiles-needs-weights-and-clusters)).
+  `target-level` defaults to `min-level`, and upgrading the SDK never changes it by itself.
+- **The packer checks `min-level`.** `cargo noxerve pack` reads the component's imports and the manifest's declarations, and refuses a package that calls an item above `min-level` without a guard, or declares something newer than `min-level`, naming the item. It also refuses a package that imports anything above `target-level`. The SDK refuses the same code at compile time ([sdk.md](sdk.md#api-levels-in-code)).
+- **The level follows the group, not the node.** Each service group runs at one effective level between `min-level` and `target-level`, held in the group's serving record. A fenced write raises it once every node that hosts the group supports the new level, so every worker gives the same answer to a guard at one epoch, even in the middle of a rolling update of NoXerve. Placement keeps the group's workers on nodes that can serve its level ([placement.md](placement.md#4-profiles-needs-weights-and-clusters)).
 - **Format changes are one-way.** A level that changes a format on disk or in replicated state cannot be undone once a group has used it, so a group's level can be lowered again only down to the last format change.
 - **The wire is versioned apart.** The envelope version of the protocol is not an API level; a hello carries a range of envelope versions, negotiated for each link ([protocol.md](protocol.md#91-the-envelope)).
 
-None of this is built yet: today NoXerve's logic is Rust code compiled into each program that embeds it, no manifest has `[platform]`, and signatures, revocation and threshold keys are built for services' packages only.
+Most of this is planned. Built today are the two keys, the packer's refusal of a platform import above `min-level`, and a node's refusal to install or load a package whose `min-level` is above the newest level it serves. NoXerve's logic is Rust code compiled into each program that embeds it, and signatures, revocation and threshold keys are built for services' packages only.
 
 ## Why a .nox file (tar + zstd) and not OCI
 
