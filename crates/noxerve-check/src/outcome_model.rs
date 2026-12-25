@@ -405,6 +405,17 @@ pub struct World {
     told: [Set; 2],
 }
 
+/// The faults of round messages a run may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Faults {
+    /// Answers lost and messages handled twice.
+    Both,
+    /// Answers lost only.
+    Lost,
+    /// Messages handled twice only.
+    Twice,
+}
+
 /// An action of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -498,6 +509,8 @@ pub struct OutcomeModel {
     /// The budget of round messages answered into the void or handled
     /// twice.
     pub faults: u8,
+    /// Which of those faults the budget may be spent on.
+    pub kinds: Faults,
     /// Whether workers drop what rule 13 lets them drop. Off only to
     /// tell one execution of the third design from another.
     pub prunes: bool,

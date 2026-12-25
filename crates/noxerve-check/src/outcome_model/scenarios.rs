@@ -16,6 +16,7 @@ impl OutcomeModel {
             rounds: 2,
             eager: false,
             faults: 0,
+            kinds: Faults::Both,
             prunes: true,
             clients: vec![0, 1],
             live: true,
@@ -131,10 +132,11 @@ impl OutcomeModel {
     /// know the outcome from the completion resolves after it. Round messages may be
     /// answered into the void or handled twice, up to `faults`, and a
     /// message of a round given up is still handled.
-    pub fn rivals(rules: Rules, faults: u8) -> Self {
+    pub fn rivals(rules: Rules, faults: u8, kinds: Faults) -> Self {
         Self {
             resolvers: 2,
             faults,
+            kinds,
             ..Self::straddle(rules)
         }
     }

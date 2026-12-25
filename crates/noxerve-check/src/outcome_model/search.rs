@@ -113,7 +113,12 @@ impl Model for OutcomeModel {
         // changes how soon a counterexample is found, not what is.
         for (_, e) in &w.net {
             if w.faults > 0 && matches!(e.msg, Msg::Resolve(..) | Msg::Settle(..)) {
-                actions.extend([Action::Mute(*e), Action::Twice(*e)]);
+                if self.kinds != Faults::Twice {
+                    actions.push(Action::Mute(*e));
+                }
+                if self.kinds != Faults::Lost {
+                    actions.push(Action::Twice(*e));
+                }
             }
         }
         let all = self.stems.iter().fold(0, |a, &s| a | s);
