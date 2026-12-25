@@ -131,6 +131,22 @@ impl OutcomeModel {
         }
     }
 
+    /// An acceptance after the report. The first set at 0 is {1, 2, 3},
+    /// at 1 it is {4, 3, 2}. A stray first use reaches only 1; 4 resolves
+    /// the outcome at 0 before the completion, hears 1 and 2 and settles
+    /// `used`; 1 accepts it and dies before its push arrives, 2 and 3
+    /// report with nothing, and 2 accepts the settle after it reported,
+    /// unheard. The report's promise stops that acceptance; without it
+    /// 3 and 4 take `void` from the completion and a first use at 1. One
+    /// round message may be answered into the void or handled twice.
+    pub fn late(rules: Rules) -> Self {
+        Self {
+            mortal: bit(1),
+            faults: 1,
+            ..Self::scenario(vec![0b1110, 0b1_1110], vec![4, 3, 2, 1], 3, rules)
+        }
+    }
+
     /// Stems pruned past an epoch that the completion left undecided.
     /// Workers 1 and 2 complete a first use at 0 and die before they
     /// carry it; the stem drops them, then takes in 6 and 7, which win
