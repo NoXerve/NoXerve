@@ -69,6 +69,37 @@
 //!   up, or knows it `void` before and takes a first use;
 //! - sometimes: a first use completes;
 //! - sometimes: two rounds are open, one on each side of the completion.
+//!
+//! # Reductions
+//!
+//! Each makes the search smaller without losing an execution that a
+//! property can tell apart; the counterexamples that reviews found are
+//! tests, and each must still be found.
+//!
+//! - **Pushes are batched per receiver**, as rule 6 says: one message per
+//!   sender, receiver and change carries the record and the markers. A
+//!   receiver that took one item of a batch and not another is not a
+//!   state the protocol has.
+//! - **A dead worker's messages are lost all at once** ([`Action::Drop`]).
+//!   Any of them may be delivered first, one by one, so every subset of
+//!   them is lost in some run. Losing them one at a time only adds orders
+//!   of losses, which no worker can see, since none of them arrives.
+//! - **A sender's record with the larger ballot stands.** Records carry
+//!   their ballot, and a member's acceptances only rise, so an older
+//!   record that arrives late says nothing the newer one does not.
+//! - **One form per state.** Held first uses and completed first uses are
+//!   kept sorted, and open rounds sorted by ballot: their order means
+//!   nothing. A worker that died keeps only what is read of it: whether
+//!   it lost its state, its epoch, its reports (for the completion's out
+//!   set) and its acceptances (for the property that a write quorum
+//!   accepted `used`). It answers nothing and takes nothing, and messages
+//!   to it are dropped, so the rest of it is never read.
+//!
+//! Not used: symmetry, since few workers of a scenario share a role (its
+//! rank decides the sets that hold it, and whether it may die is its
+//! own), so it would gain a factor of two at most; and partial orders,
+//! since almost every step changes what some property or later step
+//! reads, so few steps are independent.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -472,10 +503,14 @@ impl OutcomeModel {
         }
     }
 
-    /// Worker `m` reports each change it carried and may report.
+    /// Worker `m` reports each change it carried and may report. A worker
+    /// that died reports nothing more, even when its last pushes arrive.
     fn try_done(&self, w: &mut World, m: u8) {
         loop {
             let node = &w.members[m as usize];
+            if !node.alive {
+                return;
+            }
             let c = node.done + 1;
             if c > node.epoch || node.lost.is_some() {
                 return;
@@ -577,6 +612,29 @@ impl OutcomeModel {
                 w.firsts.push(e);
             }
         }
+    }
+
+    /// Brings `w` to the one form that every state with the same meaning
+    /// shares, so that the search visits it once (see the module's
+    /// reductions).
+    fn canonical(w: &mut World) {
+        for n in w.members.iter_mut() {
+            if n.alive {
+                n.held.sort_unstable();
+                n.held.dedup();
+            } else {
+                *n = Member {
+                    alive: false,
+                    lost: n.lost,
+                    epoch: n.epoch,
+                    done: n.done,
+                    accepted: n.accepted,
+                    ..Member::default()
+                };
+            }
+        }
+        w.firsts.sort_unstable();
+        w.open.sort_unstable_by_key(|r| r.ballot);
     }
 
     /// Member `m` answers the first uses it holds that it can answer now.

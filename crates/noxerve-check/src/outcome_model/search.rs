@@ -194,6 +194,7 @@ impl Model for OutcomeModel {
                 self.deliver(&mut w, e, true);
             }
         }
+        Self::canonical(&mut w);
         Some(w)
     }
 
