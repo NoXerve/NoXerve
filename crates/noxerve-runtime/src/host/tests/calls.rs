@@ -733,7 +733,7 @@ async fn start_one_that_calls(dir: &Path) -> (WorkerId, WorkerId, Vec<String>) {
     // `b` sees `a` too, so that a call of every worker reaches both.
     let b_id = park.parked()["start"];
     let b_mesh = park.seen.lock().unwrap().meshes[&b_id].clone();
-    let mut b_events = b_mesh.events.channel.subscribe();
+    let mut b_events = b_mesh.events();
     while b_mesh.view().members().len() < 2 {
         let _ = b_events.recv().await;
     }

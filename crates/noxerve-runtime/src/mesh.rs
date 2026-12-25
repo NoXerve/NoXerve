@@ -375,6 +375,12 @@ impl Mesh {
         self.view.read().expect("view lock").clone()
     }
 
+    /// The worker's events from now on, for a test that has no handle.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> broadcast::Receiver<Event> {
+        self.events.channel.subscribe()
+    }
+
     /// The placement salt.
     pub(crate) fn salt(&self) -> &GroupSalt {
         &self.salt
