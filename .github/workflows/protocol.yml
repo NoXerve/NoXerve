@@ -289,6 +289,23 @@ jobs:
       - name: Crashes and false deaths among 3,000 members, one in eight starved
         if: ${{ matrix.check == 'suspicions' }}
         run: cargo run --release --locked -p noxerve-sim -- --members 3000 --seed 201 --only joins-starved --summary "$GITHUB_STEP_SUMMARY"
+      # A planted bug counts as found only if its build compiles and a test
+      # fails (crates/noxerve-check/fails.sh). This plants a bug that does
+      # not compile, alone, and its check must end with 3, the code with
+      # which found.sh fails the next step when a planted build does not
+      # compile. Its messages are kept out of the run's annotations.
+      - name: A planted bug that does not compile fails the check
+        if: ${{ matrix.check == 'planted bugs' }}
+        run: |
+          python3 crates/noxerve-check/plants.py --plant does-not-compile
+          python3 crates/noxerve-check/plants.py --broken > broken.txt
+          token=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$token"
+          status=0
+          crates/noxerve-check/found.sh broken.txt || status=$?
+          echo "::$token::"
+          git checkout crates .github
+          [ "$status" = 3 ] || { echo "::error::a plant that does not compile ended its check with $status, not 3"; exit 1; }
       - name: Every bug planted again is found, by its test and by its seeds
         if: ${{ matrix.check == 'planted bugs' }}
         # The seeds run under a memory limit and a time limit, so that one
@@ -298,18 +315,12 @@ jobs:
           cargo test --release --locked -p noxerve-replication --lib --no-run
           cargo test --release --locked -p noxerve-runtime --lib --no-run
           cargo test --release --locked -p noxerve-check --test bus --no-run
-          python3 crates/noxerve-check/plants.py --tests > tests.txt
-          blind=
-          while read -r bug package test; do
-            echo "== $bug: $test"
-            NOXERVE_PLANTED=$bug cargo test --release --locked -p "$package" --lib \
-              "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
-          done < tests.txt
           python3 crates/noxerve-check/plants.py --checks > checks.txt
-          while read -r bug check; do
-            echo "== $bug: $check"
-            NOXERVE_PLANTED=$bug bash -c "$check" < /dev/null || blind="$blind $bug"
-          done < checks.txt
+          found=0
+          crates/noxerve-check/found.sh checks.txt || found=$?
+          # A planted build that does not compile leaves the seeds nothing to prove.
+          [ "$found" != 3 ] || exit 3
+          blind=
           ulimit -v 12000000
           for bug in $(python3 crates/noxerve-check/plants.py --seeded); do
             echo "== $bug"
@@ -319,6 +330,7 @@ jobs:
             echo "$bug: $(( $(date +%s) - start )) s"
           done
           [ -z "$blind" ] || { echo "::error::blind to the bug planted for them:$blind"; exit 1; }
+          exit "$found"
       - name: Every bug planted again is found by its model, a quarter of them in each job
         if: ${{ startsWith(matrix.check, 'planted models') }}
         # "planted models i" checks every fourth bug of the list from the

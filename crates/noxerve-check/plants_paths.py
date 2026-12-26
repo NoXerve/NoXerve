@@ -22,6 +22,12 @@ PLACEMENT = "crates/noxerve-placement/src/"
 ISOLATION = RUNTIME + "host/isolation.rs"
 TOOL = "crates/cargo-noxerve/src/"
 
+# The start of a check that a `cargo test` fails: fails.sh builds the tests
+# first, so that a planted build that does not compile is not counted as
+# found.
+FAILS = "crates/noxerve-check/fails.sh cargo test --release --locked "
+FAILS_ON_SEED_1 = "NOXERVE_SIM_SEEDS=1 " + FAILS
+
 
 def on(name):
     return f'crate::planted("{name}")'

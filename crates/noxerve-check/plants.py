@@ -10,6 +10,13 @@ stored seed of the bus tests something only as long as the code draws the
 same numbers under it, so CI also checks that the seeds in `tests/bus.rs`
 still find theirs.
 
+A bug counts as found only if its planted build compiles and a test fails.
+`! cargo test` would count a build that does not compile as found, since
+cargo fails either way, so a test that must fail runs through fails.sh,
+which builds first and ends with 3 when the build does not compile, and
+found.sh fails the job then with its own message. CI plants a bug that
+does not compile (`--broken`) to see that it does.
+
     plants.py --plant all
                         plants every bug in the working tree, each behind
                         its name: NOXERVE_PLANTED=<name> turns it on
@@ -17,7 +24,10 @@ still find theirs.
                         plants only the bugs named
     plants.py --tests   prints each bug with the package and the test
                         that find it
-    plants.py --checks  prints each bug with the check that finds it
+    plants.py --checks  prints each bug that a test or a check finds, with
+                        the command that finds it, for found.sh
+    plants.py --broken  prints a plant that does not compile, with its
+                        check, which found.sh must fail with 3
     plants.py --seeded  prints the bugs that the bus has seeds for
     plants.py --models  prints each bug that a model finds, with the
                         model's test target
@@ -54,6 +64,8 @@ from plants_paths import (
     PLACEMENT,
     ISOLATION,
     TOOL,
+    FAILS,
+    FAILS_ON_SEED_1,
     on,
     on_runtime,
 )
@@ -524,155 +536,165 @@ PLANTS |= {
     ],
 }
 
+# The build of the sim before its run, so that a check whose planted build
+# does not compile ends with 3, as fails.sh does, and not as blind.
+BUILDS_SIM = "cargo build --release --locked -p noxerve-sim || exit 3; "
+
 # A run where a plant of membership shows: 1,000 members, one in eight
 # starved; the check ends well if the metric named failed its limit. The
 # run itself fails then, so only its summary counts.
 SIM = (
-    "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
+    BUILDS_SIM
+    + "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
     "--only joins-starved --summary planted.md; grep -q '{}.*❌' planted.md"
 )
 
 # A run where a plant of relays shows: 1,000 members, of which some accept
 # no links and some are fenced.
 RELAYS = (
-    "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
+    BUILDS_SIM
+    + "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
     "--nodes 1000 --keys 1000 --only relays --summary planted.md; grep -q '{}.*❌' planted.md"
 )
+
+# The build of the depth check's tests before they run, in the dev profile,
+# for the same reason.
+BUILDS_DEPTH = "cargo test --locked -p noxerve-runtime --lib --no-run || exit 3; "
 
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
-    "no-questions": "! cargo test --release --locked -p noxerve-membership --test laws "
+    "no-questions": FAILS + "-p noxerve-membership --test laws "
     "an_accuser_learns_every_refutation_within_its_next_probes -- --exact",
-    "longer-window": "! cargo test --release --locked -p noxerve-membership --test laws "
+    "longer-window": FAILS + "-p noxerve-membership --test laws "
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
-    "admits-in-limbo": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "admits-in-limbo": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::admission::tests::a_worker_in_limbo_admits_nobody_and_says_it_is_joining",
-    "waits-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "waits-in-limbo": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",
-    "drops-the-dead": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "drops-the-dead": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::catch_up::a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write",
-    "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "drops-lost-lists": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::leave::tests::a_catch_up_takes_the_keys_of_a_worker_that_lost_its_state_too",
-    "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "no-rewatch": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
-    "holds-back-at-hello": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "holds-back-at-hello": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_link_opened_again_by_the_same_start_serves_it_at_once",
-    "direct-not-asked-back": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "direct-not-asked-back": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one",
-    "no-successor-answer": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "no-successor-answer": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
-    "watch-teaches-nothing": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "watch-teaches-nothing": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
-    "deaf-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "deaf-in-limbo": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_is_gone_for_good_enters_through_a_member",
-    "dead-record-keeps-its-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "dead-record-keeps-its-start": FAILS + "-p noxerve-membership --lib -- --exact "
     "tests::a_record_of_a_later_start_wins_whatever_its_incarnation",
-    "list-incarnation-first": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "list-incarnation-first": FAILS + "-p noxerve-membership --lib -- --exact "
     "list::tests::an_entry_of_a_later_start_wins_whatever_its_incarnation",
-    "grave-of-any-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "grave-of-any-start": FAILS + "-p noxerve-membership --lib -- --exact "
     "tests::an_earlier_grave_does_not_forget_a_later_starts_tombstone",
-    "suspects-the-earlier-start": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "suspects-the-earlier-start": FAILS + "-p noxerve-membership --lib -- --exact "
     "tests::a_suspicion_of_a_later_start_names_that_start",
-    "list-verdict-by-incarnation": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "list-verdict-by-incarnation": FAILS + "-p noxerve-membership --lib -- --exact "
     "tests::merge::a_full_list_suspects_a_later_start_whatever_its_incarnation",
-    "lists-in-limbo": "! cargo test --release --locked -p noxerve-membership --lib -- --exact "
+    "lists-in-limbo": FAILS + "-p noxerve-membership --lib -- --exact "
     "tests::a_member_not_in_the_group_yet_gives_no_list",
-    "client-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "client-unread-refusal": FAILS + "-p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
     "dial-before-held": RELAYS.format("dials made while a held link that can still lead to the end was untried"),
-    "no-mark": "! cargo test --release --locked -p noxerve-placement --lib "
+    "no-mark": FAILS + "-p noxerve-placement --lib "
     "relays::tests::a_relay_that_answered_it_has_no_path_comes_last -- --exact",
-    "marks-leave-out": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "marks-leave-out": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::listed::a_relay_whose_path_came_back_is_tried_again -- --exact",
-    "via-alone-cuts": "! cargo test --release --locked -p noxerve-placement --lib "
+    "via-alone-cuts": FAILS + "-p noxerve-placement --lib "
     "relays::tests::a_stale_dialled_flag_still_reaches_the_member_through_a_link_it_leaves_out -- --exact",
-    "list-bounds-the-last-relay": "! cargo test --release --locked -p noxerve-placement --lib "
+    "list-bounds-the-last-relay": FAILS + "-p noxerve-placement --lib "
     "relays::tests::the_last_relay_tries_the_members_a_full_list_leaves_out -- --exact",
-    "lists-a-subset": "! cargo test --release --locked -p noxerve-placement --lib "
+    "lists-a-subset": FAILS + "-p noxerve-placement --lib "
     "relays::tests::a_member_that_accepted_no_link_lists_every_link_it_holds -- --exact",
-    "unlinked-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "unlinked-past-the-round": FAILS + "-p noxerve-runtime --lib "
     "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
-    "takes-a-stale-dial": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "takes-a-stale-dial": FAILS + "-p noxerve-runtime --lib "
     "machines::links::tests::suspicion_stops_a_dial_and_the_next_round_dials_once -- --exact",
-    "unlinked-past-news": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "unlinked-past-news": FAILS + "-p noxerve-runtime --lib "
     "machines::links::tests::a_member_stays_unlinked_until_the_next_round_or_news_of_it -- --exact",
-    "address-past-the-round": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "address-past-the-round": FAILS + "-p noxerve-runtime --lib "
     "machines::links::tests::a_failed_address_is_dialed_again_from_the_next_round -- --exact",
-    "leaver-rests-on": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "leaver-rests-on": FAILS + "-p noxerve-runtime --lib "
     "machines::leave::tests::a_worker_is_tried_three_times_before_the_leave_ends_without_it -- --exact",
-    "doubt-unheard": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "doubt-unheard": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected",
-    "opener-unheard": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "opener-unheard": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected",
-    "asks-after-the-end": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "asks-after-the-end": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::an_open_that_ended_asks_no_candidate_any_more",
-    "a-turn-each": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "a-turn-each": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::callers_to_one_member_share_one_open",
-    "open-outlives-panic": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "open-outlives-panic": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::tests::an_open_that_panics_leaves_no_open_behind -- --exact",
-    "ask-unread-refusal": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "ask-unread-refusal": FAILS + "-p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
-    "hello-before-admission": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "hello-before-admission": FAILS + "-p noxerve-runtime --test proofs "
     "a_peer_that_is_not_admitted_learns_nothing_of_the_worker -- --exact",
-    "raw-secret": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "raw-secret": FAILS + "-p noxerve-runtime --test proofs "
     "the_secret_never_crosses_the_link -- --exact",
-    "replayable-proof": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "replayable-proof": FAILS + "-p noxerve-runtime --test proofs "
     "a_proof_replayed_on_another_connection_is_refused -- --exact",
-    "hello-before-admission-door": "! cargo test --release --locked -p noxerve-runtime "
+    "hello-before-admission-door": FAILS + "-p noxerve-runtime "
     "--test proofs a_peer_that_is_not_admitted_learns_nothing_of_a_joining_worker -- --exact",
-    "hello-before-admission-relayed": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "hello-before-admission-relayed": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::tests::admission::the_end_of_a_relayed_link_greets_only_a_peer_it_admits "
     "-- --exact",
-    "superseded-from-anyone": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "superseded-from-anyone": FAILS + "-p noxerve-runtime --test proofs "
     "only_an_admitted_worker_can_say_that_a_later_start_passed_this_one -- --exact",
-    "start-gone-from-anyone": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "start-gone-from-anyone": FAILS + "-p noxerve-runtime --lib "
     "joining::tests::only_an_admitted_worker_can_say_that_a_start_left -- --exact",
-    "proof-without-side": "! cargo test --release --locked -p noxerve-runtime --test proofs "
+    "proof-without-side": FAILS + "-p noxerve-runtime --test proofs "
     "a_proof_sent_back_as_the_other_side_is_refused -- --exact",
     # The side alone keeps a proof from being sent back, so no reflection
     # finds this one: the proof's binding to its prover does.
-    "proof-without-prover": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "proof-without-prover": FAILS + "-p noxerve-runtime --lib "
     "secret::tests::a_proof_is_bound_to_its_connection_and_its_prover -- --exact",
     # In the dev profile, whose line tables the depth check reads.
-    "pass-on-module": "cargo test --locked -p noxerve-runtime --lib "
+    "pass-on-module": BUILDS_DEPTH + "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
     "| grep 'call: callables.rs:[0-9]* is on the path and in no module'",
-    "pass-on-declared-module": "cargo test --locked -p noxerve-runtime --lib "
+    "pass-on-declared-module": BUILDS_DEPTH + "cargo test --locked -p noxerve-runtime --lib "
     "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
     "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
     "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",
     "path-dropped": "sh .github/deep-paths.sh HEAD 2>&1 "
     "| grep 'register-read: measured at HEAD and no longer'",
-    "heard-before": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "heard-before": FAILS + "-p noxerve-runtime --lib machines::calls::"
     "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
-    "since-moved-on": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "since-moved-on": FAILS + "-p noxerve-runtime --lib machines::calls::"
     "tests::the_last_attempt_takes_news_from_when_it_became_due -- --exact",
-    "due-after-unsent": "! cargo test --release --locked -p noxerve-runtime --lib machines::calls::"
+    "due-after-unsent": FAILS + "-p noxerve-runtime --lib machines::calls::"
     "tests::an_attempt_that_never_went_out_leaves_the_last_one_not_due -- --exact",
-    "ignores-call-deadline": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
-    "-p noxerve-runtime --lib -- --exact "
+    "ignores-call-deadline": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::deadlines::a_component_call_ends_by_the_deadline_the_component_gives",
-    "waits-past-deadline": "! cargo test --release --locked -p noxerve-runtime --lib machines::sim::"
+    "waits-past-deadline": FAILS + "-p noxerve-runtime --lib machines::sim::"
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
-    "shared-cache-dir": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "shared-cache-dir": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::the_compiled_code_is_this_accounts_alone -- --exact",
-    "two-services-one-host": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "two-services-one-host": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::a_host_runs_workers_of_one_service_only -- --exact",
-    "fine-clock": "! cargo test --release --locked -p noxerve-runtime --lib "
+    "fine-clock": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::a_guest_reads_time_in_steps -- --exact",
-    "nonce-reuse": "! cargo test --release --locked -p cargo-noxerve --test nonces "
+    "nonce-reuse": FAILS + "-p cargo-noxerve --test nonces "
     "nonces_that_come_back_are_refused_after_a_restart -- --exact",
 }
 
@@ -803,6 +825,30 @@ SEEDED = [
     "names-past-a-holder-alive-again",
 ]
 
+# A plant that does not compile, with its check, for CI to see that such a
+# plant fails the job and is not counted as found. `--broken` prints its
+# check, `--plant does-not-compile` plants it, and `all` leaves it out.
+BROKEN = {
+    "does-not-compile": [
+        (
+            MEMBERSHIP + "lib.rs",
+            "mod config;\n",
+            "mod config;\nconst _: u8 = \"a plant that does not compile\";\n",
+        )
+    ],
+}
+BROKEN_CHECKS = {"does-not-compile": FAILS + "-p noxerve-membership --lib"}
+
+
+def checks():
+    """Every bug that a test or a check finds, with the command that finds
+    it. A test of TESTS must fail, and runs through fails.sh."""
+    for name, test in TESTS.items():
+        package = "noxerve-runtime" if name in IN_RUNTIME else "noxerve-replication"
+        yield name, f"{FAILS}-p {package} --lib {test} -- --exact"
+    yield from CHECKS.items()
+
+
 SWITCH = '''
 /// Whether the planted bug `name` is on: see crates/noxerve-check/plants.py.
 #[doc(hidden)]
@@ -825,6 +871,7 @@ def main():
     what.add_argument("--tests", action="store_true", help="print each bug, its package and its test")
     what.add_argument("--seeded", action="store_true", help="print the bugs the bus has seeds for")
     what.add_argument("--checks", action="store_true", help="print each bug and the check that finds it")
+    what.add_argument("--broken", action="store_true", help="print a plant that does not compile, and its check")
     what.add_argument("--models", action="store_true", help="print each bug and its model")
     what.add_argument("--costs", action="store_true", help="print each bug and the promise it breaks")
     args = parser.parse_args()
@@ -834,7 +881,10 @@ def main():
             print(f"{name} {package} {test}")
         return
     if args.checks:
-        print("\n".join(f"{name} {check}" for name, check in CHECKS.items()))
+        print("\n".join(f"{name} {check}" for name, check in checks()))
+        return
+    if args.broken:
+        print("\n".join(f"{name} {check}" for name, check in BROKEN_CHECKS.items()))
         return
     if args.seeded:
         print("\n".join(SEEDED))
@@ -845,12 +895,13 @@ def main():
     if args.costs:
         print("\n".join(f"{name}: {promise}" for name, promise in COSTS.items()))
         return
+    plants = PLANTS | BROKEN
     names = list(PLANTS) if args.plant == ["all"] else args.plant
-    unknown = [n for n in names if n not in PLANTS]
+    unknown = [n for n in names if n not in plants]
     if unknown:
         parser.error(f"no such bug: {' '.join(unknown)}")
     texts = {}
-    for name, places in ((n, PLANTS[n]) for n in names):
+    for name, places in ((n, plants[n]) for n in names):
         for file, old, new in places:
             text = texts.get(file) or (ROOT / file).read_text()
             if text.count(old) != 1:
