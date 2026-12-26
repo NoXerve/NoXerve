@@ -297,25 +297,28 @@ fn a_worker_that_awaits_moves_as_its_catch_up_waits_is_told() {
 }
 
 /// What worker 1 sent worker 3 while 3 was behind the move: requests of the
-/// hold, and installs; and whether 3 kept a request to decide later.
+/// hold, how often each round asked, and installs; and whether 3 kept a
+/// request to decide later.
 #[derive(Default)]
 struct Sent {
     watching: bool,
     requests: usize,
+    rounds: std::collections::BTreeMap<(u64, u64), usize>,
     installs: usize,
     kept: bool,
 }
 
-/// Whether the frame asks a voter to take a release or confirm a hold.
-fn asks_to_release_or_confirm(f: &Frame) -> bool {
-    let Frame::Hold(h) = f else { return false };
-    matches!(
-        &h.message,
+/// The round of a request to take a release or confirm a hold, if the
+/// frame is one.
+fn asks_to_release_or_confirm(f: &Frame) -> Option<(u64, u64)> {
+    let Frame::Hold(h) = f else { return None };
+    match &h.message {
         HoldMessage::Request {
-            request: HoldRequest::Release { .. } | HoldRequest::Confirm { .. },
+            request: HoldRequest::Release { round, .. } | HoldRequest::Confirm { round, .. },
             ..
-        }
-    )
+        } => Some((round.incarnation, round.seq)),
+        _ => None,
+    }
 }
 
 /// Worker 1 alone holds, and moves the hold to the three as 2 and 3 join;
@@ -323,7 +326,9 @@ fn asks_to_release_or_confirm(f: &Frame) -> bool {
 /// awaits the moves. Then 1 releases, or confirms, while what it sends 2
 /// waits: only 3 can make the majority. 3 cannot vote yet: it answers
 /// nothing and keeps the request. Once it has the moves, it decides it,
-/// and the release or the confirm ends without 2, with one request to 3.
+/// and the release or the confirm ends without 2, with one request to 3:
+/// no round asks 3 twice. (A confirm of the acquire that the lost frames
+/// took is asked again once the link to 3 is back, in its own round.)
 #[test]
 fn a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them() {
     for confirms in [false, true] {
@@ -332,7 +337,11 @@ fn a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them() {
             let world = World::new(seed);
             let group = Group::new(seed, &world);
             let sent = world.run(group.behind_then_installed(seed, confirms, false));
-            assert_eq!(sent.requests, 1, "seed {seed}, confirms {confirms}");
+            let twice: Vec<_> = sent.rounds.iter().filter(|(_, n)| **n > 1).collect();
+            assert!(
+                twice.is_empty(),
+                "seed {seed}, confirms {confirms}: {twice:?}"
+            );
             kept += usize::from(sent.kept);
         }
         assert!(kept > 0, "confirms {confirms}: 3 never kept a request");
@@ -391,7 +400,10 @@ impl Group {
                 return to == 3 && installs(f);
             }
             if from == 1 && to == 3 {
-                s.requests += usize::from(asks_to_release_or_confirm(f));
+                if let Some(round) = asks_to_release_or_confirm(f) {
+                    s.requests += 1;
+                    *s.rounds.entry(round).or_default() += 1;
+                }
                 s.installs += usize::from(installs(f));
             }
             false
