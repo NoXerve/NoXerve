@@ -78,6 +78,17 @@
 //!   handled with their answer lost, or handled twice. Nothing else is
 //!   lost or duplicated: a link that opens again sends again (rule 13).
 //!
+//! # What is not modelled
+//!
+//! - **The first sets chosen until the stem set is built.** Here a key's
+//!   first set at an epoch is a function of the stem set there. The code
+//!   that runs now chooses first sets on another layer: a candidate takes
+//!   one from answers, its catch-up and advertisements, counts the sets in
+//!   use, and places its own (docs/protocol.md, section 9.5, voter set,
+//!   rule 3). No world of this model reaches a bug of that layer; the
+//!   runtime's growth runs and its first-set search check it
+//!   (docs/foundations.md, "What the decree model does not check").
+//!
 //! # Properties
 //!
 //! - always: every vote is for a value safe at its ballot, as Vertical

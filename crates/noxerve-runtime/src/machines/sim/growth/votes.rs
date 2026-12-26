@@ -603,6 +603,18 @@ impl Bus {
                 if let Some(a) = w.vote.attempt.as_mut().filter(|_| current) {
                     a.stale.insert(from);
                 }
+                // A voter refuses an epoch of a first set only once it is
+                // pinned to it: the refusal names the set, as an answer
+                // with the set does, and the voter counts as pinned to it
+                // (rule 3). The candidate asks it again, at a later epoch,
+                // and places it no more.
+                if first && plant != Plant::IgnorePromised {
+                    w.vote.named_by.entry(set.clone()).or_default().insert(from);
+                    w.vote.heard.insert(set.clone());
+                    if !w.vote.refuses(&set) && !w.vote.dead(&set) {
+                        w.named = Some(set.clone());
+                    }
+                }
             }
             VoterAnswer::Voters {
                 set: other, pinned, ..

@@ -2,14 +2,19 @@
 //! that grew whole: each shows its planted bug.
 
 use super::super::super::Bus;
-use super::super::{Plant, ended};
+use super::super::{Plant, ended, placed};
 use super::VoterAnswer;
 
 /// A group of five that grew whole, each worker's use over: worker 1's
 /// voter pinned to `first`, a first set; the others' to `others`, by a
 /// move from `from` if that is given.
 fn set_up(plant: Plant, first: &[u64], others: &[u64], from: Option<&[u64]>) -> Bus {
-    let mut bus = ended(1, 5, false, plant);
+    set_up_of(5, plant, first, others, from)
+}
+
+/// [`set_up`] in a group of `n`.
+fn set_up_of(n: u64, plant: Plant, first: &[u64], others: &[u64], from: Option<&[u64]>) -> Bus {
+    let mut bus = ended(1, n, false, plant);
     for (id, w) in &mut bus.workers {
         assert!(w.up);
         w.used = None;
@@ -42,6 +47,9 @@ fn two_lineages(plant: Plant) -> Bus {
 /// moves: worker 4 knows both lineages in use and holds neither, and the
 /// move is not made. Planted, it is, and one name stands for two
 /// lineages, whose voters keep epochs that no floor of the move reached.
+/// The same check keeps a move out of a set whose members are pinned to it
+/// as another first set, which the sweep no longer reaches since a refusal
+/// for an epoch names that set (rule 3), as seed 208087272 did before.
 #[test]
 fn a_move_into_the_set_of_another_lineage_is_not_made() {
     let bus = two_lineages(Plant::None);
@@ -140,5 +148,47 @@ fn a_pinned_voter_stands_on_no_set_that_grew() {
         bus.propose(2, 1, own.clone(), promised + 1);
         let granted = bus.workers[&1].vote.promised > promised;
         assert_eq!(granted, plant == Plant::None, "{plant:?}");
+    }
+}
+
+/// A worker that is no voter of a first set that placement gives it, and
+/// that its voters refused for good, is told of the dead set (rule 7): its
+/// own voter never refuses it. Planted, it is not, and asks for ever. The
+/// sweep no longer reaches this since a refusal for an epoch names the set
+/// (rule 3), as seed 208071955 did before; the check stays, as a second
+/// line, and this is its test.
+#[test]
+fn a_worker_outside_a_dead_first_set_it_placed_is_told() {
+    for plant in [Plant::None, Plant::SilentNonVoter] {
+        // Of four, placement gives three: one worker is outside the set.
+        let all = [1, 2, 3, 4];
+        let mut bus = set_up_of(4, plant, &all, &all, None);
+        let set = placed(bus.salt, &bus.workers[&1].pins().base(&[]));
+        let id = *all
+            .iter()
+            .find(|w| !set.contains(w))
+            .expect("a worker outside");
+        assert_eq!(placed(bus.salt, &bus.workers[&id].pins().base(&[])), set);
+        let w = bus.workers.get_mut(&id).unwrap();
+        w.asking.0 = set.clone();
+        let refusers = set.iter().copied().collect();
+        w.vote.refusing.insert(set.clone(), (refusers, None));
+        assert_eq!(bus.first_sets(id), plant == Plant::None, "{plant:?}");
+    }
+}
+
+/// A worker advertises its voter's pin only once it is certified (rule
+/// 4): a set no majority granted may be no first set in use, and one that
+/// takes it from the advertisement asks it as if it were. Planted, the
+/// others' uncertified pins are advertised. Since a refusal for an epoch
+/// names the set (rule 3), the sweep reaches a wrong end from it seldom:
+/// seed 208073818 of five, one in 10,000 scanned.
+#[test]
+fn a_pin_no_majority_granted_is_not_advertised() {
+    for plant in [Plant::None, Plant::AdvertiseUncertified] {
+        let others = vec![2, 3, 4];
+        let bus = set_up(plant, &[1, 2, 3], &others, None);
+        let expected = (plant == Plant::AdvertiseUncertified).then(|| others.clone());
+        assert_eq!(bus.advertised(1), expected, "{plant:?}");
     }
 }

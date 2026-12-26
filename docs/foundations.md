@@ -211,6 +211,8 @@ A set once used is the object's own: a stem change never moves it, and it change
 
 Groups that formed apart have two stem sets, from two founders, and can each have placed a first set of one key: that case stays open ([protocol.md, section 13](protocol.md#13-open-questions), item 26). Until the stem set is built, a first set comes from the workers each worker has seen, with the limits of that item.
 
+**What the decree model does not check.** `decree_model` checks the stem-set design, in which a key's first set at an epoch is a function of the stem set there. The first sets that the code chooses until the stem set is built come from another layer: a candidate takes a set from its voter's pin, the voters' answers, its catch-up and advertisements, counts the sets in use, and places one of its own, again as its universe grows (protocol, section 9.5, voter set, rule 3). The decree model has no such choice, so it cannot reach a bug there, however small or large its worlds. Two checks cover that layer: the growth runs of the runtime's simulation (`machines::sim::growth`), random seeds over crashes with kept pins, which found that rule 3 counted no voter's refusal of an epoch as its pin; and the first-set search (`machines::first_set`), every order of three workers over the real `pins` machine, with members' promises, refusals of an epoch, kept pins and starts again, at a scope small enough to search whole.
+
 ### 9. State
 
 **Definition.** **Keyed state** is a function from keys to values, replicated on each key's replica set, that declares one of two semantics: `merge` or `linearizable` (planned as one declaration; today the kinds `map` and `register`).
