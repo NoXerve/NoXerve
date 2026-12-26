@@ -123,7 +123,8 @@ impl Mesh {
         let mut opened = None;
         // A link it holds to the end first; then its candidates, those it
         // holds links to before any it would dial; then a dial to the end,
-        // unless a direct link to it failed lately. The end comes last: a
+        // unless a direct link to it failed lately or a candidate refused
+        // it for now. The end comes last: a
         // stream comes here because its opener could not link to the end,
         // which may accept no links, and a dial to it would then hang.
         let held = self.held_link(to_worker).filter(|next| next.peer == to);
@@ -135,6 +136,12 @@ impl Mesh {
         .peekable();
         let mut end = Some(held);
         let mut budget = Budget::default();
+        // Whether a candidate refused it for now, as one whose view does
+        // not hold the opener yet: then no dial to the end is tried. The
+        // opener asks again on its own events, and a dial that hangs would
+        // hold up the stream for good, while the paths this worker holds
+        // may take it soon.
+        let mut for_now = false;
         loop {
             // Once the open has ended, no candidate is asked any more.
             if self.ended(&ends) {
@@ -145,7 +152,7 @@ impl Mesh {
             {
                 match held {
                     Some(next) => next,
-                    None if self.unlinked().contains(&to_worker) => continue,
+                    None if for_now || self.unlinked().contains(&to_worker) => continue,
                     None => match self.relay_link(to_worker, &ends).await {
                         Some(Ok(next)) if next.peer == to => next,
                         Some(Ok(_)) => continue,
@@ -189,6 +196,7 @@ impl Mesh {
                     break;
                 }
                 Err((refusal, sent)) => {
+                    for_now |= refusal.0 == RelayRefusal::Denied;
                     if sent && next.worker != to_worker {
                         self.no_path_through(next.worker, to_worker, hops, &refusal);
                     }
