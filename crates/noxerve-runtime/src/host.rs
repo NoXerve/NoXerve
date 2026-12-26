@@ -179,6 +179,18 @@ pub enum HostError {
         /// The service refused.
         refused: String,
     },
+    /// The component uses a WebAssembly feature that its package's API
+    /// level does not allow. `docs/security.md` lists the features allowed.
+    #[error(
+        "the component uses a WebAssembly feature that API level {level} does not allow: {reason}"
+    )]
+    Feature {
+        /// The API level the component was compiled for: its package's
+        /// `min-level`.
+        level: ApiLevel,
+        /// What the validator found.
+        reason: String,
+    },
 }
 
 impl HostError {
@@ -215,9 +227,10 @@ impl HostError {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
             HostError::Level(_) => FailureKind::Unavailable,
             HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
-            HostError::KernelMode(_) | HostError::Holds(_) | HostError::OtherService { .. } => {
-                FailureKind::Denied
-            }
+            HostError::KernelMode(_)
+            | HostError::Holds(_)
+            | HostError::OtherService { .. }
+            | HostError::Feature { .. } => FailureKind::Denied,
             _ => FailureKind::Failed,
         };
         Failure::new(kind, self.to_string())
@@ -435,7 +448,7 @@ impl Host {
     /// an interface of a higher level is refused, as the packer refuses it.
     pub fn compile(&self, wasm: &[u8], level: ApiLevel) -> Result<Component, HostError> {
         check_imports(wasm, level)?;
-        Ok(Component::new(&self.at(level).engine, wasm)?)
+        Component::new(&self.at(level).engine, wasm).map_err(|e| isolation::refused(wasm, level, e))
     }
 }
 

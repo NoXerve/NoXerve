@@ -104,3 +104,72 @@ fn the_compiled_code_is_this_accounts_alone() {
     };
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
 }
+
+/// `module`, a core module in the text format, in a component.
+fn component_of(module: &str) -> Vec<u8> {
+    wat::parse_str(format!("(component (core module {module}))")).unwrap()
+}
+
+/// A component may use only the WebAssembly features of its API level's
+/// list. One that uses another is refused when it is compiled, with an
+/// error that names the level and what the validator found, at every
+/// level.
+#[test]
+fn a_component_using_a_feature_outside_its_level_is_refused() {
+    let host = Host::new(None).unwrap();
+    let refused = [
+        ("(memory i64 1)", "memory64"),
+        ("(memory 1 1 shared)", "threads"),
+        (
+            "(func (param v128 v128 v128) (result v128)
+                local.get 0 local.get 1 local.get 2 f32x4.relaxed_madd)",
+            "relaxed SIMD",
+        ),
+        (
+            "(func (param i64 i64 i64 i64) (result i64 i64)
+                local.get 0 local.get 1 local.get 2 local.get 3 i64.add128)",
+            "wide arithmetic",
+        ),
+        ("(table 1 externref)", "gc types"),
+        (
+            "(tag $e) (func try_table (catch_all 0) throw $e end)",
+            "exceptions",
+        ),
+    ];
+    for level in [ApiLevel::FIRST, ApiLevel::SECOND] {
+        for (module, feature) in refused {
+            let e = host.compile(&component_of(module), level).unwrap_err();
+            let HostError::Feature { level: l, reason } = &e else {
+                panic!("{module} at level {level}: {e:?}");
+            };
+            assert_eq!(*l, level);
+            assert!(reason.contains(feature), "{module}: {reason}");
+            let message = e.to_string();
+            assert!(
+                message.contains(&format!("API level {level} does not allow")),
+                "{message}"
+            );
+            assert_eq!(e.failure().kind, crate::wire::FailureKind::Denied);
+        }
+    }
+}
+
+/// What the list allows compiles at every level, and bytes that are no
+/// WebAssembly at all are refused by wasmtime, not as a feature.
+#[test]
+fn a_component_within_its_level_compiles() {
+    let host = Host::new(None).unwrap();
+    let allowed = "(memory 1) (memory 1)
+        (global i32 (i32.add (i32.const 1) (i32.const 2)))
+        (table 1 funcref)
+        (func $f (param v128) (result i32 i64)
+            local.get 0 i32x4.extract_lane 0 i64.const 1)
+        (func $g (result i32 i64) v128.const i64x2 0 0 return_call $f)
+        (func (param i32) (result i32) local.get 0 i32.extend8_s)
+        (func i32.const 0 i32.const 0 i32.const 0 memory.copy 1 0)";
+    for level in [ApiLevel::FIRST, ApiLevel::SECOND] {
+        host.compile(&component_of(allowed), level).unwrap();
+        let e = host.compile(b"\0asm garbage", level).unwrap_err();
+        assert!(matches!(e, HostError::Wasm(_)), "{e:?}");
+    }
+}

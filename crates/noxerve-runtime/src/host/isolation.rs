@@ -13,6 +13,8 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+use noxerve_version::ApiLevel;
+use wasmtime::wasmparser::Validator;
 use wasmtime::{Config, WasmFeatures};
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock};
 
@@ -24,8 +26,51 @@ use super::HostError;
 /// for each bit. A service needs no finer time for its timeouts and logs.
 pub const CLOCK_STEP: Duration = Duration::from_millis(1);
 
-/// The engine's settings. Those that keep a guest to its own memory are
-/// set here explicitly, even where they are wasmtime's defaults, so that a
+/// The features of core WebAssembly that a component may use, at every API
+/// level: WebAssembly 2.0, and the parts of 3.0 that need no garbage
+/// collector, no 64-bit memory and no threads. `docs/security.md` gives the
+/// reason for each feature, in and out.
+///
+/// - `MUTABLE_GLOBAL`, `SATURATING_FLOAT_TO_INT`, `SIGN_EXTENSION`,
+///   `MULTI_VALUE`, `BULK_MEMORY`, `REFERENCE_TYPES`, `SIMD` and `FLOATS`
+///   are WebAssembly 2.0, which compilers emit for `wasm32-wasip2` today.
+///   Its `externref` needs wasmtime's garbage collector, which the host
+///   does not build, so `GC_TYPES` is out and a table holds `funcref` only.
+/// - `EXTENDED_CONST` and `TAIL_CALL` are WebAssembly 3.0, deterministic,
+///   and need nothing of the host.
+/// - `MULTI_MEMORY` is WebAssembly 3.0 too, and wasmtime's adapters between
+///   the components composed into one, such as a service and the NoXerve
+///   linked into it, import the memories of both sides.
+///
+/// Everything else is refused: threads and shared memory, relaxed SIMD
+/// (its results differ by chip), 64-bit memories, garbage collection,
+/// exceptions, typed function references, and every proposal not yet in
+/// the standard, such as wide arithmetic, which wasmtime enables.
+const CORE_FEATURES: WasmFeatures = WasmFeatures::MUTABLE_GLOBAL
+    .union(WasmFeatures::SATURATING_FLOAT_TO_INT)
+    .union(WasmFeatures::SIGN_EXTENSION)
+    .union(WasmFeatures::MULTI_VALUE)
+    .union(WasmFeatures::BULK_MEMORY)
+    .union(WasmFeatures::REFERENCE_TYPES)
+    .union(WasmFeatures::SIMD)
+    .union(WasmFeatures::FLOATS)
+    .union(WasmFeatures::EXTENDED_CONST)
+    .union(WasmFeatures::TAIL_CALL)
+    .union(WasmFeatures::MULTI_MEMORY);
+
+/// Every WebAssembly feature a component may use: [`CORE_FEATURES`] and the
+/// component model, with its async ABI only for `calls`, API level 2 and
+/// above. Each component-model feature not named here is refused.
+pub(super) fn features(calls: bool) -> WasmFeatures {
+    let mut features = CORE_FEATURES | WasmFeatures::COMPONENT_MODEL;
+    features.set(WasmFeatures::CM_ASYNC, calls);
+    features
+}
+
+/// The engine's settings. The WebAssembly features a component may use are
+/// a list, [`features`], and every other feature is off, whatever wasmtime
+/// enables by default. Those that keep a guest to its own memory are set
+/// here explicitly, even where they are wasmtime's defaults, so that a
 /// change of default shows as a change here:
 ///
 /// - guard regions of 32 MiB before and after each linear memory, which
@@ -47,19 +92,37 @@ pub const CLOCK_STEP: Duration = Duration::from_millis(1);
 /// host runs every worker's calls as tasks of its store either way.
 pub(super) fn config(calls: bool) -> Config {
     let mut config = Config::new();
-    config.wasm_component_model(true);
-    config.wasm_component_model_async(calls);
+    config.wasm_features(WasmFeatures::all(), false);
+    config.wasm_features(features(calls), true);
     config.concurrency_support(true);
     config.epoch_interruption(true);
     config.signals_based_traps(true);
     config.memory_guard_size(32 << 20);
     config.guard_before_linear_memory(true);
-    config.wasm_features(
-        WasmFeatures::THREADS | WasmFeatures::SHARED_EVERYTHING_THREADS,
-        false,
-    );
     config.shared_memory(false);
     config
+}
+
+/// Why a component that the engine of `level` refused to compile was
+/// refused: [`HostError::Feature`] if it is valid WebAssembly that uses a
+/// feature outside the level's list, and wasmtime's own error otherwise.
+/// Only a refused component is validated again, so a component that
+/// compiles, or comes from the cache, costs nothing more.
+pub(super) fn refused(wasm: &[u8], level: ApiLevel, error: wasmtime::Error) -> HostError {
+    let allowed = features(level.get() >= 2);
+    let Err(reason) = Validator::new_with_features(allowed).validate_all(wasm) else {
+        return error.into();
+    };
+    if Validator::new_with_features(WasmFeatures::all())
+        .validate_all(wasm)
+        .is_err()
+    {
+        return error.into();
+    }
+    HostError::Feature {
+        level,
+        reason: reason.message().to_owned(),
+    }
 }
 
 /// `d`, rounded down to a multiple of [`CLOCK_STEP`].
