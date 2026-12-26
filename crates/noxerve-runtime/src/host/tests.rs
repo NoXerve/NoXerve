@@ -514,14 +514,15 @@ async fn hosts_the_hello_service() {
             .unwrap(),
         vec![Val::Option(None)]
     );
-    // A call by key has no other worker to run on: there is nobody else
-    // in its view.
+    // Alone in its view, the worker is the one for every key: the call by
+    // key runs in place, and the greeter it hands back is its own.
     let relayed = w
         .call("greet.relay", &[Val::String("ada".into())])
         .await
         .unwrap();
+    let greeting = format!("hello from worker {me}");
     assert!(
-        matches!(&relayed[..], [Val::Result(Err(Some(_)))]),
+        matches!(&relayed[..], [Val::Result(Ok(Some(v)))] if **v == Val::String(greeting.clone())),
         "{relayed:?}"
     );
 

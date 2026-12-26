@@ -4,8 +4,7 @@
 //! In a service written with `#[noxerve::service]` on its `impl`, every
 //! exported function is a method of `self` that returns a [`Call`]: the
 //! function, its typed arguments and where it may run. Awaiting the call
-//! runs it, on a worker the runtime library chooses, and gives its typed
-//! result:
+//! runs it, on a worker NoXerve chooses, and gives its typed result:
 //!
 //! ```ignore
 //! let quote = self.price(item).await?;               // any worker, by load
@@ -13,50 +12,42 @@
 //! let top: Max<u64> = self.count(q).on_all().all().await?; // every worker
 //! ```
 //!
-//! No call names a worker, and none sets a duration: the runtime library
-//! repeats a call only as the callee's law allows, and the host ends it.
+//! No call names a worker or sets a retry: NoXerve chooses the worker, and
+//! repeats a call only as the callee's law allows. It may choose this
+//! worker: then the call runs in place, as another task of this instance.
+//! A call ends by the deadline of the call it runs for, which the host
+//! carries; `.within(d)` only ends it sooner. A call made in `start`, which
+//! runs for no call, has no deadline to inherit: it does not compile
+//! without `.within(d)`.
 //!
-//! [`Spread`] runs one task per item and gathers the parts; a [`Gather`]
-//! combines them by the laws of the result's type ([`FromParts`]), so that
-//! parts that arrive in any order need a commutative combiner. `join!`
-//! runs a fixed number of different tasks. There is no `spawn`: no task
-//! outlives the function that started it.
-//!
-//! Until a component can wait on several calls at once, the tasks of a
-//! spread run one after another, which is one of the orders the law
-//! allows, and the API does not change when they run at once.
+//! [`Spread`] runs one task per item, all at once, and gathers the parts; a
+//! [`Gather`] combines them by the laws of the result's type
+//! ([`FromParts`]), so that parts that arrive in any order need a
+//! commutative combiner. `join!` runs a fixed number of different tasks at
+//! once. The first failure ends a gather, and a gather that has what it
+//! asked for ends too: the tasks still running are dropped, and dropping a
+//! call cancels it. There is no `spawn`: no task outlives the function that
+//! started it.
 
 use std::collections::VecDeque;
 use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::task::Poll;
+use std::time::Duration;
 
+use crate::__private::platform::call::{self as host, Route};
+use crate::__private::platform::values::Value as WitValue;
 use crate::algebra::{Combine, CommutativeMonoid, Monoid};
 use crate::gather::{Ordered, Unordered};
-use crate::law::{CallableFrom, Keyed, Law, RunsHere};
+use crate::law::{CallableFrom, Law, RunsHere};
+use crate::payload::{from_wit, to_wit};
 use crate::value::FromValue;
-use crate::{Error, Payload, Value};
+use crate::{Error, Value};
 
 /// A task: a future of one part, which borrows at most the call it runs
 /// for.
 pub type Task<'call, R> = Pin<Box<dyn Future<Output = Result<R, Error>> + 'call>>;
-
-/// The function's body, for a call that runs on this worker: when it is
-/// alone in its group, and for its own share of [`Call::on_all`]. Only a
-/// function whose law [`RunsHere`] has one.
-pub type Here<'call, R> = Box<dyn FnOnce() -> Task<'call, R> + 'call>;
-
-/// How the host's refusal of a call with no other worker to run on
-/// begins: `noxerve_runtime::host::NO_OTHER_WORKER`, which a test of the
-/// runtime pins to this. The call then runs on this worker, if the worker
-/// is alone in its group when it looks again: a callee's own error that
-/// begins the same way is the callee's.
-const NO_OTHER_WORKER: &str = "no-other-worker:";
-
-/// How many refusals with no other worker a call takes, each followed by
-/// a look at the group, before it gives the error to its caller: a count
-/// of membership changes, not a time.
-const REFUSALS: u32 = 3;
 
 /// A view of the service whose grade, the law of the function it runs
 /// for, is `Grade`: what `#[noxerve::service]` generates. A call is made
@@ -68,34 +59,56 @@ pub trait OfGrade {
     type Grade: Law;
 }
 
+/// A call that has a deadline: the one it inherits from the call it runs
+/// for, or one `.within(d)` gave it.
+#[derive(Clone, Copy, Debug)]
+pub struct Inherits;
+
+/// A call made in `start`, which runs for no call: it has no deadline
+/// until `.within(d)` gives it one.
+#[derive(Clone, Copy, Debug)]
+pub struct Unbounded;
+
+/// Whether a call has a deadline, so that it can run: [`Inherits`] does,
+/// [`Unbounded`] does not.
+#[diagnostic::on_unimplemented(
+    message = "a call made in `start` has no deadline to inherit: give it one with `.within(d)`",
+    label = "`start` runs for no call, so this call has no deadline",
+    note = "every call ends by the deadline of the call it runs for, or sooner; `start` runs for none, so each call it makes states how long it may take"
+)]
+pub trait Bounded {}
+
+impl Bounded for Inherits {}
+
 /// A call of one of the service's functions, whose law is `L` and whose
-/// result is `R`. The only constructors are the methods
-/// `#[noxerve::service]` generates on `self`.
+/// result is `R`. `B` says whether it has a deadline: [`Inherits`], or
+/// [`Unbounded`] in `start` until `.within(d)` gives it one. The only
+/// constructors are the methods `#[noxerve::service]` generates on `self`.
 #[must_use = "a call runs when it is awaited or spread"]
-pub struct Call<'call, L, R> {
+pub struct Call<'call, L, R, B = Inherits> {
     function: &'static str,
     args: Result<Vec<Value>, Error>,
     key: Option<Vec<u8>>,
-    /// The body, for a function whose law [`RunsHere`]; `None` for a keyed
-    /// `once` one, which runs only through its effect record.
-    here: Option<Here<'call, R>>,
+    /// The bound `within` gave, in nanoseconds from when the call goes
+    /// out.
+    shorten: Option<u64>,
     decode: fn(Value) -> Result<R, Error>,
-    law: PhantomData<fn() -> L>,
+    law: PhantomData<fn() -> (L, B)>,
+    call: PhantomData<&'call ()>,
 }
 
-impl<'call, L: RunsHere, R: 'call> Call<'call, L, R> {
+impl<'call, L: Law, R: 'call> Call<'call, L, R> {
     /// A call of `function` (`interface.function`) from `view`, with its
-    /// arguments, its body for a call that runs on this worker, and the
-    /// reading of its result. The callee's law must be callable from the
-    /// view's grade. Only generated code makes one.
+    /// arguments and the reading of its result. The callee's law must be
+    /// callable from the view's grade; the call has a deadline unless the
+    /// view is `start`'s. Only generated code makes one.
     #[doc(hidden)]
     pub fn __new<V: OfGrade>(
         view: &V,
         function: &'static str,
         args: Result<Vec<Value>, Error>,
-        here: Here<'call, R>,
         decode: fn(Value) -> Result<R, Error>,
-    ) -> Self
+    ) -> Call<'call, L, R, <V::Grade as Law>::Bound>
     where
         L: CallableFrom<V::Grade>,
     {
@@ -104,110 +117,66 @@ impl<'call, L: RunsHere, R: 'call> Call<'call, L, R> {
             function,
             args,
             key: None,
-            here: Some(here),
+            shorten: None,
             decode,
             law: PhantomData,
+            call: PhantomData,
         }
     }
 }
 
-impl<'call, R: 'call> Call<'call, Keyed, R> {
-    /// A call of the keyed `once` function `function` from `view`, with its
-    /// arguments and the reading of its result. It has no body to run on
-    /// this worker: it runs only through its effect record. Only generated
-    /// code makes one.
-    #[doc(hidden)]
-    pub fn __keyed<V: OfGrade>(
-        view: &V,
-        function: &'static str,
-        args: Result<Vec<Value>, Error>,
-        decode: fn(Value) -> Result<R, Error>,
-    ) -> Self
-    where
-        Keyed: CallableFrom<V::Grade>,
-    {
-        let _ = view;
-        Call {
-            function,
-            args,
-            key: None,
-            here: None,
-            decode,
-            law: PhantomData,
-        }
-    }
-}
-
-impl<'call, L: Law, R: 'call> Call<'call, L, R> {
+impl<'call, L: Law, R: 'call, B> Call<'call, L, R, B> {
     /// Runs the call on the worker responsible for `key`, unless that one
-    /// is overloaded: the first worker placement ranks for it, this one
-    /// left out, then the next in rank. Alone in its group, this worker
-    /// runs it, unless the function is keyed `once`.
+    /// is overloaded: the first worker placement ranks for it, then the
+    /// next in rank. It may be this worker: then the call runs in place,
+    /// and a keyed `once` function runs through its effect record.
     pub fn by_key(mut self, key: impl AsKey) -> Self {
         self.key = Some(key.key_bytes());
         self
     }
 
-    /// Runs the call on every worker of the group, each once, and gathers
-    /// the answers. This worker runs its own share itself, so a keyed
-    /// `once` function, which runs only through its effect record, has no
+    /// Ends the call `within` from when it goes out, if the deadline it
+    /// inherits is later: it never ends a call later. A call made in
+    /// `start` has no deadline to inherit, and needs it.
+    pub fn within(self, within: Duration) -> Call<'call, L, R, Inherits> {
+        Call {
+            function: self.function,
+            args: self.args,
+            key: self.key,
+            shorten: Some(u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)),
+            decode: self.decode,
+            law: PhantomData,
+            call: PhantomData,
+        }
+    }
+
+    /// Runs the call on every worker of the group, this one included, each
+    /// once, all at once, and gathers the answers. A keyed `once`
+    /// function, which runs only through its effect record, has no
     /// `on_all`. The answers have no order, so the gather has no
     /// [`in_order`](Gather::in_order).
     pub fn on_all(self) -> AllWorkers<'call, R>
     where
         L: RunsHere,
+        B: Bounded,
     {
-        let Call {
-            function,
-            args,
-            here,
-            decode,
-            ..
-        } = self;
-        let all: AllTask<'call, R> = Box::pin(async move {
-            let payload = match args.and_then(|a| Payload::encode(&Value::List(a))) {
-                Ok(p) => p,
-                Err(e) => return vec![Err(e)],
-            };
-            if alone() {
-                return Vec::new();
-            }
-            use crate::__private::platform::peer;
-            peer::broadcast(function, payload)
-                .into_iter()
-                .map(|(_, reply)| reply.and_then(|p| decode(p.decode()?)))
-                .collect()
-        });
-        let here = here.expect("a call whose law runs here has its body");
+        let args = self.args.map(|a| to_wit(&Value::List(a), Vec::new()));
         AllWorkers(Gather {
-            tasks: VecDeque::from([here()]),
-            all: Some(all),
-            ready: VecDeque::new(),
+            source: Source::All(All {
+                send: Some((self.function, args, self.shorten)),
+                gather: None,
+                decode: self.decode,
+            }),
             order: PhantomData,
         })
     }
 }
 
-/// The failure of a call of the keyed `once` function `function` from a
-/// worker alone in its group: no other worker can run it through its
-/// effect record, and this one does not run it in place.
-fn keyed_alone(function: &str) -> Error {
-    Error::Unavailable(format!(
-        "`{function}` is `once` with an effect key, and runs only through its effect \
-         record on another worker of the group; this worker is alone in it"
-    ))
-}
-
-/// Whether this worker is alone in its group: then a call has no other
-/// worker to run on.
-fn alone() -> bool {
-    crate::__private::platform::group::peers().len() <= 1
-}
-
-/// Awaiting a call runs it, on a worker the runtime library chooses, and
-/// gives its result. It runs on this worker when there is no other to run
-/// on, unless the function is keyed `once`: that one fails then.
-impl<'call, L: Law, R: 'call> IntoFuture for Call<'call, L, R> {
+/// Awaiting a call runs it, through level 2's `call.call`, on a worker
+/// NoXerve chooses, and gives its result. A call that ends by its
+/// deadline, or whose caller's call is cancelled, fails with
+/// [`Error::Cancelled`]. Dropping the future cancels the call.
+impl<'call, L: Law, R: 'call, B: Bounded> IntoFuture for Call<'call, L, R, B> {
     type Output = Result<R, Error>;
     type IntoFuture = Task<'call, R>;
 
@@ -217,49 +186,22 @@ impl<'call, L: Law, R: 'call> IntoFuture for Call<'call, L, R> {
                 function,
                 args,
                 key,
-                here,
+                shorten,
                 decode,
                 ..
             } = self;
-            let args = args?;
-            let run_here = |here: Option<Here<'call, R>>| -> Task<'call, R> {
-                match here {
-                    Some(here) => here(),
-                    None => Box::pin(std::future::ready(Err(keyed_alone(function)))),
-                }
+            let args = to_wit(&Value::List(args?), Vec::new());
+            let route = match key {
+                Some(key) => Route::Key(key),
+                None => Route::Any,
             };
-            let mut refused = 0;
-            loop {
-                if alone() {
-                    return run_here(here).await;
-                }
-                match send(function, key.as_deref(), args.clone()) {
-                    // The host refused the call: the group shrank to this
-                    // worker since `alone` looked. Alone now, the worker
-                    // runs it; if another joined meanwhile, the call goes
-                    // out again. A callee's own error that begins the same
-                    // way is the callee's, after so many refusals.
-                    Err(Error::Invalid(m))
-                        if m.starts_with(NO_OTHER_WORKER) && refused < REFUSALS =>
-                    {
-                        refused += 1;
-                    }
-                    reply => return decode(reply?),
-                }
-            }
+            let reply = host::call(route, function.to_string(), args, shorten).await?;
+            // A typed result carries no callable: the functions whose
+            // types do have no typed call.
+            let (value, _) = from_wit(reply)?;
+            decode(value)
         })
     }
-}
-
-/// Sends a call through the host, and decodes its reply.
-fn send(function: &str, key: Option<&[u8]>, args: Vec<Value>) -> Result<Value, Error> {
-    use crate::__private::platform::peer;
-    let payload = Payload::encode(&Value::List(args))?;
-    let reply = match key {
-        Some(key) => peer::call_key(key, 0, function, payload),
-        None => peer::call_any(function, payload),
-    }?;
-    reply.decode()
 }
 
 /// A value that names the worker responsible for it: integers as their
@@ -310,54 +252,114 @@ impl<T: AsKey + ?Sized> AsKey for &T {
     }
 }
 
-/// The parts of a broadcast: one host call, which answers for every other
-/// worker.
-type AllTask<'call, R> = Pin<Box<dyn Future<Output = Vec<Result<R, Error>>> + 'call>>;
+/// A gather of every worker, through one `call.gather`: the call, until
+/// it is sent, and the gather, which dropping cancels.
+struct All<R> {
+    send: Option<(&'static str, Result<WitValue, Error>, Option<u64>)>,
+    gather: Option<host::Gather>,
+    decode: fn(Value) -> Result<R, Error>,
+}
+
+impl<R> All<R> {
+    /// The next answer, or `None` once every worker answered.
+    async fn next(&mut self) -> Option<Result<R, Error>> {
+        if let Some((function, args, shorten)) = self.send.take() {
+            let gather = host::Gather::new();
+            if let Err(e) = args.and_then(|a| gather.add_all(function, a, shorten)) {
+                return Some(Err(e));
+            }
+            self.gather = Some(gather);
+        }
+        let decode = self.decode;
+        let (_, reply) = self.gather.as_ref()?.next().await?;
+        Some(
+            reply
+                .and_then(from_wit)
+                .and_then(|(value, _)| decode(value)),
+        )
+    }
+}
+
+/// Where a gather's parts come from: tasks, each in the slot of its item,
+/// or a gather of every worker.
+enum Source<'call, R> {
+    Tasks {
+        /// The tasks still running, each in the slot of its item.
+        running: Vec<Option<Task<'call, R>>>,
+        /// The parts that came back and are not taken yet, with their
+        /// items' ranks.
+        ready: VecDeque<(usize, Result<R, Error>)>,
+    },
+    All(All<R>),
+}
 
 /// The parts of several tasks, combined when they are awaited. `O` says
 /// whether the parts have an order: [`Unordered`] by default, [`Ordered`]
-/// after [`in_order`](Gather::in_order).
+/// after [`in_order`](Gather::in_order). Its tasks run at once, and
+/// dropping it drops the tasks still running, which cancels their calls.
 #[must_use = "a gather runs when one of its methods is awaited"]
 pub struct Gather<'call, R, O = Unordered> {
-    tasks: VecDeque<Task<'call, R>>,
-    all: Option<AllTask<'call, R>>,
-    ready: VecDeque<Result<R, Error>>,
+    source: Source<'call, R>,
     order: PhantomData<fn() -> O>,
 }
 
 impl<'call, R, O> Gather<'call, R, O> {
-    /// The next part, or `None` when every task has given its part.
-    async fn next(&mut self) -> Option<Result<R, Error>> {
-        if let Some(r) = self.ready.pop_front() {
-            return Some(r);
+    /// The next part that comes back, with the rank of its item, or `None`
+    /// when every task has given its part. Every task still running is
+    /// polled each time, so all of them run at once, and every call among
+    /// them goes out at the first poll.
+    async fn next(&mut self) -> Option<(usize, Result<R, Error>)> {
+        match &mut self.source {
+            Source::Tasks { running, ready } => {
+                std::future::poll_fn(|cx| {
+                    if let Some(part) = ready.pop_front() {
+                        return Poll::Ready(Some(part));
+                    }
+                    let mut left = false;
+                    for (rank, slot) in running.iter_mut().enumerate() {
+                        let Some(task) = slot else {
+                            continue;
+                        };
+                        match task.as_mut().poll(cx) {
+                            Poll::Ready(part) => {
+                                *slot = None;
+                                ready.push_back((rank, part));
+                            }
+                            Poll::Pending => left = true,
+                        }
+                    }
+                    match ready.pop_front() {
+                        Some(part) => Poll::Ready(Some(part)),
+                        None if left => Poll::Pending,
+                        None => Poll::Ready(None),
+                    }
+                })
+                .await
+            }
+            Source::All(all) => all.next().await.map(|part| (0, part)),
         }
-        if let Some(task) = self.tasks.pop_front() {
-            return Some(task.await);
-        }
-        let all = self.all.take()?;
-        self.ready.extend(all.await);
-        self.ready.pop_front()
     }
 
     /// Every part, combined by the laws of `C`. The first failure ends the
-    /// gather, and the tasks that have not run are dropped.
+    /// gather, and the tasks still running are dropped.
     pub async fn all<C: FromParts<R, O>>(mut self) -> Result<C, Error> {
         let mut parts = Vec::new();
-        while let Some(part) = self.next().await {
-            parts.push(part?);
+        while let Some((rank, part)) = self.next().await {
+            parts.push((rank, part?));
         }
-        Ok(C::from_parts(parts))
+        Ok(C::from_parts(in_rank(parts)))
     }
 
-    /// The first `k` parts that come back, combined; the rest are dropped.
-    /// Fails when fewer than `k` can come back, with the last failure.
+    /// The first `k` parts that come back, combined; the tasks still
+    /// running are dropped. Fails when fewer than `k` can come back, with
+    /// the last failure.
     pub async fn at_least<C: FromParts<R, O>>(mut self, k: usize) -> Result<C, Error> {
         let mut parts = Vec::new();
         let mut last = None;
         while parts.len() < k {
             match self.next().await {
-                Some(Ok(part)) => parts.push(part),
-                Some(Err(e)) => last = Some(e),
+                Some((rank, Ok(part))) => parts.push((rank, part)),
+                Some((_, Err(e))) => last = Some(e),
                 None => {
                     return Err(last.unwrap_or_else(|| {
                         Error::Unavailable(format!(
@@ -368,14 +370,14 @@ impl<'call, R, O> Gather<'call, R, O> {
                 }
             }
         }
-        Ok(C::from_parts(parts))
+        Ok(C::from_parts(in_rank(parts)))
     }
 
-    /// The first part that comes back; the rest are dropped. Fails with
-    /// the last failure when none comes back.
+    /// The first part that comes back; the tasks still running are
+    /// dropped. Fails with the last failure when none comes back.
     pub async fn first(mut self) -> Result<R, Error> {
         let mut last = None;
-        while let Some(part) = self.next().await {
+        while let Some((_, part)) = self.next().await {
             match part {
                 Ok(part) => return Ok(part),
                 Err(e) => last = Some(e),
@@ -383,6 +385,13 @@ impl<'call, R, O> Gather<'call, R, O> {
         }
         Err(last.unwrap_or_else(|| Error::Unavailable("no part to gather".into())))
     }
+}
+
+/// The parts, in the order of their items: the order an [`Ordered`]
+/// gather combines them in.
+fn in_rank<R>(mut parts: Vec<(usize, R)>) -> Vec<R> {
+    parts.sort_by_key(|(rank, _)| *rank);
+    parts.into_iter().map(|(_, part)| part).collect()
 }
 
 /// The answers of every worker of the group to a call, which have no
@@ -416,9 +425,7 @@ impl<'call, R> Gather<'call, R, Unordered> {
     /// associative, such as [`FloatSum`].
     pub fn in_order(self) -> Gather<'call, R, Ordered> {
         Gather {
-            tasks: self.tasks,
-            all: self.all,
-            ready: self.ready,
+            source: self.source,
             order: PhantomData,
         }
     }
@@ -442,10 +449,11 @@ impl<R> FromParts<R, Ordered> for Parts<R> {
     }
 }
 
-/// A task group over the items of an iterator: one task per item.
+/// A task group over the items of an iterator: one task per item, all
+/// at once.
 pub trait Spread: IntoIterator + Sized {
-    /// Starts `f` for each item, and gathers the parts. Nothing runs until
-    /// the gather is awaited.
+    /// Makes a task with `f` for each item, and gathers the parts. Nothing
+    /// runs until the gather is awaited; then every task runs at once.
     fn spread<'call, F, T, R>(self, f: F) -> Gather<'call, R>
     where
         F: FnMut(Self::Item) -> T,
@@ -461,13 +469,14 @@ impl<I: IntoIterator> Spread for I {
         T::IntoFuture: 'call,
     {
         Gather {
-            tasks: self
-                .into_iter()
-                .map(f)
-                .map(|t| -> Task<'call, R> { Box::pin(t.into_future()) })
-                .collect(),
-            all: None,
-            ready: VecDeque::new(),
+            source: Source::Tasks {
+                running: self
+                    .into_iter()
+                    .map(f)
+                    .map(|t| -> Option<Task<'call, R>> { Some(Box::pin(t.into_future())) })
+                    .collect(),
+                ready: VecDeque::new(),
+            },
             order: PhantomData,
         }
     }
@@ -580,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_ends_the_gather_and_drops_the_rest() {
+    fn a_failure_ends_the_gather() {
         let ran = std::cell::Cell::new(0);
         let task = |x: u64| {
             let ran = &ran;
@@ -595,14 +604,16 @@ mod tests {
         };
         let got: Result<Sum<u64>, _> = now([1u64, 2, 3].spread(task).all());
         assert!(matches!(got, Err(Error::Remote(_))));
-        assert_eq!(ran.get(), 2);
+        // The tasks run at once: all three started before the failure
+        // ended the gather.
+        assert_eq!(ran.get(), 3);
     }
 
     #[test]
     fn at_least_and_first_take_what_they_need() {
         let task = |x: u64| async move {
             if x % 2 == 0 {
-                Err(Error::Timeout)
+                Err(Error::Cancelled)
             } else {
                 Ok(x)
             }
@@ -611,7 +622,112 @@ mod tests {
         assert_eq!(two, Sum(4));
         assert_eq!(now([2u64, 3].spread(task).first()).unwrap(), 3);
         let short: Result<Sum<u64>, _> = now([1u64, 2].spread(task).at_least(2));
-        assert!(matches!(short, Err(Error::Timeout)));
+        assert!(matches!(short, Err(Error::Cancelled)));
+    }
+
+    /// Polls `f` until it is ready, at most `polls` times: a future that
+    /// waits on another task of the same gather is ready only if the
+    /// gather runs that task meanwhile.
+    fn run<F: Future>(f: F, polls: usize) -> Option<F::Output> {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        (0..polls).find_map(|_| match f.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => Some(out),
+            Poll::Pending => None,
+        })
+    }
+
+    /// A task that waits until `flag` is set, by another task.
+    async fn after(flag: &std::cell::Cell<bool>) {
+        std::future::poll_fn(|_| {
+            if flag.get() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    #[test]
+    fn a_spread_runs_its_tasks_at_once() {
+        // The first task waits on the second: run one after the other,
+        // the spread would never end.
+        let flag = std::cell::Cell::new(false);
+        let task = |x: u64| {
+            let flag = &flag;
+            async move {
+                if x == 0 {
+                    after(flag).await;
+                } else {
+                    flag.set(true);
+                }
+                Ok::<_, Error>(x)
+            }
+        };
+        let total: Option<Result<Sum<u64>, _>> = run([0u64, 1].spread(task).all(), 4);
+        assert_eq!(total.unwrap().unwrap(), Sum(1));
+
+        let flag = std::cell::Cell::new(false);
+        let waits = async {
+            after(&flag).await;
+            Ok::<_, Error>("waited")
+        };
+        let sets = async {
+            flag.set(true);
+            Ok::<_, Error>(2u8)
+        };
+        let joined = run(crate::join!(waits, sets), 4).unwrap().unwrap();
+        assert_eq!(joined, ("waited", 2));
+    }
+
+    /// Counts the tasks dropped before they ended.
+    struct Dropped<'a>(&'a std::cell::Cell<u32>, bool);
+
+    impl Drop for Dropped<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_or_a_satisfied_gather_drops_the_tasks_still_running() {
+        let dropped = std::cell::Cell::new(0);
+        let never = std::cell::Cell::new(false);
+        let task = |x: u64| {
+            let (dropped, never) = (&dropped, &never);
+            async move {
+                let mut guard = Dropped(dropped, false);
+                match x {
+                    0 => Err(Error::Remote("zero".into())),
+                    1 => {
+                        guard.1 = true;
+                        Ok(1)
+                    }
+                    _ => {
+                        after(never).await;
+                        Ok(x)
+                    }
+                }
+            }
+        };
+        let failed: Option<Result<Sum<u64>, _>> = run([2u64, 3, 0].spread(task).all(), 4);
+        assert!(matches!(failed, Some(Err(Error::Remote(_)))));
+        // The two that wait were dropped with the gather; the one that
+        // failed ended.
+        assert_eq!(dropped.get(), 3);
+
+        dropped.set(0);
+        let first = run([2u64, 1, 3].spread(task).first(), 4);
+        assert_eq!(first.unwrap().unwrap(), 1);
+        assert_eq!(dropped.get(), 2);
+
+        dropped.set(0);
+        let joined = run(crate::join!(task(2), task(0)), 4);
+        assert!(matches!(joined, Some(Err(Error::Remote(_)))));
+        assert_eq!(dropped.get(), 2);
     }
 
     #[test]

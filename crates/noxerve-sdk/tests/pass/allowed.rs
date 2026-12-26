@@ -1,11 +1,11 @@
-// The allowed forms: deadlines on every call, retries and hedges on
-// repeatable functions and on `once` functions with an effect key,
-// reductions with declared combiners.
+// The allowed forms: calls that end by the deadline of the call they run
+// for, or sooner, on every law; broadcasts; reductions with declared
+// combiners.
 use std::time::Duration;
 
 use noxerve::algebra::{Combine, Max, SetUnion, Sum};
 use noxerve::law::{Idempotent, Keyed, Once, ReadOnly};
-use noxerve::{Deadline, Error, Function, Gather, Payload, Value};
+use noxerve::{Error, Function, Gather, Payload, Value};
 
 const GET: Function<ReadOnly> = noxerve::__private::function("notes.get");
 const PUT: Function<Idempotent> = noxerve::__private::function("notes.put");
@@ -33,38 +33,21 @@ fn means() -> Vec<Mean> {
 }
 
 #[allow(dead_code)]
-fn calls(args: fn() -> Payload) -> Result<(), Error> {
-    GET.call_key("ada", args())
-        .within(Duration::from_millis(50))
-        .hedge_after(Duration::from_millis(20))
-        .send()?;
-    GET.call_any(args())
-        .within(Duration::from_millis(50))
-        .retry(1)
-        .send()?;
-    PUT.call_key("ada", args())
-        .by(Deadline::after(Duration::from_millis(200)))
-        .retry(3)
-        .send()?;
-    CHARGE.call_key("order-7", args()).within(Duration::from_secs(2)).send()?;
-    PAY.call_any(args())
-        .within(Duration::from_secs(2))
-        .retry(3)
-        .hedge_after(Duration::from_millis(200))
-        .send()?;
+async fn calls(args: fn() -> Payload) -> Result<(), Error> {
+    GET.call_key("ada", args()).await?;
+    GET.call_any(args()).within(Duration::from_millis(50)).await?;
+    PUT.call_key("ada", args()).await?;
+    CHARGE.call_key("order-7", args()).await?;
+    PAY.call_any(args()).within(Duration::from_secs(2)).await?;
     let total: Sum<u64> = PUT
         .broadcast(args())
         .within(Duration::from_millis(300))
-        .send()
+        .await
         .at_least(1)?
         .map(|_| Sum(1))
         .reduce();
     let _ = total;
-    let parts = noxerve::scope(Duration::from_millis(300), |s| {
-        let first = s.call(GET.call_key("ada", args()));
-        s.call(CHARGE.call_any(args()).within(Duration::from_secs(1)));
-        let _ = first.join();
-    });
+    let parts = GET.broadcast(args()).await;
     let _ = parts.all()?.ordered().into_vec();
     Ok(())
 }

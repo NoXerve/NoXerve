@@ -1,6 +1,9 @@
 //! `cargo noxerve threshold sign` never signs twice with one pair of
 //! nonces, even when their file comes back after it removed it.
 
+mod common;
+
+use common::{hello_wasm, skip};
 use std::path::Path;
 use std::process::Command;
 
@@ -249,28 +252,4 @@ fn a_line_cut_short_is_ignored() {
     assert_eq!(lines.len(), 2, "{log}");
     assert_eq!(lines[0], "0123abc");
     assert_eq!(lines[1].len(), 64, "{log}");
-}
-
-/// The hello component, which CI builds from source and names in
-/// `NOXERVE_HELLO_WASM`; `make testdata` builds it for a local run.
-fn hello_wasm() -> std::path::PathBuf {
-    std::env::var_os("NOXERVE_HELLO_WASM")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            panic!("NOXERVE_HELLO_WASM names no component: `make testdata` builds it")
-        })
-}
-
-/// Whether a test of the hello component is skipped: it was not built,
-/// and the test does not run in CI, where a missing component fails it.
-fn skip() -> bool {
-    if std::env::var_os("NOXERVE_HELLO_WASM").is_some() {
-        return false;
-    }
-    assert!(
-        std::env::var_os("CI").is_none(),
-        "NOXERVE_HELLO_WASM names no component: CI builds it first"
-    );
-    eprintln!("skipped: NOXERVE_HELLO_WASM not set; `make testdata` builds the component");
-    true
 }

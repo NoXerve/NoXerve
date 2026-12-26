@@ -1,0 +1,12 @@
+# The guest's service, as the SDK reads it when it builds the guest. Its
+# laws are in its code; the host's tests give the host the same laws.
+[service]
+id = "org.noxerve.test.calls"
+name = "SDK calls"
+version = "0.1.0"
+min-level = 2
+world = "test:sdk/guest@0.1.0"
+
+[interfaces]
+exports = ["test:sdk/probe@0.1.0"]
+imports = []

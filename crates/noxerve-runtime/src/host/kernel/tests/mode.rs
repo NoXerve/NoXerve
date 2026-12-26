@@ -77,9 +77,6 @@ imports = []
 
 #[tokio::test]
 async fn only_the_kernel_linker_has_the_kernel_interfaces() {
-    if crate::testdata::skip() {
-        return;
-    }
     let host = Host::new(None).unwrap();
     let shell = host
         .compile(
@@ -125,9 +122,6 @@ fn write_package(path: &Path, files: &[(&str, Vec<u8>)]) {
 
 #[test]
 fn the_package_store_refuses_undeclared_kernel_imports() {
-    if crate::testdata::skip() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let store = crate::packages::PackageStore::new(
         dir.path(),

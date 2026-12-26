@@ -98,6 +98,7 @@ pub(crate) fn own_interface(
         };
         functions.push(WitFunction {
             name: wit_name(&f.ident),
+            asyncness: f.asyncness,
             law: match law {
                 Law::ReadOnly => "read-only".into(),
                 Law::Idempotent => "idempotent".into(),
@@ -199,10 +200,7 @@ pub(crate) fn given_interface(
     laws_in_one_place(&manifest_path, &manifest)?;
     let platform = crate::platform_wit();
     let own = dir.join("wit");
-    let mut resolve = wit_parser::Resolve::default();
-    resolve
-        .push_dir(&platform)
-        .map_err(|e| at_attribute(format!("{}: {e:#}", platform.display())))?;
+    let mut resolve = crate::platform_resolve(&platform).map_err(at_attribute)?;
     resolve
         .push_dir(&own)
         .map_err(|e| at_attribute(format!("{}: {e:#}", own.display())))?;
@@ -252,6 +250,24 @@ pub(crate) fn given_interface(
             );
             continue;
         };
+        if ours.asyncness != f.kind.is_async() {
+            let (wit, rust) = if f.kind.is_async() {
+                ("an `async func`", "a plain `fn`")
+            } else {
+                ("a plain `func`", "an `async fn`")
+            };
+            push(
+                &mut errors,
+                syn::Error::new_spanned(
+                    &ours.ident,
+                    format!(
+                        "`{name}` is {wit} in `{given}`, and {rust} here: a function that \
+                         waits on calls is `async` in both"
+                    ),
+                ),
+            );
+            continue;
+        }
         if ours.params.len() != f.params.len() {
             push(
                 &mut errors,

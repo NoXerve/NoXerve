@@ -720,10 +720,11 @@ async fn two_workers_route_calls_lend_callables_and_replicate_state() {
     let (_, a_exports, _) = a.table_sizes();
     assert_eq!((b_exports, b_imports, a_exports), (1, 1, 1));
 
-    // B's worker gets A's greeter with a call by key, which has no
-    // other worker to go to, and invokes it.
+    // B's worker gets A's greeter with a call by the key that placement
+    // gives to A, and invokes it.
+    let text = String::from_utf8(options.key.clone().unwrap()).unwrap();
     let relayed = c
-        .call("greet.relay", vec![Value::Text("ada".into())])
+        .call("greet.relay", vec![Value::Text(text)])
         .await
         .unwrap();
     assert_eq!(

@@ -520,10 +520,7 @@ mod tests {
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         let newer = ApiLevel::NEWEST.get() + 1;
-        let manifest = HELLO_MANIFEST.replace(
-            "version = \"0.1.0\"",
-            &format!("version = \"0.1.0\"\nmin-level = {newer}"),
-        );
+        let manifest = HELLO_MANIFEST.replace("min-level = 2", &format!("min-level = {newer}"));
         assert_ne!(manifest, HELLO_MANIFEST);
         std::fs::write(src.join("manifest.toml"), manifest).unwrap();
         std::fs::write(src.join("service.wasm"), crate::testdata::hello()).unwrap();

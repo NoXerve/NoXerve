@@ -24,12 +24,12 @@ interface cart {
         rush,
     }
 
-    add: func(item: shop-item) -> u32;
+    add: async func(item: shop-item) -> u32;
     apply: func(change: change, size: size, tags: tags) -> list<shop-item>;
     total: func(counts: tuple<u8, u8, u8, u8, u8>) -> u64;
 }
 
 world service {
-    include noxerve:platform/service-worker@0.1.0;
+    include noxerve:platform/service-worker@1.2.0;
     export cart;
 }

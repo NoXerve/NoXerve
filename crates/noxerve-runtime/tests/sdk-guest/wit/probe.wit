@@ -1,0 +1,38 @@
+// The interface of the SDK-built guest, written in WIT: the `impl` in
+// src/lib.rs is checked against it.
+package test:sdk@0.1.0;
+
+/// The functions the tests call. Each that calls others does so as a
+/// service written with the SDK does: typed calls, spreads and joins.
+interface probe {
+    use noxerve:platform/call@1.2.0.{failure};
+
+    /// Waits until the test releases `tag`, and gives this worker's id
+    /// and what it was released with.
+    wait: async func(tag: string) -> string;
+    /// Fails.
+    fail: async func() -> result<string, failure>;
+    /// `wait` for each tag, by load, all at once in one spread: the
+    /// answers, in the order of the tags.
+    fan: async func(tags: list<string>) -> result<list<string>, failure>;
+    /// `wait` for each tag, by load, in one spread: the first answer.
+    first: async func(tags: list<string>) -> result<string, failure>;
+    /// `fail` and a spread of a `wait` for each tag, joined: the failure.
+    failfast: async func(tags: list<string>) -> result<list<string>, failure>;
+    /// `wait(tag)` on the worker for `key`.
+    ask: async func(key: list<u8>, tag: string) -> result<string, failure>;
+    /// `wait(tag)` on the worker for `key`, ending `shorten` nanoseconds
+    /// from now at the latest.
+    within: async func(key: list<u8>, tag: string, shorten: u64) -> result<string, failure>;
+    /// The deadline of the call it runs for, as `park.deadline` gives it.
+    inherited: func() -> option<u64>;
+    /// The deadline of the call it runs for, then that of `inherited()`,
+    /// shortened by `shorten`.
+    nests: async func(shorten: option<u64>) -> result<tuple<option<u64>, option<u64>>, failure>;
+}
+
+world guest {
+    include noxerve:platform/service-worker@1.2.0;
+    import test:calls/park@0.1.0;
+    export probe;
+}

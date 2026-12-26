@@ -206,13 +206,13 @@ jobs:
         with:
           shared-key: host
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      # Clippy first: it shares the dependency build with the tests.
-      - name: Clippy
-        run: cargo clippy ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked -- -D warnings
       # The components the tests run, built from source (.github/testdata.sh).
       - name: Test components
         shell: bash
         run: .github/testdata.sh
+      # Clippy first: it shares the dependency build with the tests.
+      - name: Clippy
+        run: cargo clippy ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked -- -D warnings
       # The protocol checks of crates/noxerve-check run on Linux only: they
       # drive the state machines in memory, with no network or clock, and
       # the same seed gives the same run on every OS.
@@ -461,12 +461,15 @@ jobs:
           NOXERVE_ASYNC_SPIKE="$PWD/crates/noxerve-runtime/tests/async-spike/target/wasm32-wasip2/release/noxerve_async_spike.wasm" \
             cargo test --locked -p noxerve-runtime --test async_spike -- --ignored --nocapture
       # The `call` interface: a guest whose async exports call each other
-      # through NoXerve, built by the pinned release, in the host's tests.
+      # through NoXerve, and the same calls from a guest built with the SDK,
+      # both built by the pinned release, in the host's tests.
       - name: Calls from async exports
         run: |
           release="$(cat crates/noxerve-sdk/tests/ui/rustc-version)"
           cargo "+$release" build --locked --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/calls-guest/Cargo.toml
+          cargo "+$release" build --locked --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/sdk-guest/Cargo.toml
           NOXERVE_CALLS_GUEST="$PWD/crates/noxerve-runtime/tests/calls-guest/target/wasm32-wasip2/release/noxerve_calls_guest.wasm" \
+          NOXERVE_SDK_GUEST="$PWD/crates/noxerve-runtime/tests/sdk-guest/target/wasm32-wasip2/release/noxerve_sdk_guest.wasm" \
             cargo test --locked -p noxerve-runtime --lib host::tests::calls -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:

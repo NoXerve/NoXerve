@@ -12,7 +12,8 @@ use wit_parser::{Resolve, Type, TypeDefKind, TypeId, TypeOwner, WorldItem};
 
 /// Whether a typed call can carry `ty`: values, lists, options, results,
 /// tuples of up to 12, and the records, variants, enums and flags of the
-/// service's own WIT made of those; the platform's `error`. Not resources,
+/// service's own WIT made of those; the platform's `failure`, and level
+/// 1's `error`. Not resources,
 /// streams or futures, nor the platform's other types.
 pub(crate) fn carried(resolve: &Resolve, ty: &Type) -> bool {
     match ty {
@@ -25,7 +26,7 @@ pub(crate) fn carried(resolve: &Resolve, ty: &Type) -> bool {
 fn carried_def(resolve: &Resolve, id: TypeId) -> bool {
     let def = &resolve.types[id];
     if is_platform(resolve, def.owner) {
-        return def.name.as_deref() == Some("error")
+        return matches!(def.name.as_deref(), Some("failure" | "error"))
             || matches!(&def.kind, TypeDefKind::Type(t) if carried(resolve, t));
     }
     match &def.kind {
@@ -63,10 +64,9 @@ fn is_platform(resolve: &Resolve, owner: TypeOwner) -> bool {
 /// bindings that `wit_bindgen::generate!` writes for it. Nothing when the
 /// WIT does not parse: the bindings report that.
 pub(crate) fn conversions(platform: &Path, own: &Path, world: &str) -> String {
-    let mut resolve = Resolve::default();
-    if resolve.push_dir(platform).is_err() {
+    let Ok(mut resolve) = crate::platform_resolve(platform) else {
         return String::new();
-    }
+    };
     let Ok((package, _)) = resolve.push_dir(own) else {
         return String::new();
     };

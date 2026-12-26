@@ -20,6 +20,7 @@ use crate::worker::{Wasm, Worker};
 
 mod deadlines;
 mod ending;
+mod sdk;
 
 /// The guest's manifest: its laws, as its WIT states them.
 const MANIFEST: &str = r#"
@@ -268,13 +269,24 @@ pub(crate) async fn group_with(
     manifest: &str,
     data: bool,
 ) -> Vec<Worker> {
-    let wasm = guest();
+    group_of(host, dir, n, manifest, &guest(), data).await
+}
+
+/// The same, of the component `wasm`.
+pub(crate) async fn group_of(
+    host: &Arc<Host>,
+    dir: &Path,
+    n: usize,
+    manifest: &str,
+    wasm: &[u8],
+    data: bool,
+) -> Vec<Worker> {
     let manifest = Manifest::parse(manifest).unwrap();
     let mut workers: Vec<Worker> = Vec::new();
     for i in 0..n {
         let root = dir.join(format!("w{i}"));
         std::fs::create_dir_all(&root).unwrap();
-        let w = Wasm::new(host.clone(), &wasm, manifest.clone(), "calls", &root).unwrap();
+        let w = Wasm::new(host.clone(), wasm, manifest.clone(), "calls", &root).unwrap();
         let mut b = Worker::builder("org.noxerve.test.calls")
             .admit_any()
             .wasm(w);
