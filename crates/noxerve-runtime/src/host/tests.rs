@@ -8,6 +8,7 @@ mod levels;
 mod renew;
 use noxerve_net::PeerKey;
 use noxerve_pkg::Law;
+use wasmtime::StoreLimitsBuilder;
 use wasmtime::component::Val;
 
 pub(super) const HELLO_WASM: &[u8] = include_bytes!("../../testdata/hello.wasm");

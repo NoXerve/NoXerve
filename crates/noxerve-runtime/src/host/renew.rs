@@ -34,14 +34,14 @@ pub(super) const GONE: &str = "the callable belonged to an instance of the worke
 /// The id the host gives the callable `local` of the instance of
 /// `generation`, or `None` if the instance chose an id past its bits.
 pub(super) fn mint(generation: u64, local: u64) -> Option<u64> {
-    (local >> LOCAL_BITS == 0).then(|| (generation << LOCAL_BITS) | local)
+    (local >> LOCAL_BITS == 0).then_some((generation << LOCAL_BITS) | local)
 }
 
 /// The id the instance of `generation` chose for the callable `id`, or
 /// `None` if another instance made it.
 pub(super) fn local_of(generation: u64, id: u64) -> Option<u64> {
     let mask = u64::MAX >> LOCAL_BITS;
-    (id >> LOCAL_BITS == generation & mask).then_some(id & ((1 << LOCAL_BITS) - 1))
+    (id >> LOCAL_BITS == (generation & mask)).then_some(id & ((1u64 << LOCAL_BITS) - 1))
 }
 
 /// What a new instance takes over from the one it replaces: the flag the
@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(local_of(0, 7), Some(7));
         assert_eq!(mint(0, 1 << LOCAL_BITS), None);
         // The generation wraps with its bits.
-        let wraps = 1 << (64 - LOCAL_BITS);
+        let wraps = 1u64 << (64 - LOCAL_BITS);
         assert_eq!(local_of(wraps + 3, mint(wraps + 3, 7).unwrap()), Some(7));
     }
 }

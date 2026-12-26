@@ -69,10 +69,10 @@ pub(crate) const WAITING: usize = TASK_SLOTS;
 /// instance, and the host cannot end one task, so past these ticks the
 /// instance ends, with every call on it. Those callers hear
 /// `unavailable`, and may send again as their laws allow. The worker
-/// makes a new instance in its place, and stays in its group with its
-/// holds; only repeated ends take it out (`renew`). A caller
-/// that goes away counts no tick: the waits of its call end, and its
-/// deadline still bounds it.
+/// makes a new instance in its place each time, and stays in its group
+/// with its holds; only a new instance that cannot start takes it out
+/// (`renew`). A caller that goes away counts no tick: the waits of its
+/// call end, and its deadline still bounds it.
 pub(crate) const TICKS_TO_END: u32 = 10;
 
 /// The exports whose `start` and `stop` begin and end a worker. Level 2's
