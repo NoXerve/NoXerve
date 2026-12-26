@@ -456,11 +456,11 @@ fn a_resumer_ranks_before_founders_and_the_smaller_of_two_resumes() {
     assert_eq!(ends(&beside(Founding::Found, false, true)), None);
     // Worker 1 waits while worker 2 says that it resumes, and resumes once
     // 2 says that it gave way.
-    let config = Config {
+    let stored = |worker| Config {
         stored: true,
-        ..config(1, Founding::Fail)
+        ..config(worker, Founding::Fail)
     };
-    let mut join = Join::new(config, vec![0]);
+    let mut join = Join::new(stored(1), vec![0]);
     step(&mut join, Input::Start);
     let joining = |number, resumes| Input::Joining {
         at: 0,
@@ -474,11 +474,7 @@ fn a_resumer_ranks_before_founders_and_the_smaller_of_two_resumes() {
     let out = step(&mut join, joining(2, false));
     assert_eq!(ends(&out), Some(&Output::Resumed));
     // Worker 2 hears worker 1 resume, and gives way.
-    let config = Config {
-        stored: true,
-        ..config(2, Founding::Fail)
-    };
-    let mut join = Join::new(config, vec![0]);
+    let mut join = Join::new(stored(2), vec![0]);
     step(&mut join, Input::Start);
     let joining = Input::Joining {
         at: 0,
