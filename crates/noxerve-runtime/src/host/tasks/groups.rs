@@ -109,19 +109,28 @@ impl std::fmt::Display for Stuck {
             Some(function) => write!(f, "`{function}`")?,
             None => write!(f, "a hook of a hold or `lifecycle.stop`")?,
         }
+        // The subject comes from a credential: printed escaped and quoted.
         if let Some(caller) = &self.caller {
-            write!(f, ", called by `{caller}`,")?;
+            write!(f, ", called by {caller:?},")?;
         }
         write!(f, " ran {TICKS_TO_END} epoch ticks after ")?;
         match (self.stopping, self.deadline) {
-            (true, _) => write!(f, "the worker was told to stop")?,
-            (false, Some(tick)) => write!(f, "its deadline passed (tick {tick} of the pacer)")?,
-            (false, None) => write!(f, "its deadline passed")?,
+            (true, _) => write!(
+                f,
+                "the worker was told to stop without ending: it must wait or \
+                 yield once its worker stops"
+            ),
+            (false, Some(tick)) => write!(
+                f,
+                "its deadline passed (tick {tick} of the pacer) without ending: it \
+                 must wait or yield within its deadline"
+            ),
+            (false, None) => write!(
+                f,
+                "its deadline passed without ending: it must wait or yield within \
+                 its deadline"
+            ),
         }
-        write!(
-            f,
-            " without ending: it must wait or yield within its deadline"
-        )
     }
 }
 

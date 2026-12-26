@@ -25,8 +25,13 @@ use super::{Host, HostError, Hosted, WorkerState, holds, kernel, sandbox, tasks}
 use crate::mesh::Mesh;
 
 /// The bits of a callable's id that the instance chose. The bits above
-/// them hold its generation, which wraps.
+/// them hold its generation.
 const LOCAL_BITS: u32 = 40;
+
+/// How many instances a worker makes, at most: as many as the bits above
+/// [`LOCAL_BITS`] number. It leaves its group rather than make one more,
+/// as the next would reuse the ids of the first.
+const GENERATIONS: u64 = 1 << (64 - LOCAL_BITS);
 
 /// What a call of a callable of an instance that ended hears.
 pub(super) const GONE: &str = "the callable belonged to an instance of the worker that ended";
@@ -40,8 +45,7 @@ pub(super) fn mint(generation: u64, local: u64) -> Option<u64> {
 /// The id the instance of `generation` chose for the callable `id`, or
 /// `None` if another instance made it.
 pub(super) fn local_of(generation: u64, id: u64) -> Option<u64> {
-    let mask = u64::MAX >> LOCAL_BITS;
-    (id >> LOCAL_BITS == (generation & mask)).then_some(id & ((1u64 << LOCAL_BITS) - 1))
+    (id >> LOCAL_BITS == generation).then_some(id & ((1u64 << LOCAL_BITS) - 1))
 }
 
 /// What a new instance takes over from the one it replaces: the flag the
@@ -135,9 +139,15 @@ impl Hosted {
     /// it; the new instance hears of the assigned holds it has, once each.
     pub(crate) async fn renew(&mut self, host: &Host) -> Result<(), HostError> {
         let old = self.store.data();
+        let generation = old.generation + 1;
+        if generation >= GENERATIONS {
+            return Err(HostError::Wasm(wasmtime::Error::msg(format!(
+                "the worker made {GENERATIONS} instances, and makes no more"
+            ))));
+        }
         let carried = Carried {
             stopping: self.stopping(),
-            generation: old.generation.wrapping_add(1),
+            generation,
             next_session: old.next_session,
         };
         let (store, instance) = instantiate(
@@ -172,8 +182,9 @@ mod tests {
         assert_eq!(local_of(4, id), None);
         assert_eq!(local_of(0, 7), Some(7));
         assert_eq!(mint(0, 1 << LOCAL_BITS), None);
-        // The generation wraps with its bits.
-        let wraps = 1u64 << (64 - LOCAL_BITS);
-        assert_eq!(local_of(wraps + 3, mint(wraps + 3, 7).unwrap()), Some(7));
+        // The last generation still has its own ids.
+        let last = GENERATIONS - 1;
+        assert_eq!(local_of(last, mint(last, 7).unwrap()), Some(7));
+        assert_eq!(local_of(0, mint(last, 7).unwrap()), None);
     }
 }

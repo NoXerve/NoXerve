@@ -132,9 +132,9 @@ async fn a_call_that_never_waits_ends_its_instance_once_its_deadline_passes() {
 }
 
 /// The calls guest's manifest with a hold that the runtime library keeps
-/// on one of two workers.
+/// on one of three workers, each a voter: a hold has an odd number.
 fn with_hold() -> String {
-    format!("{MANIFEST}\n[holds.lead]\nassign = \"runtime\"\nvoters = 2\n")
+    format!("{MANIFEST}\n[holds.lead]\nassign = \"runtime\"\nvoters = 3\n")
 }
 
 /// How many times `w`'s guest noted `what`.
@@ -171,7 +171,7 @@ async fn stuck(workers: &[Worker], w: &Worker, tag: &str, park: &Park) {
 async fn a_stuck_call_renews_the_instance_and_the_worker_keeps_its_place() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
-    let workers = group_with(&host(&park), dir.path(), 2, &with_hold(), true).await;
+    let workers = group_with(&host(&park), dir.path(), 3, &with_hold(), true).await;
     // The guest of the worker that holds `lead` hears it.
     park.until(|s| s.notes.iter().any(|(_, n)| n == "held:lead"))
         .await;
@@ -199,7 +199,16 @@ async fn a_stuck_call_renews_the_instance_and_the_worker_keeps_its_place() {
         assert!(b.peers().contains(&a.id()));
         assert!(a.peers().contains(&b.id()));
     }
-    assert_eq!(heard(&park.seen.lock().unwrap(), b.id(), "held:lead"), 0);
+    // One more call goes through the last instance, after which no news of
+    // the hold is left to come: each instance heard `held` once.
+    let after = call(&a, "probe.whoami", vec![Value::Text("y".into())]).await;
+    assert!(after.is_ok(), "{after:?}");
+    let seen = park.seen.lock().unwrap();
+    assert_eq!(heard(&seen, a.id(), "held:lead"), 5);
+    assert_eq!(heard(&seen, a.id(), "lost:lead"), 0);
+    for w in workers.iter().filter(|w| w.id() != a.id()) {
+        assert_eq!(heard(&seen, w.id(), "held:lead"), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

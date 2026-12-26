@@ -37,7 +37,9 @@ interface values {
     }
 
     /// A value: its elements, and the callables its `callable` elements
-    /// refer to, which go with it.
+    /// refer to, which go with it. A callable this worker makes has a
+    /// `local-id` below 2^40, and reaches nothing once the instance that
+    /// made it ends.
     @since(version = 1.2.0)
     record value {
         elements: list<element>,

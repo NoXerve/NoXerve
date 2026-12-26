@@ -8,6 +8,7 @@
 //! forwards the hold's events to the worker, which runs each as a task
 //! of its store, as it runs calls.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
@@ -317,21 +318,8 @@ impl super::calls::Exports<'_> {
             HoldNews::Held(name, token) => ("held", name, token),
             HoldNews::Lost(name, token) => ("lost", name, token),
         };
-        // Each token is told `held` once, and `lost` only once told `held`:
-        // a new instance hears what holds now and what changes after, and
-        // the two may overlap.
-        let fresh = acc.with(|mut a| {
-            let told = &mut a.get().told;
-            if function == "held" {
-                told.insert(name.clone(), token.stamp) != Some(token.stamp)
-            } else if told.get(&name) == Some(&token.stamp) {
-                told.remove(&name);
-                true
-            } else {
-                false
-            }
-        });
-        if !fresh {
+        let held = function == "held";
+        if !acc.with(|mut a| fresh(&mut a.get().told, &name, token.stamp, held)) {
             return Ok(());
         }
         type Told = (String, Option<Vec<u8>>, Resource<TokenRef>);
@@ -341,6 +329,22 @@ impl super::calls::Exports<'_> {
         })?;
         func.call_concurrent(acc, (name, None, token)).await?;
         Ok(())
+    }
+}
+
+/// Whether the instance that was `told` these tokens is to hear that it
+/// holds (`held`) or lost the hold `name` under `token`, and notes it: each
+/// token is told `held` once, and `lost` only once told `held`. A new
+/// instance hears what holds now and what changes after, and the two may
+/// overlap.
+fn fresh(told: &mut BTreeMap<String, Token>, name: &str, token: Token, held: bool) -> bool {
+    if held {
+        told.insert(name.to_string(), token) != Some(token)
+    } else if told.get(name) == Some(&token) {
+        told.remove(name);
+        true
+    } else {
+        false
     }
 }
 
@@ -377,5 +381,30 @@ mod tests {
         assert!(matches!(r, hold::Refusal::GivesWay), "{r:?}");
         let r = wit_refusal(Refusal::Held { holder: 7 });
         assert!(matches!(r, hold::Refusal::Held(7)), "{r:?}");
+    }
+
+    /// An instance hears `held` once for a token, however often the news
+    /// comes, and `lost` only for a token it heard held.
+    #[test]
+    fn each_token_is_told_held_once_and_lost_only_after() {
+        let mut told = BTreeMap::new();
+        let t = Token {
+            epoch: 3,
+            sequence: 0,
+        };
+        let next = Token {
+            epoch: 4,
+            sequence: 0,
+        };
+        assert!(!fresh(&mut told, "lead", t, false), "lost before held");
+        assert!(fresh(&mut told, "lead", t, true));
+        assert!(!fresh(&mut told, "lead", t, true), "held twice");
+        assert!(
+            !fresh(&mut told, "lead", next, false),
+            "lost of another token"
+        );
+        assert!(fresh(&mut told, "lead", t, false));
+        assert!(!fresh(&mut told, "lead", t, false), "lost twice");
+        assert!(fresh(&mut told, "lead", next, true));
     }
 }
