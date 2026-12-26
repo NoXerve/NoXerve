@@ -1645,17 +1645,7 @@ impl Mesh {
             // client, whose process the kernel named to this worker only,
             // and one that takes or returns a session, which stays with
             // the client's connection.
-            let here_only = link.is_member() || from.local.is_some() || self.is_pinned(&function);
-            // One that its sender sent here, and that may repeat, runs here
-            // first, and fails over as a routed call does: after
-            // `unavailable`, or a `timeout` of the callee's own.
-            if !any && !here_only && self.may_repeat(&function) && self.view().contains(self.me) {
-                let here = Some(vec![self.me]);
-                return self
-                    .routed(here, true, 0, function, args, handles, deadline, from)
-                    .await;
-            }
-            if !any || here_only {
+            if !any || link.is_member() || from.local.is_some() || self.is_pinned(&function) {
                 return self
                     .call_local(function, args, handles, from, deadline)
                     .await;

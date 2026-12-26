@@ -140,25 +140,33 @@ async fn the_callee_law_decides_retries() {
     }
 }
 
-/// A worker that answers `timeout` long before the call's deadline did
-/// not see that deadline pass: the call is tried again, as its law
-/// allows, and succeeds. Only a `timeout` that comes when the caller's own
-/// deadline is near ends the call.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_early_timeout_is_tried_again() {
-    let runs = Arc::new(Runs::default());
-    let a = worker(&runs, None).await.unwrap();
+/// Two workers whose `laws.early` answers `timeout` on its first run, long
+/// before the call's deadline, and a client connected to the first.
+async fn early_pair(runs: &Arc<Runs>) -> (Worker, Worker, Client) {
+    let a = worker(runs, None).await.unwrap();
     let at = a.addrs()[0].clone();
-    let b = worker(&runs, Some(&at)).await.unwrap();
+    let b = worker(runs, Some(&at)).await.unwrap();
     for w in [&a, &b] {
         let mut events = w.events();
         while w.peers().len() < 2 {
             let _ = events.recv().await;
         }
     }
+    let client = Client::connect(&at, &Connect::default()).await.unwrap();
+    (a, b, client)
+}
 
-    let mut client = Client::connect(&at, &Connect::default()).await.unwrap();
+/// The routed path: a call with `any`, which the connected worker places
+/// by load. A worker that answers `timeout` long before the call's
+/// deadline did not see that deadline pass: the call is tried again, as
+/// its law allows, and succeeds. Only a `timeout` that comes when the
+/// caller's own deadline is near ends the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_timeout_is_tried_again() {
+    let runs = Arc::new(Runs::default());
+    let (a, b, mut client) = early_pair(&runs).await;
     let options = Options {
+        any: true,
         deadline: Duration::from_secs(5),
         ..Options::default()
     };
@@ -168,6 +176,33 @@ async fn an_early_timeout_is_tried_again() {
         .unwrap();
     assert_eq!(got.value, Value::Text("done".into()));
     assert_eq!(runs.early.load(Ordering::SeqCst), 2);
+
+    for w in [a, b] {
+        w.shutdown().await;
+    }
+}
+
+/// A call without a key or `any` runs on the worker the client connected
+/// to, and only there, whatever the function's law: a read-only function
+/// may read that worker's own state. Its early `timeout` reaches the
+/// client, and the function ran once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_without_any_stays_on_its_worker() {
+    let runs = Arc::new(Runs::default());
+    let (a, b, mut client) = early_pair(&runs).await;
+    let options = Options {
+        deadline: Duration::from_secs(5),
+        ..Options::default()
+    };
+    let err = client
+        .call_with("laws.early", vec![], &[], &options)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Failed(f) if f.kind == FailureKind::Timeout),
+        "{err}"
+    );
+    assert_eq!(runs.early.load(Ordering::SeqCst), 1, "it ran again");
 
     for w in [a, b] {
         w.shutdown().await;

@@ -196,17 +196,23 @@ async fn a_stuck_call_renews_the_instance_and_the_worker_keeps_its_place() {
         |s: &Seen, w: WorkerId| heard(s, w, "held:lead").saturating_sub(heard(s, w, "lost:lead"));
     park.until(|s| told(s, a.id()) == 1 && others.iter().all(|&w| told(s, w) == 0))
         .await;
+    // The baseline, checked as taken: news may come between the wait and
+    // the snapshot.
     let (held, lost, theirs) = {
         let seen = park.seen.lock().unwrap();
         let theirs: Vec<usize> = others
             .iter()
             .map(|&w| heard(&seen, w, "held:lead"))
             .collect();
-        (
+        for &w in &others {
+            assert_eq!(heard(&seen, w, "held:lead"), heard(&seen, w, "lost:lead"));
+        }
+        let (held, lost) = (
             heard(&seen, a.id(), "held:lead"),
             heard(&seen, a.id(), "lost:lead"),
-            theirs,
-        )
+        );
+        assert_eq!(held, lost + 1);
+        (held, lost, theirs)
     };
     // Each stuck call ends the instance, and a new one serves in its
     // place, however many there are: the worker stays in its group, keeps
