@@ -857,6 +857,12 @@ impl Machine for Join {
                 self.raise(at, incarnation, out);
             }
             Input::Stopped => self.end = Some(End::Failed),
+            // Forced, a start that holds stored membership resumes its
+            // group, and one set to found founds one.
+            Input::Force if self.config.stored => {
+                self.end = Some(End::InGroup);
+                out.push(Output::Resumed);
+            }
             Input::Force if self.config.founding == Founding::Found => {
                 self.end = Some(End::InGroup);
                 out.push(Output::Found);

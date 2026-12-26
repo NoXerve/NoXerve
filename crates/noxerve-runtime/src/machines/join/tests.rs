@@ -489,15 +489,16 @@ fn a_resumer_ranks_before_founders_and_the_smaller_of_two_resumes() {
 }
 
 /// A start that holds stored membership of its group, and whose set holds
-/// no start that depends on it, neither resumes nor fails: it waits.
+/// no start that depends on it, neither resumes nor fails: it waits, until
+/// the program forces it.
 #[test]
 fn a_start_with_stored_membership_and_nobody_that_depends_on_it_waits() {
     let config = Config {
         stored: true,
         ..config(1, Founding::Fail)
     };
+    let mut join = Join::new(config, vec![0, 1]);
     let (asked, end) = {
-        let mut join = Join::new(config, vec![0, 1]);
         let mut asked = 0;
         let mut inputs = VecDeque::from([Input::Start]);
         let mut end = None;
@@ -517,6 +518,8 @@ fn a_start_with_stored_membership_and_nobody_that_depends_on_it_waits() {
         (asked, end)
     };
     assert_eq!((asked > 0, end), (true, None));
+    // Forced, it resumes.
+    assert_eq!(ends(&step(&mut join, Input::Force)), Some(&Output::Resumed));
 }
 
 /// Of two starts that hold stored membership, the one whose membership is

@@ -201,7 +201,8 @@ pub enum Event {
         /// Why, as [`JoinError`] says it.
         reason: String,
     },
-    /// This worker, set to found, waits to start a group on this start: see
+    /// This worker, set to found or holding stored membership of its
+    /// group, waits to start or to resume a group on this start: see
     /// [`Founder`]. It comes again when what it waits on changes, before
     /// the worker runs through [`WorkerBuilder::on_event`] alone.
     FoundingWaits {
@@ -1196,7 +1197,8 @@ impl WorkerBuilder {
             Some((addr, answer)) => (vec![addr], Some(answer)),
             None => (Vec::new(), None),
         };
-        // A worker that resumes its group goes on with that group's seed.
+        // A worker that resumes its group, or founds one holding a record
+        // of it, goes on with that group's seed.
         let seed = match (&admitted, resumed, self.seed.take()) {
             (Some(a), _, _) => a.seed.clone(),
             (None, Some(seed), _) | (None, None, Some(seed)) => seed,

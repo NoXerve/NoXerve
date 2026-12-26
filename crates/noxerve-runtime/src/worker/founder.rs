@@ -60,7 +60,8 @@ impl Founder {
     }
 
     /// Has the worker start a group now, whatever its founding waits on:
-    /// once, and only while it waits on something. Forcing it while the
+    /// once, and only while it waits on something. A worker that holds
+    /// stored membership of its group resumes that group instead. Forcing it while the
     /// start it waits on founded a group that this worker cannot reach
     /// forms a second group, on purpose: the two do not merge until a
     /// merge of groups that formed apart reconciles them

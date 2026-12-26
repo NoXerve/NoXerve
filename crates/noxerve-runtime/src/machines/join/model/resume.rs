@@ -241,9 +241,10 @@ fn two_hold_the_state(rule: Rule, joiner: bool, crashes: u32) -> Vec<Setting> {
 }
 
 /// Members 0 and 1 come back with their state, and worker 2, set to wait,
-/// was admitted by 1 and is in limbo: 1 gives way to 0, which ranks first,
-/// and 0 stops for good before it resumes. 1's address of 0 is settled
-/// then: its give-way lapses, and it resumes with 2.
+/// joins through 1, which may admit it before it crashes: 1 gives way to
+/// 0, which ranks first, and 0 may stop for good before it resumes. 1's
+/// address of 0 is settled then: its give-way lapses, and it resumes with
+/// 2.
 fn the_first_stops_for_good(rule: Rule) -> Vec<Setting> {
     vec![Setting {
         downs: 1,
@@ -372,7 +373,7 @@ fn a_start_that_holds_its_groups_state_and_does_not_resume_is_found() {
     found(
         a_member_lives_on(Rule::Unremembered),
         "Unremembered",
-        "resumes apart from 2",
+        "0 resumes",
     );
     if full() {
         found(
