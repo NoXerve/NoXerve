@@ -963,16 +963,7 @@ impl MoveModel {
         for m in &mut w.movers {
             m.ticked = false;
         }
-        for v in 0..w.voters.len() {
-            if let Voter::Recovering(recovery) = &w.voters[v]
-                && !w.asleep.contains(&self.voters[v])
-            {
-                let mut recovery = recovery.clone();
-                let ask = recovery.tick();
-                self.ask(w, v, &recovery, ask);
-                w.voters[v] = Voter::Recovering(recovery);
-            }
-        }
+        self.tick_recoveries(w);
         self.ask_for_moves(w);
     }
 

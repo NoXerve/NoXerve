@@ -4,16 +4,36 @@ use super::*;
 
 impl MoveModel {
     /// Voter `v` comes back without its state, and asks those of the old
-    /// set, the one it is told of.
+    /// set, the one it is told of, and of the set the others name.
     pub(super) fn forget(&self, w: &mut World, v: usize) {
         // What it kept to decide later is lost with its state.
         let id = self.voters[v];
         w.kept.retain(|&(to, _), _| to != id);
         w.lives[v] += 1;
         w.recorded[v].clear();
-        let (recovery, ask) = self.recovery(v);
+        let (mut recovery, mut ask) = self.recovery(v);
+        let (set, from) = self.named(w, Some(v));
+        ask.extend(recovery.name(&set, &from));
         self.ask(w, v, &recovery, ask);
         w.voters[v] = Voter::Recovering(recovery);
+    }
+
+    /// A round of each voter that recovers and is awake: as the runtime's
+    /// does, it takes in the set the others name, which may be one a move
+    /// made since the old set, and asks again those that have not answered.
+    pub(super) fn tick_recoveries(&self, w: &mut World) {
+        for v in 0..w.voters.len() {
+            if let Voter::Recovering(recovery) = &w.voters[v]
+                && !w.asleep.contains(&self.voters[v])
+            {
+                let mut recovery = recovery.clone();
+                let (set, from) = self.named(w, Some(v));
+                let mut ask = recovery.name(&set, &from);
+                ask.extend(recovery.tick());
+                self.ask(w, v, &recovery, ask);
+                w.voters[v] = Voter::Recovering(recovery);
+            }
+        }
     }
 
     /// The recovery of voter `v`, told of the old set, and whom it asks.
