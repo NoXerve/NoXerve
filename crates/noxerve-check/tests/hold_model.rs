@@ -575,13 +575,25 @@ fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
 /// A planted bug: candidates that count the votes a voter gave before it
 /// lost its state, after it recovered. The vote of the earlier lifetime
 /// and one of the later complete two quorums for one epoch.
+///
+/// It takes four faults: two postponed pre-votes put one candidate ahead,
+/// a postponed grant keeps it from one voter, and a crash loses the state
+/// of a voter that granted it. A lost message closes its link, and the
+/// candidate asks again at once, so three no longer reach it. The run with
+/// four faults (protocol.yml) searches it, in 21 million states and 7 GB;
+/// with fewer it cannot be there, and the search is left out.
 #[test]
 fn candidates_that_ignore_recoveries_are_found() {
+    let faults = faults();
+    if faults < 4 {
+        eprintln!("candidates that ignore recoveries take four faults, not {faults}: left out");
+        return;
+    }
     let m = HoldModel {
         amnesia: true,
         mutant: Mutant::UnfencedRecovery,
         liveness: false,
-        ..HoldModel::new(CALM_BY, faults().clamp(2, 3))
+        ..HoldModel::new(CALM_BY, 4)
     };
     let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_bfs().join();
