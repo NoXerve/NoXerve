@@ -909,7 +909,7 @@ def main():
             texts[file] = text.replace(old, new)
     roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
-        texts[root] = (ROOT / root).read_text() + SWITCH
+        texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():
         (ROOT / file).write_text(text)
 
