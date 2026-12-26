@@ -206,5 +206,15 @@ impl Connection for End {
 impl Drop for End {
     fn drop(&mut self) {
         self.shut();
+        let mut s = self.world.lock();
+        for id in [self.out, self.into] {
+            let unused = s.pipes.get_mut(&id).is_some_and(|p| {
+                p.users -= 1;
+                p.users == 0
+            });
+            if unused {
+                s.pipes.remove(&id);
+            }
+        }
     }
 }

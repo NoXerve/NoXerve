@@ -79,7 +79,8 @@ impl Losses {
             }
             dir.clone()
         };
-        self.group.start_from(machine, &dir).await;
+        self.joined(machine, self.group.start_from(machine, &dir))
+            .await;
         self.disturbed(Duration::ZERO);
         self.group.programs(machine, time);
         let (home, worker) = self.group.up.lock().unwrap()[&machine].clone();
@@ -189,6 +190,29 @@ impl Losses {
                          last disturbed, the protocol's bound"
                     )),
                 }
+            }
+        }
+    }
+
+    /// Waits for a start of `machine` to join; fails once it has not joined
+    /// within the protocol's bound after the group was last disturbed, as
+    /// [`restored`](Self::restored) does, so that a join that nobody ends
+    /// fails the run, which would otherwise wait for ever.
+    async fn joined(&self, machine: u64, start: impl Future<Output = ()>) {
+        let ticks = restore_bound(self.group.replicas as u64);
+        let bound = crate::machines::pacer::PACE * u32::try_from(ticks).expect("a bound");
+        let mut calm = self.calm.subscribe();
+        tokio::pin!(start);
+        loop {
+            let due = *calm.borrow_and_update() + bound;
+            let wait = due.saturating_sub(self.group.world.now());
+            tokio::select! {
+                () = &mut start => return,
+                Ok(()) = calm.changed() => {}
+                () = self.group.world.sleep(wait) => self.fail(&format!(
+                    "machine {machine} has not joined {ticks} ticks after the group was last \
+                     disturbed, the protocol's bound"
+                )),
             }
         }
     }
