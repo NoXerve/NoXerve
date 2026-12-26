@@ -1,0 +1,18 @@
+# The guest of the host's tests of the `call` interface (src/host/tests/
+# calls.rs): async exports that call each other through NoXerve, and wait
+# on the test through `park`. Build with:
+# cargo build --release --target wasm32-wasip2
+[package]
+name = "noxerve-calls-guest"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.64.1"
+
+[workspace]

@@ -34,7 +34,7 @@ use noxerve_datatype::Value;
 use noxerve_pkg::Law;
 use noxerve_pkg::describe::{Description, Ty, TypeKind};
 
-use super::bindings::noxerve::platform::dynamic;
+use super::bindings::platform::dynamic;
 use super::guest::arguments;
 use super::{SESSION, WitError, WitPayload, WorkerState};
 use crate::callables::Handle;
@@ -207,7 +207,15 @@ async fn send(
             .await;
         sent += 1;
         match answer {
-            Err(f) if more && f.is_retryable() => last = Err(f),
+            // A `timeout` near the deadline is the deadline's: it ends the
+            // call. An earlier one is the callee's own.
+            Err(f)
+                if more
+                    && f.is_retryable()
+                    && (f.kind != FailureKind::Timeout || mesh.early(deadline)) =>
+            {
+                last = Err(f)
+            }
             other => return (other, Some(link), sent),
         }
     }
@@ -367,7 +375,7 @@ impl WorkerState {
     /// credential may) is refused: presented as it is, any worker that
     /// received it could act as the caller.
     fn on_behalf(&mut self, service: Option<&str>) -> Result<Option<Presenting>, WitError> {
-        let Some(caller) = self.caller.clone() else {
+        let Some(caller) = self.context().caller else {
             return Ok(None);
         };
         let me = self.mesh.peer_id();

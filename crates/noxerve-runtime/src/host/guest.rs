@@ -9,14 +9,16 @@ use noxerve_placement::WorkerId;
 use wasmtime::component::Resource;
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
-use super::bindings::noxerve::platform::{group, log, peer, state, types};
+use super::bindings::platform::{group, log, peer, state, types};
 use super::{NO_OTHER_WORKER, OWN_CALLABLE, StoreRef, WitError, WitPayload, WorkerState};
 use crate::callables::{CallableRef, Handle, Route};
+use crate::driver::{BoxFuture, Deadline};
 use crate::machines::calls::TRIES;
 use crate::mesh::{Answer, CALL_DEADLINE};
 use crate::pedigree::Pedigree;
 use crate::spaces::wasi::SpacesView;
 use crate::wire::Stored;
+use crate::wire::{Failure, FailureKind};
 
 impl WasiView for WorkerState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -38,7 +40,10 @@ impl WorkerState {
 
     /// Takes the callables a guest passed in. Each own callable that leaves
     /// the worker is counted from now on.
-    fn take_callables(&mut self, handles: Vec<Resource<Handle>>) -> wasmtime::Result<Vec<Handle>> {
+    pub(super) fn take_callables(
+        &mut self,
+        handles: Vec<Resource<Handle>>,
+    ) -> wasmtime::Result<Vec<Handle>> {
         handles
             .into_iter()
             .map(|h| Ok(self.table.delete(h)?.counted(self.mesh.counts())))
@@ -46,7 +51,10 @@ impl WorkerState {
     }
 
     /// Hands callables to the guest as new handles.
-    fn give_callables(&mut self, handles: Vec<Handle>) -> wasmtime::Result<Vec<Resource<Handle>>> {
+    pub(super) fn give_callables(
+        &mut self,
+        handles: Vec<Handle>,
+    ) -> wasmtime::Result<Vec<Resource<Handle>>> {
         handles
             .into_iter()
             .map(|h| Ok(self.table.push(h)?))
@@ -97,6 +105,13 @@ impl types::Host for WorkerState {}
 
 impl types::HostCallable for WorkerState {
     async fn new(&mut self, local_id: u64) -> wasmtime::Result<Resource<Handle>> {
+        // Its id names this instance, so that a handle to it reaches no
+        // callable of a later one.
+        let Some(local_id) = super::renew::mint(self.generation, local_id) else {
+            return Err(wasmtime::Error::msg(format!(
+                "the callable id {local_id} is past the ids a component may choose"
+            )));
+        };
         Ok(self.table.push(Handle::own_uncounted(CallableRef {
             owner: self.me,
             local_id,
@@ -117,19 +132,32 @@ impl types::HostCallable for WorkerState {
             Err(e) => return Ok(Err(e)),
         };
         if own {
+            // A callable of an instance that ended is gone.
+            let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
+                return Ok(Err(WitError::NotFound(super::renew::GONE.into())));
+            };
             // The SDK runs its own closure when it sees this answer.
             return Ok(Err(WitError::Invalid(if handles.is_empty() {
-                format!("{OWN_CALLABLE}{}", name.local_id)
+                format!("{OWN_CALLABLE}{local_id}")
             } else {
                 "this callable belongs to the calling worker, which cannot pass it \
                  callables through the host; call the function directly"
                     .into()
             })));
         }
-        let answer = self
-            .mesh
-            .invoke(&target, value, handles, self.pedigree)
-            .await;
+        // The host's own deadline, and at API level 2 never later than the
+        // deadline of the call the component runs; ended with that call.
+        let deadline = match self.wait(None) {
+            Ok(d) => d,
+            Err(e) => return Ok(Err(e)),
+        };
+        let cancelled = self.cancelled_at_level_two();
+        let invoked =
+            (self.mesh).invoke(&target, value, handles, self.context().pedigree, deadline);
+        let answer = tokio::select! {
+            answer = invoked => answer,
+            () = cancelled => Err(cancelled_call()),
+        };
         self.answer(answer)
     }
 
@@ -160,24 +188,51 @@ pub(super) fn arguments(value: Value) -> Result<Vec<Value>, WitError> {
     }
 }
 
+/// The failure of a call that the component made for a call that was
+/// cancelled meanwhile: it ended with that call, as by its deadline.
+fn cancelled_call() -> Failure {
+    Failure::new(
+        FailureKind::Timeout,
+        "the call it was made for was cancelled",
+    )
+}
+
 /// The longest deadline a component may give a call to other workers: a
 /// day. A longer one is refused, never shortened.
 pub(crate) const MAX_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl WorkerState {
-    /// How long a call to other workers may take: `within` nanoseconds, as
-    /// the component gives it, or the host's own deadline if it gives none.
-    fn wait(within: Option<u64>) -> Result<Duration, WitError> {
-        let Some(within) = within else {
-            return Ok(CALL_DEADLINE);
+    /// The deadline of a call to other workers that the component makes
+    /// now: `within` nanoseconds from now, as the component gives it, or
+    /// the host's own deadline if it gives none. At API level 2 it is never
+    /// later than the deadline of the call the component runs, which the
+    /// call inherits; level 1 keeps its own rule.
+    fn wait(&self, within: Option<u64>) -> Result<Deadline, WitError> {
+        let wait = match within.map(Duration::from_nanos) {
+            None => CALL_DEADLINE,
+            Some(within) if within > MAX_WITHIN => {
+                return Err(WitError::Invalid(format!(
+                    "a deadline {within:?} away is past the host's limit of a day, {MAX_WITHIN:?}"
+                )));
+            }
+            Some(within) => within,
         };
-        let within = Duration::from_nanos(within);
-        if within > MAX_WITHIN {
-            return Err(WitError::Invalid(format!(
-                "a deadline {within:?} away is past the host's limit of a day, {MAX_WITHIN:?}"
-            )));
+        let stated = self.mesh.driver.deadline(wait);
+        Ok(match self.context().deadline {
+            Some(inherited) if self.level_two() => inherited.min(stated),
+            _ => stated,
+        })
+    }
+
+    /// Ends once the call the component runs now is cancelled, at API
+    /// level 2, so that the calls it makes to other workers end with it;
+    /// never at level 1, whose calls keep their own rule.
+    pub(super) fn cancelled_at_level_two(&self) -> BoxFuture<'static, ()> {
+        if self.level_two() {
+            Box::pin(self.cancelled())
+        } else {
+            Box::pin(std::future::pending())
         }
-        Ok(within)
     }
 
     /// The pedigree of a call of `function` with `args` that the component
@@ -189,10 +244,8 @@ impl WorkerState {
         function: &str,
         args: &[Value],
     ) -> (Pedigree, Option<crate::pedigree::RootGuard>, u32) {
-        let (pedigree, root) = self.mesh.begin(self.pedigree, function, args);
-        let n = self.attempts.entry(pedigree.request).or_insert(0);
-        let attempt = *n;
-        *n += 1;
+        let (pedigree, root) = self.mesh.begin(self.context().pedigree, function, args);
+        let attempt = self.attempt(pedigree.request);
         (pedigree, root, attempt)
     }
 
@@ -212,11 +265,10 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
-        let (args, wait) = match arguments(value).and_then(|a| Ok((a, Self::wait(within)?))) {
+        let (args, deadline) = match arguments(value).and_then(|a| Ok((a, self.wait(within)?))) {
             Ok(both) => both,
             Err(e) => return Ok(Err(e)),
         };
-        let deadline = self.mesh.driver.deadline(wait);
         let (pedigree, _root, again) = self.begin(&function, &args);
         let others = self.mesh.view().members().len().saturating_sub(1);
         if others == 0 {
@@ -231,14 +283,18 @@ impl WorkerState {
             order[at.min(order.len())..].to_vec()
         });
         let from = crate::mesh::Origin {
-            caller: self.caller.clone(),
+            caller: self.context().caller,
             pedigree: Some(pedigree),
             ..Default::default()
         };
-        let answer = self
+        let cancelled = self.cancelled_at_level_two();
+        let sent = self
             .mesh
-            .routed(order, false, first, function, args, handles, deadline, from)
-            .await;
+            .routed(order, false, first, function, args, handles, deadline, from);
+        let answer = tokio::select! {
+            answer = sent => answer,
+            () = cancelled => Err(cancelled_call()),
+        };
         self.answer(answer)
     }
 
@@ -262,16 +318,18 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
-        let (args, wait) = match arguments(value).and_then(|a| Ok((a, Self::wait(within)?))) {
+        let (args, deadline) = match arguments(value).and_then(|a| Ok((a, self.wait(within)?))) {
             Ok(both) => both,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
         let (pedigree, _root, _) = self.begin(&function, &args);
-        let caller = self.caller.clone();
-        let answers = self
-            .mesh
-            .broadcast(&function, args, handles, caller, pedigree, wait)
-            .await;
+        let caller = self.context().caller;
+        let cancelled = self.cancelled_at_level_two();
+        let sent = (self.mesh).broadcast(&function, args, handles, caller, pedigree, deadline);
+        let answers = tokio::select! {
+            answers = sent => answers,
+            () = cancelled => others.iter().map(|&w| (w, Err(cancelled_call()))).collect(),
+        };
         let mut out = Vec::with_capacity(answers.len());
         for (w, answer) in answers {
             out.push((w, self.answer(answer)?));
@@ -339,7 +397,7 @@ impl peer::Host for WorkerState {
     }
 
     async fn caller(&mut self) -> wasmtime::Result<Option<peer::CallerInfo>> {
-        Ok(self.caller.as_deref().map(|c| peer::CallerInfo {
+        Ok(self.context().caller.as_deref().map(|c| peer::CallerInfo {
             subject: c.subject.clone(),
             groups: c.groups.clone(),
             credential_id: c.id.0.clone(),

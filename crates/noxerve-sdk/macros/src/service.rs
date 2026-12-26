@@ -60,6 +60,60 @@ fn args(args: TokenStream, allowed: &[&str]) -> syn::Result<BTreeMap<String, Str
     Ok(found)
 }
 
+/// The standard library's types with interior mutability, by name.
+const INTERIOR: [&str; 9] = [
+    "Cell",
+    "RefCell",
+    "UnsafeCell",
+    "OnceCell",
+    "LazyCell",
+    "Mutex",
+    "RwLock",
+    "OnceLock",
+    "LazyLock",
+];
+
+/// The crates whose cells, locks and atomics [`INTERIOR`] names.
+const STANDARD: [&str; 3] = ["std", "core", "alloc"];
+
+/// The first type with interior mutability that `ty` names, itself or in
+/// its generic arguments, as it is written: a cell, a lock or an atomic
+/// of the standard library. A bare name, such as `Cell`, counts as the
+/// standard library's, as `use std::cell::Cell` brings it in; a path
+/// counts only if it begins with `std`, `core` or `alloc`, so a type of
+/// the service's own named `Cell` is left alone when its path is written.
+/// The macro sees only names, so an alias or a wrapper type goes unseen.
+fn interior(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(p) if p.qself.is_none() => {
+            let segments = &p.path.segments;
+            let last = segments.last()?;
+            let name = last.ident.to_string();
+            let bare = segments.len() == 1 && p.path.leading_colon.is_none();
+            let standard = bare || STANDARD.contains(&segments[0].ident.to_string().as_str());
+            if standard && (INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic")) {
+                return Some(name);
+            }
+            segments.iter().find_map(|segment| {
+                let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+                    return None;
+                };
+                args.args.iter().find_map(|arg| match arg {
+                    syn::GenericArgument::Type(t) => interior(t),
+                    _ => None,
+                })
+            })
+        }
+        syn::Type::Reference(r) => interior(&r.elem),
+        syn::Type::Array(a) => interior(&a.elem),
+        syn::Type::Slice(s) => interior(&s.elem),
+        syn::Type::Paren(p) => interior(&p.elem),
+        syn::Type::Group(g) => interior(&g.elem),
+        syn::Type::Tuple(t) => t.elems.iter().find_map(interior),
+        _ => None,
+    }
+}
+
 /// On the struct: the view a service's functions run with, the bindings
 /// and the platform exports.
 fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
@@ -72,6 +126,18 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             Some(ident) => (ident.span(), ident.to_string()),
             None => (field.span(), "0".to_string()),
         };
+        if let Some(cell) = interior(&field.ty) {
+            let e = syn::Error::new_spanned(
+                &field.ty,
+                format!(
+                    "`{name}`: `{cell}` is interior mutability, which would let one call \
+                     change what another call sees; a worker runs several calls at once, \
+                     each as if the others ran on other workers, so keep what calls share \
+                     in declared state"
+                ),
+            );
+            return with_error(item.into_token_stream(), e);
+        }
         let e = syn::Error::new(
             span,
             format!(
@@ -791,4 +857,32 @@ fn generate(
 /// The error at the attribute, with `msg`.
 pub(crate) fn at_attribute(msg: impl std::fmt::Display) -> syn::Error {
     syn::Error::new(Span::call_site(), msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interior;
+
+    fn of(ty: &str) -> Option<String> {
+        interior(&syn::parse_str(ty).unwrap())
+    }
+
+    #[test]
+    fn interior_matches_the_standard_cells_and_locks_only() {
+        assert_eq!(of("Cell<u64>").as_deref(), Some("Cell"));
+        assert_eq!(of("std::cell::RefCell<u64>").as_deref(), Some("RefCell"));
+        assert_eq!(of("::core::cell::Cell<u8>").as_deref(), Some("Cell"));
+        assert_eq!(of("Arc<std::sync::Mutex<u8>>").as_deref(), Some("Mutex"));
+        assert_eq!(
+            of("std::sync::atomic::AtomicU64").as_deref(),
+            Some("AtomicU64")
+        );
+        assert_eq!(of("Vec<(u8, AtomicBool)>").as_deref(), Some("AtomicBool"));
+        // A type of the service's own, by its path, is not the standard
+        // library's.
+        assert_eq!(of("crate::Cell<u64>"), None);
+        assert_eq!(of("shapes::Mutex"), None);
+        assert_eq!(of("Vec<my::RefCell>"), None);
+        assert_eq!(of("u64"), None);
+    }
 }

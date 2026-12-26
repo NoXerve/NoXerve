@@ -2,6 +2,8 @@
 id = "org.noxerve.example.pi"
 name = "Pi"
 version = "0.1.0"
+# Level 2: its exports may call the service's own functions.
+min-level = 2
 description = "Hello, world: estimates π by Monte Carlo."
 world = "example:pi/service@0.1.0"
 

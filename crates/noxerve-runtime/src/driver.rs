@@ -92,8 +92,12 @@ pub(crate) trait Engine: Send + Sync + 'static {
     type Component: Send + Sync;
     /// An error of the engine.
     type Error;
-    /// Compiles a component.
-    fn compile(&self, wasm: &[u8]) -> Result<Self::Component, Self::Error>;
+    /// Compiles a component for a package at API level `level`.
+    fn compile(
+        &self,
+        wasm: &[u8],
+        level: noxerve_version::ApiLevel,
+    ) -> Result<Self::Component, Self::Error>;
 }
 
 /// A task the executor runs, to stop it.
@@ -306,6 +310,10 @@ pub(crate) struct Driver {
     stopping: AtomicBool,
     /// What each tick drives, once the worker starts.
     on_tick: Mutex<Option<OnTick>>,
+    /// Set while a test holds the pacer: no tick counts, and none drives
+    /// anything, so that no deadline passes until the test lets go.
+    #[cfg(test)]
+    held: AtomicBool,
 }
 
 impl Driver {
@@ -323,7 +331,18 @@ impl Driver {
             pacing: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             on_tick: Mutex::new(None),
+            #[cfg(test)]
+            held: AtomicBool::new(false),
         })
+    }
+
+    /// Holds the pacer while `held`: its ticks do not count, so no
+    /// deadline of this worker passes meanwhile. A test holds it to order
+    /// what it waits for before a deadline, and lets go to let the
+    /// deadline pass.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
     }
 
     /// The driver of a worker on this operating system, with peer key
@@ -449,6 +468,10 @@ impl Driver {
                 // that was paused hears the answers that waited.
                 tokio::task::yield_now().await;
                 let Some(d) = driver.upgrade() else { break };
+                #[cfg(test)]
+                if d.held.load(Ordering::SeqCst) {
+                    continue;
+                }
                 d.paced.send_modify(|n| *n += 1);
                 // Called with the lock released: a tick starts tasks, and
                 // what one holds may take locks as it drops.

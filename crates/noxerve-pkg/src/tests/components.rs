@@ -46,6 +46,95 @@ fn pack_refuses_what_the_manifest_does_not_declare() {
     assert!(err.to_string().contains("service-worker"), "{err}");
 }
 
+/// A component of level 2's user world, which imports `values` and
+/// `call`.
+fn level_two_component() -> Vec<u8> {
+    let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+    let mut resolve = wit_parser::Resolve::default();
+    resolve.push_dir(&wit).unwrap();
+    resolve.push_dir(wit.join("level-2")).unwrap();
+    let pkg = resolve
+        .push_str(
+            "calls.wit",
+            "package test:calls@0.1.0;\nworld calls {\n    \
+             include noxerve:platform/service-worker@1.2.0;\n}\n",
+        )
+        .unwrap();
+    let world = resolve.select_world(&[pkg], Some("calls")).unwrap();
+    let mut module = wit_component::dummy_module(
+        &resolve,
+        world,
+        wit_parser::ManglingAndAbi::Standard32,
+        wit_component::IndexType::I32,
+    );
+    wit_component::embed_component_metadata(
+        &mut module,
+        &resolve,
+        world,
+        wit_component::StringEncoding::UTF8,
+        false,
+    )
+    .unwrap();
+    wit_component::ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap()
+}
+
+#[test]
+fn a_package_below_level_two_cannot_import_call() {
+    let i = ComponentInterfaces::of_component(&level_two_component()).unwrap();
+    assert!(
+        i.imports
+            .contains(&"noxerve:platform/call@1.2.0".to_string())
+    );
+    assert!(
+        i.exports
+            .contains(&"noxerve:platform/lifecycle@1.2.0".to_string())
+    );
+    let manifest = "[service]\nid = \"org.example.calls\"\nname = \"Calls\"\n\
+                    version = \"0.1.0\"\nworld = \"test:calls/calls@0.1.0\"\n\
+                    [interfaces]\nexports = []\nimports = []\n";
+    let err = i
+        .check(&Manifest::parse(manifest).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("`noxerve:platform/call@1.2.0`, which needs API level 2"),
+        "{err}"
+    );
+    assert!(err.contains("min-level is 1"), "{err}");
+    let raised = manifest.replace(
+        "version = \"0.1.0\"\n",
+        "version = \"0.1.0\"\nmin-level = 2\n",
+    );
+    i.check(&Manifest::parse(&raised).unwrap()).unwrap();
+    // `call` and `values` exist at level 2 only: a version of level 1
+    // names nothing the platform offers.
+    let mut older = i.clone();
+    for name in &mut older.imports {
+        for at in ["call", "values"] {
+            if *name == format!("noxerve:platform/{at}@1.2.0") {
+                *name = format!("noxerve:platform/{at}@0.1.0");
+            }
+        }
+    }
+    let err = older
+        .check(&Manifest::parse(&raised).unwrap())
+        .unwrap_err()
+        .to_string();
+    for at in ["call", "values"] {
+        assert!(
+            err.contains(&format!(
+                "imports `noxerve:platform/{at}@0.1.0`, which the platform offers from API level 2 on only"
+            )),
+            "{err}"
+        );
+    }
+}
+
 #[test]
 fn pack_refuses_imports_above_min_level() {
     let m = Manifest::parse(MANIFEST_TEXT).unwrap();
@@ -186,6 +275,37 @@ fn kernel_interfaces_match_the_wit() {
         "noxerve:platform/peer@0.1.0"
     ));
     assert!(!component::is_kernel_interface("example:x/dynamic@0.1.0"));
+
+    // At level 2 the user world imports its interfaces too, and the
+    // kernel world adds the same kernel interfaces.
+    let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+    let mut resolve = wit_parser::Resolve::default();
+    resolve.push_dir(&wit).unwrap();
+    let (two, _) = resolve.push_dir(wit.join("level-2")).unwrap();
+    let imports = |world: &str| -> std::collections::BTreeSet<String> {
+        let w = resolve.select_world(&[two], Some(world)).unwrap();
+        resolve.worlds[w]
+            .imports
+            .values()
+            .filter_map(|item| match item {
+                wit_parser::WorldItem::Interface { id, .. } => resolve.id_of(*id),
+                _ => None,
+            })
+            .map(|n| component::platform_interface(&n).unwrap().to_string())
+            .collect()
+    };
+    let user_two = imports("service-worker");
+    let added: std::collections::BTreeSet<String> = user_two.difference(&user).cloned().collect();
+    let expected_calls: std::collections::BTreeSet<String> = component::CALLS_IMPORTS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(added, expected_calls);
+    assert!(user.is_subset(&user_two));
+    let kernel_two = imports("kernel-worker");
+    let only_kernel: std::collections::BTreeSet<String> =
+        kernel_two.difference(&user_two).cloned().collect();
+    assert_eq!(only_kernel, expected_kernel);
 }
 
 #[test]

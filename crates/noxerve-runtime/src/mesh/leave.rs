@@ -57,6 +57,9 @@ pub(crate) struct Leaving {
     pub(super) gone: Notify,
     /// The rounds of membership so far.
     pub(super) rounds: tokio::sync::watch::Sender<u64>,
+    /// What the leave gave, once it is done: a worker leaves once, however
+    /// many ask it to.
+    left: tokio::sync::OnceCell<Handover>,
 }
 
 impl Leaving {
@@ -105,8 +108,14 @@ pub(crate) fn refusal() -> Failure {
 impl Mesh {
     /// Leaves the group: hands over holds and maps, tells a few members,
     /// stops listening and closes every link. From the handover of the
-    /// maps on, the worker takes no more writes.
+    /// maps on, the worker takes no more writes. It leaves once: a second
+    /// caller, such as the shutdown of a worker whose instance ended and
+    /// that left then, waits for the first leave and gets what it gave.
     pub async fn leave(self: &Arc<Self>) -> Handover {
+        *self.leaving.left.get_or_init(|| self.leave_once()).await
+    }
+
+    async fn leave_once(self: &Arc<Self>) -> Handover {
         // Assigned holds move to their next candidate, and other holds this
         // worker has are released, while the holds' rounds still run.
         for hold in self.holds.values() {

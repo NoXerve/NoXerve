@@ -69,8 +69,9 @@ impl Worker {
     ) -> Result<Reply, Failure> {
         self.mesh().takes_writes()?;
         let handles = callables.into_iter().map(|c| c.0).collect();
+        let deadline = self.mesh().driver.deadline(crate::mesh::CALL_DEADLINE);
         self.mesh()
-            .invoke(&callable.0, arg, handles, None)
+            .invoke(&callable.0, arg, handles, None, deadline)
             .await
             .map(Reply::from_answer)
     }

@@ -1,0 +1,20 @@
+package spike:calls@0.1.0;
+
+/// What the host gives the guest.
+interface host {
+    /// Waits until the host releases the wait with `tag`, and gives the
+    /// number it was released with.
+    wait: async func(tag: u32) -> u32;
+}
+
+/// What the guest gives the host.
+interface work {
+    /// Waits on the host with `tag`, and gives ten times the number the
+    /// wait was released with, plus one.
+    run: async func(tag: u32) -> u32;
+}
+
+world spike {
+    import host;
+    export work;
+}

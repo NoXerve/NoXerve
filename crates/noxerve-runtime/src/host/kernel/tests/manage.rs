@@ -1,6 +1,6 @@
 //! Tests of the `manage` import.
 
-use crate::host::bindings::noxerve::platform::manage;
+use crate::host::bindings::platform::manage;
 use crate::manage as contract;
 
 pub(super) use super::*;

@@ -416,13 +416,16 @@ async fn a_kernel_call_acts_as_its_caller_with_a_narrowed_credential() {
     let ada = Credential::issue(&issuer, &Claims::new("ada", 2))
         .unwrap()
         .to_bytes();
-    s.caller = Some(checked(
-        &credentials,
-        ada.clone(),
-        CONSOLE,
-        "greet.echo",
-        noxerve_net::PeerId([4; 32]),
-    ));
+    s.set_outside(crate::host::tasks::Context {
+        caller: Some(checked(
+            &credentials,
+            ada.clone(),
+            CONSOLE,
+            "greet.echo",
+            noxerve_net::PeerId([4; 32]),
+        )),
+        ..Default::default()
+    });
     for _ in 0..2 {
         let mut r = call(s).await.unwrap();
         assert_eq!(unpack(s, &mut r).0, text("ada"));

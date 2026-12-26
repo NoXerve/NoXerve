@@ -5,7 +5,7 @@ use noxerve_datatype::Value;
 use wasmtime::component::Resource;
 
 use super::{Called, SessionRef, denied, error_text};
-use crate::host::bindings::noxerve::platform::dynamic;
+use crate::host::bindings::platform::dynamic;
 use crate::host::{SESSION, WitError, WitPayload, WorkerState};
 
 impl dynamic::Host for WorkerState {

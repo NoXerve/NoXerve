@@ -416,6 +416,12 @@ impl Mesh {
         self.view.read().expect("view lock").clone()
     }
 
+    /// The worker's events from now on, for a test that has no handle.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> broadcast::Receiver<Event> {
+        self.events.channel.subscribe()
+    }
+
     /// The placement salt.
     pub(crate) fn salt(&self) -> &GroupSalt {
         &self.salt
@@ -1744,31 +1750,6 @@ impl Mesh {
         effects::run(self, &key.function, &value, &all, pedigree, deadline, body).await
     }
 
-    /// Gives a call to this worker's functions, and waits for its answer.
-    async fn send_job(
-        &self,
-        function: String,
-        args: Vec<Value>,
-        handles: Vec<Handle>,
-        from: Origin,
-        deadline: Deadline,
-    ) -> Answer {
-        let (reply, answer) = oneshot::channel();
-        self.jobs
-            .send(Job::Call {
-                function,
-                args,
-                handles,
-                sessions: from.sessions,
-                local: from.local,
-                caller: from.caller,
-                pedigree: from.pedigree,
-                reply,
-            })
-            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
-        wait(&self.driver, answer, deadline).await
-    }
-
     /// `Worker::call`: calls `function` on worker `target` of this service,
     /// on behalf of `caller` if the call is made for one, as the call
     /// `pedigree` names, until `deadline`.
@@ -1807,8 +1788,9 @@ impl Mesh {
     }
 
     /// Calls `function` on every other worker in the view, all at once, on
-    /// behalf of `caller` if the call is made for one, `wait` from now at
+    /// behalf of `caller` if the call is made for one, until `deadline` at
     /// most. Every copy carries the call's `pedigree`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn broadcast(
         self: &Arc<Self>,
         function: &str,
@@ -1816,7 +1798,7 @@ impl Mesh {
         handles: Vec<Handle>,
         caller: Option<Arc<Caller>>,
         pedigree: Pedigree,
-        wait: Duration,
+        deadline: Deadline,
     ) -> Vec<(WorkerId, Answer)> {
         let others: Vec<WorkerId> = self
             .view()
@@ -1825,7 +1807,6 @@ impl Mesh {
             .copied()
             .filter(|&w| w != self.me)
             .collect();
-        let deadline = self.driver.deadline(wait);
         let mut calls = Vec::with_capacity(others.len());
         for &w in &others {
             let mesh = self.clone();

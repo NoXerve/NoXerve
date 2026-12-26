@@ -1,5 +1,5 @@
 //! Invoking callables, on this worker and on others (protocol.md, section
-//! 9.4).
+//! 9.4), and giving calls to this worker's own functions.
 
 use super::*;
 
@@ -10,17 +10,44 @@ use super::*;
 const INVOKE: &str = "callables.invoke";
 
 impl Mesh {
+    /// Gives a call to this worker's functions, and waits for its answer.
+    pub(super) async fn send_job(
+        &self,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        from: Origin,
+        deadline: Deadline,
+    ) -> Answer {
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job::Call {
+                function,
+                args,
+                handles,
+                sessions: from.sessions,
+                local: from.local,
+                caller: from.caller,
+                pedigree: from.pedigree,
+                deadline,
+                path: crate::host::in_place_path(),
+                reply,
+            })
+            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
+        wait(&self.driver, answer, deadline).await
+    }
+
     /// Invokes a callable held by this worker, wherever it lives, for the
     /// call `parent` if there is one, or the call this task runs: what the
-    /// callable does belongs to that call's tree.
+    /// callable does belongs to that call's tree. It ends by `deadline`.
     pub(crate) async fn invoke(
         self: &Arc<Self>,
         handle: &Handle,
         args: Value,
         handles: Vec<Handle>,
         parent: Option<Pedigree>,
+        deadline: Deadline,
     ) -> Answer {
-        let deadline = self.driver.deadline(CALL_DEADLINE);
         let name = handle.name();
         // Worker ids fit a signed integer, and callables are counted from 1.
         let of = [name.owner, name.local_id].map(|n| Value::Int(n as i64));
@@ -67,6 +94,7 @@ impl Mesh {
                 args,
                 handles,
                 pedigree,
+                deadline,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;

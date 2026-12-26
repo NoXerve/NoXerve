@@ -40,9 +40,16 @@ pub const CLOCK_STEP: Duration = Duration::from_millis(1);
 /// `enable_table_access_spectre_mitigation`) can only be set through an
 /// `unsafe` call, which this crate does not make; both are on by default
 /// (see `docs/security.md`).
-pub(super) fn config() -> Config {
+///
+/// With `calls`, for API level 2 and above, components may have async
+/// exports and imports: one instance runs several of its calls, and each
+/// gives up the store while it waits. A level-1 component has neither. The
+/// host runs every worker's calls as tasks of its store either way.
+pub(super) fn config(calls: bool) -> Config {
     let mut config = Config::new();
     config.wasm_component_model(true);
+    config.wasm_component_model_async(calls);
+    config.concurrency_support(true);
     config.epoch_interruption(true);
     config.signals_based_traps(true);
     config.memory_guard_size(32 << 20);

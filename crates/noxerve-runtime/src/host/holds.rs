@@ -5,15 +5,16 @@
 //! only a grant makes one. A `holding` handle names a declared hold. The
 //! runtime library tells a component through its `holds` export when it
 //! holds an assigned hold and when it lost it: one task per assigned hold
-//! forwards the hold's events to the worker, which runs them one at a
-//! time, between calls.
+//! forwards the hold's events to the worker, which runs each as a task
+//! of its store, as it runs calls.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, Resource};
 
-use super::bindings::noxerve::platform::hold;
+use super::bindings::platform::hold;
 use super::{HostError, WitError, WorkerState};
 use crate::driver::Driver;
 use crate::hold::{Assign, Certificate, Hold, HoldError, HoldEvent, HoldRt, Token};
@@ -259,6 +260,22 @@ pub(super) fn assigned(mesh: &Mesh) -> Vec<(String, Arc<HoldRt>)> {
         .collect()
 }
 
+/// The news of each assigned hold that the worker holds now, for a new
+/// instance that has heard of none.
+pub(super) fn held_now(mesh: &Mesh) -> Vec<HoldNews> {
+    assigned(mesh)
+        .into_iter()
+        .filter_map(|(name, rt)| {
+            let certificate = rt.certificate()?;
+            let token = TokenRef {
+                stamp: certificate.token,
+                certificate,
+            };
+            Some(HoldNews::Held(name, token))
+        })
+        .collect()
+}
+
 /// Forwards the events of the assigned hold `rt` to the worker, until the
 /// worker stops listening.
 pub(super) fn forward(
@@ -308,33 +325,45 @@ pub(super) fn forward(
     });
 }
 
-impl super::Hosted {
+impl super::calls::Exports<'_> {
     /// Tells the component, through its `holds` export, that it holds or
     /// lost an assigned hold.
-    pub(super) async fn tell(&mut self, news: HoldNews) -> Result<(), HostError> {
+    pub(super) async fn tell(
+        self,
+        acc: &Accessor<WorkerState>,
+        news: HoldNews,
+    ) -> Result<(), HostError> {
         let (function, name, token) = match news {
             HoldNews::Held(name, token) => ("held", name, token),
             HoldNews::Lost(name, token) => ("lost", name, token),
         };
-        let missing = || HostError::NoSuchFunction(format!("{HOLDS_EXPORT}#{function}"));
-        let iface = self
-            .instance
-            .get_export_index(&mut self.store, None, HOLDS_EXPORT)
-            .ok_or_else(missing)?;
-        let index = self
-            .instance
-            .get_export_index(&mut self.store, Some(&iface), function)
-            .ok_or_else(missing)?;
-        let func = self
-            .instance
-            .get_typed_func::<(String, Option<Vec<u8>>, Resource<TokenRef>), ()>(
-                &mut self.store,
-                index,
-            )?;
-        let token = self.store.data_mut().give_token(token)?;
-        func.call_async(&mut self.store, (name, None, token))
-            .await?;
+        let held = function == "held";
+        if !acc.with(|mut a| fresh(&mut a.get().told, &name, token.stamp, held)) {
+            return Ok(());
+        }
+        type Told = (String, Option<Vec<u8>>, Resource<TokenRef>);
+        let (func, token) = acc.with(|mut a| -> Result<_, HostError> {
+            let func = self.typed::<Told, ()>(&mut a, HOLDS_EXPORT, function)?;
+            Ok((func, a.get().give_token(token)?))
+        })?;
+        func.call_concurrent(acc, (name, None, token)).await?;
         Ok(())
+    }
+}
+
+/// Whether the instance that was `told` these tokens is to hear that it
+/// holds (`held`) or lost the hold `name` under `token`, and notes it: each
+/// token is told `held` once, and `lost` only once told `held`. A new
+/// instance hears what holds now and what changes after, and the two may
+/// overlap.
+fn fresh(told: &mut BTreeMap<String, Token>, name: &str, token: Token, held: bool) -> bool {
+    if held {
+        told.insert(name.to_string(), token) != Some(token)
+    } else if told.get(name) == Some(&token) {
+        told.remove(name);
+        true
+    } else {
+        false
     }
 }
 
@@ -374,5 +403,30 @@ mod tests {
         assert!(matches!(r, hold::Refusal::GivesWay), "{r:?}");
         let r = wit_refusal(Refusal::Held { holder: 7 });
         assert!(matches!(r, hold::Refusal::Held(7)), "{r:?}");
+    }
+
+    /// An instance hears `held` once for a token, however often the news
+    /// comes, and `lost` only for a token it heard held.
+    #[test]
+    fn each_token_is_told_held_once_and_lost_only_after() {
+        let mut told = BTreeMap::new();
+        let t = Token {
+            epoch: 3,
+            sequence: 0,
+        };
+        let next = Token {
+            epoch: 4,
+            sequence: 0,
+        };
+        assert!(!fresh(&mut told, "lead", t, false), "lost before held");
+        assert!(fresh(&mut told, "lead", t, true));
+        assert!(!fresh(&mut told, "lead", t, true), "held twice");
+        assert!(
+            !fresh(&mut told, "lead", next, false),
+            "lost of another token"
+        );
+        assert!(fresh(&mut told, "lead", t, false));
+        assert!(!fresh(&mut told, "lead", t, false), "lost twice");
+        assert!(fresh(&mut told, "lead", next, true));
     }
 }
