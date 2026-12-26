@@ -50,7 +50,12 @@ impl MoveModel {
         if !self.cannot_vote(w, v) {
             return false;
         }
-        let newer = |(_, kept): &(Vec<WorkerId>, HoldRequest)| kept.round() <= request.round();
+        // As the runtime's voter: a later round takes the place of the one
+        // kept, but a probe for the voter's key only that of a probe.
+        let probe = |r: &HoldRequest| matches!(r, HoldRequest::PreVote { probe: true, .. });
+        let newer = |(_, kept): &(Vec<WorkerId>, HoldRequest)| {
+            kept.round() <= request.round() && (probe(kept) || !probe(request))
+        };
         if w.kept.get(&(to, from)).is_none_or(newer) {
             w.kept.insert((to, from), (set.to_vec(), request.clone()));
         }
