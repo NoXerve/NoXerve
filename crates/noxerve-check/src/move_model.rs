@@ -942,16 +942,14 @@ impl MoveModel {
                 w.targets.insert(m.to.clone());
             }
         }
-        // A candidate hears from the voters it installs, as the runtime's
-        // do.
-        let installs = matches!(request, MoveRequest::Install { .. });
-        if self.mover_index(from).is_some() || asks || installs {
-            w.net.insert(Envelope {
-                from: to,
-                to: from,
-                msg: Msg::MoveReply(reply, life, recorded),
-            });
-        }
+        // Every move request is answered, as the runtime's voters do: a
+        // candidate hears from the voters it installs, and its worker's own
+        // mover from those it asks (`frozen`).
+        w.net.insert(Envelope {
+            from: to,
+            to: from,
+            msg: Msg::MoveReply(reply, life, recorded),
+        });
     }
 
     fn new_round(&self, w: &mut World) {
