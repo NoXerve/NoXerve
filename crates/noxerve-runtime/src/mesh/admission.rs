@@ -155,6 +155,8 @@ mod tests {
             me,
             founding: crate::Founding::Wait,
             stored: false,
+            recency: 0,
+            deferred: Vec::new(),
             attempts: ATTEMPTS,
             rule: join::model::Rule::Closed,
         };
@@ -180,6 +182,7 @@ mod tests {
             founding: crate::Founding::Wait,
             stored: None,
             addrs: vec![addr.clone()],
+            remembered: 0,
             founder: Default::default(),
             draw: 0,
             starts: mesh.starts.clone(),

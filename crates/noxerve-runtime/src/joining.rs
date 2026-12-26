@@ -59,12 +59,16 @@ pub(crate) struct Config {
     pub(crate) secret: Option<SharedSecret>,
     pub(crate) credentials: Option<Credentials>,
     pub(crate) founding: Founding,
-    /// The placement seed of the group that the data directory holds
-    /// membership of, if it does: the worker resumes that group rather
-    /// than fail or found (docs/protocol.md, section 2.5).
-    pub(crate) stored: Option<Vec<u8>>,
-    /// The addresses to join through.
+    /// The record of the group that the data directory holds membership
+    /// of, if it does: the worker resumes that group rather than fail or
+    /// found (docs/protocol.md, section 2.5).
+    pub(crate) stored: Option<crate::stored::Record>,
+    /// The addresses to join through: those the program gave, then those of
+    /// the record that it did not, which are asked only once the others
+    /// cannot admit.
     pub(crate) addrs: Vec<String>,
+    /// How many of the addresses, at their end, are the record's.
+    pub(crate) remembered: usize,
     pub(crate) founder: Founder,
     /// Draws the order they are asked in.
     pub(crate) draw: u64,
@@ -116,7 +120,8 @@ pub(crate) struct Joined {
     /// Admitted, the worker is in limbo until a worker of the group gives
     /// it the list: the mesh goes on with this join meanwhile.
     pub(crate) limbo: Option<Limbo>,
-    /// The seed of the group the worker resumes, if it does.
+    /// The seed of its record, for a worker that resumes its group, or
+    /// that holds a record and founds: the group goes on with its seed.
     pub(crate) resumed: Option<Vec<u8>>,
 }
 
@@ -320,6 +325,8 @@ impl Task {
                 },
                 founding: config.founding,
                 stored: config.stored.is_some(),
+                recency: config.stored.as_ref().map_or(0, |r| r.recency),
+                deferred: (config.addrs.len() - config.remembered..config.addrs.len()).collect(),
                 attempts: ATTEMPTS,
                 #[cfg(test)]
                 rule: join::model::Rule::Closed,
@@ -533,10 +540,9 @@ impl Task {
                     let (admitted, from) = self.admitted.remove(&at).expect("the answer");
                     self.ended(Some((self.config.addrs[at].clone(), admitted)), from);
                 }
-                join::Output::Found => self.ended(None, None),
-                join::Output::Resumed => {
+                join::Output::Found | join::Output::Resumed => {
                     let taken = self.taken.take().expect("a join ends once");
-                    let resumed = self.config.stored.clone();
+                    let resumed = self.config.stored.as_ref().map(|r| r.seed.clone());
                     self.end(Ok(Joined {
                         taken,
                         through: None,

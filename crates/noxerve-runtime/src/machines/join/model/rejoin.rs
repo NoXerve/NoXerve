@@ -72,7 +72,7 @@ impl World {
             ));
         }
         self.workers[i] = Worker::Member;
-        self.stored[i] = true;
+        self.entered(i);
         self.watches.retain(|&(w, _), _| w != i);
         Ok(())
     }
@@ -197,6 +197,8 @@ fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
                 losses: 0,
                 downs: 0,
                 one: false,
+                remembered: Vec::new(),
+                lost: None,
             });
         }
     }
@@ -251,6 +253,8 @@ fn members_that_come_back(
                 losses: 0,
                 downs: 0,
                 one: false,
+                remembered: Vec::new(),
+                lost: None,
             });
         }
     }
@@ -359,7 +363,7 @@ fn a_worker_in_limbo_whose_admitter_is_away_for_a_while_waits_for_it() {
 /// 2, through 1 and 2, or through 2 that it cannot reach, when it fails:
 /// it may never be in the group again. A watch of 2 may end once without
 /// a word. With `waiter`, worker 3 joins through 2 alone.
-fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
+pub(super) fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
     let mut settings = Vec::new();
     for founding in [WAIT, FOUND, FAIL] {
         let ways = [
@@ -391,6 +395,8 @@ fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
                 losses: 1,
                 downs: 0,
                 one: false,
+                remembered: Vec::new(),
+                lost: None,
             });
         }
     }

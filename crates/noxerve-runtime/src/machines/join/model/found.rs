@@ -47,6 +47,8 @@ fn two_founders(rule: Rule) -> Setting {
         losses: 0,
         downs: 0,
         one: false,
+        remembered: Vec::new(),
+        lost: None,
     }
 }
 

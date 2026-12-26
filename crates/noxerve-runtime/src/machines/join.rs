@@ -195,6 +195,10 @@ struct Address {
     earlier: bool,
     /// It is kept: only an answer settles it, never silence.
     kept: bool,
+    /// It is one that the record of the group holds: it is asked only once
+    /// no address that is not one can admit this start
+    /// ([`Config::deferred`]).
+    deferred: bool,
     /// Why the last attempt got no answer.
     why: String,
 }
@@ -209,6 +213,14 @@ pub(crate) struct Config {
     /// Whether it holds stored membership of its group: it resumes that
     /// group rather than fail or found, and never fails by a closed set.
     pub(crate) stored: bool,
+    /// How recent that stored membership is: the starts of its group's
+    /// workers that its record had heard of. Of two starts that resume,
+    /// the more recent goes first.
+    pub(crate) recency: u64,
+    /// The addresses its record holds: those of its group's members, as it
+    /// last knew them. It asks them only once none of its other addresses
+    /// can admit it, so that it resumes only once they are settled too.
+    pub(crate) deferred: Vec<usize>,
     /// The attempts that settle an address: [`ATTEMPTS`].
     pub(crate) attempts: u32,
     /// The rule the machine founds by, to plant a wrong one.
@@ -233,9 +245,10 @@ pub(crate) struct Join {
     refused: Option<usize>,
     started: bool,
     end: Option<End>,
-    /// The smaller start, set to found, that this one gives way to: it
-    /// does not found while that start may.
-    yields: Option<Start>,
+    /// The start of a smaller rank, set to found or holding stored
+    /// membership, that this one gives way to, with that rank: it neither
+    /// founds nor resumes while that start may.
+    yields: Option<(Rank, Start)>,
     /// What this worker told the program its founding waits on.
     waits: Option<Start>,
 }
@@ -282,6 +295,27 @@ fn forget(root: Start, known: &mut Reports) {
     known.retain(|start, _| set.contains(start));
 }
 
+/// The rank of a claim: of two, the smaller goes first. A start that
+/// resumes ranks before one that founds; of two that resume, the one whose
+/// stored membership is the more recent goes first (protocol.md, section
+/// 2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Rank(u8, std::cmp::Reverse<u64>);
+
+impl Rank {
+    /// Below every claim.
+    const MAX: Rank = Rank(u8::MAX, std::cmp::Reverse(0));
+}
+
+/// The rank of what `report` claims, if it claims anything.
+fn rank(report: &Report) -> Option<Rank> {
+    match (report.resumes, report.founds) {
+        (true, _) => Some(Rank(0, std::cmp::Reverse(report.recency))),
+        (false, true) => Some(Rank(1, std::cmp::Reverse(0))),
+        (false, false) => None,
+    }
+}
+
 impl Join {
     /// A join through `addresses` addresses, asked in `order`.
     pub(crate) fn new(config: Config, order: Vec<usize>) -> Self {
@@ -297,9 +331,10 @@ impl Join {
             number: 1,
             founds: config.founding == Founding::Found,
             resumes: config.stored,
+            recency: if config.stored { config.recency } else { 0 },
             on: None,
         };
-        Self {
+        let mut join = Self {
             config,
             addresses: vec![
                 Address {
@@ -308,6 +343,7 @@ impl Join {
                     refused: false,
                     earlier: false,
                     kept: false,
+                    deferred: false,
                     why: String::new(),
                 };
                 order.len()
@@ -321,7 +357,21 @@ impl Join {
             end: None,
             yields: None,
             waits: None,
+        };
+        for &i in &join.config.deferred {
+            if let Some(a) = join.addresses.get_mut(i) {
+                a.deferred = true;
+                // Planted: the addresses of the record are left out, as
+                // settled without an answer.
+                #[cfg(test)]
+                if join.config.rule == model::Rule::Unremembered {
+                    a.failed = join.config.attempts;
+                    a.why = "left out".into();
+                    join.queue.retain(|&q| q != i);
+                }
+            }
         }
+        join
     }
 
     /// This machine, for the mesh to go on with once the door that ran it
@@ -441,6 +491,7 @@ impl Join {
             number: 1,
             founds: self.report.founds,
             resumes: false,
+            recency: 0,
             on: None,
         };
         let asked = true;
@@ -515,12 +566,27 @@ impl Join {
     /// Asks the addresses that are next, those that are not settled first.
     fn ask(&mut self, out: &mut Vec<Output>) {
         let mut asked = self.addresses.iter().filter(|a| a.at == At::Asked).count();
-        while asked < ASKS && !self.queue.is_empty() {
-            let next = self
-                .queue
-                .iter()
-                .position(|&i| !self.is_settled(i))
-                .unwrap_or(0);
+        // The addresses of the record wait while another may admit.
+        let open = |j: &Self, i: usize| {
+            !j.addresses[i].deferred
+                && !j.is_settled(i)
+                && !matches!(j.addresses[i].at, At::Waiting(..))
+        };
+        let defer = (0..self.addresses.len()).any(|i| open(self, i));
+        let askable = |j: &Self, i: usize| !(defer && j.addresses[i].deferred);
+        while asked < ASKS {
+            let candidates = || {
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &i)| askable(self, i))
+            };
+            let Some(next) = (candidates().find(|&(_, &i)| !self.is_settled(i)))
+                .or_else(|| candidates().next())
+                .map(|(at, _)| at)
+            else {
+                break;
+            };
             let i = self.queue.remove(next).expect("an address");
             self.addresses[i].at = At::Asked;
             out.push(Output::Ask(i));
@@ -559,20 +625,26 @@ impl Join {
     /// one set to found founds a group (protocol.md, sections 2.5 and
     /// 9.7). Each claims so in its report, and gives way to the first start
     /// of its set that claims it too, if that start ranks before its own:
-    /// a start that resumes before one that founds, then in the order of
-    /// worker id and incarnation. From then on it claims nothing, for good:
-    /// others may have gone by that word. A start no later start of its
-    /// worker passes, as far as this worker knows, is counted; its own
-    /// earlier ones are not. As ranks only go down, no start gives way to
-    /// itself through others, and the first of a set gives way to none.
+    /// a start that resumes before one that founds, of two that resume the
+    /// one whose stored membership is the more recent, then in the order
+    /// of worker id and incarnation ([`rank`]). From then on it claims
+    /// nothing: others may have gone by that word. A give-way to a founder
+    /// holds for good; one to a resumer lapses once that start is passed,
+    /// or is no longer in the set, as when its address is settled. A start
+    /// no later start of its worker passes, as far as this worker knows, is
+    /// counted; its own earlier ones are not. As ranks only go down, no
+    /// start gives way to itself through others, and the first of a set
+    /// gives way to none.
     ///
     /// Once its set is closed, it gave way to nobody and no other start of
     /// its set claims any more, a start that holds stored membership
     /// resumes if a start of its set depends on it, directly or through
-    /// others: it continues its group with them. Else, set to found, it
-    /// founds; otherwise it waits, and never fails, as its group lives on
-    /// in it. A start that claims by an earlier report than another's so
-    /// waits until every other claimant of its set gave way.
+    /// others: as that start is in its set, the dependence is mutual. It
+    /// continues its group with them. Else, set to found, it founds;
+    /// otherwise it waits, and never fails, as its group lives on in it,
+    /// and tells the program on what. A start that claims by an earlier
+    /// report than another's so waits until every other claimant of its
+    /// set gave way.
     fn claim(
         &mut self,
         set: &BTreeSet<Start>,
@@ -588,18 +660,12 @@ impl Join {
                     && noxerve_replication::starts_after(s.incarnation, y.incarnation)
             })
         };
-        // The rank of a claim: resuming first.
-        let rank = |r: &Report| match (r.resumes, r.founds) {
-            (true, _) => Some(0),
-            (false, true) => Some(1),
-            (false, false) => None,
-        };
-        let others: BTreeSet<(u8, Start)> = set
+        let others: BTreeSet<(Rank, Start)> = set
             .iter()
             .filter(|&s| s.worker != me.worker && !passed(s))
             .filter_map(|s| Some((rank(known.get(s)?)?, *s)))
             .collect();
-        let mine = (u8::from(!self.config.stored), me);
+        let mine = (rank(&self.claimed()).unwrap_or(Rank::MAX), me);
         #[cfg(test)]
         let rule = self.config.rule;
         #[cfg(test)]
@@ -617,6 +683,13 @@ impl Join {
             }
             return;
         }
+        // A give-way to a resumer that can no longer resume lapses.
+        let lapses = |&(r, y): &(Rank, Start)| r.0 == 0 && (passed(&y) || !set.contains(&y));
+        #[cfg(test)]
+        let lapses = |y: &(Rank, Start)| rule != model::Rule::Sticky && lapses(y);
+        if self.yields.as_ref().is_some_and(lapses) {
+            self.yields = None;
+        }
         if self.yields.is_none() {
             let to = others.first().copied().filter(|&o| o < mine);
             #[cfg(test)]
@@ -624,14 +697,17 @@ impl Join {
                 model::Rule::Either => others.first().copied(),
                 _ => to,
             };
-            self.yields = to.map(|(_, s)| s);
+            self.yields = to;
         }
         let free = self.yields.is_none();
+        let alone = others.is_empty();
+        #[cfg(test)]
+        let alone = alone || (rule == model::Rule::Twice && self.config.stored);
         let depended = || {
             set.iter()
                 .any(|s| s.worker != me.worker && !passed(s) && closure(*s, known).0.contains(&me))
         };
-        if self.config.stored && closed && free && others.is_empty() && depended() {
+        if self.config.stored && closed && free && alone && depended() {
             self.end = Some(End::InGroup);
             out.push(Output::Resumed);
             return;
@@ -650,16 +726,12 @@ impl Join {
             self.report.resumes = resumes;
             self.report.number += 1;
         }
-        if !founder {
-            return;
-        }
         let open = || {
             set.iter()
                 .copied()
                 .find(|s| known.get(s).is_none_or(|r| r.on.is_none()) && *s != me)
         };
-        let waits = self
-            .yields
+        let waits = (self.yields.map(|(_, s)| s))
             .or_else(|| others.first().map(|&(_, s)| s))
             .or_else(open);
         #[cfg(test)]
@@ -667,6 +739,16 @@ impl Join {
         if waits != self.waits {
             self.waits = waits;
             out.push(Output::Waits(waits));
+        }
+    }
+
+    /// This start's own report as it would claim: that it resumes if it
+    /// holds stored membership, and founds if it is set to.
+    fn claimed(&self) -> Report {
+        Report {
+            founds: self.config.founding == Founding::Found,
+            resumes: self.config.stored,
+            ..self.report.clone()
         }
     }
 

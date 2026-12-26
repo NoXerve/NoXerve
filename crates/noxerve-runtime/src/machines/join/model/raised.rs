@@ -27,7 +27,7 @@ impl World {
         }
         self.incarnations[i] = known + 1;
         // Its line of starts was passed: what it stored is set aside.
-        self.stored[i] = false;
+        self.stored[i] = None;
         self.held.retain(|&(w, _), _| w != i);
         let incarnation = known + 1;
         self.input(
@@ -162,6 +162,8 @@ fn members_that_crash(founding: Option<Founding>, rule: Rule) -> Vec<Setting> {
         losses: 0,
         downs: 0,
         one: false,
+        remembered: Vec::new(),
+        lost: None,
     };
     let mut settings = vec![setting(1, 0)];
     if full() {

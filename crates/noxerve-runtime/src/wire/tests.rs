@@ -70,6 +70,7 @@ fn frames_round_trip() {
                 number: 3,
                 founds: true,
                 resumes: false,
+                recency: 0,
                 on: Some(vec![start(4)]),
             },
             Report {
@@ -77,6 +78,7 @@ fn frames_round_trip() {
                 number: 1,
                 founds: false,
                 resumes: true,
+                recency: 7,
                 on: None,
             },
         ],

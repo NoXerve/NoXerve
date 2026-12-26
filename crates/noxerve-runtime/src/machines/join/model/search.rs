@@ -181,8 +181,11 @@ pub(super) struct Swept {
     pub(super) broken: Vec<(Setting, String)>,
 }
 
-/// Explores each of `settings`, side by side.
+/// Explores each of `settings`, side by side, and prints how many states
+/// it took, and how long. The time is only printed: it decides nothing.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub(super) fn run(settings: &[Setting], label: &str) -> Swept {
+    let began = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let swept = std::sync::Mutex::new(Swept {
         settings: settings.len(),
@@ -207,10 +210,11 @@ pub(super) fn run(settings: &[Setting], label: &str) -> Swept {
     });
     let swept = swept.into_inner().unwrap();
     eprintln!(
-        "{label}: {} settings, {} states, {} broken",
+        "{label}: {} settings, {} states, {} broken, {:.1} s",
         swept.settings,
         swept.states,
-        swept.broken.len()
+        swept.broken.len(),
+        began.elapsed().as_secs_f64()
     );
     swept
 }

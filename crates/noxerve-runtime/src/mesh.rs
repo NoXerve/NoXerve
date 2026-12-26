@@ -238,6 +238,8 @@ pub(crate) struct Mesh {
     /// The data directory, if the worker has one: it records there that it
     /// is in its group ([`Mesh::record_group`]).
     record: OnceLock<crate::storage::StoragePath>,
+    /// The record last written, once this start is in its group.
+    recorded: Mutex<Option<String>>,
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,
@@ -372,6 +374,7 @@ impl Mesh {
             routed: routing::Routed::default(),
             complete: OnceLock::new(),
             record: OnceLock::new(),
+            recorded: Mutex::new(None),
             in_group: Notify::new(),
             limbo: Mutex::new(None),
             watches: Mutex::default(),
@@ -1215,8 +1218,9 @@ impl Mesh {
                     via,
                     message,
                 } => self.send_membership(to, addr, via, message),
-                // The core's wiring gives the new view to `calls`.
-                view::Output::ViewChanged(_) => {}
+                // The core's wiring gives the new view to `calls`; the
+                // record of the group takes its members' addresses.
+                view::Output::ViewChanged(_) => self.rerecord_group(),
                 view::Output::Member(event) => {
                     self.hear_of(&event);
                     use noxerve_membership::Event as E;

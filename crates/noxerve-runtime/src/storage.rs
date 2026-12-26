@@ -27,7 +27,8 @@ pub(crate) trait Storage: Send + Sync + 'static {
     /// returns, the file outlives a crash; a crash before that leaves the
     /// old contents or the new ones.
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
-    /// Removes the file at `path`, if there is one.
+    /// Removes the file at `path`, if there is one. Once this returns, the
+    /// removal outlives a crash.
     fn remove(&self, path: &Path) -> Result<()>;
     /// Moves the file or directory at `from` to `to`, with the directories
     /// above it. Once this returns, the move outlives a crash.
@@ -215,7 +216,10 @@ impl Storage for Files {
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
-        found(std::fs::remove_file(path)).map(|_| ())
+        if found(std::fs::remove_file(path))?.is_some() {
+            sync_dir(path.parent().unwrap_or(Path::new(".")))?;
+        }
+        Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {

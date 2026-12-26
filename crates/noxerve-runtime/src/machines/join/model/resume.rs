@@ -2,14 +2,21 @@
 //! (protocol.md, section 2.5). A member that comes back with its data
 //! directory holds it; one that comes back without, or whose line of starts
 //! a later start passed, does not; a worker that enters the group holds it
-//! from then on. The laws: such a start never fails, nor does one whose
-//! addresses lead to it while it may still resume ([`World::fails`]); where
-//! every worker's addresses lead to every other, no worker resumes or
-//! founds a group while another is in one, so that two starts of one group
-//! never each resume, nor one resume and another found apart
+//! from then on, and every member's record is written again then, more
+//! recent. A record holds the addresses of the group's members, which its
+//! start asks once none of its other addresses can admit it.
+//!
+//! The laws: such a start never fails, nor does one whose addresses lead
+//! to it while it may still resume ([`World::fails`]); where every
+//! worker's addresses lead to every other, no worker resumes or founds a
+//! group while another is in one, so that two starts of one group never
+//! each resume, nor one resume and another found apart
 //! ([`World::starts_group`]); and where no event is left, the first start
-//! that holds the group's state among those it reaches has resumed, if a
-//! start it reaches reaches it too ([`World::resumes_where_it_can`]).
+//! that holds the group's state among those it reaches, by how recent its
+//! state is and then by worker id, has resumed, if a start it reaches
+//! reaches it too ([`World::resumes_where_it_can`]).
+
+use std::cmp::Reverse;
 
 use super::*;
 
@@ -17,7 +24,19 @@ impl World {
     /// Whether worker `i` joins, and its data directory holds stored
     /// membership of the group.
     pub(super) fn holds_state(&self, i: usize) -> bool {
-        self.stored[i] && matches!(self.workers[i], Worker::Joining(_))
+        self.stored[i].is_some() && matches!(self.workers[i], Worker::Joining(_))
+    }
+
+    /// Worker `i` is in the group: every member writes its record of the
+    /// group again, with the entries so far, so that the record of one that
+    /// saw more of the group is the more recent.
+    pub(super) fn entered(&mut self, i: usize) {
+        self.entries += 1;
+        for w in 0..self.workers.len() {
+            if w == i || self.workers[w] == Worker::Member {
+                self.stored[w] = Some(self.entries);
+            }
+        }
     }
 
     /// Worker `i` resumes or founds a group, as `does` says: with no
@@ -50,11 +69,11 @@ impl World {
     /// none of `others`, the workers its addresses lead to, joins holding
     /// it and has not given way to another such start.
     pub(super) fn fails(&self, i: usize, others: &BTreeSet<usize>) -> Result<(), String> {
-        if self.stored[i] {
+        if self.stored[i].is_some() {
             return Err(format!("{i} fails, and holds its group's state"));
         }
         let claims = |j: usize| match &self.workers[j] {
-            Worker::Joining(join) => self.stored[j] && join.yields.is_none(),
+            Worker::Joining(join) => self.stored[j].is_some() && join.yields.is_none(),
             _ => false,
         };
         match others.iter().copied().find(|&j| j != i && claims(j)) {
@@ -65,15 +84,19 @@ impl World {
 
     /// Where no event is left: a joining worker that holds stored
     /// membership of the group, and is the first that does among the
-    /// workers it reaches, waits only if no joining worker it reaches
-    /// reaches it too. With such a worker its set is closed, and that
-    /// worker depends on it, so it resumes. Not while a worker it reaches
-    /// is in limbo, or keeps an address only an answer settles: then its
-    /// set is not closed.
+    /// workers it reaches, by how recent its state is and then by worker
+    /// id, waits only if no joining worker it reaches reaches it too. With
+    /// such a worker its set is closed, and that worker depends on it, so
+    /// it resumes. Not while a worker it reaches is in limbo or in a group,
+    /// or keeps an address only an answer settles: then its set is not
+    /// closed.
     pub(super) fn resumes_where_it_can(&self, s: &Setting) -> Result<(), String> {
+        let rank = |k: usize| (Reverse(self.stored[k]), k);
         for j in (0..self.workers.len()).filter(|&j| self.holds_state(j)) {
             let reach = self.admitters(s, j, true);
-            let first = reach.iter().all(|&k| k >= j || !self.holds_state(k));
+            let first = reach
+                .iter()
+                .all(|&k| !self.holds_state(k) || rank(k) >= rank(j));
             let open = reach.iter().any(|&k| match &self.workers[k] {
                 Worker::Joining(join) => join.keeps(),
                 _ => true,
@@ -92,34 +115,86 @@ impl World {
     }
 }
 
+/// A setting of `founding` over `addresses`, with members that crash
+/// `falls` times and come back set to `rising`, with their state unless
+/// `amnesia`, and every other field at its quiet value.
+fn setting(
+    addresses: Vec<BTreeSet<usize>>,
+    founding: Vec<Option<Founding>>,
+    (falls, rising, amnesia): (u32, Option<Founding>, bool),
+    rule: Rule,
+) -> Setting {
+    Setting {
+        addresses,
+        cut: BTreeSet::new(),
+        founding,
+        rule,
+        attempts: 1,
+        crashes: 0,
+        raises: 0,
+        falls,
+        lates: 0,
+        limbo: true,
+        rising,
+        amnesia,
+        frames: false,
+        losses: 0,
+        downs: 0,
+        one: true,
+        remembered: Vec::new(),
+        lost: None,
+    }
+}
+
 /// The case of protocol.md, section 2.5. Worker 1, which holds no state,
 /// joins through member 0, which admits it and may crash before 1 is in
 /// the group, and comes back through 1 alone, with its data directory or
 /// without it, set to fail, to wait or to found. 1 is set to fail, to wait
 /// or to found, and may crash `crashes` times, at any point, and start
-/// again; so may 0, once it joins again.
-fn the_admitter_comes_back(rule: Rule, crashes: u32) -> Vec<Setting> {
+/// again; so may 0, once it joins again. A member that 1 asks may know a
+/// later start of it `raises` times: 1 then passes its line of starts.
+fn the_admitter_comes_back(rule: Rule, crashes: u32, raises: u32) -> Vec<Setting> {
     let mut settings = Vec::new();
     for joins in [FAIL, WAIT, FOUND] {
         for rising in [FAIL, WAIT, FOUND] {
             for amnesia in [false, true] {
                 settings.push(Setting {
-                    addresses: vec![BTreeSet::from([1]), BTreeSet::from([0])],
-                    cut: BTreeSet::new(),
-                    founding: vec![MEMBER, joins],
-                    rule,
-                    attempts: 1,
                     crashes,
-                    raises: 0,
-                    falls: 1,
-                    lates: 0,
-                    limbo: true,
-                    rising,
-                    amnesia,
-                    frames: false,
-                    losses: 0,
-                    downs: 0,
-                    one: true,
+                    raises,
+                    ..setting(
+                        vec![BTreeSet::from([1]), BTreeSet::from([0])],
+                        vec![MEMBER, joins],
+                        (1, rising, amnesia),
+                        rule,
+                    )
+                });
+            }
+        }
+    }
+    settings
+}
+
+/// The case of protocol.md, section 2.5, with member 2 alive: 0's own
+/// addresses lead only to the worker in limbo, and its record holds 2's
+/// address too, which it asks once that worker cannot admit it. Any one of
+/// the members may crash and come back.
+fn a_member_lives_on(rule: Rule) -> Vec<Setting> {
+    let mut settings = Vec::new();
+    for joins in [FAIL, WAIT, FOUND] {
+        for rising in [FAIL, WAIT, FOUND] {
+            for amnesia in [false, true] {
+                settings.push(Setting {
+                    remembered: vec![BTreeSet::from([2])],
+                    ..setting(
+                        vec![
+                            BTreeSet::from([1, 2]),
+                            BTreeSet::from([0]),
+                            BTreeSet::from([0]),
+                        ],
+                        vec![MEMBER, joins, MEMBER],
+                        (1, rising, amnesia),
+                        rule,
+                    )
                 });
             }
         }
@@ -128,13 +203,21 @@ fn the_admitter_comes_back(rule: Rule, crashes: u32) -> Vec<Setting> {
 }
 
 /// Members 0 and 1, each with the other's address, both crash and come
-/// back, with their data directories or both without, set to fail, to wait
-/// or to found; with `joiner`, worker 2, set to fail, joins through both,
-/// and they come back through it as well.
-fn two_hold_the_state(rule: Rule, joiner: bool) -> Vec<Setting> {
+/// back, with their data directories, both without, or 0 or 1 alone
+/// without, set to fail, to wait or to found; each may crash `crashes`
+/// times more as it joins, after the other gave way to it among others.
+/// With `joiner`, worker 2, set to fail, joins through both, and they come
+/// back through it as well.
+fn two_hold_the_state(rule: Rule, joiner: bool, crashes: u32) -> Vec<Setting> {
     let mut settings = Vec::new();
+    let ways = [
+        (false, None),
+        (true, None),
+        (false, Some(0)),
+        (false, Some(1)),
+    ];
     for rising in [FAIL, WAIT, FOUND] {
-        for amnesia in [false, true] {
+        for (amnesia, lost) in ways {
             let (mut addresses, mut founding) = (
                 vec![BTreeSet::from([1]), BTreeSet::from([0])],
                 vec![MEMBER, MEMBER],
@@ -148,67 +231,159 @@ fn two_hold_the_state(rule: Rule, joiner: bool) -> Vec<Setting> {
                 founding.push(FAIL);
             }
             settings.push(Setting {
-                addresses,
-                cut: BTreeSet::new(),
-                founding,
-                rule,
-                attempts: 1,
-                crashes: 0,
-                raises: 0,
-                falls: 2,
-                lates: 0,
-                limbo: true,
-                rising,
-                amnesia,
-                frames: false,
-                losses: 0,
-                downs: 0,
-                one: true,
+                crashes,
+                lost,
+                ..setting(addresses, founding, (2, rising, amnesia), rule)
             });
         }
     }
     settings
 }
 
+/// Members 0 and 1 come back with their state, and worker 2, set to wait,
+/// was admitted by 1 and is in limbo: 1 gives way to 0, which ranks first,
+/// and 0 stops for good before it resumes. 1's address of 0 is settled
+/// then: its give-way lapses, and it resumes with 2.
+fn the_first_stops_for_good(rule: Rule) -> Vec<Setting> {
+    vec![Setting {
+        downs: 1,
+        one: false,
+        ..setting(
+            vec![
+                BTreeSet::from([1]),
+                BTreeSet::from([0, 2]),
+                BTreeSet::from([1]),
+            ],
+            vec![MEMBER, MEMBER, WAIT],
+            (2, WAIT, false),
+            rule,
+        )
+    }]
+}
+
+/// Members 0 and 1 come back with their state, and joining worker 2 knows
+/// both, but 1 knows only 2: 1 may resume before it hears of 0.
+fn a_resumer_that_does_not_reach_the_first(rule: Rule) -> Vec<Setting> {
+    vec![Setting {
+        one: false,
+        ..setting(
+            vec![
+                BTreeSet::from([1, 2]),
+                BTreeSet::from([2]),
+                BTreeSet::from([0, 1]),
+            ],
+            vec![MEMBER, MEMBER, WAIT],
+            (2, WAIT, false),
+            rule,
+        )
+    }]
+}
+
 /// Over every order of events: a start that holds its group's state, and
 /// whose admitted worker waits for it in limbo, resumes the group, so that
 /// without a crash the two end in one group under every setting; one that
 /// lost its data directory does as its setting says, as before. A crash
-/// and a restart of either, at any point, start no second group, and of
-/// two members that come back with their state, at most one resumes, the
-/// other joins it. With a joining worker between them, the sweeps of
-/// protocol.yml.
+/// and a restart of either, at any point, a raise that passes the stored
+/// state, and a member that the group convicted coming back with its
+/// state start no second group. Where the record holds the address of a
+/// member alive, the start that comes back enters through it. Of two
+/// members that come back with their state, or one with and one without,
+/// at most one resumes, the other joins it, also when one crashes after
+/// the other gave way to it, and the other resumes once the first stops
+/// for good. With a joining worker between two, three members that come
+/// back with their state, and a resumer that does not reach the first,
+/// the sweeps of protocol.yml.
 #[test]
 fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
-    for crashes in [0, 1] {
-        let label = format!("the admitter comes back, {crashes} crashes");
+    for (crashes, raises) in [(0, 0), (1, 0), (0, 1)] {
+        let label = format!("the admitter comes back, {crashes} crashes, {raises} raises");
         holds(&run(
-            &the_admitter_comes_back(Rule::Closed, crashes),
+            &the_admitter_comes_back(Rule::Closed, crashes, raises),
             &label,
         ));
     }
+    holds(&run(&a_member_lives_on(Rule::Closed), "a member lives on"));
+    for crashes in [0, 1] {
+        let label = format!("two hold the state, {crashes} crashes");
+        holds(&run(
+            &two_hold_the_state(Rule::Closed, false, crashes),
+            &label,
+        ));
+    }
+    let convicted: Vec<Setting> = (super::rejoin::admitter_dies(false, Rule::Closed).into_iter())
+        .map(|s| Setting {
+            amnesia: false,
+            ..s
+        })
+        .collect();
     holds(&run(
-        &two_hold_the_state(Rule::Closed, false),
-        "two hold the state",
+        &convicted,
+        "a convicted admitter comes back with its state",
     ));
     if full() {
         holds(&run(
-            &two_hold_the_state(Rule::Closed, true),
+            &the_first_stops_for_good(Rule::Closed),
+            "the first stops for good",
+        ));
+        holds(&run(
+            &two_hold_the_state(Rule::Closed, true, 0),
             "two hold the state, and a worker joins through both",
         ));
+        holds(&run(
+            &a_resumer_that_does_not_reach_the_first(Rule::Closed),
+            "a resumer that does not reach the first",
+        ));
+        let three = setting(
+            vec![
+                BTreeSet::from([1, 2]),
+                BTreeSet::from([0, 2]),
+                BTreeSet::from([0, 1]),
+            ],
+            vec![MEMBER, MEMBER, MEMBER],
+            (3, WAIT, false),
+            Rule::Closed,
+        );
+        holds(&run(&[three], "three hold the state"));
     }
 }
 
-/// The planted rule: a start that holds its group's state and does as its
-/// setting says, as one without, fails with it, or waits for ever with the
-/// worker in limbo that waits for it; set to fail, that worker fails.
+/// The planted rules: a start that holds its group's state and does as
+/// its setting says, as one without, fails with it, or waits for ever with
+/// the worker in limbo that waits for it; one that leaves out the
+/// addresses of its record resumes apart from a member alive; and, in the
+/// sweeps of protocol.yml, one that resumes while another still says it
+/// does resumes next to it, and one whose give-way to a start that stopped
+/// for good holds waits for ever.
 #[test]
 fn a_start_that_holds_its_groups_state_and_does_not_resume_is_found() {
-    let swept = run(&the_admitter_comes_back(Rule::Unresumed, 0), "Unresumed");
-    let found = |e: &String| e.contains("holds its group's state");
-    assert!(
-        swept.broken.iter().any(|(_, e)| found(e)),
-        "{:?}",
-        swept.broken.first()
+    let found = |settings: Vec<Setting>, label: &str, law: &str| {
+        let swept = run(&settings, label);
+        assert!(
+            swept.broken.iter().any(|(_, e)| e.contains(law)),
+            "{label}: {:?}",
+            swept.broken.first()
+        );
+    };
+    found(
+        the_admitter_comes_back(Rule::Unresumed, 0, 0),
+        "Unresumed",
+        "holds its group's state",
     );
+    found(
+        a_member_lives_on(Rule::Unremembered),
+        "Unremembered",
+        "resumes apart from 2",
+    );
+    if full() {
+        found(
+            a_resumer_that_does_not_reach_the_first(Rule::Twice),
+            "Twice",
+            "resumes, and",
+        );
+        found(
+            the_first_stops_for_good(Rule::Sticky),
+            "Sticky",
+            "waits for ever with",
+        );
+    }
 }

@@ -53,6 +53,8 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
         losses: 0,
         downs: 0,
         one: false,
+        remembered: Vec::new(),
+        lost: None,
     };
     let mut world = s.world();
     let mut path = Vec::new();
@@ -81,8 +83,8 @@ fn random_orders_of_events_hold_the_laws() {
     for seed in 0..runs {
         let (s, world) = random_run(seed).unwrap_or_else(|e| panic!("{e}"));
         if seed % 50 == 0 {
-            law::determinism(|| s.join(0, 1, false), &world.taken).unwrap();
-            law::whole_state(s.join(0, 1, false), &world.taken).unwrap();
+            law::determinism(|| s.join(0, 1, None), &world.taken).unwrap();
+            law::whole_state(s.join(0, 1, None), &world.taken).unwrap();
         }
     }
 }

@@ -1110,6 +1110,18 @@ impl WorkerBuilder {
             noxerve_placement::draw::Purpose::JoinOrder,
             0,
         );
+        // The addresses the program gave, then those of the record of the
+        // group that it did not: those are asked only once the others
+        // cannot admit (docs/protocol.md, section 2.5).
+        let mut addrs = std::mem::take(&mut self.join);
+        let given = addrs.len();
+        let remembered = stored.iter().flat_map(|r| r.addresses.iter());
+        for addr in remembered {
+            if *addr != member_addr && !addrs.contains(addr) {
+                addrs.push(addr.clone());
+            }
+        }
+        let remembered = addrs.len() - given;
         // Whoever asks meanwhile is answered.
         let mut door = Door::open(
             joining::Config {
@@ -1127,13 +1139,14 @@ impl WorkerBuilder {
                 secret: self.secret.clone(),
                 credentials: self.credentials.clone(),
                 // Without an address, nobody can admit it.
-                founding: if self.join.is_empty() {
+                founding: if given == 0 {
                     Founding::Found
                 } else {
                     self.founding
                 },
                 stored,
-                addrs: std::mem::take(&mut self.join),
+                addrs,
+                remembered,
                 founder: self.tell_founder(),
                 draw,
                 starts: starts.clone(),

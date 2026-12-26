@@ -87,6 +87,15 @@ pub(crate) enum Rule {
     /// Planted: a start that holds stored membership of its group does as
     /// its founding says, as one without: it fails or waits.
     Unresumed,
+    /// Planted: a start that holds stored membership resumes while another
+    /// start of its set still says that it resumes.
+    Twice,
+    /// Planted: a give-way to a start that resumes holds for good, also
+    /// once that start is passed or gone from the set.
+    Sticky,
+    /// Planted: a start leaves out the addresses its record of the group
+    /// holds.
+    Unremembered,
 }
 
 impl Rule {
@@ -108,7 +117,10 @@ impl Rule {
             | Rule::Loud
             | Rule::Either
             | Rule::Untold
-            | Rule::Unresumed => closed,
+            | Rule::Unresumed
+            | Rule::Twice
+            | Rule::Sticky
+            | Rule::Unremembered => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -120,6 +132,8 @@ pub(super) fn config(worker: u64, founding: Founding) -> Config {
         me: start(worker, 1),
         founding,
         stored: false,
+        recency: 0,
+        deferred: Vec::new(),
         attempts: ATTEMPTS,
         rule: Rule::Closed,
     }
@@ -138,6 +152,7 @@ pub(super) fn report(worker: u64, number: u64, on: Option<&[u64]>) -> Report {
         number,
         founds: false,
         resumes: false,
+        recency: 0,
         on: on.map(|on| on.iter().map(|&w| start(w, 1)).collect()),
     }
 }
@@ -193,6 +208,11 @@ struct Setting {
     /// Whether the addresses of every worker lead to every other: then no
     /// worker resumes or founds a group while another is in one.
     one: bool,
+    /// The addresses of each worker's record, asked once no other can
+    /// admit: by a start without its state too. None if empty.
+    remembered: Vec<BTreeSet<usize>>,
+    /// The one member that loses its data directory as it crashes.
+    lost: Option<usize>,
 }
 
 /// One worker of the composite.
@@ -273,10 +293,11 @@ struct World {
     watches: BTreeMap<(usize, usize), bool>,
     losses: u32,
     downs: u32,
-    /// Whether each worker's data directory holds stored membership of the
-    /// group: a member's, until it comes back without its state or a later
-    /// start passes its line, and a worker's once it is in the group.
-    stored: Vec<bool>,
+    /// How recent each worker's stored membership is, if it holds one
+    /// ([`World::entered`]).
+    stored: Vec<Option<u64>>,
+    /// The workers that entered the group so far.
+    entries: u64,
 }
 
 /// One event of the composite.
@@ -336,15 +357,23 @@ impl Setting {
 
     /// The join of worker `i` as the start `incarnation`, with stored
     /// membership of the group if `stored`.
-    fn join(&self, i: usize, incarnation: u64, stored: bool) -> Join {
+    fn join(&self, i: usize, incarnation: u64, stored: Option<u64>) -> Join {
+        let remembered = self.remembered.get(i).into_iter().flatten();
         let config = Config {
             me: start(i as u64, incarnation),
             founding: self.founding(i).expect("a joining worker"),
-            stored,
+            stored: stored.is_some(),
+            recency: stored.unwrap_or(0),
+            deferred: remembered.map(|&j| self.place(i, j)).collect(),
             attempts: self.attempts,
             rule: self.rule,
         };
         Join::new(config, (0..self.addresses[i].len()).collect())
+    }
+
+    /// Whether member `j` comes back without its data directory.
+    fn forgets(&self, j: usize) -> bool {
+        self.amnesia || self.lost == Some(j)
     }
 
     /// The place of worker `j` in the addresses of `i`.
@@ -360,7 +389,7 @@ impl Setting {
         let mut world = World {
             workers: (0..n)
                 .map(|i| match self.founding[i] {
-                    Some(_) => Worker::Joining(self.join(i, 1, false)),
+                    Some(_) => Worker::Joining(self.join(i, 1, None)),
                     None => Worker::Member,
                 })
                 .collect(),
@@ -384,7 +413,10 @@ impl Setting {
             watches: BTreeMap::new(),
             losses: self.losses,
             downs: self.downs,
-            stored: self.founding.iter().map(Option::is_none).collect(),
+            stored: (self.founding.iter())
+                .map(|f| f.is_none().then_some(0))
+                .collect(),
+            entries: 0,
         };
         for i in 0..n {
             if self.founding[i].is_some() {
@@ -572,7 +604,7 @@ impl World {
                         self.admitted_by.insert(i, (through, start, incarnation));
                     }
                     if self.workers[i] == Worker::Member {
-                        self.stored[i] = true;
+                        self.entered(i);
                         // Its answers to those that asked follow.
                         return Ok(());
                     }
@@ -724,7 +756,7 @@ impl World {
                 self.admitted_by.remove(&j);
                 // Whoever is in the group knows the start that crashed.
                 for k in 0..self.workers.len() {
-                    if s.amnesia && k != j && self.in_a_group(&BTreeSet::from([k])).is_some() {
+                    if s.forgets(j) && k != j && self.in_a_group(&BTreeSet::from([k])).is_some() {
                         let known = self.known.entry((k, j)).or_default();
                         *known = self.incarnations[j].max(*known);
                     }
@@ -734,9 +766,11 @@ impl World {
                 Ok(())
             }
             Event::Rise(j) if s.rising.is_some() => {
-                self.incarnations[j] += u64::from(!s.amnesia);
+                self.incarnations[j] += u64::from(!s.forgets(j));
                 self.starts[j] += 1;
-                self.stored[j] &= !s.amnesia;
+                if s.forgets(j) {
+                    self.stored[j] = None;
+                }
                 let stored = self.stored[j];
                 self.workers[j] = Worker::Joining(s.join(j, self.incarnations[j], stored));
                 self.input(s, j, Input::Start)
@@ -905,6 +939,8 @@ fn sweep_settings(
             losses: 0,
             downs: 0,
             one: false,
+            remembered: Vec::new(),
+            lost: None,
         }));
     }
     settings

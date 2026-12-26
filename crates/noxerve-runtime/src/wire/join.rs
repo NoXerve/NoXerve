@@ -54,10 +54,19 @@ pub struct Report {
     /// (protocol.md, section 2.5).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumes: bool,
+    /// How recent the stored membership it resumes by is: the starts of
+    /// its group's workers that its record had heard of. Of two starts that
+    /// resume, the more recent goes first (protocol.md, section 2.5).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub recency: u64,
     /// The starts that can still admit it, all of them joining themselves;
     /// `None` while anyone else can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<Vec<Start>>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The answer to a [`Join`] of a worker that is joining itself.

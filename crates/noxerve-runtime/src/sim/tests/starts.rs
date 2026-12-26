@@ -533,13 +533,15 @@ fn a_member_with_its_state_whose_only_address_waits_for_it_in_limbo_resumes_the_
                 .until("workers 1 and 2 see each other", || sees(&[1, 2]))
                 .await;
             let record = std::path::Path::new("data").join(crate::stored::FILE);
+            // Each records the group's seed, and the other's address.
             let hex = format!("{}\n", crate::hold::hex(SEED));
-            for m in [1, 2] {
+            for (m, other) in [(1, 2), (2, 1)] {
                 let files = group.world.files(m);
-                assert_eq!(
-                    files.get(&record),
-                    Some(&hex.clone().into_bytes()),
-                    "seed {seed}"
+                let text = String::from_utf8(files[&record].clone()).unwrap();
+                let addr = format!("\nquic://127.0.0.1:{other}\n");
+                assert!(
+                    text.starts_with(&hex) && text.ends_with(&addr),
+                    "seed {seed}: {text}"
                 );
             }
             group.crash(2);
@@ -553,6 +555,47 @@ fn a_member_with_its_state_whose_only_address_waits_for_it_in_limbo_resumes_the_
             group.until("worker 1 is up again", up(1)).await;
             group
                 .until("workers 1 and 2 see each other again", || sees(&[1, 2]))
+                .await;
+        });
+    }
+}
+
+/// As above, with member 3 alive: 1's own address leads only to 2, which
+/// waits for it in limbo, and its record holds 3's address. 1 asks 3 once
+/// 2 cannot admit it, and enters through 3 rather than resume the group
+/// apart from it: the three end in one group.
+#[test]
+fn a_member_with_its_state_enters_through_a_member_its_record_knows() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_in(g, 1, (&[], Founding::Fail), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 3, (&[1], Founding::Fail), |_, _| {});
+            start_in(g, 2, (&[1], Founding::Fail), |_, _| {});
+            group
+                .until("workers 1, 2 and 3 see each other", || sees(&[1, 2, 3]))
+                .await;
+            group.crash(2);
+            group.world.set_files(2, BTreeMap::new());
+            start_in(g, 2, (&[1], Founding::Fail), |group, worker| {
+                group.crash(1);
+                in_limbo(group, worker);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            start_in(g, 1, (&[2], Founding::Fail), |_, _| {});
+            group
+                .until("workers 1, 2 and 3 see each other again", || {
+                    sees(&[1, 2, 3])
+                })
                 .await;
         });
     }

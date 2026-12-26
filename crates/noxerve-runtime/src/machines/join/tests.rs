@@ -485,7 +485,7 @@ fn a_resumer_ranks_before_founders_and_the_smaller_of_two_resumes() {
         }],
     };
     assert_eq!(ends(&step(&mut join, joining)), None);
-    assert_eq!(join.yields, Some(start(1, 1)));
+    assert_eq!(join.yields.map(|(_, s)| s), Some(start(1, 1)));
 }
 
 /// A start that holds stored membership of its group, and whose set holds
@@ -517,4 +517,83 @@ fn a_start_with_stored_membership_and_nobody_that_depends_on_it_waits() {
         (asked, end)
     };
     assert_eq!((asked > 0, end), (true, None));
+}
+
+/// Of two starts that hold stored membership, the one whose membership is
+/// the more recent ranks first, whatever their worker ids; a give-way to a
+/// resumer lapses once a later start of it is known.
+#[test]
+fn the_more_recent_resumer_ranks_first_and_a_give_way_to_a_passed_one_lapses() {
+    let stored = |recency| Config {
+        stored: true,
+        recency,
+        ..config(1, Founding::Fail)
+    };
+    let joining = |incarnation, number, recency| Input::Joining {
+        at: 0,
+        from: start(2, incarnation),
+        reports: vec![Report {
+            of: start(2, incarnation),
+            resumes: true,
+            recency,
+            ..report(2, number, Some(&[1]))
+        }],
+    };
+    // 2 is the more recent: 1 gives way to it.
+    let mut join = Join::new(stored(3), vec![0]);
+    step(&mut join, Input::Start);
+    assert_eq!(ends(&step(&mut join, joining(1, 1, 5))), None);
+    assert_eq!(join.yields.map(|(_, s)| s), Some(start(2, 1)));
+    assert!(!join.report.resumes);
+    // A later start of 2 answers at that address, and has lost its state:
+    // the give-way lapses, and 1 resumes with it.
+    let out = step(
+        &mut join,
+        Input::Joining {
+            at: 0,
+            from: start(2, 2),
+            reports: vec![Report {
+                of: start(2, 2),
+                ..report(2, 1, Some(&[1]))
+            }],
+        },
+    );
+    assert_eq!(ends(&out), Some(&Output::Resumed));
+    // 1 is the more recent: it ranks first.
+    let mut join = Join::new(stored(9), vec![0]);
+    step(&mut join, Input::Start);
+    assert_eq!(ends(&step(&mut join, joining(1, 1, 5))), None);
+    assert_eq!(join.yields, None);
+}
+
+/// The addresses of the record are asked only once the others cannot
+/// admit: one that answers that it joins itself, or one that is settled.
+#[test]
+fn the_addresses_of_the_record_are_asked_once_the_others_cannot_admit() {
+    let config = Config {
+        stored: true,
+        deferred: vec![1],
+        ..config(1, Founding::Fail)
+    };
+    let mut join = Join::new(config, vec![0, 1]);
+    let asks = |out: &[Output]| {
+        out.iter()
+            .filter_map(|o| match o {
+                Output::Ask(i) => Some(*i),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asks(&step(&mut join, Input::Start)), [0]);
+    let joining = Input::Joining {
+        at: 0,
+        from: start(2, 1),
+        reports: vec![report(2, 1, Some(&[1]))],
+    };
+    let out = step(&mut join, joining);
+    assert_eq!((asks(&out), ends(&out)), (vec![1], None));
+    assert_eq!(
+        ends(&step(&mut join, Input::Admitted(1))),
+        Some(&Output::Joined(1))
+    );
 }

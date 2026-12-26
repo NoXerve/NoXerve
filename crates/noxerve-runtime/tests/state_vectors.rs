@@ -580,7 +580,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
-            "joining from a later start of that worker, which holds stored membership of its group and resumes it, with the report of the worker in limbo that depends on it",
+            "joining from a later start of that worker, which holds stored membership of its group, of recency 7, and resumes it, with the report of the worker in limbo that depends on it",
             Frame::Joining(Joining {
                 id: 1,
                 reports: vec![
@@ -589,6 +589,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         number: 2,
                         founds: false,
                         resumes: true,
+                        recency: 7,
                         on: Some(vec![IN_LIMBO]),
                     },
                     Report {
@@ -596,6 +597,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         number: 3,
                         founds: false,
                         resumes: false,
+                        recency: 0,
                         on: Some(vec![RESUMER]),
                     },
                 ],

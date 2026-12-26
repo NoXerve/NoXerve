@@ -34,6 +34,8 @@ struct Case {
     worker: u64,
     founding: Founding,
     stored: bool,
+    /// How recent its stored membership is.
+    recency: u64,
     answers: Vec<Answer>,
 }
 
@@ -54,6 +56,7 @@ fn cases() -> Vec<Case> {
         worker,
         founding,
         stored,
+        recency: 0,
         answers,
     };
     let depends = || Joining(vec![of(2, &[1], false)]);
@@ -129,6 +132,26 @@ fn cases() -> Vec<Case> {
             true,
             vec![Silent],
         ),
+        case(
+            "with stored membership, set to found, and nobody depends on it: it founds, with the seed of its record",
+            1,
+            Found,
+            true,
+            vec![Silent],
+        ),
+        Case {
+            recency: 2,
+            ..case(
+                "with stored membership of recency 2, and a start of a larger worker id resumes with recency 5: it gives way to the more recent",
+                1,
+                Fail,
+                true,
+                vec![Joining(vec![Report {
+                    recency: 5,
+                    ..of(2, &[1], true)
+                }])],
+            )
+        },
     ]
 }
 
@@ -141,6 +164,7 @@ const ASKS: usize = 100;
 fn decide(case: &Case) -> (Option<Output>, Report) {
     let config = Config {
         stored: case.stored,
+        recency: case.recency,
         ..config(case.worker, case.founding)
     };
     let mut join = Join::new(config, (0..case.answers.len()).collect());
@@ -203,6 +227,7 @@ fn generated() -> Json {
             "start": start(case.worker, 1),
             "founding": founding(case.founding),
             "stored": case.stored,
+            "recency": case.recency,
             "answers": answers.collect::<Vec<_>>(),
             "end": end(output),
             "founds": own.founds,
@@ -210,7 +235,7 @@ fn generated() -> Json {
         })
     });
     json!({
-        "about": "The decisions of a start that joins (docs/protocol.md, sections 2.5 and 9.7). Each case is a start, its founding (`fail`, `wait` or `found`), whether its data directory holds stored membership of its group (`stored`), and what each of its addresses answers each time it is asked: nothing (null), or `joining` with these reports, the answering start's own first, in the fields of the `joining` frame. `end` is what the start does once nothing more comes: `resumed` its group, `found` a group, `unreachable` (its join fails), `joined` or `refused` at an address, or null, when it waits. `founds` and `resumes` are what its own report says then. A report names the starts that can still admit its start (`on`); a set of starts is closed once each one's report is known and names only starts of the set.",
+        "about": "The decisions of a start that joins (docs/protocol.md, sections 2.5 and 9.7). Each case is a start, its founding (`fail`, `wait` or `found`), whether its data directory holds stored membership of its group (`stored`) and how recent that is (`recency`), and what each of its addresses answers each time it is asked: nothing (null), or `joining` with these reports, the answering start's own first, in the fields of the `joining` frame. `end` is what the start does once nothing more comes: `resumed` its group, `found` a group, `unreachable` (its join fails), `joined` or `refused` at an address, or null, when it waits. `founds` and `resumes` are what its own report says then. A report names the starts that can still admit its start (`on`); a set of starts is closed once each one's report is known and names only starts of the set.",
         "cases": cases.collect::<Vec<_>>(),
     })
 }
