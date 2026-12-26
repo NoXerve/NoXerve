@@ -131,8 +131,9 @@ fn an_attempt_waits_for_slow_voters() {
                 }
                 // The caller's own deadline, well past the slowest disk:
                 // the attempt has none.
+                let one = lead(1);
                 let got = tokio::select! {
-                    got = lead(1).try_acquire() => Some(got),
+                    got = one.try_acquire() => Some(got),
                     () = group.world.sleep(10 * disk) => None,
                 };
                 let ok = matches!(got, Some(Ok(_)));

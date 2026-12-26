@@ -295,6 +295,9 @@ impl Model for MoveModel {
             Property::always("a frozen voter votes on nothing", |_, w: &World| {
                 !w.frozen_voted
             }),
+            Property::always("a voter that can vote keeps no request", |m, w: &World| {
+                !m.kept_past_able(w)
+            }),
             Property::always("a set moves to one set", |_, w: &World| {
                 w.targets.len() <= 1
             }),

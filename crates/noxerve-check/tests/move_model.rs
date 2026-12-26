@@ -101,8 +101,9 @@ fn walks(m: &MoveModel, seeds: u64) -> Option<(u64, &'static str, String)> {
     None
 }
 
-const SAFETY: [&str; 10] = [
+const SAFETY: [&str; 11] = [
     "each epoch has one holder",
+    "a voter that can vote keeps no request",
     "a holder that runs keeps its epoch",
     "no voter signs two votes in one epoch",
     "a holder has the moves to show",
