@@ -370,9 +370,9 @@ PASSES_ON = (
     "        handles: Vec<crate::callables::Handle>,\n"
     "        caller: Option<Arc<crate::credentials::Caller>>,\n"
     "        pedigree: crate::pedigree::Pedigree,\n"
-    "        wait: std::time::Duration,\n"
+    "        deadline: crate::driver::Deadline,\n"
     "    ) -> Vec<(noxerve_placement::WorkerId, crate::mesh::Answer)> {\n"
-    "        mesh.broadcast(function, args, handles, caller, pedigree, wait).await\n"
+    "        mesh.broadcast(function, args, handles, caller, pedigree, deadline).await\n"
     "    }\n"
     "}\n"
 )
@@ -387,7 +387,7 @@ def passed_on(module):
         "                handles,\n"
         "                caller,\n"
         "                pedigree,\n"
-        "                wait,\n"
+        "                deadline,\n"
         "            )\n"
         "            .await\n"
     )
@@ -402,18 +402,17 @@ PLANTS |= {
         ),
         (
             RUNTIME + "host/guest.rs",
-            "        let answers = self\n"
-            "            .mesh\n"
-            "            .broadcast(&function, args, handles, caller, pedigree, wait)\n"
-            "            .await;\n",
-            f"        let answers = if {on('pass-on-module')} {{\n"
+            "        let sent = (self.mesh).broadcast(&function, args, handles, caller, pedigree, deadline);\n",
+            "        let sent = async {\n"
+            f"        if {on('pass-on-module')} {{\n"
             "            " + passed_on("callables") +
             f"        }} else if {on('pass-on-declared-module')} {{\n"
             "            " + passed_on("replicas") +
             "        } else {\n"
             "            self.mesh\n"
-            "                .broadcast(&function, args, handles, caller, pedigree, wait)\n"
+            "                .broadcast(&function, args, handles, caller, pedigree, deadline)\n"
             "                .await\n"
+            "        }\n"
             "        };\n",
         ),
     ],
@@ -497,9 +496,9 @@ PLANTS |= {
     "ignores-call-deadline": [
         (
             RUNTIME + "host/guest.rs",
-            "let within = Duration::from_nanos(within);",
-            f"let within = if {on('ignores-call-deadline')} {{ CALL_DEADLINE }} "
-            "else { Duration::from_nanos(within) };",
+            "            Some(within) => within,\n",
+            f"            Some(within) => if {on('ignores-call-deadline')} {{ CALL_DEADLINE }} "
+            "else { within },\n",
         ),
     ],
 }

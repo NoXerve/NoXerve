@@ -5,7 +5,7 @@ use noxerve_datatype::Value;
 use noxerve_pkg::Law;
 
 use super::send;
-use crate::host::bindings::noxerve::platform::manage;
+use crate::host::bindings::platform::manage;
 use crate::host::{WitError, WorkerState};
 use crate::kernel::{ServiceEntry, Source};
 use crate::manage as contract;

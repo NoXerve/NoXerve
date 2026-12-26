@@ -71,6 +71,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod blob;
+mod budget;
 mod callables;
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub mod client;

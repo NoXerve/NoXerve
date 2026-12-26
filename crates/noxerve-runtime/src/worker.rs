@@ -519,7 +519,7 @@ impl Wasm {
             .map_err(|e| WorkerError::Invalid(format!("the component: {e}")))?;
         host.claim(&manifest.service.id)?;
         Ok(Wasm {
-            component: crate::driver::Engine::compile(&*host, wasm)?,
+            component: crate::driver::Engine::compile(&*host, wasm, manifest.service.min_level)?,
             host,
             manifest,
             digest,
@@ -1336,6 +1336,8 @@ impl WorkerBuilder {
         let worker = Worker { inner };
         let (ended, served) = oneshot::channel::<()>();
         *worker.inner.served.lock().expect("served lock") = Some(served);
+        // What a component's `lifecycle.start` gave, once it ends.
+        let mut started = None;
         match handler {
             Handler::Native(functions) => {
                 let laws: Vec<(String, Law)> = functions
@@ -1379,18 +1381,27 @@ impl WorkerBuilder {
                 let w = *w;
                 mesh.set_description(w.description.to_value());
                 let mut hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
-                hosted.start().await?.map_err(|e| {
-                    WorkerError::Invalid(format!("the component did not start: {e:?}"))
-                })?;
                 mesh.set_functions(hosted.functions(), hosted.keyed_laws(), hosted.pinned());
                 mesh.set_access(hosted.access());
                 let events = worker.inner.events.clone();
                 let host = w.host;
+                let (began, begun) = oneshot::channel();
+                // The stop reaches the tasks through their flag first: the
+                // serving loop does not run while a task runs on without
+                // waiting.
+                let stopping = hosted.stopping();
+                let (forward, forwarded) = oneshot::channel();
                 worker.mesh().driver.spawn(async move {
-                    run_wasm(hosted, events, stopped).await;
+                    let _ = stopped.await;
+                    stopping.send_replace(true);
+                    let _ = forward.send(());
+                });
+                worker.mesh().driver.spawn(async move {
+                    run_wasm(hosted, &host, events, began, forwarded).await;
                     drop(host);
                     drop(ended);
                 });
+                started = Some(begun);
             }
         }
         // The mesh serves from here on, and answers those that asked.
@@ -1398,6 +1409,20 @@ impl WorkerBuilder {
         mesh.start(listeners, member_addr, (seeds, limbo), listed, complete);
         for link in links {
             mesh.accept(link);
+        }
+        // A component's `lifecycle.start` runs once the mesh serves, so
+        // that the calls it makes reach the other workers. Calls to this
+        // worker meanwhile wait for it, in a bounded queue.
+        if let Some(begun) = started {
+            let began = begun.await.unwrap_or_else(|_| {
+                Err(WorkerError::Invalid(
+                    "the component stopped before it started".into(),
+                ))
+            });
+            if let Err(e) = began {
+                worker.shutdown().await;
+                return Err(e);
+            }
         }
         Ok(worker)
     }
@@ -1808,8 +1833,9 @@ impl Worker {
     ) -> Vec<(WorkerId, Result<Reply, Failure>)> {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
+        let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
         self.mesh()
-            .broadcast(function, args, handles, None, pedigree, CALL_DEADLINE)
+            .broadcast(function, args, handles, None, pedigree, deadline)
             .await
             .into_iter()
             .map(|(w, a)| (w, a.map(Reply::from_answer)))
@@ -2128,6 +2154,7 @@ async fn run_native(
                 handles,
                 pedigree,
                 reply,
+                ..
             } => {
                 let f = worker
                     .inner
@@ -2185,24 +2212,75 @@ async fn run_native(
     }
 }
 
-/// Runs a hosted component's jobs, one at a time, until the worker stops;
-/// then calls `lifecycle.stop`.
-async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Receiver<()>) {
-    loop {
-        let job = tokio::select! {
-            biased;
-            _ = &mut stopped => break,
-            work = hosted.next_work() => match work {
-                Some(work) => work,
-                None => break,
-            },
+/// Calls a hosted component's `lifecycle.start`, and tells `began` what it
+/// gave. If it started, runs its jobs, many at once in its one instance,
+/// until the worker stops; then calls `lifecycle.stop`.
+///
+/// An instance that ends, as a stuck task ends it, is made again in place
+/// and started again, every time, and the worker serves on in its group
+/// with its holds. Only a new instance that cannot be made, or whose
+/// `start` fails, takes the worker out of its group.
+async fn run_wasm(
+    mut hosted: Hosted,
+    host: &crate::host::Host,
+    events: Events,
+    began: oneshot::Sender<Result<(), WorkerError>>,
+    stopped: oneshot::Receiver<()>,
+) {
+    let fault = |e: crate::host::HostError| events.emit(Event::Fault(e.fault()));
+    let mut stopped = Some(stopped);
+    let start = match hosted.start(&mut stopped).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(WorkerError::Invalid(format!(
+            "the component did not start: {e:?}"
+        ))),
+        Err(e) if e.trapped() => {
+            let failed =
+                WorkerError::Invalid(format!("the component did not start: {}", e.fault()));
+            fault(e);
+            Err(failed)
+        }
+        Err(e) => Err(e.into()),
+    };
+    let failed = start.is_err();
+    let _ = began.send(start);
+    if failed {
+        return;
+    }
+    // Told to stop while `start` ran, it serves nothing.
+    while stopped.is_some() {
+        let Err(e) = hosted.serve(&mut stopped, &fault).await else {
+            break;
         };
-        if let Err(e) = hosted.work(job).await {
-            events.emit(Event::Fault(e.to_string()));
+        let trapped = e.trapped();
+        fault(e);
+        if !trapped {
+            break;
+        }
+        // After a trap nothing runs in the instance, `stop` included.
+        let renewed = match hosted.renew(host).await {
+            Ok(()) => match hosted.start(&mut stopped).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(f)) => Err(crate::host::HostError::Wasm(wasmtime::Error::msg(format!(
+                    "the component did not start again: {f:?}"
+                )))),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = renewed {
+            // A worker that serves nothing leaves its group: the calls
+            // queued for it end with `unavailable` as it drops them, and
+            // later ones go to the workers that stay.
+            fault(e);
+            let mesh = hosted.mesh().clone();
+            drop(hosted);
+            mesh.leave().await;
+            return;
         }
     }
     if let Err(e) = hosted.stop().await {
-        events.emit(Event::Fault(e.to_string()));
+        fault(e);
     }
 }
 

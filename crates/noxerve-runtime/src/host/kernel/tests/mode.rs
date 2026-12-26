@@ -2,7 +2,7 @@
 //! and whose host grants it, and no other.
 
 use super::*;
-use crate::host::bindings::noxerve::platform::manage;
+use crate::host::bindings::platform::manage;
 
 #[tokio::test]
 async fn kernel_mode_needs_the_manifest_and_the_grant() {
@@ -75,22 +75,32 @@ imports = []
 #[tokio::test]
 async fn only_the_kernel_linker_has_the_kernel_interfaces() {
     let host = Host::new(None).unwrap();
-    let shell = host.compile(&component(SHELL_WIT, "shell")).unwrap();
-    let user = host.user.instantiate_pre(&shell).map(|_| ()).unwrap_err();
+    let shell = host
+        .compile(
+            &component(SHELL_WIT, "shell"),
+            noxerve_version::ApiLevel::FIRST,
+        )
+        .unwrap();
+    let user = host
+        .first
+        .user
+        .instantiate_pre(&shell)
+        .map(|_| ())
+        .unwrap_err();
     assert!(user.to_string().contains("dynamic"), "{user:#}");
-    host.kernel.instantiate_pre(&shell).unwrap();
+    host.first.kernel.instantiate_pre(&shell).unwrap();
 
     // The check before linking names the reason.
     let manifest = Manifest::parse(SHELL_MANIFEST).unwrap();
-    let r = check_mode(&host.engine, &shell, &manifest, false);
+    let r = check_mode(&host.first.engine, &shell, &manifest, false);
     assert!(
         matches!(&r, Err(HostError::KernelMode(m)) if m.contains("kernel interfaces, without kernel mode")),
         "{r:?}"
     );
     let declared = SHELL_MANIFEST.replace("[service]\n", "[service]\nmode = \"kernel\"\n");
     let manifest = Manifest::parse(&declared).unwrap();
-    check_mode(&host.engine, &shell, &manifest, true).unwrap();
-    assert!(check_mode(&host.engine, &shell, &manifest, false).is_err());
+    check_mode(&host.first.engine, &shell, &manifest, true).unwrap();
+    assert!(check_mode(&host.first.engine, &shell, &manifest, false).is_err());
 }
 
 /// Writes a package of `files` as it is, without the checks of `pack`.

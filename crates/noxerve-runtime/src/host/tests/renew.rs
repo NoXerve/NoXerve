@@ -1,0 +1,45 @@
+//! A worker's instance made again in place: what the instance that ended
+//! handed out reaches nothing of the new one.
+
+use super::*;
+
+#[tokio::test]
+async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new(None).unwrap();
+    let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
+    let mut w = spawn_on(&host, dir.path(), HELLO_WASM, manifest, None, None)
+        .await
+        .unwrap();
+    w.start(&mut None).await.unwrap().unwrap();
+    let mut handed = w.call_value("greet.greeter", &[]).await.unwrap();
+    let old = handed.callables.remove(0);
+    let old_id = old.name().local_id;
+    assert!(w.invoke(old_id, &Value::Null).await.unwrap().is_ok());
+    w.store.data_mut().next_session = 7;
+
+    w.renew(&host).await.unwrap();
+    w.start(&mut None).await.unwrap().unwrap();
+    // The new instance numbers its callables as the old one did; the ids
+    // the host gives them name the instance.
+    let mut handed = w.call_value("greet.greeter", &[]).await.unwrap();
+    let new = handed.callables.remove(0);
+    let new_id = new.name().local_id;
+    assert_ne!(new_id, old_id);
+    // The old handle reaches nothing.
+    assert!(matches!(
+        w.invoke(old_id, &Value::Null).await.unwrap(),
+        Err(CallError::NotFound(_))
+    ));
+    // Released, it frees no callable of the new instance.
+    w.release(old).await.unwrap();
+    assert!(w.invoke(new_id, &Value::Null).await.unwrap().is_ok());
+    // Session numbers go on from the old instance's.
+    assert_eq!(w.store.data().next_session, 7);
+    w.release(new).await.unwrap();
+    assert!(matches!(
+        w.invoke(new_id, &Value::Null).await.unwrap(),
+        Err(CallError::NotFound(_))
+    ));
+    w.stop().await.unwrap();
+}

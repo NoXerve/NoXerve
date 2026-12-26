@@ -124,9 +124,13 @@ impl ApiLevel {
     /// Level 1: today's platform, `noxerve:platform@0.1.0`.
     pub const FIRST: Self = Self(1);
 
+    /// Level 2: level 1, and calls from async exports with values as
+    /// elements, `noxerve:platform@1.2.0`.
+    pub const SECOND: Self = Self(2);
+
     /// The newest level this release serves. A worker whose package needs
     /// more is refused when it loads.
-    pub const NEWEST: Self = Self::FIRST;
+    pub const NEWEST: Self = Self::SECOND;
 
     /// Level `level`; `None` for 0.
     pub const fn new(level: u32) -> Option<Self> {
